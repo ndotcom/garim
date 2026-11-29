@@ -28,6 +28,10 @@
       "Bash(git stash *)",
       "Bash(git switch *)",
       "Bash(git restore *)",
+      "Bash(git push *)",
+      "Bash(gh pr create *)",
+      "Bash(gh pr merge *)",
+      "Bash(cargo install *)",
       "Bash(gh pr view *)",
       "Bash(gh pr list *)",
       "Bash(gh pr diff *)",
@@ -53,10 +57,6 @@
       "Bash(xcrun stapler *)"
     ],
     "ask": [
-      "Bash(git push *)",
-      "Bash(gh pr create *)",
-      "Bash(gh pr merge *)",
-      "Bash(cargo install *)",
       "Bash(rustup *)",
       "Bash(sudo *)",
       "Bash(modprobe *)",
