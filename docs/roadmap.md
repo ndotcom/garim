@@ -370,8 +370,10 @@ Later: the reference laptop, for 4C and the two untested rows of phase 3.
 | Windows signing after the first release | SignPath Foundation requires that the project "must already be released" and be known ([terms](https://signpath.org/terms)); pandoc and DB Browser for SQLite sign through it ([pandoc](https://pandoc.org/code-signing-policy.html), [sqlitebrowser](https://sqlitebrowser.org/blog/signing-windows-executables-our-journey-with-signpath)). Azure Artifact Signing: "individual developers must be located in the United States or Canada" ([quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)) | First release unsigned or OV on a cloud HSM; SignPath afterwards |
 | Camera released within one second; idle under one percent | No project publishes numbers. GNOME turns its camera indicator off after 500 ms ([source](https://github.com/GNOME/gnome-shell/blob/main/src/shell-camera-monitor.c)); NVIDIA Broadcast sleeps after 30 s without a consumer (`research_notes`, camera_in_use_auto_activation.md); OBS never releases the physical camera, and its Windows filter thread keeps ticking after Stop ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/virtualcam-filter.cpp)). OBS's macOS extension stops its placeholder timer on the last `stopStream` by reference count ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/mac-virtualcam/src/camera-extension/OBSCameraDeviceSource.swift)) | One second and one percent as project choices, measured as written in phase 3 |
 
-Not checked at the source: OpenGL 4.3 for ARM Linux guests in Fusion, and
-whether the guests load out-of-tree kernel modules. Task 0.1 tests both.
+Checked in task 0.1 on 2026-11-29 (they were open when this table was
+written): the ARM Linux guest in Fusion offers OpenGL 4.3 core (renderer
+SVGA3D, Mesa 26.0.8) and loads `v4l2loopback` with Secure Boot off; the
+Windows guest reports Direct3D feature level 11_0.
 
 ## 8. Red-team record
 
@@ -413,3 +415,93 @@ registered); they were fixed as it specified and not run again.
 | Zoom has no aarch64 Linux client; camera sharing unproven; GPU providers absent in guests | warning | Stated in section 1; checked in 0.1 |
 | Windows signing from a VM; SignPath conditions | warning | Signing in CI; route in phase 5 |
 | Phase numbering, MediaPipe-only build, Help, pseudo-locale, privacy notice, Media Foundation, Linux helper location, 4A tests | notes | Each placed in the task named above |
+
+## 9. Progress and what waits for the maintainer
+
+As of 2026-11-30. This section records what was done and what differs from
+the text above; the sections above are changed only where the maintainer
+has agreed.
+
+| Task | State |
+| --- | --- |
+| 0.1 Machines | Both guests exist, powered off with a `clean-install` snapshot: Ubuntu 26.04.1 aarch64 and Windows 11 Pro on ARM 26H2, each 4 vCPUs and 6 GB. Left for later tasks: an egui window in each guest (track A4), a camera in each guest (spike S3), ONNX Runtime in each guest (task 0.6) |
+| 0.2 Apple signing | Developer ID Application certificate, notarisation profile `garim-notary`, App IDs `me.netwalk.garim` and `me.netwalk.garim.camera-extension`, and a Developer ID profile for each. Left: approving the extension in System Settings (spike S1) |
+| 0.3 First ADRs | ADR-0006 to ADR-0009, accepted |
+| 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
+| 0.5 Shared types, draft | Merged (#9); see the departures below |
+| 0.6 Model and runtime | The YuNet weights are merged (#8). The fetch script waits for #7 |
+| 0.7 Spikes | Not started. S2 needs 0.6; S1 needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
+
+Found on the way, to be used by later tasks:
+
+- **Fusion.** A guest gets 3D only when started with `vmrun ... start`; with
+  `vmcli Power Start` it falls back to software rendering without saying so.
+  Fusion can also give a guest the Mac's camera as a virtual USB camera,
+  so the reason section 1 gives for falling back to Parallels is weaker
+  than written. The Windows guest has Secure Boot but no TPM (Fusion needs
+  an encrypted VM for one, which its command line cannot set up); the
+  installer's `LabConfig` values were used.
+- **Windows guest.** MSVC builds x86, x64, ARM64 and ARM64EC, and an
+  ARM64EC link produces an Arm64X image; x64 and x86 programs run under
+  emulation. This supports ADR-0009; the filter itself is still B2's spike.
+- **nokhwa on this Mac** (a pre-check outside the repository, counting
+  frames only): the built-in camera and a Logitech C922 both open; asking
+  the C922 for its highest resolution kills the process inside nokhwa's
+  format code (the defect ADR-0008 names), asking for the highest frame
+  rate gives 1280x720 at 30 frames per second, and asking for nothing
+  gives 160x90. Spike S3 measures the rest.
+- **ONNX Runtime.** `github.com/microsoft/onnxruntime` returned 404 on
+  2026-11-29; the NuGet package 1.31.0 is intact and its hash matches the
+  one NuGet publishes.
+- **YuNet.** Upstream's README gives hard AP 0.708 in its text and 0.7503
+  in its table; ADR-0006's "0.750 to 0.768" takes the upper figure from
+  libfacedetection. The model card says so.
+
+Waiting for the maintainer:
+
+1. **#7**: amend ADR-0007 so the fetch script is Python, not shell. Task
+   0.6's second half and spike S2 wait for it.
+2. **Departures of task 0.5 from section 3**, to confirm before the freeze
+   in 0.8: `Mask` and `FacePose` are not in the draft and are added at the
+   start of 4A and 4B; `OutputFrame` has two makers, one of them public
+   (`OutputFrame::neutral`, which can only produce the neutral frame),
+   where 0.5 says one place and no public constructor.
+3. **Invariant 3 and local IPC.** On Linux the window's accessibility
+   support and the tray talk to the desktop session over D-Bus, a Unix
+   socket, and the rule says only the updater may open sockets. An ADR is
+   needed before track A4 starts a window on Linux.
+4. **`about.toml`** lacks `Apache-2.0 WITH LLVM-exception`, which
+   `deny.toml` allows; the licence bundle step of a release would fail.
+5. **#10** (how old a plan may be) and **#11** (the neutral shade).
+
+Added to later tasks by the work so far:
+
+- **A2**: a test `lost_track_buffer_outlives_the_cover_grace_period`,
+  reading the grace constant from `garim-core`; track ids start afresh on
+  each capture generation; a test that ONNX Runtime is initialised in one
+  place with telemetry off.
+- **A3**: each cover is run through `assert_cover_writes_every_byte`, and
+  tested against the privacy obligation written on the `Cover` trait; a
+  cover placed from landmarks falls back to the box while `Holding`.
+- **A4**: the tray icon comes only from bundled artwork and is written to a
+  directory Garim owns.
+- **A5 and the drivers**: the memory behind an output buffer is neither
+  read nor written by anything else before the frame is published; a
+  transport copies from the `OutputFrame` or releases its slot only by
+  consuming it.
+- **A6**: the capture side starts a new `CaptureGeneration` on open,
+  device switch, format or size change, wake and resume, and numbers every
+  captured frame; whether wake is handled by invalidating or by reopening
+  is decided from spike S3; a format request that can kill the process is
+  never issued.
+- **Phase 2**: tests `wake_from_sleep_at_the_same_size_sends_the_neutral_frame`,
+  `a_no_person_plan_is_not_reused_after_the_inference_timeout`, and "the
+  cover step panics" among the inputs that end in the neutral frame; the
+  output thread logs when an output frame's fallback or neutral state
+  changes; the preview is derived from the output frame.
+- **Phase 5**: the release workflow runs the model licence checker; a
+  Linux package that bundles GTK carries its licence texts.
+- **The freeze after 0.8** also settles: colour range and matrix on a
+  frame, a capture timestamp, whether landmarks carry a presence value,
+  and whether nokhwa's "YUYV" on macOS is YUYV or UYVY.
+
