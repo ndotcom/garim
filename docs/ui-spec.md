@@ -85,7 +85,8 @@ so changing the mode never moves the other controls or resizes the window.
 | 이모지 | 이모지: six choices, name on the right |
 
 When 배경 is 이미지, the right end of its label row shows "이미지 바꾸기",
-which opens the system file dialog; the last image is reused until then.
+which opens the background picker (4.4). The first time, the first default
+image is used at once; after that the last choice is reused.
 
 The window in each state (the controls stay usable in all of them):
 
@@ -168,6 +169,24 @@ platform's title bar on another.
   platform (Pretendard is bundled); only the frame differs.
 - The window has no custom-drawn title bar and no transparent or blurred
   background.
+
+### 4.4 Background picker (배경 이미지)
+
+A screen in the same window, like Settings: back arrow and the title
+"배경 이미지", the live preview on top, and under it a three-column grid.
+
+- Six default images ship with Garim (`assets/backgrounds/`): 거실, 서재,
+  카페, 언덕, 하늘, 스튜디오. Then the user's own images, then a "내 사진"
+  tile that opens the system file dialog.
+- Choosing a tile applies it at once and the preview shows it; there is no
+  confirm button. The back arrow returns to the main window.
+- The selected tile has a ring and a tick. Tiles have names for screen
+  readers; no captions are drawn.
+- A user's own image shows a remove button on hover and on keyboard focus.
+  Garim keeps a copy of chosen images in its config directory and nothing
+  else: camera frames are never stored (invariant 4).
+- The whole grid fits in the 588 px window with the six defaults and three
+  own images; beyond that the grid scrolls and the preview stays in place.
 
 ## 5. Tray menu (native, all platforms)
 

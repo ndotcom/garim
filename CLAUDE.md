@@ -57,6 +57,8 @@ before saying a change is done.
 - `platform/linux/`     v4l2loopback / PipeWire helpers (Rust)
 - `assets/fonts/`       bundled UI typeface (Pretendard, OFL-1.1; ship the
   files unmodified with `OFL.txt`, see ADR-0005)
+- `assets/backgrounds/` default background images (own drawings, SVG source
+  plus 1280×720 PNG)
 - `design/`             design tokens and reference CSS (`docs/design/`)
 - `models/`             bundled weights, each in `models/<name>/` with
   `LICENSE`, `NOTICE` (if any) and `MODEL_CARD.md`; `models/MANIFEST.toml`
