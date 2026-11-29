@@ -3,8 +3,8 @@
 Status: draft v4 (simplified). History: v2 followed two red-team reviews,
 v3 applied ADR-0004, v4 collapses the UI to one window after the onboarding
 review (`docs/ui-review/redteam-onboarding.md`) and the owner's request for
-a simpler product. Visual direction candidates are in
-`docs/design/design-system-research.md`. Items that change
+a simpler product. The visual system is "Pogeun" (`docs/design/README.md`,
+tokens in `design/tokens.json`). Items that change
 `garim-core`/`garim-vcam` behaviour are in section 10 and need ADRs.
 
 ## 1. Principles
@@ -66,14 +66,19 @@ camera in the meeting app (explained in Help).
 - Minimum size 720×340 logical px; below 700 px wide the controls move
   under the preview.
 
-### 4.1 First run: the setup line
+### 4.1 First run: three focused screens in the same window
 
-The state line becomes a setup line until setup is done. It is computed
+Until setup is done the main window shows a setup view instead of the
+controls: a picture on the left (a drawn masked figure, then the live
+covered preview) and, on the right, the pleat stepper, one headline, one
+sentence and one button. It is not a separate wizard: the view is computed
 from facts at every launch (permission, driver, first connection), so there
-is nothing to resume.
+is nothing to resume, and the same view is the repair screen when
+permission or the driver goes missing later.
 
-`1 카메라 켜기 · 2 Garim Camera 설치 · 3 회의 앱에서 선택`
-`1 Turn on camera · 2 Install Garim Camera · 3 Choose it in your meeting app`
+The pleat stepper is a small mask whose three pleats fill in as the three
+steps complete (`components/SetupSteps` in the design system). No step
+numbers are shown; screen readers get "3단계 중 1단계 완료".
 
 | Step | Sentence (ko / en) | Action |
 | --- | --- | --- |
@@ -84,9 +89,10 @@ is nothing to resume.
 
 - Step 2 is absent on Linux with PipeWire, and on Windows when the
   installer already registered the driver.
-- Before the camera is on, the preview area shows a drawn masked figure.
 - Step 3 completes by detection: "Zoom이 Garim Camera를 사용 중입니다.
-  설정이 끝났습니다." Then the setup line disappears.
+  설정이 끝났습니다." Then the window switches to the normal view. Step 3
+  also offers "나중에 하기", which goes to the normal view; setup is still
+  finished by the first detection.
 - On install success, silently: self-test, register start at login, bring
   Garim to the front.
 - The macOS camera purpose string carries the on-device promise: "얼굴
@@ -95,7 +101,7 @@ is nothing to resume.
 - Not in first run: welcome screen, step counter, preferences, notification
   permission, camera picker, per-app tabs, exam-software note (Help).
 
-### 4.2 Just-in-time help (in the setup or state line)
+### 4.2 Just-in-time help (in the setup view or under the state line)
 
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
