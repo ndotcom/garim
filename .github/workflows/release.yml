@@ -82,7 +82,7 @@ jobs:
       # TODO(update): minisign SHA256SUMS and the update manifest once the
       # updater format is decided (ADR pending).
       - name: GitHub Release (draft)
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           generate_release_notes: true
