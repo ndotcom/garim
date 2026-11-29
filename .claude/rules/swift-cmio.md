@@ -20,7 +20,7 @@ paths:
   the authoritative "someone is reading us" signal. Forward them to the host
   over the agreed IPC (custom CMIO property or XPC); the host, not the
   extension, decides when to open the physical camera.
-- Fail closed also applies here: if the host stops sending frames, the
+- Host absence: if the host stops sending frames, the
   extension emits its own placeholder (blank/branded) frame, never a stale
   frame older than the configured timeout.
 - Do not call `systemextensionsctl`, `codesign` or notarization tools from

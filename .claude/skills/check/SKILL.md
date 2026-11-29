@@ -23,7 +23,7 @@ Run in this order and stop at the first failure (report it, fix it, rerun):
 Then answer the self-review checklist from `.claude/rules/engineering.md`
 in one line each, citing file:line for anything non-trivial:
 
-1. Every new error path degrades, never passes a raw frame.
+1. Every new error path goes to `Neutral` or `Holding`, never to the raw frame.
 2. The diff contains only the requested change.
 3. Tests are the narrowest proof and fail without the change.
 4. New `pub`/dependency/model/IPC -> ADR exists or is proposed.

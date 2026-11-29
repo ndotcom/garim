@@ -7,7 +7,7 @@ Closes #
 ## Checklist
 
 - [ ] `cargo fmt --all`, `cargo lint`, `cargo nextest run --workspace` pass locally
-- [ ] Privacy invariants hold: no path emits an uncovered frame; no new network; nothing persists images
+- [ ] Invariants hold: cover policy (ADR-0004) respected, errors never pass the raw frame; no new network; nothing persists images
 - [ ] New or changed dependencies pass `cargo deny check`; copied code is listed in `THIRD_PARTY.md`
 - [ ] `models/` untouched, or MANIFEST.toml + LICENSE + MODEL_CARD.md updated and `/license-check` run
 - [ ] Architectural change has an ADR in `docs/adr/` (or none needed)

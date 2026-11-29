@@ -9,7 +9,7 @@ language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
    and the matching report section (`reports/*.md`) when the change touches
    a model, driver or policy decision. Do not re-derive what is written there.
 2. **Plan when the change spans more than one crate** or touches the
-   fail-closed state machine, IPC, or a model: write the plan (files, order,
+   cover state machine, IPC, or a model: write the plan (files, order,
    tests) in the response first, then implement. Small, local changes skip
    this.
 3. **Test first for behaviour.** For a bug: write the failing test that
@@ -43,7 +43,7 @@ language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
   policy code, so the state machine is testable without sleeping.
 - Errors carry what the caller needs to decide (which stage, recoverable or
   not). The hot path never panics; a panic in inference is caught at the
-  thread boundary and becomes a `Degraded` transition.
+  thread boundary and becomes a transition to `Neutral`.
 - Names say what, not how: `cover_region_for(track)` not
   `compute_bbox_v2`. No abbreviations beyond `fps`, `roi`, `bgr`, `uv`.
 - Functions fit on a screen (~40 lines). If a function needs a comment to
@@ -99,13 +99,15 @@ language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
   ADR), not *what* the code does. No change-history narration
   ("previously", "now we").
 - TODOs carry an issue link or an ADR number; bare `TODO` does not merge.
-- User-visible strings go through `fluent` (`i18n/`); no hard-coded Korean
-  or English in code.
+- User-visible strings go through `fluent` (`i18n/<locale>/*.ftl`, `en` is
+  the source and fallback); no literal UI text in code, no string
+  concatenation. The UI follows the system language and falls back to
+  English (see `docs/ui-spec.md` section 6).
 
 ## Self-review checklist
 
-1. Does every new error path degrade (`Degraded`/`Blackout`) rather than
-   pass a raw frame? Point to the transition.
+1. Does every new error path go to `Neutral` or `Holding` rather than pass
+   the raw frame? Point to the transition (cover policy, ADR-0004).
 2. Does the diff do only what was asked? Remove drive-by changes.
 3. Are the tests the narrowest that prove the behaviour, and do they fail
    without the change?

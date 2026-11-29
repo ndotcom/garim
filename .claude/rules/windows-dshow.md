@@ -20,7 +20,7 @@ paths:
 - Design references: OBS `win-dshow` virtualcam module (GPL-2.0-or-later),
   `tshino/softcam` and `schellingb/UnityCapture` (MIT). Keep copyright
   headers on copied code; list in `THIRD_PARTY.md`.
-- Fail closed: when no fresh frame arrives within the timeout, the filter
+- Host absence: when no fresh frame arrives within the timeout, the filter
   outputs a placeholder frame, never the last real frame indefinitely.
 - C++17, `/W4 /WX`, no exceptions across the COM boundary, RAII for all
   handles. `clang-format` with the repo `.clang-format`.

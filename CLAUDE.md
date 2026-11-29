@@ -1,6 +1,6 @@
 # Garim (가림) — project instructions for Claude Code
 
-Garim is a free, GPL-3.0-or-later privacy webcam filter for Windows, macOS and
+Garim is a free, GPL-3.0-or-later face-covering webcam filter for Windows, macOS and
 Linux. It detects the user's face, covers it (3D-shaded solid mask or blur),
 optionally replaces the background, and publishes the result as a virtual
 camera that Zoom/Meet/Teams/browsers can select. It sits in the tray, wakes
@@ -10,10 +10,15 @@ only while some app reads the virtual camera, and sleeps afterwards.
 
 ## Non-negotiable invariants (privacy by design)
 
-1. **Fail closed.** Never emit a frame in which the face may be uncovered.
-   If detection, tracking or inference fails or times out, keep the last
-   mask pose, enlarge the covered region, or output a fully blurred/blank
-   frame. "Lost face -> show face" is a bug, never a fallback.
+1. **The cover does not come off by accident** (ADR-0004). While a face is
+   found it is covered. A brief loss (head turn, hand, partial exit) holds
+   and enlarges the cover for a grace period. When a person is present but
+   the face stays lost, the output follows the user's setting: strong blur
+   (default), solid frame, or show as is. Nobody in the picture: the scene
+   passes through. Start-up, device changes and errors send a neutral
+   frame; an error never falls through to the raw frame. Garim covers faces
+   for appearance; it is not an anonymity tool and is never described as
+   one.
 2. **No face recognition, ever.** We detect *where* a face is; we never
    compute, store, compare or transmit identity embeddings or biometric
    templates. Do not add such features, dependencies or "nice to have" APIs.
@@ -41,7 +46,7 @@ before saying a change is done.
 
 ## Repository layout (planned; adjust as crates land)
 
-- `crates/garim-core`   frame pipeline, state machine, fail-closed policy
+- `crates/garim-core`   frame pipeline, state machine, cover policy
 - `crates/garim-vision` detection (YuNet), landmarks (MediaPipe Face
   Landmarker), tracking (ByteTrack-style lost-track buffer), segmentation
 - `crates/garim-render` mask mesh (canonical face model UVs), shading, blur

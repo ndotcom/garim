@@ -14,8 +14,8 @@ paths:
   `fixtures::face_box_centered()`); no 50-line setup blocks copied between
   tests.
 - Every vision/render feature has, at minimum:
-  `<feature>_covers_when_model_returns_nothing` and
-  `<feature>_covers_when_model_errors_or_times_out`.
+  `<feature>_follows_cover_policy_when_model_returns_nothing` and
+  `<feature>_sends_neutral_frame_when_model_errors_or_times_out`.
 - Time is injected: construct the state machine with a `FakeClock` and
   advance it explicitly. A test that sleeps is rejected.
 - Golden images: `insta` snapshots with a per-test tolerance comment
