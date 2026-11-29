@@ -7,10 +7,13 @@ DIR="${1:-models}"
 MANIFEST="$DIR/MANIFEST.toml"
 ALLOW='^(Apache-2\.0|MIT|BSD-3-Clause|BSD-2-Clause|CC0-1\.0|GPL-3\.0-or-later|GPL-3\.0-only|GPL-2\.0-or-later|LGPL-3\.0-or-later|LGPL-2\.1-or-later)$'
 fail=0
+seen=0
 [ -d "$DIR" ] || { echo "no $DIR directory (nothing bundled yet)"; exit 0; }
 [ -f "$MANIFEST" ] || { echo "FAIL: $MANIFEST missing"; exit 1; }
 
 for d in "$DIR"/*/; do
+  [ -d "$d" ] || continue  # no model directory yet: the glob stays unexpanded
+  seen=1
   name=$(basename "$d")
   mfail=0
   [ -f "$d/LICENSE" ] || { echo "FAIL: $name has no LICENSE"; fail=1; mfail=1; }
@@ -26,4 +29,5 @@ for d in "$DIR"/*/; do
   done
   [ "$mfail" -eq 0 ] && echo "ok: $name ($lic)"
 done
+[ "$seen" -eq 0 ] && echo "no model directories under $DIR (nothing bundled yet)"
 exit $fail
