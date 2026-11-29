@@ -5,6 +5,11 @@ updates:
     schedule: { interval: weekly }
     groups:
       minor-and-patch: { update-types: [minor, patch] }
+    # Exact pins decided by ADR-0007 (ort) and ADR-0008 (nokhwa); a bump is an
+    # ADR decision. Their advisories still reach CI through `cargo deny`.
+    ignore:
+      - dependency-name: ort
+      - dependency-name: nokhwa
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

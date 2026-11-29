@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+garim-core = { path = "crates/garim-core", version = "0.0.0" }
+garim-vision = { path = "crates/garim-vision", version = "0.0.0" }
+garim-render = { path = "crates/garim-render", version = "0.0.0" }
+garim-capture = { path = "crates/garim-capture", version = "0.0.0" }
+garim-vcam = { path = "crates/garim-vcam", version = "0.0.0" }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+anyhow = "1"
+# Exact pins are ADR decisions (ADR-0007, ADR-0008); Dependabot ignores both.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing"] }
+tract-onnx = "0.23"
+nokhwa = { version = "=0.10.11", default-features = false, features = ["input-native"] }
+# Provisional renderer; track A4's design confirms it. Never `default_fonts`.
+eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
+egui = { version = "0.37", default-features = false }
+tray-icon = "0.27"
+fluent-bundle = "0.16"
+proptest = "1"
+insta = "1"
+criterion = "0.8"
+gungraun = "0.20"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

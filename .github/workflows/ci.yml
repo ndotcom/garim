@@ -1,4 +1,5 @@
-# Rust CI: fmt, clippy -D warnings, nextest, cargo-deny.
+# Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint, and the
+# model licence checker with its own tests.
 # Platform drivers (Swift CMIO extension, C++ DirectShow filter) get their own
 # jobs once the targets exist; see the TODO jobs at the bottom.
 name: CI
@@ -23,29 +24,9 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # The cargo jobs need a workspace. `hashFiles` is not allowed in a
-  # job-level `if`, so one job looks for Cargo.toml and the others read its
-  # output. Once Cargo.toml exists the guard always passes and can go.
-  detect:
-    name: detect workspace
-    runs-on: ubuntu-latest
-    outputs:
-      workspace: ${{ steps.workspace.outputs.present }}
-    steps:
-      - uses: actions/checkout@v7
-      - id: workspace
-        run: |
-          if [ -f Cargo.toml ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
   fmt:
-    needs: detect
-    if: needs.detect.outputs.workspace == 'true'
     name: rustfmt
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -54,58 +35,66 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    needs: detect
-    if: needs.detect.outputs.workspace == 'true'
     name: clippy (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libclang-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   test:
-    needs: detect
-    if: needs.detect.outputs.workspace == 'true'
     name: nextest (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libayatana-appindicator3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libclang-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --all-features --profile ci
-      - run: cargo test --workspace --doc
+      - run: cargo nextest run --locked --workspace --all-features --profile ci
+      - run: cargo test --locked --workspace --doc
 
   deny:
-    needs: detect
-    if: needs.detect.outputs.workspace == 'true'
     name: cargo-deny
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
-          arguments: --all-features
+          arguments: --all-features --locked
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+        with:
+          args: -color
 
   model-licenses:
     name: model asset licenses
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
 
   # TODO(platform): enable when platform/macos has an Xcode project.
