@@ -80,3 +80,15 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+# ADR-0007: nothing in the build or the product may download ONNX Runtime
+# or a model, or pull a TLS stack for it. `ort` only forwards these to
+# `ort-sys`, so both are listed. An unknown feature name is only a warning
+# here: re-read both lists, and repeat the scratch proof, when `ort` is bumped.
+[[bans.features]]
+crate = "ort"
+deny = ["download-binaries", "fetch-models", "tls-native", "tls-native-vendored", "tls-rustls", "tls-rustls-no-provider"]
+
+[[bans.features]]
+crate = "ort-sys"
+deny = ["download-binaries", "tls-native", "tls-native-vendored", "tls-rustls", "tls-rustls-no-provider"]

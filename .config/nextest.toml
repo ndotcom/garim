@@ -5,7 +5,6 @@ fail-fast = true
 
 [profile.ci]
 fail-fast = false
-retries = 1
 slow-timeout = { period = "120s", terminate-after = 2 }
 
 [profile.ci.junit]

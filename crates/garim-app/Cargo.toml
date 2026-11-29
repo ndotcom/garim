@@ -1,0 +1,24 @@
+[package]
+name = "garim-app"
+description = "Garim tray app: window, settings and the opt-in updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+garim-core.workspace = true
+garim-vision.workspace = true
+garim-render.workspace = true
+garim-capture.workspace = true
+garim-vcam.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tray-icon.workspace = true
+fluent-bundle.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -32,10 +32,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
-          - { os: macos-latest,   target: aarch64-apple-darwin }
-          - { os: macos-latest,   target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest,     target: aarch64-apple-darwin }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm,   target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -50,8 +51,10 @@ jobs:
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html
       # TODO(macos): build platform/macos extension, assemble Garim.app, sign + notarize, dmg
-      # TODO(windows): build x86 + x64 DirectShow DLLs, sign, build installer (NSIS/MSI)
+      # TODO(windows): build x86, x64 and Arm64X DirectShow DLLs (ADR-0009), sign, build installer (NSIS/MSI)
       # TODO(linux): AppImage/deb; document v4l2loopback dependency
+      # TODO(linux): the Linux rows need the apt step of ci.yml; this workflow is
+      # not exercised before phase 5.
       - name: Package
         shell: bash
         run: |
@@ -62,6 +65,8 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html dist/
           cp -r models dist/models
+          # Local downloads; never released (the licence checker skips them).
+          rm -rf dist/models/cache dist/models/optional
           cp "$bin" dist/
           (cd dist && tar czf "../$name.tar.gz" .)
       - uses: actions/upload-artifact@v7
@@ -71,14 +76,14 @@ jobs:
 
   publish:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
       - name: Checksums
-        run: (cd artifacts && sha256sum * > SHA256SUMS)
+        run: (cd artifacts && sha256sum -- * > SHA256SUMS)
       # TODO(update): minisign SHA256SUMS and the update manifest once the
       # updater format is decided (ADR pending).
       - name: GitHub Release (draft)

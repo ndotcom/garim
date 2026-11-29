@@ -1,0 +1,16 @@
+[package]
+name = "garim-capture"
+description = "Camera capture behind a trait and pixel-format conversion for Garim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+garim-core.workspace = true
+nokhwa.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

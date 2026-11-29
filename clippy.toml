@@ -17,6 +17,10 @@ disallowed-macros = [
   { path = "std::dbg", reason = "use tracing; never print pixel data" },
 ]
 
+# A path that stops resolving (e.g. after an `ort` bump) is only a warning,
+# so repeat the scratch proof that a call is rejected when `ort` is bumped.
 disallowed-methods = [
   { path = "std::process::exit", reason = "return an error to main so cleanup (camera release, driver sleep) runs" },
+  { path = "ort::init", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
+  { path = "ort::init_from", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
 ]
