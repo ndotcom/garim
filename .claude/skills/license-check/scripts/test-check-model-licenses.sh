@@ -148,13 +148,14 @@ expect 0 "g4 no trailing newline" "ok: m" bash "$C" "$d"
 d="$T/g6"; model "$d" m; printf 'model = [ { name = "m", license = "MIT", source = "https://example.invalid/model", file = "w.onnx", sha256 = "%s" } ]\n' $H >"$d/MANIFEST.toml"
 expect 0 "g6 inline array of tables" "ok: m" bash "$C" "$d"
 
-# models/cache and models/optional are ignored by .gitignore and not bundled.
+# models/cache and models/optional hold local downloads: CI refuses tracked
+# files there and release.yml deletes both, so the checker skips them.
 d="$T/g5"; model "$d" optional/m; : >"$d/MANIFEST.toml"
-expect 0 "g5 optional/<name> is skipped" "skipped: optional (ignored by .gitignore, not bundled)" bash "$C" "$d"
+expect 0 "g5 optional/<name> is skipped" "skipped: optional (local downloads; CI refuses tracked files here, the release deletes it)" bash "$C" "$d"
 d="$T/g7"; model "$d" optional; printf junk >"$d/optional/x.bin"; : >"$d/MANIFEST.toml"
-expect 0 "g7 a model directory named optional is skipped, not checked" "skipped: optional (ignored by .gitignore, not bundled)" bash "$C" "$d"
+expect 0 "g7 a model directory named optional is skipped, not checked" "skipped: optional (local downloads; CI refuses tracked files here, the release deletes it)" bash "$C" "$d"
 d="$T/g8"; mkdir -p "$d/cache"; printf junk >"$d/cache/x.onnx"; : >"$d/MANIFEST.toml"
-expect 0 "g8 cache is skipped" "skipped: cache (ignored by .gitignore, not bundled)" bash "$C" "$d"
+expect 0 "g8 cache is skipped" "skipped: cache (local downloads; CI refuses tracked files here, the release deletes it)" bash "$C" "$d"
 d="$T/g9"; mkdir -p "$d"; printf junk >"$d/optional"; : >"$d/MANIFEST.toml"
 expect 1 "g9 a file named optional is refused" "'optional' under $d is not a model directory" bash "$C" "$d"
 

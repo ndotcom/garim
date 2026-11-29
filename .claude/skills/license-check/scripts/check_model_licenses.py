@@ -10,8 +10,10 @@ understand is a failure: the manifest is parsed as TOML, unknown keys are
 rejected, and symlinks and nested directories are refused.
 
 The directories `cache` and `optional` directly under the models directory
-are skipped with a printed line: `.gitignore` ignores `/models/cache/` and
-`/models/optional/`, so they are never in a checkout and never bundled.
+hold local downloads and are skipped with a printed line. They are not
+checked here because they are never released: `.gitignore` ignores both, the
+`model-licenses` CI job fails when git tracks any file under them, and
+`release.yml` deletes both from the package before archiving it.
 """
 
 import hashlib
@@ -137,7 +139,7 @@ def main(argv):
             problems.append(f"'{item.name}' under {root} is not a model directory")
             continue
         if item.name in IGNORED:
-            print(f"skipped: {item.name} (ignored by .gitignore, not bundled)")
+            print(f"skipped: {item.name} (local downloads; CI refuses tracked files here, the release deletes it)")
             continue
         models.append(item.name)
         if item.name not in declared:

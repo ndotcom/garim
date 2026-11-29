@@ -94,6 +94,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - name: nothing tracked under models/cache or models/optional (the checker skips both)
+        run: test -z "$(git ls-files models/cache models/optional)"
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
 

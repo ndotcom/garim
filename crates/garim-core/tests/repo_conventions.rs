@@ -110,6 +110,15 @@ fn spdx_check_rejects_a_missing_or_altered_line() {
         "\u{feff}// SPDX-License-Identifier: GPL-3.0-or-later\n"
     ));
     assert!(!first_line_is_spdx("// SPDX-License-Identifier: MIT\n"));
+    assert!(!first_line_is_spdx(
+        "//! doc\n// SPDX-License-Identifier: GPL-3.0-or-later\n"
+    ));
+    assert!(!first_line_is_spdx(
+        "// SPDX-License-Identifier: GPL-3.0-or-later OR MIT\n"
+    ));
+    assert!(!first_line_is_spdx(
+        " // SPDX-License-Identifier: GPL-3.0-or-later\n"
+    ));
     assert!(first_line_is_spdx(
         "// SPDX-License-Identifier: GPL-3.0-or-later\r\n//! doc\r\n"
     ));

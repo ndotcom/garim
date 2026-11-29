@@ -65,6 +65,8 @@ jobs:
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html dist/
           cp -r models dist/models
+          # Local downloads; never released (the licence checker skips them).
+          rm -rf dist/models/cache dist/models/optional
           cp "$bin" dist/
           (cd dist && tar czf "../$name.tar.gz" .)
       - uses: actions/upload-artifact@v7
