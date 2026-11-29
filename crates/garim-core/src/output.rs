@@ -180,10 +180,9 @@ pub fn compose<'a>(
     }
     let mut filled = out.into_neutral();
     let cover_input = CoverInput { frame: input, plan };
-    match cover.cover(&cover_input, filled.cover_view()) {
+    match filled.cover_with(|out| cover.cover(&cover_input, out)) {
         Ok(()) => sealed::from_filled(filled, plan.policy(), None),
         Err(error) => {
-            filled.refill();
             let reason = Some(Fallback::CoverFailed(error));
             sealed::from_filled(filled, PolicyOutput::Neutral, reason)
         }
@@ -204,6 +203,7 @@ mod tests {
     use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use crate::test_support::{FakeCover, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
+    use proptest::prelude::*;
 
     const PADDING: usize = 6;
     const FORMATS: [PixelFormat; 3] = [PixelFormat::Nv12, PixelFormat::Yuyv422, PixelFormat::Bgra8];
@@ -300,13 +300,70 @@ mod tests {
             })
     }
 
+    /// The neutral byte at `offset` of a plane with `stride`: the BGRA
+    /// pattern restarts at each row start, padding and short tail included.
+    fn neutral_byte(format: PixelFormat, offset: usize, stride: usize) -> u8 {
+        match format {
+            PixelFormat::Bgra8 => BGRA_NEUTRAL[(offset % stride) % 4],
+            PixelFormat::Nv12 | PixelFormat::Yuyv422 => 0x80,
+        }
+    }
+
     fn assert_neutral(output: &OutputFrame<'_>) {
         for (plane, offset, stride, byte) in bytes_of(output) {
-            let expected = match output.format() {
-                PixelFormat::Bgra8 => BGRA_NEUTRAL[(offset % stride) % 4],
-                PixelFormat::Nv12 | PixelFormat::Yuyv422 => 0x80,
-            };
+            let expected = neutral_byte(output.format(), offset, stride);
             assert_eq!(byte, expected, "plane {plane} byte {offset} is not neutral");
+        }
+    }
+
+    fn any_format() -> impl Strategy<Value = PixelFormat> {
+        prop_oneof![
+            Just(PixelFormat::Nv12),
+            Just(PixelFormat::Yuyv422),
+            Just(PixelFormat::Bgra8)
+        ]
+    }
+
+    /// Any accepted size for `format` up to 16 by 16: dimensions the format
+    /// subsamples are rounded up to even.
+    fn accepted_size(format: PixelFormat, width: u32, height: u32) -> FrameSize {
+        let even = |n: u32| n.next_multiple_of(2);
+        match format {
+            PixelFormat::Nv12 => size(even(width), even(height)),
+            PixelFormat::Yuyv422 => size(even(width), height),
+            PixelFormat::Bgra8 => size(width, height),
+        }
+    }
+
+    /// A plane pre-filled with 0x33, which is not in the neutral pattern:
+    /// its stride is the row plus `stride_extra`, and its length the minimum
+    /// for its rows plus `tail`.
+    fn stale_plane(
+        format: PixelFormat,
+        size: FrameSize,
+        plane: usize,
+        (stride_extra, tail): (usize, usize),
+    ) -> (Vec<u8>, usize) {
+        let (row, rows) = plane_geometry(format, size, plane).unwrap();
+        let stride = row + stride_extra;
+        (vec![0x33; stride * (rows - 1) + row + tail], stride)
+    }
+
+    proptest! {
+        #[test]
+        fn neutral_fill_leaves_no_byte_unwritten_for_any_accepted_layout(
+            format in any_format(), width in 1_u32..=16, height in 1_u32..=16,
+            first in (0_usize..6, 0_usize..6), second in (0_usize..6, 0_usize..6),
+        ) {
+            let size = accepted_size(format, width, height);
+            let (mut bytes, stride) = stale_plane(format, size, 0, first);
+            let mut chroma = (format.plane_count() == 2).then(|| stale_plane(format, size, 1, second));
+            let chroma_view = chroma.as_mut().map(|(bytes, stride)| (&mut bytes[..], *stride));
+            let view = FrameMut::new(format, size, (&mut bytes, stride), chroma_view).unwrap();
+            let output = OutputFrame::neutral(view);
+            for (plane, offset, stride, byte) in bytes_of(&output) {
+                prop_assert_eq!(byte, neutral_byte(format, offset, stride), "plane {} byte {}", plane, offset);
+            }
         }
     }
 

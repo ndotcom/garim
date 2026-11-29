@@ -20,9 +20,9 @@ const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 
 /// A view whose every byte, padding included, held the neutral fill when it
 /// was made. The only maker is [`fill`], so holding one proves the fill
-/// happened. A cover may write over it afterwards, through
-/// [`NeutralFilled::cover_view`]; the inner view itself can never be swapped
-/// for another.
+/// happened. A cover may write over it afterwards, only through
+/// [`NeutralFilled::cover_with`], which fills again if the cover fails; the
+/// inner view itself is never handed out or swapped for another.
 pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);
 
 /// Fills every byte of every plane of `out`, padding included, then wraps it.
@@ -56,14 +56,19 @@ fn write_neutral(view: &mut FrameMut<'_>) {
 }
 
 impl NeutralFilled<'_> {
-    /// Fills every byte again, after a cover wrote part of it and failed.
-    pub(crate) fn refill(&mut self) {
-        write_neutral(&mut self.0);
-    }
-
-    /// The view a cover writes into.
-    pub(crate) fn cover_view(&mut self) -> FrameMut<'_> {
-        self.0.reborrow()
+    /// Hands a reborrowed view to `write`, the cover. If `write` returns
+    /// `Err`, every byte is filled again before the error is returned, so a
+    /// cover that wrote part of the frame and then failed leaves nothing of
+    /// what it wrote. The view does not outlive the call.
+    pub(crate) fn cover_with<E>(
+        &mut self,
+        write: impl FnOnce(FrameMut<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let result = write(self.0.reborrow());
+        if result.is_err() {
+            write_neutral(&mut self.0);
+        }
+        result
     }
 
     /// Pixel format.

@@ -398,13 +398,14 @@ fn neutral_module_violations(code: &str) -> Vec<String> {
     found
 }
 
-/// Functions in `code` that call `cover_view`, the writable view of a filled
-/// buffer; its definition does not count.
-fn cover_view_callers(code: &str) -> Vec<String> {
-    let functions = functions(code);
-    code.match_indices("cover_view(")
-        .filter(|(at, _)| starts_word(code, *at) && !code[..*at].ends_with("fn "))
-        .map(|(at, _)| holder(&functions, at))
+/// Functions in `code` that hand out writable access to a filled buffer: a
+/// return type naming `FrameMut` or holding `&mut`. In `frame/neutral.rs`
+/// there must be none; `cover_with` passes its view only to its closure.
+fn writable_view_handouts(code: &str) -> Vec<String> {
+    functions(code)
+        .into_iter()
+        .filter(|f| f.returns.contains("FrameMut") || f.returns.contains("&mut"))
+        .map(|f| f.name)
         .collect()
 }
 
@@ -458,25 +459,18 @@ fn the_neutral_module_has_one_maker() -> Result<(), Box<dyn std::error::Error>> 
 }
 
 #[test]
-fn only_compose_takes_the_writable_view_of_a_filled_buffer()
--> Result<(), Box<dyn std::error::Error>> {
-    let sample = "fn compose() { x.cover_view() }\nfn leak() { y.cover_view() }\n\
-                  fn cover_view(&mut self) {}\n";
-    assert_eq!(cover_view_callers(sample), ["compose", "leak"]);
+fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::error::Error>> {
+    let sample = "pub(crate) fn cover_with<E>(&mut self, write: impl FnOnce(FrameMut<'_>) -> Result<(), E>) \
+                  -> Result<(), E> {}\nfn leak(&mut self) -> FrameMut<'_> {}\n\
+                  fn bytes(&mut self) -> Option<&mut [u8]> {}\n";
+    assert_eq!(writable_view_handouts(sample), ["leak", "bytes"]);
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &[], &mut files)?;
-    assert!(source("frame/neutral.rs")?.contains("fn cover_view("));
-    for path in files {
-        let code = without_comment_lines(&std::fs::read_to_string(&path)?);
-        let expected: &[&str] = if path.ends_with("src/output.rs") {
-            &["compose"]
-        } else {
-            &[]
-        };
-        assert_eq!(cover_view_callers(&code), expected, "{}", path.display());
-    }
+    let neutral = source("frame/neutral.rs")?;
+    assert!(
+        neutral.contains("fn cover_with<"),
+        "cover_with is not in frame/neutral.rs"
+    );
+    assert_eq!(writable_view_handouts(&neutral), Vec::<String>::new());
     Ok(())
 }
 
