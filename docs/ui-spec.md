@@ -116,6 +116,7 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
 | Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the chosen image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
+| Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | to be decided in A4's design, with precedent | neutral frame; the wording and the action offered are A4's to decide |
 
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.

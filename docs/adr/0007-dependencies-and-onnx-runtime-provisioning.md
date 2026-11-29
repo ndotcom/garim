@@ -47,7 +47,7 @@ change that needs the maintainer's approval.
 | Crate | Dependencies |
 | --- | --- |
 | all libraries | `thiserror`, `tracing` |
-| `garim-vision` | `ort = "=2.0.0-rc.15"` with `default-features = false`, `features = ["std", "load-dynamic", "tracing"]`; `tract-onnx` |
+| `garim-vision` | `ort = "=2.0.0-rc.15"` with `default-features = false`, `features = ["std", "load-dynamic", "tracing"]` (`tract-onnx` was approved here and removed on 2026-11-30, see "One runtime") |
 | `garim-capture` | see ADR-0008 |
 | `garim-app` | `eframe` (`default-features = false`, `features = ["glow", "x11", "wayland", "accesskit"]`, provisional: A4's design confirms the renderer with precedent; never `default_fonts`), `egui`, `tray-icon`, `fluent-bundle`, `anyhow`, `tracing-subscriber` (stderr only) |
 | dev and bench | `proptest`, `insta`, `criterion`, `gungraun` |
@@ -78,22 +78,95 @@ size and hash; S2 confirms that this version loads. `ort` with only
 `load-dynamic` asks for API 17, so any runtime from 1.17 on is accepted.
 The code loads the library only through `ort::init_from` with an absolute
 path, which returns an error; the default path panics when the library is
-missing and searches by bare file name. If loading fails, inference runs
-on `tract`; the output is neutral until the first processed frame, and
-stays neutral if `tract` fails too.
+missing and searches by bare file name.
 
-**Telemetry.** Microsoft's builds of ONNX Runtime have telemetry on by
-default on Windows, and `ort`'s environment builder defaults to
-`telemetry: true`. Invariant 3 says telemetry does not exist. Garim builds
-its one environment, kept for the life of the process, with
-`.with_telemetry(false)` in the only function that may call
-`ort::init_from`; `clippy.toml` disallows `ort::init` and `ort::init_from`
-elsewhere, and "ONNX Runtime telemetry is off" joins the
-`privacy-reviewer` checklist. `ort` offers no way to read the setting
-back, so the proof is an ETW trace: spike S2 records on the Windows guest
-(ARM64 build) and on the x64 CI runner whether any event is emitted, also
-before telemetry is switched off. If one is, Windows does not ship this
-build and this ADR is revised.
+**One runtime** (revised 2026-11-30; it was "if loading fails, inference
+runs on `tract`"). ONNX Runtime is the only inference runtime. If it cannot
+be initialised, for any `RuntimeError`, there is no inference and the output
+stays neutral (ADR-0004: the neutral frame lasts until the first processed
+frame, which then never comes). The maintainer removed `tract` after spike
+S2: the fallback served only a broken installation and a refused start
+(below), both met when the application starts, and it cost a second runtime,
+an agreement tolerance to maintain and clang on Windows on ARM. Intel macOS,
+the report's other reason for it, was given up in ADR-0009. What S2 measured
+before the removal (PR #19, at commit `b0a7dcf`): both YuNet files ran in
+`ort` and in `tract` on linux-x64, linux-arm64, osx-arm64, win-x64 and
+win-arm64, and the outputs agreed within `|a-b| <= 1e-4 + 5e-4*|b|`.
+
+| Machine, 640x640, 1 thread, median of 50 | `ort` | `tract` |
+| --- | --- | --- |
+| Apple M1, 2023mar / 2026may | 14.7 / 14.7 ms | 15.9 / 15.8 ms |
+| Windows 11 ARM64 guest on that Mac, 2023mar / 2026may | 39.7 / 39.6 ms | 67.2 / 67.8 ms |
+
+Not verified: whether Microsoft's x86-64 build runs on a CPU without AVX2
+(the report raises this for pyke's builds, section 9.11). On a machine where
+it does not, Garim shows the neutral frame only. The maintainer accepted
+this on 2026-11-30.
+
+**Telemetry** (revised 2026-11-30 after spike S2). `with_telemetry(false)`
+does not stop Microsoft's 1.31.0 builds from producing telemetry: `ort`
+calls `DisableTelemetryEvents` only after the environment exists. Measured
+on the official binaries with that setting:
+
+- Windows (x64 CI runner and ARM64 guest): the ETW provider
+  `Microsoft.ML.ONNXRuntime` (`{3a26b1ff-7484-7484-7484-15261f42614d}`)
+  emits `ProcessInfo`, `RegisterEpLibraryStart` and `RegisterEpLibraryEnd`
+  per process, and `DriverInfo` on ARM64. `ProcessInfo` carries the runtime
+  version, CPU model, core count and memory size. Nothing is emitted after
+  environment creation, and no event carries frame data.
+- macOS (network denied, temporary home): the library creates `deviceid`,
+  `onnxruntime.db`, `-shm` and `-wal` under `~/Library/Application
+  Support/Microsoft/DeveloperTools/.onnxruntime/`. The Linux and macOS
+  libraries hold a "1DS" client and its upload address
+  `https://mobile.events.data.microsoft.com/OneCollector/1.0`; the Linux
+  ones also hold curl and mbedTLS. This client stays silent by itself when a
+  CI variable such as `CI` or `GITHUB_ACTIONS` is set, so an ordinary CI run
+  cannot see it.
+
+Two environment variables, set to `1` before the library is loaded, switch
+all of it off:
+
+| Variable | Effect | Measured |
+| --- | --- | --- |
+| `ORT_DISABLE_TELEMETRY` | The documented switch for the 1DS client (ONNX Runtime `docs/Privacy.md`): no uploader, no event, no device id. Not read by the Windows ETW backend. | macOS: no file written |
+| `ORT_RUNNING_UNIT_TESTS` | The Windows backend returns before it registers the ETW provider; the 1DS client latches off too. The source calls it "an internal harness signal, not a user-facing opt-out". | Windows ARM64 guest: 0 telemetry rows (4 without), 298 logging rows either way, timing unchanged |
+
+Garim sets both on every platform, and `.with_telemetry(false)` stays.
+Because the second variable is internal, every version bump of ONNX Runtime
+repeats the checks under "Confirmation" and the search of the source for
+other readers of `ORT_RUNNING_UNIT_TESTS` (at 1.31.1: the three telemetry
+sites and tests only). If a new version stops honouring either switch, that
+version is not taken.
+
+- The one function that may call `ort::init_from` refuses to load the
+  library, with `RuntimeError::TelemetrySwitch`, unless each variable is
+  exactly `1`. It only reads the environment. `clippy.toml` disallows
+  `ort::init` and `ort::init_from` elsewhere.
+- `.cargo/config.toml` and the CI workflow set both, so tests and
+  `cargo run` never start the uploader on a developer's machine.
+- The product sets both as the first action of `main`, before any thread
+  exists (PhotoSort does this). That code belongs to the phase 2 task that
+  first calls `onnx_runtime` from `garim-app`; it needs one `unsafe` call to
+  `std::env::set_var`, which `rust.md` allows only in FFI and driver glue,
+  so that task asks the maintainer first. It also carries a test that runs
+  the built program with an emptied environment and shows the switches are
+  set by the program itself, and that nothing calls `ort::api()` before
+  `onnx_runtime`: `ort` would then load the library from `ORT_DYLIB_PATH`
+  or by bare name, outside the guard (`ort` rc.15 `src/lib.rs:226-237`).
+- Two things load the library outside that function, neither in the
+  product: `scripts/fetch_onnxruntime.py` resolves one symbol and creates no
+  environment; `scripts/ort_create_env.py` creates an environment with the
+  switches removed, as the control run of the CI checks, with the network
+  denied on Linux and macOS.
+
+Precedents. tallyline (`ort` rc.14, ONNX Runtime 1.31.0) sets
+`ORT_DISABLE_TELEMETRY`, measures with strace and ETW, does not use the
+second variable and accepts the Windows events. dawit and IncarnaMind set
+`ORT_RUNNING_UNIT_TESTS` on Windows, IncarnaMind with a test that fails when
+a new library stops reading it; 0c-ime sets it on every platform. Garim
+follows these three, with IncarnaMind's safeguard, because invariant 3
+allows no telemetry. liteparse sets the first variable lazily just before
+loading; rejected here, because threads may exist by then.
 
 **Instruction counts**: gungraun (the renamed iai-callgrind) on the Linux
 CI job, failing a pull request when `Ir` rises more than 5% against the
@@ -117,6 +190,11 @@ library is missing" test of phase 2, as written above.
   The script contacts NuGet from developer machines and CI only.
 - Bad, because `ort` is a release candidate, and NuGet has no build for
   Intel macOS or 32-bit Windows (ADR-0009).
+- Bad, because the library Garim ships contains a telemetry client, and
+  one of the two switches that keep it off is undocumented; the CI checks
+  are what holds the promise on every version bump.
+- Bad, because a broken installation of the library leaves the user with a
+  neutral picture until it is reinstalled; there is no second runtime.
 - Bad, because gungraun needs Valgrind and runs only on Linux.
 - Bad, because the bans on `ort/download-binaries`, `tls-native` and
   `fetch-models` are not enforced by a tool until a `[bans] features`
@@ -128,9 +206,22 @@ library is missing" test of phase 2, as written above.
 ### Confirmation
 
 `cargo deny check` in CI; the script fails on a hash mismatch; tests
-`onnx_runtime_missing_sends_neutral_until_first_tract_frame` and
-`onnx_runtime_and_tract_failing_ends_in_neutral`; the ETW traces of S2;
-`cargo lint` with the two disallowed methods; the gungraun job.
+`a_missing_switch_is_refused_before_the_loader` and, in phase 2,
+`onnx_runtime_missing_ends_in_neutral`; `cargo lint` with the two
+disallowed methods; the gungraun job. Telemetry, on every pull request:
+
+- Windows x64 and ARM64: an ETW trace of the telemetry provider while the
+  `ort` test runs with the switches must hold no row, and the logging
+  provider at least one; a control run without the switches must hold at
+  least one telemetry row.
+- Linux and macOS, x64 and ARM64: with an emptied environment, a temporary
+  home and cache directory and the network denied, the `ort` test with the
+  switches must leave both directories empty; a control run without the
+  switches must create `deviceid` at the path above (on Linux under
+  `$XDG_CACHE_HOME/Microsoft/DeveloperTools/.onnxruntime/`).
+- Windows also checks that the DLL does not contain the upload address. If
+  a version brings the network client to Windows, that version is not taken
+  until a file and registry check exists for it.
 
 ## Pros and Cons of the Options
 
@@ -171,7 +262,30 @@ library is missing" test of phase 2, as written above.
   baselines from the wrong commit
   (<https://github.com/linera-io/linera-protocol/blob/main/.github/workflows/instruction-count-benchmarks.yml>);
   Graphite only comments and keys its baseline on tool versions.
-- Not verified: why the Microsoft repository is gone; whether ONNX
-  Runtime emits an event before telemetry can be disabled (S2); the
+- ONNX Runtime's source was read in the fork `ROCm/onnxruntime`, branch
+  `rel-1.31.1`, commit `6af1a932e2` (`docs/Privacy.md`,
+  `core/platform/telemetry_environment.h`, `telemetry_1ds.cc`,
+  `windows/telemetry.cc`, `posix/device_id.cc`). Not verified: that it
+  equals Microsoft's 1.31.0. In it the ETW enable callback sets the enabled
+  flag from the listening session (`windows/telemetry.cc`,
+  `ORT_TL_EtwEnableCallback`), so `DisableTelemetryEvents` alone can be
+  undone by any listener; and a later commit, "Default native builds to 1DS
+  (#32384)", may bring the network client to Windows.
+- Telemetry precedents:
+  <https://github.com/tallyline-sc/tallyline/blob/2045c4ca64012b6e35cf60fe7e0cc0c4ce498e3d/docs/adr/0008-onnx-runtime-telemetry.md>,
+  <https://github.com/geertvandamme/dawit/blob/7d7d91caccaba6c8c6d302d549f59301d6b93bc4/src/engine/OnnxEnvironment.cpp#L20-L28>,
+  <https://github.com/IncarnaMind/IncarnaMind/blob/87d4c547d34667d89c30f5ba57480a3b51ec199f/src/main/engineEnvironment.ts>,
+  <https://github.com/0c-biggo/0c-ime/blob/8914ded90262d5b50a1d62d226fd9a8a9836c543/internal/neural/worker.go#L305-L313>,
+  <https://github.com/duartebarbosadev/PhotoSort/blob/c71d60780bb6b9c7da13ee9663e64b8201f4fd64/src/main.rs#L18-L25>,
+  <https://github.com/run-llama/liteparse/blob/820d7ded1c59168d88a3f1a8376ebae90e39012e/crates/liteparse/src/ocr/ocria/mod.rs#L216-L224>.
+  The CI check follows kesha (network namespace, `sandbox-exec`, a probe)
+  <https://github.com/drakulavich/kesha-voice-kit/blob/6fea01843afa3caa56c52d82c6a9df174b94583a/.github/scripts/offline.sh>
+  and takes the control run and "fail if the library never loaded" from
+  Natron
+  <https://github.com/charlesangus/Natron/blob/244ea505aa1f0c69f5ffae6daf6fc9ddfb284555/tools/ci/local/check-no-network.sh>,
+  which uses a preload shim where kesha uses a namespace.
+- Not verified: why the Microsoft repository is gone; whether Windows'
+  diagnostic service forwards the ETW events when they are emitted; Linux
+  and Windows x64 with the switches (the CI checks measure both); the
   licence of egui's default fonts (avoided by not enabling them).
 - Relates to ADR-0001, ADR-0006, ADR-0008, ADR-0009.

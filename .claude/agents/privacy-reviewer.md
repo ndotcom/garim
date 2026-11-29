@@ -30,9 +30,11 @@ Check, in this order, and cite file:line for each finding:
    must fit a row of ADR-0010's table and carry only what that row allows;
    a pixel on the session bus, or a display or bus address that is not a
    local Unix socket, is a blocker.
-   ONNX Runtime is initialised in one function with telemetry off
-   (ADR-0007); a second call site or a missing `with_telemetry(false)` is
-   a blocker.
+   ONNX Runtime is initialised in one function, which refuses unless
+   `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` are both `1`, with
+   `with_telemetry(false)` (ADR-0007); a second call site in Rust, a
+   weakened refusal, a missing `with_telemetry(false)` or a removed CI
+   telemetry check or control is a blocker.
 4. Tests: new vision/render code must have a "model returns nothing" test
    (expects the cover policy) and a "model errors/times out" test (expects
    the neutral frame).

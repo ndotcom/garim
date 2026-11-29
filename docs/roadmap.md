@@ -162,8 +162,8 @@ on synthetic frames.
   box, and how strong a blur or mosaic counts), with precedent. This track
   owns `BUDGETS.md`; other tracks report their numbers to it. Required
   test: `unknown_person_signal_never_reaches_no_person`.
-- **A2 `garim-vision`**: the detector through `ort` with the `tract`
-  fallback, box decoding and NMS, the tracker with a time-based lost-track
+- **A2 `garim-vision`**: the detector through `ort` (the only runtime,
+  ADR-0007), box decoding and NMS, the tracker with a time-based lost-track
   buffer. Tests here: model returns nothing; model returns an error.
   Timeouts and panics belong to the threads and are tested in phase 2.
 - **A3 `garim-render`**: starts with an ADR on two things, each with
@@ -225,10 +225,14 @@ cover, preview in the app window.
   face ends in `FaceNotFound`, never in `NoPerson`.
 - Each of these inputs has a test that ends in the neutral frame: camera
   unplugged, device switched, resolution changed, model fails to load, the
-  ONNX Runtime library is missing and `tract` fails too, inference times
+  ONNX Runtime cannot be initialised (library missing, or a telemetry
+  switch not set), inference times
   out, inference panics, wake from sleep.
-- With the ONNX Runtime library missing, inference runs on `tract` and the
-  output is neutral until the first processed frame (ADR-0007).
+- The task that first calls `onnx_runtime` from `garim-app` sets
+  `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` as the first action
+  of `main` and carries the test ADR-0007 asks for (the built program run
+  with an emptied environment). It asks the maintainer first: the call
+  needs `unsafe`, which `rust.md` allows only in FFI and driver glue.
 - Core dumps and error reports are switched off at start-up on each
   system, with precedent and a test (ADR-0008).
 - The synthetic sequences (hand over face, profile, leaving, two people,
@@ -436,7 +440,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | Not started. S2 can start; S1 needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
+| 0.7 Spikes | S2 done (#19), see below. S1 (#14) is planned and needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
 
 Found on the way, to be used by later tasks:
 
@@ -462,6 +466,22 @@ Found on the way, to be used by later tasks:
 - **YuNet.** Upstream's README gives hard AP 0.708 in its text and 0.7503
   in its table; ADR-0006's "0.750 to 0.768" takes the upper figure from
   libfacedetection. The model card says so.
+
+- **Spike S2 (#19).** Both YuNet files ran in `ort` and in `tract` on the
+  five platforms and agreed; 2026may was removed (ADR-0006). ONNX Runtime
+  1.31.0 produces telemetry although `ort` switches it off: ETW events on
+  Windows, and on Linux and macOS a client that writes a device id and
+  uploads to Microsoft. Two environment variables switch all of it off, the
+  loader refuses without them, and CI checks every platform with a control
+  run (ADR-0007). The maintainer then removed `tract`: one runtime, and a
+  machine where ONNX Runtime cannot start shows the neutral frame.
+  Building `tract` for Windows on ARM had needed clang, which no longer
+  matters. For A2: any `RuntimeError` means no inference and a neutral
+  output; a panic inside `ort` is caught at the thread boundary;
+  `ort::sys` is not banned by `clippy.toml` and is reached only through
+  `unsafe`. On every ONNX Runtime version bump: the CI telemetry checks
+  must pass and the source is searched again for readers of
+  `ORT_RUNNING_UNIT_TESTS`.
 
 Waiting for the maintainer:
 

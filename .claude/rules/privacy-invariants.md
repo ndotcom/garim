@@ -44,8 +44,11 @@ that weakens one needs an ADR and explicit user approval.
   only in the forms ADR-0010 names, each with what it may carry; a display
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere; do not widen that list.
-- ONNX Runtime's own telemetry is switched off where its one environment
-  is built, and only that function may initialise it (ADR-0007).
+- ONNX Runtime's own telemetry is off: the one function that may
+  initialise it loads the library only when `ORT_DISABLE_TELEMETRY` and
+  `ORT_RUNNING_UNIT_TESTS` are both `1`, and builds its one environment with
+  the API switch off too. CI proves on every platform that nothing is
+  emitted or written (ADR-0007).
 - Never write frames, crops, masks or landmarks to disk, logs, crash dumps or
   test snapshots of real users. Test fixtures are synthetic or CC0/consented
   images listed in `tests/fixtures/SOURCES.md`.
@@ -58,4 +61,6 @@ that weakens one needs an ADR and explicit user approval.
    forms ADR-0010 names, or open files outside the config dir?
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
-5. Is ONNX Runtime still initialised in one place, with telemetry off?
+5. Is ONNX Runtime still initialised in one place, behind the two
+   environment switches and with `with_telemetry(false)`, and do the CI
+   telemetry checks still run with their control?
