@@ -42,6 +42,8 @@ map format. Convert when generating code. Token names follow SEED's
 - **Type**: Pretendard (SIL OFL 1.1), weights 400/500/700, SEED sizes
   22/30, 18/24, 16/22, 14/19, 13/18, 12/16. Korean never breaks inside a
   word (`word-break: keep-all`).
+- **State**: shown as a solid badge on the preview, not in the top bar; the
+  top bar carries the app name.
 - **Components**: top bar, action button (large 52, medium 40, small 36),
   segmented control, colour swatches, list rows with radio / switch /
   chevron, badge, callout, floating notice card, step progress.

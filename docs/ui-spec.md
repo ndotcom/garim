@@ -47,11 +47,12 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No app reads Garim Camera; camera off |
 
-The state line in the main window shows the same sentence, with the app
-name when known ("얼굴 가리는 중 · Zoom"). A second, smaller line appears
-only when it adds something: "얼굴을 찾는 중 · 흐리게 처리 중", "준비 중",
-"카메라를 열 수 없어요". The app name is shown as a badge next to the
-sentence.
+In the main window the state is a badge at the top left of the preview, with
+the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so it
+reads on any video: green for face covered, yellow for setup needed and
+normal camera in use, dark grey for resting and for looking for a face. A
+longer explanation, when one is needed, goes in the strip along the bottom
+of the preview ("얼굴을 못 찾아서 화면을 흐리게 했어요").
 
 There is no Pause, no Off and no manual whole-picture cover. To stop video
 the user uses the meeting app; to show a bare face they select the normal
@@ -62,12 +63,14 @@ camera in the meeting app (explained in Help).
 The window is a narrow portrait: 420×588 logical px at first launch,
 resizable in height only. From top to bottom:
 
-- **Top bar** (52 px): state glyph, state sentence, app badge, and two icon
-  buttons: Settings, Help.
-- **Preview** (16:9, full content width): always the real processed camera
+- **Top bar** (52 px): the app name "가림" and two icon buttons, Settings
+  and Help. It doubles as the title bar (4.3).
+- **Preview** (16:9, full content width), with the state badge at its top
+  left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
   if the user opened the window, and the camera light is on while it runs.
-- **Three controls** under the preview:
+- **Three controls** directly under the preview, on the same surface with no
+  divider between them:
   - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지
   - 마스크 색: six round swatches, with the selected colour's name
   - 배경: 그대로 / 흐림 / 이미지
@@ -90,13 +93,13 @@ image is used at once; after that the last choice is reused.
 
 The window in each state (the controls stay usable in all of them):
 
-| State | Top bar | Preview area |
+| State | Badge on the preview | Preview area |
 | --- | --- | --- |
-| Face covered | solid mask (green), "얼굴 가리는 중", app badge | live processed picture |
-| Resting | hollow mask, "쉬는 중" | live processed picture while the window is open |
-| Setup needed (camera permission) | mask with dot, "설정 필요" | panel: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기 |
-| Normal camera in use | camera, "일반 카메라 사용 중", app badge | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
-| Face not found (blur setting) | solid mask, "얼굴을 찾는 중", app badge | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
+| Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
+| Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
+| Setup needed (camera permission) | yellow, "설정 필요" | panel: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기 |
+| Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
+| Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
@@ -153,14 +156,14 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 ### 4.3 One window design on every operating system
 
 There is no separate title bar. The top bar is the title bar: it carries the
-state, the Settings and Help buttons and the platform's window controls,
+app name, the Settings and Help buttons and the platform's window controls,
 and dragging it moves the window. The window has the same rounded corners
 (12 px) and the same content on macOS, Windows and Linux.
 
 | Platform | Top bar, left to right | Closing the window |
 | --- | --- | --- |
-| macOS | the three system window buttons, state, app badge, Settings, Help | Hides the window; Garim stays in the menu bar |
-| Windows, Linux | state, app badge, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
+| macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
+| Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
 
 - macOS: the system draws its three buttons inside the top bar (transparent
   title bar, full-size content); Garim does not draw its own.
