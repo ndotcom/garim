@@ -1,0 +1,6 @@
+# Stable channel so agents and CI agree on one compiler. ruff/wgpu pin an
+# exact version (e.g. "1.100.0") instead; switch to that once the workspace
+# has a release cadence, and bump it deliberately in its own PR.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy", "rust-analyzer"]

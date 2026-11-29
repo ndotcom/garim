@@ -1,0 +1,101 @@
+# Garim (가림) — project instructions for Claude Code
+
+Garim is a free, GPL-3.0-or-later privacy webcam filter for Windows, macOS and
+Linux. It detects the user's face, covers it (3D-shaded solid mask or blur),
+optionally replaces the background, and publishes the result as a virtual
+camera that Zoom/Meet/Teams/browsers can select. It sits in the tray, wakes
+only while some app reads the virtual camera, and sleeps afterwards.
+
+> 대화는 한국어로 해도 됩니다. 코드, 주석, 커밋 메시지, 문서(ADR 포함)는 영어로 씁니다.
+
+## Non-negotiable invariants (privacy by design)
+
+1. **Fail closed.** Never emit a frame in which the face may be uncovered.
+   If detection, tracking or inference fails or times out, keep the last
+   mask pose, enlarge the covered region, or output a fully blurred/blank
+   frame. "Lost face -> show face" is a bug, never a fallback.
+2. **No face recognition, ever.** We detect *where* a face is; we never
+   compute, store, compare or transmit identity embeddings or biometric
+   templates. Do not add such features, dependencies or "nice to have" APIs.
+3. **No network except the opt-in update check.** Frames, crops, landmarks,
+   and logs never leave the machine. Only the updater crate may open sockets,
+   it is off until the user enables it, and release metadata is
+   signature-verified (minisign) before use. Telemetry does not exist.
+4. **Nothing persists images.** No frame, crop or landmark is written to disk
+   outside explicit, user-triggered debug exports. Never log pixel data.
+5. **License hygiene.** Every bundled model has a license we may redistribute
+   under GPL-3.0-or-later: Apache-2.0 MediaPipe assets (with NOTICE), MIT
+   YuNet, and GPL-3.0 RVM (bundled, auto-selected only when a GPU execution
+   provider is available). Non-commercial or unlicensed weights
+   (InsightFace/SCRFD, CrowdHuman-trained heads, RMBG-2.0, MatAnyone, the
+   Google Meet segmentation model) and Ultralytics AGPL models are never
+   bundled. Code copied from OBS/obs-backgroundremoval/etc. keeps its
+   copyright header and is listed in `THIRD_PARTY.md`.
+
+Rules 1–4 are reviewed by the `privacy-reviewer` subagent; rule 5 by
+`license-auditor` and `/license-check`. See `.claude/rules/` for details.
+
+How to work (order of work, design, testing strategy, performance method,
+self-review checklist) is in `.claude/rules/engineering.md`; run `/check`
+before saying a change is done.
+
+## Repository layout (planned; adjust as crates land)
+
+- `crates/garim-core`   frame pipeline, state machine, fail-closed policy
+- `crates/garim-vision` detection (YuNet), landmarks (MediaPipe Face
+  Landmarker), tracking (ByteTrack-style lost-track buffer), segmentation
+- `crates/garim-render` mask mesh (canonical face model UVs), shading, blur
+- `crates/garim-vcam`   host side of the virtual camera: IPC + wake/sleep
+- `crates/garim-app`    tray/egui UI, settings, updater (only networked crate)
+- `platform/macos/`     Swift CMIO Camera Extension (system extension)
+- `platform/windows/`   C++ DirectShow source filter (x86 + x64 DLLs)
+- `platform/linux/`     v4l2loopback / PipeWire helpers (Rust)
+- `models/`             bundled weights, each in `models/<name>/` with
+  `LICENSE`, `NOTICE` (if any) and `MODEL_CARD.md`; `models/MANIFEST.toml`
+- `docs/adr/`           Architecture Decision Records (MADR); use `/adr`
+- `reports/`, `research_notes/`  the research that drove these decisions;
+  read `reports/*.md` before changing architecture or model choices
+
+## Build, test, lint (placeholders until the workspace exists)
+
+```sh
+cargo build --workspace                       # debug build
+cargo lint                                    # alias: clippy, all targets, -D warnings
+cargo fmt --all                               # rustfmt (hook also formats on edit)
+cargo nextest run --workspace --all-features  # tests (fallback: cargo test)
+cargo nextest run -p garim-core -E 'test(mask)' # one crate / filter
+cargo deny check                              # licenses, advisories, bans
+cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html  # license bundle
+cargo bench -p garim-vision                   # criterion; use /bench
+```
+
+Platform drivers are built separately and only on their OS:
+`platform/macos` with `xcodebuild` (needs Developer ID; see rules),
+`platform/windows` with CMake + MSVC. Do not try to build them on Linux.
+
+## Working conventions
+
+- Edition 2024, stable toolchain (`rust-toolchain.toml`). No nightly features.
+- `cargo lint` must pass with zero warnings; prefer `#[expect(lint, reason)]`
+  over `#[allow]`. No `unwrap()`/`expect()` outside tests; errors are
+  `thiserror` enums in libraries, `anyhow` at binary boundaries.
+- Hot path (`garim-core`, `garim-vision`, `garim-render`) is allocation-free
+  per frame: reuse buffers, no `clone()` of frames, measure with criterion
+  before and after. Target: 720p30 on a 2018-class laptop CPU.
+- Inference: `ort` with `load-dynamic` and EP fallback to CPU; `tract` is the
+  pure-Rust fallback. Never hard-require a GPU.
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment.
+- Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
+- Tests: unit tests next to code; integration tests in `crates/*/tests/`;
+  golden-image tests under `crates/garim-render/tests/snapshots/`.
+- Commits: Conventional Commits (`feat(vision): ...`, `fix(vcam-win): ...`).
+  Do not commit or push unless asked; never `--no-verify`, never force-push.
+- Architectural changes (new crate, new model, new IPC, new dependency with a
+  non-trivial license) need an ADR first: run `/adr`.
+- Prefer small diffs; do not refactor unrelated code; no drive-by renames.
+- Write comments for a reader at HEAD who has not seen this conversation.
+
+## When you are unsure
+
+Ask before: adding a dependency, downloading a model, touching `LICENSE`,
+`deny.toml` or anything under `models/`, or changing driver IPC formats.

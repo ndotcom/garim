@@ -1,0 +1,13 @@
+# Workspace-local cargo config. Agents and humans run the same short aliases.
+[alias]
+lint = "clippy --workspace --all-targets --all-features -- -D warnings"
+lint-fix = "clippy --workspace --all-targets --all-features --fix --allow-dirty --allow-staged"
+t = "nextest run --workspace --all-features"
+ci = ["check", "--workspace", "--all-targets", "--all-features", "--message-format=short"]
+
+# Faster local builds (optional). Uncomment per machine, do not force on CI:
+# [build]
+# rustc-wrapper = "sccache"            # cargo install sccache
+# [target.x86_64-unknown-linux-gnu]
+# linker = "clang"
+# rustflags = ["-C", "link-arg=-fuse-ld=mold"]

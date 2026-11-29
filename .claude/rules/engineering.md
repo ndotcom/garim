@@ -1,0 +1,116 @@
+# Engineering rules (always loaded)
+
+How work is done in this repo. Privacy rules are in `privacy-invariants.md`;
+language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
+
+## Order of work
+
+1. **Read before writing.** Open the module you are changing and its tests,
+   and the matching report section (`reports/*.md`) when the change touches
+   a model, driver or policy decision. Do not re-derive what is written there.
+2. **Plan when the change spans more than one crate** or touches the
+   fail-closed state machine, IPC, or a model: write the plan (files, order,
+   tests) in the response first, then implement. Small, local changes skip
+   this.
+3. **Test first for behaviour.** For a bug: write the failing test that
+   reproduces it, see it fail, then fix. For a feature: write the narrowest
+   test that pins the contract, then implement until it passes. Vision/render
+   features additionally need the two mandatory failure-mode tests from
+   `privacy-invariants.md`.
+4. **Implement the smallest change that passes**, then remove what the test
+   did not need. No speculative traits, generics, feature flags or config
+   knobs for a single caller. Three similar lines beat a premature
+   abstraction; extract when the third real caller appears.
+5. **Verify before you say it is done.** Run `/check` (fmt, lint, narrowest
+   tests, then the crate's tests). "Should work" is not a status; paste the
+   command and its result. If something could not be run (no camera, no
+   GPU, wrong OS), say so explicitly.
+6. **Self-review the diff** with the checklist at the bottom before handing
+   off. Read it as a reviewer who has not seen the conversation.
+
+## Design
+
+- One crate, one job (see layout in CLAUDE.md). Dependencies point inward:
+  `garim-app` -> `garim-vcam`/`garim-render`/`garim-vision` -> `garim-core`.
+  `garim-core` depends on no platform or ML crate.
+- Platform differences live behind traits in `garim-vcam`
+  (`VirtualCamera`, `CameraUsageMonitor`); the rest of the code never sees
+  `cfg(target_os)`.
+- Frame data flows through explicit types (`Frame`, `Mask`, `FacePose`,
+  `CoverRegion`), never through tuples or `Vec<f32>` with implied layout.
+  Pixel formats and strides are fields, not conventions.
+- Time comes in as a parameter (`Instant`/`Duration`), never read inside
+  policy code, so the state machine is testable without sleeping.
+- Errors carry what the caller needs to decide (which stage, recoverable or
+  not). The hot path never panics; a panic in inference is caught at the
+  thread boundary and becomes a `Degraded` transition.
+- Names say what, not how: `cover_region_for(track)` not
+  `compute_bbox_v2`. No abbreviations beyond `fps`, `roi`, `bgr`, `uv`.
+- Functions fit on a screen (~40 lines). If a function needs a comment to
+  separate its parts, split it.
+- Public surface is minimal: `pub(crate)` by default, `pub` only for the
+  crate's declared API, every `pub` item documented with its contract and
+  failure modes.
+
+## Testing strategy
+
+- Unit tests for pure logic (state machine transitions, geometry, colour
+  math, IPC encoding). Use `proptest` for geometry/colour invariants
+  (e.g. cover region always contains the detection box; Procrustes
+  round-trips a known pose within tolerance).
+- Golden tests (`insta`) for rendered output with a numeric tolerance, on
+  synthetic fixtures only (`tests/fixtures/SOURCES.md`).
+- Integration tests feed recorded synthetic frame sequences through the
+  whole pipeline and assert coverage on every output frame.
+- IPC and file parsers (driver ring header, update manifest,
+  `MANIFEST.toml`) get `cargo fuzz` targets; they read data from other
+  processes or the network.
+- Benchmarks (`criterion`) for every hot-path function with a budget in
+  `crates/garim-core/benches/BUDGETS.md`; a change that regresses a budget
+  does not merge without a decision.
+- Tests are deterministic: no sleeps, no real camera, no network, no clock.
+  Flaky tests are fixed or deleted the same day, never retried into green.
+
+## Performance method
+
+- Measure first (`/bench`), change second, measure again. No optimisation
+  without a before/after number in the PR.
+- Prefer algorithmic wins (lower inference resolution, frame skipping with
+  mask reuse, motion gating) over micro-optimisation; SIMD and `unsafe` only
+  after a profile (`cargo flamegraph`) names the hot spot.
+- Allocation in the per-frame path is a bug: reuse buffers passed in as
+  `&mut`. Check with `cargo nextest run` under `RUSTFLAGS=-Zsanitizer` is
+  not available on stable, so use the allocation-counting test harness in
+  `garim-core/tests/alloc.rs` once it exists.
+
+## Debugging
+
+- Reproduce with a test or a recorded fixture before changing code.
+- Add `tracing` spans/events at stage boundaries (capture, detect, track,
+  segment, pose, render, output) with timings; never log pixels or
+  landmarks. Debug exports are explicit, user-triggered and off by default.
+- When a fix is "try this", stop and find the cause; a guess that passes is
+  not a fix.
+
+## Documentation and comments
+
+- Module-level doc comment states the module's job and invariants.
+- Comments explain *why* (a constraint, a trade-off, a link to the report or
+  ADR), not *what* the code does. No change-history narration
+  ("previously", "now we").
+- TODOs carry an issue link or an ADR number; bare `TODO` does not merge.
+- User-visible strings go through `fluent` (`i18n/`); no hard-coded Korean
+  or English in code.
+
+## Self-review checklist
+
+1. Does every new error path degrade (`Degraded`/`Blackout`) rather than
+   pass a raw frame? Point to the transition.
+2. Does the diff do only what was asked? Remove drive-by changes.
+3. Are the tests the narrowest that prove the behaviour, and do they fail
+   without the change?
+4. Any new `pub`, dependency, model or IPC change? Then an ADR exists or is
+   proposed.
+5. Any `unwrap`, `clone` of a frame, allocation in the hot path, or
+   `cfg(target_os)` outside `garim-vcam`?
+6. Would a reader at HEAD understand this without the conversation?

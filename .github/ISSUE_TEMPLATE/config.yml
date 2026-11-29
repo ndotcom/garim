@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security or privacy report
+    url: https://github.com/ndotcom/garim/security/advisories/new
+    about: Report a way to bypass the covering privately, not in a public issue.

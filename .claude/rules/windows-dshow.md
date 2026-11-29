@@ -1,0 +1,28 @@
+---
+paths:
+  - "platform/windows/**"
+  - "**/*.cpp"
+  - "**/*.hpp"
+  - "**/*.h"
+---
+
+# Windows: DirectShow source filter (C++)
+
+- Deliver both x86 and x64 DLLs; consumers load the DLL matching their own
+  bitness. Registration (`regsvr32`, HKLM COM keys) is done by the installer
+  with admin rights, never by the agent.
+- Frames cross from the Rust host to the filter through a shared-memory ring
+  with a header (format, stride, frame counter, timestamp) plus a named
+  event; the filter's `Run/Pause/Stop` state is reported back to the host via
+  a named event so the pipeline can wake and sleep. Keep the IPC struct
+  layout in one header shared with `garim-vcam` (via `bindgen`/`cbindgen`),
+  versioned, and changed only with an ADR.
+- Design references: OBS `win-dshow` virtualcam module (GPL-2.0-or-later),
+  `tshino/softcam` and `schellingb/UnityCapture` (MIT). Keep copyright
+  headers on copied code; list in `THIRD_PARTY.md`.
+- Fail closed: when no fresh frame arrives within the timeout, the filter
+  outputs a placeholder frame, never the last real frame indefinitely.
+- C++17, `/W4 /WX`, no exceptions across the COM boundary, RAII for all
+  handles. `clang-format` with the repo `.clang-format`.
+- Build with CMake + MSVC on Windows only; a Media Foundation virtual camera
+  (Windows 11) is a planned second backend, not a replacement.

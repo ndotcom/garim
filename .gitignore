@@ -1,0 +1,32 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is committed (this is an application).
+
+# Claude Code personal files
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Benchmark / test output
+/criterion/
+junit.xml
+*.pending-snap
+
+# Platform build output
+/platform/macos/build/
+/platform/macos/DerivedData/
+/platform/windows/build*/
+xcuserdata/
+*.xcuserstate
+
+# Downloaded (not bundled) model weights and caches
+/models/cache/
+/models/optional/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json

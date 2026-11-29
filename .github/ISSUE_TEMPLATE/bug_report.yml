@@ -1,0 +1,30 @@
+name: Bug report
+description: Something is broken, or (worse) the face was visible.
+labels: [bug]
+body:
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Did the face become visible when it should have been covered?
+      options: ["No", "Yes (privacy regression — we treat this as P0)"]
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Garim version and OS
+      placeholder: "0.3.1, macOS 15.2 (M2) / Windows 11 24H2 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Which app was reading the virtual camera, lighting, distance, head pose. Do not attach images of real people.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log excerpt
+      description: From Settings > Diagnostics > Copy log. Logs never contain frames.

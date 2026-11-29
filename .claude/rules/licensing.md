@@ -1,0 +1,52 @@
+---
+paths:
+  - "models/**"
+  - "deny.toml"
+  - "about.toml"
+  - "THIRD_PARTY.md"
+  - "**/Cargo.toml"
+  - "**/LICENSE*"
+  - "**/NOTICE*"
+---
+
+# Licensing rules
+
+Garim is GPL-3.0-or-later (see `docs/adr/0001-license-gpl3.md`). That choice
+lets us reuse GPL-2.0-or-later and GPL-3.0 code (OBS virtual camera,
+obs-backgroundremoval) but it does **not** make non-free weights usable.
+
+## Code dependencies
+- Allowed via `deny.toml`: permissive (MIT, Apache-2.0, BSD, ISC, Zlib,
+  MPL-2.0, Unicode, CC0, 0BSD, BSL-1.0), LGPL, GPL-2.0-**or-later**,
+  GPL-3.0-only/or-later. Not allowed: GPL-2.0-**only** (incompatible with
+  GPLv3), AGPL (would add network terms), SSPL, BUSL, non-commercial, no
+  license. If `cargo deny check licenses` fails, stop and ask; never add an
+  `exceptions` entry on your own.
+- Copied source (OBS, softcam, cameraextension, crystal-mask algorithm port)
+  keeps its copyright/license header and gets a row in `THIRD_PARTY.md`:
+  origin URL, commit, license, what was taken.
+
+## Model weights (`models/`)
+- Bundled set today: MediaPipe assets (BlazeFace, Face Landmarker,
+  BlazePose, Selfie Segmenter, canonical face model) under Apache-2.0 with
+  NOTICE, YuNet (MIT model / Apache-2.0 zoo), and RVM (GPL-3.0 code and
+  weights; selected at runtime only when a GPU execution provider exists,
+  CPU uses Selfie Segmenter). Each lives in `models/<name>/` with `LICENSE`,
+  `NOTICE` (if upstream has one), `MODEL_CARD.md` and a SHA-256 in
+  `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
+  GPL-3.0-or-later; the optional "MediaPipe-only" build omits YuNet and RVM
+  for distributors sensitive to the WIDER FACE dataset question.
+- Never bundle: InsightFace/SCRFD weights (non-commercial), Ultralytics YOLO
+  (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
+  as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),
+  RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), the Google Meet
+  segmentation model (no redistribution licence), DECA/FLAME (non-commercial),
+  anything with no license file.
+- Do not download weights or edit `models/` in a session; propose the change
+  and run `/license-check` so a human adds the files.
+
+## Distribution artifacts
+- Every release archive includes `LICENSE`, `THIRD_PARTY.md`, the generated
+  `THIRD_PARTY_LICENSES.html` (cargo-about) and each model's LICENSE/NOTICE.
+- Source for the exact release tag must be available (GPL §6): tags are
+  pushed before binaries are published.

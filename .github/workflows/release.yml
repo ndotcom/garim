@@ -1,0 +1,89 @@
+# Release skeleton: tag v* -> build per OS -> attach archives + checksums to a
+# GitHub Release. Everything marked TODO is intentionally unfinished.
+#
+# Why not cargo-dist: it targets CLI tarballs/installers and does not produce
+# a signed macOS .app with an embedded system extension; see
+# docs/adr/0003-direct-distribution.md and reports/*.md §6. Revisit if that changes.
+#
+# Secrets this workflow will eventually need (names are placeholders, decide
+# and document them in docs/release.md before adding them):
+#   - macOS Developer ID certificate + password, notarization API key
+#     (used by rcodesign on Linux or codesign/notarytool on macOS)
+#   - Windows Authenticode certificate or Azure Trusted Signing credentials
+#   - minisign secret key for update-metadata signatures
+# No secret is referenced below yet.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest,   target: aarch64-apple-darwin }
+          - { os: macos-latest,   target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p garim-app
+      - name: Third-party license bundle (GPL compliance)
+        run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html
+      # TODO(macos): build platform/macos extension, assemble Garim.app, sign + notarize, dmg
+      # TODO(windows): build x86 + x64 DirectShow DLLs, sign, build installer (NSIS/MSI)
+      # TODO(linux): AppImage/deb; document v4l2loopback dependency
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          name="garim-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          bin=target/${{ matrix.target }}/release/garim-app
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html dist/
+          cp -r models dist/models
+          cp "$bin" dist/
+          (cd dist && tar czf "../$name.tar.gz" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: "*.tar.gz"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: (cd artifacts && sha256sum * > SHA256SUMS)
+      # TODO(update): minisign SHA256SUMS and the update manifest once the
+      # updater format is decided (ADR pending).
+      - name: GitHub Release (draft)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: artifacts/*

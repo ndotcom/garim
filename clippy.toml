@@ -1,0 +1,22 @@
+# Clippy lint configuration (lint *levels* live in [workspace.lints] in Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+avoid-breaking-exported-api = false
+
+# Privacy invariant 3 ("no network except the opt-in updater") made partly
+# deterministic: the updater module in garim-app opts out with
+# #[expect(clippy::disallowed_types, reason = "updater is the only networked module")].
+disallowed-types = [
+  { path = "std::net::TcpStream",  reason = "network only in garim-app::updater (see .claude/rules/privacy-invariants.md)" },
+  { path = "std::net::TcpListener", reason = "network only in garim-app::updater" },
+  { path = "std::net::UdpSocket",  reason = "network only in garim-app::updater" },
+]
+
+disallowed-macros = [
+  { path = "std::dbg", reason = "use tracing; never print pixel data" },
+]
+
+disallowed-methods = [
+  { path = "std::process::exit", reason = "return an error to main so cleanup (camera release, driver sleep) runs" },
+]

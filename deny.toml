@@ -1,0 +1,82 @@
+# cargo-deny policy for a GPL-3.0-or-later application that redistributes
+# binaries. Schema: https://embarkstudios.github.io/cargo-deny/checks/cfg.html
+# Run: cargo deny check            (CI: EmbarkStudios/cargo-deny-action@v2)
+
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  # { id = "RUSTSEC-YYYY-NNNN", reason = "why it does not apply; link issue; remove when ..." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+# Everything a GPL-3.0-or-later binary may link and redistribute.
+# Deliberately absent: GPL-2.0-only (incompatible with GPLv3), AGPL-3.0
+# (adds network-service terms), SSPL, BUSL, CC-BY-NC, "no license".
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "OFL-1.1",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "Zlib",
+  "LGPL-2.1-or-later",
+  "LGPL-3.0-only",
+  "LGPL-3.0-or-later",
+  "GPL-2.0-or-later",
+  "GPL-3.0-only",
+  "GPL-3.0-or-later",
+]
+exceptions = [
+  # Per-crate carve-outs only, with a reason, and only after /license-check:
+  # { crate = "ring", allow = ["OpenSSL"], reason = "ISC-style terms, widely accepted" },
+]
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+deny = [
+  { crate = "openssl",     reason = "prefer rustls; avoids system OpenSSL and its license text" },
+  { crate = "openssl-sys", reason = "prefer rustls" },
+  { crate = "native-tls",  reason = "prefer rustls" },
+]
+skip = []
+skip-tree = [
+  { crate = "windows-sys", reason = "the windows-* family routinely has duplicate versions" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

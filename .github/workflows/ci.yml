@@ -1,0 +1,102 @@
+# Rust CI: fmt, clippy -D warnings, nextest, cargo-deny.
+# Platform drivers (Swift CMIO extension, C++ DirectShow filter) get their own
+# jobs once the targets exist; see the TODO jobs at the bottom.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    if: ${{ hashFiles('Cargo.toml') != '' }}
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    if: ${{ hashFiles('Cargo.toml') != '' }}
+    name: clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  test:
+    if: ${{ hashFiles('Cargo.toml') != '' }}
+    name: nextest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace --all-features --profile ci
+      - run: cargo test --workspace --doc
+
+  deny:
+    if: ${{ hashFiles('Cargo.toml') != '' }}
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
+  model-licenses:
+    name: model asset licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
+
+  # TODO(platform): enable when platform/macos has an Xcode project.
+  # macos-extension:
+  #   runs-on: macos-latest
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #     - run: xcodebuild -project platform/macos/Garim.xcodeproj -scheme GarimCameraExtension CODE_SIGNING_ALLOWED=NO build
+  #
+  # TODO(platform): enable when platform/windows has a CMake project.
+  # windows-dshow:
+  #   runs-on: windows-latest
+  #   steps:
+  #     - uses: actions/checkout@v6
+  #     - run: cmake -S platform/windows -B build -A x64 && cmake --build build --config Release
+  #     - run: cmake -S platform/windows -B build32 -A Win32 && cmake --build build32 --config Release

@@ -1,0 +1,23 @@
+# Inventory of bundled model assets. check-model-licenses.sh verifies every
+# entry; CI fails if a model directory lacks LICENSE/MODEL_CARD.md or a hash.
+# Weights that may NOT be bundled (InsightFace/SCRFD, Ultralytics AGPL,
+# CrowdHuman heads, RMBG-2.0, MatAnyone, Google Meet model) are listed in
+# .claude/rules/licensing.md. GPL-3.0 weights such as RVM may be bundled
+# (the app is GPL-3.0-or-later); large optional downloads go under
+# models/optional/.
+
+# [[model]]
+# name     = "yunet"
+# purpose  = "primary face detector"
+# license  = "MIT"
+# source   = "https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet"
+# file     = "face_detection_yunet_2023mar.onnx"
+# sha256   = "<fill in>"
+
+# [[model]]
+# name     = "mediapipe-face-landmarker"
+# purpose  = "478-point landmarks + presence score (tracking persistence, mask mesh)"
+# license  = "Apache-2.0"
+# source   = "https://developers.google.com/mediapipe/solutions/vision/face_landmarker"
+# file     = "face_landmarker.task"
+# sha256   = "<fill in>"

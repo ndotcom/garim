@@ -1,0 +1,32 @@
+---
+paths:
+  - "**/*.rs"
+  - "**/Cargo.toml"
+---
+
+# Rust conventions
+
+- Edition 2024, stable toolchain, no nightly features, no `build.rs` network.
+- Every `.rs` file begins with `// SPDX-License-Identifier: GPL-3.0-or-later`.
+- Errors: `thiserror` enums in library crates; `anyhow::Result` with
+  `.context()` only in binaries. `unwrap()`/`expect()` are for tests. Use
+  `#[expect(clippy::..., reason = "...")]` instead of `#[allow]`.
+- Hot path (`garim-core`, `garim-vision`, `garim-render`): no per-frame
+  allocation, no `clone()` of frame buffers, no locks held across inference.
+  Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
+- Concurrency: one capture thread, one inference thread, one output thread,
+  connected by bounded channels; drop frames rather than queue them.
+- `unsafe` only in FFI/driver glue (`garim-vcam`, platform crates) with a
+  `// SAFETY:` comment naming the invariant.
+- Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
+  semver, no git dependencies. Check the license with `cargo deny check
+  licenses` before adding; prefer rustls over openssl.
+- Platform gating with `#[cfg(target_os = "...")]` modules, never runtime
+  string checks. Keep platform code behind a trait in `garim-vcam`.
+- Tests: unit tests in the module; integration tests in `tests/`; use
+  `insta` for structured snapshots and image-diff tests with a tolerance.
+  Run the narrowest test first (`cargo nextest run -p <crate> -E 'test(x)'`).
+- Doc comments on every `pub` item state the contract and failure modes;
+  comments explain *why*, not *what*, and never narrate change history.
+- Validate with `cargo lint` (clippy -D warnings, all targets) and
+  `cargo fmt --all` before handing off.
