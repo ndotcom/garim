@@ -167,8 +167,8 @@ jobs:
             # The lines hold event headers and ONNX Runtime's log text from a
             # synthetic run; this job has no camera and no frame data.
             $lines = @(Get-Content -Path $csv)
-            Write-Output "$($p.Session): $etl is $((Get-Item $etl).Length) bytes; $csv has $($lines.Count) lines; first 5:"
-            $lines | Select-Object -First 5 | ForEach-Object { Write-Output "  $_" }
+            Write-Output "$($p.Session): $etl is $((Get-Item $etl).Length) bytes; $csv has $($lines.Count) lines; first 20:"
+            $lines | Select-Object -First 20 | ForEach-Object { Write-Output "  $_" }
             # Every data row counts, under whatever event name tracerpt gives
             # it, except the header line and the trace's own EventTrace rows.
             $rows = @($lines | Select-Object -Skip 1 | Where-Object {
@@ -176,6 +176,20 @@ jobs:
             })
             $counts[$p.Session] = $rows.Count
             Write-Output "$($p.Session): $($rows.Count) event rows for $($p.Name) {$($p.Guid)}"
+            if ($p.Session -eq 'garim-ort-telemetry') {
+              # Per event name: how many rows and from which processes. The
+              # fixed columns, PID among them, come before the event's own
+              # fields, so a plain split finds the PID column.
+              $header = @($lines[0].Split(',') | ForEach-Object { $_.Trim().Trim('"') })
+              $pidColumn = [array]::IndexOf($header, 'PID')
+              if ($pidColumn -lt 0) { Write-Output '  no PID column in the CSV header' }
+              $rows | Group-Object { $_.Split(',')[0].Trim().Trim('"') } | ForEach-Object {
+                $pids = if ($pidColumn -ge 0) {
+                  @($_.Group | ForEach-Object { $_.Split(',')[$pidColumn].Trim() } | Sort-Object -Unique) -join ', '
+                } else { 'n/a' }
+                Write-Output "  $($_.Name): $($_.Count) rows, PIDs $pids"
+              }
+            }
           }
           if ($counts['garim-ort-telemetry'] -gt 0) { throw 'ONNX Runtime emitted telemetry events' }
           if ($counts['garim-ort-logging'] -eq 0) { throw 'the logging control captured no event, so the trace proves nothing' }

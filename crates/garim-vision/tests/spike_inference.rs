@@ -195,6 +195,10 @@ fn a_later_call_returns_the_same_runtime() {
     assert!(std::ptr::eq(first, later));
 }
 
+/// Pins that concurrent first calls all succeed and share one runtime; it
+/// cannot detect a missing `INITIALISING` lock, because `ort`'s own
+/// one-environment check is not atomic and the difference is not observable
+/// from outside.
 #[test]
 fn concurrent_first_calls_share_one_runtime() {
     let library = library_path();
