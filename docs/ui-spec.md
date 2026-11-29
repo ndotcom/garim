@@ -25,7 +25,7 @@ behaviour are in section 10 and need ADRs.
 
 ## 2. Surfaces (complete list)
 
-1. **Main window**: state line, preview, three controls.
+1. **Main window**: top bar, preview with the state badge, three controls.
 2. **Tray icon and native menu**.
 3. **Notice card**: a meeting app is using the normal camera.
 4. **Settings**: one screen, with **About** (the maker's note) behind
@@ -322,7 +322,7 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 
 ## 11. Build order
 
-1. Main window: preview, three controls, state line.
+1. Main window: top bar, preview with the state badge, three controls.
 2. Setup line with just-in-time help; native tray menu; notice card.
 3. Settings; face-not-found setting; backgrounds.
 4. i18n, accessibility pass, Help pages.
