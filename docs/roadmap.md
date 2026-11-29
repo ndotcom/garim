@@ -127,7 +127,12 @@ Tasks on the same line run in parallel; lines run in order.
 - **0.7 Spikes.** Thin end-to-end slices carrying a synthetic frame, never
   camera video outside S3. Each is code and goes through the six stages, kept short.
   - S1 macOS: a signed, notarised, approved minimal camera extension whose
-    frame the other participant of a real meeting sees.
+    frame applications show: QuickTime Player or Photo Booth, a
+    `getUserMedia` page in Chrome and in Safari, and the preview of one
+    meeting application, none of which needs signing in. What the other
+    participant of a meeting receives is checked in phase 3, with the real
+    picture (changed by the maintainer on 2026-11-30: that check proves
+    little for a test picture and needs accounts).
   - S2 Inference: `ort` loads each YuNet file and runs one inference on the
     Mac, in both guests and on CI; `tract` does the same. The spike times
     them and keeps one file (ADR-0006), and records an ETW trace of ONNX
@@ -317,7 +322,8 @@ follows it.
 
 ## 4. What the maintainer sees
 
-1. Phase 0: a test picture from Garim Camera in a real meeting on macOS.
+1. Phase 0: a test picture from Garim Camera in applications on macOS
+   (browsers and a meeting application's preview).
 2. Phase 1: the app window with every screen working on fake video; a test
    picture from Garim Camera in both guests.
 3. Phase 2: the maintainer's own camera, face covered, in the preview.
@@ -486,7 +492,7 @@ Found on the way, to be used by later tasks:
 Waiting for the maintainer:
 
 1. **Spike S1 (#14)**: the steps only a person can take (approving the
-   extension, camera permission, signing in to the meeting service).
+   extension, camera permission).
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
