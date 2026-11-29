@@ -435,8 +435,8 @@ has agreed.
 | 0.3 First ADRs | ADR-0006 to ADR-0009, accepted |
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
-| 0.6 Model and runtime | The YuNet weights are merged (#8). The fetch script waits for #7 |
-| 0.7 Spikes | Not started. S2 needs 0.6; S1 needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
+| 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
+| 0.7 Spikes | Not started. S2 can start; S1 needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
 
 Found on the way, to be used by later tasks:
 
