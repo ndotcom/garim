@@ -43,7 +43,12 @@
       "WebFetch(domain:learn.microsoft.com)",
       "WebFetch(domain:github.com)",
       "WebFetch(domain:raw.githubusercontent.com)",
-      "WebFetch(domain:code.claude.com)"
+      "WebFetch(domain:code.claude.com)",
+      "Bash(codesign *)",
+      "Bash(rcodesign *)",
+      "Bash(systemextensionsctl *)",
+      "Bash(xcrun notarytool *)",
+      "Bash(xcrun stapler *)"
     ],
     "ask": [
       "Bash(git push *)",
@@ -55,25 +60,19 @@
       "Bash(sudo *)",
       "Bash(modprobe *)",
       "Bash(regsvr32 *)",
-      "Bash(systemextensionsctl *)",
       "Bash(xcodebuild *)",
-      "Bash(codesign *)",
-      "Bash(rcodesign *)"
+      "Bash(curl *)",
+      "Bash(wget *)"
     ],
     "deny": [
       "Bash(git push --force *)",
       "Bash(git push -f *)",
       "Bash(cargo publish *)",
-      "Bash(curl *)",
-      "Bash(wget *)",
       "Read(./.env)",
       "Read(./.env.*)",
       "Read(./secrets/**)",
       "Read(~/.ssh/**)",
-      "Edit(/LICENSE)",
-      "Edit(/models/**/LICENSE*)",
-      "Edit(/models/**/NOTICE*)",
-      "Edit(/models/MANIFEST.toml)"
+      "Edit(/LICENSE)"
     ]
   },
   "env": {

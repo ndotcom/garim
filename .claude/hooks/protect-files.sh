@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# PreToolUse(Edit|Write) hook: keep license-bearing files and shipped model
-# assets out of casual edits. Mirrors the Edit deny rules in settings.json so
-# Claude gets an explanation instead of a bare permission error.
+# PreToolUse(Edit|Write) hook: keep the project licence out of casual edits.
+# Mirrors the Edit deny rule in settings.json so Claude gets an explanation
+# instead of a bare permission error. Model assets under models/ are added
+# under .claude/rules/licensing.md and are not blocked here.
 set -u
 INPUT=$(cat)
 FILE=$(printf '%s' "$INPUT" | jq -r '.tool_input.file_path // empty' 2>/dev/null) || exit 0
@@ -11,8 +12,8 @@ ROOT="${CLAUDE_PROJECT_DIR:-$PWD}"
 REL="${FILE#"$ROOT"/}"
 
 case "$REL" in
-  LICENSE|COPYING|models/MANIFEST.toml|models/*/LICENSE*|models/*/NOTICE*|models/*.onnx|models/*/*.onnx|models/*/*.tflite|models/*/*.bin)
-    echo "Blocked: '$REL' is a license or model asset. Changing licenses or shipped weights needs an ADR (/adr) and a human; see .claude/rules/licensing.md." >&2
+  LICENSE|COPYING)
+    echo "Blocked: '$REL' is the project licence. Changing it needs an ADR (/adr) and a human; see .claude/rules/licensing.md." >&2
     exit 2 ;;
 esac
 exit 0
