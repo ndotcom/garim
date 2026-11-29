@@ -11,6 +11,11 @@ enum ExitStatus: Int32 {
     case timedOut = 2
     case completesAfterReboot = 3
     case usage = 64
+    /// `--feed`, `--watch-clients`, `--read-counters`: no Garim Camera
+    /// device, or it has no sink stream.
+    case deviceNotFound = 69
+    /// A Core Media I/O call failed; the message names its status.
+    case callFailed = 70
     case notInApplications = 78
 }
 

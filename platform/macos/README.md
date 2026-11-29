@@ -1,19 +1,23 @@
 # Garim Camera for macOS (spike S1)
 
 A minimal Core Media I/O camera extension, "Garim Camera", and the faceless
-container app `Garim.app` that installs it. The extension shows a synthetic
-test picture (a moving bar and the frame index as eight blocks) at 1280x720,
-30 frames per second. It opens no camera and has no camera entitlement.
-Plan: issue #14. Apple Silicon only, macOS 13 or later (ADR-0009).
+container app `Garim.app` that installs it and feeds it. The device has a
+source stream (what applications read, 1280x720 BGRA at 30 frames per second)
+and a sink stream (what a feeder writes into). Each tick the source sends the
+newest frame the sink accepted if it arrived within 333 ms (ten frame
+intervals), else its placeholder: a synthetic test picture (dark grey, a
+moving bar and the frame index as eight blocks). Neither the extension nor
+the app opens a camera, and neither has a camera entitlement. Plan: issue
+#14. Apple Silicon only, macOS 13 or later (ADR-0009).
 
 ## Layout
 
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `Config/Version.cmake` | generates the Xcode project; no `.xcodeproj` is committed |
-| `CameraExtension/` | the system extension: provider, device, stream, `TestPicture` (a static library so XCTest can host it) |
-| `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle |
-| `Tests/` | XCTest for `TestPicture` |
+| `CameraExtension/` | the system extension: provider, device, source and sink streams; the `TestPicture` library (the pictures, the block code, the frame policy, buffer acceptance, delay statistics; a static library so XCTest can host it) |
+| `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
+| `Tests/` | XCTest for the `TestPicture` library |
 | `scripts/` | `build.sh`, `sign.sh`, `notarize.sh` |
 
 The usage description macOS shows for the extension is set in one place,
@@ -71,14 +75,53 @@ systemextensionsctl list
 | 2 | no answer before the timeout |
 | 3 | the request completes after a restart |
 | 64 | bad arguments |
+| 69 | `--feed`, `--watch-clients`, `--read-counters`: no Garim Camera device, or no sink stream |
+| 70 | a Core Media I/O call failed (the message names its status) |
 | 78 | not running from `/Applications` |
+
+## Feed and measure
+
+These modes need the extension installed and approved, not `/Applications`:
+
+```sh
+Garim --feed [--frames N] [--stall-after N] [--wrong-buffer]
+Garim --watch-clients [--seconds N]
+Garim --read-counters
+```
+
+- `--feed` finds the device by its fixed UID, takes the stream whose
+  direction is output as the sink, starts it and enqueues the fed picture
+  at 30 Hz: a dark blue field with the frame number and the wall clock in
+  milliseconds as two 64-block codes. A full queue drops the new frame.
+  `--frames N` stops after N ticks, `--stall-after N` stops enqueueing after
+  N ticks and stays alive, `--wrong-buffer` sends only buffers the extension
+  must drop (640x480 BGRA, 1280x720 `420v`). On exit (also Ctrl-C) it
+  prints ticks, frames sent, frames dropped because the queue was full,
+  failed enqueues and the queue's capacity. It announces each Core Media
+  I/O call before making it.
+- `--watch-clients` prints every change of the client count with the time
+  since the previous change, as the property listener delivers it; a
+  once-a-second poll prints a line only when it saw a change the listener
+  missed. Without `--seconds` it runs until interrupted.
+- `--read-counters` prints the extension's counters as JSON.
+
+The device's custom properties, both read-only strings:
+
+| Property | Value |
+| --- | --- |
+| `4cc_gclc_glob_0000` | clients reading the source stream, in decimal; pushed on every change |
+| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
+
+They carry counts, timings and feeder identities, never frame content. Both
+pictures are synthetic. In this spike any local process may feed the sink.
+
+## Messages
 
 The tool's messages go to stderr and to the unified log (subsystem
 `me.netwalk.garim`). The extension logs under
-`me.netwalk.garim.camera-extension`: stream starts and stops with the client
-count, client connects and disconnects, ignored format and frame-rate
-requests, and failures to get a pixel buffer, draw the picture or make a
-sample buffer (a run of pixel-buffer failures logs its first failure and
-one line when frames resume); never frame content. The tool's messages are
+`me.netwalk.garim.camera-extension`: stream starts and stops, client-count
+changes, client connects and disconnects, sink sessions with the feeder's
+pid, each switch between the fed picture and the placeholder, and ignored
+format and frame-rate requests; never frame content. The tool's messages are
 development messages of a spike tool, not product UI, and are not
 translated; the tool is replaced by the host app of lane B1.

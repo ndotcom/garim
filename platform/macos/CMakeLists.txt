@@ -27,18 +27,23 @@ set(GARIM_EXTENSION_ID me.netwalk.garim.camera-extension)
 # prompt and System Settings). A development string of the spike.
 set(GARIM_SYSEXT_USAGE_DESCRIPTION "Garim Camera shows a test picture.")
 
-# The extension's pure logic (the picture, the client count) is a library of
-# its own so that XCTest can host it: neither a system extension nor this app
-# can be a test host.
+# The extension's pure logic (the pictures, the block code, which picture a
+# tick sends, buffer acceptance, delay statistics) is a library of its own so
+# that XCTest can host it: neither a system extension nor this app can be a
+# test host. The app links it too, for the fed picture and the device UID.
 add_library(TestPicture STATIC
   CameraExtension/TestPicture.swift
-  CameraExtension/StreamClients.swift)
+  CameraExtension/FedPicture.swift
+  CameraExtension/FramePolicy.swift
+  CameraExtension/CameraIdentity.swift)
 
 add_executable(CameraExtension
   CameraExtension/main.swift
   CameraExtension/ProviderSource.swift
   CameraExtension/DeviceSource.swift
-  CameraExtension/StreamSource.swift)
+  CameraExtension/StreamSource.swift
+  CameraExtension/SinkStreamSource.swift
+  CameraExtension/FrameStore.swift)
 target_link_libraries(CameraExtension PRIVATE TestPicture)
 set_target_properties(CameraExtension PROPERTIES
   MACOSX_BUNDLE ON
@@ -50,8 +55,10 @@ set_target_properties(CameraExtension PROPERTIES
 
 add_executable(Garim MACOSX_BUNDLE
   ContainerApp/main.swift
-  ContainerApp/ExtensionRequest.swift)
+  ContainerApp/ExtensionRequest.swift
+  ContainerApp/Feeder.swift)
 add_dependencies(Garim CameraExtension)
+target_link_libraries(Garim PRIVATE TestPicture)
 set_target_properties(Garim PROPERTIES
   MACOSX_BUNDLE_INFO_PLIST ${CMAKE_CURRENT_SOURCE_DIR}/ContainerApp/Info.plist.in
   XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER ${GARIM_APP_ID}
@@ -63,6 +70,7 @@ set_target_properties(Garim PROPERTIES
 find_package(XCTest REQUIRED)
 xctest_add_bundle(PictureTests TestPicture
   Tests/TestPictureTests.swift
-  Tests/StreamClientsTests.swift)
+  Tests/FedPictureTests.swift
+  Tests/FramePolicyTests.swift)
 # Xcode's XCTest is built for macOS 14; the test bundle never ships.
 set_target_properties(PictureTests PROPERTIES XCODE_ATTRIBUTE_MACOSX_DEPLOYMENT_TARGET 14.0)
