@@ -2,8 +2,8 @@
 # model licence checker with its own tests. The nextest jobs first fetch ONNX
 # Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
 # afterwards check that ONNX Runtime produces no telemetry.
-# Platform drivers (Swift CMIO extension, C++ DirectShow filter) get their own
-# jobs once the targets exist; see the TODO jobs at the bottom.
+# Platform drivers get their own jobs: macos-extension for the Swift CMIO
+# extension; the C++ DirectShow filter once it exists (the TODO at the bottom).
 name: CI
 
 on:
@@ -336,13 +336,26 @@ jobs:
       - name: ort_create_env.py tests on Python 3.9
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_ort_create_env.py'
 
-  # TODO(platform): enable when platform/macos has an Xcode project.
-  # macos-extension:
-  #   runs-on: macos-latest
-  #   steps:
-  #     - uses: actions/checkout@v7
-  #     - run: xcodebuild -project platform/macos/Garim.xcodeproj -scheme GarimCameraExtension CODE_SIGNING_ALLOWED=NO build
-  #
+  # Spike S1: the camera extension and its container app, built unsigned
+  # with warnings as errors, the test-picture tests, and swift-format. The
+  # image and Xcode are pinned as OBS pins them (obsproject/obs-studio,
+  # .github/workflows/build-project.yaml: runs-on macos-26, Xcode 26.5).
+  # Signed builds are made on the maintainer's Mac with a newer Xcode, so the
+  # code must build clean on both; this job proves 26.5 only.
+  macos-extension:
+    name: macOS camera extension
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo xcode-select --switch /Applications/Xcode_26.5.app
+      - run: xcodebuild -version
+      - run: platform/macos/scripts/build.sh 1
+      - name: test-picture tests
+        run: >-
+          xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -scheme TestPicture
+          CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+      - run: xcrun swift-format lint --strict --recursive platform/macos
+
   # TODO(platform): enable when platform/windows has a CMake project.
   # windows-dshow:
   #   runs-on: windows-latest

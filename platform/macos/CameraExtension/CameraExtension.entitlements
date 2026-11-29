@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later
+     A template: scripts/sign.sh replaces $(TeamIdentifierPrefix) with the
+     signing team's prefix and adds the App ID and team entitlements. There
+     is no camera entitlement: the extension never opens a camera. -->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.app-sandbox</key>
+    <true/>
+    <key>com.apple.security.application-groups</key>
+    <array>
+        <string>$(TeamIdentifierPrefix)me.netwalk.garim</string>
+    </array>
+</dict>
+</plist>
