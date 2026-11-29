@@ -12,7 +12,8 @@ that weakens one needs an ADR and explicit user approval.
   it by a safety margin for the grace period.
 - `FaceNotFound`: a person is still segmented after the grace period. The
   output follows the user's setting: strong blur of the whole frame
-  (default), solid frame, or show as is.
+  (default), a whole-frame cover (a solid frame, or an image the user chose,
+  with no pixel of the camera picture), or show as is.
   "Show as is" is the only setting under which a bare face is sent, and the
   status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the

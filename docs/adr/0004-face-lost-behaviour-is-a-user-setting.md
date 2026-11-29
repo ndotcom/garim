@@ -51,7 +51,7 @@ Behaviour by situation:
 | --- | --- |
 | Face found | Mask (or the chosen cover) on every detected face |
 | Face briefly lost (turn, hand, partial exit) | Hold the mask at the predicted position and enlarge it for a grace period |
-| Person present, face not found after the grace period | User setting: **strong blur (default)**, solid whole frame, or show as is |
+| Person present, face not found after the grace period | User setting: **strong blur (default)**, a whole-frame cover (solid frame or a chosen image), or show as is |
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame |
 
@@ -108,5 +108,8 @@ including "inference errors or times out" (never the raw frame) and
   and `.claude/rules/privacy-invariants.md`, and the whole-frame last step
   described in `reports/가림 캠 필터 공개코드 조사.md` (sections 1 and 9);
   the report is kept as research history.
+- 2026-11-29: the whole-frame cover may show an image the user chose
+  instead of a solid colour (`docs/ui-spec.md` section 7). It replaces the
+  whole frame like the solid one, so the decision above is unchanged.
 - `docs/ui-spec.md` (v3) and `docs/ui-review/` (reviews written under the
   earlier premise).

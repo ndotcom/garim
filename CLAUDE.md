@@ -14,7 +14,8 @@ only while some app reads the virtual camera, and sleeps afterwards.
    found it is covered. A brief loss (head turn, hand, partial exit) holds
    and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
-   (default), solid frame, or show as is. Nobody in the picture: the scene
+   (default), a whole-frame cover (solid frame or a chosen image), or show
+   as is. Nobody in the picture: the scene
    passes through. Start-up, device changes and errors send a neutral
    frame; an error never falls through to the raw frame. Garim covers faces
    for appearance; it is not an anonymity tool and is never described as

@@ -17,7 +17,7 @@
 
 - Detect the face and cover it with a 3D-shaded solid mask (white, beige, pink, blue, sky blue, black) or a blur, matched to the scene's lighting and colour tone.
 - Remove or replace the background.
-- Keep the cover on when the face is partially hidden, turned away or briefly lost. When the face cannot be found at all, the user chooses what is sent: strong blur (default), a solid frame, or the picture as is.
+- Keep the cover on when the face is partially hidden, turned away or briefly lost. When the face cannot be found at all, the user chooses what is sent: strong blur (default), a solid frame or a chosen image, or the picture as is.
 - Publish the result as a virtual camera that Zoom, Meet, Teams, Webex, Discord and browsers can select, on Windows, macOS and Linux.
 - Wake only while an app reads the virtual camera, and sleep afterwards.
 - Update itself from GitHub Releases, opt-in and signature-verified. No telemetry, no network otherwise, no face recognition.
