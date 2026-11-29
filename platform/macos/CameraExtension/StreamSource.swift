@@ -50,12 +50,10 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     let store = FrameStore()
     private var timer: DispatchSourceTimer?
     private var frameIndex: UInt64 = 0
-    private var clientCount = 0
     private var showingFed = false
     /// True from the first tick that could send nothing until one sends
     /// again, so a run of skipped ticks logs two lines, not one per tick.
     private var skipping = false
-    private var clientsObservation: NSKeyValueObservation?
 
     /// The clock of the staleness rule: a fed frame's arrival and a tick's
     /// `now` both come from here. `CLOCK_MONOTONIC_RAW` keeps counting while
@@ -85,17 +83,6 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             formatDescription: description, maxFrameDuration: Self.frameDuration,
             minFrameDuration: Self.frameDuration, validFrameDurations: nil)
         super.init()
-        // `streamingClients` is the framework's own list, so it stays right
-        // when a reader is killed and no stopStream comes (the idea of
-        // counting it comes from FastBG). The token keeps the observation.
-        clientsObservation = stream.observe(\.streamingClients) { [weak self] _, _ in
-            self?.clientsChanged()
-        }
-    }
-
-    /// The observer may run on any queue; the recount runs on ours.
-    private func clientsChanged() {
-        queue.async { [weak self] in self?.recount() }
     }
 
     private static let bufferAttributes =
@@ -173,50 +160,10 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         queue.async { [weak self] in self?.recount() }
     }
 
-    /// Re-reads the number of clients reading the stream: the timer runs
-    /// while it is above zero, and a change is pushed as the `gclc` property
-    /// on the device (the idea of pushing a custom property on the device
-    /// comes from lensbar). Called on `queue` from the observer, start,
-    /// stop, a client's disconnect and every tick.
-    func recount() {
-        let count = stream.streamingClients.count
-        setTimerRunning(count > 0)
-        if count != clientCount { publishClientCount(count) }
-    }
-
-    private func setTimerRunning(_ running: Bool) {
-        switch (running, timer) {
-        case (true, nil): startTimer()
-        case (false, let timer?):
-            timer.cancel()
-            self.timer = nil
-        default: break
-        }
-    }
-
-    private func publishClientCount(_ count: Int) {
-        logger.notice("clients \(self.clientCount) -> \(count)")
-        clientCount = count
-        let value = String(count)
-        published.withLock { $0.clientCount = value }
-        device?.notifyPropertiesChanged([
-            DeviceSource.clientCountProperty: DeviceSource.readOnly(value)
-        ])
-    }
-
     /// Copies the counters for the `gsta` getter; called on `queue`.
     func publishCounters() {
         let counters = store.counters
         published.withLock { $0.counters = counters }
-    }
-
-    private func startTimer() {
-        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
-        timer.schedule(
-            deadline: .now(), repeating: .nanoseconds(33_333_333), leeway: .nanoseconds(0))
-        timer.setEventHandler { [weak self] in self?.tick() }
-        timer.resume()
-        self.timer = timer
     }
 
     /// One tick: the fed frame if it is fresh, else the placeholder; each

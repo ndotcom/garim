@@ -21,8 +21,7 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
         ))
 
     /// Named as Apple's WWDC22 session 10022 prescribes
-    /// (`4cc_<selector>_<scope>_<element>`). String values: the idea comes
-    /// from lensbar, whose notes say strings work in both directions.
+    /// (`4cc_<selector>_<scope>_<element>`); both values are strings.
     /// `gclc`: the number of clients reading the source stream, in decimal.
     static let clientCountProperty = CMIOExtensionProperty(rawValue: "4cc_gclc_glob_0000")
     /// `gsta`: the measurement counters as JSON (`Counters.json()`).
