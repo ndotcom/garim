@@ -132,8 +132,30 @@
   border-radius: 9999px;
   box-shadow: inset 0 0 0 1px var(--stroke-neutral-weak);
   color: var(--fg-neutral);
+  position: relative;
 }
-.swatch[aria-pressed="true"] { outline: 2px solid var(--stroke-neutral-contrast); outline-offset: 2px; }
+.swatch.on-dark { color: var(--palette-static-white); }
+
+/* The chosen item carries a tick and no ring: in the centre of a colour,
+   as an orange badge on the corner of an emoji or a picture. The white edge
+   keeps the badge readable on any photograph. */
+.picked {
+  position: absolute;
+  right: -3px;
+  top: -3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--bg-brand-solid);
+  color: var(--fg-on-brand-solid);
+  box-shadow: 0 0 0 2px var(--palette-static-white);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.picked .icon { width: 9px; height: 9px; }
+.picked.on-picture { right: 6px; top: 6px; width: 16px; height: 16px; }
+.picked.on-picture .icon { width: 10px; height: 10px; }
 
 /* list */
 .list-header { padding: 16px 16px 8px; font-size: 14px; line-height: 19px; font-weight: 700; }

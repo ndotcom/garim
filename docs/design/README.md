@@ -47,9 +47,12 @@ map format. Convert when generating code. Token names follow SEED's
 - **Components**: top bar, action button (large 52, medium 40, small 36),
   segmented control, colour swatches, list rows with radio / switch /
   chevron, badge, callout, floating notice card, step progress.
+- **Selection mark**: a tick, never a ring. In the centre of a colour
+  swatch; as an orange badge with a white edge on the corner of an emoji
+  tile or a background picture. The ring is for keyboard focus only.
 - **Icons**: SEED monochrome icons (Apache-2.0) for general actions; four
-  own state glyphs (camera, mask with dot, solid mask, hollow mask) shared
-  by the tray and the top bar.
+  own state glyphs (camera, mask with dot, solid mask, hollow mask) used
+  by the tray.
 - **Window**: one design on every platform. No separate title bar; the top
   bar holds the window controls (the system's three buttons on macOS, a
   close button on Windows and Linux) and the window has 12 px corners

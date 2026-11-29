@@ -73,6 +73,7 @@ resizable in height only. From top to bottom:
   divider between them:
   - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지
   - 마스크 색: six round swatches, with the selected colour's name
+    at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
 - Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
@@ -86,6 +87,18 @@ so changing the mode never moves the other controls or resizes the window.
 | 얼굴 전체 | 가림 색: the same six swatches |
 | 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
 | 이모지 | 이모지: six choices, name on the right |
+
+The chosen item is marked with a tick and never with a ring, the same way
+everywhere:
+
+- a colour swatch has the tick in its centre (dark on light colours, white
+  on 블루 and 블랙);
+- an emoji tile and a background picture have an orange tick badge
+  (`bg-brand-solid`, white tick) on the top right corner, with a 2px white
+  edge so the badge stays readable on any photograph.
+
+The ring is kept for keyboard focus only (section 8), so focus and
+selection never look alike.
 
 When 배경 is 이미지, the right end of its label row shows "이미지 바꾸기",
 which opens the background picker (4.4). The first time, the first default
@@ -192,8 +205,9 @@ A screen in the same window, like Settings: back arrow and the title
   "내 사진" tile that opens the system file dialog.
 - Choosing a tile applies it at once and the preview shows it; there is no
   confirm button. The back arrow returns to the main window.
-- The selected tile has a ring and a tick. Tiles have names for screen
-  readers; no captions are drawn.
+- The selected tile has the orange tick badge on its top right corner
+  (section 4) and no ring. Tiles have names for screen readers; no
+  captions are drawn.
 - A user's own image shows a remove button on hover and on keyboard focus.
   Garim keeps a copy of chosen images in its config directory and nothing
   else: camera frames are never stored (invariant 4).
