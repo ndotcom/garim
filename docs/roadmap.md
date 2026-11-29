@@ -1,7 +1,7 @@
 # Development roadmap
 
-Status: revised on 2026-11-29 after two red-team reviews (section 7); a
-re-check of the revision is still open.
+Status: revised on 2026-11-29 after three red-team reviews (section 8); the
+check of this revision is still open.
 
 The order in which Garim is built, what runs in parallel, and what each
 phase must prove before the next one starts. Every task still goes through
@@ -11,43 +11,46 @@ architecture in `reports/` section 10 and the ADRs.
 
 ## 1. Where the work runs
 
-Development runs in a Claude Code session on the maintainer's Mac.
+Development runs in a Claude Code session on the maintainer's Mac. That
+session installs the tools, the hypervisor and both guests itself.
 
 | Place | What it is | What it can prove | What it cannot |
 | --- | --- | --- | --- |
 | The Mac | Apple Silicon, macOS native, real camera | Everything on macOS, including the camera extension | The x86 performance target |
-| Windows guest | Windows 11 on ARM in a VM on the Mac | Builds for x86, x64 and ARM64; driver registration; native ARM64 meeting apps and browsers; x64 apps under emulation | GPU execution providers; timing; native x64 behaviour |
-| Linux guest | aarch64 Linux in a VM on the Mac | Build; `v4l2loopback` loaded as a kernel module; Firefox and Chromium | Zoom (its Linux client is x86-64 only); GPU; timing |
-| CI | GitHub Actions: Ubuntu, macOS, Windows x64, Windows 11 ARM | fmt, clippy, tests, `cargo deny`; driver registration, enumeration and a test graph that pulls frames; release builds | Meeting apps; camera permission prompts; performance budgets |
-| Reference laptop | A physical x86 laptop from about 2018, if the maintainer has one | The target "720p at 30 frames per second on a 2018-class laptop CPU"; native x64 Windows or Linux with Zoom | — |
+| Windows guest | Windows 11 on ARM | Builds for x86, x64 and ARM64; driver registration; native ARM64 meeting apps and browsers; x64 apps under emulation | GPU execution providers; timing; native x64 behaviour |
+| Linux guest | aarch64 Linux | Build; `v4l2loopback` as a kernel module; Firefox and Chromium | Zoom (its Linux client is x86-64 only); GPU; timing |
+| CI | GitHub Actions: Ubuntu, macOS, Windows x64, Windows 11 ARM | fmt, clippy, tests, `cargo deny`; driver registration, enumeration and a test graph that pulls frames; instruction counts for the hot path | Meeting apps; camera permission prompts; wall-clock budgets |
+| Reference laptop | The maintainer's x86 laptop from about 2018; low priority, used late | The target "720p at 30 frames per second on a 2018-class laptop CPU"; native x64 Windows or Linux with Zoom | — |
 
-Decisions:
+Decisions (precedents in section 7):
 
 - **macOS is the first complete platform.**
-- **Hypervisor: UTM** (free, open source, one tool for both guests). The
-  session on the Mac installs it and both guests itself. If a guest cannot
-  draw the app window or cannot be given a camera (task 0.1), switch that
-  guest to VMware Fusion and record why.
-- **Guests prove that code works, not how fast it runs.** Performance is
-  measured on the Mac as a proxy and signed off on the reference laptop.
-  CI benchmarks are trend reports and never gate a merge.
-- **Windows gets a third driver DLL for ARM64** next to x86 and x64, built
-  and tested from phase 0. Native ARM64 Zoom, Teams, Chrome and Edge load
-  only an ARM64 in-process filter, so without it the guest could not test
-  them. Whether ARM64 is announced as supported is decided in phase 5.
-- **Without a reference laptop the performance target stays unverified**
-  and no release text may claim it.
+- **Hypervisor: VMware Fusion.** It is free, gives a Windows 11 ARM guest
+  DirectX 11 and an ARM Linux guest OpenGL, and passes a USB camera
+  through. UTM's Windows graphics driver is experimental and its USB
+  passthrough on Apple Silicon is reported broken. If task 0.1 shows a
+  guest cannot draw the window or get a camera, try Parallels (paid, shares
+  the Mac's camera) for that guest and record why.
+- **Guests prove that code works, not how fast it runs.** Wall-clock
+  budgets are measured on the Mac as a proxy, on a quiet machine with no
+  other track building, and signed off on the reference laptop. CI gates
+  only on instruction counts.
+- **Until the reference laptop has been used, the performance target is
+  unverified** and no release text may claim it.
+- **Windows ships two filter binaries: x86, and a 64-bit one built as
+  Arm64X** so that x64 and native ARM64 apps both load it under one
+  registration. Separate x64 and ARM64 DLLs would fight over one CLSID.
 
 ## 2. Order at a glance
 
 ```
-Phase 0  foundation ─┬─ Lane A  crates, five tracks ─┬─ Phase 2  the loop on macOS ─┬─ Phase 4  quality ── Phase 5  release
-                     └─ Lane B  drivers, three tracks ┴──────────────────────────────┘  (drivers join the loop in phase 3)
+Phase 0  foundation ── Phase 1 ─┬─ lane A  crates, six tracks  ─┬─ Phase 2  the loop on macOS ── Phase 3  real meetings ── Phase 4  quality ── Phase 5  release
+                                └─ lane B  drivers, three tracks ┘
 ```
 
-Lanes A and B start together when phase 0 closes. Up to eight tracks may
-run at once: workers run in the background, so the limit is not their
-number but the gates in section 5.
+Lanes A and B start together when phase 0 closes. Up to nine tracks may
+run at once: workers run in the background, so the limit is the gates in
+section 5, not the number of workers.
 
 ## 3. Phases
 
@@ -55,116 +58,125 @@ number but the gates in section 5.
 
 Tasks on the same line run in parallel; lines run in order.
 
-1. **0.1 Machines** ‖ **0.2 Signing set-up** ‖ **0.3 First ADRs**
+1. **0.1 Machines** ‖ **0.2 Apple signing** ‖ **0.3 First ADRs**
 2. **0.4 Workspace and CI**
-3. **0.5 Shared types** ‖ **0.6 Inputs that agents may not fetch**
-4. **0.7 Spikes** (four in parallel)
-5. **0.8 Second ADRs**
+3. **0.5 Shared types, draft** ‖ **0.6 Model and runtime in place**
+4. **0.7 Spikes** (two in parallel)
+5. **0.8 Second ADRs**, then the shared types are frozen
 
-- **0.1 Machines.** Rust and Xcode on the Mac; UTM with a Windows 11 ARM
-  guest (MSVC with x86, x64 and ARM64 targets, CMake) and an aarch64 Linux
-  guest. Check in each guest: an egui window draws; a camera is reachable
-  (shared, or an external USB webcam passed through) and at what size and
-  rate; on Linux, `v4l2loopback` builds and loads.
-- **0.2 Signing set-up.** These have lead time, so they start on day one:
-  Apple team ID, App Group, provisioning profiles for the app and the
-  extension with the system-extension entitlement (Apple Development for
-  daily work, Developer ID for release), notarisation credentials; the
-  Windows signing route (SignPath Foundation application or a cloud-HSM
-  certificate). `.claude/rules/swift-cmio.md` forbids agents from running
-  `codesign`, `systemextensionsctl` and notarisation tools, so the
-  maintainer runs those steps unless the maintainer changes that rule.
-- **0.3 First ADRs**, approved before code depends on them: the dependency
-  set (including `cbindgen`); the models and the "MediaPipe-only build"
-  question that decides whether YuNet is bundled; a `garim-capture` crate
-  for camera capture and pixel-format conversion, which no existing crate
-  owns; the ARM64 Windows DLL; macOS build architectures; emoji and mask
-  artwork sources; fuzzing (`cargo fuzz` needs nightly, which `CLAUDE.md`
-  rules out: proposed as a crate outside the workspace with its own
-  toolchain file, run only in CI); the performance reference machine.
+- **0.1 Machines.** Rust and Xcode on the Mac; VMware Fusion; a Windows 11
+  ARM guest with MSVC (x86, x64, ARM64 targets) and CMake; an aarch64 Linux
+  desktop guest. Checked in each guest: an egui window draws; a camera is
+  reachable and at what size and rate; on Linux, `v4l2loopback` builds and
+  loads.
+- **0.2 Apple signing.** Team ID, App Group, provisioning profiles for the
+  app and the extension with the system-extension entitlement (Apple
+  Development for daily work, Developer ID for release), notarisation
+  credentials in the keychain. The session runs the tools
+  (`swift-cmio.md`); the steps only a person can do are in section 6.
+- **0.3 First ADRs**, accepted before code depends on them:
+  - the "MediaPipe-only build" question first, because it decides whether
+    YuNet exists in the default build and so shapes A2, A3 and spike S2;
+  - the dependency set, including `cbindgen`, the instruction-count
+    benchmark tool, and how the ONNX Runtime library is provisioned on
+    development machines and in CI (a pinned download with a checksum in a
+    CI step, never from `build.rs`);
+  - the models;
+  - a `garim-capture` crate for camera capture and pixel-format conversion,
+    which no existing crate owns. It uses `nokhwa` and contains no
+    `cfg(target_os)`; anything specific to one system stays behind a trait
+    in `garim-vcam`;
+  - the Windows filter binaries (x86 plus Arm64X) and macOS build
+    architectures.
 - **0.4 Workspace and CI.** The crates exist and each declares the
-  dependencies it will really use, so `Cargo.lock` and `cargo deny` check
-  real dependencies and later tracks do not fight over the lock file. CI
-  green on four runner types.
-- **0.5 Shared types**, frozen at the end of this task: `Frame`, `Mask`,
-  `FacePose`, `CoverRegion`, pixel formats and strides as fields, the stage
-  error enum, the policy output enum, `FaceLostSetting`, and
-  `PersonSignal { Present, Absent, Unknown }`. A trait goes into
-  `garim-core` only when it has two implementations, the real one and the
-  fake used in tests. After the freeze `garim-core`'s types change only
-  through a serial task.
-- **0.6 Inputs that agents may not fetch.** `licensing.md` and the project
-  settings stop a session from downloading weights or editing `models/`.
-  The maintainer adds the YuNet weights with their `MANIFEST.toml` entry,
-  and a pinned ONNX Runtime library is provisioned on the Mac, in both
-  guests and in CI (downloaded by a CI step with a checksum, never from
-  `build.rs`). Also here: the generator for synthetic test sequences with
-  ground-truth face boxes, which later serves as the oracle.
-- **0.7 Spikes.** Thin end-to-end slices that carry a synthetic frame, never
-  camera video. They are code, so each goes through the six stages, kept
-  short.
+  dependencies the ADR approved for it, so `Cargo.lock` and `cargo deny`
+  check real dependencies. A dependency added later is a serial task.
+- **0.5 Shared types, draft**: `Frame`, `Mask`, `FacePose`, `CoverRegion`,
+  pixel formats and strides as fields, the stage error enum, the policy
+  output enum, `FaceLostSetting`, `PersonSignal { Present, Absent,
+  Unknown }`, and `OutputFrame`, a type only the cover policy can construct
+  and the only type a transport accepts. A trait goes into `garim-core`
+  only when it has two implementations, the real one and the fake used in
+  tests.
+- **0.6 Model and runtime in place.** The session adds the detector weights
+  under `licensing.md` (licence files, manifest entry, hash, licence
+  audit) and provisions the pinned ONNX Runtime library on the Mac, in both
+  guests and in CI.
+- **0.7 Spikes.** Thin end-to-end slices carrying a synthetic frame, never
+  camera video. Each is code and goes through the six stages, kept short.
   - S1 macOS: a signed, notarised, approved minimal camera extension whose
-    frame a remote meeting participant sees.
-  - S2 Windows guest: a minimal DirectShow filter, ARM64 and x64, seen in a
-    browser and in Zoom.
-  - S3 Linux guest: a `v4l2loopback` device fed from Rust, seen in Firefox
-    and Chromium.
-  - S4 Inference: `ort` loads YuNet and runs one inference on the Mac, in
-    both guests and on CI; `tract` does the same.
-- **0.8 Second ADRs**, written from what the spikes showed: the host and
-  driver transport per system (the macOS host pushes sample buffers into
-  the extension's sink, so one shared ring format may be the wrong
-  abstraction); where the Linux backend and its helper live; behaviour
-  requirements 1 to 5 and 8 of `docs/ui-spec.md` section 10. Items 6 and 7
-  wait for phase 3, and the window frame ADR is written with the window
-  code.
+    frame the other participant of a real meeting sees.
+  - S2 Inference: `ort` loads the detector and runs one inference on the
+    Mac, in both guests and on CI; `tract` does the same.
+- **0.8 Second ADRs**, from what the spikes showed: the macOS transport
+  (the host pushes sample buffers into the extension's sink, so one shared
+  ring format for every system may be the wrong abstraction), and behaviour
+  requirements 1 to 5 and 8 of `docs/ui-spec.md` section 10. The Windows
+  and Linux transport ADRs are written at the start of B2 and B3 from
+  their own spikes; items 6 and 7 of section 10 wait for phase 3; the
+  window frame ADR is written with the window code.
 
 Exit: build, lint, tests and `cargo deny` pass on CI with real
-dependencies; the shared types have closed a design red team; the four
-spikes work; signing works on the Mac; every ADR above is accepted.
+dependencies; both spikes work; signing works on the Mac; the ADRs above
+are accepted; the shared types have closed a design red team and are
+frozen. After the freeze they change only through a serial task.
 
-### Lane A. One crate each (five tracks)
+### Phase 1, lane A. One crate each (six tracks)
 
 Each track owns one crate, depends only on the frozen types, and is tested
 on synthetic frames.
 
 - **A1 `garim-core`**: the cover-policy state machine with time passed in;
   property tests; the allocation-counting harness; `BUDGETS.md` with
-  numbers. Required test: `unknown_person_signal_never_reaches_no_person`.
-- **A2 `garim-vision`**: YuNet through `ort` with the `tract` fallback, box
-  decoding and NMS, the tracker with a time-based lost-track buffer. Tests
-  here: model returns nothing; model returns an error. Timeouts and panics
-  belong to the threads and are tested in phase 2.
-- **A3 `garim-render`**: the covers, including a **2D mask** placed from
-  YuNet's five landmarks so that the default mode 마스크 works before the
-  3D mask exists; blur, mosaic, emoji; the full-frame substitutes. Golden
-  tests, and for each cover the two mandatory tests of
-  `privacy-invariants.md`.
+  numbers; the generator of synthetic sequences with ground-truth face
+  boxes (behind a test-support feature), which phase 2 uses as its oracle.
+  Required test: `unknown_person_signal_never_reaches_no_person`.
+- **A2 `garim-vision`**: the detector through `ort` with the `tract`
+  fallback, box decoding and NMS, the tracker with a time-based lost-track
+  buffer. Tests here: model returns nothing; model returns an error.
+  Timeouts and panics belong to the threads and are tested in phase 2.
+- **A3 `garim-render`**: starts with the ADR on mask and emoji artwork
+  sources. The covers, including a **2D mask** placed from the detector's
+  five landmarks so that the default mode 마스크 works before the 3D mask
+  exists; blur, mosaic, emoji; the full-frame substitutes. Golden tests,
+  and for each cover the two mandatory tests of `privacy-invariants.md`.
 - **A4 `garim-app`**: the egui shell on a fake pipeline: every surface in
   `docs/ui-spec.md` including Help, theme from `design/tokens.json`,
   Pretendard, settings persistence, a pseudo-locale in CI. This track is
   the only one that edits `i18n/`; others ask it for strings.
-- **A5 `garim-vcam` and `garim-capture`**: the `VirtualCamera` and
-  `CameraUsageMonitor` traits, the transport codecs with fuzz targets, fake
-  backends, and capture behind a trait with pixel-format conversion.
+- **A5 `garim-vcam`**: starts with the fuzzing ADR (a `fuzz/` crate in its
+  own workspace with a pinned nightly toolchain file, while the product
+  stays on stable; short runs on every pull request). The `VirtualCamera`
+  and `CameraUsageMonitor` traits, the transport codecs with fuzz targets,
+  fake backends, the generated C header that B2 reads and does not edit.
+- **A6 `garim-capture`**: capture behind a trait, pixel-format conversion.
 
-Exit for each track: its three red teams closed; `privacy-reviewer` for
-core, vision, render and vcam; `license-auditor` for artwork, fonts and
-models; the orchestrator's own `/check`.
+### Phase 1, lane B. Drivers (three tracks)
 
-### Lane B. Drivers (three tracks, alongside lane A)
+A driver is fed synthetic frames only until phase 3.
 
-The spikes grow into the real drivers. Until phase 3 a driver is fed
-synthetic frames only.
+- **B1 macOS**: the Swift camera extension grown from spike S1;
+  `xcodebuild` job in CI.
+- **B2 Windows**: starts with its own spike (a minimal filter seen in a
+  browser and in Zoom, ARM64 and x64) and the transport ADR. Then the C++
+  DirectShow filter; CMake job in CI with registration, enumeration and a
+  frame-pulling test graph.
+- **B3 Linux**: starts with its own spike (a `v4l2loopback` device fed from
+  Rust, seen in Firefox and Chromium) and the ADR on transport and on where
+  the backend and its helper live. PipeWire afterwards.
 
-- **B1 macOS**: the Swift camera extension; `xcodebuild` job in CI.
-- **B2 Windows**: the C++ DirectShow filter for x86, x64 and ARM64; CMake
-  job in CI with registration, enumeration and a frame-pulling test graph.
-- **B3 Linux**: the `v4l2loopback` backend; PipeWire afterwards.
+Every driver passes these as tests, each with a CI job: the "Garim is not
+running" frame; a placeholder when frames stop arriving, never a stale real
+frame (`v4l2loopback` keeps the last frame by itself, so B3's design must
+say how it is replaced); a placeholder while the host warms up and after
+wake from sleep; the host dying in the middle of a write; a consumer
+connecting before the first processed frame; a format chosen by the
+consumer.
 
-Every driver must pass, as tests: the "Garim is not running" frame; a
-placeholder when frames stop arriving, never a stale real frame; a
-placeholder while the host warms up and after wake from sleep.
+Exit for every track in both lanes: its three red teams closed;
+`privacy-reviewer` for core, vision, render, vcam, capture and the
+drivers; `license-auditor` for artwork, fonts, models and any code copied
+from OBS or elsewhere; the orchestrator's own `/check`.
 
 ### Phase 2. The loop on macOS (serial)
 
@@ -180,9 +192,12 @@ cover, preview in the app window.
 - The synthetic sequences (hand over face, profile, leaving, two people,
   low light) are checked against their ground-truth boxes: no output frame
   leaves a face box uncovered.
+- A test shows that a transport accepts `OutputFrame` and nothing else.
+- Real camera output is judged under "Checks on a real camera" in
+  `engineering.md`.
 
-Exit: the tests above pass; the budgets in `BUDGETS.md` are met on the Mac;
-the result on the reference laptop is recorded, or the gap is.
+Exit: the tests above pass; `privacy-reviewer` has passed the wiring; the
+budgets in `BUDGETS.md` are met on the Mac.
 
 ### Phase 3. Garim Camera in real meetings
 
@@ -196,21 +211,30 @@ frames**:
 | System | Checked with |
 | --- | --- |
 | macOS | Zoom, Teams, Google Meet in Chrome and in Safari |
-| Windows guest, ARM64 DLL | native ARM64 Zoom, Teams, Chrome, Edge |
-| Windows guest, x64 DLL | x64 builds of Zoom and Chrome installed on purpose; CI test graph on the x64 runner |
-| Windows, x86 DLL | a 32-bit test graph |
+| Windows guest, native ARM64 | Zoom, Teams, Chrome, Edge |
+| Windows guest, x64 under emulation | x64 builds of Zoom and Chrome installed on purpose; CI test graph on the x64 runner |
+| Windows, x86 | a 32-bit test graph |
 | Linux guest | Firefox and Chromium with Google Meet and Teams on the web |
 
-Also at exit: the camera is released within one second after the last
-consumer leaves; idle CPU stays under one percent of one core. Zoom on
-Linux and native x64 Windows are checked on the reference laptop, or
-recorded as untested.
+Also at exit, `privacy-reviewer` has passed the hand-over, and two limits
+hold. They are this project's choice; no comparable project publishes
+numbers (section 7).
+
+- From the last consumer stopping to the system's camera indicator going
+  off: within one second, measured on each system.
+- With nothing reading Garim Camera: under one percent of one core over
+  sixty seconds, with timers stopped rather than merely skipped.
+
+Zoom on Linux and native x64 Windows are checked on the reference laptop
+when it is used; until then they are recorded as untested.
 
 ### Phase 4. Quality (parallel)
 
 - **4A Segmentation**: Selfie Segmenter gives a real `PersonSignal`, which
   enables `NoPerson`; background blur and replacement; the picker wired to
-  real output.
+  real output. Required tests: a wrong `Absent` while `Holding` does not
+  shortcut to `NoPerson`; a segmenter error ends in `Neutral`, not in
+  `Unknown`.
 - **4B Landmarks and the 3D mask**: Face Landmarker, pose solver, mask
   mesh and its artwork, shading, colour matching.
 - **4C Performance** on the reference laptop.
@@ -221,16 +245,22 @@ errors or times out" tests.
 
 ### Phase 5. Release
 
-Signing in CI and notarisation, installers, the opt-in update check with
+Notarisation and signing in CI, installers, the opt-in update check with
 minisign, translation and accessibility pass, help pages, the privacy
 notice and the note about exam software, app icon exports, the third-party
 licence bundle, release notes.
 
+Windows signing: SignPath Foundation signs only projects that are already
+released and known, and Azure Artifact Signing is not open to an
+individual in Korea. The first Windows release is therefore unsigned or
+signed with an OV certificate on a cloud HSM; the SignPath application
+follows it.
+
 ## 4. What the maintainer sees
 
-1. Phase 0: a test picture from Garim Camera in a real meeting on macOS,
-   and in both guests.
-2. Lane A: the app window with every screen working on fake video.
+1. Phase 0: a test picture from Garim Camera in a real meeting on macOS.
+2. Phase 1: the app window with every screen working on fake video; a test
+   picture from Garim Camera in both guests.
 3. Phase 2: the maintainer's own camera, face covered, in the preview.
 4. Phase 3: a real meeting through Garim Camera, macOS first.
 5. Phase 4: the 3D mask and backgrounds.
@@ -243,46 +273,79 @@ licence bundle, release notes.
 - A stage starts only when the red team before it has closed: plan, red
   team, design, red team, implement, red team. A track waiting on a red
   team does not hold the others.
-- The frozen types, `Cargo.toml` dependencies and `i18n/` each have one
-  owner; a track that needs a change there stops and reports it.
+- These have one owner each, and a track that needs a change there stops
+  and reports it: the frozen types (serial task); the root `Cargo.toml`
+  and `.github/workflows/` (one infrastructure worker at a time, sequenced
+  by the orchestrator); `i18n/` (A4); `THIRD_PARTY.md` (the orchestrator);
+  the generated C header (A5).
 - A track whose input is missing (weights, an ADR, a signing step) waits;
   the others go on.
 
-## 6. What the maintainer supplies
+## 6. What needs the maintainer
 
-1. Whether a physical x86 laptop from about 2018 is available.
-2. The Apple signing items of task 0.2, and whether agents may run the
-   signing commands on the Mac (a change to `swift-cmio.md`).
-3. The model weights of task 0.6, or permission for one named task to add
-   them.
-4. The Windows signing route.
-5. Approval of each ADR in 0.3 and 0.8.
+In person:
 
-## 7. Red-team record
+- Signing in to the Apple developer account, with its second factor.
+- Approving the camera extension in System Settings when macOS asks.
+- A meeting account and a second device to be "the other participant".
+- Agreeing, per session, before an agent looks at real camera output.
 
-Two red teams attacked the first draft: one on order, invariants and rule
-collisions, one on the Mac and virtual-machine environment.
+Decisions:
+
+- Each ADR in 0.3, 0.8 and at the start of A3, A5, B2 and B3.
+- Three of those ADRs change a rule file, so the edit goes in with the
+  ADR's approval: the Arm64X filter (`windows-dshow.md` and the layout in
+  `CLAUDE.md` say "x86 + x64"); the `garim-capture` crate (the layout in
+  `CLAUDE.md`); a nightly toolchain for the fuzz crate only (`CLAUDE.md`
+  and `rust.md` say stable only).
+
+Later: the reference laptop, for 4C and the two untested rows of phase 3.
+
+## 7. Precedents behind the hard calls
+
+| Decision | What other projects do | What follows |
+| --- | --- | --- |
+| 64-bit Windows filter as Arm64X | OBS builds a separate ARM64 module next to 32 and 64 bit ([CMakeLists](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/CMakeLists.txt)) and documents that enabling it for native ARM64 apps disables it for emulated x64 apps ([FAQ](https://obsproject.com/kb/windows-on-arm)). Microsoft names "a plugin that loads into either an x64 or Arm64 app" as a case for Arm64X ([docs](https://learn.microsoft.com/en-us/windows/arm/arm64x-pe)). softcam documents x64 and Win32 only | Arm64X plus x86, so the clash OBS has does not arise |
+| CI gates on instruction counts, not time | criterion's FAQ on cloud CI: "You probably shouldn't (or, if you do, don't rely on the results)" ([FAQ](https://bheisler.github.io/criterion.rs/book/faq.html)). rustc-perf compares instruction counts "because it has the least variation" ([README](https://github.com/rust-lang/rustc-perf/blob/master/collector/README.md)). rust-lang/compiler-builtins gates CI on instruction counts with a 5% limit ([PR](https://github.com/rust-lang/compiler-builtins/pull/1033/files)). Firefox Talos measures time, but on dedicated hardware ([docs](https://firefox-source-docs.mozilla.org/testing/perfdocs/talos.html)) | Instruction counts in Linux CI; wall-clock budgets on a named machine |
+| Fuzz crate in its own workspace, nightly for it alone | cargo-fuzz "needs a nightly compiler" ([README](https://github.com/rust-fuzz/cargo-fuzz/blob/main/README.md)). rustls keeps a separate fuzz workspace and runs each target for ten seconds on every pull request, using stable with `RUSTC_BOOTSTRAP` ([Cargo.toml](https://github.com/rustls/rustls/blob/main/fuzz/Cargo.toml), [workflow](https://github.com/rustls/rustls/blob/main/.github/workflows/build.yml)). regex does the same ([fuzz](https://github.com/rust-lang/regex/tree/master/fuzz)). wgpu differs: its fuzz crate inherits the main workspace and CI does not run it ([Cargo.toml](https://github.com/gfx-rs/wgpu/blob/trunk/naga/fuzz/Cargo.toml)) | The rustls layout, with a pinned nightly file in place of `RUSTC_BOOTSTRAP` |
+| VMware Fusion as the hypervisor | Fusion: free for all use ([announcement](https://blogs.vmware.com/cloud-foundation/vmware-fusion-and-workstation-are-now-free-for-all-users/)), DirectX 11 for Windows 11 on ARM ([KB](https://knowledge.broadcom.com/external/article/315609/features-of-windows-11-vm-on-vmware-fusi.html)). UTM: Windows 3D driver experimental ([docs](https://docs.getutm.app/guest-support/windows/)), USB passthrough on Apple Silicon reported unusable ([QEMU issue](https://gitlab.com/qemu-project/qemu/-/issues/2178)). Parallels: shares the Mac's camera by default, paid ([guide](https://docs.parallels.com/landing/pdfm-ug/v20-en-us/parallels-desktop-for-mac-20-users-guide/use-windows-on-your-mac/using-the-built-in-or-external-webcam)). No virtual-camera project documents testing on Windows on ARM beyond OBS's FAQ | Fusion first, Parallels as fallback, both confirmed by task 0.1 |
+| Windows signing after the first release | SignPath Foundation requires that the project "must already be released" and be known ([terms](https://signpath.org/terms)); pandoc and DB Browser for SQLite sign through it ([pandoc](https://pandoc.org/code-signing-policy.html), [sqlitebrowser](https://sqlitebrowser.org/blog/signing-windows-executables-our-journey-with-signpath)). Azure Artifact Signing: "individual developers must be located in the United States or Canada" ([quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)) | First release unsigned or OV on a cloud HSM; SignPath afterwards |
+| Camera released within one second; idle under one percent | No project publishes numbers. GNOME turns its camera indicator off after 500 ms ([source](https://github.com/GNOME/gnome-shell/blob/main/src/shell-camera-monitor.c)); NVIDIA Broadcast sleeps after 30 s without a consumer (`research_notes`, camera_in_use_auto_activation.md); OBS never releases the physical camera, and its Windows filter thread keeps ticking after Stop ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/virtualcam-filter.cpp)). OBS's macOS extension stops its placeholder timer on the last `stopStream` by reference count ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/mac-virtualcam/src/camera-extension/OBSCameraDeviceSource.swift)) | One second and one percent as project choices, measured as written in phase 3 |
+
+Not checked at the source: OpenGL 4.3 for ARM Linux guests in Fusion, and
+whether the guests load out-of-tree kernel modules. Task 0.1 tests both.
+
+## 8. Red-team record
+
+Three red teams attacked the drafts: one on order, invariants and rule
+collisions; one on the Mac and virtual-machine environment; one on the
+first revision.
 
 | Finding | Severity | What was done |
 | --- | --- | --- |
 | The person signal was untyped, so a missing segmenter could be read as "nobody there" and pass the raw frame | blocker | `PersonSignal` with `Unknown` in 0.5; required test in A1 |
-| The detection track needed weights and a runtime library nobody may fetch | blocker | Task 0.6 with a human owner; A2 runs on `tract` or a fake until then |
+| The detection track needed weights and a runtime library nobody may fetch | blocker | The maintainer lifted the rule; task 0.6, owned by the session under `licensing.md`; provisioning in the dependency ADR |
 | Signing was scheduled after the phase that needs it | blocker | Task 0.2 and spike S1 in phase 0 |
-| Nothing could measure the 2018-laptop target | blocker | Reference laptop row; CI benches are trends only; no claim without it |
-| A Windows guest on ARM cannot load x86 or x64 filters into native ARM64 apps | blocker | ARM64 DLL from phase 0; exit table names the architecture per check |
-| Drivers, transport and runtime loading were first tried late; the IPC ADR came before any driver | warning | Spikes in 0.7; transport ADR after them in 0.8; drivers run as lane B |
-| Driver safety had no exit test | warning | Three placeholder tests in lane B; platform jobs in CI |
-| Phase 3 exits could not be met in the guests; "can be chosen" proved little | warning | Exit table with named builds; "the other participant receives covered frames" |
-| `garim-core` had no stable owner; speculative traits | warning | Types frozen after 0.5; two-implementation rule |
-| Unused workspace dependencies never reach the lock file | warning | Crates declare real dependencies in 0.4 |
-| The default mode 마스크 had no implementation until phase 4 | warning | 2D mask in A3; artwork decision in 0.3 |
-| Timeout and panic tests could not be proved in the vision crate; fuzzing needs nightly | warning | Moved to phase 2; fuzzing ADR in 0.3 |
-| Exit criteria without an oracle or a number | warning | Ground-truth sequences in 0.6; error inputs listed; numeric limits |
-| Reviewers missing from exits; no owner for capture and the pipeline | warning | Reviewers named in lane A's exit; `garim-capture` ADR |
-| Five tracks at once is too many for one orchestrator | warning | Not reduced: workers run in the background, so the cost is review load, not waiting. The gates in section 5 are stated instead |
-| Zoom has no aarch64 Linux client | warning | Linux guest row says browsers only; Zoom on the reference laptop |
-| Camera sharing into a guest is unproven | warning | Checked in 0.1 with a USB webcam as fallback |
-| The macOS extension loop is slow and needs hands | warning | 0.2 and S1 first; rule change listed in section 6 |
-| GPU execution providers do not run in guests | warning | Stated in section 1 |
-| Windows signing from a VM | warning | Signing in CI; route chosen in 0.2 |
-| Window ADR timing, MediaPipe-only build, Help, pseudo-locale, privacy notice, Media Foundation, Linux helper location, `i18n/` ownership | notes | Each placed in the task named above |
+| Nothing could measure the 2018-laptop target | blocker | Reference laptop, used late; instruction counts in CI; no claim until measured |
+| A Windows guest on ARM cannot load x86 or x64 filters into native ARM64 apps | blocker | Arm64X 64-bit filter; exit table names the architecture per check |
+| Hard calls without cited precedent | blocker | Section 7 |
+| Phase 0 needed commands agents were blocked from, with no owner | blocker | The maintainer lifted the rules on signing tools, driver registration and kernel modules; the steps that need a person are in section 6 |
+| Drivers, transport and runtime loading tried late; IPC ADR before any driver | warning | Spikes; transport ADRs after them; drivers as lane B |
+| Driver safety had no exit test | warning | Six tests per driver with CI jobs |
+| The hand-over from synthetic to real frames was undefined | warning | `OutputFrame`; test in phase 2; `privacy-reviewer` at phases 2 and 3 |
+| Phase 3 exits could not be met in the guests | warning | Exit table with named builds; "the other participant receives covered frames" |
+| `garim-core` had no stable owner; speculative traits | warning | Types frozen at the end of phase 0; two-implementation rule |
+| Unused workspace dependencies never reach the lock file | warning | Crates declare approved dependencies in 0.4 |
+| The default mode 마스크 had no implementation until phase 4 | warning | 2D mask in A3 with an artwork ADR |
+| Timeout and panic tests unprovable in the vision crate; fuzzing needs nightly | warning | Moved to phase 2; fuzzing ADR at the start of A5 |
+| Exit criteria without an oracle or a number | warning | Ground-truth sequences in A1; error inputs listed; limits with how they are measured |
+| Reviewers missing from exits; no owner for capture | warning | One exit for both lanes naming the reviewers; A6 |
+| Shared files without owners; one track owning two crates | warning | Owners in section 5; A5 and A6 split |
+| The roadmap changed rules by itself | warning | Listed in section 6 as edits that go in with the maintainer's approval of the ADR |
+| Phase 0 ordered types before the ADRs that shape them, and was too large | warning | Draft in 0.5, freeze after 0.8; the Windows and Linux spikes, the generator and two ADRs moved to their tracks |
+| Agent-read screenshots of a real camera leave the machine | warning | "Checks on a real camera" in `engineering.md`, agreed by the maintainer |
+| Benchmarks run while other tracks build | warning | Quiet machine, stated in section 1 |
+| Too many tracks for one orchestrator | warning | Not reduced, at the maintainer's direction: workers run in the background. The gates in section 5 stand instead |
+| Zoom has no aarch64 Linux client; camera sharing unproven; GPU providers absent in guests | warning | Stated in section 1; checked in 0.1 |
+| Windows signing from a VM; SignPath conditions | warning | Signing in CI; route in phase 5 |
+| Phase numbering, MediaPipe-only build, Help, pseudo-locale, privacy notice, Media Foundation, Linux helper location, 4A tests | notes | Each placed in the task named above |
