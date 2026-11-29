@@ -29,9 +29,10 @@ other projects handled it ("Precedent before judgement" in
 `engineering.md`) and cite it in your report, or stop and report the
 question if the answer would change the design.
 
-Do not commit or push. Do not add a dependency, download a model, or touch
-`LICENSE`, `deny.toml` or `models/`; say what is needed and why. Do not
-start other agents.
+Do not commit or push. Do not add a dependency or touch `LICENSE` or
+`deny.toml`; say what is needed and why. Download a model or change
+`models/` only when the brief is that task, and then follow `licensing.md`
+to the letter. Do not start other agents.
 
 Report:
 - what you changed, as file:line references;

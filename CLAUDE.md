@@ -120,5 +120,6 @@ handled it before deciding, every time, and cite what you found where the
 decision is recorded (`.claude/rules/engineering.md`, "Precedent before
 judgement"). Do not decide a hard call from memory.
 
-Ask before: adding a dependency, downloading a model, touching `LICENSE`,
-`deny.toml` or anything under `models/`, or changing driver IPC formats.
+Ask before: adding a dependency, touching `LICENSE` or `deny.toml`,
+changing driver IPC formats, or adding a model that no accepted ADR names
+(models an ADR does name are added under `.claude/rules/licensing.md`).

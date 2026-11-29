@@ -42,8 +42,15 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   RMBG-2.0 (CC BY-NC), MatAnyone (S-Lab non-commercial), the Google Meet
   segmentation model (no redistribution licence), DECA/FLAME (non-commercial),
   anything with no license file.
-- Do not download weights or edit `models/` in a session; propose the change
-  and run `/license-check` so a human adds the files.
+- A session may download weights and add them under `models/` when all of
+  these hold: an accepted ADR names the model; its licence is one this file
+  allows (the "never bundle" list above has no exceptions); the file comes
+  from the upstream source written in `MANIFEST.toml`; the same change adds
+  `LICENSE`, `NOTICE` (if any), `MODEL_CARD.md` and the `MANIFEST.toml`
+  entry with the SHA-256. Run
+  `.claude/skills/license-check/scripts/check-model-licenses.sh`, and have
+  `license-auditor` review the change before it is reported as done. Any
+  other model: stop and ask.
 
 ## Distribution artifacts
 - Every release archive includes `LICENSE`, `THIRD_PARTY.md`, the generated

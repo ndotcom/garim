@@ -23,7 +23,12 @@ paths:
 - Host absence: if the host stops sending frames, the
   extension emits its own placeholder (blank/branded) frame, never a stale
   frame older than the configured timeout.
-- Do not call `systemextensionsctl`, `codesign` or notarization tools from
-  the agent; describe the command and let the user run it.
+- The agent may run `codesign`, `rcodesign`, `systemextensionsctl` and the
+  notarisation tools (`xcrun notarytool`, `xcrun stapler`) on the
+  maintainer's Mac, for development builds and for the signing tasks in
+  `docs/roadmap.md`. Report every such command with its result. Signing
+  identities, profiles and notarisation credentials stay in the keychain:
+  never write them to the repository, a log or a file under the project,
+  and never change System Integrity Protection.
 - Swift style: `swift-format` defaults, 4-space indent, no force-unwraps in
   extension code. Build with `xcodebuild` only on macOS.

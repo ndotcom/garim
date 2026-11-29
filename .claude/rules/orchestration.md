@@ -44,8 +44,9 @@ The built-in Explore and Plan agents ignore that variable; pass
   not override them.
 - Work test-first as `engineering.md` describes and stay inside the files
   they were given.
-- Do not commit, push, add dependencies, download models or touch
-  `LICENSE`, `deny.toml` or `models/`; report the need instead.
+- Do not commit, push, add dependencies or touch `LICENSE` or `deny.toml`;
+  report the need instead. A worker downloads a model or changes `models/`
+  only when its brief is that task, under `licensing.md`.
 - Report the commands they ran with the real output, what they could not
   run and why, and anything they noticed outside their scope.
 
