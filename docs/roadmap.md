@@ -459,20 +459,17 @@ Found on the way, to be used by later tasks:
 
 Waiting for the maintainer:
 
-1. **#7**: amend ADR-0007 so the fetch script is Python, not shell. Task
-   0.6's second half and spike S2 wait for it.
+1. **#14**: the plan of spike S1. Its meeting check uses the Windows
+   guest as the other participant, where section 6 lists a second device;
+   the red team left that for the maintainer.
 2. **Departures of task 0.5 from section 3**, to confirm before the freeze
    in 0.8: `Mask` and `FacePose` are not in the draft and are added at the
    start of 4A and 4B; `OutputFrame` has two makers, one of them public
    (`OutputFrame::neutral`, which can only produce the neutral frame),
    where 0.5 says one place and no public constructor.
-3. **Invariant 3 and local IPC.** On Linux the window's accessibility
-   support and the tray talk to the desktop session over D-Bus, a Unix
-   socket, and the rule says only the updater may open sockets. An ADR is
-   needed before track A4 starts a window on Linux.
-4. **`about.toml`** lacks `Apache-2.0 WITH LLVM-exception`, which
+3. **`about.toml`** lacks `Apache-2.0 WITH LLVM-exception`, which
    `deny.toml` allows; the licence bundle step of a release would fail.
-5. **#10** (how old a plan may be) and **#11** (the neutral shade).
+4. **#10** (how old a plan may be) and **#11** (the neutral shade).
 
 Added to later tasks by the work so far:
 

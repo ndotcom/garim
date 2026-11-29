@@ -26,6 +26,10 @@ Check, in this order, and cite file:line for each finding:
    `hyper`, DNS, or file writes outside the config directory; any logging
    of pixel buffers, landmark arrays or crops; new telemetry-like crates.
    Run `cargo tree -e normal` on new dependencies to spot transitive HTTP.
+   Unix sockets and other local IPC are not IP networking, but each use
+   must fit a row of ADR-0010's table and carry only what that row allows;
+   a pixel on the session bus, or a display or bus address that is not a
+   local Unix socket, is a blocker.
    ONNX Runtime is initialised in one function with telemetry off
    (ADR-0007); a second call site or a missing `with_telemetry(false)` is
    a blocker.

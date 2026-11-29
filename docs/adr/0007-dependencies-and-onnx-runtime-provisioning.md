@@ -23,7 +23,8 @@ fetches from GitHub releases is broken today.
 
 - `rust.md`: no network in `build.rs`, no git dependencies, rustls over
   openssl. `deny.toml` bans openssl and checks with `all-features = true`.
-- Invariant 3: only the updater opens sockets in the product.
+- Invariant 3: only the updater opens IP connections in the product
+  (ADR-0010).
 - The hot path never panics; an error becomes `Neutral`.
 - Every machine runs the same pinned, checksummed library.
 

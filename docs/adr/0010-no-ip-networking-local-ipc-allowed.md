@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [privacy review of task 0.4, privacy-invariants.md, ADR-0002, ADR-0007]
