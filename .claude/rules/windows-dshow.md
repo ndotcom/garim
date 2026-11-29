@@ -8,8 +8,9 @@ paths:
 
 # Windows: DirectShow source filter (C++)
 
-- Deliver both x86 and x64 DLLs; consumers load the DLL matching their own
-  bitness. In the product, registration (`regsvr32`, HKLM COM keys) is done
+- Deliver x86, x64 and Arm64X DLLs (ADR-0009): x86 for 32-bit consumers on
+  every system, x64 on Intel and AMD, Arm64X on Windows 11 on ARM, where
+  one registration serves native ARM64 and emulated x64 consumers. In the product, registration (`regsvr32`, HKLM COM keys) is done
   by the installer with admin rights. During development the agent may
   register and unregister the filter on the development machine or guest to
   test it, and unregisters what it registered when the test ends.

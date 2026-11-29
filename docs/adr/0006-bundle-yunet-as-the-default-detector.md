@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-29
 decision-makers: [project owner]
 consulted: [research report §1, §9.9 and §10, research_notes face_detection_tracking.md, roadmap 0.3]

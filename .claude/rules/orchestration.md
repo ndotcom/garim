@@ -44,9 +44,11 @@ The built-in Explore and Plan agents ignore that variable; pass
   not override them.
 - Work test-first as `engineering.md` describes and stay inside the files
   they were given.
-- Do not commit, push, add dependencies or touch `LICENSE` or `deny.toml`;
-  report the need instead. A worker downloads a model or changes `models/`
-  only when its brief is that task, under `licensing.md`.
+- Do not commit, push or touch `LICENSE`. A worker adds a dependency or a
+  model only when an accepted ADR names it and its brief says so, and
+  changes `deny.toml` only after the maintainer has approved that change
+  (ADR-0007); otherwise it reports the need. A model is added under
+  `licensing.md`.
 - Report the commands they ran with the real output, what they could not
   run and why, and anything they noticed outside their scope.
 
@@ -59,7 +61,8 @@ The worker that wrote a change never signs it off. The three red teams of
 2. The orchestrator runs `/check` itself and reads the output.
 3. The reviewers the rules call for are run as separate workers that did
    not write the change: `privacy-reviewer` for anything in `garim-core`,
-   `garim-vision`, `garim-render`, `garim-vcam` or the platform drivers;
+   `garim-vision`, `garim-render`, `garim-vcam`, `garim-capture` or the
+   platform drivers;
    `license-auditor` for a new dependency, copied code, or anything under
    `models/` or `assets/`.
 4. A blocker goes back to a worker. The change is reported as done only

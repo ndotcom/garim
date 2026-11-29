@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-29
 decision-makers: [project owner]
 consulted: [roadmap §1 and §7, windows-dshow.md, ADR-0002, research_notes virtual_camera_capture.md]

@@ -42,9 +42,10 @@ Decisions; the hard calls among them cite precedents in section 7:
   installer registers the x86 one on every system for 32-bit apps, the x64
   one on Intel and AMD systems, and the Arm64X one on Windows on ARM, where it serves native ARM64 apps and emulated x64
   apps under one registration. A plain ARM64 DLL next to an x64 one would
-  fight over that registration, as OBS's does; an Arm64X binary does not
-  load on an Intel or AMD system. The ADR in 0.3 confirms this against
-  Microsoft's documentation before any driver code is written.
+  fight over that registration, as OBS's does; an Arm64X binary is not
+  expected to load on an Intel or AMD system (not documented; the x64
+  runner records what happens). ADR-0009 sets what track B2's spike must
+  settle before the filter is written.
 
 ## 2. Order at a glance
 
@@ -66,25 +67,29 @@ Tasks on the same line run in parallel; lines run in order.
 1. **0.1 Machines** ‖ **0.2 Apple signing** ‖ **0.3 First ADRs**
 2. **0.4 Workspace and CI**
 3. **0.5 Shared types, draft** ‖ **0.6 Model and runtime in place**
-4. **0.7 Spikes** (two in parallel)
+4. **0.7 Spikes** (three in parallel)
 5. **0.8 Second ADRs**, then the shared types are frozen
 
 - **0.1 Machines.** Rust and Xcode on the Mac; VMware Fusion; a Windows 11
-  ARM guest with MSVC (x86, x64, ARM64 targets) and CMake; an aarch64 Linux
+  ARM guest with MSVC (x86, x64, ARM64 and ARM64EC targets) and CMake; an aarch64 Linux
   desktop guest. Checked in each guest: an egui window draws; a camera is
   reachable and at what size and rate; on Linux, `v4l2loopback` builds and
-  loads.
+  loads. On the Mac, the size and rate of the built-in camera and of a USB
+  webcam are measured with the system's own tool (ADR-0008).
 - **0.2 Apple signing.** Team ID, App Group, provisioning profiles for the
   app and the extension with the system-extension entitlement as
   `swift-cmio.md` requires, notarisation credentials in the keychain.
   Whether daily builds can use a development profile is settled in spike
   S1's plan, with precedent. The session runs the tools; the steps only a
   person can do are in section 6.
-- **0.3 First ADRs**, accepted before code depends on them:
+- **0.3 First ADRs**, accepted before code depends on them. Done on
+  2026-11-29 as ADR-0006 (detector), ADR-0007 (dependencies, ONNX Runtime,
+  instruction counts, who adds a dependency), ADR-0008 (`garim-capture`)
+  and ADR-0009 (Windows binaries, macOS architecture). They answered:
   - the "MediaPipe-only build" question first, because it decides whether
     YuNet exists in the default build and so shapes A2, A3 and spike S2;
-  - the dependency set, including `cbindgen`, the instruction-count
-    benchmark tool, and how the ONNX Runtime library reaches development
+  - the dependency set (`cbindgen` moved to B2's transport ADR), the
+    instruction-count benchmark tool, and how the ONNX Runtime library reaches development
     machines and CI. The ADR chooses the way with precedent; `rust.md`
     already rules out network access from `build.rs`;
   - the models;
@@ -111,16 +116,23 @@ Tasks on the same line run in parallel; lines run in order.
   neutral frame otherwise. There is no public constructor and no
   test-support one. A trait goes into `garim-core` only when it has two
   implementations, the real one and the fake used in tests.
-- **0.6 Model and runtime in place.** The session adds the detector weights
-  under `licensing.md` (licence files, manifest entry, hash, licence
-  audit) and puts the ONNX Runtime library on the Mac, in both guests and
-  in CI the way the dependency ADR chose.
+- **0.6 Model and runtime in place.** The session adds both YuNet files
+  (ADR-0006) under `licensing.md` (licence files, manifest entries, hashes,
+  licence audit), and writes the fetch script that puts ONNX Runtime
+  1.31.0 from NuGet, checked against a recorded hash, on the Mac, in both
+  guests and in CI (ADR-0007).
 - **0.7 Spikes.** Thin end-to-end slices carrying a synthetic frame, never
-  camera video. Each is code and goes through the six stages, kept short.
+  camera video outside S3. Each is code and goes through the six stages, kept short.
   - S1 macOS: a signed, notarised, approved minimal camera extension whose
     frame the other participant of a real meeting sees.
-  - S2 Inference: `ort` loads the detector and runs one inference on the
-    Mac, in both guests and on CI; `tract` does the same.
+  - S2 Inference: `ort` loads each YuNet file and runs one inference on the
+    Mac, in both guests and on CI; `tract` does the same. The spike times
+    them and keeps one file (ADR-0006), and records an ETW trace of ONNX
+    Runtime on Windows, ARM64 and x64, to show no telemetry event is
+    emitted (ADR-0007).
+  - S3 Capture: nokhwa reads the Mac's built-in camera and a USB webcam,
+    and a camera in each guest, recording size, format, frame count and
+    timings only, with the pass criteria of ADR-0008.
 - **0.8 Second ADRs**, from what the spikes showed: the macOS transport
   (the host pushes sample buffers into the extension's sink, so one shared
   ring format for every system may be the wrong abstraction), and behaviour
@@ -130,7 +142,7 @@ Tasks on the same line run in parallel; lines run in order.
   window frame ADR is written with the window code.
 
 Exit: build, lint, tests and `cargo deny` pass on CI with real
-dependencies; both spikes work; signing works on the Mac; the ADRs above
+dependencies; all three spikes work; signing works on the Mac; the ADRs above
 are accepted; the shared types have closed a design red team and are
 frozen. After the freeze they change only through a serial task.
 
@@ -170,7 +182,9 @@ on synthetic frames.
   fake backends and the macOS transport first. The Windows and Linux
   codecs, their fuzz targets and the generated C header that B2 reads
   follow the transport ADRs written at the starts of B2 and B3.
-- **A6 `garim-capture`**: capture behind a trait, pixel-format conversion.
+- **A6 `garim-capture`**: starts with an ADR on the MJPEG decoder and
+  pixel conversion, with precedent (ADR-0008). Then capture behind a
+  trait, with a timeout reported as an error, and pixel-format conversion.
 
 ### Phase 1, lane B. Drivers (three tracks)
 
@@ -208,8 +222,12 @@ cover, preview in the app window.
   face ends in `FaceNotFound`, never in `NoPerson`.
 - Each of these inputs has a test that ends in the neutral frame: camera
   unplugged, device switched, resolution changed, model fails to load, the
-  ONNX Runtime library is missing, inference times out, inference panics,
-  wake from sleep.
+  ONNX Runtime library is missing and `tract` fails too, inference times
+  out, inference panics, wake from sleep.
+- With the ONNX Runtime library missing, inference runs on `tract` and the
+  output is neutral until the first processed frame (ADR-0007).
+- Core dumps and error reports are switched off at start-up on each
+  system, with precedent and a test (ADR-0008).
 - The synthetic sequences (hand over face, profile, leaving, two people,
   low light) are checked against their ground-truth boxes with A1's
   definition of "covered", once for each `FaceLostSetting`: no output
@@ -240,6 +258,10 @@ frames**:
 | Windows, x64 binary | CI test graph on the x64 runner; meeting apps on the reference laptop later |
 | Windows, x86 binary | a 32-bit test graph |
 | Linux guest | Firefox and Chromium with Google Meet and Teams on the web |
+
+If native ARM64 Zoom and Teams do not list DirectShow sources (checked in
+B2's spike), that row is recorded as unsupported for the first release and
+4D is planned for them (ADR-0009).
 
 Also at exit, `privacy-reviewer` has passed the hand-over, and two limits
 hold. They are this project's choice; no comparable project publishes
@@ -325,16 +347,15 @@ In person, where the session cannot answer for the maintainer:
 
 Decisions:
 
-- Each ADR in 0.3, 0.8 and at the start of A3, A5, B2 and B3.
-- Four of those ADRs change a rule file or an earlier ADR, so the edit
-  goes in with the ADR's approval: the third Windows binary
-  (`windows-dshow.md`, the layout in `CLAUDE.md` and ADR-0002 say x86 and
-  x64); the `garim-capture` crate (the layout in `CLAUDE.md`); nightly
-  features for the fuzz crate only (`CLAUDE.md` and `rust.md` say stable
-  only); workers adding the dependencies and models an accepted ADR
-  names, and changing `deny.toml` once the maintainer has approved that
-  change (`orchestration.md` and `.claude/agents/implementer.md` say a
-  worker reports the need instead).
+- Each ADR in 0.8 and at the start of A3, A5, A6, B2 and B3. The ADRs of
+  0.3 were accepted on 2026-11-29.
+- An ADR that changes a rule file or an earlier ADR lists the edits, and
+  they go in with its approval. ADR-0006 to ADR-0009 did so for
+  `licensing.md`, `orchestration.md`, `.claude/agents/implementer.md` and
+  `privacy-reviewer.md`, `CLAUDE.md`, `rust.md`, `engineering.md`,
+  `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. Still to come:
+  nightly features for the fuzz crate only (`CLAUDE.md` and `rust.md` say
+  stable only), with A5's ADR.
 
 Later: the reference laptop, for 4C and the two untested rows of phase 3.
 
@@ -342,7 +363,7 @@ Later: the reference laptop, for 4C and the two untested rows of phase 3.
 
 | Decision | What other projects do | What follows |
 | --- | --- | --- |
-| Windows on ARM gets an Arm64X filter; Intel and AMD get plain x64 | OBS builds a separate ARM64 module next to 32 and 64 bit ([CMakeLists](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/CMakeLists.txt)) and documents that enabling it for native ARM64 apps disables it for emulated x64 apps ([FAQ](https://obsproject.com/kb/windows-on-arm)). Microsoft names "a plugin that loads into either an x64 or Arm64 app" as a case for Arm64X ([docs](https://learn.microsoft.com/en-us/windows/arm/arm64x-pe)). softcam documents x64 and Win32 only | x86 and x64 as everyone ships, plus Arm64X on Windows on ARM so the clash OBS has does not arise; the ADR checks the loading rules at the source |
+| Windows on ARM gets an Arm64X filter; Intel and AMD get plain x64 | OBS builds a separate ARM64 module next to 32 and 64 bit ([CMakeLists](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/CMakeLists.txt)) and documents that enabling it for native ARM64 apps disables it for emulated x64 apps ([FAQ](https://obsproject.com/kb/windows-on-arm)). Microsoft names "a plugin that loads into either an x64 or Arm64 app" as a case for Arm64X ([docs](https://learn.microsoft.com/en-us/windows/arm/arm64x-pe)). softcam documents x64 and Win32 only | x86 and x64 as everyone ships, plus Arm64X on Windows on ARM so the clash OBS has does not arise; ADR-0009 records what Microsoft documents and what B2's spike must still show (that Arm64X fails to load on Intel and AMD is expected, not documented) |
 | CI gates on instruction counts, not time | criterion's FAQ on cloud CI: "You probably shouldn't (or, if you do, don't rely on the results)" ([FAQ](https://bheisler.github.io/criterion.rs/book/faq.html)). rustc-perf compares instruction counts "because it has the least variation" ([README](https://github.com/rust-lang/rustc-perf/blob/master/collector/README.md)). rust-lang/compiler-builtins gates CI on instruction counts with a 5% limit ([PR](https://github.com/rust-lang/compiler-builtins/pull/1033/files)). Firefox Talos measures time, but on dedicated hardware ([docs](https://firefox-source-docs.mozilla.org/testing/perfdocs/talos.html)) | Instruction counts in Linux CI; wall-clock budgets on a named machine |
 | Fuzz crate in its own workspace, nightly for it alone | cargo-fuzz "needs a nightly compiler" ([README](https://github.com/rust-fuzz/cargo-fuzz/blob/main/README.md)). rustls keeps a separate fuzz workspace and runs each target for ten seconds on every pull request, using stable with `RUSTC_BOOTSTRAP` ([Cargo.toml](https://github.com/rustls/rustls/blob/main/fuzz/Cargo.toml), [workflow](https://github.com/rustls/rustls/blob/main/.github/workflows/build.yml)). regex does the same ([fuzz](https://github.com/rust-lang/regex/tree/master/fuzz)). wgpu differs: its fuzz crate inherits the main workspace and CI does not run it ([Cargo.toml](https://github.com/gfx-rs/wgpu/blob/trunk/naga/fuzz/Cargo.toml)) | The rustls layout; the fuzzing ADR chooses between `RUSTC_BOOTSTRAP` as rustls does and a pinned nightly file |
 | VMware Fusion as the hypervisor | Fusion: free for all use ([announcement](https://blogs.vmware.com/cloud-foundation/vmware-fusion-and-workstation-are-now-free-for-all-users/)), DirectX 11 for Windows 11 on ARM ([KB](https://knowledge.broadcom.com/external/article/315609/features-of-windows-11-vm-on-vmware-fusi.html)). UTM: Windows 3D driver experimental ([docs](https://docs.getutm.app/guest-support/windows/)), USB passthrough on Apple Silicon reported unusable ([QEMU issue](https://gitlab.com/qemu-project/qemu/-/issues/2178)). Parallels: shares the Mac's camera by default, paid ([guide](https://docs.parallels.com/landing/pdfm-ug/v20-en-us/parallels-desktop-for-mac-20-users-guide/use-windows-on-your-mac/using-the-built-in-or-external-webcam)). No virtual-camera project documents testing on Windows on ARM beyond OBS's FAQ | Fusion first, Parallels as fallback, both confirmed by task 0.1 |

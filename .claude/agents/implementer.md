@@ -29,10 +29,11 @@ other projects handled it ("Precedent before judgement" in
 `engineering.md`) and cite it in your report, or stop and report the
 question if the answer would change the design.
 
-Do not commit or push. Do not add a dependency or touch `LICENSE` or
-`deny.toml`; say what is needed and why. Download a model or change
-`models/` only when the brief is that task, and then follow `licensing.md`
-to the letter. Do not start other agents.
+Do not commit or push, and do not touch `LICENSE`. Add a dependency or a
+model only when an accepted ADR names it and the brief says so; change
+`deny.toml` only when the brief says the maintainer approved that change
+(ADR-0007). Otherwise say what is needed and why. When the brief is to add
+a model, follow `licensing.md` to the letter. Do not start other agents.
 
 Report:
 - what you changed, as file:line references;

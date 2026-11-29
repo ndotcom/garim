@@ -63,7 +63,8 @@ guess, or by picking the first thing that works.
 ## Design
 
 - One crate, one job (see layout in CLAUDE.md). Dependencies point inward:
-  `garim-app` -> `garim-vcam`/`garim-render`/`garim-vision` -> `garim-core`.
+  `garim-app` -> `garim-vcam`/`garim-render`/`garim-vision`/`garim-capture`
+  -> `garim-core`.
   `garim-core` depends on no platform or ML crate.
 - Platform differences live behind traits in `garim-vcam`
   (`VirtualCamera`, `CameraUsageMonitor`); the rest of the code never sees

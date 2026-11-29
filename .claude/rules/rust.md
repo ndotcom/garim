@@ -11,8 +11,9 @@ paths:
 - Errors: `thiserror` enums in library crates; `anyhow::Result` with
   `.context()` only in binaries. `unwrap()`/`expect()` are for tests. Use
   `#[expect(clippy::..., reason = "...")]` instead of `#[allow]`.
-- Hot path (`garim-core`, `garim-vision`, `garim-render`): no per-frame
-  allocation, no `clone()` of frame buffers, no locks held across inference.
+- Hot path (`garim-core`, `garim-vision`, `garim-render`, and
+  `garim-capture` from its trait onward; ADR-0008 records the capture
+  backend's own allocation as the one exception): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
   connected by bounded channels; drop frames rather than queue them.

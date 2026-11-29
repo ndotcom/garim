@@ -59,10 +59,13 @@ All rules here and under `.claude/rules/` are binding as written.
 - `crates/garim-vision` detection (YuNet), landmarks (MediaPipe Face
   Landmarker), tracking (ByteTrack-style lost-track buffer), segmentation
 - `crates/garim-render` mask mesh (canonical face model UVs), shading, blur
+- `crates/garim-capture` camera capture behind a trait, pixel-format
+  conversion (ADR-0008)
 - `crates/garim-vcam`   host side of the virtual camera: IPC + wake/sleep
 - `crates/garim-app`    tray/egui UI, settings, updater (only networked crate)
 - `platform/macos/`     Swift CMIO Camera Extension (system extension)
-- `platform/windows/`   C++ DirectShow source filter (x86 + x64 DLLs)
+- `platform/windows/`   C++ DirectShow source filter (x86, x64 and Arm64X
+  DLLs; ADR-0009)
 - `platform/linux/`     v4l2loopback / PipeWire helpers (Rust)
 - `assets/fonts/`       bundled UI typeface (Pretendard, OFL-1.1; ship the
   files unmodified with `OFL.txt`, see ADR-0005)
@@ -98,8 +101,10 @@ Platform drivers are built separately and only on their OS:
 - `cargo lint` must pass with zero warnings; prefer `#[expect(lint, reason)]`
   over `#[allow]`. No `unwrap()`/`expect()` outside tests; errors are
   `thiserror` enums in libraries, `anyhow` at binary boundaries.
-- Hot path (`garim-core`, `garim-vision`, `garim-render`) is allocation-free
-  per frame: reuse buffers, no `clone()` of frames, measure with criterion
+- Hot path (`garim-core`, `garim-vision`, `garim-render`, and
+  `garim-capture` from its trait onward; the capture backend's own
+  allocation is the exception ADR-0008 records) is allocation-free per
+  frame: reuse buffers, no `clone()` of frames, measure with criterion
   before and after. Target: 720p30 on a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; `tract` is the
   pure-Rust fallback. Never hard-require a GPU.
@@ -121,6 +126,7 @@ handled it before deciding, every time, and cite what you found where the
 decision is recorded (`.claude/rules/engineering.md`, "Precedent before
 judgement"). Do not decide a hard call from memory.
 
-Ask before: adding a dependency, touching `LICENSE` or `deny.toml`,
+Ask before: adding a dependency that no accepted ADR names, touching
+`LICENSE` or `deny.toml`,
 changing driver IPC formats, or adding a model that no accepted ADR names
 (models an ADR does name are added under `.claude/rules/licensing.md`).

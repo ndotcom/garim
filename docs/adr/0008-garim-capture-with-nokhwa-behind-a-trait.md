@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-29
 decision-makers: [project owner]
 consulted: [research report §4, roadmap 0.3 and 0.7, rust.md, privacy-invariants.md]

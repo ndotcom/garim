@@ -27,15 +27,18 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   origin URL, commit, license, what was taken.
 
 ## Model weights (`models/`)
-- Bundled set today: MediaPipe assets (BlazeFace, Face Landmarker,
-  BlazePose, Selfie Segmenter, canonical face model) under Apache-2.0 with
-  NOTICE, YuNet (MIT model / Apache-2.0 zoo), and RVM (GPL-3.0 code and
-  weights; selected at runtime only when a GPU execution provider exists,
-  CPU uses Selfie Segmenter). Each lives in `models/<name>/` with `LICENSE`,
+- Bundled in phases 0 to 2: YuNet only (MIT model / Apache-2.0 zoo;
+  ADR-0006). Planned for phase 4, each added under the rule below:
+  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter, canonical
+  face model; Apache-2.0, with NOTICE where upstream has one) and RVM
+  (GPL-3.0 code and weights; selected at runtime only when a GPU execution
+  provider exists, CPU uses Selfie Segmenter). Each lives in `models/<name>/` with `LICENSE`,
   `NOTICE` (if upstream has one), `MODEL_CARD.md` and a SHA-256 in
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
-  GPL-3.0-or-later; the optional "MediaPipe-only" build omits YuNet and RVM
-  for distributors sensitive to the WIDER FACE dataset question.
+  GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that
+  risk is recorded in ADR-0006 and in its `MODEL_CARD.md`. A
+  "MediaPipe-only" build without YuNet and RVM is deferred and decided
+  again with the first MediaPipe asset bundled.
 - Never bundle: InsightFace/SCRFD weights (non-commercial), Ultralytics YOLO
   (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
   as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),

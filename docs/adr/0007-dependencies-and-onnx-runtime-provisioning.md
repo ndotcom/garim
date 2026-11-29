@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-29
 decision-makers: [project owner]
 consulted: [research report §10, roadmap 0.3 to 0.6, rust.md, deny.toml]

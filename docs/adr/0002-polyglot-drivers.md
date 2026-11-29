@@ -13,7 +13,8 @@ informed: [contributors]
 Every layer of Garim has a usable Rust crate except the virtual camera.
 macOS requires a Core Media I/O Camera Extension (a Swift/ObjC system
 extension; DAL plug-ins are disabled since macOS 14.1). Windows user-mode
-options are a DirectShow source filter (COM DLL, x86 and x64) or a Media
+options are a DirectShow source filter (COM DLL; x86, x64 and, since ADR-0009,
+Arm64X) or a Media
 Foundation virtual camera (Windows 11 only). Linux uses the external
 v4l2loopback kernel module or a PipeWire node. The question is which
 language each piece is written in and where the boundary sits.

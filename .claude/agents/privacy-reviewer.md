@@ -1,6 +1,6 @@
 ---
 name: privacy-reviewer
-description: Reviews a diff for violations of Garim's product invariants (cover policy, no face recognition, no network, no persisted images). Use proactively before finishing changes to garim-core, garim-vision, garim-render, garim-vcam or platform drivers.
+description: Reviews a diff for violations of Garim's product invariants (cover policy, no face recognition, no network, no persisted images). Use proactively before finishing changes to garim-core, garim-vision, garim-render, garim-vcam, garim-capture or platform drivers.
 tools: Read, Glob, Grep, Bash(git diff *), Bash(git log *), Bash(cargo tree *)
 model: opus
 color: red
@@ -26,6 +26,9 @@ Check, in this order, and cite file:line for each finding:
    `hyper`, DNS, or file writes outside the config directory; any logging
    of pixel buffers, landmark arrays or crops; new telemetry-like crates.
    Run `cargo tree -e normal` on new dependencies to spot transitive HTTP.
+   ONNX Runtime is initialised in one function with telemetry off
+   (ADR-0007); a second call site or a missing `with_telemetry(false)` is
+   a blocker.
 4. Tests: new vision/render code must have a "model returns nothing" test
    (expects the cover policy) and a "model errors/times out" test (expects
    the neutral frame).

@@ -21,6 +21,10 @@ that weakens one needs an ADR and explicit user approval.
 - `Neutral`: start-up, device switch, resolution change, wake from sleep,
   inference timeout or any `Err` on the hot path send a neutral frame until
   the next processed frame. An error never falls through to the raw frame.
+  A process that dies (an abort inside a capture backend, ADR-0008) is an
+  allowed outcome only because the driver then shows its "Garim is not
+  running" frame and core dumps and error reports are switched off at
+  start-up, so no frame reaches disk.
 - Every detected face is covered; there is no "only my face" mode, because
   telling faces apart would be recognition.
 - Tests for every new vision/render feature include a "model returns
@@ -38,6 +42,8 @@ that weakens one needs an ADR and explicit user approval.
 - Only `garim-app`'s updater module may use sockets, HTTP clients or DNS,
   gated behind a user-visible opt-in. `clippy.toml` disallows the std net
   types elsewhere; do not widen that list.
+- ONNX Runtime's own telemetry is switched off where its one environment
+  is built, and only that function may initialise it (ADR-0007).
 - Never write frames, crops, masks or landmarks to disk, logs, crash dumps or
   test snapshots of real users. Test fixtures are synthetic or CC0/consented
   images listed in `tests/fixtures/SOURCES.md`.
@@ -49,3 +55,4 @@ that weakens one needs an ADR and explicit user approval.
 2. Does any new dependency open sockets or files outside the config dir?
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
+5. Is ONNX Runtime still initialised in one place, with telemetry off?
