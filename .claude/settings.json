@@ -32,6 +32,7 @@
       "Bash(gh pr create *)",
       "Bash(gh pr merge *)",
       "Bash(cargo install *)",
+      "Bash(curl *)",
       "Bash(gh pr view *)",
       "Bash(gh pr list *)",
       "Bash(gh pr diff *)",
@@ -61,7 +62,6 @@
       "Bash(sudo *)",
       "Bash(modprobe *)",
       "Bash(regsvr32 *)",
-      "Bash(curl *)",
       "Bash(wget *)"
     ],
     "deny": [
