@@ -1,7 +1,6 @@
 # Development roadmap
 
-Status: revised on 2026-11-29 after four red-team reviews (section 8); the
-check of the last fixes is still open.
+Status: decided on 2026-11-29 after five red-team reviews (section 8).
 
 The order in which Garim is built, what runs in parallel, and what each
 phase must prove before the next one starts. Every task still goes through
@@ -40,8 +39,8 @@ Decisions; the hard calls among them cite precedents in section 7:
 - **Until the reference laptop has been used, the performance target is
   unverified** and no release text may claim it.
 - **Windows ships three filter binaries: x86, x64, and Arm64X.** The
-  installer registers the x64 one on Intel and AMD systems and the Arm64X
-  one on Windows on ARM, where it serves native ARM64 apps and emulated x64
+  installer registers the x86 one on every system for 32-bit apps, the x64
+  one on Intel and AMD systems, and the Arm64X one on Windows on ARM, where it serves native ARM64 apps and emulated x64
   apps under one registration. A plain ARM64 DLL next to an x64 one would
   fight over that registration, as OBS's does; an Arm64X binary does not
   load on an Intel or AMD system. The ADR in 0.3 confirms this against
@@ -85,9 +84,9 @@ Tasks on the same line run in parallel; lines run in order.
   - the "MediaPipe-only build" question first, because it decides whether
     YuNet exists in the default build and so shapes A2, A3 and spike S2;
   - the dependency set, including `cbindgen`, the instruction-count
-    benchmark tool, and how the ONNX Runtime library is provisioned on
-    development machines and in CI (a pinned download with a checksum in a
-    CI step, never from `build.rs`);
+    benchmark tool, and how the ONNX Runtime library reaches development
+    machines and CI. The ADR chooses the way with precedent; `rust.md`
+    already rules out network access from `build.rs`;
   - the models;
   - a `garim-capture` crate for camera capture and pixel-format conversion,
     which no existing crate owns. The report already chose `nokhwa` over
@@ -114,8 +113,8 @@ Tasks on the same line run in parallel; lines run in order.
   implementations, the real one and the fake used in tests.
 - **0.6 Model and runtime in place.** The session adds the detector weights
   under `licensing.md` (licence files, manifest entry, hash, licence
-  audit) and provisions the pinned ONNX Runtime library on the Mac, in both
-  guests and in CI.
+  audit) and puts the ONNX Runtime library on the Mac, in both guests and
+  in CI the way the dependency ADR chose.
 - **0.7 Spikes.** Thin end-to-end slices carrying a synthetic frame, never
   camera video. Each is code and goes through the six stages, kept short.
   - S1 macOS: a signed, notarised, approved minimal camera extension whose
@@ -152,10 +151,11 @@ on synthetic frames.
   fallback, box decoding and NMS, the tracker with a time-based lost-track
   buffer. Tests here: model returns nothing; model returns an error.
   Timeouts and panics belong to the threads and are tested in phase 2.
-- **A3 `garim-render`**: starts with the ADR on mask and emoji artwork
-  sources. The covers, including a **2D mask** placed from the detector's
-  five landmarks so that the default mode 마스크 works before the 3D mask
-  exists; blur, mosaic, emoji; the full-frame substitutes. Golden tests,
+- **A3 `garim-render`**: starts with an ADR on two things, each with
+  precedent: where mask and emoji artwork comes from, and how the default
+  mode 마스크 works before the 3D mask exists (a 2D mask placed from the
+  detector's five landmarks, or falling back to 얼굴 전체 until 4B). Then
+  the covers: mask, blur, mosaic, emoji; the full-frame substitutes. Golden tests,
   and for each cover the two mandatory tests of `privacy-invariants.md`.
 - **A4 `garim-app`**: the egui shell on a fake pipeline: every surface in
   `docs/ui-spec.md` including Help, theme from `design/tokens.json`,
@@ -331,8 +331,10 @@ Decisions:
   (`windows-dshow.md`, the layout in `CLAUDE.md` and ADR-0002 say x86 and
   x64); the `garim-capture` crate (the layout in `CLAUDE.md`); nightly
   features for the fuzz crate only (`CLAUDE.md` and `rust.md` say stable
-  only); workers adding the dependencies and models an accepted ADR names
-  (`orchestration.md` says a worker reports the need instead).
+  only); workers adding the dependencies and models an accepted ADR
+  names, and changing `deny.toml` once the maintainer has approved that
+  change (`orchestration.md` and `.claude/agents/implementer.md` say a
+  worker reports the need instead).
 
 Later: the reference laptop, for 4C and the two untested rows of phase 3.
 
@@ -352,9 +354,12 @@ whether the guests load out-of-tree kernel modules. Task 0.1 tests both.
 
 ## 8. Red-team record
 
-Four red teams attacked the drafts: one on order, invariants and rule
+Five red teams attacked the drafts: one on order, invariants and rule
 collisions; one on the Mac and virtual-machine environment; one on each of
-the two revisions.
+the two revisions; one on the fixes to the last blockers. The last one
+left four small points (how the runtime library is fetched, the 2D mask,
+the worker file and `deny.toml` in section 6, where the x86 binary is
+registered); they were fixed as it specified and not run again.
 
 | Finding | Severity | What was done |
 | --- | --- | --- |
@@ -374,7 +379,7 @@ the two revisions.
 | Phase 3 exits could not be met in the guests | warning | Exit table with named builds; "the other participant receives covered frames" |
 | `garim-core` had no stable owner; speculative traits | warning | Types frozen at the end of phase 0; two-implementation rule |
 | Unused workspace dependencies never reach the lock file | warning | Crates declare approved dependencies in 0.4 |
-| The default mode 마스크 had no implementation until phase 4 | warning | 2D mask in A3 with an artwork ADR |
+| The default mode 마스크 had no implementation until phase 4 | warning | A3's ADR chooses between a 2D mask and a fallback, with precedent |
 | Timeout and panic tests unprovable in the vision crate; fuzzing needs nightly | warning | Moved to phase 2; fuzzing ADR at the start of A5 |
 | Exit criteria without an oracle or a number | warning | Ground-truth sequences in A1; error inputs listed; limits with how they are measured |
 | Reviewers missing from exits; no owner for capture | warning | One exit for both lanes naming the reviewers; A6 |
