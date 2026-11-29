@@ -16,6 +16,8 @@ window. It does not use Karrot's logo or name.
 | --- | --- |
 | Tokens (colours for light and dark, type, spacing, radius, shadow, sizes) | `design/tokens.json` |
 | Reference CSS for the components (metrics as code) | `design/components.css` |
+| UI typeface files and licence | `assets/fonts/pretendard/` |
+| The decision and its licence consequences | `docs/adr/0005-seed-design-and-pretendard.md` |
 | Brand book, component guidelines and live previews | The "가림 디자인 시스템" artifact; `design/tokens.json` is a copy of its tokens file |
 | Wireframes drawn with the system | The "가림 UI 와이어프레임" canvas |
 | Screens, copy and behaviour | `docs/ui-spec.md` |
@@ -61,21 +63,19 @@ map format. Convert when generating code. Token names follow SEED's
 
 ## Open items
 
-- **Pretendard is not in the repository yet.** Bundling the font file and
-  its OFL text is a new bundled asset: it needs the owner's go-ahead and a
-  row in `THIRD_PARTY.md`. Pretendard covers Hangul and Latin; other
-  scripts fall back to the system font until per-script fonts are chosen.
+- Pretendard covers Hangul and Latin; other scripts fall back to the
+  system font until per-script fonts are chosen.
 - **SEED icons are not in the repository yet.** When they are copied in,
   keep the Apache-2.0 licence text and list them in `THIRD_PARTY.md`.
-- **The first-run illustration has no recorded source.** The figure in the
-  wireframes was redrawn from an image supplied by the owner; its origin
-  and licence must be recorded (or the figure replaced) before it ships.
-- White text on `bg-brand-solid` is 2.9:1, below the 4.5:1 the system asks
-  of body text, so orange carries only large bold button labels and
-  non-text marks. Decide whether to darken the orange or accept SEED's
-  value.
-- #ff6600 is the value of SEED's brand role, which is also Karrot's
-  signature colour. Decide whether Garim keeps it or picks its own orange.
+- **The first-run illustration is not in the repository.** The figure in
+  the wireframes was redrawn from an image supplied by the owner, who
+  states it is under a free licence. Its source URL and licence name still
+  have to be recorded, and the licence has to allow redistribution in a
+  GPL repository (several free stock licences do not), before the file is
+  added here.
+- The accent stays SEED's #ff6600 (owner, 2026-11-29). White text on it is
+  2.9:1, so orange carries only large bold button labels and non-text
+  marks, never body text.
 - egui renders greyscale text; check 13 to 16 px Hangul on Windows at 100%
   scaling before freezing sizes.
 - A high-contrast theme is required by the UI spec and is not designed yet.

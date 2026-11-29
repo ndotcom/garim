@@ -10,3 +10,4 @@ the `/adr` skill.
 | [0002](0002-polyglot-drivers.md) | Rust core with native Swift (CMIO) and C++ (DirectShow) drivers | accepted |
 | [0003](0003-direct-distribution.md) | Distribute directly via GitHub Releases, not app stores | accepted |
 | [0004](0004-face-lost-behaviour-is-a-user-setting.md) | Face-lost behaviour is a user setting; appearance tool, not anonymity tool | accepted |
+| [0005](0005-seed-design-and-pretendard.md) | Build the UI on SEED Design tokens with Pretendard and an orange accent | accepted |

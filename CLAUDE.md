@@ -55,6 +55,9 @@ before saying a change is done.
 - `platform/macos/`     Swift CMIO Camera Extension (system extension)
 - `platform/windows/`   C++ DirectShow source filter (x86 + x64 DLLs)
 - `platform/linux/`     v4l2loopback / PipeWire helpers (Rust)
+- `assets/fonts/`       bundled UI typeface (Pretendard, OFL-1.1; ship the
+  files unmodified with `OFL.txt`, see ADR-0005)
+- `design/`             design tokens and reference CSS (`docs/design/`)
 - `models/`             bundled weights, each in `models/<name>/` with
   `LICENSE`, `NOTICE` (if any) and `MODEL_CARD.md`; `models/MANIFEST.toml`
 - `docs/adr/`           Architecture Decision Records (MADR); use `/adr`
