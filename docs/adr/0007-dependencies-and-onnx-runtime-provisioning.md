@@ -62,10 +62,17 @@ ADR); `minisign-verify` and `ureq` (phase 5, `default-features = false`,
 because its default TLS roots are CDLA-Permissive-2.0, not on the allow
 list). The compile-fail test of phase 2 uses a `compile_fail` doctest.
 
-**ONNX Runtime**: option 1. One shell script (Git Bash on Windows)
-downloads `Microsoft.ML.OnnxRuntime` 1.31.0 from `api.nuget.org`, checks
-the SHA-256 written in the script, and unpacks `runtimes/<rid>/native`
-into an ignored directory. Task 0.6 writes the script and records the URL,
+**ONNX Runtime**: option 1. One script, written in Python with the standard
+library only (amended 2026-11-29; it was "one shell script (Git Bash on
+Windows)"), downloads `Microsoft.ML.OnnxRuntime` 1.31.0 from
+`api.nuget.org`, checks the SHA-256 written in the script, and unpacks
+`runtimes/<rid>/native` into an ignored directory. A shell script would
+need `curl`, `unzip`, a hash tool and a path converter on Windows, and Git
+Bash on Windows on ARM is expected to run emulated and report x64 (not
+checked on the guest), which would fetch the wrong library there; Python has all of these in its standard
+library, and the runtime identifier is an argument on Windows. Developers
+and guests need Python 3.9 or newer.
+Task 0.6 writes the script and records the URL,
 size and hash; S2 confirms that this version loads. `ort` with only
 `load-dynamic` asks for API 17, so any runtime from 1.17 on is accepted.
 The code loads the library only through `ort::init_from` with an absolute
@@ -127,7 +134,10 @@ library is missing" test of phase 2, as written above.
 ## Pros and Cons of the Options
 
 - **NuGet script**: Cap does this with a pinned version and a SHA-256
-  table. Bad: one more step after cloning. No second project fetching the
+  table, in a Node script (`node:crypto`), not a shell script; rust-lang/rust's
+  `bootstrap.py` downloads its stage0 compiler and checks SHA-256 with
+  Python's standard library alone
+  (<https://github.com/rust-lang/rust/blob/7f04ca52bdda/src/bootstrap/bootstrap.py#L52-L81>). Bad: one more step after cloning. No second project fetching the
   NuGet package was found (searched: `ort` users with `load-dynamic`).
 - **Commit the libraries**: supabase/edge-runtime does, for one platform.
   Bad: about 16 MB per platform in git, five platforms here.
