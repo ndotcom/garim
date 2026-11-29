@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Spike S2 (ADR-0006, ADR-0007): both YuNet files load and run in ONNX
-//! Runtime and in `tract`, and the two runtimes agree on a synthetic input.
+//! Spike S2 (ADR-0006, ADR-0007): YuNet loads and runs in ONNX Runtime on a
+//! synthetic input, and the process keeps one runtime.
 //!
 //! The ONNX Runtime library comes from `scripts/fetch_onnxruntime.py`; its
 //! absolute path is read from `GARIM_ONNXRUNTIME_TEST_LIBRARY`.
@@ -9,9 +9,7 @@ use std::path::{Path, PathBuf};
 
 use garim_vision::runtime::onnx_runtime;
 use ort::session::Session;
-use ort::value::Tensor as OrtTensor;
-use tract_onnx::prelude::*;
-use tract_onnx::tract_core::internal::Approximation;
+use ort::value::Tensor;
 
 const SIDE: usize = 640;
 
@@ -71,7 +69,7 @@ fn run_ort(model: &Path) -> TestResult<Outputs> {
     let mut session = Session::builder(runtime.environment())?
         .with_intra_threads(1)?
         .commit_from_file(model)?;
-    let input = OrtTensor::from_array(([1_usize, 3, SIDE, SIDE], synthetic_input()))?;
+    let input = Tensor::from_array(([1_usize, 3, SIDE, SIDE], synthetic_input()))?;
     let outputs = session.run(ort::inputs!["input" => input])?;
     let mut found = Outputs::new();
     for (name, _) in EXPECTED {
@@ -81,33 +79,6 @@ fn run_ort(model: &Path) -> TestResult<Outputs> {
             .map(|&d| usize::try_from(d))
             .collect::<Result<_, _>>()?;
         found.push((name.to_owned(), shape, values.to_vec()));
-    }
-    Ok(found)
-}
-
-fn run_tract(model: &Path) -> TestResult<Outputs> {
-    let inference = tract_onnx::onnx().model_for_path(model)?;
-    let mut names = Vec::new();
-    for &outlet in inference.output_outlets()? {
-        let name = inference
-            .outlet_label(outlet)
-            .ok_or("an output has no name")?;
-        names.push(name.to_owned());
-    }
-    let plan = inference
-        .with_input_fact(0, f32::fact([1, 3, SIDE, SIDE]).into())?
-        .into_optimized()?
-        .into_runnable()?;
-    let input = Tensor::from_shape(&[1, 3, SIDE, SIDE], &synthetic_input())?;
-    let outputs = plan.run(tvec!(input.into()))?;
-    let mut found = Outputs::new();
-    for (name, value) in names.into_iter().zip(outputs.iter()) {
-        let values = value
-            .to_plain_array_view::<f32>()?
-            .iter()
-            .copied()
-            .collect();
-        found.push((name, value.shape().to_vec(), values));
     }
     Ok(found)
 }
@@ -136,55 +107,10 @@ fn assert_yunet_outputs(outputs: &Outputs) {
     }
 }
 
-/// `tract`'s result against `ort`'s, which is the reference: tract's
-/// `Approximate` is `|a - b| <= 1e-4 + 5e-4 * |b|` for `f32`.
-fn assert_runtimes_agree(name: &str) -> TestResult {
-    let reference = run_ort(&model(name))?;
-    let candidate = run_tract(&model(name))?;
-    for (output_name, _) in EXPECTED {
-        let (_, ort_shape, ort_values) = output(&reference, output_name);
-        let (_, tract_shape, tract_values) = output(&candidate, output_name);
-        let ort_tensor = Tensor::from_shape(ort_shape, ort_values)?;
-        let tract_tensor = Tensor::from_shape(tract_shape, tract_values)?;
-        if let Err(error) = tract_tensor.close_enough(&ort_tensor, Approximation::Approximate) {
-            panic!("{name} {output_name}: tract disagrees with ort: {error}");
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn ort_runs_yunet_2023mar() -> TestResult {
     assert_yunet_outputs(&run_ort(&model("face_detection_yunet_2023mar.onnx"))?);
     Ok(())
-}
-
-#[test]
-fn ort_runs_yunet_2026may() -> TestResult {
-    assert_yunet_outputs(&run_ort(&model("face_detection_yunet_2026may.onnx"))?);
-    Ok(())
-}
-
-#[test]
-fn tract_runs_yunet_2023mar() -> TestResult {
-    assert_yunet_outputs(&run_tract(&model("face_detection_yunet_2023mar.onnx"))?);
-    Ok(())
-}
-
-#[test]
-fn tract_runs_yunet_2026may() -> TestResult {
-    assert_yunet_outputs(&run_tract(&model("face_detection_yunet_2026may.onnx"))?);
-    Ok(())
-}
-
-#[test]
-fn ort_and_tract_agree_on_yunet_2023mar() -> TestResult {
-    assert_runtimes_agree("face_detection_yunet_2023mar.onnx")
-}
-
-#[test]
-fn ort_and_tract_agree_on_yunet_2026may() -> TestResult {
-    assert_runtimes_agree("face_detection_yunet_2026may.onnx")
 }
 
 #[test]

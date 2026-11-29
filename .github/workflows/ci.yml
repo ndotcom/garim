@@ -1,6 +1,7 @@
 # Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint, and the
 # model licence checker with its own tests. The nextest jobs first fetch ONNX
-# Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests.
+# Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
+# afterwards check that ONNX Runtime produces no telemetry.
 # Platform drivers (Swift CMIO extension, C++ DirectShow filter) get their own
 # jobs once the targets exist; see the TODO jobs at the bottom.
 name: CI
@@ -23,6 +24,9 @@ env:
   CARGO_INCREMENTAL: 0
   RUSTFLAGS: -D warnings
   RUST_BACKTRACE: 1
+  # ADR-0007: ONNX Runtime loads only with both telemetry switches set to 1.
+  ORT_DISABLE_TELEMETRY: 1
+  ORT_RUNNING_UNIT_TESTS: 1
 
 jobs:
   fmt:
@@ -103,34 +107,96 @@ jobs:
           GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
       - run: cargo nextest run --locked --workspace --all-features --profile ci
       - run: cargo test --locked --workspace --doc
-      # ADR-0007: Garim builds its one ONNX Runtime environment with telemetry
-      # off, and `ort` cannot read the setting back, so this step records the
-      # two ETW providers ONNX Runtime registers while spike S2's `ort` tests
-      # build that environment and run YuNet. It shows that this build of the
-      # x64 DLL emits no event on its telemetry provider during those tests.
-      # It does not show what other code paths, other builds or the ARM64 DLL
-      # do, or that nothing leaves the machine by any other route. The logging
-      # provider is recorded as a control: a session that captured nothing
-      # there proves nothing about telemetry. The static check first confirms
-      # the DLL registers both providers under the GUIDs traced here. Nothing
-      # here shows the telemetry provider would emit with telemetry on: there
-      # is no positive control, because a second path that initialises ONNX
-      # Runtime is forbidden (ADR-0007).
+      # ADR-0007: ONNX Runtime loads only with ORT_DISABLE_TELEMETRY=1 and
+      # ORT_RUNNING_UNIT_TESTS=1 (set for the whole workflow above), and the
+      # next two steps show, on every runner, that the switches keep it quiet
+      # while spike S2's `ort` test builds Garim's environment and runs YuNet.
+      # Each has a control run without the switches that must produce
+      # telemetry, so a check that can no longer see it fails instead of
+      # passing. The control is scripts/ort_create_env.py, the one permitted
+      # second initialiser of ONNX Runtime, CI-only (ADR-0007). Neither step
+      # shows what other code paths or other builds do. The inputs are
+      # synthetic; this job has no camera and no frame data.
+      #
+      # Linux and macOS: the 1DS client stays silent when CI variables are
+      # set, so both runs get an emptied environment, a temporary home and
+      # cache directory, and the network denied (scripts/run_offline.sh).
+      # The control must create `deviceid`; the measured run must leave both
+      # directories empty. The probe interpreter is the system Python on
+      # Linux (no library path needed under `env -i`), the job's on macOS.
+      - name: ONNX Runtime writes no telemetry file
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          lib="$GARIM_ONNXRUNTIME_TEST_LIBRARY"
+          if [ "$RUNNER_OS" = Linux ]; then
+            probe_py=/usr/bin/python3
+            deviceid=cache/Microsoft/DeveloperTools/.onnxruntime/deviceid
+          else
+            probe_py=$(command -v python3)
+            deviceid='home/Library/Application Support/Microsoft/DeveloperTools/.onnxruntime/deviceid'
+          fi
+          bin=$(cargo test --locked -p garim-vision --all-features --test spike_inference --no-run --message-format=json \
+            | "$probe_py" -I -c 'import json, sys
+          for line in sys.stdin:
+              message = json.loads(line)
+              if message.get("executable") and message["target"]["name"] == "spike_inference":
+                  print(message["executable"])')
+          if [ ! -x "$bin" ]; then echo "::error::no spike_inference test binary: '$bin'"; exit 1; fi
+          t="$RUNNER_TEMP/ort-telemetry"
+          rm -rf "$t"
+          if ! control=$(PROBE_PY="$probe_py" scripts/run_offline.sh "$t/control" -- "$probe_py" "$PWD/scripts/ort_create_env.py" "$lib"); then
+            printf '%s\n' "$control"
+            echo "::error::the control run failed"
+            exit 1
+          fi
+          printf '%s\n' "$control"
+          find "$t/control" -mindepth 1
+          if ! grep -qx 'environment created' <<<"$control" || [ ! -f "$t/control/$deviceid" ]; then
+            echo "::error::the control did not produce telemetry files: this check can no longer see them"
+            exit 1
+          fi
+          if ! measured=$(PROBE_PY="$probe_py" scripts/run_offline.sh "$t/measured" \
+            ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1 GARIM_ONNXRUNTIME_TEST_LIBRARY="$lib" \
+            -- "$bin" --exact ort_runs_yunet_2023mar); then
+            printf '%s\n' "$measured"
+            echo "::error::the measured run failed"
+            exit 1
+          fi
+          printf '%s\n' "$measured"
+          if ! grep -qF 'test result: ok. 1 passed;' <<<"$measured"; then
+            echo "::error::the measured run did not run ort_runs_yunet_2023mar"
+            exit 1
+          fi
+          left=$(find "$t/measured/home" "$t/measured/cache" -mindepth 1)
+          if [ -n "$left" ]; then
+            printf '%s\n' "$left"
+            echo "::error::ONNX Runtime wrote files with the telemetry switches set"
+            exit 1
+          fi
+      # Windows, x64 and ARM64: an ETW trace of the two providers ONNX Runtime
+      # registers. The control must emit at least one telemetry event; the
+      # measured run none, while the logging provider shows the session saw
+      # the library at all. Static checks first: the DLL registers both
+      # providers under the GUIDs traced here, and it carries no 1DS upload
+      # address, which would mean a network client this step cannot see.
       - name: ONNX Runtime emits no telemetry event (ETW)
-        if: matrix.os == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $lib = $env:GARIM_ONNXRUNTIME_TEST_LIBRARY
           $providers = @(
-            @{ Session = 'garim-ort-telemetry'; Guid = '3a26b1ff-7484-7484-7484-15261f42614d'; Name = 'Microsoft.ML.ONNXRuntime' },
-            @{ Session = 'garim-ort-logging'; Guid = '929dd115-1ecb-4cb5-b060-ebd4983c421d'; Name = 'ONNXRuntimeTraceLoggingProvider' }
+            @{ Kind = 'telemetry'; Guid = '3a26b1ff-7484-7484-7484-15261f42614d'; Name = 'Microsoft.ML.ONNXRuntime' },
+            @{ Kind = 'logging'; Guid = '929dd115-1ecb-4cb5-b060-ebd4983c421d'; Name = 'ONNXRuntimeTraceLoggingProvider' }
           )
-          # Static control. TraceLogging stores a provider as its GUID in
-          # Windows' mixed-endian layout, a 16-bit size, then the name and a
-          # NUL (the GUID starts 18 bytes before the name in the 1.31.0 DLLs).
-          # Latin-1 maps every byte to one char, so a regex can search bytes.
+          # TraceLogging stores a provider as its GUID in Windows' mixed-endian
+          # layout, a 16-bit size, then the name and a NUL (the GUID starts 18
+          # bytes before the name in the 1.31.0 DLLs). Latin-1 maps every byte
+          # to one char, so a regex or Contains can search bytes.
           $latin1 = [Text.Encoding]::GetEncoding(28591)
-          $dll = $latin1.GetString([IO.File]::ReadAllBytes($env:GARIM_ONNXRUNTIME_TEST_LIBRARY))
+          $dll = $latin1.GetString([IO.File]::ReadAllBytes($lib))
           foreach ($p in $providers) {
             $guid = $latin1.GetString(([guid]$p.Guid).ToByteArray())
             $pattern = [regex]::Escape($guid) + '[\s\S]{0,2}' + [regex]::Escape($p.Name) + '\x00'
@@ -138,61 +204,95 @@ jobs:
               throw "the DLL does not register $($p.Name) as {$($p.Guid)}"
             }
           }
-          foreach ($p in $providers) {
-            logman start $p.Session -p "{$($p.Guid)}" 0xffffffffffffffff 0xff -o "$env:RUNNER_TEMP\$($p.Session).etl" -ets
-            if ($LASTEXITCODE -ne 0) { throw "logman start $($p.Session) failed: $LASTEXITCODE" }
+          $upload = 'mobile.events.data.microsoft.com'
+          $uploadUtf16 = $latin1.GetString([Text.Encoding]::Unicode.GetBytes($upload))
+          if ($dll.Contains($upload) -or $dll.Contains($uploadUtf16)) {
+            throw 'this ONNX Runtime carries the network telemetry client on Windows: add the file and registry check before taking it (ADR-0007)'
           }
-          try {
-            cargo nextest run --locked -p garim-vision --all-features --profile ci -E 'binary(spike_inference) & test(ort_runs)'
-            if ($LASTEXITCODE -ne 0) { throw "the ort tests failed: $LASTEXITCODE" }
-          } finally {
-            # Every stop is tried; a session that did not stop may not have
-            # flushed its events, which would read as a pass, so it fails below.
+
+          # Runs $Command between the start and stop of one session per
+          # provider, named after $Label, and returns the command's output and
+          # exit code with the data rows per provider kind.
+          function Measure-Trace([string]$Label, [scriptblock]$Command) {
+            $sessions = @($providers | ForEach-Object { @{ Name = "garim-$Label-$($_.Kind)"; Provider = $_ } })
+            foreach ($s in $sessions) {
+              logman start $s.Name -p "{$($s.Provider.Guid)}" 0xffffffffffffffff 0xff -o "$env:RUNNER_TEMP\$($s.Name).etl" -ets | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "logman start $($s.Name) failed: $LASTEXITCODE" }
+            }
             $notStopped = @()
-            foreach ($p in $providers) {
-              logman stop $p.Session -ets
-              if ($LASTEXITCODE -ne 0) {
-                Write-Warning "logman stop $($p.Session) failed: $LASTEXITCODE"
-                $notStopped += $p.Session
+            try {
+              $output = @(& $Command)
+              $exit = $LASTEXITCODE
+            } finally {
+              # Every stop is tried; a session that did not stop may not have
+              # flushed its events, which would read as a pass, so it fails below.
+              foreach ($s in $sessions) {
+                logman stop $s.Name -ets | Out-Host
+                if ($LASTEXITCODE -ne 0) {
+                  Write-Warning "logman stop $($s.Name) failed: $LASTEXITCODE"
+                  $notStopped += $s.Name
+                }
               }
             }
-          }
-          if ($notStopped.Count -gt 0) { throw "trace sessions that did not stop: $($notStopped -join ', ')" }
-          $counts = @{}
-          foreach ($p in $providers) {
-            $etl = "$env:RUNNER_TEMP\$($p.Session).etl"
-            $csv = "$env:RUNNER_TEMP\$($p.Session).csv"
-            tracerpt $etl -o $csv -of CSV -y
-            if ($LASTEXITCODE -ne 0) { throw "tracerpt $($p.Session) failed: $LASTEXITCODE" }
-            # The lines hold event headers and ONNX Runtime's log text from a
-            # synthetic run; this job has no camera and no frame data.
-            $lines = @(Get-Content -Path $csv)
-            Write-Output "$($p.Session): $etl is $((Get-Item $etl).Length) bytes; $csv has $($lines.Count) lines; first 20:"
-            $lines | Select-Object -First 20 | ForEach-Object { Write-Output "  $_" }
-            # Every data row counts, under whatever event name tracerpt gives
-            # it, except the header line and the trace's own EventTrace rows.
-            $rows = @($lines | Select-Object -Skip 1 | Where-Object {
-              $_.Trim() -ne '' -and $_.Split(',')[0].Trim().Trim('"') -ne 'EventTrace'
-            })
-            $counts[$p.Session] = $rows.Count
-            Write-Output "$($p.Session): $($rows.Count) event rows for $($p.Name) {$($p.Guid)}"
-            if ($p.Session -eq 'garim-ort-telemetry') {
+            if ($notStopped.Count -gt 0) { throw "trace sessions that did not stop: $($notStopped -join ', ')" }
+            $output | ForEach-Object { Write-Host "  | $_" }
+            $counts = @{}
+            foreach ($s in $sessions) {
+              $etl = "$env:RUNNER_TEMP\$($s.Name).etl"
+              $csv = "$env:RUNNER_TEMP\$($s.Name).csv"
+              tracerpt $etl -o $csv -of CSV -y | Out-Host
+              if ($LASTEXITCODE -ne 0) { throw "tracerpt $($s.Name) failed: $LASTEXITCODE" }
+              $lines = @(Get-Content -Path $csv)
+              # Every data row counts, under whatever event name tracerpt gives
+              # it, except the header line and the trace's own EventTrace rows.
+              $rows = @($lines | Select-Object -Skip 1 | Where-Object {
+                $_.Trim() -ne '' -and $_.Split(',')[0].Trim().Trim('"') -ne 'EventTrace'
+              })
+              $counts[$s.Provider.Kind] = $rows.Count
+              Write-Host "$($s.Name): $($rows.Count) event rows for $($s.Provider.Name) {$($s.Provider.Guid)}"
               # Per event name: how many rows and from which processes. The
               # fixed columns, PID among them, come before the event's own
               # fields, so a plain split finds the PID column.
               $header = @($lines[0].Split(',') | ForEach-Object { $_.Trim().Trim('"') })
               $pidColumn = [array]::IndexOf($header, 'PID')
-              if ($pidColumn -lt 0) { Write-Output '  no PID column in the CSV header' }
               $rows | Group-Object { $_.Split(',')[0].Trim().Trim('"') } | ForEach-Object {
                 $pids = if ($pidColumn -ge 0) {
                   @($_.Group | ForEach-Object { $_.Split(',')[$pidColumn].Trim() } | Sort-Object -Unique) -join ', '
                 } else { 'n/a' }
-                Write-Output "  $($_.Name): $($_.Count) rows, PIDs $pids"
+                Write-Host "  $($_.Name): $($_.Count) rows, PIDs $pids"
               }
             }
+            return @{ Output = $output; Exit = $exit; Counts = $counts }
           }
-          if ($counts['garim-ort-telemetry'] -gt 0) { throw 'ONNX Runtime emitted telemetry events' }
-          if ($counts['garim-ort-logging'] -eq 0) { throw 'the logging control captured no event, so the trace proves nothing' }
+
+          # Control: a child pwsh without the switches, so this step's own
+          # environment keeps them.
+          $python = (Get-Command python).Source
+          $control = Measure-Trace 'control' {
+            pwsh -NoProfile -NonInteractive -Command {
+              Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
+              & $args[0] scripts/ort_create_env.py $args[1]
+              exit $LASTEXITCODE
+            } -args $python, $lib
+          }
+          if ($control.Exit -ne 0 -or -not ($control.Output -contains 'environment created')) {
+            throw "the control run failed: exit $($control.Exit)"
+          }
+          if ($control.Counts['telemetry'] -lt 1) {
+            throw 'the control emitted no telemetry event: this check can no longer see them'
+          }
+
+          $bin = cargo test --locked -p garim-vision --all-features --test spike_inference --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.executable -and $_.target.name -eq 'spike_inference' } |
+            ForEach-Object { $_.executable }
+          if ($LASTEXITCODE -ne 0 -or -not $bin -or -not (Test-Path $bin)) { throw "no spike_inference test binary: '$bin'" }
+          $measured = Measure-Trace 'measured' { & $bin --exact ort_runs_yunet_2023mar }
+          if ($measured.Exit -ne 0 -or -not ($measured.Output -join "`n").Contains('test result: ok. 1 passed;')) {
+            throw "the measured run failed: exit $($measured.Exit)"
+          }
+          if ($measured.Counts['telemetry'] -gt 0) { throw 'ONNX Runtime emitted telemetry events with the switches set' }
+          if ($measured.Counts['logging'] -eq 0) { throw 'the logging control captured no event, so the trace proves nothing' }
 
   deny:
     name: cargo-deny
@@ -232,6 +332,8 @@ jobs:
           update-environment: false
       - name: fetch_onnxruntime.py tests on Python 3.9
         run: '"${{ steps.py39.outputs.python-path }}" scripts/test_fetch_onnxruntime.py'
+      - name: ort_create_env.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" scripts/test_ort_create_env.py'
 
   # TODO(platform): enable when platform/macos has an Xcode project.
   # macos-extension:

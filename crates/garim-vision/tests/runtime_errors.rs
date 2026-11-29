@@ -2,7 +2,8 @@
 //! `onnx_runtime()` refuses bad library paths with an error, never a panic.
 //!
 //! This binary never loads a real ONNX Runtime library, so every call here
-//! reaches the loader fresh (`ort` caches only a successful load).
+//! reaches the loader fresh (`ort` caches only a successful load). The
+//! telemetry switches come from `.cargo/config.toml` (ADR-0007).
 
 use std::path::{Path, PathBuf};
 
@@ -56,4 +57,41 @@ fn a_failure_is_not_remembered() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Set in a child of the test below to the switch the child runs without.
+const CHILD_MARKER: &str = "GARIM_SWITCH_CHILD";
+
+/// `onnx_runtime` reads the real process environment, not a stand-in: this
+/// test runs itself twice as a child process, each time with one switch
+/// removed and the other set to `1`, and the child expects the refusal that
+/// names the removed one. No library is loaded, in parent or child.
+#[test]
+fn onnx_runtime_reads_the_process_environment() {
+    const NAME: &str = "onnx_runtime_reads_the_process_environment";
+    if let Some(missing) = std::env::var_os(CHILD_MARKER) {
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        match onnx_runtime(&library) {
+            Err(RuntimeError::TelemetrySwitch { variable }) => assert_eq!(variable, missing),
+            other => panic!("{missing:?} removed: expected TelemetrySwitch, got {other:?}"),
+        }
+        return;
+    }
+    let switches = ["ORT_DISABLE_TELEMETRY", "ORT_RUNNING_UNIT_TESTS"];
+    for (removed, kept) in [(switches[0], switches[1]), (switches[1], switches[0])] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env_remove(removed)
+            .env(kept, "1")
+            .env(CHILD_MARKER, removed)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "child without {removed} ({}):\n--- stdout\n{stdout}\n--- stderr\n{stderr}",
+            output.status
+        );
+    }
 }

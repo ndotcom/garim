@@ -5,6 +5,13 @@ lint-fix = "clippy --workspace --all-targets --all-features --fix --allow-dirty 
 t = "nextest run --workspace --all-features"
 ci = ["check", "--workspace", "--all-targets", "--all-features", "--message-format=short"]
 
+# ADR-0007: ONNX Runtime's telemetry stays off in tests and `cargo run`.
+# Not forced: a different value in the shell wins, and
+# `garim_vision::runtime::onnx_runtime` then refuses to load the library.
+[env]
+ORT_DISABLE_TELEMETRY = "1"
+ORT_RUNNING_UNIT_TESTS = "1"
+
 # Faster local builds (optional). Uncomment per machine, do not force on CI:
 # [build]
 # rustc-wrapper = "sccache"            # cargo install sccache
