@@ -13,6 +13,10 @@ use crate::geometry::PixelRect;
 
 /// A tracker's handle for one face across frames. It says "the same box as
 /// before", never "the same person": nothing about identity is computed.
+///
+/// Valid only within one capture generation and one process: the tracker
+/// starts ids afresh on a new [`crate::CaptureGeneration`]. An id is never
+/// persisted, serialised or used as a key for settings.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct TrackId(pub u32);
 

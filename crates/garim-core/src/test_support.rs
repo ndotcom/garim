@@ -7,7 +7,8 @@
 use crate::cover::CoverPlan;
 use crate::error::StageError;
 use crate::frame::{
-    CaptureGeneration, Frame, FrameBuffer, FrameMut, GENERATION_TEST_BIT, plane_geometry,
+    CaptureGeneration, Frame, FrameBuffer, FrameMut, GENERATION_TEST_BIT, PixelFormat,
+    plane_geometry,
 };
 use crate::output::{Cover, CoverInput};
 
@@ -129,19 +130,25 @@ pub fn run_cover(
 const SENTINEL_PADDING: usize = 8;
 
 /// Checks the [`Cover`] contract that every byte of `out`, stride padding
-/// included, is written. Runs `cover` twice on its own buffer in the input's
-/// format and size, with strides larger than the row, pre-filled with 0x00
-/// and then 0xFF.
+/// included, is written. Runs `cover` twice into its own buffer of
+/// `output_format` and the input's size, with strides larger than the row,
+/// pre-filled with 0x00 and then 0xFF, so a converting cover is checked in
+/// the format it writes.
 ///
 /// # Panics
 ///
 /// When the cover errs, or when a byte holds 0x00 after the first run and
 /// 0xFF after the second, naming the first such plane and byte offset.
-pub fn assert_cover_writes_every_byte(cover: &mut dyn Cover, input: Frame<'_>, plan: &CoverPlan) {
-    let (format, size) = (input.format(), input.size());
+pub fn assert_cover_writes_every_byte(
+    cover: &mut dyn Cover,
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    output_format: PixelFormat,
+) {
+    let (format, size) = (output_format, input.size());
     let stride = |plane| match plane_geometry(format, size, plane) {
         Ok((row, _)) => row + SENTINEL_PADDING,
-        Err(error) => panic!("input size has no layout: {error}"),
+        Err(error) => panic!("the output format has no layout for the input size: {error}"),
     };
     let second = (format.plane_count() == 2).then(|| stride(1));
     let mut buffer = match FrameBuffer::with_strides(format, size, stride(0), second) {
@@ -186,12 +193,14 @@ pub fn fixed_generation(value: u64) -> CaptureGeneration {
 mod tests {
     use super::*;
     use crate::cover::{CoverPlan, CoverRegion};
-    use crate::frame::{FrameBuffer, FrameSize, PixelFormat};
+    use crate::frame::{FrameBuffer, FrameSize};
     use crate::geometry::PixelRect;
     use crate::signal::PolicyOutput;
 
+    /// Runs the check for an NV12 input written as BGRA, as a converting
+    /// cover does.
     fn check(mut cover: FakeCover) {
-        let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(6, 4).unwrap()).unwrap();
+        let buffer = FrameBuffer::new(PixelFormat::Nv12, FrameSize::new(6, 4).unwrap()).unwrap();
         let frame = buffer.frame(fixed_generation(1), 0);
         let mut plan = CoverPlan::new();
         plan.begin(frame.stamp(), PolicyOutput::Covered);
@@ -207,7 +216,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert_cover_writes_every_byte(&mut cover, frame, &plan);
+        assert_cover_writes_every_byte(&mut cover, frame, &plan, PixelFormat::Bgra8);
     }
 
     #[test]

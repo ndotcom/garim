@@ -86,16 +86,22 @@ impl CaptureGeneration {
     }
 }
 
-/// Which frame something was computed from: its size, capture generation and
-/// sequence number. Obtained only from [`Frame::stamp`].
+/// Which frame something was computed from: its pixel format, size, capture
+/// generation and sequence number. Obtained only from [`Frame::stamp`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FrameStamp {
+    format: PixelFormat,
     size: FrameSize,
     generation: CaptureGeneration,
     sequence: u64,
 }
 
 impl FrameStamp {
+    /// Pixel format of the stamped frame.
+    pub const fn format(self) -> PixelFormat {
+        self.format
+    }
+
     /// Size of the stamped frame.
     pub const fn size(self) -> FrameSize {
         self.size
@@ -305,6 +311,7 @@ impl<'a> Frame<'a> {
     /// The stamp that ties results computed from this frame to it.
     pub fn stamp(&self) -> FrameStamp {
         FrameStamp {
+            format: self.format,
             size: self.size,
             generation: self.generation,
             sequence: self.sequence,
@@ -340,10 +347,12 @@ impl fmt::Debug for Frame<'_> {
     }
 }
 
-/// Provisional neutral fill: mid-grey, opaque. It is fixed when the shared
-/// types are frozen; until then tests pin these exact bytes.
+/// Neutral fill: mid-grey, opaque. Provisional until the shared types are
+/// frozen (https://github.com/ndotcom/garim/issues/11); until then tests pin
+/// these exact bytes.
 const NEUTRAL_YUV: u8 = 0x80;
-/// Provisional neutral fill for BGRA, B, G, R mid-grey and A opaque.
+/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. Provisional, as
+/// [`NEUTRAL_YUV`] is (https://github.com/ndotcom/garim/issues/11).
 const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 
 /// A writable view of output memory the caller owns.
@@ -511,19 +520,19 @@ impl FrameBuffer {
         first: usize,
         second: Option<usize>,
     ) -> Result<FrameBuffer, FrameError> {
-        if second.is_some() != (format.plane_count() == 2) {
-            return Err(FrameError::WrongPlaneCount);
-        }
-        check_size(format, size)?;
+        // Each plane holds `stride * rows` bytes, which passes the length
+        // check whenever the stride covers a row; `check_layout` decides the
+        // rest, so a buffer accepts exactly the layouts a frame view does.
         let plane_len = |plane, stride: usize| -> Result<usize, FrameError> {
-            let (row, rows) = plane_geometry(format, size, plane)?;
-            if stride < row {
-                return Err(FrameError::StrideTooShort { plane });
-            }
+            let (_, rows) = plane_geometry(format, size, plane)?;
             stride.checked_mul(rows).ok_or(FrameError::Overflow)
         };
         let split = plane_len(0, first)?;
-        let second_len = second.map_or(Ok(0), |stride| plane_len(1, stride))?;
+        let second_layout = second
+            .map(|stride| Ok::<_, FrameError>((plane_len(1, stride)?, stride)))
+            .transpose()?;
+        check_layout(format, size, (split, first), second_layout)?;
+        let second_len = second_layout.map_or(0, |(len, _)| len);
         let total = split.checked_add(second_len).ok_or(FrameError::Overflow)?;
         if isize::try_from(total).is_err() {
             return Err(FrameError::Overflow);
@@ -823,6 +832,12 @@ mod tests {
                 .map(|(b, s)| (b.len(), s)),
             Some((96, 24))
         );
+    }
+
+    #[test]
+    fn frame_buffer_rejects_a_second_stride_shorter_than_the_row() {
+        let buffer = FrameBuffer::with_strides(PixelFormat::Nv12, size(2, 2), 2, Some(1));
+        assert_eq!(buffer.err(), Some(FrameError::StrideTooShort { plane: 1 }));
     }
 
     #[test]

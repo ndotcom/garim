@@ -203,50 +203,52 @@ struct Function {
     body: std::ops::Range<usize>,
 }
 
+/// The index just past the brace that closes the one at `open`.
+fn matching_brace(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn starts_word(code: &str, at: usize) -> bool {
+    code[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
 /// Every `fn` with a body in `code`, found by brace matching. Good enough for
 /// `output.rs`, whose code has no braces inside string or char literals once
 /// comment lines are removed.
 fn functions(code: &str) -> Vec<Function> {
     let mut found = Vec::new();
     for (at, _) in code.match_indices("fn ") {
-        let starts_word = code[..at]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
-        if !starts_word {
-            continue;
-        }
         let rest = &code[at + 3..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
         let (Some(open), semi) = (rest.find('{'), rest.find(';')) else {
             continue;
         };
-        if semi.is_some_and(|semi| semi < open) {
+        if !starts_word(code, at) || semi.is_some_and(|semi| semi < open) {
             continue;
         }
         let open = at + 3 + open;
-        let mut depth = 0_usize;
-        let mut close = None;
-        for (offset, c) in code[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(open + offset + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
         let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
-        if let Some(close) = close {
+        if let Some(close) = matching_brace(code, open) {
             found.push(Function {
-                name,
+                name: rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect(),
                 public: code[line_start..at].contains("pub"),
                 body: open..close,
             });
@@ -255,81 +257,141 @@ fn functions(code: &str) -> Vec<Function> {
     found
 }
 
-#[test]
-fn only_neutral_and_compose_construct_an_output_frame() -> Result<(), Box<dyn std::error::Error>> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let code = without_comment_lines(&std::fs::read_to_string(src.join("output.rs"))?);
-    let functions = functions(&code);
+/// Texts that build an `OutputFrame` in `output.rs`. `Self` counts in every
+/// impl of the module, which is stricter than needed and keeps the check
+/// simple; `-> Self {` (a signature followed by its body) is not a literal.
+const OUTPUT_FRAME_LITERALS: [&str; 4] = ["OutputFrame {", "OutputFrame{", "Self {", "Self{"];
+
+/// Byte offsets in `code` where an `OutputFrame` literal may start.
+fn output_frame_literals(code: &str) -> Vec<usize> {
+    let mut found: Vec<usize> = OUTPUT_FRAME_LITERALS
+        .iter()
+        .flat_map(|pattern| code.match_indices(pattern).map(|(at, _)| at))
+        .filter(|&at| starts_word(code, at) && !code[..at].trim_end().ends_with("->"))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// Literals in `code` built outside `neutral`, `compose` and a private helper
+/// that both call, each named by the function holding it.
+fn misplaced_output_frame_literals(code: &str) -> Vec<String> {
+    let functions = functions(code);
     let body_of = |name: &str| {
         functions
             .iter()
             .find(|f| f.name == name)
-            .map(|f| &code[f.body.clone()])
+            .map_or("", |f| &code[f.body.clone()])
     };
-    let (Some(neutral), Some(compose)) = (body_of("neutral"), body_of("compose")) else {
-        panic!("output.rs has no `neutral` or no `compose`");
-    };
+    let (neutral, compose) = (body_of("neutral"), body_of("compose"));
     let allowed = |f: &Function| {
+        let called = |body: &str| body.contains(&format!("{}(", f.name));
         f.name == "neutral"
             || f.name == "compose"
-            || (!f.public
-                && neutral.contains(&format!("{}(", f.name))
-                && compose.contains(&format!("{}(", f.name)))
+            || (!f.public && called(neutral) && called(compose))
     };
-    let literals: Vec<usize> = code
-        .match_indices("OutputFrame {")
-        .map(|(at, _)| at)
-        .collect();
-    assert!(
-        !literals.is_empty(),
-        "no `OutputFrame {{` literal found; is the check stale?"
-    );
-    for at in literals {
+    let mut misplaced = Vec::new();
+    for at in output_frame_literals(code) {
         // The innermost function holding the literal is the one that starts last.
         let holder = functions
             .iter()
             .filter(|f| f.body.contains(&at))
             .max_by_key(|f| f.body.start);
-        assert!(
-            holder.is_some_and(allowed),
-            "`OutputFrame {{` built in `{}`",
-            holder.map_or("no function", |f| f.name.as_str())
-        );
+        if !holder.is_some_and(allowed) {
+            misplaced.push(holder.map_or("no function".to_owned(), |f| f.name.clone()));
+        }
     }
+    misplaced
+}
 
-    let lines: Vec<&str> = code.lines().collect();
-    let Some(declared) = lines
-        .iter()
-        .position(|line| line.contains("pub struct OutputFrame"))
-    else {
-        panic!("output.rs does not declare OutputFrame");
+/// `code`'s lines, with every `impl` header joined up to its `{` and every
+/// `#[derive(` joined up to its `]`, so a header rustfmt splits over several
+/// lines is matched as one.
+fn joined_headers(code: &str) -> Vec<String> {
+    let mut joined = Vec::new();
+    let mut pending: Option<(String, char)> = None;
+    for line in code.lines().map(str::trim) {
+        let (text, end) = match pending.take() {
+            Some((text, end)) => (format!("{text} {line}"), end),
+            None if line.starts_with("impl") => (line.to_owned(), '{'),
+            None if line.starts_with("#[derive(") => (line.to_owned(), ']'),
+            None => (line.to_owned(), '\n'),
+        };
+        if end == '\n' || line.contains(end) {
+            joined.push(text);
+        } else {
+            pending = Some((text, end));
+        }
+    }
+    joined.extend(pending.map(|(text, _)| text));
+    joined
+}
+
+/// Derives and impls in `code` that would let an `OutputFrame` be copied,
+/// defaulted or converted into.
+fn forbidden_output_frame_traits(code: &str) -> Vec<String> {
+    let lines = joined_headers(code);
+    let copying = |line: &str| {
+        ["Clone", "Copy", "Default"]
+            .iter()
+            .any(|t| line.contains(t))
     };
-    for attribute in lines[..declared]
+    let mut found = Vec::new();
+    if let Some(declared) = lines
         .iter()
-        .rev()
-        .take_while(|line| line.trim_start().starts_with("#["))
+        .position(|l| l.contains("pub struct OutputFrame"))
     {
-        assert!(
-            !(attribute.contains("derive(")
-                && (attribute.contains("Clone") || attribute.contains("Default"))),
-            "OutputFrame derives Clone or Default: {attribute}"
+        let attributes = lines[..declared]
+            .iter()
+            .rev()
+            .take_while(|l| l.starts_with("#["));
+        found.extend(
+            attributes
+                .filter(|l| l.contains("derive(") && copying(l))
+                .cloned(),
         );
+    } else {
+        found.push("no `pub struct OutputFrame`".to_owned());
     }
-    for line in &lines {
-        let trait_impl = line.contains("impl") && line.contains("for OutputFrame");
-        assert!(
-            !(trait_impl
-                && (line.contains("From<") || line.contains("Clone") || line.contains("Default"))),
-            "forbidden impl on OutputFrame: {line}"
-        );
-    }
+    let forbidden_impl = |l: &&String| {
+        l.starts_with("impl")
+            && l.contains("for OutputFrame")
+            && (l.contains("From<") || copying(l))
+    };
+    found.extend(lines.iter().filter(forbidden_impl).cloned());
+    found
+}
+
+#[test]
+fn only_neutral_and_compose_construct_an_output_frame() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanners must see each way in, split headers included.
+    let sample = "impl<'a> OutputFrame<'a> {\n    pub fn wrap(out: FrameMut<'a>) -> Self {\n        \
+                  Self { frame: out }\n    }\n}\nimpl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n\
+                  #[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {\n}\n";
+    assert_eq!(misplaced_output_frame_literals(sample), ["wrap"]);
+    assert_eq!(forbidden_output_frame_traits(sample).len(), 2);
+
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let code = without_comment_lines(&std::fs::read_to_string(src.join("output.rs"))?);
+    assert!(
+        !output_frame_literals(&code).is_empty(),
+        "no `OutputFrame` literal found; is the check stale?"
+    );
+    let misplaced = misplaced_output_frame_literals(&code);
+    assert!(misplaced.is_empty(), "OutputFrame built in {misplaced:?}");
+    let forbidden = forbidden_output_frame_traits(&code);
+    assert!(
+        forbidden.is_empty(),
+        "forbidden on OutputFrame: {forbidden:?}"
+    );
 
     let mut files = Vec::new();
     rust_files(&src, &[], &mut files)?;
     assert!(files.len() > 1, "the walk found no source files");
     for path in files.iter().filter(|p| !p.ends_with("output.rs")) {
+        let text = std::fs::read_to_string(path)?;
         assert!(
-            !std::fs::read_to_string(path)?.contains("OutputFrame {"),
+            !text.contains("OutputFrame {") && !text.contains("OutputFrame{"),
             "{} builds an OutputFrame",
             path.display()
         );

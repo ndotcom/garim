@@ -19,13 +19,18 @@ use crate::signal::PolicyOutput;
 /// The oldest plan, in frames of the same capture generation, that
 /// [`compose`] still applies. It is the frame-count form of the inference
 /// timeout: a plan older than this falls back to the neutral frame.
+/// Sequence numbers count every captured frame, dropped ones included, so
+/// the age is in captured frames, not processed ones.
+///
 /// Provisional until phase 2 chooses it, for the lowest frame rate supported,
-/// with precedent.
+/// with precedent: pass-through policies may need a shorter limit, and a time
+/// bound may replace the frame count
+/// (https://github.com/ndotcom/garim/issues/10).
 pub const MAX_PLAN_AGE: u64 = 15;
 
 /// What a [`Cover`] gets: the input frame and the plan it is covered under.
 /// Only [`compose`] (and test support) make one, so a cover only ever sees a
-/// plan that matched its frame.
+/// plan that matched its frame, except through `test_support::run_cover`.
 ///
 /// ```compile_fail
 /// use garim_core::{CaptureGeneration, CoverInput, CoverPlan, FrameBuffer, FrameSize, PixelFormat};
@@ -74,6 +79,14 @@ pub trait Cover {
     /// An implementation writes every byte of every plane of `out`, stride
     /// padding included, in every state, in `out`'s own format, and returns
     /// `Err` for a format pair it cannot convert.
+    ///
+    /// Privacy obligation (ADR-0004): camera pixels are copied unchanged only
+    /// under `NoPerson` and `FaceNotFound(ShowAsIs)`; under
+    /// `FaceNotFound(StrongBlur)` only blurred pixels are written; under
+    /// `FaceNotFound(WholeFrameCover(_))` no camera pixel is written; under
+    /// `Covered` and `Holding` every pixel of every region is drawn over.
+    /// [`compose`] cannot check this; each implementation's tests must
+    /// (track A3).
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError>;
 }
 
@@ -179,7 +192,9 @@ fn neutral_frame(mut out: FrameMut<'_>, fallback: Option<Fallback>) -> OutputFra
     }
 }
 
-/// Why the plan cannot be applied to `input` and `out`, if it cannot.
+/// Why the plan cannot be applied to `input` and `out`, if it cannot. The
+/// order of the checks decides only which reason is reported; every refusal
+/// sends the neutral frame.
 fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fallback> {
     let Some(stamp) = plan.stamp() else {
         return Some(Fallback::PlanNeverBegun);
@@ -187,7 +202,12 @@ fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fa
     if plan.policy() == PolicyOutput::Neutral {
         return Some(Fallback::NeutralPolicy);
     }
-    if stamp.size() != input.size() || stamp.generation() != input.generation() {
+    // The format too: a capture that changed format without a new generation
+    // must not match an old plan. The output format need not match.
+    let same_frame = stamp.format() == input.format()
+        && stamp.size() == input.size()
+        && stamp.generation() == input.generation();
+    if !same_frame {
         return Some(Fallback::PlanForAnotherFrame);
     }
     match input.sequence().checked_sub(stamp.sequence()) {
@@ -444,6 +464,7 @@ mod tests {
             (output.policy(), output.fallback()),
             (PolicyOutput::Covered, None)
         );
+        assert!(!output.is_neutral());
         assert_eq!(cover.calls(), 1);
     }
 
@@ -519,6 +540,28 @@ mod tests {
             0,
             Fallback::SizeMismatch,
         );
+    }
+
+    #[test]
+    fn compose_reports_plan_never_begun_before_a_size_mismatch() {
+        assert_refused(
+            |_| CoverPlan::new(),
+            size(8, 4),
+            0,
+            Fallback::PlanNeverBegun,
+        );
+    }
+
+    #[test]
+    fn compose_sends_the_neutral_frame_when_the_plan_was_made_for_another_input_format() {
+        let other = picture(PixelFormat::Nv12, frame_size());
+        let plan = |f: &Frame<'_>| {
+            plan_for(
+                &other.frame(f.generation(), f.sequence()),
+                PolicyOutput::Covered,
+            )
+        };
+        assert_refused(plan, frame_size(), 0, Fallback::PlanForAnotherFrame);
     }
 
     #[test]
@@ -620,6 +663,7 @@ mod tests {
         let mut cover = FakeCover::marker();
         let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
         assert_eq!((output.policy(), output.fallback()), (policy, None));
+        assert!(!output.is_neutral());
         assert_every_byte(&output, 0x5A);
         assert_eq!(cover.calls(), 1);
     }
