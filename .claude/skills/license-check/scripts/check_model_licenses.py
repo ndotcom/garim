@@ -2,12 +2,16 @@
 
 A model directory passes only when it has LICENSE and MODEL_CARD.md, every
 other file in it except an optional NOTICE is declared exactly once in a
-[[model]] table carrying the directory's name with a matching SHA-256,
-every declared file exists, and every such table's licence is on the bundle
-allowlist. LICENSE, NOTICE and MODEL_CARD.md are documents: they are not
+[[model]] table carrying the directory's name, its upstream source and a
+matching SHA-256, every declared file exists, and every such table's licence
+is on the bundle allowlist. LICENSE, NOTICE and MODEL_CARD.md are documents: they are not
 hashed here, and the licence audit reads them. Anything this script does not
 understand is a failure: the manifest is parsed as TOML, unknown keys are
 rejected, and symlinks and nested directories are refused.
+
+The directories `cache` and `optional` directly under the models directory
+are skipped with a printed line: `.gitignore` ignores `/models/cache/` and
+`/models/optional/`, so they are never in a checkout and never bundled.
 """
 
 import hashlib
@@ -21,8 +25,12 @@ ALLOWED = {
     "LGPL-3.0-or-later", "LGPL-2.1-or-later",
 }
 DOCS = {"LICENSE", "NOTICE", "MODEL_CARD.md"}
-REQUIRED = ("name", "license", "file", "sha256")
-OPTIONAL = ("purpose", "source")
+# Kept in step with the two `/models/...` lines of `.gitignore`.
+IGNORED = {"cache", "optional"}
+# `source` is required: licensing.md says a model's file comes from the
+# upstream source written in MANIFEST.toml.
+REQUIRED = ("name", "license", "source", "file", "sha256")
+OPTIONAL = ("purpose",)
 PLAIN = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*")
 SHA256 = re.compile(r"[0-9a-fA-F]{64}")
 
@@ -37,8 +45,11 @@ def read_manifest(path, problems):
     try:
         with open(path, "rb") as handle:
             data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        problems.append(f"{path}: {error}")
+    except OSError as error:
+        problems.append(f"{path}: cannot read: {error}")
+        return {}
+    except tomllib.TOMLDecodeError as error:
+        problems.append(f"{path}: not valid TOML: {error}")
         return {}
     for key in data:
         if key != "model":
@@ -124,6 +135,9 @@ def main(argv):
             continue
         if item.is_symlink() or not item.is_dir(follow_symlinks=False):
             problems.append(f"'{item.name}' under {root} is not a model directory")
+            continue
+        if item.name in IGNORED:
+            print(f"skipped: {item.name} (ignored by .gitignore, not bundled)")
             continue
         models.append(item.name)
         if item.name not in declared:

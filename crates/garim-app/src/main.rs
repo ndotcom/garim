@@ -4,7 +4,7 @@
 //! Invariants: the updater is the only networked module, off until the user
 //! enables it; no telemetry; user-visible text comes from `fluent`.
 
-// Linked now so every CI system builds the dependency tree ADR-0007 approved; each line goes when the crate first uses the dependency.
+// Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use eframe as _;
 use egui as _;
 use fluent_bundle as _;
