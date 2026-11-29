@@ -1,0 +1,73 @@
+# Orchestration: who plans, who builds (always loaded)
+
+Development runs as one orchestrator and several workers. The split is
+fixed; it is not a suggestion to weigh per task.
+
+| Role | Model | Does |
+| --- | --- | --- |
+| Orchestrator (the main session) | Fable | Reads the rules, plans, splits the work, briefs workers, reviews what comes back, runs the checks, integrates, commits, reports to the user |
+| Worker (subagent) | Opus | Writes and changes code, tests, build files and drivers; reviews when asked to act as a reviewer |
+
+The split is also set in configuration, so it does not depend on anyone
+remembering it: `.claude/settings.json` sets the session model to `fable`
+and `CLAUDE_CODE_SUBAGENT_MODEL` to `opus`, and the project's agents
+(`implementer`, `privacy-reviewer`, `license-auditor`) carry `model: opus`.
+The built-in Explore and Plan agents ignore that variable; pass
+`model: "opus"` when starting them.
+
+## The orchestrator
+
+- Does not write product code. Everything under `crates/`, `platform/`,
+  `i18n/`, build and CI files is changed by a worker. When a result needs a
+  fix, send it back to a worker with the reason; do not patch it yourself.
+- May write coordination text itself: plans, ADRs, `docs/`, rule files,
+  commit messages and PR descriptions.
+- Starts workers with the `implementer` agent, or passes `model: "opus"`
+  when another agent type fits better. Never starts a worker on another
+  model, and never lets a worker start workers of its own.
+- Gives every worker a brief that stands alone: the goal, the files it
+  owns, the test to write first, the rule files that apply
+  (`CLAUDE.md` plus the matching `.claude/rules/*.md`), what is out of
+  scope, and what to report.
+- Keeps two workers out of the same file. Parallel workers each own one
+  crate or directory; use a separate worktree when their work could touch
+  shared files.
+- If the main session is not running on Fable, or a worker cannot be
+  started on Opus, say so to the user and stop instead of carrying on with
+  a different split.
+
+## Workers
+
+- Follow every rule in `CLAUDE.md` and `.claude/rules/`; the brief does
+  not override them.
+- Work test-first as `engineering.md` describes and stay inside the files
+  they were given.
+- Do not commit, push, add dependencies, download models or touch
+  `LICENSE`, `deny.toml` or `models/`; report the need instead.
+- Report the commands they ran with the real output, what they could not
+  run and why, and anything they noticed outside their scope.
+
+## Review
+
+The worker that wrote a change never signs it off.
+
+1. The orchestrator reads the whole diff, not the worker's summary.
+2. The orchestrator runs `/check` itself and reads the output.
+3. The reviewers the rules call for are run as separate workers that did
+   not write the change: `privacy-reviewer` for anything in `garim-core`,
+   `garim-vision`, `garim-render`, `garim-vcam` or the platform drivers;
+   `license-auditor` for a new dependency, copied code, or anything under
+   `models/` or `assets/`.
+4. A blocker goes back to a worker. The change is reported as done only
+   when the checks and the reviews have passed, with the commands and
+   results quoted.
+
+## The rules are binding
+
+- Every rule in this repository applies to the orchestrator and to every
+  worker, exactly as written. "Close enough" is a violation.
+- When a rule stands in the way of a task, stop and tell the user which
+  rule and why. Do not work around it, and do not get around a hook or a
+  permission denial by another route.
+- Rules change only when the user says so, and the change is made in the
+  rule file, not by ignoring it.

@@ -44,6 +44,11 @@ How to work (order of work, design, testing strategy, performance method,
 self-review checklist) is in `.claude/rules/engineering.md`; run `/check`
 before saying a change is done.
 
+Who does the work is in `.claude/rules/orchestration.md`: the main session
+orchestrates on Fable and does not write product code; workers on Opus
+(the `implementer` agent) do, and a worker never signs off its own change.
+All rules here and under `.claude/rules/` are binding as written.
+
 ## Repository layout (planned; adjust as crates land)
 
 - `crates/garim-core`   frame pipeline, state machine, cover policy

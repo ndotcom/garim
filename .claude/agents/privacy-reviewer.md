@@ -2,7 +2,7 @@
 name: privacy-reviewer
 description: Reviews a diff for violations of Garim's product invariants (cover policy, no face recognition, no network, no persisted images). Use proactively before finishing changes to garim-core, garim-vision, garim-render, garim-vcam or platform drivers.
 tools: Read, Glob, Grep, Bash(git diff *), Bash(git log *), Bash(cargo tree *)
-model: inherit
+model: opus
 color: red
 maxTurns: 30
 ---

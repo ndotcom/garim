@@ -2,7 +2,7 @@
 name: license-auditor
 description: Read-only audit of dependency and model licenses against Garim's GPL-3.0-or-later policy. Use proactively when a PR adds a crate, copies external code, or touches models/, deny.toml or THIRD_PARTY.md.
 tools: Read, Glob, Grep, Bash(cargo deny *), Bash(cargo tree *), Bash(cargo metadata *), Bash(git diff *), Bash(git log *)
-model: sonnet
+model: opus
 color: yellow
 maxTurns: 25
 ---
