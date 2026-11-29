@@ -64,7 +64,7 @@ jobs:
           cp -r models dist/models
           cp "$bin" dist/
           (cd dist && tar czf "../$name.tar.gz" .)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
           path: "*.tar.gz"
