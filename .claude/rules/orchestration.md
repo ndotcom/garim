@@ -11,7 +11,8 @@ fixed; it is not a suggestion to weigh per task.
 The split is also set in configuration, so it does not depend on anyone
 remembering it: `.claude/settings.json` sets the session model to `fable`
 and `CLAUDE_CODE_SUBAGENT_MODEL` to `opus`, and the project's agents
-(`implementer`, `privacy-reviewer`, `license-auditor`) carry `model: opus`.
+(`implementer`, `red-team`, `privacy-reviewer`, `license-auditor`) carry
+`model: opus`.
 The built-in Explore and Plan agents ignore that variable; pass
 `model: "opus"` when starting them.
 
@@ -49,7 +50,8 @@ The built-in Explore and Plan agents ignore that variable; pass
 
 ## Review
 
-The worker that wrote a change never signs it off.
+The worker that wrote a change never signs it off. The three red teams of
+`workflow.md` come first; what follows is how the last one is closed.
 
 1. The orchestrator reads the whole diff, not the worker's summary.
 2. The orchestrator runs `/check` itself and reads the output.

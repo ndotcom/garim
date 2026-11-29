@@ -4,8 +4,13 @@
 
 Closes #
 
+## Red team
+
+<!-- For each of the three red teams (plan, design, implementation): the findings and what was done about each. -->
+
 ## Checklist
 
+- [ ] Plan, design and implementation were each red-teamed and no blocker is open (`.claude/rules/workflow.md`)
 - [ ] `cargo fmt --all`, `cargo lint`, `cargo nextest run --workspace` pass locally
 - [ ] Invariants hold: cover policy (ADR-0004) respected, errors never pass the raw frame; no new network; nothing persists images
 - [ ] New or changed dependencies pass `cargo deny check`; copied code is listed in `THIRD_PARTY.md`

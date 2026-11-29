@@ -1,17 +1,18 @@
 # Engineering rules (always loaded)
 
-How work is done in this repo. Privacy rules are in `privacy-invariants.md`;
-language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
+How work is done in this repo. The stages every task goes through are in
+`workflow.md`, who does them in `orchestration.md`. Privacy rules are in
+`privacy-invariants.md`; language rules in `rust.md` / `swift-cmio.md` /
+`windows-dshow.md`.
 
 ## Order of work
 
 1. **Read before writing.** Open the module you are changing and its tests,
    and the matching report section (`reports/*.md`) when the change touches
    a model, driver or policy decision. Do not re-derive what is written there.
-2. **Plan when the change spans more than one crate** or touches the
-   cover state machine, IPC, or a model: write the plan (files, order,
-   tests) in the response first, then implement. Small, local changes skip
-   this.
+2. **Plan, design, implement, each followed by a red team**
+   (`workflow.md`). No change skips a stage; a small change has short
+   stages.
 3. **Test first for behaviour.** For a bug: write the failing test that
    reproduces it, see it fail, then fix. For a feature: write the narrowest
    test that pins the contract, then implement until it passes. Vision/render
