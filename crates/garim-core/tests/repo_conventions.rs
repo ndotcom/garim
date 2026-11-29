@@ -185,3 +185,212 @@ fn symlinked_source_is_reported() -> Result<(), Box<dyn std::error::Error>> {
     assert!(missing.is_empty());
     Ok(())
 }
+
+/// `text` without its comment lines, so doc comments and doctests do not
+/// count as code.
+fn without_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A function item found by [`functions`]: its name, whether it is `pub`, and
+/// the byte range of its body (braces included).
+struct Function {
+    name: String,
+    public: bool,
+    body: std::ops::Range<usize>,
+}
+
+/// Every `fn` with a body in `code`, found by brace matching. Good enough for
+/// `output.rs`, whose code has no braces inside string or char literals once
+/// comment lines are removed.
+fn functions(code: &str) -> Vec<Function> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        let starts_word = code[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if !starts_word {
+            continue;
+        }
+        let rest = &code[at + 3..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let (Some(open), semi) = (rest.find('{'), rest.find(';')) else {
+            continue;
+        };
+        if semi.is_some_and(|semi| semi < open) {
+            continue;
+        }
+        let open = at + 3 + open;
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (offset, c) in code[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+        if let Some(close) = close {
+            found.push(Function {
+                name,
+                public: code[line_start..at].contains("pub"),
+                body: open..close,
+            });
+        }
+    }
+    found
+}
+
+#[test]
+fn only_neutral_and_compose_construct_an_output_frame() -> Result<(), Box<dyn std::error::Error>> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let code = without_comment_lines(&std::fs::read_to_string(src.join("output.rs"))?);
+    let functions = functions(&code);
+    let body_of = |name: &str| {
+        functions
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| &code[f.body.clone()])
+    };
+    let (Some(neutral), Some(compose)) = (body_of("neutral"), body_of("compose")) else {
+        panic!("output.rs has no `neutral` or no `compose`");
+    };
+    let allowed = |f: &Function| {
+        f.name == "neutral"
+            || f.name == "compose"
+            || (!f.public
+                && neutral.contains(&format!("{}(", f.name))
+                && compose.contains(&format!("{}(", f.name)))
+    };
+    let literals: Vec<usize> = code
+        .match_indices("OutputFrame {")
+        .map(|(at, _)| at)
+        .collect();
+    assert!(
+        !literals.is_empty(),
+        "no `OutputFrame {{` literal found; is the check stale?"
+    );
+    for at in literals {
+        // The innermost function holding the literal is the one that starts last.
+        let holder = functions
+            .iter()
+            .filter(|f| f.body.contains(&at))
+            .max_by_key(|f| f.body.start);
+        assert!(
+            holder.is_some_and(allowed),
+            "`OutputFrame {{` built in `{}`",
+            holder.map_or("no function", |f| f.name.as_str())
+        );
+    }
+
+    let lines: Vec<&str> = code.lines().collect();
+    let Some(declared) = lines
+        .iter()
+        .position(|line| line.contains("pub struct OutputFrame"))
+    else {
+        panic!("output.rs does not declare OutputFrame");
+    };
+    for attribute in lines[..declared]
+        .iter()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("#["))
+    {
+        assert!(
+            !(attribute.contains("derive(")
+                && (attribute.contains("Clone") || attribute.contains("Default"))),
+            "OutputFrame derives Clone or Default: {attribute}"
+        );
+    }
+    for line in &lines {
+        let trait_impl = line.contains("impl") && line.contains("for OutputFrame");
+        assert!(
+            !(trait_impl
+                && (line.contains("From<") || line.contains("Clone") || line.contains("Default"))),
+            "forbidden impl on OutputFrame: {line}"
+        );
+    }
+
+    let mut files = Vec::new();
+    rust_files(&src, &[], &mut files)?;
+    assert!(files.len() > 1, "the walk found no source files");
+    for path in files.iter().filter(|p| !p.ends_with("output.rs")) {
+        assert!(
+            !std::fs::read_to_string(path)?.contains("OutputFrame {"),
+            "{} builds an OutputFrame",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Lines of `manifest` that enable garim-core's `test-support` outside a
+/// dev-dependency section: in `[features]` or a normal, build or target
+/// dependency table. garim-core's own definition, `test-support = []`, is
+/// not an enablement.
+fn test_support_enablements(manifest: &str) -> Vec<String> {
+    let mut checked = false;
+    let mut found = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']');
+            let dependencies =
+                header.contains("dependencies") && !header.contains("dev-dependencies");
+            checked = dependencies || header == "features";
+        } else if checked
+            && !trimmed.starts_with('#')
+            && trimmed.contains("test-support")
+            && !trimmed.replace(' ', "").starts_with("test-support=[]")
+        {
+            found.push(trimmed.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn test_support_is_not_enabled_by_a_normal_dependency() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in, and leave dev-dependencies alone.
+    let sample = "[dependencies]\ngarim-core = { workspace = true, features = [\"test-support\"] }\n\
+                  [target.'cfg(unix)'.build-dependencies.garim-core]\nfeatures = [\"test-support\"]\n\
+                  [features]\ntest-support = []\ntesting = [\"garim-core/test-support\"]\n\
+                  [dev-dependencies]\ngarim-core = { path = \".\", features = [\"test-support\"] }\n";
+    assert_eq!(test_support_enablements(sample).len(), 3);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for entry in std::fs::read_dir(root.join("crates"))? {
+        let manifest = entry?.path().join("Cargo.toml");
+        if manifest.exists() {
+            manifests.push(manifest);
+        }
+    }
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.ends_with("crates/garim-core/Cargo.toml"))
+    );
+    for manifest in manifests {
+        let found = test_support_enablements(&std::fs::read_to_string(&manifest)?);
+        assert!(
+            found.is_empty(),
+            "{} enables test-support: {found:?}",
+            manifest.display()
+        );
+    }
+    Ok(())
+}
