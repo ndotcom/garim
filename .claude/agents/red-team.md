@@ -32,6 +32,12 @@ Attack according to what you were given:
   sleep, and every item in the review checklist of
   `privacy-invariants.md`. Name the tests that should exist and do not.
 
+At every stage, look for hard calls: a choice between reasonable designs,
+an unsettled platform behaviour, a default or threshold, a UI convention.
+Each needs cited precedent from other projects where the decision is
+recorded ("Precedent before judgement" in `engineering.md`). A hard call
+with no citation is a blocker.
+
 Report findings as Blockers, then Warnings, then Notes. Each has the
 evidence (file:line, the command and its output, or the concrete input
 that fails) and the smallest fix. Do not soften a blocker and do not

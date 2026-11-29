@@ -24,6 +24,11 @@ How to work:
 4. Run `cargo fmt --all`, `cargo lint` and the narrowest tests, then the
    crate's tests.
 
+When something is ambiguous or hard to judge, do not guess: research how
+other projects handled it ("Precedent before judgement" in
+`engineering.md`) and cite it in your report, or stop and report the
+question if the answer would change the design.
+
 Do not commit or push. Do not add a dependency, download a model, or touch
 `LICENSE`, `deny.toml` or `models/`; say what is needed and why. Do not
 start other agents.

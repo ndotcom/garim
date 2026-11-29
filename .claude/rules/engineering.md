@@ -29,6 +29,37 @@ How work is done in this repo. The stages every task goes through are in
 6. **Self-review the diff** with the checklist at the bottom before handing
    off. Read it as a reviewer who has not seen the conversation.
 
+## Precedent before judgement
+
+When a point is ambiguous or hard to judge, research how other projects
+handled it before deciding. This is required every time, by the
+orchestrator and by workers; a hard call is never settled from memory, by
+guess, or by picking the first thing that works.
+
+- It applies when two reasonable designs compete, a platform or API
+  behaves in a way the documentation does not settle, a default value or a
+  threshold has to be chosen, a UI convention is in question, or the rules,
+  ADRs and `reports/` do not answer the question.
+- Look first in `reports/` and `research_notes/`. If they do not answer,
+  look outside: the source, issue trackers and design notes of comparable
+  projects (virtual cameras, video filters, the projects named in the
+  reports), and the platform vendor's documentation. Read the code or the
+  primary source, not a summary of it.
+- Find at least two independent precedents where they exist, and say where
+  they disagree.
+- Write the result where the decision is recorded (the plan, the design,
+  or the ADR's "Considered Options"): what was unclear, each precedent
+  with a link and what it does, which one Garim follows and why. "No
+  precedent found" is a result only with the searches that were tried.
+- Precedent informs the decision; it does not override the invariants in
+  `privacy-invariants.md` or a licence. Reading is free; copying code
+  follows `licensing.md` (compatible licence, header kept, listed in
+  `THIRD_PARTY.md`). From a project with an incompatible licence, take the
+  idea in your own words and nothing else.
+- A worker that meets such a point mid-task researches it, or stops and
+  reports it if the answer would change the design. It does not guess and
+  carry on.
+
 ## Design
 
 - One crate, one job (see layout in CLAUDE.md). Dependencies point inward:
@@ -117,3 +148,5 @@ How work is done in this repo. The stages every task goes through are in
 5. Any `unwrap`, `clone` of a frame, allocation in the hot path, or
    `cfg(target_os)` outside `garim-vcam`?
 6. Would a reader at HEAD understand this without the conversation?
+7. Was any hard call made along the way? Then the precedents are cited
+   where the decision is recorded ("Precedent before judgement").

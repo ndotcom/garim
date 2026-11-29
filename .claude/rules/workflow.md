@@ -15,9 +15,9 @@ assets. Text-only work (docs, ADRs, rule files) is outside it.
 
 | Stage | Who | Produces |
 | --- | --- | --- |
-| 1. Plan | Orchestrator | The problem in one paragraph, what is in and out of scope, the files and crates touched, the order of work, the tests that will prove it, the rules and ADRs that apply, open questions |
+| 1. Plan | Orchestrator | The problem in one paragraph, what is in and out of scope, the files and crates touched, the order of work, the tests that will prove it, the rules and ADRs that apply, the precedents researched for every hard call, open questions |
 | 2. Red team the plan | `red-team` worker | Findings against the plan |
-| 3. Design | Orchestrator | Types and function signatures, state transitions, where every error goes (`Neutral` / `Holding`), threading and buffers on the hot path, platform differences, the test list by name, whether an ADR is needed |
+| 3. Design | Orchestrator | Types and function signatures, state transitions, where every error goes (`Neutral` / `Holding`), threading and buffers on the hot path, platform differences, the test list by name, the precedents behind every hard call, whether an ADR is needed |
 | 4. Red team the design | `red-team` worker | Findings against the design |
 | 5. Implement | `implementer` worker(s) | The diff, test-first, with commands and results |
 | 6. Red team the implementation | `red-team` worker, plus `privacy-reviewer` and `license-auditor` where `orchestration.md` calls for them | Findings against the diff |
@@ -44,6 +44,9 @@ improve style.
   that fails: model returns nothing, model errors or times out, device
   change mid-frame, empty and oversized inputs, the invariants in
   `privacy-invariants.md`. It names tests that should exist and do not.
+- At every stage: a hard call (see "Precedent before judgement" in
+  `engineering.md`) decided without cited precedent from other projects is
+  a blocker, and so is a citation that does not say what it claims.
 - Each finding is a **blocker**, a **warning** or a **note**, with the
   evidence (file:line, a command and its output, or the concrete input)
   and the smallest fix. "Looks fine" is not a result: a red team that

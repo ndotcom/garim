@@ -29,7 +29,8 @@ The built-in Explore and Plan agents ignore that variable; pass
 - Gives every worker a brief that stands alone: the goal, the files it
   owns, the test to write first, the rule files that apply
   (`CLAUDE.md` plus the matching `.claude/rules/*.md`), what is out of
-  scope, and what to report.
+  scope, what to report, and the precedents already researched for the
+  hard calls in the task (`engineering.md`, "Precedent before judgement").
 - Keeps two workers out of the same file. Parallel workers each own one
   crate or directory; use a separate worktree when their work could touch
   shared files.

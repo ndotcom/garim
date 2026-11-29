@@ -115,5 +115,10 @@ Platform drivers are built separately and only on their OS:
 
 ## When you are unsure
 
+When a point is ambiguous or hard to judge, research how other projects
+handled it before deciding, every time, and cite what you found where the
+decision is recorded (`.claude/rules/engineering.md`, "Precedent before
+judgement"). Do not decide a hard call from memory.
+
 Ask before: adding a dependency, downloading a model, touching `LICENSE`,
 `deny.toml` or anything under `models/`, or changing driver IPC formats.
