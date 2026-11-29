@@ -10,13 +10,21 @@ computes no identity, embedding or attribute.
 
 | File | Bytes | SHA-256 | Upstream README |
 | --- | --- | --- | --- |
-| `face_detection_yunet_2023mar.onnx` | 232589 | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | "has fixed input shape" (line 11) |
+| `face_detection_yunet_2023mar.onnx` | 232589 | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | "`face_detection_yunet_2023mar.onnx` has fixed input shape. OpenCV 4.x DNN infers on the exact shape of input image, but the ONNX Runtime engine in OpenCV 5.x requires dynamic dims for variable input sizes. See https://github.com/opencv/opencv_zoo/issues/44 for more information." (line 11) |
 | `face_detection_yunet_2026may.onnx` | 229738 | `ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0` | "the default model with **dynamic input shape**"; "It is re-exported from `face_detection_yunet_2023mar.onnx` with static H/W dims replaced by symbolic dims, allowing inference at any resolution without resizing." (line 10) |
 
 Upstream: <https://github.com/opencv/opencv_zoo>, commit
 `48b10fa505aeb51fbd127fc60a5c660040e823b7`, directory
 `models/face_detection_yunet/`. Line numbers on this card refer to that
 directory's `README.md` at that commit.
+
+Upstream sources disagree about the dynamic-input file: the zoo README
+(line 10) says it allows "inference at any resolution without resizing",
+while Garim's research note
+(`research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`, line 24)
+records, in the note's words, that libfacedetection's README states "that
+OpenCV DNN does not support the latest dynamic-input YuNet, so input must
+match the ONNX shape".
 
 Spike S2 (roadmap task 0.7) keeps one file and removes the other (ADR-0006).
 
@@ -34,6 +42,12 @@ one.
 
 ## Training data and the open question
 
+YuNet was trained on WIDER FACE: the training repository's README lists
+"YuNet face detection training on WIDER Face."
+(<https://github.com/ShiqiYu/libfacedetection.train>, `README.md` line 9,
+commit `dca340aa082c71081a68d17db8e58b33a58a914b`, fetched 2026-11-29), and
+ADR-0006 records the same.
+
 The upstream README does not tell the two files apart on training; line 10
 says the 2026may file is a re-export of the 2023mar file. It says:
 
@@ -47,7 +61,17 @@ says the 2026may file is a re-export of the 2023mar file. It says:
 - lines 17 to 21 give a second table, from the zoo's own evaluation tool,
   with Easy/Medium/Hard AP 0.8844/0.8656/0.7503 for "YuNet".
 
-WIDER FACE is published as "Creative Common License (cc by-nc-nd)".
+ADR-0006 cites hard AP "0.750 to 0.768". The 0.750 is the 0.7503 of the
+table above (lines 17 to 21). The 0.768 does not appear in this README;
+Garim's research note
+(`research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`, line 24)
+attributes it to libfacedetection's own README (0.887 / 0.871 / 0.768,
+"scales=[1.], conf 0.02, fp"). Upstream does not explain why the headline
+sentence on line 3 says 0.708; the research note (line 21) records the same
+mismatch on the Hugging Face copy of this README.
+
+WIDER FACE is published as "Creative Common License (cc by-nc-nd)"
+(<http://shuoyang1213.me/WIDERFACE/>).
 Whether weights inherit a dataset's terms is unsettled. The maintainer
 accepted this risk on 2026-11-29 (ADR-0006). This is not legal advice.
 
