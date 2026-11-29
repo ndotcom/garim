@@ -4,6 +4,9 @@
 *.pdb
 # Cargo.lock is committed (this is an application).
 
+# Python (scripts/ and their tests)
+__pycache__/
+
 # Claude Code personal files
 .claude/settings.local.json
 CLAUDE.local.md
