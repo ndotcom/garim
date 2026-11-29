@@ -44,8 +44,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     private let spare: CVPixelBuffer
 
     /// The one queue for this stream's state, the fed frame and the sink's
-    /// consume loop, as FastBG runs everything on one queue
-    /// (heathdutton/FastBG@fb03f5a, Extension/Relay.swift L1-3).
+    /// consume loop, so none of it needs a lock.
     let queue = DispatchQueue(label: "\(extensionIdentifier).stream", qos: .userInteractive)
     // State below is touched only on `queue`.
     let store = FrameStore()
@@ -53,7 +52,21 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     private var frameIndex: UInt64 = 0
     private var clientCount = 0
     private var showingFed = false
+    /// True from the first tick that could send nothing until one sends
+    /// again, so a run of skipped ticks logs two lines, not one per tick.
+    private var skipping = false
     private var clientsObservation: NSKeyValueObservation?
+
+    /// The clock of the staleness rule: a fed frame's arrival and a tick's
+    /// `now` both come from here. `CLOCK_MONOTONIC_RAW` keeps counting while
+    /// the Mac sleeps, so a frame stored before sleep is older than the
+    /// timeout after wake and the first ticks after wake send the
+    /// placeholder (invariant 1). The reference projects use
+    /// `CLOCK_UPTIME_RAW`, which stops during sleep; it must not replace
+    /// this clock, or a pre-sleep frame would be shown as fresh after wake.
+    static func staleClockNow() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    }
 
     init(streamID: UUID) throws {
         self.streamID = streamID
@@ -72,13 +85,17 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             formatDescription: description, maxFrameDuration: Self.frameDuration,
             minFrameDuration: Self.frameDuration, validFrameDurations: nil)
         super.init()
-        // `streamingClients` is the framework's own list, so it is right
-        // even when a reader is killed and no stopStream comes (FastBG
-        // Extension/Relay.swift L50-57). The token keeps the observation.
+        // `streamingClients` is the framework's own list, so it stays right
+        // when a reader is killed and no stopStream comes (the idea of
+        // counting it comes from FastBG). The token keeps the observation.
         clientsObservation = stream.observe(\.streamingClients) { [weak self] _, _ in
-            guard let self else { return }
-            self.queue.async { self.recount() }
+            self?.clientsChanged()
         }
+    }
+
+    /// The observer may run on any queue; the recount runs on ours.
+    private func clientsChanged() {
+        queue.async { [weak self] in self?.recount() }
     }
 
     private static let bufferAttributes =
@@ -156,21 +173,28 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         queue.async { [weak self] in self?.recount() }
     }
 
-    /// Re-reads the number of clients reading the stream, runs the timer
-    /// while it is above zero and pushes the `gclc` property when it changed
-    /// (FastBG Extension/Relay.swift L57-70; lensbar pushes on the device,
-    /// andrew-craig/lensbar@11df387 CameraDevice.swift L218-222). Called on
-    /// `queue` from the observer, start, stop, a client's disconnect and
-    /// every tick.
+    /// Re-reads the number of clients reading the stream: the timer runs
+    /// while it is above zero, and a change is pushed as the `gclc` property
+    /// on the device (the idea of pushing a custom property on the device
+    /// comes from lensbar). Called on `queue` from the observer, start,
+    /// stop, a client's disconnect and every tick.
     func recount() {
         let count = stream.streamingClients.count
-        if count > 0, timer == nil {
-            startTimer()
-        } else if count == 0, let timer {
+        setTimerRunning(count > 0)
+        if count != clientCount { publishClientCount(count) }
+    }
+
+    private func setTimerRunning(_ running: Bool) {
+        switch (running, timer) {
+        case (true, nil): startTimer()
+        case (false, let timer?):
             timer.cancel()
             self.timer = nil
+        default: break
         }
-        guard count != clientCount else { return }
+    }
+
+    private func publishClientCount(_ count: Int) {
         logger.notice("clients \(self.clientCount) -> \(count)")
         clientCount = count
         let value = String(count)
@@ -202,7 +226,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     private func tick() {
         recount()
         guard timer != nil else { return }
-        let now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        let now = Self.staleClockNow()
         let choice = FramePolicy.choose(
             now: now, newestArrival: store.frame?.arrival, timeout: FramePolicy.timeout)
         if (choice == .fed) != showingFed {
@@ -215,6 +239,14 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             sent = send(attempt, at: hostTime)
         }
         if !sent { store.counters.skippedTicks += 1 }
+        if sent == skipping {
+            skipping = !sent
+            if skipping {
+                logger.error("a tick could send no picture; ticks are skipped")
+            } else {
+                logger.error("ticks send pictures again")
+            }
+        }
         publishCounters()
     }
 
@@ -248,7 +280,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             if number != frame.frameNumber { store.counters.changedWhileHeld += 1 }
         } else {
             store.counters.delay.add(
-                sentAt: Self.nanoseconds(hostTime) ?? 0, enqueuedAt: frame.enqueued)
+                sentAt: HostTime.nanoseconds(hostTime) ?? 0, enqueuedAt: frame.enqueued)
             frame.sent = true
         }
         frame.frameNumber = number
@@ -281,17 +313,8 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             sampleTiming: &timing, sampleBufferOut: &sample)
         guard status == noErr, let sample else { return false }
         stream.send(
-            sample, discontinuity: [], hostTimeInNanoseconds: Self.nanoseconds(hostTime) ?? 0)
+            sample, discontinuity: [], hostTimeInNanoseconds: HostTime.nanoseconds(hostTime) ?? 0)
         return true
-    }
-
-    /// Nanoseconds of a host-clock time; nil when it is not a non-negative
-    /// number.
-    static func nanoseconds(_ time: CMTime) -> UInt64? {
-        guard time.isNumeric else { return nil }
-        let converted = time.convertScale(1_000_000_000, method: .default)
-        guard converted.isNumeric else { return nil }
-        return UInt64(exactly: converted.value)
     }
 
     private static func drawTestPicture(into buffer: CVPixelBuffer, frameIndex: UInt64) -> Bool {

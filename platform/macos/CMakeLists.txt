@@ -28,13 +28,16 @@ set(GARIM_EXTENSION_ID me.netwalk.garim.camera-extension)
 set(GARIM_SYSEXT_USAGE_DESCRIPTION "Garim Camera shows a test picture.")
 
 # The extension's pure logic (the pictures, the block code, which picture a
-# tick sends, buffer acceptance, delay statistics) is a library of its own so
-# that XCTest can host it: neither a system extension nor this app can be a
-# test host. The app links it too, for the fed picture and the device UID.
+# tick sends, buffer acceptance, delay statistics, the sink loop's pacing,
+# session and sleep rules, the counters) is a library of its own so that
+# XCTest can host it: neither a system extension nor this app can be a test
+# host. The app links it too, for the fed picture and the device UID.
 add_library(TestPicture STATIC
   CameraExtension/TestPicture.swift
   CameraExtension/FedPicture.swift
   CameraExtension/FramePolicy.swift
+  CameraExtension/SinkLoop.swift
+  CameraExtension/Counters.swift
   CameraExtension/CameraIdentity.swift)
 
 add_executable(CameraExtension
@@ -71,6 +74,8 @@ find_package(XCTest REQUIRED)
 xctest_add_bundle(PictureTests TestPicture
   Tests/TestPictureTests.swift
   Tests/FedPictureTests.swift
-  Tests/FramePolicyTests.swift)
+  Tests/FramePolicyTests.swift
+  Tests/SinkLoopTests.swift
+  Tests/CountersTests.swift)
 # Xcode's XCTest is built for macOS 14; the test bundle never ships.
 set_target_properties(PictureTests PROPERTIES XCODE_ATTRIBUTE_MACOSX_DEPLOYMENT_TARGET 14.0)

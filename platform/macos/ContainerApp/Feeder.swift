@@ -10,16 +10,13 @@ import CoreVideo
 import Foundation
 import TestPicture
 
-/// Reads and listens on Core Media I/O objects; global scope, main element.
+/// Reads Core Media I/O properties; global scope, main element.
 enum CMIO {
     static let system = CMIOObjectID(kCMIOObjectSystemObject)
-    /// The extension's custom device properties (DeviceSource).
-    static let clientCount = fourCC("gclc")
-    static let counters = fourCC("gsta")
-
-    static func fourCC(_ code: StaticString) -> CMIOObjectPropertySelector {
-        code.withUTF8Buffer { $0.reduce(0) { $0 << 8 | UInt32($1) } }
-    }
+    /// The extension's custom device properties (DeviceSource), as their
+    /// four-character codes.
+    static let clientCount: CMIOObjectPropertySelector = 0x6763_6C63  // 'gclc'
+    static let counters: CMIOObjectPropertySelector = 0x6773_7461  // 'gsta'
 
     static func address(_ selector: CMIOObjectPropertySelector) -> CMIOObjectPropertyAddress {
         CMIOObjectPropertyAddress(
@@ -28,48 +25,60 @@ enum CMIO {
             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
     }
 
+    /// A property's value as elements of `T`: `count` of them, or as many as
+    /// the property's data size holds when `count` is nil. Nil when the
+    /// object lacks the property or a call fails.
+    private static func read<T>(
+        _ object: CMIOObjectID, _ selector: CMIOObjectPropertySelector, as filler: T,
+        count: Int? = 1
+    ) -> [T]? {
+        var address = address(selector)
+        guard CMIOObjectHasProperty(object, &address) else { return nil }
+        let elementSize = MemoryLayout<T>.stride
+        var elements = count ?? 0
+        if count == nil {
+            var bytes: UInt32 = 0
+            guard CMIOObjectGetPropertyDataSize(object, &address, 0, nil, &bytes) == noErr else {
+                return nil
+            }
+            elements = Int(bytes) / elementSize
+        }
+        guard elements > 0 else { return [] }
+        var values = [T](repeating: filler, count: elements)
+        var written: UInt32 = 0
+        let status = values.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else {
+                return OSStatus(kCMIOHardwareBadPropertySizeError)
+            }
+            return CMIOObjectGetPropertyData(
+                object, &address, 0, nil, UInt32(raw.count), &written, base)
+        }
+        guard status == noErr else { return nil }
+        return Array(values.prefix(Int(written) / elementSize))
+    }
+
     static func objectIDs(_ object: CMIOObjectID, _ selector: Int) -> [CMIOObjectID] {
-        var address = address(CMIOObjectPropertySelector(selector))
-        var size: UInt32 = 0
-        guard CMIOObjectGetPropertyDataSize(object, &address, 0, nil, &size) == noErr, size > 0
-        else { return [] }
-        let stride = MemoryLayout<CMIOObjectID>.stride
-        var ids = [CMIOObjectID](repeating: 0, count: Int(size) / stride)
-        var used: UInt32 = 0
-        guard CMIOObjectGetPropertyData(object, &address, 0, nil, size, &used, &ids) == noErr
-        else { return [] }
-        return Array(ids.prefix(Int(used) / stride))
+        read(object, CMIOObjectPropertySelector(selector), as: CMIOObjectID(0), count: nil) ?? []
     }
 
     static func uint32(_ object: CMIOObjectID, _ selector: Int) -> UInt32? {
-        var address = address(CMIOObjectPropertySelector(selector))
-        var value: UInt32 = 0
-        var used: UInt32 = 0
-        let size = UInt32(MemoryLayout<UInt32>.size)
-        guard CMIOObjectGetPropertyData(object, &address, 0, nil, size, &used, &value) == noErr
-        else { return nil }
-        return value
+        read(object, CMIOObjectPropertySelector(selector), as: UInt32(0))?.first
     }
 
-    /// A CFString property. Ownership: the call returns the string at +1;
-    /// `takeRetainedValue` hands that reference to ARC, which releases it.
+    /// A CFString property. Ownership: the framework writes the string at
+    /// +1; `takeRetainedValue` hands that reference to ARC, which releases
+    /// it.
     static func string(_ object: CMIOObjectID, _ selector: CMIOObjectPropertySelector) -> String? {
-        var address = address(selector)
-        guard CMIOObjectHasProperty(object, &address) else { return nil }
-        var value: Unmanaged<CFString>?
-        var used: UInt32 = 0
-        let size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard CMIOObjectGetPropertyData(object, &address, 0, nil, size, &used, &value) == noErr
-        else { return nil }
-        return value?.takeRetainedValue() as String?
+        let written = read(object, selector, as: Unmanaged<CFString>?.none)?.first ?? nil
+        return written?.takeRetainedValue() as String?
     }
 
     /// The Garim Camera device: the one whose UID is the extension's fixed
-    /// device ID (compared as UUIDs, as OBS's plugin-main.mm L395-402). The
-    /// device list fills in asynchronously in a new process (lensbar
-    /// VirtualCameraMonitor.swift L48-49; FastBG looks again for 8 s,
-    /// App/VirtualCamera.swift L73-88), so it is read again for 2 s before
-    /// giving up. Reads properties only.
+    /// device ID, compared as UUIDs (OBS compares CFUUIDs,
+    /// obsproject/obs-studio@6b658101 plugins/mac-virtualcam/src/obs-plugin/
+    /// plugin-main.mm L395-402). The device list can fill in after a new
+    /// process first asks (lensbar's monitor notes this), so it is read
+    /// again for 2 s before giving up. Reads properties only.
     static func garimDevice() -> CMIODeviceID? {
         let deadline = Date().addingTimeInterval(2)
         repeat {
@@ -84,8 +93,8 @@ enum CMIO {
     }
 
     /// The device's sink, by `kCMIOStreamPropertyDirection` 0 (output; 1 is
-    /// the input stream applications read, CMIOHardwareStream.h L247), as
-    /// FastBG (App/VirtualCamera.swift L221-223), not by position.
+    /// the input stream applications read, CMIOHardwareStream.h L247), not
+    /// by position.
     static func sinkStream(of device: CMIODeviceID) -> CMIOStreamID? {
         objectIDs(device, kCMIODevicePropertyStreams).first {
             uint32($0, kCMIOStreamPropertyDirection) == 0
@@ -122,8 +131,8 @@ func readCounters() -> Never {
 
 /// `--watch-clients`: prints each `gclc` change the listener delivers, with
 /// the time since the previous change, and once a second polls the value
-/// and says so when the poll saw a change the listener missed (lensbar
-/// keeps a 5 s poll as a backstop, VirtualCameraMonitor.swift L24, L58).
+/// and says so when the poll saw a change the listener missed (the idea of
+/// a slow poll as a backstop to the listener comes from lensbar).
 func watchClients(seconds: Int?) -> Never {
     let device = CMIO.requireDevice()
     var last = CMIO.string(device, CMIO.clientCount)
@@ -261,8 +270,10 @@ final class Feeder {
         let number = ticks
         ticks += 1
         if let stallAfter = options.stallAfter, number >= stallAfter { return }
-        // A full queue: drop the new frame rather than wait (FastBG
-        // App/VirtualCamera.swift L155-167; ldenoue ViewController.swift L290).
+        // A full queue means the extension has not taken the last frame:
+        // the new one is dropped rather than waited for (ldenoue/
+        // cameraextension@e1e97557, MIT, checks the capacity the same way,
+        // ViewController.swift L290).
         guard CMSimpleQueueGetCount(queue) < CMSimpleQueueGetCapacity(queue) else {
             droppedFull += 1
             return
@@ -271,16 +282,34 @@ final class Feeder {
             otherFailures += 1
             return
         }
-        // Ownership: passRetained adds the reference the queue holds. Once
-        // enqueued, Core Media I/O takes the element and releases it after
-        // the extension consumed it; on failure it is released here.
+        if enqueue(sample) { sent += 1 } else { enqueueFailed += 1 }
+    }
+
+    /// Puts one retained reference to `sample` in the sink queue.
+    /// Ownership: `passRetained` adds the reference the queue's element
+    /// holds; Core Media I/O takes the element and releases it once the
+    /// extension consumed it. When the enqueue fails nobody else has the
+    /// element, so that reference is released here.
+    private func enqueue(_ sample: CMSampleBuffer) -> Bool {
         let element = Unmanaged.passRetained(sample)
-        if CMSimpleQueueEnqueue(queue, element: element.toOpaque()) == noErr {
-            sent += 1
-        } else {
+        guard CMSimpleQueueEnqueue(queue, element: element.toOpaque()) == noErr else {
             element.release()
-            enqueueFailed += 1
+            return false
         }
+        return true
+    }
+
+    /// Releases what is still queued after the stream stopped and returns
+    /// how many. Ownership: those elements were never taken by Core Media
+    /// I/O, so each still holds the reference `enqueue` added.
+    private func releaseLeftovers() -> Int {
+        var released = 0
+        for _ in 0..<CMSimpleQueueGetCount(queue) {
+            guard let element = CMSimpleQueueDequeue(queue) else { break }
+            Unmanaged<CMSampleBuffer>.fromOpaque(element).release()
+            released += 1
+        }
+        return released
     }
 
     private func makeSample(frameNumber: UInt64) -> CMSampleBuffer? {
@@ -324,14 +353,10 @@ final class Feeder {
         timer?.cancel()
         report("CMIODeviceStopStream(device \(device), stream \(sink))")
         let status = CMIODeviceStopStream(device, sink)
-        // Ownership: elements still queued were never taken by Core Media
-        // I/O, so the reference passRetained added is released here
-        // (FastBG App/VirtualCamera.swift L139-153).
-        while let element = CMSimpleQueueDequeue(queue) {
-            Unmanaged<CMSampleBuffer>.fromOpaque(element).release()
-        }
+        let leftovers = releaseLeftovers()
         report(
             "ticks \(ticks), sent \(sent), dropped (queue full) \(droppedFull), "
+                + "left in the queue \(leftovers), "
                 + "enqueue failed \(enqueueFailed), other failures \(otherFailures), "
                 + "queue capacity \(CMSimpleQueueGetCapacity(queue))")
         guard status == noErr else {

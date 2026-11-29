@@ -7,15 +7,24 @@ import os
 
 /// The sink stream a feeder writes into, in the source stream's one format.
 /// Accepted buffers become the source's fed frame; anything else is
-/// dropped and counted, never read. Any local process may feed it in this
-/// spike (FastBG refuses unknown signing ids, Extension/Relay.swift L109,
-/// L211; the product needs such a check).
+/// dropped and counted, and its pixels are never read. Any local process
+/// may feed it in this spike; the product needs a check of the feeder's
+/// signature (task 0.8).
 ///
-/// One consume loop at a time, owned by the newest client authorised for
-/// the sink and identified by a session number: a handler from an older
-/// session returns without calling again (FastBG `sinkGeneration`, lensbar
-/// `sinkSession`).
+/// One consume loop runs at a time. Which feeder it serves and when it ends
+/// is `SinkSession`'s rule; how long it waits between calls is
+/// `SinkPacing`'s. Each step of the loop is a consume call whose result is
+/// handled on `source.queue`, where all of this state lives.
 final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
+    /// A sink client, equal to another when the framework gives both the
+    /// same client ID.
+    private struct Feeder: Equatable {
+        let client: CMIOExtensionClient
+        static func == (lhs: Feeder, rhs: Feeder) -> Bool {
+            lhs.client.clientID == rhs.client.clientID
+        }
+    }
+
     private(set) lazy var stream = CMIOExtensionStream(
         localizedName: "Garim Camera sink", streamID: streamID, direction: .sink,
         clockType: .hostTime, source: self)
@@ -23,11 +32,12 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     private let streamID: UUID
     private let source: StreamSource
     private let logger = Logger(subsystem: extensionIdentifier, category: "sink")
+    private let pacing = SinkPacing(frameDuration: StreamSource.frameDuration.seconds)
 
     // State below is touched only on `source.queue`.
-    private var newestClient: CMIOExtensionClient?
-    private var loopClient: CMIOExtensionClient?
-    private var session = 0
+    private var session = SinkSession<Feeder>()
+    /// `SleepCheck.offset` when the last consume call came back.
+    private var lastSleepOffset: UInt64 = 0
 
     init(streamID: UUID, source: StreamSource) {
         self.streamID = streamID
@@ -70,91 +80,102 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     /// Requests are ignored: there is one format and one rate.
     func setStreamProperties(_ streamProperties: CMIOExtensionStreamProperties) throws {}
 
-    /// Every feeder is let in and recorded. A newer feeder takes over a
-    /// running loop, since the framework may not start the stream again for
-    /// it (FastBG Extension/Relay.swift L106-120).
+    /// Every feeder is let in, and recorded for the `gsta` property.
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
         source.queue.async { [self] in
             source.store.counters.addFeeder(signingID: client.signingID, pid: client.pid)
             source.publishCounters()
-            newestClient = client
-            if let loopClient, loopClient.clientID != client.clientID {
-                begin(with: client)
-            }
+            startLoop(session.authorised(Feeder(client: client)))
         }
         return true
     }
 
     func startStream() throws {
         source.queue.async { [self] in
-            guard let client = newestClient else {
+            guard let loop = session.started() else {
                 logger.error("sink started with no authorised client")
                 return
             }
-            begin(with: client)
+            startLoop(loop)
         }
     }
 
     func stopStream() throws {
-        source.queue.async { [self] in end("sink stopped") }
-    }
-
-    /// A feeder that quits or is killed sends no stop: its disconnect ends
-    /// its loop (FastBG Extension/Relay.swift L122-126).
-    func clientDisconnected(_ client: CMIOExtensionClient) {
         source.queue.async { [self] in
-            if newestClient?.clientID == client.clientID { newestClient = nil }
-            if loopClient?.clientID == client.clientID { end("sink client disconnected") }
+            session.stopped()
+            logger.notice("sink stopped")
         }
     }
 
-    private func begin(with client: CMIOExtensionClient) {
-        session &+= 1
-        loopClient = client
-        logger.notice("sink session \(self.session) for pid \(client.pid)")
-        consume(session: session, idleWait: Self.firstIdleWait)
+    /// From the provider: a feeder that quits or is killed sends no stop.
+    func clientDisconnected(_ client: CMIOExtensionClient) {
+        source.queue.async { [self] in session.disconnected(Feeder(client: client)) }
     }
 
-    private func end(_ why: StaticString) {
-        guard loopClient != nil else { return }
-        session &+= 1
-        loopClient = nil
-        logger.notice("\(why)")
+    private func startLoop(_ loop: (client: Feeder, generation: Int)?) {
+        guard let loop else { return }
+        logger.notice("sink session \(loop.generation) for pid \(loop.client.client.pid)")
+        lastSleepOffset = Self.sleepOffsetNow()
+        requestSample(
+            from: loop.client.client, generation: loop.generation,
+            idleWait: SinkPacing.firstIdleWait)
     }
 
-    private static let firstIdleWait = 0.004
-    private static let longestIdleWait = 0.1
-    private static let waitAfterFrame = 0.020
-
-    /// One consume in flight. Paced as FastBG's (Extension/Relay.swift
-    /// L145-172): after a frame the next call comes 20 ms later (at once if
-    /// the framework says more are queued); after an empty call the wait
-    /// starts at 4 ms and doubles up to 100 ms. The header says nothing
-    /// about which queue the handler runs on, so it hops onto ours.
-    private func consume(session: Int, idleWait: Double) {
-        guard session == self.session, let client = loopClient else { return }
+    /// One step: asks the framework for the feeder's next sample. The
+    /// header says nothing about the queue the handler runs on, so its
+    /// result is handled on ours.
+    private func requestSample(
+        from client: CMIOExtensionClient, generation: Int, idleWait: Double
+    ) {
+        guard session.continues(generation) else { return }
         stream.consumeSampleBuffer(from: client) { [weak self] sample, sequence, _, hasMore, _ in
             guard let self else { return }
             self.source.queue.async {
-                guard session == self.session else { return }
-                var wait = idleWait
-                var nextIdleWait = min(idleWait * 2, Self.longestIdleWait)
-                if let sample {
-                    self.accept(sample, sequence: sequence)
-                    wait = hasMore ? 0 : Self.waitAfterFrame
-                    nextIdleWait = Self.firstIdleWait
-                }
-                self.source.queue.asyncAfter(deadline: .now() + wait) {
-                    self.consume(session: session, idleWait: nextIdleWait)
-                }
+                self.handle(
+                    sample, sequence: sequence, hasMore: hasMore, client: client,
+                    generation: generation, idleWait: idleWait)
             }
         }
     }
 
-    /// Takes a consumed buffer as the newest fed frame, or drops it. Reads
-    /// only the buffer's attributes, never its pixels, before the check.
-    private func accept(_ sample: CMSampleBuffer, sequence: UInt64) {
+    private func handle(
+        _ sample: CMSampleBuffer?, sequence: UInt64, hasMore: Bool,
+        client: CMIOExtensionClient, generation: Int, idleWait: Double
+    ) {
+        guard session.continues(generation) else { return }
+        let offset = Self.sleepOffsetNow()
+        let slept = SleepCheck.slept(
+            from: lastSleepOffset, to: offset, frameInterval: Self.frameIntervalNs)
+        lastSleepOffset = offset
+        if let sample { accept(sample, sequence: sequence, afterSleep: slept) }
+        let next = pacing.next(
+            deliveredFrame: sample != nil, moreWaiting: hasMore, idleWait: idleWait)
+        source.queue.asyncAfter(deadline: .now() + next.wait) { [weak self] in
+            self?.requestSample(from: client, generation: generation, idleWait: next.idleWait)
+        }
+    }
+
+    private static let frameIntervalNs =
+        HostTime.nanoseconds(StreamSource.frameDuration) ?? 33_333_333
+
+    private static func sleepOffsetNow() -> UInt64 {
+        SleepCheck.offset(
+            monotonic: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
+            uptime: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+    }
+
+    /// Takes a consumed buffer as the newest fed frame, or drops it. A
+    /// sample taken after the Mac slept since the previous call may have
+    /// waited in the queue across sleep, so it is dropped: stamped now, it
+    /// would look fresh. Before the buffer check only its attributes are
+    /// read, never its pixels.
+    private func accept(_ sample: CMSampleBuffer, sequence: UInt64, afterSleep: Bool) {
         defer { source.publishCounters() }
+        guard !afterSleep else {
+            source.store.counters.droppedAfterSleep += 1
+            logger.notice("dropped a sink frame taken after sleep")
+            return
+        }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
             BufferCheck.accepts(
                 width: CVPixelBufferGetWidth(pixelBuffer),
@@ -173,11 +194,10 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
             return
         }
         source.store.frame = FedFrame(
-            pixelBuffer: pixelBuffer, format: format,
-            arrival: clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW),
-            enqueued: StreamSource.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample)))
+            pixelBuffer: pixelBuffer, format: format, arrival: StreamSource.staleClockNow(),
+            enqueued: HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample)))
         source.store.counters.received += 1
-        let now = StreamSource.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) ?? 0
+        let now = HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) ?? 0
         stream.notifyScheduledOutputChanged(
             CMIOExtensionScheduledOutput(sequenceNumber: sequence, hostTimeInNanoseconds: now))
     }

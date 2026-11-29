@@ -97,12 +97,15 @@ Garim --read-counters
   N ticks and stays alive, `--wrong-buffer` sends only buffers the extension
   must drop (640x480 BGRA, 1280x720 `420v`). On exit (also Ctrl-C) it
   prints ticks, frames sent, frames dropped because the queue was full,
-  failed enqueues and the queue's capacity. It announces each Core Media
+  failed enqueues, frames still in the queue and the queue's capacity. It announces each Core Media
   I/O call before making it.
 - `--watch-clients` prints every change of the client count with the time
   since the previous change, as the property listener delivers it; a
   once-a-second poll prints a line only when it saw a change the listener
-  missed. Without `--seconds` it runs until interrupted.
+  missed. Without `--seconds` it runs until interrupted. A poll line can
+  appear just before the listener's own line for the same change, when the
+  poll reads the new value before the listener's callback runs; that is not
+  a missed notification.
 - `--read-counters` prints the extension's counters as JSON.
 
 The device's custom properties, both read-only strings:
@@ -110,7 +113,7 @@ The device's custom properties, both read-only strings:
 | Property | Value |
 | --- | --- |
 | `4cc_gclc_glob_0000` | clients reading the source stream, in decimal; pushed on every change |
-| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
+| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `droppedAfterSleep` (taken after the Mac slept, so possibly queued before sleep), `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
 
 They carry counts, timings and feeder identities, never frame content. Both
 pictures are synthetic. In this spike any local process may feed the sink.
