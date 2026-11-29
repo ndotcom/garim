@@ -23,4 +23,5 @@ disallowed-methods = [
   { path = "std::process::exit", reason = "return an error to main so cleanup (camera release, driver sleep) runs" },
   { path = "ort::init", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
   { path = "ort::init_from", reason = "ONNX Runtime is initialised in one function, with telemetry off (ADR-0007)" },
+  { path = "ort::api", reason = "loads ONNX Runtime outside `garim_vision::runtime::onnx_runtime`, without the telemetry switch check (ADR-0007)" },
 ]

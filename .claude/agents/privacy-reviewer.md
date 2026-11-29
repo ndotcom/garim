@@ -32,7 +32,8 @@ Check, in this order, and cite file:line for each finding:
    local Unix socket, is a blocker.
    ONNX Runtime is initialised in one function, which refuses unless
    `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` are both `1`, with
-   `with_telemetry(false)` (ADR-0007); a second call site in Rust, a
+   `with_telemetry(false)` (ADR-0007); a second call site in Rust, a script that
+   loads the library other than the two ADR-0007 names, a
    weakened refusal, a missing `with_telemetry(false)` or a removed CI
    telemetry check or control is a blocker.
 4. Tests: new vision/render code must have a "model returns nothing" test

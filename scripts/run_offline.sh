@@ -8,7 +8,8 @@
 #   PROBE_PY=<python> run_offline.sh <scratch dir> [NAME=VALUE ...] -- <absolute command> [args ...]
 #
 # The command sees only PATH=/usr/bin:/bin, HOME=<scratch>/home,
-# XDG_CACHE_HOME=<scratch>/cache and the NAME=VALUE pairs. Before it runs, a
+# XDG_CACHE_HOME=<scratch>/cache and the NAME=VALUE pairs (NAME a valid
+# variable name other than those three). Before it runs, a
 # probe written in Python (PROBE_PY) resolves github.com and must reach it on
 # port 443 outside the block, then must fail to connect to the same numeric
 # address inside the block with the command's environment. The first half is
@@ -29,10 +30,16 @@ scratch=$1
 shift
 pairs=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
-  case "$1" in
-    [A-Za-z_]*=*) pairs+=("$1") ;;
-    *) usage ;;
+  # A regex in a variable: bash 3.2 (macOS) and later read it the same way.
+  pair='^([A-Za-z_][A-Za-z0-9_]*)='
+  [[ $1 =~ $pair ]] || usage
+  case "${BASH_REMATCH[1]}" in
+    PATH | HOME | XDG_CACHE_HOME)
+      echo "run_offline.sh: ${BASH_REMATCH[1]} is set by this script and cannot be passed" >&2
+      exit 2
+      ;;
   esac
+  pairs+=("$1")
   shift
 done
 [ "${1-}" = "--" ] || usage

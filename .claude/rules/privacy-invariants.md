@@ -45,7 +45,8 @@ that weakens one needs an ADR and explicit user approval.
   or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere; do not widen that list.
 - ONNX Runtime's own telemetry is off: the one function that may
-  initialise it loads the library only when `ORT_DISABLE_TELEMETRY` and
+  initialise it (the CI control `scripts/ort_create_env.py` aside,
+  ADR-0007) loads the library only when `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` are both `1`, and builds its one environment with
   the API switch off too. CI proves on every platform that nothing is
   emitted or written (ADR-0007).

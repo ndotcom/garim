@@ -146,7 +146,7 @@ jobs:
           if [ ! -x "$bin" ]; then echo "::error::no spike_inference test binary: '$bin'"; exit 1; fi
           t="$RUNNER_TEMP/ort-telemetry"
           rm -rf "$t"
-          if ! control=$(PROBE_PY="$probe_py" scripts/run_offline.sh "$t/control" -- "$probe_py" "$PWD/scripts/ort_create_env.py" "$lib"); then
+          if ! control=$(PROBE_PY="$probe_py" scripts/run_offline.sh "$t/control" GARIM_TELEMETRY_CONTROL=1 -- "$probe_py" "$PWD/scripts/ort_create_env.py" "$lib"); then
             printf '%s\n' "$control"
             echo "::error::the control run failed"
             exit 1
@@ -271,6 +271,7 @@ jobs:
           $control = Measure-Trace 'control' {
             pwsh -NoProfile -NonInteractive -Command {
               Remove-Item Env:ORT_DISABLE_TELEMETRY, Env:ORT_RUNNING_UNIT_TESTS -ErrorAction SilentlyContinue
+              $env:GARIM_TELEMETRY_CONTROL = '1'
               & $args[0] scripts/ort_create_env.py $args[1]
               exit $LASTEXITCODE
             } -args $python, $lib

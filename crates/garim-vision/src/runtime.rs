@@ -181,6 +181,16 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_switch_is_refused_before_the_path_checks() {
+        for name in TELEMETRY_SWITCHES {
+            match onnx_runtime_with(Path::new("libonnxruntime.dylib"), switches_with(name, None)) {
+                Err(RuntimeError::TelemetrySwitch { variable }) => assert_eq!(variable, name),
+                other => panic!("{name} missing: expected TelemetrySwitch, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn only_the_exact_value_1_passes() {
         for name in TELEMETRY_SWITCHES {
             for value in ["", "0", "true", "1 ", " 1", "11"] {

@@ -154,10 +154,20 @@ version is not taken.
   `onnx_runtime`: `ort` would then load the library from `ORT_DYLIB_PATH`
   or by bare name, outside the guard (`ort` rc.15 `src/lib.rs:226-237`).
 - Two things load the library outside that function, neither in the
-  product: `scripts/fetch_onnxruntime.py` resolves one symbol and creates no
-  environment; `scripts/ort_create_env.py` creates an environment with the
-  switches removed, as the control run of the CI checks, with the network
-  denied on Linux and macOS.
+  product: the CI step that fetches the library resolves one symbol with
+  `ctypes` and creates no environment; `scripts/ort_create_env.py` creates
+  an environment with the switches removed, as the control run of the CI
+  checks. It refuses to run unless `GARIM_TELEMETRY_CONTROL=1` is set, which
+  only `scripts/run_offline.sh` (network denied, Linux and macOS) and the
+  Windows CI step do; on Windows the network is up, the step first checks
+  that the DLL holds no upload address, and the events stay in the ETW
+  session.
+- `clippy.toml` also disallows `ort::api`, which would load the library
+  by another route. This reduces the risk and does not remove it: calls
+  inside `ort` reach the same loader (`Tensor::from_array` does, through
+  `ortsys!`), and a lint cannot see those. No environment can be built that
+  way, and the phase 2 test above is what shows that nothing loaded the
+  library before `onnx_runtime` ran.
 
 Precedents. tallyline (`ort` rc.14, ONNX Runtime 1.31.0) sets
 `ORT_DISABLE_TELEMETRY`, measures with strace and ETW, does not use the
@@ -214,7 +224,7 @@ disallowed methods; the gungraun job. Telemetry, on every pull request:
   `ort` test runs with the switches must hold no row, and the logging
   provider at least one; a control run without the switches must hold at
   least one telemetry row.
-- Linux and macOS, x64 and ARM64: with an emptied environment, a temporary
+- Linux (x64 and ARM64) and macOS (ARM64): with an emptied environment, a temporary
   home and cache directory and the network denied, the `ort` test with the
   switches must leave both directories empty; a control run without the
   switches must create `deviceid` at the path above (on Linux under

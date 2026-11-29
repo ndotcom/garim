@@ -7,11 +7,14 @@ runs it to show that its telemetry checks can see telemetry when the
 switches are off, on Linux and macOS under `scripts/run_offline.sh` with the
 network denied, on Windows inside an ETW trace.
 
-    python scripts/ort_create_env.py <absolute library path>
+    GARIM_TELEMETRY_CONTROL=1 python scripts/ort_create_env.py <absolute library path>
 
 Prints `environment created` and exits 0. Exit 1: the library did not load,
-or `CreateEnv` failed. Exit 2: wrong arguments, or a switch variable is
-present at all, so this can never be mistaken for the measured run.
+or `CreateEnv` failed. Exit 2: wrong arguments; GARIM_TELEMETRY_CONTROL is
+not exactly `1`, so it never runs with telemetry on from an ordinary shell
+by accident (CI sets it inside the offline or traced run only); or a switch
+variable is present at all, so this can never be mistaken for the measured
+run. Both are checked before the library is loaded.
 
 It calls `OrtGetApiBase()->GetApi(17)->CreateEnv` through `ctypes`, because
 the job has no `onnxruntime` Python package. `CreateEnv` is the fourth entry
@@ -25,6 +28,7 @@ import os
 import sys
 
 SWITCHES = ("ORT_DISABLE_TELEMETRY", "ORT_RUNNING_UNIT_TESTS")
+GATE = "GARIM_TELEMETRY_CONTROL"
 ORT_API_VERSION = 17
 ORT_LOGGING_LEVEL_WARNING = 2
 CREATE_ENV_INDEX = 3
@@ -62,6 +66,13 @@ def create_env(path):
 def main(argv):
     if len(argv) != 2:
         print("usage: ort_create_env.py <absolute library path>", file=sys.stderr)
+        return 2
+    if os.environ.get(GATE) != "1":
+        print(
+            f"refusing to run: {GATE}=1 is not set; this control loads ONNX Runtime with telemetry on,"
+            " so run it only under scripts/run_offline.sh or the CI trace",
+            file=sys.stderr,
+        )
         return 2
     present = [name for name in SWITCHES if name in os.environ]
     if present:
