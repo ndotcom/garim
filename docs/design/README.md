@@ -74,8 +74,8 @@ map format. Convert when generating code. Token names follow SEED's
   GPL repository (several free stock licences do not), before the file is
   added here.
 - The accent stays SEED's #ff6600 (owner, 2026-11-29). White text on it is
-  2.9:1, so orange carries only large bold button labels and non-text
-  marks, never body text.
+  2.9:1; the owner accepted that for the label of a screen's main button,
+  large or medium. Orange never carries body text.
 - egui renders greyscale text; check 13 to 16 px Hangul on Windows at 100%
   scaling before freezing sizes.
 - A high-contrast theme is required by the UI spec and is not designed yet.
