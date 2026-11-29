@@ -1,0 +1,739 @@
+<title>가림 공개코드 조사</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;900&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* 레이아웃: 한 열의 리포트 대시보드. 요약(BLUF) → 아키텍처 → fail-closed → 기능별 비교(9) → 라이선스 → 보강 항목 → 로드맵 */
+:root{
+  --bg:#f3f5f7; --surface:#ffffff; --surface-2:#e9edf1; --line:#d4dbe2;
+  --fg:#15202b; --fg-2:#4a5a6a; --fg-3:#7a8896;
+  --accent:#1f5fbf; --accent-soft:#dce8fb;
+  --ok:#1f8a4c; --ok-soft:#dcf3e4; --warn:#b26a00; --warn-soft:#fbeccd; --bad:#c2362b; --bad-soft:#fadcd9;
+  --font-body:"Noto Sans KR",-apple-system,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif;
+  --font-mono:"IBM Plex Mono",ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#0f151b; --surface:#171f27; --surface-2:#1f2931; --line:#2e3a45;
+  --fg:#e6ecf1; --fg-2:#aab6c1; --fg-3:#7d8b98;
+  --accent:#6da3ff; --accent-soft:#1b2d4a;
+  --ok:#4cc27a; --ok-soft:#153224; --warn:#e0a23a; --warn-soft:#3a2b10; --bad:#f0695d; --bad-soft:#3f1c19;
+  color-scheme:dark }}
+:root[data-theme="dark"]{
+  --bg:#0f151b; --surface:#171f27; --surface-2:#1f2931; --line:#2e3a45;
+  --fg:#e6ecf1; --fg-2:#aab6c1; --fg-3:#7d8b98;
+  --accent:#6da3ff; --accent-soft:#1b2d4a;
+  --ok:#4cc27a; --ok-soft:#153224; --warn:#e0a23a; --warn-soft:#3a2b10; --bad:#f0695d; --bad-soft:#3f1c19;
+  color-scheme:dark }
+
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font-family:var(--font-body);font-size:15px;line-height:1.65;margin:0}
+.wrap{max-width:1080px;margin:0 auto;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:0 64px}
+h1,h2,h3{text-wrap:balance;line-height:1.25;margin:0}
+h1{font-size:clamp(28px,4.5vw,40px);font-weight:900;letter-spacing:-.02em}
+h2{font-size:22px;font-weight:700;letter-spacing:-.01em}
+h3{font-size:16px;font-weight:700}
+p{margin:0}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code,.mono{font-family:var(--font-mono);font-size:.88em}
+.eyebrow{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--fg-3);font-weight:500}
+.muted{color:var(--fg-2)}
+.small{font-size:13px}
+
+header.hero{padding-block:40px 28px;border-bottom:1px solid var(--line);display:grid;gap:18px}
+.hero-top{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-end;justify-content:space-between}
+.swatches{display:flex;gap:6px;align-items:center}
+.swatches span{width:22px;height:22px;border-radius:50%;border:1px solid var(--line);display:inline-block}
+.swatches .lbl{width:auto;height:auto;border:0;border-radius:0;font-size:12px;color:var(--fg-3);margin-left:6px}
+.meta{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:13px;color:var(--fg-2)}
+.meta b{color:var(--fg);font-weight:500}
+.decisions{display:flex;flex-wrap:wrap;gap:8px}
+
+section{padding-block:36px 8px;display:grid;gap:18px}
+.sec-head{display:grid;gap:6px}
+.sec-head .eyebrow{color:var(--accent)}
+.lead{font-size:16px;color:var(--fg-2);max-width:72ch}
+
+.grid{display:grid;gap:14px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(240px,1fr))}
+.g4{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px 18px;display:grid;gap:8px;min-width:0;align-content:start}
+.card h3{font-size:15px}
+.card .num{font-family:var(--font-mono);font-size:12px;color:var(--fg-3)}
+.callout{border-left:4px solid var(--accent);background:var(--accent-soft);border-radius:0 10px 10px 0;padding:14px 18px;display:grid;gap:6px}
+.callout.bad{border-color:var(--bad);background:var(--bad-soft)}
+.callout.warn{border-color:var(--warn);background:var(--warn-soft)}
+.callout.ok{border-color:var(--ok);background:var(--ok-soft)}
+
+.pill{display:inline-block;font-size:11.5px;font-weight:500;padding:1px 8px;border-radius:999px;border:1px solid transparent;white-space:nowrap;line-height:1.6;vertical-align:middle}
+.pill.ok{background:var(--ok-soft);color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.pill.warn{background:var(--warn-soft);color:var(--warn);border-color:color-mix(in srgb,var(--warn) 35%,transparent)}
+.pill.bad{background:var(--bad-soft);color:var(--bad);border-color:color-mix(in srgb,var(--bad) 35%,transparent)}
+.pill.neu{background:var(--surface-2);color:var(--fg-2);border-color:var(--line)}
+.pill.acc{background:var(--accent-soft);color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,transparent)}
+
+.tbl{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:640px}
+th,td{padding:9px 12px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{font-size:12px;letter-spacing:.04em;color:var(--fg-3);font-weight:500;background:var(--surface-2);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td b{font-weight:700}
+td .mono{font-size:12.5px}
+tr.pick td{background:color-mix(in srgb,var(--accent-soft) 55%,transparent)}
+.legend{display:flex;flex-wrap:wrap;gap:8px 14px;font-size:12.5px;color:var(--fg-2);align-items:center}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+
+.bars{display:grid;gap:7px;font-variant-numeric:tabular-nums}
+.bar{display:grid;grid-template-columns:minmax(150px,220px) 1fr 54px;gap:10px;align-items:center;font-size:13px}
+.bar .name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bar .track{height:14px;background:var(--surface-2);border-radius:3px;position:relative;overflow:hidden}
+.bar .fill{position:absolute;inset:0 auto 0 0;border-radius:3px}
+.bar .fill.ok{background:var(--ok)} .bar .fill.warn{background:var(--warn)} .bar .fill.bad{background:var(--bad)} .bar .fill.neu{background:var(--fg-3)}
+.bar .fill.hatch{background:repeating-linear-gradient(135deg,var(--fg-3) 0 4px,transparent 4px 8px);opacity:.6}
+.bar .val{font-family:var(--font-mono);font-size:12.5px;text-align:right;color:var(--fg-2)}
+.axis{display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11px;color:var(--fg-3);margin-left:calc(min(220px,max(150px,22%)) + 10px);margin-right:64px}
+@media (max-width:560px){ .bar{grid-template-columns:110px 1fr 46px} .axis{margin-left:120px;margin-right:56px} }
+
+.pipe{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.stage{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 14px;display:grid;gap:6px;position:relative;min-width:0;align-content:start}
+.stage .eyebrow{font-size:11px}
+.stage ul{margin:0;padding-left:16px;font-size:13px;color:var(--fg-2);display:grid;gap:3px}
+.stage.policy{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.stage .tag{position:absolute;top:-10px;right:10px}
+.boundary{border:1px dashed var(--accent);border-radius:10px;padding:14px;display:grid;gap:10px;background:color-mix(in srgb,var(--accent-soft) 35%,transparent)}
+.boundary .eyebrow{color:var(--accent)}
+.drivers{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.driver{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px 14px;display:grid;gap:4px;font-size:13px;align-content:start}
+.driver b{font-size:14px}
+
+.ladder{display:grid;gap:6px}
+.rung{display:grid;grid-template-columns:36px 1fr;gap:12px;align-items:stretch}
+.rung .step{font-family:var(--font-mono);font-size:12px;color:var(--fg-3);display:flex;align-items:center;justify-content:center;border-right:2px solid var(--line)}
+.rung .body{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:10px 14px;display:grid;grid-template-columns:1fr auto;gap:4px 12px;align-items:center}
+.rung .body p{font-size:13px;color:var(--fg-2);grid-column:1/-1}
+.rung:nth-child(1) .body{border-left:4px solid var(--ok)}
+.rung:nth-child(2) .body{border-left:4px solid var(--ok)}
+.rung:nth-child(3) .body{border-left:4px solid var(--warn)}
+.rung:nth-child(4) .body{border-left:4px solid var(--warn)}
+.rung:nth-child(5) .body{border-left:4px solid var(--bad)}
+
+/* 색 보정 체인 */
+.chain{display:flex;flex-wrap:wrap;gap:6px;align-items:stretch}
+.chain .step{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-size:12.5px;display:grid;gap:2px;min-width:120px;flex:1 1 120px}
+.chain .step b{font-size:13px}
+.chain .step span{color:var(--fg-3);font-family:var(--font-mono);font-size:11px}
+.chain .step.hl{border-color:var(--accent);background:var(--accent-soft)}
+
+.svgbox{overflow-x:auto;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px}
+.svgbox svg{display:block;min-width:620px;width:100%;height:auto;font-family:var(--font-body)}
+.svgbox text{fill:var(--fg)}
+.svgbox .sub{fill:var(--fg-2);font-size:11px}
+.svgbox .node{fill:var(--surface-2);stroke:var(--line)}
+.svgbox .node.active{fill:var(--accent-soft);stroke:var(--accent)}
+.svgbox .node.shutter{fill:var(--warn-soft);stroke:var(--warn)}
+.svgbox .edge{stroke:var(--fg-2);fill:none;stroke-width:1.5}
+.svgbox .arrow{fill:var(--fg-2)}
+
+.os{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+.os .card dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:13px;margin:0}
+.os dt{color:var(--fg-3);white-space:nowrap}
+.os dd{margin:0;min-width:0}
+
+.road{display:grid;gap:8px}
+.phase{display:grid;grid-template-columns:150px 1fr;gap:12px;align-items:start}
+.phase .lbl{font-size:13px;display:grid;gap:2px}
+.phase .lbl b{font-family:var(--font-mono);font-size:12px;color:var(--accent)}
+.phase .track{position:relative;display:grid}
+.phase .span{border-radius:6px;background:var(--accent-soft);border:1px solid color-mix(in srgb,var(--accent) 40%,transparent);padding:8px 12px;font-size:12.5px;color:var(--fg-2);min-width:0}
+.phase .span b{color:var(--fg);font-weight:500}
+.weeks{display:grid;grid-template-columns:150px 1fr;gap:12px}
+.weeks .ticks{display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11px;color:var(--fg-3);border-bottom:1px solid var(--line);padding-bottom:4px}
+@media (max-width:560px){ .phase,.weeks{grid-template-columns:1fr} }
+
+.gaps{display:grid;gap:10px}
+.gap{display:grid;grid-template-columns:34px 1fr;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.gap .n{font-family:var(--font-mono);font-size:13px;color:var(--fg-3);padding-top:2px}
+.gap .t{font-weight:700}
+.gap p{font-size:13.5px;color:var(--fg-2)}
+.gap-group{display:grid;gap:8px}
+.gap-group h3{display:flex;align-items:center;gap:8px}
+
+footer{border-top:1px solid var(--line);margin-top:40px;padding-top:18px;font-size:13px;color:var(--fg-2);display:grid;gap:8px}
+footer ul{margin:0;padding-left:18px;display:grid;gap:3px}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+</style>
+
+<div class="wrap">
+<header class="hero">
+  <div class="hero-top">
+    <div style="display:grid;gap:10px">
+      <span class="eyebrow">가림(Garim) · 공개코드 조사 보고서 · 2026-11-29 개정 2판</span>
+      <h1>가림 캠 필터, 공개코드로 조립하고 빈틈을 메운다</h1>
+    </div>
+    <div class="swatches" aria-label="마스크 색상 6종">
+      <span style="background:#f5f5f5"></span><span style="background:#e6d2b5"></span><span style="background:#f3b6c4"></span>
+      <span style="background:#2e62c9"></span><span style="background:#8fc8f2"></span><span style="background:#1d1f22"></span>
+      <span class="lbl">마스크 6색</span>
+    </div>
+  </div>
+  <p class="lead">얼굴을 드러내기 원치 않는 사람을 위한 오픈소스 프리웨어 캠 필터. 얼굴 감지 → 얼굴 포즈를 따르는 3D 음영 마스크(명암·광택·천 질감) 또는 블러, 화면 톤에 맞는 색 보정, 배경 삭제·교체, 부분 가림에도 필터 유지, 깃헙 릴리즈 자동 업데이트, 캠 사용 시에만 자동 활성화. 9개 영역의 공개 모델·크레이트·드라이버·법규를 조사한 결과다.</p>
+  <div class="decisions">
+    <span class="pill acc">결정: GPL-3.0-or-later</span>
+    <span class="pill acc">결정: Rust 코어 + Swift/C++ 드라이버</span>
+    <span class="pill acc">결정: 직접 배포 (Mac App Store 제외)</span>
+    <span class="pill acc">Apple Developer Program 보유</span>
+    <span class="pill acc">맥 · 윈도우 · 리눅스</span>
+  </div>
+  <div class="meta">
+    <span>조사 영역 <b>9</b></span><span>후보 프로젝트·모델 <b>140+</b></span><span>인용 출처 <b>약 260</b></span>
+    <span>원문 <b class="mono">reports/가림 캠 필터 공개코드 조사.md</b></span>
+  </div>
+</header>
+
+<!-- BLUF -->
+<section id="summary">
+  <div class="sec-head">
+    <span class="eyebrow">결론 먼저</span>
+    <h2>GPL 결정으로 조립 범위가 크게 넓어졌다. 그래도 네 조각은 직접 만든다.</h2>
+    <p class="lead">GPL-3.0-or-later를 택한 순간 OBS의 가상 카메라(맥 Swift 확장·윈도우 DirectShow 필터), RVM 배경 매팅, obs-backgroundremoval, OverSight, GNOME 카메라 감시 코드를 "기법 참조"가 아니라 직접 포크할 수 있게 됐다. 가장 비싼 계층의 공수가 재작성에서 포크로 바뀐 것이 이 조사의 가장 큰 변화다.</p>
+  </div>
+  <div class="grid g4">
+    <div class="card" style="border-top:3px solid var(--bad)">
+      <span class="num">직접 구현 1</span>
+      <h3>Fail-closed 가림 정책</h3>
+      <p class="small muted">조사된 모든 익명화 도구(deface, obs-detect, anon-cam…)는 얼굴을 놓치면 가리기를 멈춘다. "놓쳐도 계속 가린다"는 비대칭 히스테리시스는 유일한 부분 선례(Linux 전용 blurcam의 전체 프레임 fail-safe)만 있다.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--bad)">
+      <span class="num">직접 구현 2</span>
+      <h3>드라이버 → 호스트 활성화 IPC</h3>
+      <p class="small muted">"누가 가림 카메라를 열었다"는 신호는 OS가 드라이버에만 알려 준다. CMIO startStream→XPC, DShow Run/Stop→named event, MF→named pipe, v4l2loopback CLIENT_USAGE 이벤트를 각각 설계해야 한다.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--bad)">
+      <span class="num">직접 구현 3</span>
+      <h3>얼굴 기반 실시간 조명 추정기</h3>
+      <p class="small muted">3D 마스크의 명암·광택을 장면에 맞추려면 조명 방향·색을 알아야 한다. 허용적·CPU 실시간 공개 구현은 없다(Apple·Google·Snap 내부, Snap은 특허 보유). 피부 삼각형 밝기로 1차 구면조화(SH)를 피팅하는 휴리스틱을 직접 쓴다.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--warn)">
+      <span class="num">포크 + 통합</span>
+      <h3>가상 카메라 3종 (네이티브 언어)</h3>
+      <p class="small muted">Rust 가상 카메라 크레이트는 없다. macOS는 OBS 카메라 확장(Swift) 포크, Windows는 OBS/softcam DirectShow 필터(C++) + MF 가상 카메라(Rust COM, Patina 선례), Linux는 v4l2loopback + PipeWire. Apple 프로그램은 보유 중이라 남은 비용은 서명·공증 CI다.</p>
+    </div>
+  </div>
+  <div class="grid g2">
+    <div class="callout ok">
+      <b>모델 선택은 명확하다</b>
+      <p class="small">얼굴: YuNet(MIT, 12700K에서 0.69 ms) 매 프레임 + ByteTrack식 추적(trackforge MIT / edgefirst-tracker Apache-2.0) + MediaPipe Face Landmarker(Apache-2.0) presence 플래그. 포즈: MediaPipe 가중 Procrustes 솔버 Rust 포팅. 배경: Selfie Segmenter(Apache-2.0, 249 KB) 기본 + RVM(GPL-3.0) GPU 시 자동 선택. 마스크: Blender 자체 제작 메시 + Filament 천 재질 + Bradford/Reinhard 색 보정.</p>
+    </div>
+  </div>
+  <div class="callout warn">
+    <b>GPL이 풀어 주지 못하는 것</b>
+    <p class="small">비상업 전용 가중치(InsightFace/SCRFD, CrowdHuman 헤드, MatAnyone, RMBG-2.0, EleGANt, DECA/FLAME)와 미라이선스 리포(Google Meet 세그멘테이션 모델, Avatarify, BeautyGAN, DBFace, COVID 마스크 데모)는 여전히 쓸 수 없다. WIDER FACE로 학습된 검출기 가중치(YuNet 포함)의 데이터셋 CC BY-NC-ND 상속 문제는 앱 라이선스와 무관하게 미해결이라 선택적 "MediaPipe 전용" 빌드가 보험으로 남는다. 트레이드오프는 기업 기여 감소, 포크의 카피레프트, Mac App Store 불가(직접 배포라 무관)다.</p>
+  </div>
+</section>
+
+<!-- ARCHITECTURE -->
+<section id="architecture">
+  <div class="sec-head">
+    <span class="eyebrow">권장 아키텍처</span>
+    <h2>Rust 호스트 하나 + OS별 네이티브 드라이버. 언어 경계가 OS 인터페이스와 일치한다.</h2>
+    <p class="lead">호스트는 트레이 상주·감시·캡처·추론·포즈·조명·정책·합성·미리보기·업데이트를, 드라이버는 가상 카메라 노출·셔터 프레임·소비자 이벤트 전달만 맡는다. 전체가 GPL이므로 라이선스 경계는 v4l2loopback(GPL-2.0-only 커널 모듈, 단순 집합)에만 남는다. C++ 코어(MediaPipe C++·OBS 직접 재사용)는 Bazel 의존과 메모리 안전성, Rust 선례 3종(Patina·LinuxBroadcast·VRC-Openface) 때문에 기각했다.</p>
+  </div>
+  <div class="pipe">
+    <div class="stage"><span class="eyebrow">① 감시</span><b>Pull + Push</b>
+      <ul><li>CMIO startStream</li><li>DShow Run/Stop</li><li>MF named pipe</li><li>V4L2 CLIENT_USAGE</li><li>SAM / CMIO prop / PipeWire(경고용)</li></ul></div>
+    <div class="stage"><span class="eyebrow">② 캡처</span><b>nokhwa 0.10.11</b>
+      <ul><li>MJPEG→RGB(mozjpeg)</li><li>NV12/YUY2 → yuv 크레이트</li><li>IDLE 시 장치 닫음(LED 끔)</li></ul></div>
+    <div class="stage"><span class="eyebrow">③ 추론</span><b>ort + tract 폴백</b>
+      <ul><li>YuNet 매 프레임, 저임계</li><li>Face Landmarker 추적 모드</li><li>Selfie Seg 144×256 / RVM(GPU)</li><li>BlazePose 머리 폴백</li></ul></div>
+    <div class="stage"><span class="eyebrow">④ 포즈·조명</span><b>Procrustes + SH 피팅</b>
+      <ul><li>33 가중치 Procrustes 4×4</li><li>One-Euro(이동+쿼터니언)</li><li>피부 삼각형 1차 SH</li><li>피부 기반 조명색, ~1 s 평활</li></ul></div>
+    <div class="stage policy"><span class="pill acc tag">가림의 핵심 기여</span><span class="eyebrow">⑤ 정책</span><b>트랙 상태기계</b>
+      <ul><li>Kalman / ByteTrack</li><li>초 단위 lost 버퍼</li><li>단계적 격하(아래 사다리)</li><li>얼굴/세그 불일치 규칙</li></ul></div>
+    <div class="stage"><span class="eyebrow">⑥ 합성</span><b>euc CPU (선택 wgpu)</b>
+      <ul><li>배경 블러/교체 + light wrap</li><li>SH 조명 천 마스크(시인·노멀맵·AO)</li><li>occluder z−1 mm, 손=세그 알파</li><li>Bradford → Reinhard → 그레인</li><li>전체 프레임 fail-closed</li></ul></div>
+    <div class="stage"><span class="eyebrow">⑦ 출력</span><b>BGRA/NV12</b>
+      <ul><li>드라이버 sink로 push</li><li>egui 미리보기(숨김 시 중단)</li><li>항상 카메라 레이트</li></ul></div>
+  </div>
+  <div class="boundary">
+    <span class="eyebrow">OS 인터페이스 = 언어 경계 · 셔터 프레임은 드라이버가 만든다</span>
+    <div class="drivers">
+      <div class="driver"><b>macOS · Swift CMIOExtension</b><span>기반: OBS camera-extension <span class="pill ok">GPL-2.0+ 포크</span> + ldenoue sink 설계 <span class="pill ok">MIT</span></span><span>sink 스트림, 플레이스홀더 프레임, startStream → XPC</span><span class="muted">Apple 프로그램 보유 · 남은 비용: rcodesign 중첩 확장 서명·공증 CI, 13/15/26 버전별 승인 UI 안내</span></div>
+      <div class="driver"><b>Windows · C++ DShow + Rust COM MF</b><span>기반: OBS virtualcam-module 또는 softcam <span class="pill ok">GPL / MIT</span> + VCamSample·Patina <span class="pill ok">MIT</span></span><span>32/64비트 DLL, 공유 메모리 큐, named event/pipe, 셔터 프레임</span><span class="muted">Win10 → DirectShow · Win11 22000+ → MFCreateVirtualCamera · 둘 다 배포</span></div>
+      <div class="driver"><b>Linux · Rust (v4l2loopback + PipeWire)</b><span>v4l2loopback <span class="pill warn">GPL-2.0-only 외부 모듈</span> ioctl + PipeWire Video/Source 노드</span><span>exclusive_caps=1, CLIENT_USAGE, timeout_image_io</span><span class="muted">Firefox PipeWire 백엔드는 v4l2loopback을 못 보고, Zoom은 PipeWire 미지원 → 둘 다 필요</span></div>
+    </div>
+  </div>
+  <p class="small muted">스레드 모델: 캡처(카메라 네이티브 레이트) · 추론(검출기 매 프레임, 세그멘터 1–2 프레임 간격, 포즈·조명은 Landmarker와 함께 갱신) · 합성·출력(항상 카메라 레이트, 추론이 늦으면 마지막 Kalman 예측·마지막 마스크·마지막 SH 계수 사용). 모델은 IDLE에서도 메모리 상주해 500 ms 이내 워밍을 보장한다. 저장소는 Rust 워크스페이스 + drivers/macos(Swift Package) + drivers/windows-dshow(CMake)로 나누고 호스트↔드라이버 IPC 스키마를 버전 번호가 있는 단일 정의로 공유한다.</p>
+</section>
+
+<!-- FAIL CLOSED LADDER -->
+<section id="failclosed">
+  <div class="sec-head">
+    <span class="eyebrow">부분 가림에도 필터가 풀리지 않게</span>
+    <h2>어느 한 층도 단독으로는 못 한다. 5층을 겹치고, 전부 만료되면 전체 프레임을 가린다.</h2>
+    <p class="lead">모델 카드가 스스로 선언한 한계가 가림의 실패 시나리오와 정확히 겹친다. BlazeFace는 얼굴 박스의 70% 이상이 프레임 안에 있고 yaw ≤ 90°일 때만, Face Landmarker는 50% 이상 가시·80° 이하 회전일 때만 "범위 안"이다. 그래서 가리기 시작은 빠르게, 중단은 느리게 하는 비대칭 설계가 필요하다.</p>
+  </div>
+  <div class="ladder">
+    <div class="rung"><div class="step">L1</div><div class="body"><b>YuNet 저임계 매 프레임 검출</b><span class="pill ok">MIT</span><p>WIDER Hard 0.75, 12700K 0.69 ms. 예산이 남아 2차 검출기·랜드마커를 더 돌릴 수 있다. ByteTrack처럼 0.1까지의 저점수 검출도 2차 매칭에 수용. GPL 앱이므로 yolov5-face(GPL-3.0, Hard 80.5)도 2차 검출기 후보.</p></div></div>
+    <div class="rung"><div class="step">L2</div><div class="body"><b>Face Landmarker 추적 모드 + presence 플래그</b><span class="pill ok">Apache-2.0</span><p>478점 모델이 "얼굴 존재 확률"을 출력하고, 0.5 아래로 떨어질 때만 재검출한다. 추적 모드 오차(IOD 2.62%)가 재획득 모드(3.24%)보다 낮다. OpenSeeFace(BSD-2)의 discard_after·bbox_growth 그레이스 로직을 포팅.</p></div></div>
+    <div class="rung"><div class="step">L3</div><div class="body"><b>Kalman / ByteTrack lost-track 버퍼 (초 단위)</b><span class="pill ok">trackforge MIT · edgefirst Apache-2.0</span><p>검출이 끊겨도 트랙을 Lost 상태로 예측 유지하고 같은 ID로 재활성화. FPS 저하에도 버티도록 프레임이 아니라 시간 기반(edgefirst-tracker 기본 500 ms)으로. 그레이스 중 커버 영역은 키운다. 3D 마스크는 트랙만 남으면 2D 커버로 격하.</p></div></div>
+    <div class="rung"><div class="step">L4</div><div class="body"><b>BlazePose / Selfie Seg 머리 영역 폴백</b><span class="pill ok">Apache-2.0</span><p>완전 측면·2–4 m 거리에서 얼굴 검출이 떨어져도 인물 마스크 상단 20–25%를 머리로 간주해 계속 가린다. 공개 헤드 검출기는 전부 CrowdHuman(비상업)이라 GPL이어도 사용 불가.</p></div></div>
+    <div class="rung"><div class="step">L5</div><div class="body"><b>전체 프레임 fail-closed</b><span class="pill bad">가림 고유 설계</span><p>모든 트랙이 만료되면 프레임 전체를 단색/블러로 덮는다. 유일한 선례는 blurcam(MIT)의 전체 프레임 fail-safe. 지속 시간 연구는 없으므로 사용자 설정으로 노출.</p></div></div>
+  </div>
+</section>
+
+<!-- FACE DETECTORS -->
+<section id="face">
+  <div class="sec-head">
+    <span class="eyebrow">기능 1 · 얼굴 감지·추적</span>
+    <h2>정확도 순위와 라이선스 순위가 반대다</h2>
+    <p class="lead">WIDER FACE Hard AP(작고·흐리고·가려진 얼굴)가 부분 가림을 대리하는 유일한 공개 지표다. 가장 정확한 YOLO-face는 GPL/AGPL(이제 사용 가능 범위), 가장 깨끗한 BlazeFace는 측정치가 없다.</p>
+  </div>
+  <div class="card">
+    <div class="legend"><span><i style="background:var(--ok)"></i>GPL 앱에 사용 가능</span><span><i style="background:var(--warn)"></i>조건부(AGPL·가중치 미명시)</span><span><i style="background:var(--bad)"></i>불가(비상업·무라이선스)</span><span><i style="background:repeating-linear-gradient(135deg,var(--fg-3) 0 3px,transparent 3px 6px)"></i>미측정</span></div>
+    <div class="bars" aria-label="WIDER FACE Hard AP 비교">
+      <div class="bar"><span class="name">RetinaFace-MNetV2 (UniFace)</span><div class="track"><div class="fill warn" style="width:86.6%"></div></div><span class="val">86.6</span></div>
+      <div class="bar"><span class="name">YOLO11s-face (Ultralytics AGPL)</span><div class="track"><div class="fill warn" style="width:84.85%"></div></div><span class="val">84.9</span></div>
+      <div class="bar"><span class="name">RetinaFace-MNet0.25</span><div class="track"><div class="fill ok" style="width:80.99%"></div></div><span class="val">81.0</span></div>
+      <div class="bar"><span class="name">yolov5n-face (GPL-3.0)</span><div class="track"><div class="fill ok" style="width:80.53%"></div></div><span class="val">80.5</span></div>
+      <div class="bar"><span class="name">DBFace-MBV3 (라이선스 없음)</span><div class="track"><div class="fill bad" style="width:79.4%"></div></div><span class="val">79.4</span></div>
+      <div class="bar"><span class="name">CenterFace</span><div class="track"><div class="fill ok" style="width:78.2%"></div></div><span class="val">78.2</span></div>
+      <div class="bar"><span class="name">YuNet (OpenCV Zoo) ★</span><div class="track"><div class="fill ok" style="width:76.8%"></div></div><span class="val">75–77</span></div>
+      <div class="bar"><span class="name">SCRFD_500M (비상업 가중치)</span><div class="track"><div class="fill bad" style="width:68.51%"></div></div><span class="val">68.5</span></div>
+      <div class="bar"><span class="name">UltraFace-RFB-640</span><div class="track"><div class="fill ok" style="width:57.9%"></div></div><span class="val">57.9</span></div>
+      <div class="bar"><span class="name">BlazeFace (MediaPipe)</span><div class="track"><div class="fill hatch" style="width:100%"></div></div><span class="val">—</span></div>
+    </div>
+    <div class="axis"><span>0</span><span>25</span><span>50</span><span>75</span><span>100 AP</span></div>
+    <p class="small muted">WIDER FACE로 학습된 모든 가중치(YuNet·RetinaFace·CenterFace·UltraFace·yolov5-face)에는 데이터셋 CC BY-NC-ND 4.0에서 오는 미해결 물음표가 붙는다. 코드·가중치·학습 데이터 세 층 모두 깨끗한 것은 MediaPipe 패밀리만이다.</p>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>후보</th><th>라이선스 (코드 / 가중치)</th><th>유지보수</th><th>성능</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td><b>YuNet</b> (OpenCV Zoo)</td><td><span class="pill ok">MIT 모델</span> zoo Apache-2.0</td><td>2026-10</td><td>Hard 0.750 · 12700K <span class="mono">0.69 ms</span> @160×120 · RPi4 6.2 ms</td><td><b>1차 검출기.</b> 매 프레임, 낮은 임계값. Rust: opencv 0.102 FaceDetectorYN 또는 ort</td></tr>
+      <tr><td>RetinaFace-MNet (biubug6 / UniFace)</td><td><span class="pill warn">MIT 코드 · 가중치 미명시</span></td><td>2026-11</td><td>Hard 80.6–86.6 · x86 CPU ms 미공개</td><td>2차/정밀 후보, 로컬 벤치 필요</td></tr>
+      <tr><td>deepcam-cn/yolov5-face</td><td><span class="pill ok">GPL-3.0</span></td><td>활발</td><td>Hard 80.5</td><td>2차 검출기 후보(WIDER 쟁점은 YuNet과 동일)</td></tr>
+      <tr><td>Ultralytics YOLO11-face</td><td><span class="pill warn">AGPL-3.0</span></td><td>활발</td><td>Hard 84.9</td><td>GPLv3 §13으로 결합 가능하나 해당 부분에 AGPL 조건 부착 → 비권장</td></tr>
+      <tr><td>BlazeFace (MediaPipe)</td><td><span class="pill ok">Apache-2.0 코드+모델+데이터</span></td><td>2026-11</td><td>224 KB · Pixel 2 ~275 FPS</td><td>라이선스 최청정. 단독 불가(70%/20%/90° 제한) → Landmarker 재획득용</td></tr>
+      <tr><td>CenterFace</td><td><span class="pill ok">MIT</span></td><td>2021 중단</td><td>Hard 78.2 · 7.3 MB</td><td>deface가 쓰는 검증된 ONNX, 백업</td></tr>
+      <tr><td>SCRFD (InsightFace)</td><td><span class="pill bad">가중치 비상업 전용</span></td><td>활발</td><td>Hard 68.5–83.1</td><td><b>번들 금지</b>(GPL과 무관; face_id·rusty_scrfd 크레이트 포함)</td></tr>
+      <tr class="pick"><td><b>MediaPipe Face Landmarker</b></td><td><span class="pill ok">Apache-2.0</span></td><td>2026-11</td><td>478점 · 3.76 MB · presence 플래그</td><td><b>채택.</b> 추적 지속 + 포즈 솔버 입력</td></tr>
+      <tr><td><b>OpenSeeFace</b></td><td><span class="pill ok">BSD-2</span> (학습 데이터 일부 비재배포)</td><td>2026-09</td><td>44–213 FPS 싱글코어</td><td>그레이스/bbox_growth 로직 포팅 참조. 68점은 마스크에 부족</td></tr>
+      <tr class="pick"><td><b>trackforge</b> / <b>edgefirst-tracker</b></td><td><span class="pill ok">MIT</span> / <span class="pill ok">Apache-2.0</span></td><td>0.5.1 2026-11 / 0.41.0 2026-11</td><td>ByteTrack 등 7종 / 시간 기반 생존 500 ms</td><td><b>채택 후보.</b> 시간 기반이 FPS 변동에 유리</td></tr>
+      <tr><td>obs-detect (YuNet+SORT, 블러/픽셀/단색)</td><td><span class="pill ok">GPL-2.0</span></td><td>2024-12 아카이브</td><td>—</td><td>추적·효과 코드 재사용 가능("or later" 여부 확인)</td></tr>
+      <tr class="pick"><td><b>BlazePose / Selfie Seg</b> (폴백)</td><td><span class="pill ok">Apache-2.0</span></td><td>활발</td><td>3 MB / 249 KB</td><td><b>머리 영역 폴백 채택</b></td></tr>
+      <tr><td>CrowdHuman 헤드 검출기</td><td><span class="pill bad">데이터 비상업</span></td><td>—</td><td>—</td><td><b>번들 금지</b></td></tr>
+    </tbody></table></div>
+</section>
+
+<!-- MASK 2D -->
+<section id="mask">
+  <div class="sec-head">
+    <span class="eyebrow">기능 2 · 마스크 메시와 오버레이 기반</span>
+    <h2>468점 canonical 메시가 토대이고, 2D UV 틴트는 CPU 예산 초과 시 폴백이 된다</h2>
+    <p class="lead">MediaPipe의 canonical_face_model.obj(468 정점 / 468 UV / 898 삼각형, Apache-2.0)가 포즈 솔버·occluder·2D 폴백의 공통 토대다. COVID 시기 "가상 마스크" 데모 대부분은 LICENSE 파일조차 없다.</p>
+  </div>
+  <div class="grid g3">
+    <div class="card"><span class="num">2D 폴백 알고리즘</span><h3>crystal-mask <span class="pill ok">MIT · 2026</span></h3><p class="small muted">898 삼각형마다 warpAffine 텍스처 워프, 고개 돌림 시 삼각형별 foreshortening 페이드, 마스크 외곽 거리 기반 음영(~5 ms). 3D 경로가 예산을 넘을 때의 격하 경로.</p></div>
+    <div class="card"><span class="num">자기 가림</span><h3>깊이 전용 occluder <span class="pill ok">Apache-2.0</span></h3><p class="small muted">MediaPipe effect_renderer가 정본: 얼굴 메시를 깊이 버퍼에만 먼저 그리고(matrix[14] −= 0.1f, 카메라에서 1 mm 멀리) 효과 메시를 그린다. 손 가림은 세그멘테이션 마스크를 마스크 알파로 곱하는 것(Snap 설계)이 유일한 공개 설계.</p></div>
+    <div class="card"><span class="num">자산</span><h3>Blender 자체 제작 1종</h3><p class="small muted">CC0/CC-BY 수술용·KF94 메시는 Sketchfab·glTF 모두 0건. canonical 얼굴 OBJ 위에 주름 잡힌 평면을 shrink-wrap하고 AO·주름을 베이크한 메시 1개 + 타일 천 노멀맵 1장. 알베도만 런타임 틴트로 6색. 이모지 모드는 Noto Emoji(Apache-2.0).</p></div>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>후보</th><th>라이선스</th><th>핵심 가치</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td><b>canonical_face_model.obj + effect_renderer</b></td><td><span class="pill ok">Apache-2.0</span></td><td>468 UV / 898 삼각형, occluder 패턴</td><td><b>UV·토폴로지 벤더링, occluder 채택</b></td></tr>
+      <tr class="pick"><td><b>crystal-mask</b></td><td><span class="pill ok">MIT</span></td><td>삼각형별 affine 워프, foreshortening, 외곽 음영</td><td><b>2D 폴백 알고리즘 포팅</b></td></tr>
+      <tr><td>FaceMeshFaceGeometry (three.js) · MindAR</td><td><span class="pill ok">MIT</span></td><td>메트릭 모드, 포즈 솔버 JS 포팅</td><td>참조</td></tr>
+      <tr><td>Superhero_Mask_Overlay · LearnOpenCV FaceMaskOverlay · ys-sudo · xictus77</td><td><span class="pill bad">LICENSE 없음</span></td><td>호모그래피 PNG, 30° 넘으면 깨짐</td><td><b>코드 복사 금지</b></td></tr>
+      <tr><td>obs-detect · obs-face-tracker · obs-backgroundremoval · Webcamoid</td><td><span class="pill ok">GPL-2.0 / 3.0</span></td><td>블러/픽셀/단색, 얼굴 프레이밍</td><td>GPL 앱이므로 <b>코드 재사용 가능</b></td></tr>
+      <tr><td>blurcam · deface · anon-cam</td><td><span class="pill ok">MIT</span></td><td>1080p 픽셀화 2.67 ms, 전체 프레임 fail-safe</td><td>효과 비용·fail-safe 참조</td></tr>
+      <tr><td>Noto Emoji / Twemoji / OpenMoji</td><td><span class="pill ok">Apache-2.0</span> / <span class="pill warn">CC-BY 4.0</span> / <span class="pill bad">CC BY-SA</span></td><td>U+1F637 의료 마스크 이모지</td><td>Noto 채택 · OpenMoji 회피(GPL 비호환)</td></tr>
+      <tr class="pick"><td><b>imageproc</b> warp_into_with · nokhwa output-wgpu</td><td><span class="pill ok">MIT · Apache-2.0</span></td><td>CPU 픽셀별 역매핑 / GPU 텍스처 업로드</td><td><b>2D 폴백 CPU 경로 · GPU 입력</b></td></tr>
+      <tr class="pick"><td><b>bgmatte</b></td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>Selfie Seg CPU 8 ms/720p</td><td><b>손 가림 마스크·배경 공용</b></td></tr>
+    </tbody></table></div>
+</section>
+
+<!-- 3D SHADING + COLOR -->
+<section id="shading">
+  <div class="sec-head">
+    <span class="eyebrow">기능 2-1 · 마스크 3D 셰이딩과 화면 톤 색 보정 (신규 요구)</span>
+    <h2>포즈·재질·색은 공개 레시피가 있다. 조명 추정기만 직접 만든다.</h2>
+    <p class="lead">마스크를 텍스처 워프가 아니라 얼굴 6-DoF 포즈에 고정된 진짜 3D 음영 물체로 그리고(확산 음영·시인 광택·천 노멀맵·주름·AO·접촉 그림자), 그 색을 웹캠 프레임의 화이트밸런스·노출·대비에 맞춘다. 네 조각 중 셋은 Apache-2.0/MIT 공개 레시피가 있고, 조명 추정만 허용적·CPU 실시간 구현이 없다.</p>
+  </div>
+  <div class="grid g4">
+    <div class="card" style="border-top:3px solid var(--ok)">
+      <span class="num">① 포즈 · 공개 레시피</span>
+      <h3>MediaPipe 가중 Procrustes를 Rust로</h3>
+      <p class="small muted">geometry_pipeline.cc + procrustes_solver.cc(Apache-2.0): 2단계 스케일 추정, SVD, 반사 보정, 33개 랜드마크 가중치(코 옆 129/358이 0.12로 최대, 비변형 영역 집중 → 입이 움직여도 안정). nalgebra/faer 위 ~300줄. Face Landmarker의 4×4 출력은 Python/JS/모바일 SDK만 보장되므로 재구현이 안전.</p>
+      <p class="small"><b>평활:</b> One-Euro를 이동(3)과 쿼터니언(4)에 따로. 16개 행렬 원소를 독립 필터링(Needle 패턴)하면 유효 회전이 깨진다. 스케일은 세션 고정.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--bad)">
+      <span class="num">② 조명 · 직접 구현</span>
+      <h3>피부 삼각형 밝기로 1차 SH 피팅</h3>
+      <p class="small muted">SfSNet(Caffe/Matlab), Faces-as-Lighting-Probes(코드 없음), DECA(비상업), ARKit·Portrait Light(독점), Snap ML Environment Matching(특허 US 12,299,810) 모두 막혀 있다.</p>
+      <p class="small"><b>계획:</b> 마스크에 덮이지 않는 피부 삼각형 50–150개의 월드 법선과 선형 밝기로 L ≈ a·(c0 + c1·nx + c2·ny + c3·nz)를 최소제곱 피팅. 조명색은 Bianco–Schettini 피부 클러스터 → von Kries 이득. ~1 s 평활, 직접광 클램프. 프레임당 수백 MAC.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--ok)">
+      <span class="num">③ 렌더링·재질 · 공개 레시피</span>
+      <h3>Filament 천 모델 + wgpu / euc</h3>
+      <p class="small muted">Charlie 시인 NDF(Estevez &amp; Kulla), Lambert 확산, sheenColor 0.04, 천 반사율 4–5.6%, 거칠기 ≥ 0.089 클램프. 폴리프로필렌 값은 자료가 없어 0.6–0.8대 경험 튠.</p>
+      <p class="small"><b>Rust:</b> wgpu 29/30 직접 + kiss3d default.wgsl(BSD-3) GGX 셰이더 차용. CPU 폴백 euc 0.5.3. 720p의 5–10%를 덮는 마스크 = 50–90k 픽셀/프레임, 정점 SH + 픽셀 N·L이면 예산 내(추정). rend3 아카이브, three-d는 OpenGL, bevy 과중.</p>
+    </div>
+    <div class="card" style="border-top:3px solid var(--ok)">
+      <span class="num">④ 색 보정 · 공개 레시피</span>
+      <h3>Bradford → SH 음영 → Reinhard</h3>
+      <p class="small muted">palette 0.7.7(MIT/Apache)의 Bradford/von Kries로 마스크 알베도를 음영 전에 장면 조명에 적응시키고, oklab 크레이트(공개 도메인)로 Reinhard(2001) 평균/표준편차 L 매칭을 50%만 보수적으로 적용. 딥 하모나이저(Harmonizer CC BY-NC-SA)는 불필요.</p>
+    </div>
+  </div>
+  <div class="card">
+    <span class="eyebrow">색 보정 체인 (전부 픽셀/영역 산술, CPU 비용 거의 0)</span>
+    <div class="chain">
+      <div class="step"><b>선형화</b><span>sRGB → linear</span></div>
+      <div class="step"><b>피부 기반 조명 이득</b><span>skin RGB / D65 canonical</span></div>
+      <div class="step hl"><b>Bradford 적응</b><span>palette · 알베도에</span></div>
+      <div class="step hl"><b>SH 음영</b><span>1차 SH · 천 BRDF</span></div>
+      <div class="step hl"><b>Reinhard L 매칭</b><span>oklab · 50% 블렌드</span></div>
+      <div class="step"><b>sRGB 인코딩</b><span>+ 블랙 레벨</span></div>
+      <div class="step"><b>블러</b><span>0.5–1 px</span></div>
+      <div class="step"><b>그레인 (마지막)</b><span>프레임 σ 매칭</span></div>
+    </div>
+    <p class="small muted">그레인은 평평한 피부 패치의 프레임 간 차분으로 노이즈 σ를 추정해 매 프레임 재시드하고, VFX 관행대로 약간 블러된 노이즈를 더한다. 접촉 그림자는 어떤 SDK도 문서화하지 않으므로 마스크 가장자리에서 얼굴 쪽으로 어두운 소프트 그라디언트 + 림 정점 알파 1–2 px 페더링(추론적 설계).</p>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>후보</th><th>라이선스</th><th>유지보수</th><th>CPU 실시간</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td><b>MediaPipe geometry_pipeline + procrustes_solver</b> (33 가중치)</td><td><span class="pill ok">Apache-2.0</span></td><td>활발</td><td>예(수백 μs)</td><td><b>Rust 포팅 채택</b>(반사 보정·2단계 스케일 포함), Python 출력과 골든 테스트</td></tr>
+      <tr><td>MindAR estimator.js</td><td><span class="pill ok">MIT</span></td><td>1인 유지</td><td>— (JS)</td><td>포팅 참조; det 검사·평활 없음</td></tr>
+      <tr><td>OpenSeeFace PnP · 3DDFA_V2</td><td><span class="pill ok">BSD-2 · MIT</span></td><td>2026-09 · 2024</td><td>44–213 FPS · 1.4 ms</td><td>보조 옵션</td></tr>
+      <tr><td>DECA / FLAME</td><td><span class="pill bad">비상업(MPG)</span></td><td>—</td><td>아니오</td><td><b>사용 불가</b>(GPL과 무관)</td></tr>
+      <tr class="pick"><td><b>One-Euro (이동 + 쿼터니언)</b></td><td><span class="pill ok">BSD/MIT 참조</span></td><td>—</td><td>예</td><td><b>채택</b>; 16원소 독립 필터 금지</td></tr>
+      <tr><td>SfSNet · Faces-as-Lighting-Probes · arXiv 2207.00761</td><td><span class="pill warn">MIT류 / 없음 / 미확인</span></td><td>연구 코드</td><td>아니오</td><td>구조 참조만</td></tr>
+      <tr><td>ARKit · ARCore · Lens Studio ML Env Matching · Portrait Light</td><td><span class="pill bad">독점 (+Snap 특허)</span></td><td>—</td><td>—</td><td>비교 기준만; SH 휴리스틱과의 차이를 설계 문서에 기록</td></tr>
+      <tr class="pick"><td><b>피부 삼각형 1차 SH 최소제곱 + Bianco–Schettini 조명색</b></td><td><span class="pill acc">자체 구현</span></td><td>—</td><td>예(수백 MAC)</td><td><b>채택</b>; ~1 s 평활, 직접광 클램프, 각도 오차 자체 평가 세트</td></tr>
+      <tr class="pick"><td><b>MediaPipe effect_renderer occluder</b></td><td><span class="pill ok">Apache-2.0</span></td><td>활발</td><td>예</td><td><b>채택</b> (matrix[14] −= 0.1)</td></tr>
+      <tr class="pick"><td><b>Filament cloth model</b></td><td><span class="pill ok">Apache-2.0 문서</span></td><td>활발</td><td>예(정점 SH + 픽셀 N·L)</td><td><b>재질 레시피 채택</b></td></tr>
+      <tr class="pick"><td><b>wgpu 29/30 + 자체 WGSL</b> · kiss3d default.wgsl</td><td><span class="pill ok">MIT/Apache · BSD-3</span></td><td>활발 · 2026-10</td><td>GPU 경로</td><td><b>GPU 기본 경로</b>, GGX 셰이더 차용</td></tr>
+      <tr><td>three-d 0.19 · bevy 0.20 · rend3 · ferrum-wgpu</td><td><span class="pill ok">MIT · MIT/Apache · GPL-3</span></td><td>OpenGL · 풀 엔진 · 2024 아카이브 · 초기</td><td>—</td><td>비권장 / 과중 / 탈락 / 참조만</td></tr>
+      <tr class="pick"><td><b>euc 0.5.3</b></td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>활발</td><td><b>예</b>(50–90k px/프레임)</td><td><b>CPU 폴백 래스터라이저</b></td></tr>
+      <tr><td>gmforge/mask</td><td><span class="pill warn">미확인</span></td><td>—</td><td>—</td><td>유일한 Rust 얼굴 AR 선례(wgpu+랜드마크), 음영 부착물 없음</td></tr>
+      <tr><td>수술용 마스크 glTF (CC0/CC-BY)</td><td><span class="pill bad">없음</span></td><td>—</td><td>—</td><td><b>Blender 자체 제작</b>(shrink-wrap + AO 베이크)</td></tr>
+      <tr class="pick"><td><b>palette 0.7.7</b> (Bradford/von Kries) · <b>oklab 1.1.2</b></td><td><span class="pill ok">MIT/Apache · CC-PDDC</span></td><td>2026-08 · 2024-09</td><td>예</td><td><b>채택</b></td></tr>
+      <tr><td>Harmonizer · DoveNet · kolor</td><td><span class="pill bad">CC BY-NC-SA</span> · 미확인 · MIT(2023 중단)</td><td>—</td><td>GPU</td><td>불필요·탈락</td></tr>
+    </tbody></table></div>
+</section>
+
+<!-- BACKGROUND -->
+<section id="background">
+  <div class="sec-head">
+    <span class="eyebrow">기능 3 · 배경 분리·교체</span>
+    <h2>CPU 기본은 Selfie Segmenter, GPU가 있으면 RVM. GPL 결정으로 RVM 번들이 가능해졌다.</h2>
+    <p class="lead">{10 MB 이하, 2018년급 노트북 CPU 20 ms 이하}를 만족하는 모델은 MediaPipe Selfie Segmenter와 PP-HumanSegV2-Lite뿐. 품질·시간 안정성 기준점인 RVM(GPL-3.0)은 CPU 40–60 ms로 30 FPS가 안 되지만 CoreML/DirectML EP가 있으면 자동 선택할 수 있다.</p>
+  </div>
+  <div class="card">
+    <div class="legend"><span>모델 크기(로그 스케일) · 색 = GPL 앱에서 사용 가능 여부</span><span><i style="background:var(--ok)"></i>가능</span><span><i style="background:var(--bad)"></i>불가(미라이선스·비상업)</span></div>
+    <div class="bars" aria-label="세그멘테이션 모델 크기 비교">
+      <div class="bar"><span class="name">Selfie Segmenter landscape ★ CPU</span><div class="track"><div class="fill ok" style="width:14%"></div></div><span class="val">244 KB</span></div>
+      <div class="bar"><span class="name">Selfie Segmenter general</span><div class="track"><div class="fill ok" style="width:14.3%"></div></div><span class="val">249 KB</span></div>
+      <div class="bar"><span class="name">PP-HumanSegV2-Lite</span><div class="track"><div class="fill ok" style="width:47%"></div></div><span class="val">5.4 MB</span></div>
+      <div class="bar"><span class="name">RVM MobileNetV3 ★ GPU (GPL-3.0)</span><div class="track"><div class="fill ok" style="width:58%"></div></div><span class="val">14.5 MB</span></div>
+      <div class="bar"><span class="name">MODNet</span><div class="track"><div class="fill ok" style="width:64%"></div></div><span class="val">25 MB</span></div>
+      <div class="bar"><span class="name">Google Meet segm_full (미라이선스)</span><div class="track"><div class="fill bad" style="width:16%"></div></div><span class="val">~400 KB</span></div>
+    </div>
+    <p class="small muted">Meet 동급 256×144 모델은 2018 MacBook Pro CPU에서 추론 8.3 ms(93.6% IoU). RVM은 VideoMatte240K MAD 6.08·dtSSD 1.36으로 최상이며 Patina는 DirectML fp16에서 ~15 ms를 보고했다. LinuxBroadcast가 RVM을 번들해 GPL이 된 것이 가림에서는 문제가 아니다.</p>
+  </div>
+  <div class="grid g2">
+    <div class="callout ok"><b>깜빡임 억제의 가장 싼 한 수: MediaPipe SegmentationSmoothingCalculator 포팅</b><p class="small">불확실도 α(p) = clamp(1 − (1 − H(p))², 0, 1) (H = 이진 엔트로피)로 모델이 확신하는 픽셀은 그대로 두고 0.5 근처 픽셀만 이전 마스크 쪽으로 끌어당긴다(ratio ≈ 0.9). 순서: 모델 해상도에서 시간 블렌딩 → 720p 루마 가이드 edge-aware 업샘플(Live BG Removal Lite의 fast guided filter 코드 차용 가능) → 합성. 교체 시 light wrapping으로 헤일로 제거.</p></div>
+    <div class="callout warn"><b>CPU 품질 상한을 솔직히 정한다</b><p class="small">머리카락 한 올 단위 소프트 알파를 CPU 실시간에 얻는 모델은 라이선스와 무관하게 없다. CPU에서는 Selfie Segmenter의 몇 픽셀 폭 소프트 경계가 상한이고, RVM 수준은 GPU EP가 있을 때만 제공된다. 요구사항의 "배경 삭제/교체"에 이 한계를 명시해야 한다.</p></div>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>후보</th><th>라이선스</th><th>성능</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td><b>MediaPipe Selfie Segmenter</b> (landscape 144×256)</td><td><span class="pill ok">Apache-2.0 모델 카드 명시</span></td><td>249 KB · 동급 8.3 ms @2018 MBP CPU · ONNX 변환 존재</td><td><b>CPU 기본 채택</b></td></tr>
+      <tr class="pick"><td><b>RVM</b></td><td><span class="pill ok">GPL-3.0 코드·가중치</span></td><td>dtSSD 최상 · CPU 40–60 ms · DirectML fp16 ~15 ms</td><td><b>번들, GPU EP 있을 때 자동 선택</b>(크기상 온디맨드도 선택지)</td></tr>
+      <tr><td>PP-HumanSegV2-Lite</td><td><span class="pill ok">Apache-2.0</span></td><td>5.4 MB · mIoU 96.63% · 15.9 ms SD855</td><td>2차 후보(paddle2onnx 변환 필요)</td></tr>
+      <tr><td>Google Meet segm_full_v679</td><td><span class="pill bad">미확정(ToS 전환 추정)</span></td><td>8.3 ms</td><td><b>번들 금지</b> (backscrub가 쓰는 함정)</td></tr>
+      <tr><td>MODNet</td><td><span class="pill ok">Apache-2.0</span></td><td>512×512 · 25 MB · 시간 상태 없음(깜빡임)</td><td>RVM이 가능해져 가치 하락</td></tr>
+      <tr><td>BGMv2 · BiRefNet · U²-Net/IS-Net · SAM 2</td><td><span class="pill ok">MIT / Apache-2.0</span></td><td>클린 플레이트 필요 / GPU 2 FPS급 / 프롬프트 필요</td><td>실시간 부적합</td></tr>
+      <tr><td>RMBG-2.0 · MatAnyone · ViTMatte · EasyPortrait</td><td><span class="pill bad">CC BY-NC / S-Lab 비상업 / 데이터 제한</span></td><td>—</td><td><b>번들 금지</b></td></tr>
+      <tr class="pick"><td><b>obs-backgroundremoval · Live BG Removal Lite · LFBW</b></td><td><span class="pill ok">GPL-3.0</span></td><td>픽셀 셰이더 세그 구현 / fast guided filter + 모션 게이트 / 25 FPS i7-4900MQ</td><td><b>코드 직접 재사용</b>(셰이더 파이프라인 wgpu 포팅은 P5)</td></tr>
+      <tr><td>Volcomix/virtual-background</td><td><span class="pill ok">Apache-2.0</span></td><td>joint bilateral · light wrap WebGL2</td><td>코드 참조</td></tr>
+      <tr class="pick"><td><b>ort</b> / <b>tract</b></td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>rc.15 (ORT 1.31) / 0.23.11</td><td><b>기본 런타임(load-dynamic)</b> / <b>CPU 폴백</b></td></tr>
+    </tbody></table></div>
+</section>
+
+<!-- VIRTUAL CAMERA -->
+<section id="vcam">
+  <div class="sec-head">
+    <span class="eyebrow">기능 4 · 가상 카메라 출력 및 캡처</span>
+    <h2>Rust 크레이트가 없는 유일한 계층, 그래서 네이티브 언어로 OBS를 포크한다</h2>
+    <p class="lead">유지되는 크로스플랫폼 드라이버는 OBS(GPL-2.0-or-later)와 AkVCam(GPL-3.0) 둘뿐이다. GPL 앱이므로 OBS의 Swift 카메라 확장과 C++ DirectShow 필터를 포크해 가장 호환성이 검증된 구현을 그대로 가져온다. 폴리글랏의 숨은 비용은 CI다(Swift는 macOS 러너, DShow는 MSVC 러너, 세 드라이버와 호스트를 한 릴리스로 묶기).</p>
+  </div>
+  <div class="os">
+    <div class="card"><h3>macOS · Swift</h3>
+      <dl><dt>메커니즘</dt><dd>Core Media I/O Camera Extension (12.3+, 현실적으로 13+). DAL 플러그인은 14.1부터 기본 비활성</dd>
+      <dt>기반 코드</dt><dd>OBS mac-virtualcam camera-extension <span class="pill ok">GPL-2.0+ 포크</span> (1080p BGRA IOSurface 풀, sink 스트림, placeholder) + ldenoue sink 설계 <span class="pill ok">MIT</span></dd>
+      <dt>Rust 호스트</dt><dd>objc2-core-media-io 0.3.2로 CMIO C API 호출(sink 큐에 CMSampleBuffer push)</dd>
+      <dt>요건</dt><dd><span class="pill ok">Apple 프로그램 보유</span> 시스템 확장 엔타이틀먼트·App Group 등록, /Applications 설치, 사용자 승인</dd>
+      <dt>남은 비용</dt><dd>중첩 확장 번들의 rcodesign 서명·공증 CI. 승인 UI 위치가 13→15→26에서 계속 이동 → 버전별 인앱 안내</dd></dl></div>
+    <div class="card"><h3>Windows · C++ + Rust COM</h3>
+      <dl><dt>메커니즘</dt><dd>DirectShow 필터 DLL(Win10, 32+64비트, 관리자 등록) <b>+</b> MFCreateVirtualCamera(Win11 22000+)</dd>
+      <dt>기반 코드</dt><dd>OBS virtualcam-module(공유 메모리 큐) <span class="pill ok">GPL-2.0+</span> 또는 softcam <span class="pill ok">MIT</span> · MF: Patina Rust COM <span class="pill ok">MIT/Apache</span> 또는 VCamSample <span class="pill ok">MIT</span></dd>
+      <dt>Rust 바인딩</dt><dd>windows 0.62.2 크레이트가 MFCreateVirtualCamera 노출</dd>
+      <dt>요건</dt><dd>설치 시 관리자(HKLM COM 등록). 서명: SignPath Foundation(무료 OSS, GPL-3.0은 OSI 승인) 권장</dd>
+      <dt>함정</dt><dd>New Teams·Webex·Discord는 OBS 카메라도 깨지는 영역. VCamSample "Teams 미리보기만 나오고 상대에게 전달 안 됨" 이슈 → 1주차부터 회의 앱 매트릭스 테스트</dd></dl></div>
+    <div class="card"><h3>Linux · Rust</h3>
+      <dl><dt>메커니즘</dt><dd>v4l2loopback(exclusive_caps=1) <b>+</b> PipeWire Video/Source 노드</dd>
+      <dt>기반 코드</dt><dd>v4l2loopback <span class="pill warn">GPL-2.0-only 외부 모듈</span>(ioctl 통신 = 단순 집합) · pipewire-rs</dd>
+      <dt>Rust 바인딩</dt><dd>v4l 0.14 (VIDEO_OUTPUT 지원 미문서, raw ioctl 필요 가능)</dd>
+      <dt>요건</dt><dd>root modprobe, Secure Boot 미서명 모듈 거부 가능. PipeWire 경로는 root 불필요</dd>
+      <dt>함정</dt><dd>Firefox PipeWire 백엔드는 v4l2loopback을 못 보고, Zoom은 PipeWire 미지원. Flathub는 커널 모듈 의존 앱 거부 → AppImage/배포판 패키지 주 채널</dd></dl></div>
+  </div>
+  <div class="grid g2">
+    <div class="callout"><b>캡처는 nokhwa 0.10.11 고정</b><p class="small">V4L2/MSMF/AVFoundation 네이티브 백엔드, output-wgpu. MJPEG→RGB(mozjpeg)·NV12/YUY2 변환(yuv, dcv-color-primitives)·macOS NSCameraUsageDescription·핫플러그는 앱이 직접 처리한다. 오디오 패스스루는 불필요하다(가상 카메라는 비디오 전용, 회의 앱은 마이크를 따로 선택).</p></div>
+    <div class="callout"><b>직접 배포 결정</b><p class="small">macOS는 공증된 DMG + Homebrew cask, Windows는 서명된 설치 파일 + winget, Linux는 AppImage + 배포판 패키지. Mac App Store는 GPL 코드(OBS·RVM)를 포함하는 순간 "추가 제한 금지" 조항과 충돌하고 타인의 GPL 코드에는 예외를 줄 수 없으므로 제외한다. 드라이버 없는 폴백으로 getUserMedia 오버라이드 브라우저 확장은 선택지로 남긴다.</p></div>
+  </div>
+</section>
+
+<!-- AUTO ACTIVATION -->
+<section id="autoact">
+  <div class="sec-head">
+    <span class="eyebrow">기능 5 · 캠 사용 감지 기반 자동 활성화·종료</span>
+    <h2>Pull 모델은 드라이버가 알고, 호스트는 IPC로 전달받아야 한다</h2>
+    <p class="lead">"누군가 가림 카메라를 읽기 시작했다"(Pull)는 오탐 없는 가장 깨끗한 트리거다. "어떤 앱이든 물리 카메라를 열었다"(Push)는 "가림 카메라가 선택되지 않았습니다" 경고에 쓴다. 상용 선례: Camo 자동 로드(2020), NVIDIA Broadcast 30초 무소비 시 슬립.</p>
+  </div>
+  <div class="svgbox" role="img" aria-label="상태 기계: IDLE, WARMING, ACTIVE, COOLDOWN">
+    <svg viewBox="0 0 880 190" xmlns="http://www.w3.org/2000/svg">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="arrow"/></marker></defs>
+      <rect class="node" x="20" y="50" width="180" height="70" rx="10"/>
+      <text x="110" y="80" text-anchor="middle" font-weight="700" font-size="15">IDLE</text>
+      <text x="110" y="100" text-anchor="middle" class="sub">물리 캠 닫힘 · LED 꺼짐 · CPU ≈ 0</text>
+      <text x="110" y="114" text-anchor="middle" class="sub">모델은 메모리 상주</text>
+      <rect class="node shutter" x="240" y="50" width="180" height="70" rx="10"/>
+      <text x="330" y="80" text-anchor="middle" font-weight="700" font-size="15">WARMING</text>
+      <text x="330" y="100" text-anchor="middle" class="sub">드라이버가 셔터 프레임 송출</text>
+      <text x="330" y="114" text-anchor="middle" class="sub">물리 캠 열기 · &lt;500 ms</text>
+      <rect class="node active" x="460" y="50" width="180" height="70" rx="10"/>
+      <text x="550" y="80" text-anchor="middle" font-weight="700" font-size="15">ACTIVE</text>
+      <text x="550" y="100" text-anchor="middle" class="sub">캡처 → 추론 → 정책 → 합성</text>
+      <text x="550" y="114" text-anchor="middle" class="sub">keepawake 어서션</text>
+      <rect class="node" x="680" y="50" width="180" height="70" rx="10"/>
+      <text x="770" y="80" text-anchor="middle" font-weight="700" font-size="15">COOLDOWN</text>
+      <text x="770" y="100" text-anchor="middle" class="sub">1–30 s 디바운스</text>
+      <text x="770" y="114" text-anchor="middle" class="sub">포맷 재협상 churn 방지</text>
+      <path class="edge" d="M200 85 L240 85" marker-end="url(#ah)"/>
+      <text x="220" y="40" text-anchor="middle" class="sub">소비자 시작</text>
+      <path class="edge" d="M420 85 L460 85" marker-end="url(#ah)"/>
+      <text x="440" y="40" text-anchor="middle" class="sub">파이프라인 준비</text>
+      <path class="edge" d="M640 85 L680 85" marker-end="url(#ah)"/>
+      <text x="660" y="40" text-anchor="middle" class="sub">소비자 종료</text>
+      <path class="edge" d="M770 120 L770 160 L110 160 L110 120" marker-end="url(#ah)"/>
+      <text x="440" y="176" text-anchor="middle" class="sub">타임아웃 → 물리 캠 해제</text>
+      <path class="edge" d="M740 50 L740 22 L580 22 L580 50" marker-end="url(#ah)"/>
+      <text x="660" y="16" text-anchor="middle" class="sub">재연결 시 즉시 복귀</text>
+    </svg>
+  </div>
+  <p class="small muted">셔터 프레임을 <b>드라이버 측</b>이 만들기 때문에 모델 로드 전·크래시·포맷 재협상 중에도 원본 프레임은 가림 프로세스 밖으로 절대 나가지 않는다. 자신의 가상 카메라는 감시 집합에서 제외한다.</p>
+  <div class="tbl"><table>
+    <thead><tr><th>신호 / 코드</th><th>플랫폼</th><th>라이선스</th><th>관리자</th><th>PID 귀속</th><th>신뢰성</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td>CMIO <span class="mono">startStream</span> / <span class="mono">authorizedToStartStream</span></td><td>macOS (자기 확장)</td><td>Apple API</td><td>불필요</td><td><b>있음</b> (pid, signingID)</td><td>최고 (pull)</td><td><b>채택</b>, XPC/커스텀 속성으로 호스트 전달</td></tr>
+      <tr class="pick"><td>DirectShow 필터 Run/Pause/Stop → named event</td><td>Windows (자기 필터)</td><td>자체(OBS 포크에 추가)</td><td>불필요</td><td>가능</td><td>높음 (크래시 대비 하트비트)</td><td><b>채택</b>; OBS 필터는 호스트에 알리지 않으므로 추가 구현</td></tr>
+      <tr class="pick"><td>MF 미디어 소스 → named pipe</td><td>Win11</td><td><span class="pill ok">MIT 샘플</span></td><td>불필요</td><td>가능</td><td>높음</td><td><b>채택</b> (Windows-Camera 샘플 패턴)</td></tr>
+      <tr class="pick"><td>v4l2loopback <span class="mono">V4L2_EVENT_PRI_CLIENT_USAGE</span></td><td>Linux</td><td>GPL-2.0 (ioctl 사용은 무관)</td><td>불필요</td><td>없음 (0/1)</td><td>높음, 구형 배포판 미지원</td><td><b>채택</b>, poll(POLLPRI)로 CPU 0 대기</td></tr>
+      <tr class="pick"><td><span class="mono">MFCreateSensorActivityMonitor</span> (SAM)</td><td>Win10 1703+</td><td>MS API</td><td>불필요</td><td><b>있음</b></td><td>높음 (push)</td><td><b>"잘못된 카메라" 경고용 채택</b></td></tr>
+      <tr><td><span class="mono">kCMIODevicePropertyDeviceIsRunningSomewhere</span></td><td>macOS</td><td>Apple API</td><td>불필요</td><td>없음</td><td>중 (M1 허위 양성)</td><td>디바운스 + 재확인 후 경고용</td></tr>
+      <tr><td>OverSight 로그 파싱</td><td>macOS</td><td><span class="pill ok">GPL-3.0</span> · 비공개 프레임워크</td><td>관리자 계정</td><td>있음</td><td>버전마다 깨짐</td><td>코드 재사용 가능하나 취약, 보조</td></tr>
+      <tr class="pick"><td>PipeWire 노드 RUNNING (GNOME shell-camera-monitor)</td><td>Linux</td><td><span class="pill ok">GPL-2.0+</span></td><td>불필요</td><td>가능</td><td>중 (직접 V4L2 앱 누락)</td><td><b>채택</b> (pipewire-rs로 포팅)</td></tr>
+      <tr><td>inotify /dev/video* + /proc/*/fd (i3status-rs)</td><td>Linux</td><td><span class="pill ok">GPL-3.0</span> Rust</td><td>불필요</td><td>있음</td><td>중 (열거 오탐)</td><td>보조 채택, <b>코드 차용</b></td></tr>
+      <tr><td>ConsentStore LastUsedTimeStop</td><td>Windows</td><td>비공식</td><td>불필요</td><td>앱 경로</td><td>낮음</td><td>폴백만</td></tr>
+      <tr><td>프로세스 / 포그라운드 / 캘린더 / Graph presence</td><td>전체</td><td>—</td><td>다양</td><td>—</td><td>낮음</td><td>사전 워밍 힌트만</td></tr>
+      <tr class="pick"><td>auto-launch · tray-icon 0.27 · keepawake 0.6.1</td><td>전체</td><td><span class="pill ok">MIT / Apache-2.0</span></td><td>불필요</td><td>—</td><td>—</td><td><b>채택</b></td></tr>
+    </tbody></table></div>
+  <div class="callout warn"><b>시스템 전역 가로채기는 드라이버 없이 불가능하다</b><p class="small">Windows Frame Server는 controlling 인스턴스 하나만 허용하고, macOS 서드파티 카메라 코드는 CMIO 시스템 확장이어야 하며, Linux에는 다른 프로세스의 /dev/video* 읽기에 끼어들 API가 없다. 사용자가 "가림 카메라"를 선택하지 않으면 보호되지 않으므로 Push 신호 기반 경고가 핵심 UX다.</p></div>
+</section>
+
+<!-- RUST STACK -->
+<section id="stack">
+  <div class="sec-head">
+    <span class="eyebrow">기능 6 · Rust 스택·자동 업데이트·배포·서명</span>
+    <h2>ort + egui + Velopack(또는 self_update + minisign), 그리고 CI 전용 릴리스</h2>
+    <p class="lead">Rust 선례 셋이 템플릿이다. Patina(Win11, ort+DirectML, Rust COM 가상 카메라), LinuxBroadcast(GPL, egui 트레이+v4l2loopback+RVM), VRC-Openface(Face Landmarker on ort).</p>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>영역</th><th>후보</th><th>라이선스</th><th>상태 (2026-11-29)</th><th>권고</th></tr></thead>
+    <tbody>
+      <tr class="pick"><td>추론</td><td><b>ort</b> (pykeio)</td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>2.0.0-rc.15 · ORT 1.31 · 프리빌트 x86-64-v3 기준 · Intel mac 삭제</td><td><b>기본</b>, load-dynamic, EP 실패 로깅(.error_on_failure)</td></tr>
+      <tr class="pick"><td>추론</td><td><b>tract</b></td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>0.23.11 (2026-11-27), 순수 Rust</td><td><b>CPU 폴백</b> (구형 x86, Intel Mac)</td></tr>
+      <tr><td>추론</td><td>candle / burn / wonnx / tflite / ncnn-rs</td><td>허용적</td><td>예제 없음 / 아카이브 2025 / 2024 / 2021</td><td>탈락</td></tr>
+      <tr class="pick"><td>GUI</td><td><b>egui/eframe</b></td><td><span class="pill ok">MIT/Apache</span></td><td>0.37.0 (2026-10)</td><td><b>채택.</b> 미리보기 숨김 시 repaint 중단이 유휴 CPU의 핵심</td></tr>
+      <tr><td>GUI</td><td>Tauri 2 · iced · Dioxus · gpui · Slint</td><td>허용적 · Slint GPL 옵션</td><td>2.13 · 0.14 · 0.7.10 · 0.2.2 · 1.19.1</td><td>Tauri는 프레임 IPC 부적합; Slint는 GPL 앱이라 배지 없이 사용 가능(대안)</td></tr>
+      <tr class="pick"><td>3D</td><td><b>wgpu 29/30</b> · <b>euc 0.5.3</b></td><td><span class="pill ok">MIT/Apache-2.0</span></td><td>활발</td><td>GPU 경로 · CPU 래스터라이저 폴백</td></tr>
+      <tr class="pick"><td>색</td><td><b>palette 0.7.7</b> · <b>oklab 1.1.2</b></td><td><span class="pill ok">MIT/Apache · CC-PDDC</span></td><td>2026-08 · 2024-09</td><td>Bradford 적응 · Reinhard L 매칭</td></tr>
+      <tr class="pick"><td>업데이트</td><td><b>Velopack</b></td><td><span class="pill ok">MIT</span></td><td>Rust 1.2.161 · 델타 패키지 · 설치기</td><td><b>델타·설치기 필요 시 채택</b> (.NET vpk CLI 비용, macOS 공증 요구)</td></tr>
+      <tr><td>업데이트</td><td>self_update + minisign 자체 검증</td><td><span class="pill ok">MIT</span></td><td>1.3.3 · 서명 검증 없음</td><td>포터블 빌드용 경량 대안</td></tr>
+      <tr><td>업데이트</td><td>Tauri updater · cargo-dist/axoupdater · appimageupdate</td><td>허용적</td><td>2.14.1 · 0.34 · 0.4.1</td><td>Tauri 채택 시만 · CLI 지향 · Linux AppImage 델타</td></tr>
+      <tr class="pick"><td>패키징</td><td><b>tauri-bundler</b> / cargo-packager</td><td><span class="pill ok">Apache/MIT</span></td><td>2.11.0 / 0.11.8</td><td>리소스 디렉터리(ort EP DLL·모델·GPL/Apache NOTICE·소스 제공 안내) 번들</td></tr>
+      <tr class="pick"><td>네이티브 드라이버 빌드</td><td>Swift Package(macOS 러너) · CMake/MSVC(Windows 러너)</td><td>—</td><td>—</td><td>세 드라이버 + 호스트를 한 릴리스 파이프라인에서 빌드·서명</td></tr>
+      <tr class="pick"><td>macOS 서명</td><td><b>rcodesign</b> (apple-codesign)</td><td>MPL-2.0 도구</td><td>0.29.0</td><td><b>Linux CI에서 중첩 확장 번들 서명·공증</b></td></tr>
+      <tr class="pick"><td>Windows 서명</td><td><b>SignPath Foundation</b> / Certum OSS / OV</td><td>—</td><td>Azure Artifact Signing은 한국 개인 자격 없음 · EV 즉시 평판 혜택은 2024년에 소멸</td><td><b>SignPath 조기 신청</b>(GPL-3.0은 OSI 승인이라 자격 충족)</td></tr>
+      <tr class="pick"><td>공급망</td><td>GitHub Artifact Attestations</td><td>—</td><td>SLSA Build L2, 공개 리포 무료</td><td><b>채택</b></td></tr>
+      <tr><td>모델 배포</td><td>hf-hub 1.0.0 + 고정 SHA-256</td><td><span class="pill ok">Apache-2.0</span></td><td>체크섬 검증 미문서</td><td>대형 EP DLL·선택 모델 온디맨드, HF_HUB_DISABLE_IMPLICIT_TOKEN</td></tr>
+    </tbody></table></div>
+  <div class="grid g2">
+    <div class="callout warn"><b>GitHub API 한도: 비인증 60 req/h (IP당)</b><p class="small">/repos/…/releases/latest API가 아니라 <span class="mono">releases/latest/download/latest.json</span>의 302 리다이렉트나 정적 JSON을 쳐야 한다. Flatpak/Homebrew/winget/AUR 설치에서는 인앱 업데이트를 자동 비활성화(nixpkgs가 패치로 제거한 선례). 프라이버시 앱이므로 업데이트 확인은 옵트인이고 유일한 네트워크 호출이어야 한다.</p></div>
+    <div class="callout warn"><b>ort 프리빌트의 하드웨어 기준이 타깃과 충돌한다</b><p class="small">x86-64-v3(Haswell+)만 지원하고 Intel macOS 바이너리가 rc.11에서 삭제됐다. 저사양 학생 노트북·구형 Intel Mac을 위해 load-dynamic + tract CPU 폴백 또는 자체 ORT 빌드가 필요하다. 249 KB Selfie Segmenter(64 MFLOPs)는 tract로도 충분히 빠르다.</p></div>
+  </div>
+</section>
+
+<!-- BEAUTY -->
+<section id="beauty">
+  <div class="sec-head">
+    <span class="eyebrow">기능 7 · 뷰티 효과 (후순위)</span>
+    <h2>유일한 현역 공개 SDK는 GPUPixel이고, 핵심은 guided filter 하나다</h2>
+  </div>
+  <div class="grid g3">
+    <div class="card"><h3>GPUPixel <span class="pill ok">Apache-2.0</span></h3><p class="small muted">피부 스무딩 셰이더는 박스 평균·분산 + kMin = (1 − var/(var+0.1))·p·blurAlpha → 대수적으로 He et al. guided filter(가이드=입력)와 동일. 박스 필터 두 개와 픽셀별 산술만으로 O(N). 단 리셰이프·메이크업은 독점 MarsFace 바이너리 의존이고 v1.3.1부터 Win/Linux 얼굴 검출 미포함. LUT·메이크업 PNG는 출처 미확인이라 복사 금지.</p></div>
+    <div class="card"><h3>Rust 크레이트 현황</h3><p class="small muted">bilateral: imageproc 0.27(MIT), libblur 0.24(Apache/BSD-3, SIMD 박스 블러). LUT: colorbox, lutgen(MIT). MLS 워프: moving-least-squares(MPL-2.0, GPL 호환). <b>guided filter·TPS 얼굴 워프·피부 세그 크레이트는 없다</b> → Fast Guided Filter(s=4, 10× 가속) 직접 구현.</p></div>
+    <div class="card"><h3>편향 방지 원칙</h3><p class="small muted">BeautifyFaceDemo의 RGB 피부 규칙(r &gt; 0.3725…)은 밝은 피부에 맞춰져 있고 GPUPixel 파라미터는 문자 그대로 whiten이다. "미백" 프리셋 금지, 고정 색 분류기 대신 랜드마크/세그 마스크로 피부 영역 유도, 톤은 OKLab 기본값 0 양방향 슬라이더, Monk Skin Tone 1–10(CC BY 4.0) 대칭 테스트. 같은 원칙이 3D 마스크의 조명·색 캘리브레이션에도 적용된다.</p></div>
+  </div>
+  <p class="small muted">파이프라인 순서: 랜드마크 1회 → 리셰이프 워프 → 피부 스무딩(마스크 가림 영역 제외) → 메이크업 다각형 → 3D 마스크 → 배경 합성 → 전체 프레임 LUT. GAN 메이크업 전이(PSGAN MIT, EleGANt CC BY-NC-SA, BeautyGAN 무라이선스)는 CPU 30 FPS 불가. 공개 CPU 리라이팅은 없다.</p>
+</section>
+
+<!-- LANDSCAPE -->
+<section id="landscape">
+  <div class="sec-head">
+    <span class="eyebrow">기능 8 · 경쟁·수요·법규</span>
+    <h2>빈 시장과 확실한 수요</h2>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>제품</th><th>얼굴 가림</th><th>플랫폼</th><th>비용 / 제약</th><th>가림 대비 시사점</th></tr></thead>
+    <tbody>
+      <tr><td>Snap Camera</td><td>있었음(렌즈)</td><td>Win/mac</td><td><span class="pill bad">2023-01-25 종료</span></td><td>빈 시장. 무료 범용 대체재 없음</td></tr>
+      <tr><td>XSplit VCam · ChromaCam · Camo · NVIDIA Broadcast</td><td>없음(배경·블러만)</td><td>다양</td><td>프리미엄·워터마크 / Win 전용 / RTX 필수</td><td>배경 기능의 상용 기대치는 높다</td></tr>
+      <tr><td>Zoom 아바타</td><td>아바타(얼굴 대체)</td><td>Zoom 전용</td><td>관리자 제어, 사실적 아바타는 워터마크 + 라이브니스</td><td>플랫폼은 얼굴 <b>대체</b>를 기만 위험으로 본다 → "명백한 가림(마스크/블러)" 포지셔닝</td></tr>
+      <tr><td>Meet · Webex · Teams · Naver Works 효과</td><td>없음(블러·배경·터치업)</td><td>플랫폼 전용</td><td>관리자·HW·요금제 게이트</td><td>플랫폼 무관 가상 캠의 구조적 우위</td></tr>
+      <tr><td>VSeeFace · Animaze</td><td>아바타</td><td>Win</td><td>비공개</td><td>아바타는 범위 밖(선택적 미래)</td></tr>
+      <tr><td>deface · blurcam · obs-detect</td><td>블러·단색</td><td>오프라인 / Linux / 아카이브</td><td>CLI · GPL</td><td>유일한 개념 선례, 라이브 크로스플랫폼 없음</td></tr>
+    </tbody></table></div>
+  <div class="grid g3">
+    <div class="card"><h3>수요 근거</h3><p class="small muted">한국교육신문(2020-10): 교사들이 "출석은 비디오를 켰을 때만 인정" 규칙과 충돌하는 학생들에게 "스노우 카메라처럼 얼굴을 부분적으로 가리는 필터"를 권했다. EdWeek: 미국 교육자 60%가 카메라 끈 학생에 불이익. 히잡·트랜스젠더·신경다양성 당사자 연구가 접근성 포지셔닝을 뒷받침. 2024–26 한국 커뮤니티 증거는 미확보.</p></div>
+    <div class="card"><h3>법규: 검출-가리기 설계는 식별 규제 밖</h3><p class="small muted">GDPR Art. 4(14) 생체정보는 "고유 식별을 허용·확인하는" 데이터, EU AI Act Art. 3은 식별·검증·분류·감정 인식 시스템만 규제. 한국 PIPA 시행령 §18③ 민감정보는 "특정 개인을 알아볼 목적"의 특징정보. <b>"내 얼굴만 빼고 가리기" 같은 얼굴 인식을 추가하면</b> BIPA·PIPA 민감정보 영역으로 끌려 들어가므로 로드맵에서 명시적으로 배제.</p></div>
+    <div class="card"><h3>플랫폼·시험 감독·배포</h3><p class="small muted">Zoom은 2020년 macOS에서 코드 서명된 가상 카메라만 화이트리스트했고, Teams는 2020·2024에 가상 카메라를 반복해 깨뜨렸다. Respondus LockDown Browser는 가상 카메라를 명시적으로 거부. 서명은 채택 문제가 아니라 <b>기능 문제</b>. GPL 결정으로 Mac App Store는 제외하고 직접 배포(DMG+Homebrew, 설치 파일+winget, AppImage)로 간다.</p></div>
+  </div>
+</section>
+
+<!-- LICENSE MATRIX -->
+<section id="license">
+  <div class="sec-head">
+    <span class="eyebrow">라이선스 리스크 매트릭스</span>
+    <h2>GPL-3.0-or-later 앱에 번들해도 되는가</h2>
+    <p class="lead">기준은 "GPLv3와 호환되고 재배포 가능한가"다. 비상업 전용·미라이선스·ShareAlike 자산은 GPL이어도 그대로 막히고, GPL-2.0-only 커널 모듈은 결합 불가지만 단순 집합으로 공존한다.</p>
+  </div>
+  <div class="tbl"><table>
+    <thead><tr><th>구성요소</th><th>라이선스</th><th>번들?</th><th>조치</th></tr></thead>
+    <tbody>
+      <tr><td><b>OBS Studio</b> mac camera-extension(Swift) · win-dshow virtualcam 필터+공유 메모리 큐(C++) · obs-detect · obs-backgroundremoval</td><td>GPL-2.0-or-later / GPL-3.0</td><td><span class="pill ok">가능</span></td><td>GPLv3 조건으로 포함. 파일별 저작권 고지·변경 표기 유지. obs-detect는 "or later" 여부 확인</td></tr>
+      <tr><td><b>RobustVideoMatting (RVM)</b> 코드·가중치</td><td>GPL-3.0</td><td><span class="pill ok">가능</span></td><td>기본 고품질 매팅으로 번들(LinuxBroadcast 선례). GPU EP 있을 때 자동 선택, CPU는 Selfie Seg</td></tr>
+      <tr><td>Live BG Removal Lite · LFBW · AkVCam/webcamoid · OverSight · i3status-rs · GNOME shell-camera-monitor · ferrum-wgpu · Slint(GPL 옵션)</td><td>GPL-3.0(+) / GPL-2.0+</td><td><span class="pill ok">가능</span></td><td>코드 직접 재사용, 고지 유지</td></tr>
+      <tr><td><b>deepcam-cn/yolov5-face</b></td><td>GPL-3.0</td><td><span class="pill warn">조건부</span></td><td>2차 검출기 후보. WIDER FACE 데이터 쟁점은 YuNet과 동일</td></tr>
+      <tr><td><b>Ultralytics YOLO / YOLO11-face</b> (자체 학습 포함)</td><td>AGPL-3.0</td><td><span class="pill warn">비권장</span></td><td>GPLv3 §13으로 결합 가능, 단 해당 부분에 AGPL 조건 부착. 순수 GPL 가중치 우선</td></tr>
+      <tr><td><b>InsightFace SCRFD / ArcFace</b> 가중치 (face_id, rusty_scrfd 크레이트 포함)</td><td>코드 MIT / 가중치 비상업</td><td><span class="pill bad">불가</span></td><td>배제. 비상업 조건은 GPL 재배포와 충돌. Luxonis "Apache 2.0" 재표기 신뢰 금지</td></tr>
+      <tr><td><b>Google Meet segm_full/lite</b> 모델</td><td>미확정(ToS 전환 추정)</td><td><span class="pill bad">불가</span></td><td>Selfie Segmenter / RVM으로 대체</td></tr>
+      <tr><td><b>CrowdHuman 학습 헤드 검출기</b></td><td>데이터 비상업 연구·교육 전용</td><td><span class="pill bad">불가</span></td><td>BlazePose / 세그 상단 영역으로 대체</td></tr>
+      <tr><td>RMBG-2.0 · MatAnyone · ViTMatte 가중치 · EasyPortrait · EleGANt · Harmonizer · DECA/FLAME · sam2-lite</td><td>CC BY-NC / S-Lab / 데이터 제한 / 커스텀 SA / CC BY-NC-SA / MPG 비상업</td><td><span class="pill bad">불가</span></td><td>배제(비상업 조건은 GPL과 비호환)</td></tr>
+      <tr><td>Avatarify · BeautyGAN · DBFace · PFLD · 마스크 데모 4종</td><td>LICENSE 없음</td><td><span class="pill bad">불가</span></td><td>모든 권리 유보로 취급, 코드 복사 금지</td></tr>
+      <tr><td><b>v4l2loopback / akvcam</b></td><td>GPL-2.0-only 커널 모듈</td><td><span class="pill warn">외부 의존</span></td><td>GPLv3와 결합 불가(v2-only)지만 ioctl로 통신하는 별도 모듈 = 단순 집합. 배포판 패키지 설치 안내, Secure Boot 안내</td></tr>
+      <tr><td><b>WIDER FACE 학습 가중치</b> (YuNet, CenterFace, RetinaFace, UltraFace, yolov5-face)</td><td>코드/모델 허용적 또는 GPL · 데이터 CC BY-NC-ND 4.0</td><td><span class="pill warn">조건부</span></td><td>GPL과 무관한 미해결 쟁점. 변호사 검토 또는 선택적 "MediaPipe 전용" 빌드</td></tr>
+      <tr><td>OpenSeeFace 모델</td><td>BSD-2 (일부 학습 데이터 비재배포)</td><td><span class="pill warn">조건부</span></td><td>Licenses 폴더 동봉 필수</td></tr>
+      <tr><td>OpenMoji</td><td>CC BY-SA 4.0</td><td><span class="pill bad">회피</span></td><td>ShareAlike는 GPL과 비호환</td></tr>
+      <tr><td><b>MediaPipe</b> 코드·BlazeFace·Face Landmarker·BlazePose·Selfie Segmenter·canonical_face_model.obj·geometry_pipeline/procrustes_solver·effect_renderer</td><td>Apache-2.0</td><td><span class="pill ok">가능</span></td><td>GPLv3 호환. LICENSE + NOTICE 동봉, Google 상표 주의</td></tr>
+      <tr><td>Filament 문서(천 BRDF) · GPUPixel 셰이더 · kiss3d default.wgsl · moving-least-squares(MPL-2.0)</td><td>Apache-2.0 · BSD-3 · MPL-2.0</td><td><span class="pill ok">가능</span></td><td>NOTICE 동봉. GPUPixel LUT·메이크업 PNG·MarsFace 바이너리는 복사 금지</td></tr>
+      <tr><td>Twemoji · Sketchfab CC-BY 메시 · Monk Skin Tone · oklab 크레이트</td><td>CC-BY 4.0 · CC-PDDC</td><td><span class="pill ok">가능</span></td><td>앱 내 저작자 표시 / 공개 도메인</td></tr>
+      <tr><td>ldenoue/cameraextension · softcam · VCamSample · Windows-Camera 샘플 · crystal-mask · MindAR · deface · blurcam · Volcomix · ByteTrack · 3DDFA_V2 · Patina</td><td>MIT / Apache-2.0 / BSD</td><td><span class="pill ok">가능</span></td><td>저작권 고지 유지</td></tr>
+      <tr><td>ort · tract · nokhwa · trackforge · edgefirst-tracker · egui · wgpu · euc · palette · imageproc · libblur · tray-icon · auto-launch · keepawake · Velopack</td><td>MIT / Apache-2.0 / BSD-3</td><td><span class="pill ok">가능</span></td><td>표준 고지. mot-rs · lut-cube · gmforge/mask는 확인 전 보류</td></tr>
+      <tr><td>Snap 특허 US 12,299,810 (ML envmap 조명 추정)</td><td>특허</td><td><span class="pill neu">—</span></td><td>가림의 SH 최소제곱 휴리스틱은 ML 추정이 아니지만 설계 문서에 차이 기록</td></tr>
+    </tbody></table></div>
+  <div class="callout"><b>빌드 변형은 라이선스가 아니라 데이터셋 쟁점 때문에 둔다</b><p class="small"><b>기본 빌드:</b> YuNet(MIT, WIDER 학습) 1차 검출 + MediaPipe Landmarker/BlazePose/Selfie Segmenter + RVM(GPL-3.0, GPU EP 시 자동 선택), 선택적으로 yolov5-face. <b>"MediaPipe 전용" 빌드(옵션):</b> BlazeFace + Face Landmarker + BlazePose + Selfie Segmenter만. 코드·가중치·학습 데이터 세 층이 모두 Apache-2.0으로, WIDER FACE 상속 쟁점에 민감한 배포자(배포판 패키저 등)를 위한 것이다.</p></div>
+</section>
+
+<!-- GAPS -->
+<section id="gaps">
+  <div class="sec-head">
+    <span class="eyebrow">빠뜨렸거나 보강해야 할 것</span>
+    <h2>요구사항에 없거나 과소평가된 26가지</h2>
+    <p class="lead">번호는 보고서의 중요도 순서다. 네 묶음으로 나눠 읽는다.</p>
+  </div>
+  <div class="gap-group">
+    <h3><span class="pill bad">안전·정책</span> 프라이버시 도구로서의 보장</h3>
+    <div class="gaps">
+      <div class="gap"><span class="n">01</span><div><div class="t">Fail-closed 정책의 명세가 없다</div><p>시작은 빠르게(저점수 검출 수용), 중단은 느리게(초 단위 lost 버퍼), 그레이스 중 커버 확대, 전부 만료되면 전체 프레임 가림. 지속 시간은 사용자 설정으로 노출.</p></div></div>
+      <div class="gap"><span class="n">02</span><div><div class="t">"첫 프레임부터 안전"이 요구사항에 없다</div><p>모델 로드 전·크래시·포맷 재협상 중 원본 한 장이라도 나가면 실패. 셔터 프레임은 드라이버 측(CMIO 확장, DShow ShowDefaultFrame, v4l2loopback timeout_image_io)이 만들어야 한다.</p></div></div>
+      <div class="gap"><span class="n">05</span><div><div class="t">랜드마크 모델의 동작 범위가 요구와 충돌한다</div><p>Landmarker 50% 가시·80° 이하, BlazeFace 70% 프레임 내·90° 이하가 "범위 안". 5층 구조 없이는 어느 한 층도 요구를 만족하지 못한다.</p></div></div>
+      <div class="gap"><span class="n">08</span><div><div class="t">다인(多人) 처리와 오탐 검증이 없다</div><p>세그멘터는 비슷한 크기의 여러 사람을 하나로 합친다. 인물 마스크 밖의 얼굴 박스(포스터·모니터)는 오탐으로 걸러내고, "같은 방의 가족 얼굴도 가린다"를 기본값으로.</p></div></div>
+      <div class="gap"><span class="n">13</span><div><div class="t">프라이버시 고지·텔레메트리·기능 크리프 방지</div><p>"수집 없음, 전부 온디바이스, 네트워크는 옵트인 업데이트만" 명문화. 얼굴 인식("내 얼굴만 빼고")은 로드맵에서 명시적 배제. 크래시 리포트는 sentry 옵트인 + debug-images 비활성.</p></div></div>
+      <div class="gap"><span class="n">14</span><div><div class="t">시험 감독·플랫폼 호환 면책</div><p>LockDown Browser 등은 가상 카메라를 거부한다. 첫 실행과 문서에 "시험 감독 환경에서는 부정행위로 취급될 수 있음"을 표시하고 보편 호환을 약속하지 않는다.</p></div></div>
+      <div class="gap"><span class="n">20</span><div><div class="t">테스트 전략</div><p>Python MediaPipe/RVM 참조 마스크와의 IoU/PSNR 골든 프레임, criterion 단계별 벤치, "가림 실패 시 원본 노출 0건"을 검증하는 적대적 세트(손 가림·측면·프레임 이탈·2–4 m·다인·저조도).</p></div></div>
+    </div>
+  </div>
+  <div class="gap-group">
+    <h3><span class="pill warn">플랫폼·드라이버·빌드</span> 비용과 공수의 중심</h3>
+    <div class="gaps">
+      <div class="gap"><span class="n">03</span><div><div class="t">가상 카메라는 네이티브 언어로 OBS를 포크한다</div><p>macOS Swift CMIO 확장, Windows C++ DShow(32+64)와 Win11 MF COM 둘 다, Linux v4l2loopback+PipeWire 둘 다. Apple 프로그램은 보유 → 남은 비용은 rcodesign 중첩 확장 서명·공증 CI와 13/15/26 버전별 승인 안내. 폴리글랏의 숨은 비용은 CI(macOS·MSVC 러너, 한 릴리스로 묶기).</p></div></div>
+      <div class="gap"><span class="n">04</span><div><div class="t">자동 활성화의 IPC가 세 플랫폼 각각 별도 설계다</div><p>CMIO startStream→XPC, DShow Run/Stop→named event(하트비트), MF→named pipe, v4l2loopback CLIENT_USAGE→poll(POLLPRI). 디바운스와 자기 장치 제외. "잘못된 카메라" 경고(push)는 핵심 UX.</p></div></div>
+      <div class="gap"><span class="n">10</span><div><div class="t">코드 서명 자격 제약</div><p>Azure Artifact Signing은 한국 개인 자격 미달, EV 즉시 평판은 2024년 소멸. SignPath Foundation 조기 신청(GPL-3.0은 OSI 승인), GitHub Artifact Attestations. Zoom macOS 화이트리스트 전례 때문에 서명은 선택이 아니다.</p></div></div>
+      <div class="gap"><span class="n">11</span><div><div class="t">ort 프리빌트의 하드웨어 기준</div><p>x86-64-v3만, Intel macOS 삭제. 저사양 노트북·구형 Intel Mac을 위해 load-dynamic + tract 폴백 또는 자체 ORT 빌드. EP 등록 실패 시 조용히 CPU로 떨어지는 기본 동작을 로깅.</p></div></div>
+      <div class="gap"><span class="n">12</span><div><div class="t">업데이트 설계 세부</div><p>GitHub API 60 req/h 때문에 releases/latest/download/latest.json만. minisign 서명 검증 직접 구현(self_update는 서명 없음). 패키지 매니저 설치에서는 인앱 업데이트 자동 비활성화.</p></div></div>
+      <div class="gap"><span class="n">16</span><div><div class="t">유휴 CPU·전력</div><p>egui 미리보기는 숨겨지면 repaint를 멈춰야 하고, keepawake 어서션은 ACTIVE에서만, IDLE에서는 물리 캠을 닫아 LED를 끄고 다른 앱이 쓸 수 있게.</p></div></div>
+      <div class="gap"><span class="n">18</span><div><div class="t">캡처 세부</div><p>nokhwa 0.10.11 고정, MJPEG→RGB(mozjpeg), NV12/YUY2 변환, 핫플러그, macOS NSCameraUsageDescription, Linux Flatpak 카메라 포털. 오디오는 불필요하다는 사실을 문서화.</p></div></div>
+      <div class="gap"><span class="n">19</span><div><div class="t">Linux 배포 채널</div><p>Flathub는 커널 모듈 의존 핵심 기능 앱을 거부. AppImage/배포판 패키지가 주 채널이고, PipeWire 노드 경로가 있어야 Flatpak 사용자에게 의미가 있다.</p></div></div>
+      <div class="gap"><span class="n">26</span><div><div class="t">폴리글랏 저장소 구조</div><p>Rust 워크스페이스(코어·호스트·Linux 드라이버·MF COM) + drivers/macos(Swift Package) + drivers/windows-dshow(CMake/MSVC). 호스트↔드라이버 IPC 프로토콜(프레임 포맷, 셔터 상태, 소비자 이벤트)을 버전 번호가 있는 단일 스키마로 세 언어가 공유.</p></div></div>
+    </div>
+  </div>
+  <div class="gap-group">
+    <h3><span class="pill acc">법·라이선스</span> 시작 전에 결정</h3>
+    <div class="gaps">
+      <div class="gap"><span class="n">09</span><div><div class="t">가중치의 데이터셋 라이선스 상속은 GPL과 무관하게 미해결이다</div><p>WIDER FACE CC BY-NC-ND 4.0가 YuNet·RetinaFace·CenterFace·UltraFace·yolov5-face 가중치에 물음표를 붙인다. MediaPipe 패밀리만 세 층 모두 깨끗 → 기본 빌드와 별도로 선택적 "MediaPipe 전용" 빌드 유지 또는 변호사 검토.</p></div></div>
+      <div class="gap"><span class="n">21</span><div><div class="t">뷰티 효과의 편향 방지</div><p>후순위지만 원칙은 지금 정한다: "미백" 프리셋 금지, 고정 색 피부 분류기 금지, Monk Skin Tone 1–10 대칭 테스트.</p></div></div>
+      <div class="gap"><span class="n">22</span><div><div class="t">접근성·다국어</div><p>키보드 전용 조작·스크린리더 라벨은 표준 기대치. 한국어+영어에 일본어/중국어 로케일을 fluent/rust-i18n으로 준비.</p></div></div>
+    </div>
+  </div>
+  <div class="gap-group">
+    <h3><span class="pill ok">품질</span> 3D 마스크·배경의 완성도</h3>
+    <div class="gaps">
+      <div class="gap"><span class="n">06</span><div><div class="t">손 가림·자기 가림은 요구에 빠져 있고, 조명 추정은 공개 구현이 없다</div><p>손은 세그멘테이션 마스크를 마스크 알파로 곱해야 하고(bgmatte 8 ms), 고개 돌림은 깊이 occluder(matrix[14] −= 0.1f). 조명은 피부 삼각형 1차 SH 최소제곱을 직접 구현하고 각도 오차를 자체 평가 세트(좌/우/상/역광, 색 조명)로 측정. Snap 특허와의 거리를 설계 문서에 기록.</p></div></div>
+      <div class="gap"><span class="n">07</span><div><div class="t">마스크 3D 자산은 존재하지 않는다</div><p>CC0/CC-BY 수술용·KF94 메시·glTF 0건. Blender에서 canonical 얼굴 OBJ 위에 주름 잡힌 평면을 shrink-wrap하고 AO·주름을 베이크한 메시 1개 + 타일 천 노멀맵 1장. 알베도만 런타임 틴트로 6색. 2D 폴백 UV 마스크도 같은 Blender 소스에서.</p></div></div>
+      <div class="gap"><span class="n">15</span><div><div class="t">시간 평활과 스케줄링</div><p>랜드마크에 One-Euro/EMA, 마스크에 SegmentationSmoothingCalculator 포팅(ratio ≈ 0.9), FlowLimiter식 프레임 드롭 + 저모션 시 격프레임 추론. 합성은 카메라 프레임레이트 유지.</p></div></div>
+      <div class="gap"><span class="n">17</span><div><div class="t">배경 교체 품질의 상한을 솔직히 정한다</div><p>CPU 실시간 소프트 매팅은 라이선스와 무관하게 없다. CPU 기본은 Selfie Segmenter + 시간 블렌딩 + guided filter + light wrap, 머리카락 가닥 품질은 RVM(GPL)을 GPU EP가 있을 때 자동 선택해 얻는다.</p></div></div>
+      <div class="gap"><span class="n">23</span><div><div class="t">3D 음영 마스크의 CPU 예산이 미측정이다</div><p>720p의 5–10%를 덮으면 50–90k 셰이딩 픽셀/프레임(추정). euc 경로에서 SH 조도는 정점별, 노멀맵 N·L과 시인 pow만 픽셀별로. 1주차 criterion 벤치에 항목으로 넣고, 넘치면 해상도 절반 렌더+업샘플 또는 2D UV 틴트 폴백으로 자동 격하.</p></div></div>
+      <div class="gap"><span class="n">24</span><div><div class="t">포즈 솔버는 Rust로 재구현해야 한다</div><p>Face Landmarker의 4×4 변환 출력은 Python/JS/모바일 SDK만 보장. geometry_pipeline + procrustes_solver(33 가중치, 반사 보정, 2단계 스케일)를 nalgebra/faer 위 ~300줄로 포팅하고 Python MediaPipe 출력과 수치 일치 골든 테스트. One-Euro는 이동+쿼터니언에 따로, 스케일은 세션 고정.</p></div></div>
+      <div class="gap"><span class="n">25</span><div><div class="t">SH 조명·색 이득의 지터가 새 깜빡임 원인이 된다</div><p>피부 삼각형이 손·머리카락·마스크 경계에 걸리면 SH 계수와 von Kries 이득이 프레임마다 튄다. ~1 s 평활, 직접광 클램프, 세그멘테이션 마스크로 피부 삼각형 유효성 검사, canonical 피부 반사율·색도(자료 없음)의 Monk Skin Tone 1–10 전 구간 캘리브레이션.</p></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ROADMAP -->
+<section id="roadmap">
+  <div class="sec-head">
+    <span class="eyebrow">우선순위 로드맵</span>
+    <h2>라이선스·서명을 먼저 결정하고, 가림 루프를 한 OS에서 증명한 뒤 드라이버로, 그 다음 3D 마스크로 간다</h2>
+  </div>
+  <div class="weeks"><span></span><div class="ticks"><span>0주</span><span>8</span><span>16</span><span>26</span><span>34주+</span></div></div>
+  <div class="road">
+    <div class="phase"><div class="lbl"><b>P0 · 0–2주</b><span>기반·결정</span></div><div class="track"><div class="span" style="width:8%;min-width:200px"><b>GPL-3.0-or-later 적용</b>(LICENSE·SPDX 헤더·NOTICE 정책) · Apple 팀 ID로 CMIO 엔타이틀먼트·App Group 등록, rcodesign 공증 CI 시범 · SignPath 신청 · 폴리글랏 저장소 구조 + IPC 스키마 v1 · 회의 앱 테스트 매트릭스 정의</div></div></div>
+    <div class="phase"><div class="lbl"><b>P1 · 2–8주</b><span>코어 프라이버시 루프 (단일 OS)</span></div><div class="track"><div class="span" style="margin-left:6%;width:18%;min-width:220px"><b>"항상 가려지는" 파이프라인 증명.</b> nokhwa → YuNet/BlazeFace(ort+tract) → 트랙 → Landmarker presence → 확대 박스 커버 → 전체 프레임 fail-closed → egui. 적대적 테스트 세트, criterion 벤치(3D 마스크 셰이딩 예산 선반영). 종료: 720p 30 FPS CPU, 노출 0건</div></div></div>
+    <div class="phase"><div class="lbl"><b>P2 · 8–16주</b><span>가상 카메라 3종 + 자동 활성화</span></div><div class="track"><div class="span" style="margin-left:24%;width:23%;min-width:220px"><b>실제 회의 앱에서 쓰이게.</b> OBS DShow C++ 포크 + MF Rust COM · OBS camera-extension Swift 포크 + ldenoue sink · v4l2loopback + PipeWire · 드라이버 측 셔터 · 상태 기계 · "잘못된 카메라" 경고(i3status-rs 코드 차용) · tray/autostart/keepawake · 중첩 확장 서명·공증 자동화. 종료: 매트릭스 통과(New Teams 원격 수신), 유휴 CPU ≈ 0, 워밍 &lt;500 ms</div></div></div>
+    <div class="phase"><div class="lbl"><b>P3 · 16–26주</b><span>3D 마스크·색 보정·배경</span></div><div class="track"><div class="span" style="margin-left:47%;width:29%;min-width:230px"><b>요구 기능 완성.</b> Procrustes Rust 포팅 + 골든 테스트, One-Euro · Blender 마스크 메시·노멀맵·AO · 피부 삼각형 SH + 조명색, 조명 평가 세트 · euc CPU / wgpu WGSL 렌더, occluder, 접촉 그림자, 손=세그 알파 · Bradford→SH→Reinhard→그레인 · 2D UV 틴트 폴백 · Selfie Seg + SegmentationSmoothing + guided filter(Lite 코드) + light wrap, RVM GPU 자동 선택 · 이모지 모드</div></div></div>
+    <div class="phase"><div class="lbl"><b>P4 · 26–34주</b><span>배포·업데이트·다국어</span></div><div class="track"><div class="span" style="margin-left:76%;width:24%;min-width:200px"><b>공개 릴리스.</b> tauri-bundler/cargo-packager(GPL/Apache NOTICE·소스 제공 안내) · Velopack 또는 self_update+minisign 옵트인 · winget/Homebrew/AppImage · 한/영(+일/중) · 접근성 · 시험 감독 경고 · 대형 EP DLL 온디맨드 + SHA-256 · "MediaPipe 전용" 빌드 CI</div></div></div>
+    <div class="phase"><div class="lbl"><b>P5 · 이후</b><span>후순위·확장</span></div><div class="track"><div class="span" style="margin-left:92%;width:8%;min-width:200px"><b>뷰티·고급.</b> Fast Guided Filter 스무딩(MST 테스트) · GPUPixel식 리셰이프 · LUT · obs-backgroundremoval 셰이더 wgpu 포팅 · yolov5-face 2차 검출기 평가 · 마스크 재질 프리셋(KF94/천/새틴) · getUserMedia 확장 폴백</div></div></div>
+  </div>
+</section>
+
+<footer>
+  <b>출처와 한계</b>
+  <p>원문 보고서(개정 2판, 약 260개 인용 URL)와 영역별 조사 노트 9편은 저장소 <span class="mono">reports/</span>와 <span class="mono">research_notes/</span>에 있다. 이 페이지는 그 요약이며 모든 수치는 원문 인용을 따른다.</p>
+  <ul>
+    <li>미검증으로 남은 항목: Zoom Linux PipeWire 지원, SmartScreen 평판 축적 기간, 2024–2026 한국 커뮤니티 수요 스레드, Face Mesh "with attention" ONNX 변환, RVM/PP-HumanSeg/MODNet의 x86 CPU ms/frame, 포즈 솔버 간 지터 벤치마크, 폴리프로필렌 BRDF 값, canonical 피부 반사율, CMIO 확장의 App Store 배포 가능 여부(직접 배포 결정으로 무관해짐).</li>
+    <li>GitHub API가 조사 세션에서 차단되어 일부 리포의 스타 수·마지막 커밋은 crates.io/릴리스 페이지 기준이다.</li>
+    <li>핵심 1차 출처: <a href="https://github.com/opencv/opencv_zoo/blob/master/benchmark/README.md">OpenCV Zoo 벤치마크</a> · <a href="https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Selfie%20Segmentation.pdf">Selfie Segmentation 모델 카드</a> · <a href="https://raw.githubusercontent.com/google-ai-edge/mediapipe/master/mediapipe/modules/face_geometry/libs/procrustes_solver.cc">MediaPipe procrustes_solver.cc</a> · <a href="https://google.github.io/filament/Filament.md.html">Filament PBR 문서</a> · <a href="https://developer.apple.com/documentation/coremediaio/cmioextensionstreamsource">Apple CMIOExtensionStreamSource</a> · <a href="https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nf-mfvirtualcamera-mfcreatevirtualcamera">MFCreateVirtualCamera</a> · <a href="https://github.com/umlaeute/v4l2loopback/pull/345">v4l2loopback CLIENT_USAGE</a> · <a href="https://github.com/PeterL1n/RobustVideoMatting">RVM(GPL-3.0)</a> · <a href="https://www.ultralytics.com/license">Ultralytics 라이선스</a> · <a href="https://patents.google.com/patent/US12299810">Snap 특허 US 12,299,810</a></li>
+  </ul>
+</footer>
+</div>
