@@ -48,7 +48,9 @@ map format. Convert when generating code. Token names follow SEED's
 - **Icons**: SEED monochrome icons (Apache-2.0) for general actions; four
   own state glyphs (camera, mask with dot, solid mask, hollow mask) shared
   by the tray and the top bar.
-- **Window frame**: drawn by the operating system on every platform
+- **Window**: one design on every platform. No separate title bar; the top
+  bar holds the window controls (the system's three buttons on macOS, a
+  close button on Windows and Linux) and the window has 12 px corners
   (`docs/ui-spec.md` section 4.3).
 
 ## Writing

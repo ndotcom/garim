@@ -150,25 +150,33 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
 | First window close after setup (once) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
 
-### 4.3 Window frame per operating system
+### 4.3 One window design on every operating system
 
-Garim draws only the content of the window. The frame (title bar, close
-and minimise buttons, resize edges, shadow) is the operating system's, so
-the window looks native on each platform and Garim never imitates one
-platform's title bar on another.
+There is no separate title bar. The top bar is the title bar: it carries the
+state, the Settings and Help buttons and the platform's window controls,
+and dragging it moves the window. The window has the same rounded corners
+(12 px) and the same content on macOS, Windows and Linux.
 
-| Platform | Frame | Tray | Closing the window |
-| --- | --- | --- | --- |
-| macOS | Standard title bar, traffic lights on the left, title "가림" | Menu-bar extra (template image, follows light/dark) | Hides the window; Garim stays in the menu bar |
-| Windows 11 | Standard title bar, icon and title on the left, caption buttons on the right | Notification area (may sit in the overflow flyout) | Hides the window; Garim stays in the notification area |
-| Linux | The desktop environment's decoration (GNOME header bar, KDE title bar); client-side decoration on Wayland compositors that require it | StatusNotifierItem where a host exists | With a tray host: hides. Without one: minimises instead of hiding, so the window is never unreachable |
+| Platform | Top bar, left to right | Closing the window |
+| --- | --- | --- |
+| macOS | the three system window buttons, state, app badge, Settings, Help | Hides the window; Garim stays in the menu bar |
+| Windows, Linux | state, app badge, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
 
-- The title bar text is the product name in the UI language; state is in
-  the top bar inside the window, not in the title.
-- Fonts, colours and metrics inside the window are the same on every
-  platform (Pretendard is bundled); only the frame differs.
-- The window has no custom-drawn title bar and no transparent or blurred
-  background.
+- macOS: the system draws its three buttons inside the top bar (transparent
+  title bar, full-size content); Garim does not draw its own.
+- Windows and Linux: the window is undecorated and Garim draws only the
+  close button. There is no minimise or maximise button; the window is not
+  resizable in width.
+- The same rule holds on every screen: on macOS the top bar starts after
+  the window buttons, on Windows and Linux it ends with the close button.
+- Fonts, colours and metrics are the same on every platform (Pretendard is
+  bundled).
+- To settle when the window is built (needs an ADR with the window code):
+  macOS decides its own corner radius, so 12 px may not be reachable there;
+  Windows 10 does not round undecorated windows and Linux rounding and
+  shadow depend on the compositor, so both need a transparent window with
+  corners drawn by Garim; an undecorated window must still be movable by
+  keyboard and reachable by screen readers.
 
 ### 4.4 Background picker (배경 이미지)
 
