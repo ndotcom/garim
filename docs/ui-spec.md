@@ -74,6 +74,32 @@ resizable in height only. From top to bottom:
 - Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
 
+The middle control depends on the cover mode. Its slot keeps one height,
+so changing the mode never moves the other controls or resizes the window.
+
+| 가리는 방식 | Middle control |
+| --- | --- |
+| 마스크 | 마스크 색: six swatches, colour name on the right |
+| 얼굴 전체 | 가림 색: the same six swatches |
+| 모자이크 | 모자이크 크기: 잘게 / 보통 (default) / 크게 |
+| 이모지 | 이모지: six choices, name on the right |
+
+When 배경 is 이미지, the right end of its label row shows "이미지 바꾸기",
+which opens the system file dialog; the last image is reused until then.
+
+The window in each state (the controls stay usable in all of them):
+
+| State | Top bar | Preview area |
+| --- | --- | --- |
+| Face covered | solid mask (green), "얼굴 가리는 중", app badge | live processed picture |
+| Resting | hollow mask, "쉬는 중" | live processed picture while the window is open |
+| Setup needed (camera permission) | mask with dot, "설정 필요" | panel: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기 |
+| Normal camera in use | camera, "일반 카메라 사용 중", app badge | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
+| Face not found (blur setting) | solid mask, "얼굴을 찾는 중", app badge | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
+
+Messages about the picture go in the strip on the preview, never in a
+banner that pushes the layout down.
+
 ### 4.1 First run: three focused screens in the same window
 
 Until setup is done the window shows a setup view instead of the controls.
