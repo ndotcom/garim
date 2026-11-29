@@ -445,7 +445,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | S2 done (#19), see below. S1 (#14) is planned and needs the maintainer for the approval step; S3 needs a session in which the maintainer agrees to a real camera |
+| 0.7 Spikes | S2 done (#19) and S1 part 1 done (#22), see below. S1 part 2 (the sink stream) is next; S3 needs a session in which the maintainer agrees to a real camera |
 
 Found on the way, to be used by later tasks:
 
@@ -488,10 +488,32 @@ Found on the way, to be used by later tasks:
   must pass and the source is searched again for readers of
   `ORT_RUNNING_UNIT_TESTS`.
 
+- **Spike S1, part 1 (#22).** A Developer ID signed and notarised camera
+  extension, built from a CMake-generated Xcode project and signed with
+  `codesign` after an unsigned build, was activated on the maintainer's Mac
+  on 2026-11-30 by a faceless command-line container app: macOS registers
+  the request and the maintainer approves it in System Settings (Camera
+  Extensions). AVFoundation lists "Garim Camera" at 1280x720, 30 fps.
+  Chrome 158 and Safari 26.6 open it through `getUserMedia`, and a page that
+  reads the test picture back saw the bar move 8 px per frame and the frame
+  counter advance in step; QuickTime Player shows it too. With Chrome and
+  Safari reading together, closing Chrome left Safari's picture moving.
+  The extension uses about 2.5% of a core while read and 0.0% when nobody
+  reads. Removal by the same tool worked; macOS finishes the uninstall at
+  the next restart ("terminated waiting to uninstall on reboot"). For B1
+  and part 2: both browsers obtain permission by opening the default camera
+  first unless the user picks the device in the prompt, so the product's
+  first-run guide must say which camera to choose; a page cannot see device
+  labels before permission. Not verified: the extension's own log lines
+  (not readable without administrator rights), what happens when a client
+  is killed (part 2 measures it with the feeder), a stock Mac (this one
+  reports a custom System Integrity Protection configuration), and Zoom's
+  browser test meeting (not tried; it asks to accept terms).
+
 Waiting for the maintainer:
 
-1. **Spike S1 (#14)**: the steps only a person can take (approving the
-   extension, camera permission).
+1. **Spike S1 part 2**: approving the extension again and authenticating
+   when the new build is installed.
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).

@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>Garim Camera</string>
+    <key>CFBundleExecutable</key>
+    <string>$(EXECUTABLE_NAME)</string>
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Garim Camera</string>
+    <key>CFBundlePackageType</key>
+    <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${GARIM_MARKETING_VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${GARIM_BUILD_NUMBER}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>${GARIM_SYSEXT_USAGE_DESCRIPTION}</string>
+    <key>CMIOExtension</key>
+    <dict>
+        <!-- A child of the app group <TEAM>.me.netwalk.garim. Unsigned, the
+             prefix is empty; scripts/sign.sh writes the team prefix in. -->
+        <key>CMIOExtensionMachServiceName</key>
+        <string>$(TeamIdentifierPrefix)${GARIM_EXTENSION_ID}</string>
+    </dict>
+</dict>
+</plist>
