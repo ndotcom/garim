@@ -62,22 +62,43 @@ redact() {
 
 # --- The profiles -------------------------------------------------------------
 
-# check_profile <profile> <bundle id>: the profile is for <team>.<bundle id>
-# and has not expired.
+# check_profile <profile> <bundle id> [entitlement]: the profile is for
+# <team>.<bundle id>, has not expired, lists the signing certificate among
+# its DeveloperCertificates, and, if given, grants <entitlement> as true.
 check_profile() {
     local decoded="$tmp/profile.plist" application_id expires now
     security cms -D -i "$1" >"$decoded" 2>/dev/null || fail "cannot decode $1"
-    application_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$decoded")
+    application_id=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' "$decoded") ||
+        fail "$1 has no application identifier"
     [[ $application_id == "$team.$2" ]] ||
         fail "$1 is for $(redact <<<"$application_id"), not <TEAM>.$2"
-    expires=$(plutil -extract ExpirationDate raw -o - "$decoded")
+    expires=$(plutil -extract ExpirationDate raw -o - "$decoded") || fail "$1 has no expiration date"
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     [[ $expires > $now ]] || fail "$1 expired on $expires"
-    echo "profile for <TEAM>.$2 valid until $expires"
+    profile_has_certificate "$decoded" || fail "$1 does not list the signing certificate"
+    if [[ $# -ge 3 ]]; then
+        [[ $(/usr/libexec/PlistBuddy -c "Print :Entitlements:$3" "$decoded" 2>/dev/null) == true ]] ||
+            fail "$1 does not grant $3"
+    fi
+    echo "profile for <TEAM>.$2 valid until $expires, lists the signing certificate${3:+, grants $3}"
+}
+
+# profile_has_certificate <decoded profile>: one DeveloperCertificates entry
+# is the signing certificate. find-identity's hash is the SHA-1 of the
+# certificate's DER, which is what each entry holds. Prints neither.
+profile_has_certificate() {
+    local index=0 certificate sha1
+    while certificate=$(plutil -extract "DeveloperCertificates.$index" raw -o - "$1" 2>/dev/null); do
+        sha1=$(base64 -D <<<"$certificate" | shasum -a 1 | awk '{ print toupper($1) }') ||
+            fail "cannot hash a certificate of the profile"
+        [[ $sha1 == "$identity" ]] && return 0
+        index=$((index + 1))
+    done
+    return 1
 }
 
 check_profile "$extension_profile" "$extension_id"
-check_profile "$app_profile" "$app_id"
+check_profile "$app_profile" "$app_id" com.apple.developer.system-extension.install
 cp "$extension_profile" "$extension/Contents/embedded.provisionprofile"
 cp "$app_profile" "$app/Contents/embedded.provisionprofile"
 
@@ -87,11 +108,11 @@ cp "$app_profile" "$app/Contents/embedded.provisionprofile"
 # prefix written in, plus the App ID and team entitlements a restricted
 # entitlement is matched through (TN3125).
 entitlements() {
-    sed -e "s/\$(TeamIdentifierPrefix)/$team./g" "$1" >"$3"
+    sed -e "s/\$(TeamIdentifierPrefix)/$team./g" "$1" >"$3" || fail "cannot write the entitlements for $2"
     /usr/libexec/PlistBuddy \
         -c "Add :com.apple.application-identifier string $team.$2" \
         -c "Add :com.apple.developer.team-identifier string $team" \
-        "$3" >/dev/null
+        "$3" 2>&1 | redact || fail "cannot add the App ID entitlements for $2"
     plutil -lint "$3" >/dev/null || fail "bad entitlements for $2"
 }
 
@@ -101,7 +122,7 @@ entitlements "$root/ContainerApp/ContainerApp.entitlements" "$app_id" "$tmp/app.
 # A child of the app group <TEAM>.me.netwalk.garim. Set, not appended, so a
 # second run gives the same value.
 /usr/libexec/PlistBuddy -c "Set :CMIOExtension:CMIOExtensionMachServiceName $team.$extension_id" \
-    "$extension/Contents/Info.plist"
+    "$extension/Contents/Info.plist" 2>&1 | redact || fail "cannot set the Mach service name"
 
 # --- Sign, inside-out, no --deep ----------------------------------------------
 
@@ -120,14 +141,15 @@ sign "$app" "$tmp/app.entitlements"
 verify() {
     local info
     codesign --verify --strict --deep --verbose=2 "$1" 2>&1 | redact
-    info=$(codesign -d --verbose=4 "$1" 2>&1)
+    info=$(codesign -d --verbose=4 "$1" 2>&1) || fail "$1: cannot read the signature"
     redact <<<"$info"
     grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" || fail "$1: no hardened runtime"
     grep -q '^Timestamp=' <<<"$info" || fail "$1: no secure timestamp"
     grep -qx "TeamIdentifier=$team" <<<"$info" || fail "$1: wrong team"
-    codesign -d --entitlements - --xml "$1" 2>/dev/null >"$tmp/actual.plist"
-    plutil -convert xml1 -o "$tmp/actual.xml" "$tmp/actual.plist"
-    plutil -convert xml1 -o "$tmp/expected.xml" "$2"
+    codesign -d --entitlements - --xml "$1" 2>/dev/null >"$tmp/actual.plist" ||
+        fail "$1: cannot read the entitlements"
+    plutil -convert xml1 -o "$tmp/actual.xml" "$tmp/actual.plist" || fail "$1: cannot convert its entitlements"
+    plutil -convert xml1 -o "$tmp/expected.xml" "$2" || fail "$2: cannot convert the entitlements"
     cmp -s "$tmp/actual.xml" "$tmp/expected.xml" || fail "$1: entitlements differ from $2"
     redact <"$tmp/actual.xml"
 }

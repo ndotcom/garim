@@ -30,8 +30,10 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     private let queue = DispatchQueue(label: "\(extensionIdentifier).stream", qos: .userInteractive)
     private var timer: DispatchSourceTimer?
     private var frameIndex: UInt64 = 0
-    private var starts = 0
-    private var stops = 0
+    private var clients = StreamClients()
+    // True from the first refused buffer until one is given again, so a
+    // run of refusals logs two lines, not one per tick.
+    private var poolRefusing = false
 
     init(streamID: UUID) throws {
         self.streamID = streamID
@@ -101,11 +103,13 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         true
     }
 
+    /// Core Media I/O calls start and stop per client; the timer runs while
+    /// any client is started (StreamClients).
     func startStream() throws {
         queue.sync {
-            starts += 1
-            logger.notice("start \(self.starts), stop \(self.stops)")
-            guard timer == nil else { return }
+            let becameActive = clients.start()
+            logger.notice("stream started, \(self.clients.count) client(s)")
+            guard becameActive, timer == nil else { return }
             let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
             timer.schedule(
                 deadline: .now(), repeating: .nanoseconds(33_333_333), leeway: .nanoseconds(0))
@@ -117,8 +121,9 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
 
     func stopStream() throws {
         queue.sync {
-            stops += 1
-            logger.notice("start \(self.starts), stop \(self.stops)")
+            let becameIdle = clients.stop()
+            logger.notice("stream stopped, \(self.clients.count) client(s)")
+            guard becameIdle else { return }
             timer?.cancel()
             timer = nil
         }
@@ -131,8 +136,15 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
             kCFAllocatorDefault, pool, poolAuxAttributes, &buffer)
         guard status == kCVReturnSuccess, let buffer else {
-            logger.error("no pixel buffer from the pool (\(status)); frame skipped")
+            if !poolRefusing {
+                poolRefusing = true
+                logger.error("no pixel buffer from the pool (\(status)); frames skipped")
+            }
             return
+        }
+        if poolRefusing {
+            poolRefusing = false
+            logger.notice("the pool gives buffers again; frames resume")
         }
         guard draw(into: buffer) else {
             logger.error("could not draw the test picture; frame skipped")

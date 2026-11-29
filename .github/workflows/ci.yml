@@ -345,6 +345,7 @@ jobs:
   macos-extension:
     name: macOS camera extension
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - run: sudo xcode-select --switch /Applications/Xcode_26.5.app

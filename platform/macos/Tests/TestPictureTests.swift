@@ -122,8 +122,9 @@ final class TestPictureTests: XCTestCase {
 
     func test_a_huge_frame_index_does_not_overflow() {
         var canvas = Canvas()
+        // UInt64.max % 1280 == 255, and 255 * 8 % 1280 == 760.
         XCTAssertTrue(canvas.draw(frameIndex: UInt64.max))
-        XCTAssertEqual(canvas.barColumns().count, 16)
+        XCTAssertEqual(canvas.barColumns(), Array(760..<776))
     }
 
     func test_the_frame_index_blocks_encode_the_low_eight_bits() {
@@ -174,9 +175,30 @@ final class TestPictureTests: XCTestCase {
         let before = canvas.bytes
         XCTAssertFalse(canvas.draw(frameIndex: 0, bytesPerRow: canvas.width * 4 - 4))
         XCTAssertFalse(canvas.draw(frameIndex: 0, bytesPerRow: canvas.width * 4 + 2))
+        XCTAssertFalse(canvas.draw(frameIndex: 0, bytesPerRow: -4))
         XCTAssertTrue(canvas.bytes == before, "bytes changed")
 
-        var empty = Canvas(width: 0, height: 0, padding: 0)
-        XCTAssertFalse(empty.draw(frameIndex: 0))
+        for (width, height) in [(0, 0), (4, 0), (0, 4)] {
+            var empty = Canvas(width: width, height: height, padding: 0)
+            XCTAssertFalse(empty.draw(frameIndex: 0), "\(width)x\(height)")
+        }
+    }
+
+    func test_a_width_whose_bar_offset_would_overflow_is_refused_before_any_write() {
+        // One past the largest width for which (width - 1) * barStep fits in
+        // an Int. bytesPerRow is consistent with it, so only the width guard
+        // can refuse; the 16-byte buffer would be overrun if anything were
+        // written.
+        let width = Int.max / TestPicture.barStep + 1
+        var bytes = [UInt8](repeating: 0xAA, count: 16)
+        let drawn = bytes.withUnsafeMutableBytes { raw in
+            raw.baseAddress.map {
+                TestPicture.draw(
+                    into: $0, bytesPerRow: width * 4, width: width, height: 1,
+                    frameIndex: UInt64.max)
+            }
+        }
+        XCTAssertEqual(drawn, false)
+        XCTAssertTrue(bytes.allSatisfy { $0 == 0xAA })
     }
 }

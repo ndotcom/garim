@@ -47,14 +47,16 @@ ditto -c -k --keepParent "$app" "$zip"
 # The submission's id and status are read from the result rather than from
 # the exit code, so a rejected upload still prints its log.
 xcrun notarytool submit "$zip" --keychain-profile "$keychain_profile" --wait \
-    --output-format plist >"$tmp/submit.plist" || true
+    --output-format plist 2> >(redact >&2) >"$tmp/submit.plist" || true
 id=$(/usr/libexec/PlistBuddy -c 'Print :id' "$tmp/submit.plist" 2>/dev/null || true)
 status=$(/usr/libexec/PlistBuddy -c 'Print :status' "$tmp/submit.plist" 2>/dev/null || true)
 [[ -n $id ]] || fail "the submission did not start: $(redact <"$tmp/submit.plist")"
 echo "submission $id: $status"
 if [[ $status != Accepted ]]; then
-    xcrun notarytool log "$id" --keychain-profile "$keychain_profile" 2>&1 | redact
-    fail "notarisation was not accepted"
+    # A failing log fetch must not end the script before the fail line.
+    xcrun notarytool log "$id" --keychain-profile "$keychain_profile" 2>&1 | redact ||
+        echo "notarize.sh: could not fetch the notarisation log" >&2
+    fail "notarisation was not accepted (status: ${status:-none})"
 fi
 
 xcrun stapler staple "$app" 2>&1 | redact

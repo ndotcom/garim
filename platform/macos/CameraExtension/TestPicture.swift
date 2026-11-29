@@ -25,13 +25,14 @@ public enum TestPicture {
     /// written, row padding as zero; nothing outside the rows is touched.
     ///
     /// Returns false and writes nothing when the geometry cannot be a BGRA
-    /// buffer: a dimension not positive, or `bytesPerRow` smaller than
+    /// buffer: a dimension not positive, a width above `Int.max / barStep`
+    /// (the bar offset would overflow), or `bytesPerRow` smaller than
     /// `width * 4` or not a multiple of 4.
     public static func draw(
         into base: UnsafeMutableRawPointer, bytesPerRow: Int, width: Int, height: Int,
         frameIndex: UInt64
     ) -> Bool {
-        guard width > 0, height > 0, bytesPerRow % 4 == 0,
+        guard width > 0, width <= Int.max / barStep, height > 0, bytesPerRow % 4 == 0,
             bytesPerRow / 4 >= width
         else { return false }
         // (i * step) mod w == ((i mod w) * step) mod w, without overflow.

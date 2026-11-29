@@ -74,7 +74,11 @@ systemextensionsctl list
 | 78 | not running from `/Applications` |
 
 The tool's messages go to stderr and to the unified log (subsystem
-`me.netwalk.garim`; the extension logs under
-`me.netwalk.garim.camera-extension`, start and stop counts only, never frame
-content). They are development messages of a spike tool, not product UI, and
-are not translated; the tool is replaced by the host app of lane B1.
+`me.netwalk.garim`). The extension logs under
+`me.netwalk.garim.camera-extension`: stream starts and stops with the client
+count, client connects and disconnects, ignored format and frame-rate
+requests, and failures to get a pixel buffer, draw the picture or make a
+sample buffer (a run of pixel-buffer failures logs its first failure and
+one line when frames resume); never frame content. The tool's messages are
+development messages of a spike tool, not product UI, and are not
+translated; the tool is replaced by the host app of lane B1.

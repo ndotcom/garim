@@ -27,9 +27,12 @@ set(GARIM_EXTENSION_ID me.netwalk.garim.camera-extension)
 # prompt and System Settings). A development string of the spike.
 set(GARIM_SYSEXT_USAGE_DESCRIPTION "Garim Camera shows a test picture.")
 
-# The picture is a library of its own so that XCTest can host it: neither a
-# system extension nor this app can be a test host.
-add_library(TestPicture STATIC CameraExtension/TestPicture.swift)
+# The extension's pure logic (the picture, the client count) is a library of
+# its own so that XCTest can host it: neither a system extension nor this app
+# can be a test host.
+add_library(TestPicture STATIC
+  CameraExtension/TestPicture.swift
+  CameraExtension/StreamClients.swift)
 
 add_executable(CameraExtension
   CameraExtension/main.swift
@@ -58,6 +61,8 @@ set_target_properties(Garim PROPERTIES
   XCODE_EMBED_PLUGINS_PATH ../Library/SystemExtensions)
 
 find_package(XCTest REQUIRED)
-xctest_add_bundle(PictureTests TestPicture Tests/TestPictureTests.swift)
+xctest_add_bundle(PictureTests TestPicture
+  Tests/TestPictureTests.swift
+  Tests/StreamClientsTests.swift)
 # Xcode's XCTest is built for macOS 14; the test bundle never ships.
 set_target_properties(PictureTests PROPERTIES XCODE_ATTRIBUTE_MACOSX_DEPLOYMENT_TARGET 14.0)
