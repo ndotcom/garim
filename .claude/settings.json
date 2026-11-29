@@ -33,6 +33,8 @@
       "Bash(gh pr merge *)",
       "Bash(cargo install *)",
       "Bash(curl *)",
+      "Bash(wget *)",
+      "Bash(rustup *)",
       "Bash(gh pr view *)",
       "Bash(gh pr list *)",
       "Bash(gh pr diff *)",
@@ -58,11 +60,9 @@
       "Bash(xcrun stapler *)"
     ],
     "ask": [
-      "Bash(rustup *)",
       "Bash(sudo *)",
       "Bash(modprobe *)",
-      "Bash(regsvr32 *)",
-      "Bash(wget *)"
+      "Bash(regsvr32 *)"
     ],
     "deny": [
       "Bash(git push --force *)",
