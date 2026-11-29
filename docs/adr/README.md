@@ -11,3 +11,7 @@ the `/adr` skill.
 | [0003](0003-direct-distribution.md) | Distribute directly via GitHub Releases, not app stores | accepted |
 | [0004](0004-face-lost-behaviour-is-a-user-setting.md) | Face-lost behaviour is a user setting; appearance tool, not anonymity tool | accepted |
 | [0005](0005-seed-design-and-pretendard.md) | Build the UI on SEED Design tokens with Pretendard and an orange accent | accepted |
+| [0006](0006-bundle-yunet-as-the-default-detector.md) | Bundle YuNet as the default face detector; defer the MediaPipe-only build | proposed |
+| [0007](0007-dependencies-and-onnx-runtime-provisioning.md) | Dependency set for phases 0 to 2, a fetch script for ONNX Runtime, and instruction counts with gungraun | proposed |
+| [0008](0008-garim-capture-with-nokhwa-behind-a-trait.md) | A `garim-capture` crate using nokhwa behind a trait, proven by a capture spike | proposed |
+| [0009](0009-windows-filter-binaries-and-macos-architecture.md) | Windows filter for x86, x64 and Arm64X; Apple Silicon only on macOS | proposed |
