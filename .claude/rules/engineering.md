@@ -155,6 +155,10 @@ guess, or by picking the first thing that works.
   the source and fallback); no literal UI text in code, no string
   concatenation. The UI follows the system language and falls back to
   English (see `docs/ui-spec.md` section 8).
+  Exception, approved by the maintainer on 2026-11-30, for spike S1 only:
+  the log lines of `platform/macos/ContainerApp` (a command-line tool with
+  no window, replaced by lane B1's host) and its
+  `NSSystemExtensionUsageDescription`, which macOS reads from the bundle.
 
 ## Self-review checklist
 
