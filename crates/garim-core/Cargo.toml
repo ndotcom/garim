@@ -9,6 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fakes and checks for other crates' tests (`garim_core::test_support`).
+# Only `[dev-dependencies]` may enable it; CI and a convention test check.
+test-support = []
+
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true

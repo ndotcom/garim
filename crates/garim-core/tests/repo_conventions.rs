@@ -185,3 +185,349 @@ fn symlinked_source_is_reported() -> Result<(), Box<dyn std::error::Error>> {
     assert!(missing.is_empty());
     Ok(())
 }
+
+/// `text` without its comment lines, so doc comments and doctests do not
+/// count as code.
+fn without_comment_lines(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A function item found by [`functions`]: its name, its return type (empty
+/// for none) and the byte range of its body (braces included).
+struct Function {
+    name: String,
+    returns: String,
+    body: std::ops::Range<usize>,
+}
+
+/// The index just past the brace that closes the one at `open`.
+fn matching_brace(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, c) in code[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn starts_word(code: &str, at: usize) -> bool {
+    code[..at]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+}
+
+/// Every `fn` with a body in `code`, found by brace matching. Good enough for
+/// the files checked here, whose code has no braces inside string or char literals once
+/// comment lines are removed.
+fn functions(code: &str) -> Vec<Function> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        let rest = &code[at + 3..];
+        let (Some(open), semi) = (rest.find('{'), rest.find(';')) else {
+            continue;
+        };
+        if !starts_word(code, at) || semi.is_some_and(|semi| semi < open) {
+            continue;
+        }
+        let signature = &rest[..open];
+        let open = at + 3 + open;
+        if let Some(close) = matching_brace(code, open) {
+            found.push(Function {
+                name: rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect(),
+                returns: signature
+                    .split_once("->")
+                    .map_or(String::new(), |(_, ret)| ret.trim().to_owned()),
+                body: open..close,
+            });
+        }
+    }
+    found
+}
+
+/// `code`'s lines, with every `impl` header joined up to its `{` and every
+/// `#[derive(` joined up to its `]`, so a header rustfmt splits over several
+/// lines is matched as one.
+fn joined_headers(code: &str) -> Vec<String> {
+    let mut joined = Vec::new();
+    let mut pending: Option<(String, char)> = None;
+    for line in code.lines().map(str::trim) {
+        let (text, end) = match pending.take() {
+            Some((text, end)) => (format!("{text} {line}"), end),
+            None if line.starts_with("impl") => (line.to_owned(), '{'),
+            None if line.starts_with("#[derive(") => (line.to_owned(), ']'),
+            None => (line.to_owned(), '\n'),
+        };
+        if end == '\n' || line.contains(end) {
+            joined.push(text);
+        } else {
+            pending = Some((text, end));
+        }
+    }
+    joined.extend(pending.map(|(text, _)| text));
+    joined
+}
+
+/// Derives and impls in `code` that would let a `ty` be copied, defaulted or
+/// converted into.
+fn forbidden_traits(code: &str, ty: &str) -> Vec<String> {
+    let lines = joined_headers(code);
+    let copying = |line: &str| {
+        ["Clone", "Copy", "Default"]
+            .iter()
+            .any(|t| line.contains(t))
+    };
+    let mut found = Vec::new();
+    if let Some(declared) = lines
+        .iter()
+        .position(|l| l.contains(&format!("struct {ty}")))
+    {
+        let attributes = lines[..declared]
+            .iter()
+            .rev()
+            .take_while(|l| l.starts_with("#["));
+        found.extend(
+            attributes
+                .filter(|l| l.contains("derive(") && copying(l))
+                .cloned(),
+        );
+    } else {
+        found.push(format!("no `struct {ty}`"));
+    }
+    let forbidden_impl = |l: &&String| {
+        l.starts_with("impl")
+            && l.contains(&format!("for {ty}"))
+            && (l.contains("From<") || copying(l))
+    };
+    found.extend(lines.iter().filter(forbidden_impl).cloned());
+    found
+}
+
+/// Ways a file holding a sealed `ty` could grow a second door into it: a
+/// derive or impl that copies, defaults or converts, a macro, a type alias or
+/// `unsafe`.
+fn sealed_file_violations(code: &str, ty: &str) -> Vec<String> {
+    let mut found = forbidden_traits(code, ty);
+    for needle in ["macro_rules!", "unsafe"] {
+        if code.contains(needle) {
+            found.push(needle.to_owned());
+        }
+    }
+    if code
+        .match_indices("type ")
+        .any(|(at, _)| starts_word(code, at))
+    {
+        found.push("type alias".to_owned());
+    }
+    found
+}
+
+/// Names of the functions in `code` that return a `ty` (or `Self`), less
+/// those in `exempt`.
+fn makers(code: &str, ty: &str, exempt: &[&str]) -> Vec<String> {
+    functions(code)
+        .into_iter()
+        .filter(|f| f.returns.contains(ty) || f.returns.contains("Self"))
+        .map(|f| f.name)
+        .filter(|name| !exempt.contains(&name.as_str()))
+        .collect()
+}
+
+/// The name of the innermost function in `functions` holding byte `at`.
+fn holder(functions: &[Function], at: usize) -> String {
+    functions
+        .iter()
+        .filter(|f| f.body.contains(&at))
+        .max_by_key(|f| f.body.start)
+        .map_or("no function".to_owned(), |f| f.name.clone())
+}
+
+/// Ways `output/sealed.rs` could grow a second door into `OutputFrame`: the
+/// shared ones, a function other than `neutral` and `from_filled` that
+/// returns one, or a `&mut self` method.
+fn sealed_module_violations(code: &str) -> Vec<String> {
+    let mut found = sealed_file_violations(code, "OutputFrame");
+    let constructors = makers(code, "OutputFrame", &["neutral"]);
+    if constructors != ["from_filled"] {
+        found.push(format!(
+            "constructors other than from_filled: {constructors:?}"
+        ));
+    }
+    if code.contains("&mut self") {
+        found.push("&mut self".to_owned());
+    }
+    found
+}
+
+/// Ways `frame/neutral.rs` could let a `NeutralFilled` be made without the
+/// fill: the shared ones, a maker other than `fill`, or the constructor used
+/// outside `fill`, as `NeutralFilled(..)`, `Self(..)` or a value such as
+/// `.map(NeutralFilled)`. The type name followed by `<` is a type, not a use
+/// of the constructor.
+fn neutral_module_violations(code: &str) -> Vec<String> {
+    let mut found = sealed_file_violations(code, "NeutralFilled");
+    let made_by = makers(code, "NeutralFilled", &[]);
+    if made_by != ["fill"] {
+        found.push(format!("makers other than fill: {made_by:?}"));
+    }
+    let functions = functions(code);
+    let by_name = code
+        .match_indices("NeutralFilled")
+        .filter(|(at, name)| !code[at + name.len()..].starts_with('<'));
+    let by_self = code.match_indices("Self(");
+    for (at, _) in by_name.chain(by_self) {
+        let name = holder(&functions, at);
+        if starts_word(code, at) && name != "fill" {
+            found.push(format!("constructor used in {name}"));
+        }
+    }
+    found
+}
+
+/// Functions in `code` that hand out writable access to a filled buffer: a
+/// return type naming `FrameMut` or holding `&mut`. In `frame/neutral.rs`
+/// there must be none; `cover_with` passes its view only to its closure.
+fn writable_view_handouts(code: &str) -> Vec<String> {
+    functions(code)
+        .into_iter()
+        .filter(|f| f.returns.contains("FrameMut") || f.returns.contains("&mut"))
+        .map(|f| f.name)
+        .collect()
+}
+
+fn source(path: &str) -> std::io::Result<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    Ok(without_comment_lines(&std::fs::read_to_string(
+        src.join(path),
+    )?))
+}
+
+#[test]
+fn the_sealed_output_module_has_one_constructor() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in, split headers included.
+    let sample = "pub struct OutputFrame<'a> {}\n\
+                  pub(super) fn from_filled<'a>(f: NeutralFilled<'a>) -> OutputFrame<'a> {}\n\
+                  impl<'a> OutputFrame<'a> {\n    pub fn wrap(out: FrameMut<'a>) -> Self {\n        \
+                  OutputFrame::<'a> { frame: out }\n    }\n    fn poke(&mut self) {}\n}\n\
+                  type Out<'a> = OutputFrame<'a>;\nmacro_rules! make { ($t:ty) => {} }\n\
+                  fn forge() -> Option<OutputFrame<'static>> { unsafe { None } }\n\
+                  impl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n";
+    let found = sealed_module_violations(sample);
+    assert_eq!(found.len(), 6, "{found:?}");
+    let derive = "#[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n";
+    assert_eq!(sealed_module_violations(derive).len(), 1);
+
+    let found = sealed_module_violations(&source("output/sealed.rs")?);
+    assert!(found.is_empty(), "output/sealed.rs: {found:?}");
+    Ok(())
+}
+
+#[test]
+fn the_neutral_module_has_one_maker() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in.
+    let sample = "pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);\n\
+                  pub(super) fn fill(out: FrameMut<'_>) -> NeutralFilled<'_> { NeutralFilled(out) }\n\
+                  impl<'a> NeutralFilled<'a> {\n    fn wrap(f: FrameMut<'a>) -> Self { Self(f) }\n}\n\
+                  fn lift(f: FrameMut<'_>) { let _ = Some(f).map(NeutralFilled); }\n";
+    let found = neutral_module_violations(sample);
+    assert_eq!(
+        found,
+        [
+            "makers other than fill: [\"fill\", \"wrap\"]",
+            "constructor used in lift",
+            "constructor used in wrap",
+        ],
+    );
+
+    let found = neutral_module_violations(&source("frame/neutral.rs")?);
+    assert!(found.is_empty(), "frame/neutral.rs: {found:?}");
+    Ok(())
+}
+
+#[test]
+fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::error::Error>> {
+    let sample = "pub(crate) fn cover_with<E>(&mut self, write: impl FnOnce(FrameMut<'_>) -> Result<(), E>) \
+                  -> Result<(), E> {}\nfn leak(&mut self) -> FrameMut<'_> {}\n\
+                  fn bytes(&mut self) -> Option<&mut [u8]> {}\n";
+    assert_eq!(writable_view_handouts(sample), ["leak", "bytes"]);
+
+    let neutral = source("frame/neutral.rs")?;
+    assert!(
+        neutral.contains("fn cover_with<"),
+        "cover_with is not in frame/neutral.rs"
+    );
+    assert_eq!(writable_view_handouts(&neutral), Vec::<String>::new());
+    Ok(())
+}
+
+/// Lines of `manifest` that enable garim-core's `test-support` outside a
+/// dev-dependency section: in `[features]` or a normal, build or target
+/// dependency table. garim-core's own definition, `test-support = []`, is
+/// not an enablement.
+fn test_support_enablements(manifest: &str) -> Vec<String> {
+    let mut checked = false;
+    let mut found = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            let header = trimmed.trim_matches(|c| c == '[' || c == ']');
+            let dependencies =
+                header.contains("dependencies") && !header.contains("dev-dependencies");
+            checked = dependencies || header == "features";
+        } else if checked
+            && !trimmed.starts_with('#')
+            && trimmed.contains("test-support")
+            && !trimmed.replace(' ', "").starts_with("test-support=[]")
+        {
+            found.push(trimmed.to_owned());
+        }
+    }
+    found
+}
+
+#[test]
+fn test_support_is_not_enabled_by_a_normal_dependency() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in, and leave dev-dependencies alone.
+    let sample = "[dependencies]\ngarim-core = { workspace = true, features = [\"test-support\"] }\n\
+                  [target.'cfg(unix)'.build-dependencies.garim-core]\nfeatures = [\"test-support\"]\n\
+                  [features]\ntest-support = []\ntesting = [\"garim-core/test-support\"]\n\
+                  [dev-dependencies]\ngarim-core = { path = \".\", features = [\"test-support\"] }\n";
+    assert_eq!(test_support_enablements(sample).len(), 3);
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut manifests = vec![root.join("Cargo.toml")];
+    for entry in std::fs::read_dir(root.join("crates"))? {
+        let manifest = entry?.path().join("Cargo.toml");
+        if manifest.exists() {
+            manifests.push(manifest);
+        }
+    }
+    assert!(
+        manifests
+            .iter()
+            .any(|m| m.ends_with("crates/garim-core/Cargo.toml"))
+    );
+    for manifest in manifests {
+        let found = test_support_enablements(&std::fs::read_to_string(&manifest)?);
+        assert!(
+            found.is_empty(),
+            "{} enables test-support: {found:?}",
+            manifest.display()
+        );
+    }
+    Ok(())
+}

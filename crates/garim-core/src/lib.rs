@@ -5,6 +5,30 @@
 //! parameter and never read here, so the policy is testable without sleeping;
 //! an error on the hot path becomes the neutral frame, never the raw frame (ADR-0004).
 
+// Nothing here needs `unsafe` (`rust.md` allows it only in FFI and driver
+// glue), and forbidding it keeps a transmute from forging an `OutputFrame`.
+#![forbid(unsafe_code)]
+
+mod cover;
+mod error;
+mod frame;
+mod geometry;
+mod output;
+mod signal;
+mod track;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
+pub use cover::{CoverMargin, CoverPlan, CoverRegion};
+pub use error::{Recovery, Stage, StageError};
+pub use frame::{
+    CaptureGeneration, Frame, FrameBuffer, FrameError, FrameMut, FrameSize, FrameStamp, PixelFormat,
+};
+pub use geometry::{PixelPoint, PixelRect};
+pub use output::{Cover, CoverInput, Fallback, MAX_PLAN_AGE, OutputFrame, compose};
+pub use signal::{FaceLostSetting, PersonSignal, PolicyOutput, WholeFrameFill};
+pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
+
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
-use thiserror as _;
 use tracing as _;

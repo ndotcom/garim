@@ -50,6 +50,15 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: test-support stays out of normal builds
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          tree="$(cargo tree --locked --target all -e normal,build -i garim-core -f '{p} {f}')"
+          printf '%s\n' "$tree"
+          if grep -q 'test-support' <<<"$tree"; then
+            echo "::error::a normal or build dependency enables garim-core's test-support feature"
+            exit 1
+          fi
 
   test:
     name: nextest (${{ matrix.os }})
