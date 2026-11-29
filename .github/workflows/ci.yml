@@ -103,6 +103,62 @@ jobs:
           GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
       - run: cargo nextest run --locked --workspace --all-features --profile ci
       - run: cargo test --locked --workspace --doc
+      # ADR-0007: Garim builds its one ONNX Runtime environment with telemetry
+      # off, and `ort` cannot read the setting back, so this step records the
+      # two ETW providers ONNX Runtime registers while spike S2's `ort` tests
+      # build that environment and run YuNet. It shows that this build of the
+      # x64 DLL emits no event on its telemetry provider during those tests.
+      # It does not show what other code paths, other builds or the ARM64 DLL
+      # do, or that nothing leaves the machine by any other route. The logging
+      # provider is recorded as a control: a session that captured nothing
+      # there proves nothing about telemetry. The static check first confirms
+      # the DLL registers both providers under the GUIDs traced here.
+      - name: ONNX Runtime emits no telemetry event (ETW)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $providers = @(
+            @{ Session = 'garim-ort-telemetry'; Guid = '3a26b1ff-7484-7484-7484-15261f42614d'; Name = 'Microsoft.ML.ONNXRuntime' },
+            @{ Session = 'garim-ort-logging'; Guid = '929dd115-1ecb-4cb5-b060-ebd4983c421d'; Name = 'ONNXRuntimeTraceLoggingProvider' }
+          )
+          # Static control. TraceLogging stores a provider as its GUID in
+          # Windows' mixed-endian layout, a 16-bit size, then the name and a
+          # NUL (the GUID starts 18 bytes before the name in the 1.31.0 DLLs).
+          # Latin-1 maps every byte to one char, so a regex can search bytes.
+          $latin1 = [Text.Encoding]::GetEncoding(28591)
+          $dll = $latin1.GetString([IO.File]::ReadAllBytes($env:GARIM_ONNXRUNTIME_TEST_LIBRARY))
+          foreach ($p in $providers) {
+            $guid = $latin1.GetString(([guid]$p.Guid).ToByteArray())
+            $pattern = [regex]::Escape($guid) + '[\s\S]{0,2}' + [regex]::Escape($p.Name) + '\x00'
+            if (-not [regex]::IsMatch($dll, $pattern)) {
+              throw "the DLL does not register $($p.Name) as {$($p.Guid)}"
+            }
+          }
+          foreach ($p in $providers) {
+            logman start $p.Session -p "{$($p.Guid)}" 0xffffffffffffffff 0xff -o "$env:RUNNER_TEMP\$($p.Session).etl" -ets
+            if ($LASTEXITCODE -ne 0) { throw "logman start $($p.Session) failed: $LASTEXITCODE" }
+          }
+          try {
+            cargo nextest run --locked -p garim-vision --all-features --profile ci -E 'binary(spike_inference) & test(ort_runs)'
+            if ($LASTEXITCODE -ne 0) { throw "the ort tests failed: $LASTEXITCODE" }
+          } finally {
+            foreach ($p in $providers) {
+              logman stop $p.Session -ets
+              if ($LASTEXITCODE -ne 0) { Write-Warning "logman stop $($p.Session) failed: $LASTEXITCODE" }
+            }
+          }
+          $counts = @{}
+          foreach ($p in $providers) {
+            $csv = "$env:RUNNER_TEMP\$($p.Session).csv"
+            tracerpt "$env:RUNNER_TEMP\$($p.Session).etl" -o $csv -of CSV -y
+            if ($LASTEXITCODE -ne 0) { throw "tracerpt $($p.Session) failed: $LASTEXITCODE" }
+            $rows = @(Select-String -Path $csv -SimpleMatch -Pattern $p.Guid, $p.Name)
+            $counts[$p.Session] = $rows.Count
+            Write-Output "$($p.Session): $($rows.Count) event rows for $($p.Name) {$($p.Guid)}"
+          }
+          if ($counts['garim-ort-telemetry'] -gt 0) { throw 'ONNX Runtime emitted telemetry events' }
+          if ($counts['garim-ort-logging'] -eq 0) { throw 'the logging control captured no event, so the trace proves nothing' }
 
   deny:
     name: cargo-deny

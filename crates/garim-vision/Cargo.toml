@@ -15,3 +15,6 @@ ort.workspace = true
 tract-onnx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true

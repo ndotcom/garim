@@ -1840,6 +1840,7 @@ dependencies = [
 name = "garim-vision"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "garim-core",
  "ort",
  "thiserror 2.0.21",
