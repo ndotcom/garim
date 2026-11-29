@@ -102,7 +102,7 @@ language rules in `rust.md` / `swift-cmio.md` / `windows-dshow.md`.
 - User-visible strings go through `fluent` (`i18n/<locale>/*.ftl`, `en` is
   the source and fallback); no literal UI text in code, no string
   concatenation. The UI follows the system language and falls back to
-  English (see `docs/ui-spec.md` section 6).
+  English (see `docs/ui-spec.md` section 8).
 
 ## Self-review checklist
 
