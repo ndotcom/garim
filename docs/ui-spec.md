@@ -113,7 +113,8 @@ The window in each state (the controls stay usable in all of them):
 | Setup needed (camera permission) | yellow, "설정 필요" | panel: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기 |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
-| Face not found (solid setting) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
+| Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
+| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the chosen image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 
 Messages about the picture go in the strip on the preview, never in a
@@ -241,7 +242,8 @@ Garim. Quit is refused while an app is connected, with the reason.
 
 | Setting | Values |
 | --- | --- |
-| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 단색으로 / 그대로 보여주기; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." |
+| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." |
+| ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
 | 언어 | 시스템 언어 따르기 (default) / each shipped language by its own name |
@@ -259,6 +261,19 @@ A brief face loss always holds the mask; the grace period is not a setting.
 The face-not-found setting applies while a person is in the picture
 (`FaceNotFound`, ADR-0004); with nobody in the picture the scene passes
 through as before.
+
+The image choice under 화면 전체를 가리기 exists because a plain solid
+frame reads as a fault. Comparable tools show the demand: OBS's virtual
+camera has one fixed placeholder, its forum has repeated requests to
+replace it
+([thread](https://obsproject.com/forum/threads/is-it-possible-to-change-the-obs-virtual-camera-offline-image.131163/)),
+and a community plugin adds a picker for it
+([obs-placeholder](https://github.com/pedanticdan/obs-placeholder)); Zoom
+shows the profile picture when video is off and users ask for a custom
+image there too
+([community](https://community.zoom.com/meetings-2/image-when-camera-off-47336)).
+The image is a whole-frame substitute like the solid frame: no pixel of the
+camera picture is sent.
 
 ### 7.1 About (가림 정보)
 
@@ -316,7 +331,7 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 | Start-up, device change, error | Neutral frame, no text |
 | Face found | Scene with the cover on every face |
 | Brief loss | Cover held and enlarged |
-| Person present, face not found | Whole picture strongly blurred (default), solid frame, or as is |
+| Person present, face not found | Whole picture strongly blurred (default); a solid frame or the chosen image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running | Icon and "가림이 실행 중이 아니에요" |
 
