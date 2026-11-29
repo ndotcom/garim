@@ -9,8 +9,10 @@ paths:
 # Windows: DirectShow source filter (C++)
 
 - Deliver both x86 and x64 DLLs; consumers load the DLL matching their own
-  bitness. Registration (`regsvr32`, HKLM COM keys) is done by the installer
-  with admin rights, never by the agent.
+  bitness. In the product, registration (`regsvr32`, HKLM COM keys) is done
+  by the installer with admin rights. During development the agent may
+  register and unregister the filter on the development machine or guest to
+  test it, and unregisters what it registered when the test ends.
 - Frames cross from the Rust host to the filter through a shared-memory ring
   with a header (format, stride, frame counter, timestamp) plus a named
   event; the filter's `Run/Pause/Stop` state is reported back to the host via

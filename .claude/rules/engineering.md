@@ -124,6 +124,25 @@ guess, or by picking the first thing that works.
 - When a fix is "try this", stop and find the cause; a guess that passes is
   not a fix.
 
+## Checks on a real camera
+
+- By default an agent judges output on synthetic input: generated
+  sequences, or a synthetic clip fed in as the camera.
+- When synthetic input cannot show the thing (real light, real motion, how
+  a meeting app draws the picture), an agent may look at real camera
+  output, under all of these:
+  - the developer at the machine has agreed in that session, knowing that a
+    screenshot the agent reads is sent to the model provider;
+  - only that developer is in the picture, with nobody else and nothing
+    private in view;
+  - the covered output is used; the raw frame only when the question is
+    about the raw frame;
+  - the capture lives in a scratch directory outside the repository and is
+    deleted when the check ends. It never goes into the repository,
+    fixtures, snapshots, logs, an issue or a pull request.
+- This is about development only. The product still never stores or sends
+  a frame (`privacy-invariants.md`).
+
 ## Documentation and comments
 
 - Module-level doc comment states the module's job and invariants.

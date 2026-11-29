@@ -18,5 +18,5 @@ printf '%s' "$CMD" | grep -Eq '(^|[;&|[:space:]])git[[:space:]]+(reset[[:space:]
 printf '%s' "$CMD" | grep -Eq '(^|[;&|[:space:]])(git[[:space:]]+commit|git[[:space:]]+push)[^|;&]*--no-verify' && deny "--no-verify skips the project hooks"
 printf '%s' "$CMD" | grep -Eq '(^|[;&|[:space:]])cargo[[:space:]]+clean([[:space:]]|$)' && deny "cargo clean forces a full rebuild; delete a specific target dir instead"
 printf '%s' "$CMD" | grep -Eq 'curl[^|]*\|[[:space:]]*(ba)?sh|wget[^|]*\|[[:space:]]*(ba)?sh' && deny "piping a download into a shell"
-printf '%s' "$CMD" | grep -Eq '(^|[;&|[:space:]])(regsvr32|modprobe|rmmod|launchctl[[:space:]]+(un)?load)([[:space:]]|$)' && deny "driver registration must be done by the user"
+printf '%s' "$CMD" | grep -Eq '(^|[;&|[:space:]])launchctl[[:space:]]+(un)?load([[:space:]]|$)' && deny "launchd changes must be done by the user"
 exit 0
