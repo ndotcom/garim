@@ -119,8 +119,9 @@ fn output<'a>(outputs: &'a Outputs, name: &str) -> &'a (String, Vec<usize>, Vec<
         .unwrap_or_else(|| panic!("no output named {name}"))
 }
 
-/// The twelve names with their shapes, finite values, and not a constant
-/// picture everywhere (a model that ignores its input would pass the rest).
+/// The twelve names with their shapes, finite values, and more than one
+/// distinct value in each (an output that ignores its input would pass the
+/// rest).
 fn assert_yunet_outputs(outputs: &Outputs) {
     let mut names: Vec<&str> = outputs.iter().map(|(name, _, _)| name.as_str()).collect();
     names.sort_unstable();
@@ -131,11 +132,8 @@ fn assert_yunet_outputs(outputs: &Outputs) {
         let (_, found, values) = output(outputs, name);
         assert_eq!(found, &shape, "shape of {name}");
         assert!(values.iter().all(|v| v.is_finite()), "{name} is not finite");
+        assert!(values.iter().any(|&v| v != values[0]), "{name} is constant");
     }
-    let varies = outputs
-        .iter()
-        .any(|(_, _, values)| values.iter().any(|&v| v != values[0]));
-    assert!(varies, "every output is constant");
 }
 
 /// `tract`'s result against `ort`'s, which is the reference: tract's
@@ -195,4 +193,23 @@ fn a_later_call_returns_the_same_runtime() {
     let missing = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-onnxruntime-library");
     let later = onnx_runtime(&missing).unwrap();
     assert!(std::ptr::eq(first, later));
+}
+
+#[test]
+fn concurrent_first_calls_share_one_runtime() {
+    let library = library_path();
+    let addresses: Vec<usize> = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    onnx_runtime(&library).map(|runtime| std::ptr::from_ref(runtime) as usize)
+                })
+            })
+            .collect();
+        calls
+            .into_iter()
+            .map(|call| call.join().unwrap().unwrap())
+            .collect()
+    });
+    assert!(addresses.iter().all(|&address| address == addresses[0]));
 }

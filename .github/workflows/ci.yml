@@ -112,7 +112,10 @@ jobs:
       # do, or that nothing leaves the machine by any other route. The logging
       # provider is recorded as a control: a session that captured nothing
       # there proves nothing about telemetry. The static check first confirms
-      # the DLL registers both providers under the GUIDs traced here.
+      # the DLL registers both providers under the GUIDs traced here. Nothing
+      # here shows the telemetry provider would emit with telemetry on: there
+      # is no positive control, because a second path that initialises ONNX
+      # Runtime is forbidden (ADR-0007).
       - name: ONNX Runtime emits no telemetry event (ETW)
         if: matrix.os == 'windows-latest'
         shell: pwsh
@@ -143,17 +146,34 @@ jobs:
             cargo nextest run --locked -p garim-vision --all-features --profile ci -E 'binary(spike_inference) & test(ort_runs)'
             if ($LASTEXITCODE -ne 0) { throw "the ort tests failed: $LASTEXITCODE" }
           } finally {
+            # Every stop is tried; a session that did not stop may not have
+            # flushed its events, which would read as a pass, so it fails below.
+            $notStopped = @()
             foreach ($p in $providers) {
               logman stop $p.Session -ets
-              if ($LASTEXITCODE -ne 0) { Write-Warning "logman stop $($p.Session) failed: $LASTEXITCODE" }
+              if ($LASTEXITCODE -ne 0) {
+                Write-Warning "logman stop $($p.Session) failed: $LASTEXITCODE"
+                $notStopped += $p.Session
+              }
             }
           }
+          if ($notStopped.Count -gt 0) { throw "trace sessions that did not stop: $($notStopped -join ', ')" }
           $counts = @{}
           foreach ($p in $providers) {
+            $etl = "$env:RUNNER_TEMP\$($p.Session).etl"
             $csv = "$env:RUNNER_TEMP\$($p.Session).csv"
-            tracerpt "$env:RUNNER_TEMP\$($p.Session).etl" -o $csv -of CSV -y
+            tracerpt $etl -o $csv -of CSV -y
             if ($LASTEXITCODE -ne 0) { throw "tracerpt $($p.Session) failed: $LASTEXITCODE" }
-            $rows = @(Select-String -Path $csv -SimpleMatch -Pattern $p.Guid, $p.Name)
+            # The lines hold event headers and ONNX Runtime's log text from a
+            # synthetic run; this job has no camera and no frame data.
+            $lines = @(Get-Content -Path $csv)
+            Write-Output "$($p.Session): $etl is $((Get-Item $etl).Length) bytes; $csv has $($lines.Count) lines; first 5:"
+            $lines | Select-Object -First 5 | ForEach-Object { Write-Output "  $_" }
+            # Every data row counts, under whatever event name tracerpt gives
+            # it, except the header line and the trace's own EventTrace rows.
+            $rows = @($lines | Select-Object -Skip 1 | Where-Object {
+              $_.Trim() -ne '' -and $_.Split(',')[0].Trim().Trim('"') -ne 'EventTrace'
+            })
             $counts[$p.Session] = $rows.Count
             Write-Output "$($p.Session): $($rows.Count) event rows for $($p.Name) {$($p.Guid)}"
           }

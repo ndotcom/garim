@@ -4,7 +4,9 @@
 //! This is the only place that may call `ort::init_from` (`clippy.toml`
 //! disallows it elsewhere; ADR-0007). The library is loaded from an absolute
 //! path only: `ort`'s default loader panics when the library is missing and
-//! searches by bare file name.
+//! searches by bare file name. `ort::sys` exposes the raw C API, which
+//! `clippy.toml` does not ban; reaching it needs `unsafe`, which the rules
+//! confine to FFI and driver glue.
 //!
 //! Precedent for the caching rules: `ort` 2.0.0-rc.15 allows one environment
 //! per process (`src/environment.rs`, `EnvironmentBuilder::build` returns an
