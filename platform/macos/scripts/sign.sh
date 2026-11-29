@@ -127,7 +127,8 @@ entitlements "$root/ContainerApp/ContainerApp.entitlements" "$app_id" "$tmp/app.
 # --- Sign, inside-out, no --deep ----------------------------------------------
 
 sign() {
-    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" "$1" 2>&1 | redact
+    codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" "$1" 2>&1 | redact ||
+        fail "codesign of $1 failed"
 }
 
 sign "$extension" "$tmp/extension.entitlements"
@@ -140,7 +141,8 @@ sign "$app" "$tmp/app.entitlements"
 # entitlements.
 verify() {
     local info
-    codesign --verify --strict --deep --verbose=2 "$1" 2>&1 | redact
+    codesign --verify --strict --deep --verbose=2 "$1" 2>&1 | redact ||
+        fail "codesign --verify of $1 failed"
     info=$(codesign -d --verbose=4 "$1" 2>&1) || fail "$1: cannot read the signature"
     redact <<<"$info"
     grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" || fail "$1: no hardened runtime"

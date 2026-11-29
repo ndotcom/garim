@@ -59,6 +59,6 @@ if [[ $status != Accepted ]]; then
     fail "notarisation was not accepted (status: ${status:-none})"
 fi
 
-xcrun stapler staple "$app" 2>&1 | redact
-xcrun stapler validate "$app" 2>&1 | redact
-spctl -a -vv -t exec "$app" 2>&1 | redact
+xcrun stapler staple "$app" 2>&1 | redact || fail "stapler staple failed"
+xcrun stapler validate "$app" 2>&1 | redact || fail "stapler validate failed"
+spctl -a -vv -t exec "$app" 2>&1 | redact || fail "spctl assessment failed"
