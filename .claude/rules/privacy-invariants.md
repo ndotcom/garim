@@ -11,8 +11,8 @@ that weakens one needs an ADR and explicit user approval.
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
 - `FaceNotFound`: a person is still segmented after the grace period. The
-  output follows the user's setting: strong blur of the head area (default;
-  whole frame when segmentation is unusable), solid frame, or show as is.
+  output follows the user's setting: strong blur of the whole frame
+  (default), solid frame, or show as is.
   "Show as is" is the only setting under which a bare face is sent, and the
   status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the

@@ -55,9 +55,8 @@ Behaviour by situation:
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame |
 
-"Strong blur" blurs the head area taken from the person segmentation with a
-generous margin; when the segmentation is not usable either, it blurs the
-whole frame.
+"Strong blur" blurs the whole frame strongly, so no part of the picture is
+recognisable in detail while the call still looks alive.
 
 Removed from the design: the manual whole-frame cover and its hotkey, the
 "Whole picture hidden" tray state, the danger-level exposure alarm (replaced

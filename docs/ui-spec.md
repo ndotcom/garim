@@ -210,7 +210,7 @@ Quit shows "종료하면 회의 앱에는 '가림이 실행 중이 아닙니다'
 | Start-up, device change, error | Neutral frame, no text (drawn by the driver until the host is ready) |
 | Face found | Scene with the cover on every face |
 | Brief loss | Cover held and enlarged |
-| Person present, face not found | Head area strongly blurred (default), solid frame, or the picture as is |
+| Person present, face not found | Whole picture strongly blurred (default), solid frame, or the picture as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running (~3 s without the host) | Icon and one line, "가림이 실행 중이 아닙니다" |
 
