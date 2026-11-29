@@ -28,7 +28,8 @@ behaviour are in section 10 and need ADRs.
 1. **Main window**: state line, preview, three controls.
 2. **Tray icon and native menu**.
 3. **Notice card**: a meeting app is using the normal camera.
-4. **Settings**: one screen.
+4. **Settings**: one screen, with **About** (the maker's note) behind
+   its last row.
 5. **Help**: bundled pages, opened from the main window or the tray menu.
 
 There is no wizard, no popover, no separate dialogs, no apps list and no
@@ -173,7 +174,7 @@ Garim. Quit is refused while an app is connected, with the reason.
 | 로그인할 때 자동으로 시작 | on |
 | 새 버전 자동 확인 | off |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
-| 라이선스와 정보 | version · licences · diagnostics |
+| 가림 정보 | version; opens About (7.1) |
 
 Settings is a list in the same window: one row per setting, grouped in
 blocks; rows end in a radio mark, a switch, or the current value and a
@@ -184,6 +185,38 @@ A brief face loss always holds the mask; the grace period is not a setting.
 The face-not-found setting applies while a person is in the picture
 (`FaceNotFound`, ADR-0004); with nobody in the picture the scene passes
 through as before.
+
+### 7.1 About (가림 정보)
+
+Opened from the last row of Settings, in the same window. Top to bottom:
+
+1. **가림을 만든 이야기**, the maker's note, in the first person:
+
+   > 소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데,
+   > 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.
+   >
+   > 그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는
+   > 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.
+   >
+   > 같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게
+   > 했어요. 편하게 써 주세요.
+
+   English source text: "I met someone on a blind date. She sits through
+   seven hours of online classes a day, and wearing a mask the whole time
+   was giving her skin trouble. It stayed with me. I thought: what if she
+   did not have to wear one, as long as the screen showed one? So I made
+   Garim. Others must have the same trouble, so it is free for anyone.
+   I hope it helps."
+2. **만든이**: 윤성훈. "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요.
+   개발 문의는 언제든 환영해요." Two rows: 홈페이지 (`www.netwalk.me`) and
+   이메일 (`sh@netwalk.me`).
+3. 버전 · 오픈소스 라이선스 · 문제 진단.
+
+- The note is the maker's own words: translators keep its plain,
+  spoken tone and do not embellish it.
+- The homepage and e-mail rows hand the address to the system browser or
+  mail client. Garim itself opens no connection (invariant 3).
+- The note is shown only here: not in first run, not in the main window.
 
 ## 8. Language and accessibility
 
