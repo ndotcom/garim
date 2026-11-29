@@ -147,8 +147,9 @@ version is not taken.
 - The product sets both as the first action of `main`, before any thread
   exists (PhotoSort does this). That code belongs to the phase 2 task that
   first calls `onnx_runtime` from `garim-app`; it needs one `unsafe` call to
-  `std::env::set_var`, which `rust.md` allows only in FFI and driver glue,
-  so that task asks the maintainer first. It also carries a test that runs
+  `std::env::set_var`, which `rust.md` allows as its one exception outside
+  FFI and driver glue (approved by the maintainer on 2026-11-30). It also
+  carries a test that runs
   the built program with an emptied environment and shows the switches are
   set by the program itself, and that nothing calls `ort::api()` before
   `onnx_runtime`: `ort` would then load the library from `ORT_DYLIB_PATH`

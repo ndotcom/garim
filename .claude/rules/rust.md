@@ -18,7 +18,11 @@ paths:
 - Concurrency: one capture thread, one inference thread, one output thread,
   connected by bounded channels; drop frames rather than queue them.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, platform crates) with a
-  `// SAFETY:` comment naming the invariant.
+  `// SAFETY:` comment naming the invariant. One exception, approved by the
+  maintainer on 2026-11-30: `garim-app`'s `main` may call
+  `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
+  `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
+  (ADR-0007).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.

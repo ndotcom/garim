@@ -231,8 +231,8 @@ cover, preview in the app window.
 - The task that first calls `onnx_runtime` from `garim-app` sets
   `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` as the first action
   of `main` and carries the test ADR-0007 asks for (the built program run
-  with an emptied environment). It asks the maintainer first: the call
-  needs `unsafe`, which `rust.md` allows only in FFI and driver glue.
+  with an emptied environment). The call needs `unsafe`; `rust.md` allows
+  it there as its one exception (approved 2026-11-30).
 - Core dumps and error reports are switched off at start-up on each
   system, with precedent and a test (ADR-0008).
 - The synthetic sequences (hand over face, profile, leaving, two people,

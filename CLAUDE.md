@@ -109,7 +109,8 @@ Platform drivers are built separately and only on their OS:
   before and after. Target: 720p30 on a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment.
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (one
+  exception in `main`, see `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.
