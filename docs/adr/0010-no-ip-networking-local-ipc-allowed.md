@@ -1,0 +1,181 @@
+---
+status: "accepted"
+date: 2026-11-30
+decision-makers: [project owner]
+consulted: [privacy review of task 0.4, privacy-invariants.md, ADR-0002, ADR-0007]
+informed: [contributors]
+---
+
+# "No network" means no IP networking; local IPC is allowed in named forms
+
+## Context and Problem Statement
+
+Invariant 3 says "only the updater crate may open sockets". Read literally
+it forbids things Garim cannot do without: on Linux the window, its
+accessibility bridge (`eframe`'s `accesskit` feature, through
+`accesskit_unix` and `zbus`), the tray and a PipeWire client all use
+Unix-domain sockets. The privacy review of task 0.4 raised this before any
+of that code runs. It also found that `zbus` always compiles a TCP
+transport and uses it, resolving a host name, when the bus address it is
+given is a `tcp:` address.
+
+## Decision Drivers
+
+- The promise users are given: no frame leaves the machine except the
+  covered picture the user sends to a meeting.
+- A rule a reviewer can apply without interpretation.
+- Screen-reader support is not traded away (ui-spec 8).
+
+## Considered Options
+
+1. Keep the wording: no sockets of any kind outside the updater.
+2. Say what is meant: no IP networking outside the updater; local IPC is
+   allowed in named forms, each with a limit on what it carries.
+3. Option 2, and refuse a desktop bus that is not local.
+4. Drop the accessibility bridge on Linux to remove `zbus`.
+
+## Decision Outcome
+
+Chosen option: 3.
+
+**IP networking** (`AF_INET`, `AF_INET6`: TCP, UDP, DNS, HTTP, TLS) is
+opened only by `garim-app`'s updater module, off until the user enables
+it. This is the old rule, unchanged in effect.
+
+**Local IPC is allowed in these forms, and no other:**
+
+| Form | Carries | Never carries |
+| --- | --- | --- |
+| Display server (Wayland, X11, the macOS and Windows window servers, with their accessibility interfaces), and the clipboard for text | the window: UI, its accessibility tree, and the preview of the `OutputFrame` | an input frame, a crop, a mask, landmarks |
+| Desktop session bus (tray, accessibility, file chooser) | UI state, the app's own artwork, settings requests, paths the user chose | a pixel from the camera or from a user's image |
+| Operating-system services (the system bus: polkit, logind; XPC, launchd and LaunchServices; COM and an elevated installer) and Garim's own helper or second instance | requests and their results | any pixel |
+| The operating system's camera service (AVFoundation, Media Foundation, V4L2, the PipeWire camera portal) | frames coming in, device control going out | any frame going out |
+| The virtual camera (the transports the transport ADRs choose) | the `OutputFrame` and control signals | an input frame |
+
+Handing a web or mail address to the system's browser or mail client is a
+request to an operating-system service; Garim opens no connection.
+
+Forbidden by name, because they would carry pixels over the session bus:
+the screencast portal, images on the clipboard, dragging the preview out,
+camera or user images in notifications, and any D-Bus service of Garim's
+own that returns pixels.
+
+On Linux the virtual camera is a device or node that other local
+applications read; that is its purpose, and it holds only the
+`OutputFrame`. Who may write to a transport is set by its ADR.
+
+**A display or bus that is not a local Unix socket is not used, so the
+first sentence stays true.** On Linux, before any toolkit or thread
+starts, Garim settles the addresses it will let its libraries see:
+
+- **X11**, whenever `DISPLAY` is set (the toolkit can fall back to X11
+  from Wayland): it must name a local display, `:N` or `unix:N` with an optional
+  screen (`.S`), and the socket `/tmp/.X11-unix/XN` must exist. Garim
+  then passes on the `unix:N` form, because some X libraries try TCP on localhost when given
+  `:N` and no socket. Any other value is withheld from the toolkit; with
+  no Wayland display either, Garim exits with a message.
+- **Buses**: every `;`-separated entry of `DBUS_SESSION_BUS_ADDRESS`,
+  `DBUS_SYSTEM_BUS_ADDRESS` and `DBUS_STARTER_ADDRESS` must begin with
+  `unix:`. An unset session
+  address is replaced by `unix:path=$XDG_RUNTIME_DIR/bus` when that
+  socket exists. Otherwise Garim uses no bus (no tray, no portal client,
+  no accessibility bridge), shows its window and says why.
+- **Accessibility**: Garim asks `org.a11y.Bus` for its address itself.
+  Only a `unix:` answer is passed on, as `AT_SPI_BUS_ADDRESS`, to
+  `accesskit` and to GTK; otherwise, and when the service does not answer, both bridges are
+  switched off explicitly: leaving the variable unset would make each
+  library look the address up by itself.
+
+How the corrected values reach the libraries without `unsafe` (changing
+the process environment is unsafe in edition 2024; starting the real
+process with a corrected environment is one way) is track A4's design,
+with precedent and a test for every case above.
+
+Known consequence: where the only display is remote (WSL2 without WSLg,
+`ssh -X`), Garim does not start.
+
+**Out of scope, and said so:** a remote-desktop session, and a local
+socket that something else forwards or bind-mounts (containers such as
+toolbox and distrobox, WSLg); Garim cannot see either. The window shows
+the preview, the settings, the user's chosen images and which application
+reads the camera, so where a local display is shown onward is the user's
+concern.
+
+Accepting this ADR amends invariant 3 in `CLAUDE.md`; the "No network, no
+persistence" section and checklist item 2 of `privacy-invariants.md`;
+item 3 of `.claude/agents/privacy-reviewer.md` (Unix sockets are not IP
+networking); ui-spec 7.1 ("opens no connection" stays true, and now cites
+this ADR); ADR-0007's driver "only the updater opens sockets"; and item 3
+of "Waiting for the maintainer" in roadmap section 9. `clippy.toml` is
+unchanged.
+
+### Consequences
+
+- Good, because the rule matches what the drivers and every desktop
+  application need, and still forbids any byte leaving the machine
+  outside the updater.
+- Bad, because "local" is kept by review and one start-up check, not by a
+  type: clippy does not lint dependencies, and `zbus` has no feature that
+  removes its TCP transport.
+- Bad, because the accessibility tree (window and menu text) is readable
+  by the session's assistive technology, as for any accessible program.
+- License consequence: none.
+
+### Confirmation
+
+Phase 3 runs a smoke session of the whole app with IP sockets watched,
+and fails on any: on the Linux guest under
+`strace -f -e trace=socket` (`AF_INET`, `AF_INET6`); on macOS with
+`nettop` or `lsof -i` for Garim's processes; on the Windows guest with an
+outbound firewall rule that blocks and logs them. This shows that the
+paths the session exercised open no IP socket; it does not see a name
+resolved by another process, or a path the session did not take, so
+`privacy-reviewer` still checks each new IPC against the table. Tests in
+track A4: a bus address list with a `tcp:` entry, one with `unixexec:`,
+the unset case, `DISPLAY` with a host part, `DISPLAY=:0` with no socket,
+`DISPLAY=:0.0`, a remote `DISPLAY` beside a Wayland display, an
+accessibility bus that answers `tcp:`, and one that does not answer. The camera extension's sandbox carries no network
+entitlement (spike S1).
+
+## Pros and Cons of the Options
+
+- **Keep the wording**: one sentence. Bad: it forbids the window, the
+  tray, accessibility and PipeWire, so it would be ignored.
+- **Say what is meant**: KeePassXC separates "code that reaches out to
+  external networks" from its D-Bus and Unix-socket features; Flatpak
+  lists "No access to the network" beside "Limited access to the session
+  D-Bus instance"; systemd's own D-Bus services run with
+  `RestrictAddressFamilies=AF_UNIX` and `IPAddressDeny=any`. Bad alone: a
+  `tcp:` bus address would still be honoured.
+- **Use only a local bus and display**: the D-Bus specification says TCP
+  "should normally only be used across the local loopback interface" and
+  calls other use "strongly deprecated". Flatpak shares the session and
+  system bus with an application only when
+  `extract_unix_path_from_dbus_address` finds a Unix path in the address,
+  and tells a local X11 display from a remote one by the same parse used
+  here (`display == colon` or a `unix:` prefix means the socket
+  `/tmp/.X11-unix/XN`). They differ from Garim on the remote case:
+  Flatpak carries the remote host's authority entry along and lets a
+  remote display work when the application has network access. Not using
+  a remote display at all is Garim's addition, with no precedent found
+  (read: Flatpak's `flatpak-run-x11.c`; zbus's issues for "tcp").
+- **Drop accessibility on Linux**: removes `zbus`. Bad: no screen reader,
+  and D-Bus stays through the tray and GTK.
+
+## More Information
+
+- KeePassXC: <https://github.com/keepassxreboot/keepassxc/blob/98c810334da539d3cc4671d8c7db8da5d5321459/CMakeLists.txt>.
+- Flatpak: <https://github.com/flatpak/flatpak-docs/blob/1017976c15fe847c48603de9301d873aeb77b197/docs/sandbox-permissions.rst>.
+- systemd: <https://github.com/systemd/systemd/blob/d019650788d3d31d175ba1b6d79c69631919d780/units/systemd-hostnamed.service.in>.
+- Flatpak's bus sharing: <https://github.com/flatpak/flatpak/blob/ee9f87b05638/common/flatpak-run-dbus.c#L193>
+  and lines 245 to 252, 336; its X11 parse:
+  <https://github.com/flatpak/flatpak/blob/ee9f87b05638/common/flatpak-run-x11.c#L183-L196>.
+- D-Bus specification: <https://dbus.freedesktop.org/doc/dbus-specification.html>.
+- `zbus` 5.19.0: `src/address/transport/mod.rs` (TCP not behind a
+  feature), `src/address/mod.rs` (it does not split on `;`; GDBus and
+  libdbus do, which is why every entry is checked).
+- `x11rb-protocol` 0.13.2 `src/parse_display/connect_instruction.rs`: an
+  empty host adds a TCP attempt on localhost after the socket.
+- Not verified: that GTK and libayatana-appindicator use only the session
+  bus; whether libxcb has the same localhost fallback.
+- Relates to ADR-0002, ADR-0007, ADR-0008. Amends invariant 3.

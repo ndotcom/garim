@@ -39,8 +39,10 @@ that weakens one needs an ADR and explicit user approval.
 - Landmarks live only in per-frame buffers; they are not serialized.
 
 ## No network, no persistence
-- Only `garim-app`'s updater module may use sockets, HTTP clients or DNS,
-  gated behind a user-visible opt-in. `clippy.toml` disallows the std net
+- Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
+  HTTP clients), gated behind a user-visible opt-in. Local IPC is allowed
+  only in the forms ADR-0010 names, each with what it may carry; a display
+  or bus that is not a local Unix socket is not used. `clippy.toml` disallows the std net
   types elsewhere; do not widen that list.
 - ONNX Runtime's own telemetry is switched off where its one environment
   is built, and only that function may initialise it (ADR-0007).
@@ -52,7 +54,8 @@ that weakens one needs an ADR and explicit user approval.
 ## Review checklist (used by the privacy-reviewer subagent)
 1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
    `FaceNotFound` with the setting "show as is")? Name the state transition.
-2. Does any new dependency open sockets or files outside the config dir?
+2. Does any new dependency open an IP socket, use local IPC outside the
+   forms ADR-0010 names, or open files outside the config dir?
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
 5. Is ONNX Runtime still initialised in one place, with telemetry off?
