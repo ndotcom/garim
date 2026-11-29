@@ -282,9 +282,9 @@ fn joined_headers(code: &str) -> Vec<String> {
     joined
 }
 
-/// Derives and impls in `code` that would let an `OutputFrame` be copied,
-/// defaulted or converted into.
-fn forbidden_output_frame_traits(code: &str) -> Vec<String> {
+/// Derives and impls in `code` that would let a `ty` be copied, defaulted or
+/// converted into.
+fn forbidden_traits(code: &str, ty: &str) -> Vec<String> {
     let lines = joined_headers(code);
     let copying = |line: &str| {
         ["Clone", "Copy", "Default"]
@@ -294,7 +294,7 @@ fn forbidden_output_frame_traits(code: &str) -> Vec<String> {
     let mut found = Vec::new();
     if let Some(declared) = lines
         .iter()
-        .position(|l| l.contains("pub struct OutputFrame"))
+        .position(|l| l.contains(&format!("struct {ty}")))
     {
         let attributes = lines[..declared]
             .iter()
@@ -306,35 +306,23 @@ fn forbidden_output_frame_traits(code: &str) -> Vec<String> {
                 .cloned(),
         );
     } else {
-        found.push("no `pub struct OutputFrame`".to_owned());
+        found.push(format!("no `struct {ty}`"));
     }
     let forbidden_impl = |l: &&String| {
         l.starts_with("impl")
-            && l.contains("for OutputFrame")
+            && l.contains(&format!("for {ty}"))
             && (l.contains("From<") || copying(l))
     };
     found.extend(lines.iter().filter(forbidden_impl).cloned());
     found
 }
 
-/// Ways `output/sealed.rs` could grow a second door into `OutputFrame`: a
-/// function other than `neutral` and `from_filled` that returns one, a
-/// `&mut self` method, a macro, a type alias, `unsafe`, or a derive or impl
-/// that copies, defaults or converts.
-fn sealed_module_violations(code: &str) -> Vec<String> {
-    let mut found = forbidden_output_frame_traits(code);
-    let constructors: Vec<String> = functions(code)
-        .into_iter()
-        .filter(|f| f.returns.contains("OutputFrame") || f.returns.contains("Self"))
-        .map(|f| f.name)
-        .filter(|name| name != "neutral")
-        .collect();
-    if constructors != ["from_filled"] {
-        found.push(format!(
-            "constructors other than from_filled: {constructors:?}"
-        ));
-    }
-    for needle in ["&mut self", "macro_rules!", "unsafe"] {
+/// Ways a file holding a sealed `ty` could grow a second door into it: a
+/// derive or impl that copies, defaults or converts, a macro, a type alias or
+/// `unsafe`.
+fn sealed_file_violations(code: &str, ty: &str) -> Vec<String> {
+    let mut found = forbidden_traits(code, ty);
+    for needle in ["macro_rules!", "unsafe"] {
         if code.contains(needle) {
             found.push(needle.to_owned());
         }
@@ -348,20 +336,83 @@ fn sealed_module_violations(code: &str) -> Vec<String> {
     found
 }
 
-/// Where `code` (frame.rs) builds a `NeutralFilled`, named by the function
-/// holding each construction.
-fn neutral_filled_constructions(code: &str) -> Vec<String> {
-    let functions = functions(code);
-    code.match_indices("NeutralFilled(")
-        .filter(|(at, _)| starts_word(code, *at))
-        .map(|(at, _)| {
-            functions
-                .iter()
-                .filter(|f| f.body.contains(&at))
-                .max_by_key(|f| f.body.start)
-                .map_or("no function".to_owned(), |f| f.name.clone())
-        })
+/// Names of the functions in `code` that return a `ty` (or `Self`), less
+/// those in `exempt`.
+fn makers(code: &str, ty: &str, exempt: &[&str]) -> Vec<String> {
+    functions(code)
+        .into_iter()
+        .filter(|f| f.returns.contains(ty) || f.returns.contains("Self"))
+        .map(|f| f.name)
+        .filter(|name| !exempt.contains(&name.as_str()))
         .collect()
+}
+
+/// The name of the innermost function in `functions` holding byte `at`.
+fn holder(functions: &[Function], at: usize) -> String {
+    functions
+        .iter()
+        .filter(|f| f.body.contains(&at))
+        .max_by_key(|f| f.body.start)
+        .map_or("no function".to_owned(), |f| f.name.clone())
+}
+
+/// Ways `output/sealed.rs` could grow a second door into `OutputFrame`: the
+/// shared ones, a function other than `neutral` and `from_filled` that
+/// returns one, or a `&mut self` method.
+fn sealed_module_violations(code: &str) -> Vec<String> {
+    let mut found = sealed_file_violations(code, "OutputFrame");
+    let constructors = makers(code, "OutputFrame", &["neutral"]);
+    if constructors != ["from_filled"] {
+        found.push(format!(
+            "constructors other than from_filled: {constructors:?}"
+        ));
+    }
+    if code.contains("&mut self") {
+        found.push("&mut self".to_owned());
+    }
+    found
+}
+
+/// Ways `frame/neutral.rs` could let a `NeutralFilled` be made without the
+/// fill: the shared ones, a maker other than `fill`, or the constructor used
+/// outside `fill`, as `NeutralFilled(..)`, `Self(..)` or a value such as
+/// `.map(NeutralFilled)`. The type name followed by `<` is a type, not a use
+/// of the constructor.
+fn neutral_module_violations(code: &str) -> Vec<String> {
+    let mut found = sealed_file_violations(code, "NeutralFilled");
+    let made_by = makers(code, "NeutralFilled", &[]);
+    if made_by != ["fill"] {
+        found.push(format!("makers other than fill: {made_by:?}"));
+    }
+    let functions = functions(code);
+    let by_name = code
+        .match_indices("NeutralFilled")
+        .filter(|(at, name)| !code[at + name.len()..].starts_with('<'));
+    let by_self = code.match_indices("Self(");
+    for (at, _) in by_name.chain(by_self) {
+        let name = holder(&functions, at);
+        if starts_word(code, at) && name != "fill" {
+            found.push(format!("constructor used in {name}"));
+        }
+    }
+    found
+}
+
+/// Functions in `code` that call `cover_view`, the writable view of a filled
+/// buffer; its definition does not count.
+fn cover_view_callers(code: &str) -> Vec<String> {
+    let functions = functions(code);
+    code.match_indices("cover_view(")
+        .filter(|(at, _)| starts_word(code, *at) && !code[..*at].ends_with("fn "))
+        .map(|(at, _)| holder(&functions, at))
+        .collect()
+}
+
+fn source(path: &str) -> std::io::Result<String> {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    Ok(without_comment_lines(&std::fs::read_to_string(
+        src.join(path),
+    )?))
 }
 
 #[test]
@@ -379,24 +430,53 @@ fn the_sealed_output_module_has_one_constructor() -> Result<(), Box<dyn std::err
     let derive = "#[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n";
     assert_eq!(sealed_module_violations(derive).len(), 1);
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let sealed = without_comment_lines(&std::fs::read_to_string(src.join("output/sealed.rs"))?);
-    let found = sealed_module_violations(&sealed);
+    let found = sealed_module_violations(&source("output/sealed.rs")?);
     assert!(found.is_empty(), "output/sealed.rs: {found:?}");
     Ok(())
 }
 
 #[test]
-fn only_into_neutral_constructs_a_neutral_filled_view() -> Result<(), Box<dyn std::error::Error>> {
-    let sample = "fn into_neutral() { NeutralFilled(x) }\nfn other() { NeutralFilled(y) }\n";
+fn the_neutral_module_has_one_maker() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in.
+    let sample = "pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);\n\
+                  pub(super) fn fill(out: FrameMut<'_>) -> NeutralFilled<'_> { NeutralFilled(out) }\n\
+                  impl<'a> NeutralFilled<'a> {\n    fn wrap(f: FrameMut<'a>) -> Self { Self(f) }\n}\n\
+                  fn lift(f: FrameMut<'_>) { let _ = Some(f).map(NeutralFilled); }\n";
+    let found = neutral_module_violations(sample);
     assert_eq!(
-        neutral_filled_constructions(sample),
-        ["into_neutral", "other"]
+        found,
+        [
+            "makers other than fill: [\"fill\", \"wrap\"]",
+            "constructor used in lift",
+            "constructor used in wrap",
+        ],
     );
 
+    let found = neutral_module_violations(&source("frame/neutral.rs")?);
+    assert!(found.is_empty(), "frame/neutral.rs: {found:?}");
+    Ok(())
+}
+
+#[test]
+fn only_compose_takes_the_writable_view_of_a_filled_buffer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sample = "fn compose() { x.cover_view() }\nfn leak() { y.cover_view() }\n\
+                  fn cover_view(&mut self) {}\n";
+    assert_eq!(cover_view_callers(sample), ["compose", "leak"]);
+
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let frame = without_comment_lines(&std::fs::read_to_string(src.join("frame.rs"))?);
-    assert_eq!(neutral_filled_constructions(&frame), ["into_neutral"]);
+    let mut files = Vec::new();
+    rust_files(&src, &[], &mut files)?;
+    assert!(source("frame/neutral.rs")?.contains("fn cover_view("));
+    for path in files {
+        let code = without_comment_lines(&std::fs::read_to_string(&path)?);
+        let expected: &[&str] = if path.ends_with("src/output.rs") {
+            &["compose"]
+        } else {
+            &[]
+        };
+        assert_eq!(cover_view_callers(&code), expected, "{}", path.display());
+    }
     Ok(())
 }
 

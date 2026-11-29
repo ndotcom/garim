@@ -9,6 +9,10 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod neutral;
+
+pub(crate) use neutral::NeutralFilled;
+
 /// The memory layout of a frame's pixels.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelFormat {
@@ -347,14 +351,6 @@ impl fmt::Debug for Frame<'_> {
     }
 }
 
-/// Neutral fill: mid-grey, opaque. Provisional until the shared types are
-/// frozen (https://github.com/ndotcom/garim/issues/11); until then tests pin
-/// these exact bytes.
-const NEUTRAL_YUV: u8 = 0x80;
-/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. Provisional, as
-/// [`NEUTRAL_YUV`] is (https://github.com/ndotcom/garim/issues/11).
-const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
-
 /// A writable view of output memory the caller owns.
 pub struct FrameMut<'a> {
     format: PixelFormat,
@@ -367,9 +363,10 @@ impl<'a> FrameMut<'a> {
     /// Wraps planes given as (bytes, stride), with the checks and failures
     /// of [`Frame::new`].
     ///
-    /// The memory must not be readable by any consumer until the transport
-    /// publishes the `OutputFrame` made from it: until then it may hold
-    /// anything, including a stale raw frame.
+    /// The memory must be neither readable by a consumer nor written by
+    /// anything else until the transport publishes the `OutputFrame` made
+    /// from it: until then it may hold anything, including a stale raw frame,
+    /// and a write from elsewhere would land after the neutral fill.
     pub fn new(
         format: PixelFormat,
         size: FrameSize,
@@ -425,7 +422,7 @@ impl<'a> FrameMut<'a> {
         }
     }
 
-    /// Read-only access to plane `index`, for [`NeutralFilled`].
+    /// Read-only access to plane `index`, for `NeutralFilled`.
     fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
         match index {
             0 => Some((&*self.first.0, self.first.1)),
@@ -447,33 +444,8 @@ impl<'a> FrameMut<'a> {
 
     /// Fills every byte of every plane, padding included, with the neutral
     /// fill and returns the proof that it did.
-    pub(crate) fn into_neutral(mut self) -> NeutralFilled<'a> {
-        self.fill_neutral();
-        NeutralFilled(self)
-    }
-
-    /// Writes the neutral fill over every byte of every plane, padding
-    /// included, so nothing that was in the memory before survives.
-    fn fill_neutral(&mut self) {
-        match self.format {
-            PixelFormat::Nv12 | PixelFormat::Yuyv422 => {
-                self.first.0.fill(NEUTRAL_YUV);
-                if let Some((bytes, _)) = self.second.as_mut() {
-                    bytes.fill(NEUTRAL_YUV);
-                }
-            }
-            PixelFormat::Bgra8 => {
-                // The pattern restarts at each row start, padding and any
-                // bytes past the last row included. The stride is at least
-                // one row (validated), so `max(1)` never changes it.
-                let stride = self.first.1.max(1);
-                for row in self.first.0.chunks_mut(stride) {
-                    for (byte, value) in row.iter_mut().zip(NEUTRAL_BGRA.iter().cycle()) {
-                        *byte = *value;
-                    }
-                }
-            }
-        }
+    pub(crate) fn into_neutral(self) -> NeutralFilled<'a> {
+        neutral::fill(self)
     }
 }
 
@@ -487,40 +459,6 @@ impl fmt::Debug for FrameMut<'_> {
                 &(self.first.1, self.second.as_ref().map(|(_, s)| *s)),
             )
             .finish()
-    }
-}
-
-/// A view whose every byte, padding included, held the neutral fill when it
-/// was made. The field is private to this module and the only constructor is
-/// [`FrameMut::into_neutral`], so holding one proves the fill happened. A
-/// cover may write over it afterwards, through [`NeutralFilled::cover_view`];
-/// the inner view itself can never be swapped for another.
-pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);
-
-impl NeutralFilled<'_> {
-    /// Fills every byte again, after a cover wrote part of it and failed.
-    pub(crate) fn refill(&mut self) {
-        self.0.fill_neutral();
-    }
-
-    /// The view a cover writes into.
-    pub(crate) fn cover_view(&mut self) -> FrameMut<'_> {
-        self.0.reborrow()
-    }
-
-    /// Pixel format.
-    pub(crate) fn format(&self) -> PixelFormat {
-        self.0.format
-    }
-
-    /// Dimensions.
-    pub(crate) fn size(&self) -> FrameSize {
-        self.0.size
-    }
-
-    /// Bytes and stride of plane `index`, or `None` past the last plane.
-    pub(crate) fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
-        self.0.plane(index)
     }
 }
 

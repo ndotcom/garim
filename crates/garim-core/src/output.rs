@@ -30,7 +30,7 @@ pub use sealed::OutputFrame;
 /// Provisional until phase 2 chooses it, for the lowest frame rate supported,
 /// with precedent: pass-through policies may need a shorter limit, and a time
 /// bound may replace the frame count
-/// (https://github.com/ndotcom/garim/issues/10).
+/// (<https://github.com/ndotcom/garim/issues/10>).
 pub const MAX_PLAN_AGE: u64 = 15;
 
 /// What a [`Cover`] gets: the input frame and the plan it is covered under.
