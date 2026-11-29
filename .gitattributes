@@ -1,0 +1,2 @@
+# Model weights are binary: never diffed, never line-ending converted.
+*.onnx binary
