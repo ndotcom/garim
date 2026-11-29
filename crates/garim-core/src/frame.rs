@@ -425,9 +425,8 @@ impl<'a> FrameMut<'a> {
         }
     }
 
-    /// Read-only access to plane `index`, for the output frame that wraps
-    /// this view.
-    pub(crate) fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
+    /// Read-only access to plane `index`, for [`NeutralFilled`].
+    fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
         match index {
             0 => Some((&*self.first.0, self.first.1)),
             1 => self
@@ -446,9 +445,16 @@ impl<'a> FrameMut<'a> {
         bytes.get_mut(row_range(format, size, plane, stride, y)?)
     }
 
+    /// Fills every byte of every plane, padding included, with the neutral
+    /// fill and returns the proof that it did.
+    pub(crate) fn into_neutral(mut self) -> NeutralFilled<'a> {
+        self.fill_neutral();
+        NeutralFilled(self)
+    }
+
     /// Writes the neutral fill over every byte of every plane, padding
     /// included, so nothing that was in the memory before survives.
-    pub(crate) fn fill_neutral(&mut self) {
+    fn fill_neutral(&mut self) {
         match self.format {
             PixelFormat::Nv12 | PixelFormat::Yuyv422 => {
                 self.first.0.fill(NEUTRAL_YUV);
@@ -481,6 +487,40 @@ impl fmt::Debug for FrameMut<'_> {
                 &(self.first.1, self.second.as_ref().map(|(_, s)| *s)),
             )
             .finish()
+    }
+}
+
+/// A view whose every byte, padding included, held the neutral fill when it
+/// was made. The field is private to this module and the only constructor is
+/// [`FrameMut::into_neutral`], so holding one proves the fill happened. A
+/// cover may write over it afterwards, through [`NeutralFilled::cover_view`];
+/// the inner view itself can never be swapped for another.
+pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);
+
+impl NeutralFilled<'_> {
+    /// Fills every byte again, after a cover wrote part of it and failed.
+    pub(crate) fn refill(&mut self) {
+        self.0.fill_neutral();
+    }
+
+    /// The view a cover writes into.
+    pub(crate) fn cover_view(&mut self) -> FrameMut<'_> {
+        self.0.reborrow()
+    }
+
+    /// Pixel format.
+    pub(crate) fn format(&self) -> PixelFormat {
+        self.0.format
+    }
+
+    /// Dimensions.
+    pub(crate) fn size(&self) -> FrameSize {
+        self.0.size
+    }
+
+    /// Bytes and stride of plane `index`, or `None` past the last plane.
+    pub(crate) fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
+        self.0.plane(index)
     }
 }
 

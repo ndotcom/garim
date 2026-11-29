@@ -5,6 +5,10 @@
 //! parameter and never read here, so the policy is testable without sleeping;
 //! an error on the hot path becomes the neutral frame, never the raw frame (ADR-0004).
 
+// Nothing here needs `unsafe` (`rust.md` allows it only in FFI and driver
+// glue), and forbidding it keeps a transmute from forging an `OutputFrame`.
+#![forbid(unsafe_code)]
+
 mod cover;
 mod error;
 mod frame;

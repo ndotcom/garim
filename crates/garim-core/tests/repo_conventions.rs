@@ -195,11 +195,11 @@ fn without_comment_lines(text: &str) -> String {
         .join("\n")
 }
 
-/// A function item found by [`functions`]: its name, whether it is `pub`, and
-/// the byte range of its body (braces included).
+/// A function item found by [`functions`]: its name, its return type (empty
+/// for none) and the byte range of its body (braces included).
 struct Function {
     name: String,
-    public: bool,
+    returns: String,
     body: std::ops::Range<usize>,
 }
 
@@ -229,7 +229,7 @@ fn starts_word(code: &str, at: usize) -> bool {
 }
 
 /// Every `fn` with a body in `code`, found by brace matching. Good enough for
-/// `output.rs`, whose code has no braces inside string or char literals once
+/// the files checked here, whose code has no braces inside string or char literals once
 /// comment lines are removed.
 fn functions(code: &str) -> Vec<Function> {
     let mut found = Vec::new();
@@ -241,67 +241,22 @@ fn functions(code: &str) -> Vec<Function> {
         if !starts_word(code, at) || semi.is_some_and(|semi| semi < open) {
             continue;
         }
+        let signature = &rest[..open];
         let open = at + 3 + open;
-        let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
         if let Some(close) = matching_brace(code, open) {
             found.push(Function {
                 name: rest
                     .chars()
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect(),
-                public: code[line_start..at].contains("pub"),
+                returns: signature
+                    .split_once("->")
+                    .map_or(String::new(), |(_, ret)| ret.trim().to_owned()),
                 body: open..close,
             });
         }
     }
     found
-}
-
-/// Texts that build an `OutputFrame` in `output.rs`. `Self` counts in every
-/// impl of the module, which is stricter than needed and keeps the check
-/// simple; `-> Self {` (a signature followed by its body) is not a literal.
-const OUTPUT_FRAME_LITERALS: [&str; 4] = ["OutputFrame {", "OutputFrame{", "Self {", "Self{"];
-
-/// Byte offsets in `code` where an `OutputFrame` literal may start.
-fn output_frame_literals(code: &str) -> Vec<usize> {
-    let mut found: Vec<usize> = OUTPUT_FRAME_LITERALS
-        .iter()
-        .flat_map(|pattern| code.match_indices(pattern).map(|(at, _)| at))
-        .filter(|&at| starts_word(code, at) && !code[..at].trim_end().ends_with("->"))
-        .collect();
-    found.sort_unstable();
-    found
-}
-
-/// Literals in `code` built outside `neutral`, `compose` and a private helper
-/// that both call, each named by the function holding it.
-fn misplaced_output_frame_literals(code: &str) -> Vec<String> {
-    let functions = functions(code);
-    let body_of = |name: &str| {
-        functions
-            .iter()
-            .find(|f| f.name == name)
-            .map_or("", |f| &code[f.body.clone()])
-    };
-    let (neutral, compose) = (body_of("neutral"), body_of("compose"));
-    let allowed = |f: &Function| {
-        let called = |body: &str| body.contains(&format!("{}(", f.name));
-        f.name == "neutral"
-            || f.name == "compose"
-            || (!f.public && called(neutral) && called(compose))
-    };
-    let mut misplaced = Vec::new();
-    for at in output_frame_literals(code) {
-        // The innermost function holding the literal is the one that starts last.
-        let holder = functions
-            .iter()
-            .filter(|f| f.body.contains(&at))
-            .max_by_key(|f| f.body.start);
-        if !holder.is_some_and(allowed) {
-            misplaced.push(holder.map_or("no function".to_owned(), |f| f.name.clone()));
-        }
-    }
-    misplaced
 }
 
 /// `code`'s lines, with every `impl` header joined up to its `{` and every
@@ -362,40 +317,86 @@ fn forbidden_output_frame_traits(code: &str) -> Vec<String> {
     found
 }
 
+/// Ways `output/sealed.rs` could grow a second door into `OutputFrame`: a
+/// function other than `neutral` and `from_filled` that returns one, a
+/// `&mut self` method, a macro, a type alias, `unsafe`, or a derive or impl
+/// that copies, defaults or converts.
+fn sealed_module_violations(code: &str) -> Vec<String> {
+    let mut found = forbidden_output_frame_traits(code);
+    let constructors: Vec<String> = functions(code)
+        .into_iter()
+        .filter(|f| f.returns.contains("OutputFrame") || f.returns.contains("Self"))
+        .map(|f| f.name)
+        .filter(|name| name != "neutral")
+        .collect();
+    if constructors != ["from_filled"] {
+        found.push(format!(
+            "constructors other than from_filled: {constructors:?}"
+        ));
+    }
+    for needle in ["&mut self", "macro_rules!", "unsafe"] {
+        if code.contains(needle) {
+            found.push(needle.to_owned());
+        }
+    }
+    if code
+        .match_indices("type ")
+        .any(|(at, _)| starts_word(code, at))
+    {
+        found.push("type alias".to_owned());
+    }
+    found
+}
+
+/// Where `code` (frame.rs) builds a `NeutralFilled`, named by the function
+/// holding each construction.
+fn neutral_filled_constructions(code: &str) -> Vec<String> {
+    let functions = functions(code);
+    code.match_indices("NeutralFilled(")
+        .filter(|(at, _)| starts_word(code, *at))
+        .map(|(at, _)| {
+            functions
+                .iter()
+                .filter(|f| f.body.contains(&at))
+                .max_by_key(|f| f.body.start)
+                .map_or("no function".to_owned(), |f| f.name.clone())
+        })
+        .collect()
+}
+
 #[test]
-fn only_neutral_and_compose_construct_an_output_frame() -> Result<(), Box<dyn std::error::Error>> {
-    // The scanners must see each way in, split headers included.
-    let sample = "impl<'a> OutputFrame<'a> {\n    pub fn wrap(out: FrameMut<'a>) -> Self {\n        \
-                  Self { frame: out }\n    }\n}\nimpl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n\
-                  #[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {\n}\n";
-    assert_eq!(misplaced_output_frame_literals(sample), ["wrap"]);
-    assert_eq!(forbidden_output_frame_traits(sample).len(), 2);
+fn the_sealed_output_module_has_one_constructor() -> Result<(), Box<dyn std::error::Error>> {
+    // The scanner must see each way in, split headers included.
+    let sample = "pub struct OutputFrame<'a> {}\n\
+                  pub(super) fn from_filled<'a>(f: NeutralFilled<'a>) -> OutputFrame<'a> {}\n\
+                  impl<'a> OutputFrame<'a> {\n    pub fn wrap(out: FrameMut<'a>) -> Self {\n        \
+                  OutputFrame::<'a> { frame: out }\n    }\n    fn poke(&mut self) {}\n}\n\
+                  type Out<'a> = OutputFrame<'a>;\nmacro_rules! make { ($t:ty) => {} }\n\
+                  fn forge() -> Option<OutputFrame<'static>> { unsafe { None } }\n\
+                  impl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n";
+    let found = sealed_module_violations(sample);
+    assert_eq!(found.len(), 6, "{found:?}");
+    let derive = "#[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n";
+    assert_eq!(sealed_module_violations(derive).len(), 1);
 
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let code = without_comment_lines(&std::fs::read_to_string(src.join("output.rs"))?);
-    assert!(
-        !output_frame_literals(&code).is_empty(),
-        "no `OutputFrame` literal found; is the check stale?"
-    );
-    let misplaced = misplaced_output_frame_literals(&code);
-    assert!(misplaced.is_empty(), "OutputFrame built in {misplaced:?}");
-    let forbidden = forbidden_output_frame_traits(&code);
-    assert!(
-        forbidden.is_empty(),
-        "forbidden on OutputFrame: {forbidden:?}"
+    let sealed = without_comment_lines(&std::fs::read_to_string(src.join("output/sealed.rs"))?);
+    let found = sealed_module_violations(&sealed);
+    assert!(found.is_empty(), "output/sealed.rs: {found:?}");
+    Ok(())
+}
+
+#[test]
+fn only_into_neutral_constructs_a_neutral_filled_view() -> Result<(), Box<dyn std::error::Error>> {
+    let sample = "fn into_neutral() { NeutralFilled(x) }\nfn other() { NeutralFilled(y) }\n";
+    assert_eq!(
+        neutral_filled_constructions(sample),
+        ["into_neutral", "other"]
     );
 
-    let mut files = Vec::new();
-    rust_files(&src, &[], &mut files)?;
-    assert!(files.len() > 1, "the walk found no source files");
-    for path in files.iter().filter(|p| !p.ends_with("output.rs")) {
-        let text = std::fs::read_to_string(path)?;
-        assert!(
-            !text.contains("OutputFrame {") && !text.contains("OutputFrame{"),
-            "{} builds an OutputFrame",
-            path.display()
-        );
-    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let frame = without_comment_lines(&std::fs::read_to_string(src.join("frame.rs"))?);
+    assert_eq!(neutral_filled_constructions(&frame), ["into_neutral"]);
     Ok(())
 }
 

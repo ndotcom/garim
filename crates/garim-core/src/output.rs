@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The one place an output frame is made.
+//! Making the output frame: the plan checks and the one path to the cover.
 //!
 //! An [`OutputFrame`] is either the neutral frame or what a [`Cover`] wrote
-//! over a freshly neutral-filled buffer. This module is the only one that
-//! constructs it, there is no other constructor, `Clone`, `Default` or `From`,
-//! and [`compose`] has one path to the cover, which always fills first. So no
-//! byte of a stale buffer or of the camera picture reaches an output frame
-//! unless a cover wrote it there (ADR-0004: an error never falls through to
-//! the raw frame).
+//! over a freshly neutral-filled buffer. The compiler enforces this rather
+//! than a convention: `OutputFrame`'s fields are private to the submodule
+//! `sealed`, whose one constructor takes a `NeutralFilled` view, and a
+//! `NeutralFilled` exists only after every byte was filled. So no byte of a
+//! stale buffer or of the camera picture reaches an output frame unless a
+//! cover wrote it there (ADR-0004: an error never falls through to the raw
+//! frame).
+
+mod sealed;
 
 use std::fmt;
 
 use crate::cover::{CoverPlan, CoverRegion};
 use crate::error::StageError;
-use crate::frame::{Frame, FrameMut, FrameSize, PixelFormat};
+use crate::frame::{Frame, FrameMut};
 use crate::signal::PolicyOutput;
+
+pub use sealed::OutputFrame;
 
 /// The oldest plan, in frames of the same capture generation, that
 /// [`compose`] still applies. It is the frame-count form of the inference
@@ -97,7 +102,8 @@ pub enum Fallback {
     NeutralPolicy,
     /// The plan was never begun.
     PlanNeverBegun,
-    /// The plan was made for a frame of another size or capture generation.
+    /// The plan was made for a frame of another format, size or capture
+    /// generation.
     PlanForAnotherFrame,
     /// The plan is more than [`MAX_PLAN_AGE`] frames older than the input.
     PlanTooOld,
@@ -109,87 +115,6 @@ pub enum Fallback {
     NoRegions,
     /// The cover returned this error.
     CoverFailed(StageError),
-}
-
-/// A finished output frame, ready for the transport and the preview.
-///
-/// ```compile_fail
-/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, PixelFormat};
-/// let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let output = OutputFrame::neutral(buffer.frame_mut());
-/// let _ = output.frame;
-/// ```
-///
-/// ```
-/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, PixelFormat};
-/// let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let output = OutputFrame::neutral(buffer.frame_mut());
-/// let _ = output.policy();
-/// ```
-pub struct OutputFrame<'a> {
-    frame: FrameMut<'a>,
-    policy: PolicyOutput,
-    fallback: Option<Fallback>,
-}
-
-impl<'a> OutputFrame<'a> {
-    /// The neutral frame in `out`: overwrites every byte of every plane,
-    /// padding included. `policy()` is `Neutral` and `fallback()` is `None`.
-    pub fn neutral(out: FrameMut<'a>) -> OutputFrame<'a> {
-        neutral_frame(out, None)
-    }
-
-    /// Pixel format.
-    pub fn format(&self) -> PixelFormat {
-        self.frame.format()
-    }
-
-    /// Dimensions.
-    pub fn size(&self) -> FrameSize {
-        self.frame.size()
-    }
-
-    /// Bytes and stride of plane `index`, or `None` past the last plane.
-    pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
-        self.frame.plane(index)
-    }
-
-    /// The decision the frame was made under, not a statement about its
-    /// pixels. `Neutral` whenever [`compose`] fell back.
-    pub fn policy(&self) -> PolicyOutput {
-        self.policy
-    }
-
-    /// Why [`compose`] sent the neutral frame, if it did.
-    pub fn fallback(&self) -> Option<Fallback> {
-        self.fallback
-    }
-
-    /// True when `policy()` is `Neutral`.
-    pub fn is_neutral(&self) -> bool {
-        self.policy == PolicyOutput::Neutral
-    }
-}
-
-impl fmt::Debug for OutputFrame<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OutputFrame")
-            .field("format", &self.frame.format())
-            .field("size", &self.frame.size())
-            .field("policy", &self.policy)
-            .field("fallback", &self.fallback)
-            .finish()
-    }
-}
-
-/// Fills all of `out` with the neutral fill and wraps it as a neutral frame.
-fn neutral_frame(mut out: FrameMut<'_>, fallback: Option<Fallback>) -> OutputFrame<'_> {
-    out.fill_neutral();
-    OutputFrame {
-        frame: out,
-        policy: PolicyOutput::Neutral,
-        fallback,
-    }
 }
 
 /// Why the plan cannot be applied to `input` and `out`, if it cannot. The
@@ -228,7 +153,7 @@ fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fa
 /// Makes the output frame for `input` in `out`.
 ///
 /// Sends the neutral frame, without calling `cover`, when the plan was never
-/// begun, its policy is `Neutral`, it was made for another frame size or
+/// begun, its policy is `Neutral`, it was made for another format, size or
 /// generation, it comes from a later frame or more than [`MAX_PLAN_AGE`]
 /// frames earlier, the input and output sizes differ, or a `Covered` or
 /// `Holding` plan has no region; [`OutputFrame::fallback`] says which.
@@ -248,23 +173,27 @@ pub fn compose<'a>(
     input: Frame<'_>,
     plan: &CoverPlan,
     cover: &mut dyn Cover,
-    mut out: FrameMut<'a>,
+    out: FrameMut<'a>,
 ) -> OutputFrame<'a> {
     if let Some(reason) = refusal(&input, plan, &out) {
-        return neutral_frame(out, Some(reason));
+        return sealed::from_filled(out.into_neutral(), PolicyOutput::Neutral, Some(reason));
     }
-    out.fill_neutral();
+    let mut filled = out.into_neutral();
     let cover_input = CoverInput { frame: input, plan };
-    match cover.cover(&cover_input, out.reborrow()) {
-        Ok(()) => OutputFrame {
-            frame: out,
-            policy: plan.policy(),
-            fallback: None,
-        },
-        Err(error) => neutral_frame(out, Some(Fallback::CoverFailed(error))),
+    match cover.cover(&cover_input, filled.cover_view()) {
+        Ok(()) => sealed::from_filled(filled, plan.policy(), None),
+        Err(error) => {
+            filled.refill();
+            let reason = Some(Fallback::CoverFailed(error));
+            sealed::from_filled(filled, PolicyOutput::Neutral, reason)
+        }
     }
 }
 
+// No test here tries to build an `OutputFrame` outside `sealed`: the compiler
+// rejects it (E0451 "field `frame` of struct `OutputFrame` is private" for a
+// literal, through an alias, a turbofish or a macro alike), and
+// `#![forbid(unsafe_code)]` rejects a transmute.
 #[cfg(test)]
 mod tests {
     use super::*;
