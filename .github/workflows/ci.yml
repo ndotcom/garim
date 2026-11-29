@@ -32,7 +32,7 @@ jobs:
     outputs:
       workspace: ${{ steps.workspace.outputs.present }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - id: workspace
         run: |
           if [ -f Cargo.toml ]; then
@@ -47,7 +47,7 @@ jobs:
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -63,7 +63,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -80,7 +80,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
@@ -95,7 +95,7 @@ jobs:
     name: cargo-deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check
@@ -105,20 +105,20 @@ jobs:
     name: model asset licenses
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
 
   # TODO(platform): enable when platform/macos has an Xcode project.
   # macos-extension:
   #   runs-on: macos-latest
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #     - run: xcodebuild -project platform/macos/Garim.xcodeproj -scheme GarimCameraExtension CODE_SIGNING_ALLOWED=NO build
   #
   # TODO(platform): enable when platform/windows has a CMake project.
   # windows-dshow:
   #   runs-on: windows-latest
   #   steps:
-  #     - uses: actions/checkout@v6
+  #     - uses: actions/checkout@v7
   #     - run: cmake -S platform/windows -B build -A x64 && cmake --build build --config Release
   #     - run: cmake -S platform/windows -B build32 -A Win32 && cmake --build build32 --config Release
