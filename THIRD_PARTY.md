@@ -6,4 +6,4 @@ dependencies are listed separately in the generated `THIRD_PARTY_LICENSES.html`
 
 | Path in Garim | Origin (URL @ commit) | License | What was taken |
 | --- | --- | --- | --- |
-| _(none yet)_ | | | |
+| `design/tokens.json`, `design/components.css` | SEED Design 3.5.0, https://github.com/daangn/seed-design | Apache-2.0 | Token values (colour roles, type, spacing and radius scales) and component metrics; no code, logo or brand asset |

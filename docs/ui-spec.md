@@ -1,11 +1,12 @@
 # Garim UI specification
 
-Status: draft v4 (simplified). History: v2 followed two red-team reviews,
-v3 applied ADR-0004, v4 collapses the UI to one window after the onboarding
-review (`docs/ui-review/redteam-onboarding.md`) and the owner's request for
-a simpler product. The visual system is "Pogeun" (`docs/design/README.md`,
-tokens in `design/tokens.json`). Items that change
-`garim-core`/`garim-vcam` behaviour are in section 10 and need ADRs.
+Status: draft v5. History: v2 followed two red-team reviews, v3 applied
+ADR-0004, v4 collapsed the UI to one window after the onboarding review
+(`docs/ui-review/redteam-onboarding.md`), v5 rebuilds the visuals on SEED
+Design, makes the window a narrow portrait and rewrites the copy. The
+visual system is in `docs/design/README.md` (tokens in
+`design/tokens.json`). Items that change `garim-core`/`garim-vcam`
+behaviour are in section 10 and need ADRs.
 
 ## 1. Principles
 
@@ -18,6 +19,9 @@ tokens in `design/tokens.json`). Items that change
 - One sentence and one action at a time. Help for a failure appears only
   when that failure happens.
 - UI copy says "cover" (가리다). It never claims anonymity.
+- Copy is written the way people talk (Korean in 해요체), says what the
+  user gets or must do next, and does not advertise product virtues such
+  as on-device processing. Buttons and headlines carry no full stop.
 
 ## 2. Surfaces (complete list)
 
@@ -45,7 +49,8 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 The state line in the main window shows the same sentence, with the app
 name when known ("얼굴 가리는 중 · Zoom"). A second, smaller line appears
 only when it adds something: "얼굴을 찾는 중 · 흐리게 처리 중", "준비 중",
-"카메라를 열 수 없습니다".
+"카메라를 열 수 없어요". The app name is shown as a badge next to the
+sentence.
 
 There is no Pause, no Off and no manual whole-picture cover. To stop video
 the user uses the meeting app; to show a bare face they select the normal
@@ -53,67 +58,89 @@ camera in the meeting app (explained in Help).
 
 ## 4. Main window
 
-- **State line** (top): glyph, sentence, and two icon buttons: Settings,
-  Help.
-- **Preview**: always the processed output. When no app is connected it
-  starts only if the user opened the window, and the camera light is on
-  while it runs.
-- **Three controls** beside the preview:
+The window is a narrow portrait: 420×588 logical px at first launch,
+resizable in height only. From top to bottom:
+
+- **Top bar** (52 px): state glyph, state sentence, app badge, and two icon
+  buttons: Settings, Help.
+- **Preview** (16:9, full content width): always the real processed camera
+  picture, never an illustration. When no app is connected it starts only
+  if the user opened the window, and the camera light is on while it runs.
+- **Three controls** under the preview:
   - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지
-  - 색: six mask-shaped swatches, with the selected colour's name
+  - 마스크 색: six round swatches, with the selected colour's name
   - 배경: 그대로 / 흐림 / 이미지
+- Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
-- Minimum size 720×340 logical px; below 700 px wide the controls move
-  under the preview.
 
 ### 4.1 First run: three focused screens in the same window
 
-Until setup is done the main window shows a setup view instead of the
-controls: a picture on the left (a drawn masked figure, then the live
-covered preview) and, on the right, the pleat stepper, one headline, one
-sentence and one button. It is not a separate wizard: the view is computed
-from facts at every launch (permission, driver, first connection), so there
-is nothing to resume, and the same view is the repair screen when
-permission or the driver goes missing later.
+Until setup is done the window shows a setup view instead of the controls.
+Each screen has, top to bottom: a three-segment progress bar, the step
+label ("1단계", "2단계", "3단계"), one headline, one sentence, one visual,
+and one full-width button at the bottom in the accent colour. It is not a
+separate wizard: the
+view is computed from facts at every launch (permission, driver, first
+connection), so there is nothing to resume, and the same view is the repair
+screen when permission or the driver goes missing later.
 
-The pleat stepper is a small mask whose three pleats fill in as the three
-steps complete (`components/SetupSteps` in the design system). No step
-numbers are shown; screen readers get "3단계 중 1단계 완료".
+The visual is an illustration only in step 1 (a bare face becoming a masked
+face). Steps 2 and 3 show the thing the user has to operate: the System
+Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 
-| Step | Sentence (ko / en) | Action |
+| Step | Headline and sentence (ko / en) | Action |
 | --- | --- | --- |
-| 1 | "마스크를 씌운 화면을 회의 앱으로 보냅니다. 모든 처리는 이 컴퓨터 안에서 합니다." / "Meeting apps see you with a mask on. Everything is processed on this computer." | 카메라 켜기 / Turn on camera |
-| 2 (macOS) | "시스템 설정에서 Garim Camera 스위치를 켜면 설치됩니다. macOS가 '차단됨'이라고 알려도 정상입니다." / "Turn on the Garim Camera switch in System Settings to install it. macOS may say it was blocked; that is expected." After the click: the version-specific path and "기다리는 중…" | 시스템 설정 열기 / Open System Settings |
-| 2 (Windows) | "Garim Camera를 설치합니다. Windows가 허용할지 물으면 '예'를 누르세요." / "Install Garim Camera. When Windows asks for permission, choose Yes." | 설치 / Install |
-| 3 | "회의 앱의 카메라 목록에서 Garim Camera를 고르세요." / "Choose Garim Camera in your meeting app's camera list." Live line: "아직 Garim Camera를 쓰는 앱이 없습니다" | link: 어디서 고르나요? / Where is the camera list? |
+| 1 | "이제 마스크를 직접 쓰지 않아도 돼요" · "카메라 사용을 허용하면 화면 속 얼굴에 마스크를 씌워 드려요." / "No need to put on a mask yourself" · "Allow camera access and Garim puts a mask on your face on screen." | 시작하기 / Get started (then the OS camera prompt) |
+| 2 (macOS) | "Garim Camera를 설치해 주세요" · "시스템 설정에서 Garim Camera를 켜면 설치가 끝나요. '차단됨' 알림이 떠도 괜찮아요." / "Install Garim Camera" · "Turn on Garim Camera in System Settings to finish. A 'blocked' alert is fine." The visual shows the version-specific Settings path and the switch. | 시스템 설정 열기 / Open System Settings |
+| 2 (Windows) | "Garim Camera를 설치해 주세요" · "Windows가 허용할지 물으면 '예'를 눌러 주세요." / "Install Garim Camera" · "When Windows asks for permission, choose Yes." | 설치 / Install |
+| 3 | "회의 앱에서 Garim Camera를 골라 주세요" · "Zoom이나 Meet의 카메라 설정에서 고르면 돼요." / "Choose Garim Camera in your meeting app" · "Pick it in the camera settings of Zoom or Meet." Live line: "회의 앱에서 고르기를 기다리고 있어요" | 나중에 하기 · 어디서 고르나요? / Later · Where do I choose? |
 
 - Step 2 is absent on Linux with PipeWire, and on Windows when the
-  installer already registered the driver.
-- Step 3 completes by detection: "Zoom이 Garim Camera를 사용 중입니다.
-  설정이 끝났습니다." Then the window switches to the normal view. Step 3
-  also offers "나중에 하기", which goes to the normal view; setup is still
-  finished by the first detection.
+  installer already registered the driver; the progress bar then has two
+  segments.
+- Step 3 completes by detection ("Zoom이 Garim Camera를 쓰고 있어요"), then
+  the window switches to the normal view. "나중에 하기" also goes to the
+  normal view; setup is still finished by the first detection.
 - On install success, silently: self-test, register start at login, bring
   Garim to the front.
-- The macOS camera purpose string carries the on-device promise: "얼굴
-  위치를 찾아 마스크를 씌우는 데 카메라를 사용합니다. 영상은 이 Mac 밖으로
-  나가지 않습니다."
-- Not in first run: welcome screen, step counter, preferences, notification
-  permission, camera picker, per-app tabs, exam-software note (Help).
+- The macOS camera purpose string states the purpose only: "얼굴에 마스크를
+  씌우려면 카메라가 필요해요."
+- Not in first run: welcome screen, preferences, notification permission,
+  camera picker, per-app tabs, exam-software note (Help).
 
-### 4.2 Just-in-time help (in the setup view or under the state line)
+### 4.2 Just-in-time help (in the setup view or under the top bar)
 
 | Situation | Text (ko) | Action |
 | --- | --- | --- |
-| macOS: back in Garim, switch still off | "Garim Camera가 아직 켜지지 않았습니다. {경로}에서 스위치를 켜 주세요." | 시스템 설정 다시 열기 |
-| Windows: UAC cancelled | "설치가 취소되었습니다. Windows가 물을 때 '예'를 눌러야 설치됩니다." | 다시 설치 |
-| No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있습니다." | 관리자에게 보낼 안내문 복사 |
-| 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 종료한 뒤 다시 여세요." | 앱별 위치 보기 |
-| Camera permission off | "카메라 권한이 꺼져 있습니다. 설정에서 가림의 카메라 사용을 켜 주세요." | 카메라 설정 열기 |
-| Camera busy or unplugged | "카메라를 열 수 없습니다. 다른 앱이 사용 중이거나 연결이 끊겼습니다." | 카메라 선택 |
-| No face for 3 s in preview | "얼굴을 찾는 중입니다. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
-| Linux, Zoom/Chrome | "Zoom과 Chrome은 추가 설치가 있어야 Garim Camera가 보입니다. Firefox에서는 지금 바로 됩니다." | 추가 설치 안내 |
-| First window close after setup (once) | "가림은 트레이에서 대기하다가 회의 앱이 Garim Camera를 쓰면 켜집니다." | — |
+| macOS: back in Garim, switch still off | "Garim Camera가 아직 꺼져 있어요. {경로}에서 켜 주세요." | 시스템 설정 다시 열기 |
+| Windows: UAC cancelled | "설치가 취소됐어요. Windows가 물을 때 '예'를 눌러 주세요." | 다시 설치 |
+| No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있어요." | 관리자에게 보낼 안내문 복사 |
+| 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
+| Camera permission off | "카메라 권한이 꺼져 있어요. 시스템 설정에서 켜 주세요." | 카메라 설정 열기 |
+| Camera busy or unplugged | "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요." | 카메라 선택 |
+| No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
+| Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
+| First window close after setup (once) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
+
+### 4.3 Window frame per operating system
+
+Garim draws only the content of the window. The frame (title bar, close
+and minimise buttons, resize edges, shadow) is the operating system's, so
+the window looks native on each platform and Garim never imitates one
+platform's title bar on another.
+
+| Platform | Frame | Tray | Closing the window |
+| --- | --- | --- | --- |
+| macOS | Standard title bar, traffic lights on the left, title "가림" | Menu-bar extra (template image, follows light/dark) | Hides the window; Garim stays in the menu bar |
+| Windows 11 | Standard title bar, icon and title on the left, caption buttons on the right | Notification area (may sit in the overflow flyout) | Hides the window; Garim stays in the notification area |
+| Linux | The desktop environment's decoration (GNOME header bar, KDE title bar); client-side decoration on Wayland compositors that require it | StatusNotifierItem where a host exists | With a tray host: hides. Without one: minimises instead of hiding, so the window is never unreachable |
+
+- The title bar text is the product name in the UI language; state is in
+  the top bar inside the window, not in the title.
+- Fonts, colours and metrics inside the window are the same on every
+  platform (Pretendard is bundled); only the frame differs.
+- The window has no custom-drawn title bar and no transparent or blurred
+  background.
 
 ## 5. Tray menu (native, all platforms)
 
@@ -128,9 +155,9 @@ Garim. Quit is refused while an app is connected, with the reason.
 - A small Garim-drawn card in a screen corner, no sound, neutral colours,
   shown when a meeting app starts using a video device other than Garim
   Camera. (OS notifications are hidden during full-screen meetings.)
-- "Zoom이 일반 카메라를 사용 중입니다. 마스크 없이 나가고 있습니다."
-  Actions: 바꾸는 방법 · 닫기. When Garim Camera is not installed yet:
-  "Garim Camera 설치가 아직 끝나지 않았습니다." with 설치 계속하기.
+- "Zoom이 일반 카메라를 쓰고 있어요" · "지금은 얼굴이 그대로 보여요."
+  Actions: 닫기 · 바꾸는 방법. When Garim Camera is not installed yet:
+  "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
 - Closing it silences the notice for that app until the next meeting. A
   per-app "do not notify" list is added to Settings only if users ask.
 - The monitor observes device state only; it never opens another device.
@@ -139,17 +166,24 @@ Garim. Quit is refused while an app is connected, with the reason.
 
 | Setting | Values |
 | --- | --- |
-| 사람은 있는데 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 단색으로 / 그대로 보여주기 |
+| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 단색으로 / 그대로 보여주기; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
 | 언어 | 시스템 언어 따르기 (default) / each shipped language by its own name |
 | 로그인할 때 자동으로 시작 | on |
-| 새 버전 자동 확인 | off; "가림이 인터넷을 쓰는 유일한 경우입니다" |
-| Garim Camera | status · 고치기 · 제거 (disabled while an app is connected) |
-| Footer | version · licences · diagnostics |
+| 새 버전 자동 확인 | off |
+| Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
+| 라이선스와 정보 | version · licences · diagnostics |
+
+Settings is a list in the same window: one row per setting, grouped in
+blocks; rows end in a radio mark, a switch, or the current value and a
+chevron.
 
 Camera choice appears only when more than one usable camera exists.
 A brief face loss always holds the mask; the grace period is not a setting.
+The face-not-found setting applies while a person is in the picture
+(`FaceNotFound`, ADR-0004); with nobody in the picture the scene passes
+through as before.
 
 ## 8. Language and accessibility
 
@@ -162,7 +196,7 @@ A brief face loss always holds the mask; the grace period is not a setting.
   text, right-to-left kept possible, fonts loaded per script, a
   pseudo-locale in CI.
 - Tray tooltip and accessible name equal the state sentence. The preview
-  has a text equivalent ("마스크를 씌운 화면이 나가고 있습니다").
+  has a text equivalent ("마스크를 씌운 화면이 나가고 있어요").
 - Polite announcements only. Every control has a name, a selected state and
   a visible focus ring; segmented controls and swatches are single tab
   stops with arrow keys.
@@ -177,7 +211,7 @@ A brief face loss always holds the mask; the grace period is not a setting.
 | Brief loss | Cover held and enlarged |
 | Person present, face not found | Whole picture strongly blurred (default), solid frame, or as is |
 | Nobody in the picture | The scene with the background effect |
-| Garim not running | Icon and "가림이 실행 중이 아닙니다" |
+| Garim not running | Icon and "가림이 실행 중이 아니에요" |
 
 ## 10. Behaviour requirements raised by the reviews (need ADRs)
 
