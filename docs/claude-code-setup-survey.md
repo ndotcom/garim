@@ -150,9 +150,6 @@ PreToolUse hook is the way to add it later).
   cargo-deny / model-license check; pinned to major tags
   (`actions/checkout@v6` as in Anthropic's own example, `dtolnay/rust-toolchain@stable`,
   `Swatinem/rust-cache@v2`, `taiki-e/install-action@v2`, `EmbarkStudios/cargo-deny-action@v2`).
-- `.github/workflows/claude.yml`, `claude-review.yml` — the official examples
-  with Rust toolchain pre-installed and a cargo allowlist in `claude_args`.
-  Secrets documented in-file; none invented.
 - `.github/workflows/release.yml` — explicit TODO skeleton; bundles
   `THIRD_PARTY_LICENSES.html` + model licenses (GPL §6 hygiene), drafts the
   release, leaves signing/minisign as named TODOs.
@@ -175,6 +172,9 @@ PreToolUse hook is the way to add it later).
 - **`.mcp.json`** — no server is needed yet (GitHub via `gh`; egui-mcp only
   once the UI exists). Project MCP servers also prompt for trust on every
   clone.
+- **`claude-code-action` workflows** (`@claude` mentions, automated PR
+  review) — not used in this repository; Claude Code is run locally or in
+  cloud sessions instead, so no API-key secret is needed in GitHub.
 - **`sandbox` block** — valuable, but no native Windows support and needs
   bubblewrap on Linux; a contributor-wide setting would break on Windows
   machines. Recommend per-developer `settings.local.json` for now.
@@ -205,10 +205,6 @@ PreToolUse hook is the way to add it later).
 
 ## 7. Copied-text provenance
 
-- `claude.yml` trigger `if:` block and permissions: anthropics/claude-code-action
-  `examples/claude.yml` (MIT).
-- `claude-review.yml`: the "Run a skill" example on
-  https://code.claude.com/docs/en/github-actions.
 - Formatter/protect-files hook shape: https://code.claude.com/docs/en/hooks-guide.
 - ADR template: MADR 4 (`MIT OR CC0-1.0`), adapted.
 - `.editorconfig`: structure after ruff and rust-analyzer (MIT / Apache-2.0
