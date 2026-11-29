@@ -114,7 +114,10 @@ Tasks on the same line run in parallel; lines run in order.
   it defines (implemented in `garim-render`, with a fake for tests) has
   returned `Ok` into an output buffer that is not the input, or from the
   neutral frame otherwise. There is no public constructor and no
-  test-support one. A trait goes into `garim-core` only when it has two
+  test-support one, except `OutputFrame::neutral`, which can only produce
+  the neutral frame. `Mask` and `FacePose` are not in the draft; they are
+  added at the start of 4A and 4B, where their first users are (both
+  agreed by the maintainer on 2026-11-30). A trait goes into `garim-core` only when it has two
   implementations, the real one and the fake used in tests.
 - **0.6 Model and runtime in place.** The session adds both YuNet files
   (ADR-0006) under `licensing.md` (licence files, manifest entries, hashes,
@@ -271,7 +274,9 @@ numbers (section 7).
   off: within one second, measured on each system. Where a guest shows no
   indicator, the moment the capture device is closed is measured instead.
 - The other participant in these checks is the maintainer's own second
-  device, so nobody else appears in a picture an agent may look at.
+  device, or a guest of task 0.1 that joins with no camera attached
+  (agreed on 2026-11-30), so nobody else appears in a picture an agent
+  may look at.
 - With nothing reading Garim Camera: under one percent of one core over
   sixty seconds, with timers stopped rather than merely skipped.
 
@@ -342,7 +347,8 @@ In person, where the session cannot answer for the maintainer:
 - Prompts: approving the camera extension and the camera permission in
   System Settings; administrator prompts in the guests (UAC, the sudo
   password); enrolling a signing key if the Linux guest uses Secure Boot.
-- A second device to be "the other participant".
+- A second device to be "the other participant", where a guest cannot
+  stand in for it.
 - Agreeing, per session, before an agent looks at real camera output.
 
 Decisions:
@@ -459,17 +465,11 @@ Found on the way, to be used by later tasks:
 
 Waiting for the maintainer:
 
-1. **#14**: the plan of spike S1. Its meeting check uses the Windows
-   guest as the other participant, where section 6 lists a second device;
-   the red team left that for the maintainer.
-2. **Departures of task 0.5 from section 3**, to confirm before the freeze
-   in 0.8: `Mask` and `FacePose` are not in the draft and are added at the
-   start of 4A and 4B; `OutputFrame` has two makers, one of them public
-   (`OutputFrame::neutral`, which can only produce the neutral frame),
-   where 0.5 says one place and no public constructor.
-3. **`about.toml`** lacks `Apache-2.0 WITH LLVM-exception`, which
-   `deny.toml` allows; the licence bundle step of a release would fail.
-4. **#10** (how old a plan may be) and **#11** (the neutral shade).
+1. **Spike S1 (#14)**: the steps only a person can take (approving the
+   extension, camera permission, signing in to the meeting service).
+2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
+   no dependency uses it today.
+3. **#10** (how old a plan may be) and **#11** (the neutral shade).
 
 Added to later tasks by the work so far:
 
