@@ -59,11 +59,6 @@
       "Bash(xcrun notarytool *)",
       "Bash(xcrun stapler *)"
     ],
-    "ask": [
-      "Bash(sudo *)",
-      "Bash(modprobe *)",
-      "Bash(regsvr32 *)"
-    ],
     "deny": [
       "Bash(git push --force *)",
       "Bash(git push -f *)",
