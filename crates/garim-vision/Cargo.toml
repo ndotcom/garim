@@ -12,6 +12,5 @@ workspace = true
 [dependencies]
 garim-core.workspace = true
 ort.workspace = true
-tract-onnx.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

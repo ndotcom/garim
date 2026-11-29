@@ -131,7 +131,11 @@ but puts half-exited and turned faces out of scope.
   (<https://github.com/blakeblackshear/frigate/blob/58600ad642c26dbc7049bbc218f6c82d85e15afb/frigate/data_processing/common/face/detector.py>).
   They disagree on bundling; none refuses YuNet.
 - Debian ML policy draft: <https://salsa.debian.org/deeplearning-team/ml-policy/-/raw/master/ML-Policy.rst>.
-- Not verified: the SHA-256 of either file (computed in 0.6); whether
-  `tract` runs the dynamic-shape file (S2). The accuracy and speed figures
+- Outcome of spike S2 (2026-11-30, PR #19): both files ran in `ort` and in
+  `tract` on linux-x64, linux-arm64, osx-arm64, win-x64 and win-arm64 and
+  the outputs agreed (figures in ADR-0007), so 2026may was removed by the
+  rule above and 2023mar is the bundled detector. `tract` itself was then
+  removed (ADR-0007, "One runtime").
+- Not verified: the SHA-256 of either file (computed in 0.6). The accuracy and speed figures
   are the report's citations, not measurements made here.
 - Relates to ADR-0001, ADR-0003, ADR-0007.

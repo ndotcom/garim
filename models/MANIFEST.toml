@@ -16,16 +16,8 @@
 
 [[model]]
 name    = "yunet"
-purpose = "primary face detector (fixed input shape); spike S2 keeps one of the two yunet files"
+purpose = "primary face detector (fixed input shape; spike S2 kept this file, ADR-0006)"
 license = "MIT"
 source  = "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 file    = "face_detection_yunet_2023mar.onnx"
 sha256  = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
-
-[[model]]
-name    = "yunet"
-purpose = "primary face detector (dynamic input shape, upstream default); spike S2 keeps one of the two yunet files"
-license = "MIT"
-source  = "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2026may.onnx"
-file    = "face_detection_yunet_2026may.onnx"
-sha256  = "ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0"

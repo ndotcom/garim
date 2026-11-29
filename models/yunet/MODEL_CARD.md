@@ -11,22 +11,15 @@ computes no identity, embedding or attribute.
 | File | Bytes | SHA-256 | Upstream README |
 | --- | --- | --- | --- |
 | `face_detection_yunet_2023mar.onnx` | 232589 | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | "`face_detection_yunet_2023mar.onnx` has fixed input shape. OpenCV 4.x DNN infers on the exact shape of input image, but the ONNX Runtime engine in OpenCV 5.x requires dynamic dims for variable input sizes. See https://github.com/opencv/opencv_zoo/issues/44 for more information." (line 11) |
-| `face_detection_yunet_2026may.onnx` | 229738 | `ebafce4e3c118d6554634be5c27ab333b4c047a9a8c3faf1d7cf93101c22f0f0` | "the default model with **dynamic input shape**"; "It is re-exported from `face_detection_yunet_2023mar.onnx` with static H/W dims replaced by symbolic dims, allowing inference at any resolution without resizing." (line 10) |
 
 Upstream: <https://github.com/opencv/opencv_zoo>, commit
 `48b10fa505aeb51fbd127fc60a5c660040e823b7`, directory
 `models/face_detection_yunet/`. Line numbers on this card refer to that
 directory's `README.md` at that commit.
 
-Upstream sources disagree about the dynamic-input file: the zoo README
-(line 10) says it allows "inference at any resolution without resizing",
-while Garim's research note
-(`research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`, line 24)
-records, in the note's words, that libfacedetection's README states "that
-OpenCV DNN does not support the latest dynamic-input YuNet, so input must
-match the ONNX shape".
-
-Spike S2 (roadmap task 0.7) keeps one file and removes the other (ADR-0006).
+Garim bundles only this fixed-input file. Upstream's default is now a
+dynamic-input re-export, `face_detection_yunet_2026may.onnx` (README line
+10); spike S2 (roadmap task 0.7) ran both and kept this one (ADR-0006).
 
 ## Licence
 
@@ -49,7 +42,7 @@ commit `dca340aa082c71081a68d17db8e58b33a58a914b`, fetched 2026-11-29), and
 ADR-0006 records the same.
 
 The upstream README does not tell the two files apart on training; line 10
-says the 2026may file is a re-export of the 2023mar file. It says:
+says the dynamic-input file is a re-export of this one. It says:
 
 - line 3: "YuNet is a light-weight, fast and accurate face detection model,
   which achieves 0.834(AP_easy), 0.824(AP_medium), 0.708(AP_hard) on the
@@ -82,8 +75,7 @@ pinned commit:
 
 - Face size: "This model can detect **faces of pixels between around 10x10
   to 300x300** due to the training scheme." (README line 8)
-- Input size: the 2023mar file has a fixed input shape and the 2026may file
-  symbolic `height` and `width` dims (README lines 10 and 11). The demo
+- Input size: this file has a fixed input shape (README line 11). The demo
   creates the detector with `inputSize=[320, 320]` (`demo.py`, `[w, h]` per
   `yunet.py` line 15) and then calls `setInputSize([w, h])` with the image's
   own size (`demo.py`).

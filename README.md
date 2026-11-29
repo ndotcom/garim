@@ -24,7 +24,7 @@
 
 ## Planned stack
 
-Rust host (capture, inference with `ort`/`tract`, tracking, cover policy, rendering, tray UI) with native virtual-camera drivers: a Swift Core Media I/O camera extension on macOS, a C++ DirectShow filter plus a Media Foundation virtual camera on Windows, and v4l2loopback/PipeWire on Linux.
+Rust host (capture, inference with `ort`, tracking, cover policy, rendering, tray UI) with native virtual-camera drivers: a Swift Core Media I/O camera extension on macOS, a C++ DirectShow filter plus a Media Foundation virtual camera on Windows, and v4l2loopback/PipeWire on Linux.
 
 ## License
 

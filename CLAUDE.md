@@ -107,8 +107,8 @@ Platform drivers are built separately and only on their OS:
   allocation is the exception ADR-0008 records) is allocation-free per
   frame: reuse buffers, no `clone()` of frames, measure with criterion
   before and after. Target: 720p30 on a 2018-class laptop CPU.
-- Inference: `ort` with `load-dynamic` and EP fallback to CPU; `tract` is the
-  pure-Rust fallback. Never hard-require a GPU.
+- Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
+  second runtime (ADR-0007). Never hard-require a GPU.
 - `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment.
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
