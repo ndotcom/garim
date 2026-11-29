@@ -1,5 +1,6 @@
 # Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint, and the
-# model licence checker with its own tests.
+# model licence checker with its own tests. The nextest jobs first fetch ONNX
+# Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests.
 # Platform drivers (Swift CMIO extension, C++ DirectShow filter) get their own
 # jobs once the targets exist; see the TODO jobs at the bottom.
 name: CI
@@ -61,11 +62,17 @@ jobs:
           fi
 
   test:
+    # The name uses matrix.os only: `nextest (<os>)` are required checks.
     name: nextest (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest, windows-11-arm]
+        include:
+          - { os: ubuntu-24.04, rid: linux-x64 }
+          - { os: ubuntu-24.04-arm, rid: linux-arm64 }
+          - { os: macos-latest, rid: osx-arm64 }
+          - { os: windows-latest, rid: win-x64 }
+          - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -76,6 +83,24 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+      # The work directory is outside target/ because Swatinem/rust-cache's
+      # post step removes files under target/ (its src/cleanup.ts).
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg
+          key: onnxruntime-nupkg-${{ runner.os }}-7e35fdb4f5adb62f01e60798e2e5ed05108f5fbbe1cca03fbcc37903cf7c5e3b
+      - name: fetch ONNX Runtime
+        shell: bash
+        run: |
+          lib=$(python scripts/fetch_onnxruntime.py --rid "${{ matrix.rid }}" --work-dir "$RUNNER_TEMP/onnxruntime")
+          python -c 'import ctypes,sys; ctypes.CDLL(sys.argv[1]).OrtGetApiBase' "$lib"
+          # CI-only name, read by spike S2's tests.
+          echo "GARIM_ONNXRUNTIME_TEST_LIBRARY=$lib" >> "$GITHUB_ENV"
+          GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
       - run: cargo nextest run --locked --workspace --all-features --profile ci
       - run: cargo test --locked --workspace --doc
 
@@ -107,6 +132,16 @@ jobs:
         run: test -z "$(git ls-files models/cache models/optional)"
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
+      # The oldest Python the fetch script supports (ADR-0007). Not put on
+      # PATH: the steps above use the runner's python3, which the model
+      # checker needs (3.11 or newer, for tomllib).
+      - uses: actions/setup-python@v7
+        id: py39
+        with:
+          python-version: '3.9'
+          update-environment: false
+      - name: fetch_onnxruntime.py tests on Python 3.9
+        run: '"${{ steps.py39.outputs.python-path }}" scripts/test_fetch_onnxruntime.py'
 
   # TODO(platform): enable when platform/macos has an Xcode project.
   # macos-extension:
