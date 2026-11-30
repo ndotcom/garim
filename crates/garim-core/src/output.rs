@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Making the output frame: the plan checks and the one path to the cover.
+//! Making the output frame: the plan checks, the one path to the cover, and
+//! the proof that a frame left `garim-core` for the slot it was written in.
 //!
 //! An [`OutputFrame`] is either the neutral frame or what a [`Cover`] wrote
 //! over a freshly neutral-filled buffer. The compiler enforces this rather
@@ -9,39 +10,96 @@
 //! stale buffer or of the camera picture reaches an output frame unless a
 //! cover wrote it there (ADR-0004: an error never falls through to the raw
 //! frame).
+//!
+//! A transport lends its slot as an [`OutputLoan`], keeps the loan's
+//! [`SlotId`], and after [`compose`] calls [`OutputFrame::publish`] with
+//! it. Only the [`Published`] proof that returns lets its push function
+//! run. Dropping a loan or an output frame publishes nothing; there is no
+//! commit on drop, and the transport's next lend reclaims the slot.
 
 mod sealed;
 
 use std::fmt;
+use std::ops::Range;
 
 use crate::cover::{CoverPlan, CoverRegion};
 use crate::error::StageError;
 use crate::frame::{Frame, FrameMut};
-use crate::signal::PolicyOutput;
+use crate::signal::{PolicyConfig, PolicyOutput};
 
-pub use sealed::OutputFrame;
+pub use sealed::{OutputFrame, Published};
 
-/// The oldest plan, in frames of the same capture generation, that
-/// [`compose`] still applies. It is the frame-count form of the inference
-/// timeout: a plan older than this falls back to the neutral frame.
-/// Sequence numbers count every captured frame, dropped ones included, so
-/// the age is in captured frames, not processed ones.
-///
-/// Provisional until phase 2 chooses it, for the lowest frame rate supported,
-/// with precedent: pass-through policies may need a shorter limit, and a time
-/// bound may replace the frame count
-/// (<https://github.com/ndotcom/garim/issues/10>).
-pub const MAX_PLAN_AGE: u64 = 15;
+/// Identity of one output slot: the address range of the slot's bytes. Two
+/// live loans over one memory cannot exist in safe code, so it tells slots
+/// apart; it guards against a frame written into one slot being published
+/// as another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SlotId {
+    start: usize,
+    end: usize,
+}
+
+/// Prints the slot's length, never its addresses, which would tell a log
+/// reader where memory lies.
+impl fmt::Debug for SlotId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlotId")
+            .field("len", &self.end.saturating_sub(self.start))
+            .finish()
+    }
+}
+
+impl SlotId {
+    fn of(range: Range<usize>) -> SlotId {
+        SlotId {
+            start: range.start,
+            end: range.end,
+        }
+    }
+}
+
+/// A transport's output slot, lent to [`compose`] for one frame. Dropping it
+/// publishes nothing and writes nothing.
+#[derive(Debug)]
+pub struct OutputLoan<'a> {
+    frame: FrameMut<'a>,
+}
+
+impl<'a> OutputLoan<'a> {
+    /// Lends `frame`, the slot's memory. The view must be the whole region
+    /// the driver reads, stride padding included: bytes outside it are not
+    /// filled and a driver reading them would see whatever they held.
+    pub fn new(frame: FrameMut<'a>) -> OutputLoan<'a> {
+        OutputLoan { frame }
+    }
+
+    /// The slot's identity, to pass to [`OutputFrame::publish`].
+    pub fn id(&self) -> SlotId {
+        SlotId::of(self.frame.byte_range())
+    }
+}
+
+/// The frame was published against a slot other than the one it was written
+/// in; nothing was published.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("output frame was not written in the lent slot")]
+pub struct WrongSlot;
+
+/// Whether two address ranges share a byte. Empty and adjacent ranges do not.
+pub(crate) fn ranges_overlap(a: Range<usize>, b: Range<usize>) -> bool {
+    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+}
 
 /// What a [`Cover`] gets: the input frame and the plan it is covered under.
 /// Only [`compose`] (and test support) make one, so a cover only ever sees a
 /// plan that matched its frame, except through `test_support::run_cover`.
 ///
 /// ```compile_fail
-/// use garim_core::{CaptureGeneration, CoverInput, CoverPlan, FrameBuffer, FrameSize, PixelFormat};
+/// use garim_core::{CaptureGeneration, CaptureTime, CoverInput, CoverPlan, FrameBuffer, FrameSize, PixelFormat};
 /// let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
+/// let time = CaptureTime::from_duration(std::time::Duration::ZERO);
 /// let plan = CoverPlan::new();
-/// let input = CoverInput { frame: buffer.frame(CaptureGeneration::next(), 0), plan: &plan };
+/// let input = CoverInput { frame: buffer.frame(CaptureGeneration::next(), 0, time), plan: &plan };
 /// ```
 ///
 /// ```
@@ -81,9 +139,9 @@ impl fmt::Debug for CoverInput<'_> {
 /// Draws the output of one frame: the cover, blur, whole-frame cover or pass
 /// through that the policy decided.
 pub trait Cover {
-    /// An implementation writes every byte of every plane of `out`, stride
-    /// padding included, in every state, in `out`'s own format, and returns
-    /// `Err` for a format pair it cannot convert.
+    /// An implementation writes every byte of `out`, stride padding
+    /// included, in every state, and every pixel's fourth byte is 0xFF. It
+    /// returns `Err` when it cannot draw.
     ///
     /// Privacy obligation (ADR-0004): camera pixels are copied unchanged only
     /// under `NoPerson` and `FaceNotFound(ShowAsIs)`; under
@@ -98,6 +156,8 @@ pub trait Cover {
 /// Why [`compose`] sent the neutral frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fallback {
+    /// The input and output views share memory.
+    OverlappingBuffers,
     /// The plan's policy was `Neutral`.
     NeutralPolicy,
     /// The plan was never begun.
@@ -105,9 +165,11 @@ pub enum Fallback {
     /// The plan was made for a frame of another format, size or capture
     /// generation.
     PlanForAnotherFrame,
-    /// The plan is more than [`MAX_PLAN_AGE`] frames older than the input.
+    /// The plan's frame was captured more than
+    /// [`PolicyConfig::max_plan_age`] before the input.
     PlanTooOld,
-    /// The plan was made for a later frame than the input.
+    /// The plan was made for a later frame than the input, by sequence or by
+    /// capture time.
     PlanFromTheFuture,
     /// The input and output sizes differ.
     SizeMismatch,
@@ -120,7 +182,17 @@ pub enum Fallback {
 /// Why the plan cannot be applied to `input` and `out`, if it cannot. The
 /// order of the checks decides only which reason is reported; every refusal
 /// sends the neutral frame.
-fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fallback> {
+fn refusal(
+    input: &Frame<'_>,
+    plan: &CoverPlan,
+    config: &PolicyConfig,
+    out: &FrameMut<'_>,
+) -> Option<Fallback> {
+    // Safe code cannot build a `Frame` and a `FrameMut` over the same bytes,
+    // so no test reaches this; it guards memory a transport lends twice.
+    if ranges_overlap(input.byte_range(), out.byte_range()) {
+        return Some(Fallback::OverlappingBuffers);
+    }
     let Some(stamp) = plan.stamp() else {
         return Some(Fallback::PlanNeverBegun);
     };
@@ -128,16 +200,19 @@ fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fa
         return Some(Fallback::NeutralPolicy);
     }
     // The format too: a capture that changed format without a new generation
-    // must not match an old plan. The output format need not match.
+    // must not match an old plan.
     let same_frame = stamp.format() == input.format()
         && stamp.size() == input.size()
         && stamp.generation() == input.generation();
     if !same_frame {
         return Some(Fallback::PlanForAnotherFrame);
     }
-    match input.sequence().checked_sub(stamp.sequence()) {
+    if input.sequence() < stamp.sequence() {
+        return Some(Fallback::PlanFromTheFuture);
+    }
+    match input.time().checked_duration_since(stamp.time()) {
         None => return Some(Fallback::PlanFromTheFuture),
-        Some(age) if age > MAX_PLAN_AGE => return Some(Fallback::PlanTooOld),
+        Some(age) if age > config.max_plan_age() => return Some(Fallback::PlanTooOld),
         Some(_) => {}
     }
     if input.size() != out.size() {
@@ -150,32 +225,33 @@ fn refusal(input: &Frame<'_>, plan: &CoverPlan, out: &FrameMut<'_>) -> Option<Fa
     None
 }
 
-/// Makes the output frame for `input` in `out`.
+/// Makes the output frame for `input` in the lent slot `out`.
 ///
-/// Sends the neutral frame, without calling `cover`, when the plan was never
-/// begun, its policy is `Neutral`, it was made for another format, size or
-/// generation, it comes from a later frame or more than [`MAX_PLAN_AGE`]
-/// frames earlier, the input and output sizes differ, or a `Covered` or
-/// `Holding` plan has no region; [`OutputFrame::fallback`] says which.
-/// Otherwise it fills all of `out` with the neutral fill, then lets `cover`
-/// write over it, so bytes the cover leaves unwritten are neutral, never
-/// stale. If the cover errs, all of `out` is filled again and the error is
-/// recorded as [`Fallback::CoverFailed`]. It never copies the source into
-/// `out`; input and output formats need not match (the cover converts or
-/// errs).
+/// Sends the neutral frame, without calling `cover`, when the input and
+/// output share memory, the plan was never begun, its policy is `Neutral`,
+/// it was made for another format, size or generation, it comes from a later
+/// frame or from more than [`PolicyConfig::max_plan_age`] of capture time
+/// earlier, the input and output sizes differ, or a `Covered` or `Holding`
+/// plan has no region; [`OutputFrame::fallback`] says which. Otherwise it
+/// fills all of `out` with the neutral fill, then lets `cover` write over
+/// it, so bytes the cover leaves unwritten are neutral, never stale. If the
+/// cover errs, all of `out` is filled again and the error is recorded as
+/// [`Fallback::CoverFailed`]. It never copies the source into `out`.
 ///
 /// Called once per input frame. The preview is derived from the returned
-/// frame, never from a second call. A transport either copies from
-/// [`OutputFrame::plane`] or releases its own slot only by consuming the
-/// returned frame. It does not log: the output thread logs when `fallback()`
-/// or `is_neutral()` changes. A panic inside the cover is not caught here.
+/// frame, never from a second call. A transport sends the slot only after
+/// [`OutputFrame::publish`] returns its proof. It does not log: the output
+/// thread logs when `fallback()` or `is_neutral()` changes. A panic inside
+/// the cover is not caught here.
 pub fn compose<'a>(
     input: Frame<'_>,
     plan: &CoverPlan,
+    config: &PolicyConfig,
     cover: &mut dyn Cover,
-    out: FrameMut<'a>,
+    out: OutputLoan<'a>,
 ) -> OutputFrame<'a> {
-    if let Some(reason) = refusal(&input, plan, &out) {
+    let out = out.frame;
+    if let Some(reason) = refusal(&input, plan, config, &out) {
         return sealed::from_filled(out.into_neutral(), PolicyOutput::Neutral, Some(reason));
     }
     let mut filled = out.into_neutral();
@@ -189,24 +265,27 @@ pub fn compose<'a>(
     }
 }
 
-// No test here tries to build an `OutputFrame` outside `sealed`: the compiler
-// rejects it (E0451 "field `frame` of struct `OutputFrame` is private" for a
-// literal, through an alias, a turbofish or a macro alike), and
-// `#![forbid(unsafe_code)]` rejects a transmute.
+// No test here tries to build an `OutputFrame` or a `Published` outside
+// `sealed`: the compiler rejects it (E0451 "field `frame` of struct
+// `OutputFrame` is private" for a literal, through an alias, a turbofish or a
+// macro alike), and `#![forbid(unsafe_code)]` rejects a transmute.
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cover::{CoverPlan, CoverRegion};
     use crate::error::{Recovery, Stage, StageError};
-    use crate::frame::{CaptureGeneration, FrameBuffer, FrameSize, PixelFormat, plane_geometry};
+    use crate::frame::{
+        CaptureGeneration, CaptureTime, CapturedFrame, FrameBuffer, FrameSize, PixelFormat,
+        plane_geometry,
+    };
     use crate::geometry::PixelRect;
     use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use crate::test_support::{FakeCover, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
     use proptest::prelude::*;
+    use std::time::Duration;
 
     const PADDING: usize = 6;
-    const FORMATS: [PixelFormat; 3] = [PixelFormat::Nv12, PixelFormat::Yuyv422, PixelFormat::Bgra8];
     const ERROR: StageError = StageError {
         stage: Stage::Render,
         recovery: Recovery::Retry,
@@ -225,6 +304,14 @@ mod tests {
         fixed_generation(1)
     }
 
+    fn at(millis: u64) -> CaptureTime {
+        CaptureTime::from_duration(Duration::from_millis(millis))
+    }
+
+    fn config() -> PolicyConfig {
+        PolicyConfig::default()
+    }
+
     fn rect(x: i32, y: i32, width: u32, height: u32) -> PixelRect {
         PixelRect {
             x,
@@ -234,11 +321,10 @@ mod tests {
         }
     }
 
-    /// A buffer whose every stride is the row plus `PADDING` bytes.
-    fn padded(format: PixelFormat, size: FrameSize) -> FrameBuffer {
-        let stride = |plane| plane_geometry(format, size, plane).unwrap().0 + PADDING;
-        let second = (format.plane_count() == 2).then(|| stride(1));
-        FrameBuffer::with_strides(format, size, stride(0), second).unwrap()
+    /// A buffer whose stride is the row plus `PADDING` bytes.
+    fn padded(size: FrameSize) -> FrameBuffer {
+        let stride = plane_geometry(PixelFormat::Bgra8, size).unwrap().0 + PADDING;
+        FrameBuffer::with_strides(PixelFormat::Bgra8, size, stride).unwrap()
     }
 
     /// Every byte, padding included, takes a value in 0x11..=0x17, none of
@@ -248,20 +334,19 @@ mod tests {
     }
 
     fn fill(buffer: &mut FrameBuffer, value: impl Fn(usize) -> u8) {
-        let mut view = buffer.frame_mut();
-        for plane in 0..2 {
-            if let Some((bytes, _)) = view.plane_mut(plane) {
-                for (i, byte) in bytes.iter_mut().enumerate() {
-                    *byte = value(i);
-                }
-            }
+        for (i, byte) in buffer.frame_mut().plane_mut().0.iter_mut().enumerate() {
+            *byte = value(i);
         }
     }
 
-    fn picture(format: PixelFormat, size: FrameSize) -> FrameBuffer {
-        let mut buffer = padded(format, size);
+    fn picture(size: FrameSize) -> FrameBuffer {
+        let mut buffer = padded(size);
         fill(&mut buffer, |i| 0x11 + (i % 7) as u8);
         buffer
+    }
+
+    fn lend(buffer: &mut FrameBuffer) -> OutputLoan<'_> {
+        OutputLoan::new(buffer.frame_mut())
     }
 
     /// An input picture and an output slot that still holds a stale picture,
@@ -272,10 +357,10 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(input: PixelFormat, output: PixelFormat) -> Fixture {
+        fn new() -> Fixture {
             Fixture {
-                input: picture(input, frame_size()),
-                slot: picture(output, frame_size()),
+                input: picture(frame_size()),
+                slot: picture(frame_size()),
             }
         }
     }
@@ -283,68 +368,55 @@ mod tests {
     fn plan_for(frame: &Frame<'_>, policy: PolicyOutput) -> CoverPlan {
         let mut plan = CoverPlan::new();
         plan.begin(frame.stamp(), policy);
-        assert!(plan.push(CoverRegion::new(rect(1, 1, 2, 2), None).unwrap()));
+        assert!(plan.push(CoverRegion::new(rect(1, 1, 2, 2), None, None).unwrap()));
         plan
     }
 
-    fn bytes_of<'b>(
-        output: &'b OutputFrame<'_>,
-    ) -> impl Iterator<Item = (usize, usize, usize, u8)> + 'b {
-        (0..2)
-            .filter_map(|plane| output.plane(plane).map(|p| (plane, p)))
-            .flat_map(|(plane, (bytes, stride))| {
-                bytes
-                    .iter()
-                    .enumerate()
-                    .map(move |(offset, byte)| (plane, offset, stride, *byte))
-            })
+    /// (offset, stride, byte) for every byte of the output's plane.
+    fn bytes_of<'b>(output: &'b OutputFrame<'_>) -> impl Iterator<Item = (usize, usize, u8)> + 'b {
+        let (bytes, stride) = output.plane();
+        bytes
+            .iter()
+            .enumerate()
+            .map(move |(offset, byte)| (offset, stride, *byte))
     }
 
     /// The neutral byte at `offset` of a plane with `stride`: the BGRA
     /// pattern restarts at each row start, padding and short tail included.
-    fn neutral_byte(format: PixelFormat, offset: usize, stride: usize) -> u8 {
-        match format {
-            PixelFormat::Bgra8 => BGRA_NEUTRAL[(offset % stride) % 4],
-            PixelFormat::Nv12 | PixelFormat::Yuyv422 => 0x80,
-        }
+    fn neutral_byte(offset: usize, stride: usize) -> u8 {
+        BGRA_NEUTRAL[(offset % stride) % 4]
     }
 
     fn assert_neutral(output: &OutputFrame<'_>) {
-        for (plane, offset, stride, byte) in bytes_of(output) {
-            let expected = neutral_byte(output.format(), offset, stride);
-            assert_eq!(byte, expected, "plane {plane} byte {offset} is not neutral");
+        for (offset, stride, byte) in bytes_of(output) {
+            assert_eq!(
+                byte,
+                neutral_byte(offset, stride),
+                "byte {offset} is not neutral"
+            );
         }
     }
 
-    fn any_format() -> impl Strategy<Value = PixelFormat> {
-        prop_oneof![
-            Just(PixelFormat::Nv12),
-            Just(PixelFormat::Yuyv422),
-            Just(PixelFormat::Bgra8)
-        ]
-    }
-
-    /// Any accepted size for `format` up to 16 by 16: dimensions the format
-    /// subsamples are rounded up to even.
-    fn accepted_size(format: PixelFormat, width: u32, height: u32) -> FrameSize {
-        let even = |n: u32| n.next_multiple_of(2);
-        match format {
-            PixelFormat::Nv12 => size(even(width), even(height)),
-            PixelFormat::Yuyv422 => size(even(width), height),
-            PixelFormat::Bgra8 => size(width, height),
+    /// What `FakeCover::marker` leaves: 0x5A, except an opaque alpha byte in
+    /// every pixel.
+    fn assert_marker(output: &OutputFrame<'_>) {
+        let row = plane_geometry(PixelFormat::Bgra8, output.size()).unwrap().0;
+        for (offset, stride, byte) in bytes_of(output) {
+            let column = offset % stride;
+            let expected = if column < row && column % 4 == 3 {
+                0xFF
+            } else {
+                0x5A
+            };
+            assert_eq!(byte, expected, "byte {offset}");
         }
     }
 
     /// A plane pre-filled with 0x33, which is not in the neutral pattern:
     /// its stride is the row plus `stride_extra`, and its length the minimum
     /// for its rows plus `tail`.
-    fn stale_plane(
-        format: PixelFormat,
-        size: FrameSize,
-        plane: usize,
-        (stride_extra, tail): (usize, usize),
-    ) -> (Vec<u8>, usize) {
-        let (row, rows) = plane_geometry(format, size, plane).unwrap();
+    fn stale_plane(size: FrameSize, (stride_extra, tail): (usize, usize)) -> (Vec<u8>, usize) {
+        let (row, rows) = plane_geometry(PixelFormat::Bgra8, size).unwrap();
         let stride = row + stride_extra;
         (vec![0x33; stride * (rows - 1) + row + tail], stride)
     }
@@ -352,75 +424,50 @@ mod tests {
     proptest! {
         #[test]
         fn neutral_fill_leaves_no_byte_unwritten_for_any_accepted_layout(
-            format in any_format(), width in 1_u32..=16, height in 1_u32..=16,
-            first in (0_usize..6, 0_usize..6), second in (0_usize..6, 0_usize..6),
+            width in 1_u32..=16, height in 1_u32..=16, layout in (0_usize..6, 0_usize..6),
         ) {
-            let size = accepted_size(format, width, height);
-            let (mut bytes, stride) = stale_plane(format, size, 0, first);
-            let mut chroma = (format.plane_count() == 2).then(|| stale_plane(format, size, 1, second));
-            let chroma_view = chroma.as_mut().map(|(bytes, stride)| (&mut bytes[..], *stride));
-            let view = FrameMut::new(format, size, (&mut bytes, stride), chroma_view).unwrap();
-            let output = OutputFrame::neutral(view);
-            for (plane, offset, stride, byte) in bytes_of(&output) {
-                prop_assert_eq!(byte, neutral_byte(format, offset, stride), "plane {} byte {}", plane, offset);
+            let size = size(width, height);
+            let (mut bytes, stride) = stale_plane(size, layout);
+            let view = FrameMut::new(PixelFormat::Bgra8, size, (&mut bytes, stride)).unwrap();
+            let output = OutputFrame::neutral(OutputLoan::new(view));
+            for (offset, stride, byte) in bytes_of(&output) {
+                prop_assert_eq!(byte, neutral_byte(offset, stride), "byte {}", offset);
             }
+        }
+
+        #[test]
+        fn ranges_overlap_agrees_with_a_byte_scan(
+            a in 0_usize..8, b in 0_usize..8, c in 0_usize..8, d in 0_usize..8,
+        ) {
+            let (first, second) = (a.min(b)..a.max(b), c.min(d)..c.max(d));
+            let scanned = first.clone().any(|byte| second.contains(&byte));
+            prop_assert_eq!(ranges_overlap(first, second), scanned);
         }
     }
 
-    fn assert_every_byte(output: &OutputFrame<'_>, value: u8) {
-        for (plane, offset, _, byte) in bytes_of(output) {
-            assert_eq!(byte, value, "plane {plane} byte {offset}");
-        }
+    #[test]
+    fn adjacent_or_empty_ranges_do_not_overlap() {
+        assert!(!ranges_overlap(0..2, 2..4));
+        assert!(!ranges_overlap(2..4, 0..2));
+        assert!(!ranges_overlap(3..3, 0..8));
+        assert!(!ranges_overlap(0..8, 3..3));
+        assert!(ranges_overlap(0..3, 2..5));
+        assert!(ranges_overlap(2..5, 0..3));
     }
 
     #[test]
     fn neutral_fill_is_the_formats_neutral_pattern() {
-        let mut nv12 = FrameBuffer::new(PixelFormat::Nv12, size(2, 2)).unwrap();
-        let mut yuyv = FrameBuffer::new(PixelFormat::Yuyv422, size(2, 2)).unwrap();
         let mut bgra = FrameBuffer::new(PixelFormat::Bgra8, size(2, 2)).unwrap();
-        for buffer in [&mut nv12, &mut yuyv, &mut bgra] {
-            fill(buffer, |_| 0x11);
-        }
-        let nv12 = OutputFrame::neutral(nv12.frame_mut());
-        assert_eq!(nv12.plane(0).map(|p| p.0), Some(&[0x80_u8; 4][..]));
-        assert_eq!(nv12.plane(1).map(|p| p.0), Some(&[0x80_u8; 2][..]));
-        let yuyv = OutputFrame::neutral(yuyv.frame_mut());
-        assert_eq!(yuyv.plane(0).map(|p| p.0), Some(&[0x80_u8; 8][..]));
-        let bgra = OutputFrame::neutral(bgra.frame_mut());
-        assert_eq!(
-            bgra.plane(0).map(|p| p.0),
-            Some(&BGRA_NEUTRAL.repeat(4)[..])
-        );
-    }
-
-    #[test]
-    fn neutral_overwrites_stride_padding() {
-        for format in [PixelFormat::Nv12, PixelFormat::Yuyv422] {
-            let mut slot = picture(format, frame_size());
-            let output = OutputFrame::neutral(slot.frame_mut());
-            for plane in 0..format.plane_count() {
-                let (row, _) = plane_geometry(format, frame_size(), plane).unwrap();
-                let (bytes, stride) = output.plane(plane).unwrap();
-                let padding: Vec<u8> = bytes
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| i % stride >= row)
-                    .map(|(_, b)| *b)
-                    .collect();
-                assert!(!padding.is_empty());
-                assert!(
-                    padding.iter().all(|b| *b == 0x80),
-                    "{format:?} plane {plane}"
-                );
-            }
-        }
+        fill(&mut bgra, |_| 0x11);
+        let bgra = OutputFrame::neutral(lend(&mut bgra));
+        assert_eq!(bgra.plane().0, &BGRA_NEUTRAL.repeat(4)[..]);
     }
 
     #[test]
     fn neutral_fill_of_bgra_padding_with_a_stride_not_a_multiple_of_four() {
-        let mut slot = picture(PixelFormat::Bgra8, frame_size());
-        let output = OutputFrame::neutral(slot.frame_mut());
-        let (bytes, stride) = output.plane(0).unwrap();
+        let mut slot = picture(frame_size());
+        let output = OutputFrame::neutral(lend(&mut slot));
+        let (bytes, stride) = output.plane();
         assert_ne!(stride % 4, 0);
         for (offset, byte) in bytes.iter().enumerate() {
             assert_eq!(*byte, BGRA_NEUTRAL[(offset % stride) % 4], "byte {offset}");
@@ -429,23 +476,21 @@ mod tests {
 
     #[test]
     fn neutral_without_input_overwrites_every_byte_of_the_buffer() {
-        for format in FORMATS {
-            let mut slot = picture(format, frame_size());
-            let output = OutputFrame::neutral(slot.frame_mut());
-            assert_neutral(&output);
-            assert!(output.is_neutral());
-            assert_eq!(output.fallback(), None);
-        }
+        let mut slot = picture(frame_size());
+        let output = OutputFrame::neutral(lend(&mut slot));
+        assert_neutral(&output);
+        assert!(output.is_neutral());
+        assert_eq!(output.fallback(), None);
     }
 
     #[test]
     fn compose_wraps_what_the_cover_wrote_when_it_succeeds() {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = FakeCover::marker();
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
-        assert_every_byte(&output, 0x5A);
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        assert_marker(&output);
         assert_eq!(
             (output.policy(), output.fallback()),
             (PolicyOutput::Covered, None)
@@ -456,42 +501,41 @@ mod tests {
 
     #[test]
     fn compose_sends_the_neutral_frame_when_cover_errors() {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = FakeCover::failing(ERROR);
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
         assert_neutral(&output);
         assert_eq!(cover.calls(), 1);
     }
 
     #[test]
     fn compose_leaves_no_input_pixel_when_cover_fails_after_writing_part_of_the_output() {
-        for format in FORMATS {
-            let mut f = Fixture::new(format, format);
-            let frame = f.input.frame(generation(), 0);
-            let plan = plan_for(&frame, PolicyOutput::Covered);
-            let mut cover = FakeCover::partial_then_failing(ERROR);
-            let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
-            assert_neutral(&output);
-            assert_eq!(output.fallback(), Some(Fallback::CoverFailed(ERROR)));
-        }
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let mut cover = FakeCover::partial_then_failing(ERROR);
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        assert_neutral(&output);
+        assert_eq!(output.fallback(), Some(Fallback::CoverFailed(ERROR)));
     }
 
-    /// Composes with a plan prepared by `plan`, expecting the neutral frame
-    /// for `reason` without the cover being called.
+    /// Composes the input frame `(sequence, time)` with a plan prepared by
+    /// `plan`, expecting the neutral frame for `reason` without the cover
+    /// being called.
     fn assert_refused(
         plan: impl Fn(&Frame<'_>) -> CoverPlan,
         slot_size: FrameSize,
-        sequence: u64,
+        (sequence, time): (u64, CaptureTime),
         reason: Fallback,
     ) {
-        let input = picture(PixelFormat::Bgra8, frame_size());
-        let mut slot = picture(PixelFormat::Bgra8, slot_size);
-        let frame = input.frame(generation(), sequence);
+        let input = picture(frame_size());
+        let mut slot = picture(slot_size);
+        let frame = input.frame(generation(), sequence, time);
         let plan = plan(&frame);
         let mut cover = FakeCover::marker();
-        let output = compose(frame, &plan, &mut cover, slot.frame_mut());
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut slot));
         assert_eq!(output.fallback(), Some(reason));
         assert!(output.is_neutral());
         assert_neutral(&output);
@@ -503,7 +547,7 @@ mod tests {
         assert_refused(
             |f| plan_for(f, PolicyOutput::Neutral),
             frame_size(),
-            0,
+            (0, at(0)),
             Fallback::NeutralPolicy,
         );
     }
@@ -513,7 +557,7 @@ mod tests {
         assert_refused(
             |_| CoverPlan::new(),
             frame_size(),
-            0,
+            (0, at(0)),
             Fallback::PlanNeverBegun,
         );
     }
@@ -523,7 +567,7 @@ mod tests {
         assert_refused(
             |f| plan_for(f, PolicyOutput::Covered),
             size(8, 4),
-            0,
+            (0, at(0)),
             Fallback::SizeMismatch,
         );
     }
@@ -533,74 +577,120 @@ mod tests {
         assert_refused(
             |_| CoverPlan::new(),
             size(8, 4),
-            0,
+            (0, at(0)),
             Fallback::PlanNeverBegun,
         );
     }
 
     #[test]
-    fn compose_sends_the_neutral_frame_when_the_plan_was_made_for_another_input_format() {
-        let other = picture(PixelFormat::Nv12, frame_size());
-        let plan = |f: &Frame<'_>| {
-            plan_for(
-                &other.frame(f.generation(), f.sequence()),
-                PolicyOutput::Covered,
-            )
-        };
-        assert_refused(plan, frame_size(), 0, Fallback::PlanForAnotherFrame);
-    }
-
-    #[test]
     fn compose_sends_the_neutral_frame_when_the_plan_was_made_for_another_frame_size() {
-        let other = picture(PixelFormat::Bgra8, size(8, 4));
+        let other = picture(size(8, 4));
         let plan = |f: &Frame<'_>| {
-            plan_for(
-                &other.frame(f.generation(), f.sequence()),
-                PolicyOutput::Covered,
-            )
+            let stamp = other.frame(f.generation(), f.sequence(), f.time());
+            plan_for(&stamp, PolicyOutput::Covered)
         };
-        assert_refused(plan, frame_size(), 0, Fallback::PlanForAnotherFrame);
+        assert_refused(
+            plan,
+            frame_size(),
+            (0, at(0)),
+            Fallback::PlanForAnotherFrame,
+        );
     }
 
     #[test]
     fn compose_sends_the_neutral_frame_when_the_plan_comes_from_another_capture_generation() {
-        let other = picture(PixelFormat::Bgra8, frame_size());
+        let other = picture(frame_size());
         let plan = |f: &Frame<'_>| {
-            plan_for(
-                &other.frame(fixed_generation(2), f.sequence()),
-                PolicyOutput::Covered,
-            )
+            let stamp = other.frame(fixed_generation(2), f.sequence(), f.time());
+            plan_for(&stamp, PolicyOutput::Covered)
         };
-        assert_refused(plan, frame_size(), 0, Fallback::PlanForAnotherFrame);
+        assert_refused(
+            plan,
+            frame_size(),
+            (0, at(0)),
+            Fallback::PlanForAnotherFrame,
+        );
+    }
+
+    /// A plan for frame `sequence` of `generation()`, captured at `time`.
+    fn plan_at(sequence: u64, time: CaptureTime) -> impl Fn(&Frame<'_>) -> CoverPlan {
+        let other = picture(frame_size());
+        move |f: &Frame<'_>| {
+            let stamp = other.frame(f.generation(), sequence, time);
+            plan_for(&stamp, PolicyOutput::Covered)
+        }
     }
 
     #[test]
     fn compose_sends_the_neutral_frame_when_the_plan_is_older_than_the_limit() {
-        let other = picture(PixelFormat::Bgra8, frame_size());
-        let plan = |f: &Frame<'_>| plan_for(&other.frame(f.generation(), 0), PolicyOutput::Covered);
-        assert_refused(plan, frame_size(), MAX_PLAN_AGE + 1, Fallback::PlanTooOld);
-    }
-
-    #[test]
-    fn compose_accepts_a_plan_exactly_at_the_limit() {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let plan = plan_for(&f.input.frame(generation(), 0), PolicyOutput::Covered);
-        let mut cover = FakeCover::marker();
-        let output = compose(
-            f.input.frame(generation(), MAX_PLAN_AGE),
-            &plan,
-            &mut cover,
-            f.slot.frame_mut(),
+        assert_refused(
+            plan_at(0, at(0)),
+            frame_size(),
+            (1, at(501)),
+            Fallback::PlanTooOld,
         );
-        assert_eq!(output.fallback(), None);
-        assert_eq!(cover.calls(), 1);
     }
 
     #[test]
     fn compose_refuses_a_plan_from_a_later_frame() {
-        let other = picture(PixelFormat::Bgra8, frame_size());
-        let plan = |f: &Frame<'_>| plan_for(&other.frame(f.generation(), 5), PolicyOutput::Covered);
-        assert_refused(plan, frame_size(), 4, Fallback::PlanFromTheFuture);
+        assert_refused(
+            plan_at(5, at(0)),
+            frame_size(),
+            (4, at(100)),
+            Fallback::PlanFromTheFuture,
+        );
+    }
+
+    #[test]
+    fn compose_refuses_a_plan_captured_after_the_input() {
+        assert_refused(
+            plan_at(3, at(200)),
+            frame_size(),
+            (3, at(100)),
+            Fallback::PlanFromTheFuture,
+        );
+    }
+
+    /// The fallback of composing input frame `sequence`, captured `age`
+    /// after a `Covered` plan for frame 0 at time zero.
+    fn fallback_at_age(sequence: u64, age: Duration) -> Option<Fallback> {
+        let mut f = Fixture::new();
+        let plan = plan_for(
+            &f.input.frame(generation(), 0, at(0)),
+            PolicyOutput::Covered,
+        );
+        let input = f
+            .input
+            .frame(generation(), sequence, CaptureTime::from_duration(age));
+        let mut cover = FakeCover::marker();
+        compose(input, &plan, &config(), &mut cover, lend(&mut f.slot)).fallback()
+    }
+
+    #[test]
+    fn a_plan_older_than_the_limit_is_refused_whatever_the_frame_rate() {
+        let limit = config().max_plan_age();
+        // Frame rates in tenths of a frame per second: 5, 7.7, 15, 30, 60.
+        for tenths in [50_u64, 77, 150, 300, 600] {
+            for sequence in 0..=40_u64 {
+                let age = Duration::from_nanos(sequence * 10_000_000_000 / tenths);
+                let expected = (age > limit).then_some(Fallback::PlanTooOld);
+                assert_eq!(
+                    fallback_at_age(sequence, age),
+                    expected,
+                    "{tenths} tenths of a frame per second, frame {sequence} at {age:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_exactly_at_the_age_limit_is_applied() {
+        let limit = config().max_plan_age();
+        assert_eq!(fallback_at_age(1, limit), None);
+        assert_eq!(
+            fallback_at_age(1, limit + Duration::from_nanos(1)),
+            Some(Fallback::PlanTooOld)
+        );
     }
 
     fn without_regions(frame: &Frame<'_>, policy: PolicyOutput) -> CoverPlan {
@@ -614,7 +704,7 @@ mod tests {
         assert_refused(
             |f| without_regions(f, PolicyOutput::Covered),
             frame_size(),
-            0,
+            (0, at(0)),
             Fallback::NoRegions,
         );
     }
@@ -624,7 +714,7 @@ mod tests {
         assert_refused(
             |f| without_regions(f, PolicyOutput::Holding),
             frame_size(),
-            0,
+            (0, at(0)),
             Fallback::NoRegions,
         );
     }
@@ -633,24 +723,24 @@ mod tests {
     fn compose_sends_the_neutral_frame_when_every_region_lies_outside_the_frame() {
         let plan = |f: &Frame<'_>| {
             let mut plan = without_regions(f, PolicyOutput::Covered);
-            assert!(!plan.push(CoverRegion::new(rect(100, 100, 2, 2), None).unwrap()));
-            assert!(!plan.push(CoverRegion::new(rect(-4, 0, 4, 2), None).unwrap()));
+            assert!(!plan.push(CoverRegion::new(rect(100, 100, 2, 2), None, None).unwrap()));
+            assert!(!plan.push(CoverRegion::new(rect(-4, 0, 4, 2), None, None).unwrap()));
             plan
         };
-        assert_refused(plan, frame_size(), 0, Fallback::NoRegions);
+        assert_refused(plan, frame_size(), (0, at(0)), Fallback::NoRegions);
     }
 
     /// Composes with a plan that has no regions under `policy`, expecting the
     /// cover to be called and its output kept.
     fn assert_cover_called_without_regions(policy: PolicyOutput) {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
         let plan = without_regions(&frame, policy);
         let mut cover = FakeCover::marker();
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
         assert_eq!((output.policy(), output.fallback()), (policy, None));
         assert!(!output.is_neutral());
-        assert_every_byte(&output, 0x5A);
+        assert_marker(&output);
         assert_eq!(cover.calls(), 1);
     }
 
@@ -672,41 +762,27 @@ mod tests {
     }
 
     #[test]
-    fn compose_sends_the_neutral_frame_when_the_cover_rejects_the_format_pair() {
-        let mut f = Fixture::new(PixelFormat::Nv12, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
-        let plan = plan_for(&frame, PolicyOutput::Covered);
-        let mut cover = FakeCover::failing(ERROR);
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
-        assert_eq!(output.fallback(), Some(Fallback::CoverFailed(ERROR)));
-        assert_neutral(&output);
-        assert_eq!(cover.calls(), 1);
-    }
-
-    #[test]
     fn a_cover_that_writes_nothing_sends_the_neutral_frame() {
-        for format in FORMATS {
-            let mut f = Fixture::new(format, format);
-            let frame = f.input.frame(generation(), 0);
-            let plan = plan_for(&frame, PolicyOutput::Covered);
-            let mut cover = FakeCover::writes_nothing();
-            let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
-            // Every byte, stride padding included.
-            assert_neutral(&output);
-        }
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let mut cover = FakeCover::writes_nothing();
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        // Every byte, stride padding included.
+        assert_neutral(&output);
     }
 
     #[test]
     fn a_cover_that_writes_to_its_own_buffer_sends_the_neutral_frame() {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = FakeCover::writes_elsewhere();
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
-        for (plane, offset, _, byte) in bytes_of(&output) {
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        for (offset, _, byte) in bytes_of(&output) {
             assert!(
                 !is_picture_byte(byte) && byte != 0xC3,
-                "plane {plane} byte {offset} is {byte:#04x}"
+                "byte {offset} is {byte:#04x}"
             );
         }
         assert_neutral(&output);
@@ -714,14 +790,90 @@ mod tests {
 
     #[test]
     fn output_frame_reports_neutral_policy_and_the_reason_after_a_cover_error() {
-        let mut f = Fixture::new(PixelFormat::Bgra8, PixelFormat::Bgra8);
-        let frame = f.input.frame(generation(), 0);
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let mut cover = FakeCover::failing(ERROR);
-        let output = compose(frame, &plan, &mut cover, f.slot.frame_mut());
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
         assert!(output.is_neutral());
         assert_eq!(output.policy(), PolicyOutput::Neutral);
         assert_eq!(output.fallback(), Some(Fallback::CoverFailed(ERROR)));
+    }
+
+    #[test]
+    fn publish_refuses_a_frame_from_another_slot() {
+        let input = picture(frame_size());
+        let (mut a, mut b) = (picture(frame_size()), picture(frame_size()));
+        let frame = input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, PolicyOutput::Covered);
+        let id_a = lend(&mut a).id();
+        let compose_into_b = |b: &mut FrameBuffer| {
+            let loan = lend(b);
+            let id_b = loan.id();
+            let output = compose(frame, &plan, &config(), &mut FakeCover::marker(), loan);
+            (id_b, output.publish(id_a).err())
+        };
+        let (id_b, refused) = compose_into_b(&mut b);
+        assert_ne!(id_a, id_b);
+        assert_eq!(refused, Some(WrongSlot));
+
+        let output = compose(
+            frame,
+            &plan,
+            &config(),
+            &mut FakeCover::marker(),
+            lend(&mut b),
+        );
+        let published = output.publish(id_b).unwrap();
+        assert_eq!(published.slot(), id_b);
+        assert_eq!(
+            SlotId::of(crate::frame::address_range(published.bytes())),
+            id_b
+        );
+        assert_eq!(
+            (published.policy(), published.fallback()),
+            (PolicyOutput::Covered, None)
+        );
+    }
+
+    #[test]
+    fn rewriting_a_slot_restamps_it_before_any_write() {
+        let mut slot = CapturedFrame::new(picture(frame_size()), generation(), 0, at(0));
+        let plan = plan_for(&slot.frame(), PolicyOutput::Covered);
+        // The view is dropped unwritten: the stamp must already be the new one.
+        let _ = slot.rewrite(generation(), 1, at(600));
+        assert_eq!((slot.stamp().sequence(), slot.stamp().time()), (1, at(600)));
+        let mut out = picture(frame_size());
+        let output = compose(
+            slot.frame(),
+            &plan,
+            &config(),
+            &mut FakeCover::marker(),
+            lend(&mut out),
+        );
+        assert_eq!(output.fallback(), Some(Fallback::PlanTooOld));
+    }
+
+    #[test]
+    fn dropping_an_output_loan_writes_nothing() {
+        let mut slot = picture(frame_size());
+        let before = slot.frame(generation(), 0, at(0)).plane().0.to_vec();
+        {
+            let _loan = lend(&mut slot);
+        }
+        // No fill and no commit on drop: the slot is as it was lent, and
+        // without a `Published` the transport has nothing to push.
+        assert_eq!(slot.frame(generation(), 0, at(0)).plane().0, &before[..]);
+    }
+
+    #[test]
+    fn cross_thread_types_are_send() {
+        fn send_and_sync<T: Send + Sync>() {}
+        send_and_sync::<CapturedFrame>();
+        send_and_sync::<CoverPlan>();
+        send_and_sync::<OutputLoan<'static>>();
+        send_and_sync::<OutputFrame<'static>>();
+        send_and_sync::<Published<'static>>();
     }
 
     fn assert_none_contains(texts: &[String], needles: &[&str]) {
@@ -732,13 +884,23 @@ mod tests {
         }
     }
 
+    /// Writes its byte over every byte, alpha included, and succeeds.
+    struct Paints(u8);
+
+    impl Cover for Paints {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            out.plane_mut().0.fill(self.0);
+            Ok(())
+        }
+    }
+
     #[test]
     fn frame_debug_prints_no_pixel_bytes() {
-        let mut buffer = padded(PixelFormat::Bgra8, frame_size());
+        let mut buffer = padded(frame_size());
         fill(&mut buffer, |_| 0xAB);
-        let mut slot = padded(PixelFormat::Bgra8, frame_size());
+        let mut slot = padded(frame_size());
         fill(&mut slot, |_| 0xAB);
-        let frame = buffer.frame(fixed_generation(2), 0);
+        let frame = buffer.frame(fixed_generation(2), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
         let input = CoverInput { frame, plan: &plan };
         let mut texts = vec![
@@ -749,11 +911,24 @@ mod tests {
             format!("{input:?}"),
             format!("{input:#?}"),
         ];
-        let view = slot.frame_mut();
-        texts.extend([format!("{view:?}"), format!("{view:#?}")]);
-        let output = OutputFrame::neutral(view);
+        let loan = lend(&mut slot);
+        texts.extend([format!("{loan:?}"), format!("{loan:#?}")]);
+        let id = loan.id();
+        let output = compose(frame, &plan, &config(), &mut Paints(0xAB), loan);
         texts.extend([format!("{output:?}"), format!("{output:#?}")]);
+        let published = output.publish(id).unwrap();
+        assert!(published.bytes().iter().all(|byte| *byte == 0xAB));
+        texts.extend([format!("{published:?}"), format!("{published:#?}")]);
+        let mut view_buffer = padded(frame_size());
+        let view = view_buffer.frame_mut();
+        texts.extend([format!("{view:?}"), format!("{view:#?}")]);
+        let captured = CapturedFrame::new(buffer, fixed_generation(2), 0, at(0));
+        texts.extend([format!("{captured:?}"), format!("{captured:#?}")]);
         assert_none_contains(&texts, &["171", "ab", "AB"]);
+        // A slot prints no address, in decimal or in hex.
+        let addresses = [id.start, id.end].map(|a| [a.to_string(), format!("{a:x}")]);
+        let addresses: Vec<&str> = addresses.iter().flatten().map(String::as_str).collect();
+        assert_none_contains(&[format!("{id:?}"), format!("{id:#?}")], &addresses);
     }
 
     #[test]
@@ -771,9 +946,9 @@ mod tests {
         };
         let observation = Observation::Detected(landmarks);
         let track = FaceTrack::new(TrackId(1), rect(1, 1, 2, 2), 0.5, observation).unwrap();
-        let region = CoverRegion::new(rect(1, 1, 2, 2), Some(landmarks)).unwrap();
-        let buffer = picture(PixelFormat::Bgra8, frame_size());
-        let frame = buffer.frame(fixed_generation(2), 0);
+        let region = CoverRegion::new(rect(1, 1, 2, 2), Some(TrackId(1)), Some(landmarks)).unwrap();
+        let buffer = picture(frame_size());
+        let frame = buffer.frame(fixed_generation(2), 0, at(0));
         let mut plan = CoverPlan::new();
         plan.begin(frame.stamp(), PolicyOutput::Covered);
         assert!(plan.push(region));

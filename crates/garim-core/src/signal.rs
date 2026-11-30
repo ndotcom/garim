@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Signals into and decisions out of the cover policy (ADR-0004).
+//! Signals into and decisions out of the cover policy (ADR-0004), and its
+//! timing limits.
+
+use std::time::Duration;
 
 /// Whether segmentation sees a person in the frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,9 +59,73 @@ pub enum PolicyOutput {
     Neutral,
 }
 
+/// The policy's timing limits. The only public constructor is
+/// [`Default`], so no crate outside `garim-core` can lengthen a limit; tests
+/// get other values from `test_support::policy_config`.
+///
+/// ```compile_fail
+/// use std::time::Duration;
+/// let _ = garim_core::PolicyConfig {
+///     max_plan_age: Duration::from_secs(60),
+///     grace_period: Duration::from_secs(60),
+/// };
+/// ```
+///
+/// ```
+/// let _ = garim_core::PolicyConfig::default().max_plan_age();
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PolicyConfig {
+    pub(crate) max_plan_age: Duration,
+    pub(crate) grace_period: Duration,
+}
+
+impl PolicyConfig {
+    /// The oldest plan [`compose`](crate::compose) still applies, measured in
+    /// capture time from the frame the plan was made for to the input frame.
+    /// A plan older than this falls back to the neutral frame.
+    ///
+    /// Provisional, 500 ms: 15 frames at 30 fps written as a time, so it
+    /// allows fewer frames at a lower frame rate and more at a higher one.
+    /// Track A1 chooses the value with precedent
+    /// (<https://github.com/ndotcom/garim/issues/10>). One limit serves every
+    /// policy; a shorter one for plans that pass camera pixels can be added
+    /// later without breaking callers.
+    pub const fn max_plan_age(&self) -> Duration {
+        self.max_plan_age
+    }
+
+    /// How long `Holding` lasts before `FaceNotFound`.
+    ///
+    /// Provisional, 500 ms: edgefirst-tracker keeps a lost track for 500 ms
+    /// by default (`track_extra_lifespan`), while ByteTrack keeps one for a
+    /// frame count scaled by the frame rate (`frame_rate / 30 × track_buffer`),
+    /// per `research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`.
+    /// Track A1 sets the value (<https://github.com/ndotcom/garim/issues/33>).
+    pub const fn grace_period(&self) -> Duration {
+        self.grace_period
+    }
+}
+
+impl Default for PolicyConfig {
+    fn default() -> PolicyConfig {
+        PolicyConfig {
+            max_plan_age: Duration::from_millis(500),
+            grace_period: Duration::from_millis(500),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_config_defaults_are_the_provisional_values() {
+        let config = PolicyConfig::default();
+        assert_eq!(config.max_plan_age(), Duration::from_millis(500));
+        assert_eq!(config.grace_period(), Duration::from_millis(500));
+    }
 
     #[test]
     fn face_lost_setting_defaults_to_strong_blur() {
