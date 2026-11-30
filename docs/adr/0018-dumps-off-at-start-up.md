@@ -108,8 +108,7 @@ is confirmed:
   pattern in memory and asserts that no file on the machine holds the
   marker afterwards (core, dump, report), with a control run without
   `harden()` where the runner is configured to produce one.
-- `privacy-reviewer` on the change; the spike scripts' machine-wide
-  switches are no longer required for a run.
+- `privacy-reviewer` on the change; a run no longer needs machine-wide switches.
 
 ## More Information
 
