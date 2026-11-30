@@ -224,3 +224,16 @@ accepted as untested.
 - GStreamer v4l2src's unplug path: `gstv4l2bufferpool.c` was read
   (`gst_v4l2_buffer_pool_poll`, L1208-1240), but the error mapping lives in
   `gst_v4l2_object_poll`, which was not read.
+
+## 6. Decided with the maintainer on 2026-11-30
+
+- The hands-on session waits for the macOS capture backend of track A6.
+- `uhubctl` 2.6.0 with libusb 1.0.30 on macOS 26.6.2, run without root,
+  found no compatible hub: the hubs here are GenesysLogic `05e3:0626`,
+  `05e3:0610`, `05e3:0618` and VIA Labs `2109:0812`, none of which reports
+  per-port power switching. Unplug and replug are done by hand, once each;
+  repeats use sleep cycles only. The tool was removed again.
+- Sleep is tested only with the maintainer at the Mac: a forced sleep ends
+  the remote-control session, and a scheduled wake that does not turn the
+  display on would leave the Mac unreachable.
+- No lid test.
