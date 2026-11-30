@@ -41,7 +41,9 @@ pub trait VirtualCamera: Sealed {
     ///   it is a host bug that would repeat on every frame.
     /// - not started: `Ok(NotFeeding)`.
     /// - the driver has no room: `Ok(Dropped)`; frames are dropped, never
-    ///   queued.
+    ///   queued. Room is checked before the driver's presence, so a full
+    ///   driver gives `Dropped`, not `WaitForDevice`, even when it has gone;
+    ///   [`VirtualCamera::signals`] then shows `DriverAbsent`.
     /// - the hand-off fails: `Err` with stage `Output`; recovery
     ///   `WaitForDevice` when the driver is gone, `Retry` otherwise. The
     ///   frame is not made visible to the driver.
@@ -187,10 +189,10 @@ impl Signals {
 
 /// The transport's side: only transports in this crate make and write it.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(
         dead_code,
-        reason = "the first real transport (track A5.2) uses it; until then only the fake does"
+        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
     )
 )]
 impl Signals {
@@ -239,10 +241,10 @@ const WRONG_SLOT: StageError = StageError {
 /// row, allocated once. Its bytes are readable only as a proof's bytes from
 /// [`Staging::lend_and_check`]; it has no other method and no `Deref`.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(
         dead_code,
-        reason = "the first real transport (track A5.2) uses it; until then only the fake does"
+        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
     )
 )]
 pub(crate) struct Staging {
@@ -250,10 +252,10 @@ pub(crate) struct Staging {
 }
 
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(
         dead_code,
-        reason = "the first real transport (track A5.2) uses it; until then only the fake does"
+        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
     )
 )]
 impl Staging {
