@@ -112,6 +112,43 @@ jobs:
           # CI-only name, read by spike S2's tests.
           echo "GARIM_ONNXRUNTIME_TEST_LIBRARY=$lib" >> "$GITHUB_ENV"
           GARIM_ORT_NUPKG="$RUNNER_TEMP/onnxruntime/microsoft.ml.onnxruntime.1.31.0.nupkg" python scripts/test_fetch_onnxruntime.py
+      # The capture backend's tests call Media Foundation (ADR-0016).
+      # windows-latest is Windows Server, where it is an optional feature
+      # its image does not install; OpenNOW's
+      # ensure-windows-media-foundation.ps1 and google/flutter-mediapipe's
+      # windows-camera.yaml install it the same way. windows-11-arm is a
+      # client edition that has it: there the step only checks.
+      # The install step runs under Windows PowerShell (`shell: powershell`),
+      # whose own module ServerManager provides Install-WindowsFeature;
+      # PowerShell 7 reaches it only through its Windows PowerShell
+      # compatibility layer. Either way, the step's behaviour on the runner
+      # is proven only by CI's first run.
+      - name: install Media Foundation
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          $start = Get-Date
+          $result = Install-WindowsFeature Server-Media-Foundation
+          $seconds = [int]((Get-Date) - $start).TotalSeconds
+          Write-Output "Install-WindowsFeature: Success=$($result.Success) RestartNeeded=$($result.RestartNeeded) ExitCode=$($result.ExitCode), $seconds s"
+          $missing = @('mf.dll', 'mfplat.dll', 'mfreadwrite.dll') | Where-Object { -not (Test-Path "$env:WINDIR\System32\$_") }
+          if ($missing) {
+            if ("$($result.RestartNeeded)" -ne 'No') {
+              Write-Output "::error::Server-Media-Foundation needs a restart (RestartNeeded=$($result.RestartNeeded)) and $($missing -join ', ') is missing"
+            } else {
+              Write-Output "::error::$($missing -join ', ') is missing after installing Server-Media-Foundation"
+            }
+            exit 1
+          }
+      - name: Media Foundation is present
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $missing = @('mf.dll', 'mfplat.dll', 'mfreadwrite.dll') | Where-Object { -not (Test-Path "$env:WINDIR\System32\$_") }
+          if ($missing) {
+            Write-Output "::error::$($missing -join ', ') is missing on this runner"
+            exit 1
+          }
       - run: cargo nextest run --locked --workspace --all-features --profile ci
       - run: cargo test --locked --workspace --doc
       # ADR-0007: ONNX Runtime loads only with ORT_DISABLE_TELEMETRY=1 and
