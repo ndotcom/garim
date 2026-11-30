@@ -54,7 +54,7 @@ final class DeviceSource: NSObject, CMIOExtensionDeviceSource {
     /// From the provider: a client that quits or is killed sends no stop.
     func clientDisconnected(_ client: CMIOExtensionClient) {
         sinkSource.clientDisconnected(client)
-        streamSource.queue.async { [streamSource] in streamSource.recount() }
+        streamSource.queue.async { [streamSource] in streamSource.followReaderList() }
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {

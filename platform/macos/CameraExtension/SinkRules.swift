@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /// How long the sink waits before it asks the framework for the next sample
-/// buffer. A request can complete at once with nothing (an empty queue, or a
-/// feeder that died), so asking again at once would spin: an empty request
-/// waits, and the wait doubles while requests stay empty, up to `cap`. After
-/// a delivered sample the next request comes at once when more are waiting,
-/// else after `rest`, which is shorter than a frame interval so a 30 Hz
-/// feeder's next frame is not held a whole interval. Times in nanoseconds.
+/// buffer. The framework may answer a request straight away with no sample
+/// (nothing is queued, or the feeder is gone); if every such answer were
+/// followed by a new request, a silent feeder would keep the extension
+/// busy for nothing. So an empty answer is followed by a pause that doubles
+/// while answers stay empty, up to `cap`. After a delivered sample the next
+/// request comes at once when more are waiting, else after `rest`, which is
+/// shorter than a frame interval so a 30 Hz feeder's next frame is not held
+/// a whole interval. Times in nanoseconds. The values and their precedents
+/// are recorded in docs/roadmap.md, section 9, spike S1 part 2.
 public struct SinkWait {
-    public static let firstEmptyWait: UInt64 = 2_000_000
+    public static let firstEmptyWait: UInt64 = 4_000_000
     public static let cap: UInt64 = 100_000_000
     /// A third of a 30 fps frame interval, the period of OBS's sink polling
     /// timer (obsproject/obs-studio@6b658101, plugins/mac-virtualcam/src/
@@ -78,10 +81,22 @@ public struct SinkOwnership<Client: Equatable> {
     }
 
     /// A client left the provider (a killed feeder sends no stop). Only the
-    /// owner's or the authorised client's departure changes anything.
-    public mutating func disconnected(_ client: Client) {
+    /// owner's or the authorised client's departure changes anything. When
+    /// one of them leaves and another client is still streaming into the
+    /// sink (`stillStreaming`, which may still list the one leaving), a
+    /// session begins for that client and is returned: it never stopped, so
+    /// no start would come for it.
+    public mutating func disconnected(_ client: Client, stillStreaming: [Client])
+        -> SinkSession<Client>?
+    {
+        guard session?.owner == client || authorized == client else { return nil }
         if session?.owner == client { session = nil }
         if authorized == client { authorized = nil }
+        guard session == nil,
+            let next = authorized ?? stillStreaming.first(where: { $0 != client })
+        else { return nil }
+        authorized = next
+        return begin(for: next)
     }
 
     public func isCurrent(_ candidate: SinkSession<Client>) -> Bool {

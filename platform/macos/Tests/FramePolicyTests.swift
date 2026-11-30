@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CoreMedia
 import CoreVideo
 import TestPicture
 import XCTest
@@ -116,5 +117,70 @@ final class DelayStatsTests: XCTestCase {
         XCTAssertEqual(stats.summary?.count, 1)
         XCTAssertEqual(stats.summary?.max, 0)
         XCTAssertEqual(stats.badTimestamps, 3)
+    }
+}
+
+final class BufferMatchTests: XCTestCase {
+    private func surfaceBuffer(width: Int = 1280, height: Int = 720) throws -> CVPixelBuffer {
+        let attributes =
+            [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        var buffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes, &buffer)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        return try XCTUnwrap(buffer)
+    }
+
+    /// The source stream's description: BGRA 1280x720, no extensions.
+    private func streamFormat() throws -> CMVideoFormatDescription {
+        var format: CMVideoFormatDescription?
+        let status = CMVideoFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, codecType: kCVPixelFormatType_32BGRA, width: 1280,
+            height: 720, extensions: nil, formatDescriptionOut: &format)
+        XCTAssertEqual(status, noErr)
+        return try XCTUnwrap(format)
+    }
+
+    func test_a_plain_buffer_of_the_stream_format_is_accepted() throws {
+        XCTAssertTrue(BufferCheck.accepts(try surfaceBuffer(), streamFormat: try streamFormat()))
+    }
+
+    func test_a_buffer_of_another_size_is_refused() throws {
+        let small = try surfaceBuffer(width: 640, height: 480)
+        XCTAssertFalse(BufferCheck.accepts(small, streamFormat: try streamFormat()))
+    }
+
+    func test_a_buffer_with_colour_attachments_is_refused_because_it_could_not_be_sent() throws {
+        let buffer = try surfaceBuffer()
+        let format = try streamFormat()
+        CVBufferSetAttachment(
+            buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2,
+            .shouldPropagate)
+        XCTAssertFalse(BufferCheck.accepts(buffer, streamFormat: format))
+        // Why: a sample of this buffer with the stream's description fails.
+        var timing = CMSampleTimingInfo(
+            duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        let status = CMSampleBufferCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: buffer, dataReady: true,
+            makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
+            sampleTiming: &timing, sampleBufferOut: &sample)
+        XCTAssertNotEqual(status, noErr)
+    }
+}
+
+final class FrameTimerRuleTests: XCTestCase {
+    func test_no_readers_with_a_timer_stops_it() {
+        XCTAssertEqual(FrameTimerRule.change(readers: 0, timerRunning: true), .stop)
+    }
+
+    func test_readers_without_a_timer_start_it() {
+        XCTAssertEqual(FrameTimerRule.change(readers: 1, timerRunning: false), .start)
+        XCTAssertEqual(FrameTimerRule.change(readers: 3, timerRunning: false), .start)
+    }
+
+    func test_otherwise_nothing_changes() {
+        XCTAssertNil(FrameTimerRule.change(readers: 0, timerRunning: false))
+        XCTAssertNil(FrameTimerRule.change(readers: 2, timerRunning: true))
     }
 }

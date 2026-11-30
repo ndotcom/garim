@@ -14,6 +14,9 @@ public struct Counters {
     /// Frames the sink took after the Mac slept: they sat in the queue
     /// across sleep and would look fresh.
     public var droppedAfterSleep = 0
+    /// Samples that reached the handler of a session that had already
+    /// ended (a stop, a takeover or a disconnect while a request was out).
+    public var droppedEndedSession = 0
     public var fedTicks = 0
     public var resends = 0
     public var changedWhileHeld = 0
@@ -43,6 +46,7 @@ public struct Counters {
         }
         let counts: [String: Int] = [
             "received": received, "dropped": dropped, "droppedAfterSleep": droppedAfterSleep,
+            "droppedEndedSession": droppedEndedSession,
             "fedTicks": fedTicks, "resends": resends, "changedWhileHeld": changedWhileHeld,
             "placeholderTicks": placeholderTicks, "spareTicks": spareTicks,
             "skippedTicks": skippedTicks, "badTimestamps": delay.badTimestamps,

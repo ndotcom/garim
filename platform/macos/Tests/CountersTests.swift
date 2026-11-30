@@ -20,7 +20,7 @@ final class CountersTests: XCTestCase {
             [
                 "received", "dropped", "droppedAfterSleep", "fedTicks", "resends",
                 "changedWhileHeld", "placeholderTicks", "spareTicks", "skippedTicks",
-                "badTimestamps", "delayNs", "feeders",
+                "badTimestamps", "delayNs", "feeders", "droppedEndedSession",
             ])
         XCTAssertEqual(object["received"] as? Int, 7)
         let delay = object["delayNs"] as? [String: Any]

@@ -114,7 +114,7 @@ The device's custom properties, both read-only strings:
 | Property | Value |
 | --- | --- |
 | `4cc_gclc_glob_0000` | clients reading the source stream, in decimal; pushed on every change |
-| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `droppedAfterSleep` (taken after the Mac slept, so possibly queued before sleep), `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
+| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `droppedAfterSleep` (taken after the Mac slept, so possibly queued before sleep), `droppedEndedSession` (reached the handler of a session that had already ended), `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
 
 They carry counts, timings and feeder identities, never frame content. Both
 pictures are synthetic. In this spike any local process may feed the sink.

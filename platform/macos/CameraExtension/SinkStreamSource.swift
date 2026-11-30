@@ -17,7 +17,7 @@ struct SinkClient: Equatable {
 /// The sink stream a feeder writes into, in the source stream's one format.
 /// The newest authorised client owns the taking of frames (`SinkOwnership`);
 /// requests are paced by `SinkWait`. Each sample is checked with
-/// `BufferCheck` before its pixels are used, and an accepted one becomes the
+/// `BufferCheck` before anything else uses it, and an accepted one becomes the
 /// store's newest frame, which the source stream shows while it is fresh.
 /// All state, and the store it shares with the source stream, is touched
 /// only on `source.queue`; the framework's callbacks hop onto it.
@@ -35,9 +35,9 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     // State below is touched only on `source.queue`.
     private var ownership = SinkOwnership<SinkClient>()
     private var wait = SinkWait()
-    /// `SleepCheck.offset` at the last completed request, or at the start of
-    /// the session before its first one.
-    private var sleepOffset: UInt64 = 0
+    /// Taken once here and moved on by every completed request, never reset
+    /// when a session begins (`SleepWatch`).
+    private var sleepWatch = SleepWatch(offset: SinkStreamSource.sleepOffsetNow())
 
     init(streamID: UUID, source: StreamSource) {
         self.streamID = streamID
@@ -104,7 +104,8 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         source.queue.async { [weak self] in
             guard let self else { return }
             guard self.ownership.authorized != nil || fallback != nil else {
-                self.logger.error("the sink started with no feeder to pull from")
+                self.logger.error(
+                    "sink start ignored: no client is authorised or streaming into it")
                 return
             }
             guard let session = self.ownership.start(fallback: fallback) else { return }
@@ -123,15 +124,21 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         }
     }
 
-    /// From the provider's queue: the owner's departure ends its session.
+    /// From the provider's queue: the owner's departure ends its session,
+    /// and a session begins for a client that is still streaming into the
+    /// sink, if there is one (`SinkOwnership.disconnected`).
     func clientDisconnected(_ client: CMIOExtensionClient) {
+        // Read here; the list is atomic and copied.
+        let stillStreaming = stream.streamingClients.map(SinkClient.init(client:))
         source.queue.async { [weak self] in
             guard let self else { return }
             let ended = self.ownership.session
-            self.ownership.disconnected(SinkClient(client: client))
-            if let ended, self.ownership.session == nil {
+            let next = self.ownership.disconnected(
+                SinkClient(client: client), stillStreaming: stillStreaming)
+            if let ended, !self.ownership.isCurrent(ended) {
                 self.logger.notice("sink session of pid \(ended.owner.client.pid) ended: it left")
             }
+            if let next { self.begin(next, reason: "the feeder left; another one still streams") }
         }
     }
 
@@ -140,7 +147,6 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         logger.notice(
             "sink session of pid \(session.owner.client.pid) began: \(reason, privacy: .public)")
         wait = SinkWait()
-        sleepOffset = Self.sleepOffsetNow()
         request(for: session)
     }
 
@@ -164,10 +170,14 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         _ session: SinkSession<SinkClient>, sample: CMSampleBuffer?, sequenceNumber: UInt64,
         moreWaiting: Bool
     ) {
-        guard ownership.isCurrent(session) else { return }
-        let offset = Self.sleepOffsetNow()
-        let slept = SleepCheck.slept(from: sleepOffset, to: offset, frameInterval: frameInterval)
-        sleepOffset = offset
+        guard ownership.isCurrent(session) else {
+            if sample != nil {
+                source.store.counters.droppedEndedSession += 1
+                source.publishCounters()
+            }
+            return
+        }
+        let slept = sleepWatch.slept(at: Self.sleepOffsetNow(), frameInterval: frameInterval)
         if let sample {
             take(sample, slept: slept)
             reportConsumed(sequenceNumber)
@@ -191,36 +201,31 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         )
     }
 
-    /// On `source.queue`. Reads only the buffer's attributes, never pixels.
+    /// On `source.queue`. Reads the sample's attributes only (its buffer's
+    /// size, pixel format, IOSurface backing, format match and the
+    /// presentation time), not its pixels. The one read of a fed frame's
+    /// pixels is the source stream's: on each send it decodes the frame
+    /// number's block code for the `resends` and `changedWhileHeld`
+    /// counters. Nothing read is logged.
     private func take(_ sample: CMSampleBuffer, slept: Bool) {
         defer { source.publishCounters() }
         if slept {
             source.store.counters.droppedAfterSleep += 1
             return
         }
-        guard let buffer = Self.acceptedBuffer(in: sample) else {
+        // The stream's own format description, which the buffer was checked
+        // to match; the feeder's description is not trusted.
+        guard let buffer = CMSampleBufferGetImageBuffer(sample),
+            BufferCheck.accepts(buffer, streamFormat: source.streamFormat.formatDescription)
+        else {
             source.store.counters.dropped += 1
             return
         }
-        // The stream's own format: the buffer was checked to match it, and
-        // the feeder's format description is not trusted.
         source.store.frame = FedFrame(
             pixelBuffer: buffer, format: source.streamFormat.formatDescription,
             arrival: StreamSource.staleClockNow(),
             enqueued: HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample)))
         source.store.counters.received += 1
-    }
-
-    /// The sample's pixel buffer when `BufferCheck` accepts it, else nil.
-    private static func acceptedBuffer(in sample: CMSampleBuffer) -> CVPixelBuffer? {
-        guard let image = CMSampleBufferGetImageBuffer(sample),
-            CFGetTypeID(image) == CVPixelBufferGetTypeID()
-        else { return nil }
-        let accepted = BufferCheck.accepts(
-            width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image),
-            pixelFormat: CVPixelBufferGetPixelFormatType(image),
-            hasIOSurface: CVPixelBufferGetIOSurface(image) != nil)
-        return accepted ? image : nil
     }
 
     private static func sleepOffsetNow() -> UInt64 {

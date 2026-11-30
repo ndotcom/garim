@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import CoreMedia
 import CoreVideo
 
 /// Which picture a tick of the source stream shows.
@@ -64,6 +65,42 @@ public enum BufferCheck {
     {
         width == Self.width && height == Self.height
             && pixelFormat == kCVPixelFormatType_32BGRA && hasIOSurface
+    }
+
+    /// The whole check of a fed buffer: the attributes above, and a match
+    /// with the stream's format description
+    /// (`CMVideoFormatDescriptionMatchesImageBuffer`). A buffer that does
+    /// not match, for example one carrying colour attachments the plain
+    /// description lacks, could not be wrapped in a sample with that
+    /// description, so it could never be sent.
+    public static func accepts(_ buffer: CVPixelBuffer, streamFormat: CMVideoFormatDescription)
+        -> Bool
+    {
+        guard CFGetTypeID(buffer) == CVPixelBufferGetTypeID() else { return false }
+        return accepts(
+            width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+            pixelFormat: CVPixelBufferGetPixelFormatType(buffer),
+            hasIOSurface: CVPixelBufferGetIOSurface(buffer) != nil)
+            && CMVideoFormatDescriptionMatchesImageBuffer(streamFormat, imageBuffer: buffer)
+    }
+}
+
+public enum FrameTimerChange {
+    case start
+    case stop
+}
+
+/// The source stream's timer runs exactly while at least one client reads
+/// the stream.
+public enum FrameTimerRule {
+    /// What to do with the timer for the current reader count; nil when it
+    /// is already as it should be.
+    public static func change(readers: Int, timerRunning: Bool) -> FrameTimerChange? {
+        switch (readers > 0, timerRunning) {
+        case (true, false): .start
+        case (false, true): .stop
+        default: nil
+        }
     }
 }
 

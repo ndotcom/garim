@@ -17,3 +17,23 @@ public enum SleepCheck {
         to > from && to - from > frameInterval
     }
 }
+
+/// The sleep rule over a run of sink requests: each completed request is
+/// compared with the one before. The baseline is taken once, when the sink
+/// is created, and is never reset when a session begins: a session that
+/// begins after wake may otherwise take a frame queued before sleep as
+/// fresh. After a long idle the first sample may be dropped once.
+public struct SleepWatch {
+    private var last: UInt64
+
+    public init(offset: UInt64) {
+        last = offset
+    }
+
+    /// True when the Mac slept since the previous call; `offset` becomes
+    /// the baseline for the next one.
+    public mutating func slept(at offset: UInt64, frameInterval: UInt64) -> Bool {
+        defer { last = offset }
+        return SleepCheck.slept(from: last, to: offset, frameInterval: frameInterval)
+    }
+}

@@ -510,6 +510,28 @@ Found on the way, to be used by later tasks:
   reports a custom System Integrity Protection configuration), and Zoom's
   browser test meeting (not tried; it asks to accept terms).
 
+- **Spike S1, part 2 (#23): constants and their precedents.** The
+  extension's sink asks the framework for the next sample; after an empty
+  answer it waits 4 ms, doubling to a cap of 100 ms, and after a delivered
+  sample it rests a third of a frame interval (11.1 ms) unless more are
+  queued. Precedents for the numbers: FastBG backs off from 4 ms to 100 ms
+  and rests 20 ms after a frame (`heathdutton/FastBG@fb03f5a`,
+  `Extension/Relay.swift` L146-164); lensbar waits a fixed 5 ms
+  (`andrew-craig/lensbar@11df387`, `LensBar/LensBarCamera/CameraDevice.swift`
+  L39, L318-322); OBS polls on a timer three times per frame interval
+  (`obsproject/obs-studio@6b658101`, `OBSCameraDeviceSource.swift`
+  L278-288). Garim takes the doubling range from the first and the rest
+  from OBS. The staleness timeout is ten frame intervals (333 ms), after
+  OBS's Windows camera (`shared-memory-queue.c` L194-217); Unity Capture
+  uses 1 s and v4l2loopback a configurable value, off by default. FastBG
+  and lensbar have no licence: only numbers and behaviour were taken from
+  them. The sink stream source, the feeder and the reader-count handling
+  were written clean-room: a specification team read both projects in full
+  and wrote 97 numbered requirements, a screener went through each one
+  against the sources (37 reworded, 15 facts corrected, 14 marked as
+  context), and an implementer who had not seen the sources worked from the
+  screened text; a final comparison found no copied code.
+
 Waiting for the maintainer:
 
 1. **Spike S1 part 2**: approving the extension again and authenticating

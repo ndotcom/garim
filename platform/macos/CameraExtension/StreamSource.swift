@@ -86,7 +86,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
         // The header says `streamingClients` is key-value observable; the
         // observer may fire on any thread, so it only hops onto `queue`.
         clientsObservation = stream.observe(\.streamingClients) { [weak self] _, _ in
-            self?.queue.async { self?.recount() }
+            self?.queue.async { self?.followReaderList() }
         }
     }
 
@@ -160,20 +160,20 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
 
     func startStream() throws {
         logger.notice("stream started")
-        queue.async { [weak self] in self?.recount() }
+        queue.async { [weak self] in self?.followReaderList() }
     }
 
     func stopStream() throws {
         logger.notice("stream stopped")
-        queue.async { [weak self] in self?.recount() }
+        queue.async { [weak self] in self?.followReaderList() }
     }
 
     /// Takes the number of readers from the framework's list of streaming
     /// clients, never from counting starts and stops, so a reader killed
     /// without a stop is gone from the count once the list drops it. Pushes
-    /// a changed count as `gclc` and runs the timer exactly while there is
-    /// at least one reader. Called on `queue`.
-    func recount() {
+    /// a changed count as `gclc` and starts or stops the timer as
+    /// `FrameTimerRule` says. Called on `queue`.
+    func followReaderList() {
         let count = stream.streamingClients.count
         let text = String(count)
         let changed = published.withLock { state -> Bool in
@@ -187,11 +187,12 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
                 DeviceSource.clientCountProperty: DeviceSource.readOnly(text)
             ])
         }
-        if count == 0 {
+        switch FrameTimerRule.change(readers: count, timerRunning: timer != nil) {
+        case .start: startTimer()
+        case .stop:
             timer?.cancel()
             timer = nil
-        } else if timer == nil {
-            startTimer()
+        case nil: break
         }
     }
 
@@ -218,7 +219,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// is counted as skipped only when all fail. Nothing older than the
     /// timeout is sent: `.fed` is attempted only when `choose` says so.
     private func tick() {
-        recount()
+        followReaderList()
         guard timer != nil else { return }
         let now = Self.staleClockNow()
         let choice = FramePolicy.choose(

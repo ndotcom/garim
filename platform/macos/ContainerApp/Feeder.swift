@@ -54,7 +54,9 @@ private func readObjectIDs(of object: CMIOObjectID, _ selector: Int) -> [CMIOObj
             object, &address, 0, nil, UInt32(bytes.count), &used, bytes.baseAddress)
     }
     guard status == noErr else { return nil }
-    return Array(ids.prefix(Int(used) / stride))
+    // Only the IDs the returned byte count covers.
+    ids.removeLast(max(0, ids.count - Int(used) / stride))
+    return ids
 }
 
 private func readUInt32(of object: CMIOObjectID, _ selector: Int) -> UInt32? {
@@ -132,7 +134,7 @@ private func findSink(of device: CMIODeviceID) -> CMIOStreamID {
     let streams = readObjectIDs(of: device, kCMIODevicePropertyStreams) ?? []
     guard let sink = streams.first(where: { readUInt32(of: $0, kCMIOStreamPropertyDirection) == 0 })
     else {
-        report("Garim Camera has no sink stream (\(streams.count) streams)")
+        report("Garim Camera is listed, but none of its streams takes frames (direction output)")
         finish(.deviceNotFound)
     }
     return sink
@@ -189,7 +191,7 @@ final class Feeder {
         let status = CMIODeviceStartStream(device, sink)
         guard status == noErr else { failCall("CMIODeviceStartStream", status) }
         if let queue {
-            report("feeding; the sink's queue holds \(CMSimpleQueueGetCapacity(queue))")
+            report("sink running; queue capacity \(CMSimpleQueueGetCapacity(queue)) samples")
         }
         startTimer()
         for signalNumber in [SIGINT, SIGTERM] { handle(signalNumber) }
