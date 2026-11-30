@@ -24,7 +24,10 @@ paths:
   `tshino/softcam` and `schellingb/UnityCapture` (MIT). Keep copyright
   headers on copied code; list in `THIRD_PARTY.md`.
 - Host absence: when no fresh frame arrives within the timeout, the filter
-  outputs a placeholder frame, never the last real frame indefinitely.
+  outputs a placeholder frame, never the last real frame indefinitely. The
+  placeholder is the neutral frame while a start of the host is under way
+  and its start-up allowance has not ended, and the "Garim is not running"
+  picture otherwise (ADR-0012).
 - C++17, `/W4 /WX`, no exceptions across the COM boundary, RAII for all
   handles. `clang-format` with the repo `.clang-format`.
 - Build with CMake + MSVC on Windows only; a Media Foundation virtual camera

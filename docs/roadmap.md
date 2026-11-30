@@ -233,6 +233,9 @@ cover, preview in the app window.
 
 - No segmentation exists yet, so the person signal is `Unknown` and a lost
   face ends in `FaceNotFound`, never in `NoPerson`.
+- The host's start-up time is measured from the start request to its
+  first processed frame; the drivers' start-up allowance (ADR-0012) is set
+  from it.
 - Each of these inputs has a test that ends in the neutral frame: camera
   unplugged, device switched, resolution changed, model fails to load, the
   ONNX Runtime cannot be initialised (library missing, or a telemetry
@@ -261,7 +264,7 @@ Mac figures in `BUDGETS.md` are met.
 ### Phase 3. Garim Camera in real meetings
 
 The loop's output goes into the drivers; the wake and sleep state machine,
-the normal-camera monitor and notice card, the tray menu and start at login
+the normal-camera monitor and notice card, the tray menu and the tray setting (ADR-0012)
 are wired in.
 
 Exit, where "works" means **the other participant receives covered

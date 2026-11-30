@@ -149,7 +149,8 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 - Step 3 completes by detection ("Zoom이 Garim Camera를 쓰고 있어요"), then
   the window switches to the normal view. "나중에 하기" also goes to the
   normal view; setup is still finished by the first detection.
-- On install success, silently: self-test, register start at login, bring
+- On install success, silently: self-test, register what starts Garim on
+  demand (ADR-0012), bring
   Garim to the front.
 - The macOS camera purpose string states the purpose only: "얼굴에 마스크를
   씌우려면 카메라가 필요해요."
@@ -238,6 +239,9 @@ Garim. Quit is refused while an app is connected, with the reason.
 - Closing it silences the notice for that app until the next meeting. A
   per-app "do not notify" list is added to Settings only if users ask.
 - The monitor observes device state only; it never opens another device.
+- The monitor runs only while Garim runs (ADR-0012). By default Garim
+  starts when Garim Camera is read and quits afterwards, so a meeting on
+  the normal camera raises no notice unless "가림을 트레이에 계속 두기" is on.
 
 ## 7. Settings (one screen)
 
@@ -248,7 +252,7 @@ Garim. Quit is refused while an app is connected, with the reason.
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
 | 언어 | 시스템 언어 따르기 (default) / each shipped language by its own name |
-| 로그인할 때 자동으로 시작 | on |
+| 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | 새 버전 자동 확인 | off |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
 | 가림 정보 | version; opens About (7.1) |
@@ -329,14 +333,16 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 
 | Situation | Picture |
 | --- | --- |
-| Start-up, device change, error | Neutral frame, no text |
+| Start-up (also while Garim is being started by an app reading the camera), device change, error | Neutral frame, no text |
 | Face found | Scene with the cover on every face |
 | Brief loss | Cover held and enlarged |
 | Person present, face not found | Whole picture strongly blurred (default); a solid frame or the chosen image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
-| Garim not running | Icon and "가림이 실행 중이 아니에요" |
+| Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language |
 
 ## 10. Behaviour requirements raised by the reviews (need ADRs)
+
+Items 1 to 5 and 8 are decided by ADR-0012; items 6 and 7 are open.
 
 1. Garim Camera stays enumerable when Garim is not running and across
    reboots; the driver emits the "not running" frame.

@@ -22,8 +22,10 @@ paths:
   the host as a custom device property (ADR-0011); the host, not the
   extension, decides when to open the physical camera.
 - Host absence: if the host stops sending frames, the
-  extension emits its own placeholder (blank/branded) frame, never a stale
-  frame older than the configured timeout.
+  extension emits its own placeholder, never a stale frame older than the
+  configured timeout. The placeholder is the neutral frame while a start of
+  the host is under way and its start-up allowance has not ended, and the
+  "Garim is not running" picture otherwise (ADR-0012).
 - The agent may run `codesign`, `rcodesign`, `systemextensionsctl` and the
   notarisation tools (`xcrun notarytool`, `xcrun stapler`) on the
   maintainer's Mac, for development builds and for the signing tasks in

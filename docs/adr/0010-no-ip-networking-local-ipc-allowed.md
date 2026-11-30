@@ -48,7 +48,7 @@ it. This is the old rule, unchanged in effect.
 | --- | --- | --- |
 | Display server (Wayland, X11, the macOS and Windows window servers, with their accessibility interfaces), and the clipboard for text | the window: UI, its accessibility tree, and the preview of the `OutputFrame` | an input frame, a crop, a mask, landmarks |
 | Desktop session bus (tray, accessibility, file chooser) | UI state, the app's own artwork, settings requests, paths the user chose | a pixel from the camera or from a user's image |
-| Operating-system services (the system bus: polkit, logind; XPC, launchd and LaunchServices; COM and an elevated installer) and Garim's own helper or second instance | requests and their results | any pixel |
+| Operating-system services (the system bus: polkit, logind; XPC, launchd, LaunchServices and, for the request that starts the host, the notification centre (ADR-0012); COM and an elevated installer) and Garim's own helper or second instance | requests and their results | any pixel |
 | The operating system's camera service (AVFoundation, Media Foundation, V4L2, the PipeWire camera portal) | frames coming in, device control going out | any frame going out |
 | The virtual camera (the transports the transport ADRs choose) | the `OutputFrame` and control signals | an input frame |
 
