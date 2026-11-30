@@ -65,8 +65,11 @@ Chosen option: A.
   `unsafe` that `rust.md` allows in `garim-vcam` stays in the glue that
   maps memory, outside the decoding. A parser that cannot be written so
   brings option B back by amending this ADR.
-- **First target.** The macOS transport's codec from A5; the job is added
-  with it, not before.
+- **First target** (amended 2026-11-30 by the maintainer; it was "the macOS
+  transport's codec from A5", which has no frame header). The first codec
+  that reads another process's bytes among B2's Windows ring header and
+  B3's Linux transport, whichever lands first; the job is added with it,
+  not before. A5.2's macOS reader-count decoder joins once `fuzz/` exists.
 - **Dependencies, and what the maintainer is asked.** `libfuzzer-sys`
   and `arbitrary`, in `fuzz/` only, never shipped. `libfuzzer-sys` is
   `(MIT OR Apache-2.0) AND NCSA`, and NCSA is not on the allow list.
@@ -92,7 +95,8 @@ Chosen option: A.
 
 ### Confirmation
 
-A5's change that adds the first codec also adds `fuzz/` with its target, a
+The change that adds the first codec (B2's or B3's, amended 2026-11-30;
+it was A5's) also adds `fuzz/` with its target, a
 planted bug the job must find on Linux x64 (then removed), the CI job and
 `cargo deny` over `fuzz/`.
 

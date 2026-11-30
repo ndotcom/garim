@@ -103,6 +103,19 @@ Not verified: whether Microsoft's x86-64 build runs on a CPU without AVX2
 it does not, Garim shows the neutral frame only. The maintainer accepted
 this on 2026-11-30.
 
+**Allocation inside a run** (approved by the maintainer on 2026-11-30).
+`ort::Session::run` allocates on the Rust heap even with pre-allocated
+outputs: four times per call for YuNet's twelve outputs, because `ort`
+rc.15 keeps at most four outputs on the stack (`src/util/stack.rs` L15;
+the two `SmallVec`s of `resolve_outputs` in `session/run_options.rs`
+L130-140, `session/run.rs` L241-247 and L270-282). Track A2 counted this
+in `ort`'s source; its allocation test pins exactly four per run, so an
+`ort` bump that changes the number fails it and is reviewed. ONNX
+Runtime's own C++ allocations inside the run are invisible to a Rust
+counting allocator. The hot-path rule (`CLAUDE.md`, `rust.md`) excepts
+these, the runtime's own allocations only: Garim's code around the run
+stays allocation-free.
+
 **Telemetry** (revised 2026-11-30 after spike S2). `with_telemetry(false)`
 does not stop Microsoft's 1.31.0 builds from producing telemetry: `ort`
 calls `DisableTelemetryEvents` only after the environment exists. Measured
@@ -147,7 +160,7 @@ version is not taken.
 - The product sets both as the first action of `main`, before any thread
   exists (PhotoSort does this). That code belongs to the phase 2 task that
   first calls `onnx_runtime` from `garim-app`; it needs one `unsafe` call to
-  `std::env::set_var`, which `rust.md` allows as its one exception outside
+  `std::env::set_var`, which `rust.md` allows as an exception outside
   FFI and driver glue (approved by the maintainer on 2026-11-30). It also
   carries a test that runs
   the built program with an emptied environment and shows the switches are

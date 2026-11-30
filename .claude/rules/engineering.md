@@ -112,7 +112,8 @@ guess, or by picking the first thing that works.
 - Prefer algorithmic wins (lower inference resolution, frame skipping with
   mask reuse, motion gating) over micro-optimisation; SIMD and `unsafe` only
   after a profile (`cargo flamegraph`) names the hot spot.
-- Allocation in the per-frame path is a bug: reuse buffers passed in as
+- Allocation in the per-frame path, outside the two exceptions `rust.md`
+  names, is a bug: reuse buffers passed in as
   `&mut`. Check with `cargo nextest run` under `RUSTFLAGS=-Zsanitizer` is
   not available on stable, so use the allocation-counting test harness in
   `garim-core/tests/alloc.rs` once it exists.
