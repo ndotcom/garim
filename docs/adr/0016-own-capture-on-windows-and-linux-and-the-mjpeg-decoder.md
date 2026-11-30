@@ -72,9 +72,9 @@ Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
   then run an example on the trait. Until a system's backend lands,
   opening a camera there is an error, which is the neutral frame.
 - **Accepting this ADR** approves the dependencies `windows` (only the
-  features used), `linuxvideo`, `zune-jpeg` and `yuv`, and amends ADR-0008
-  and ADR-0013 (nokhwa is the backend nowhere), the roadmap's A6 text and
-  the hot-path sentence in `CLAUDE.md` and `rust.md` (the exception above).
+  features used), `linuxvideo` with `uoctl`, `zune-jpeg` and `yuv`, and
+  amends ADR-0008 and ADR-0013 (nokhwa is the backend nowhere), the
+  roadmap's A6 text and the hot-path sentence in `CLAUDE.md` and `rust.md`.
 
 ### Consequences
 
