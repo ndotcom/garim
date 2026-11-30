@@ -162,7 +162,9 @@ version is not taken.
   `cargo run` never start the uploader on a developer's machine.
 - The product sets both as the first action of `main`, before any thread
   exists (PhotoSort does this). That code belongs to the phase 2 task that
-  first calls `onnx_runtime` from `garim-app`; it needs one `unsafe` call to
+  first calls `onnx_runtime` from the product binary (`main`; library
+  code and tests of `garim-app` do not count, maintainer, 2026-12-01);
+  it needs one `unsafe` call to
   `std::env::set_var`, which `rust.md` allows as an exception outside
   FFI and driver glue (approved by the maintainer on 2026-11-30). It also
   carries a test that runs
