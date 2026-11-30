@@ -23,6 +23,13 @@ anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The start-up calls that switch off core dumps (ADR-0018, `harden`).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }
+
 [dev-dependencies]
 # The fakes the pipeline's tests drive it with; only a dev-dependency may
 # enable these test-only features (garim-core's convention test checks).
@@ -30,3 +37,8 @@ garim-capture = { workspace = true, features = ["fake"] }
 garim-vcam = { workspace = true, features = ["fake"] }
 # The run hook that lets the real-detector test count model runs.
 garim-vision = { workspace = true, features = ["test-hooks"] }
+
+# `harden`'s tests read the reporting flags through the current-process
+# pseudo-handle.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
