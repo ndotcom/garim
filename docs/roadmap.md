@@ -770,3 +770,16 @@ Added to later tasks by the work so far:
   the privacy review: a transport sends exactly the bytes of the proof,
   and lends the whole region its driver reads.
 
+- **A4, task T1a: the state table as a pure function** (2026-11-30).
+  `garim-app` has a library with `view_model`: `state_row` and
+  `state_view` turn the pipeline's status into the row of ui-spec 4
+  (badge, tone, picture area, action) as message identifiers, with no
+  text, clock or window. While "show as is" sends a bare face to a
+  reader, or to a reader count that cannot be read, that row outranks
+  every other in the window; a test over all 1,344 inputs pins the whole
+  order. Left out on purpose, each under the open question that owns it:
+  the rows for start-up, nobody in the picture, a stopped pipeline and
+  inference unavailable; the strip for "normal camera in use" without an
+  application name; the tray glyph while a bare face goes out; the state
+  sentence of the tooltip. No `.ftl` file yet: the strings, their English
+  source text and the file checks come with T1b.
