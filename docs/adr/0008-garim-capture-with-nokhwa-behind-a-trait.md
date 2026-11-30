@@ -8,6 +8,11 @@ informed: [contributors]
 
 # A `garim-capture` crate using nokhwa behind a trait, proven by a capture spike
 
+> Amended 2026-11-30 by ADR-0013 and ADR-0016: after spike S3 nokhwa is
+> the backend on no system. The `garim-capture` crate, its trait and the
+> criteria below stay; the hot path's allocation exception is now the one
+> ADR-0016 records.
+
 ## Context and Problem Statement
 
 No crate in the layout owns camera capture and pixel-format conversion.

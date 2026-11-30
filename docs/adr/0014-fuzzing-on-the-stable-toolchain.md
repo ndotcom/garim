@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [roadmap track A5, engineering.md, rust.md, ADR-0007]

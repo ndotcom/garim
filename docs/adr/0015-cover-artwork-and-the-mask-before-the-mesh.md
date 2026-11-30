@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [roadmap track A3 and phase 4B, docs/ui-spec.md section 4, ADR-0004, ADR-0005, ADR-0006, licensing.md]

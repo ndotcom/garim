@@ -12,9 +12,9 @@ paths:
   `.context()` only in binaries. `unwrap()`/`expect()` are for tests. Use
   `#[expect(clippy::..., reason = "...")]` instead of `#[allow]`.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; ADR-0008 records the nokhwa
-  backend's own allocation as the one exception, which the macOS backend
-  of ADR-0013 does not need): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
+  `garim-capture` from its trait onward; the one exception is the
+  Motion-JPEG decoder's own allocation inside the Linux backend,
+  ADR-0016): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
   connected by bounded channels; drop frames rather than queue them.

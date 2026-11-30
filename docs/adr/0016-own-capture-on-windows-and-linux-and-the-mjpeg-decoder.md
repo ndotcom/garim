@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [spike S3 (#25, #28, #31), roadmap track A6, ADR-0008, ADR-0013, rust.md, licensing.md]
