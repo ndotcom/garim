@@ -1236,3 +1236,11 @@ Added to later tasks by the work so far:
   cited precedent for holding the reader's lock across the next read
   request. Part 2, with the maintainer, blocks any Windows release: a
   real camera, the drop, unplug, sleep and wake.
+- **Decision of 2026-12-01 on the Linux capture backend.** The
+  maintainer chose own V4L2 calls on `uoctl` and `libc` over the
+  `linuxvideo` crate ADR-0016 had named (ADR-0016, second amendment):
+  the crate cannot give a frame's length or index without a slice or an
+  index that panics on a driver's value. The same day the maintainer
+  allowed any `sudo` inside the test guests, so the backend can also be
+  run against a kernel test camera (`vivid`, `v4l2loopback`) in the
+  Linux guest without the maintainer present.
