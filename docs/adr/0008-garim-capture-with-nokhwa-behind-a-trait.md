@@ -68,6 +68,12 @@ allow, and the trait keeps the cost of being wrong to one crate.
   A failure is investigated and recorded in the roadmap; if nokhwa is the
   cause and no setting avoids it, that system moves to option 3 by a new
   ADR. Callers see only the trait.
+  Deviation approved by the maintainer on 2026-11-30 for the Mac part of
+  S3, because no frame is looked at, shown or stored: the Mac's sharing of
+  crash reports with Apple stays on ("켜도 상관은 없음"), so error reports
+  are not switched off, and others may be in the cameras' view ("응
+  상관없음"). The runner records the setting and lists any new report; a
+  report is deleted only on the maintainer's word.
 - nokhwa's macOS backend queues frames in an unbounded channel, allocates
   and copies each frame, and blocks forever when frames stop. The trait
   therefore hands out the newest frame and reports a timeout as an error;
