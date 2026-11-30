@@ -6,12 +6,28 @@
 //!
 //! ```text
 //! spike_s3 list
-//! spike_s3 open [--exclude <unique id>] <unique id> closest <frame format> | highest-rate | none
+//! spike_s3 open [--exclude <unique id>] <unique id> <case>
+//! spike_s3 open --index <n> <case>
+//!   case: closest <width>x<height> <frame format> | highest-rate | none
 //! ```
+//!
+//! A device is chosen by unique identifier (macOS), or by `--index <n>`,
+//! which is `/dev/video<n>` and is refused unless nokhwa's native backend is
+//! Video4Linux: there nokhwa's identifiers are empty (nokhwa-bindings-linux
+//! 0.1.4 `src/lib.rs` L106-112), so `--exclude` cannot apply, and
+//! `scripts/run_spike_s3_linux.sh` refuses to run while `v4l2loopback`, which
+//! Garim Camera would use, is loaded. `list` prints each device's own
+//! `index=`, then `unique_id=`, `description=` (on Video4Linux it names the
+//! device path) and the name last.
+//!
+//! On Video4Linux every frame's length is the size of the mapped buffer, not
+//! the bytes the driver filled (v4l 0.14.0 `src/io/mmap/stream.rs` L190-209),
+//! so `first_len=`, `len_min=` and `len_max=` say nothing about a frame there.
 //!
 //! Privacy: a frame is never decoded, shown, stored, logged or `Debug`-printed.
 //! Per frame only its length and arrival time are kept; the buffer is dropped
-//! at once. `scripts/run_spike_s3.sh` runs this under its guards.
+//! at once. `scripts/run_spike_s3.sh` (macOS) and
+//! `scripts/run_spike_s3_linux.sh` run this under their guards.
 //!
 //! Exit status: 0 done; 1 output failed; 2 usage; 3 no camera permission;
 //! 5 nokhwa returned an error (`error_step=` names the step); 6 excluded or
@@ -38,25 +54,38 @@ const FRAMES: usize = 300;
 const PERMISSION_WAIT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "usage: spike_s3 list
-       spike_s3 open [--exclude <unique id>] <unique id> \
-closest <MJPEG|YUYV|NV12|GRAY|RAWRGB|RAWBGR> | highest-rate | none";
+       spike_s3 open [--exclude <unique id>] <unique id> <case>
+       spike_s3 open --index <n> <case>
+  case: closest <width>x<height> <MJPEG|YUYV|NV12|GRAY|RAWRGB|RAWBGR> | highest-rate | none";
 
 /// What one run of the tool does.
 #[derive(Debug, PartialEq)]
 enum Command {
     List,
     Open {
-        unique_id: String,
+        device: Device,
         exclude: Option<String>,
         case: Case,
     },
 }
 
+/// How the camera is chosen.
+#[derive(Debug, PartialEq)]
+enum Device {
+    /// nokhwa's unique identifier (`CameraInfo::misc`), checked against a query.
+    UniqueId(String),
+    /// `CameraIndex::Index`: on Video4Linux the `<n>` of `/dev/video<n>`.
+    Index(u32),
+}
+
 /// The format request of an `open` run, in nokhwa's `RequestedFormatType` terms.
 #[derive(Debug, PartialEq)]
 enum Case {
-    /// `Closest` to 1280x720 at 30 fps in this frame format.
-    Closest(FrameFormat),
+    /// `Closest` to this size at 30 fps in this frame format.
+    Closest {
+        size: Resolution,
+        format: FrameFormat,
+    },
     /// `AbsoluteHighestFrameRate`.
     HighestRate,
     /// `None`: nokhwa takes the first format in device order.
@@ -66,7 +95,7 @@ enum Case {
 impl Case {
     fn label(&self) -> &'static str {
         match self {
-            Case::Closest(_) => "closest",
+            Case::Closest { .. } => "closest",
             Case::HighestRate => "highest-rate",
             Case::None => "none",
         }
@@ -74,11 +103,9 @@ impl Case {
 
     fn request_type(&self) -> RequestedFormatType {
         match self {
-            Case::Closest(format) => RequestedFormatType::Closest(CameraFormat::new(
-                Resolution::new(1280, 720),
-                *format,
-                30,
-            )),
+            Case::Closest { size, format } => {
+                RequestedFormatType::Closest(CameraFormat::new(*size, *format, 30))
+            }
             Case::HighestRate => RequestedFormatType::AbsoluteHighestFrameRate,
             Case::None => RequestedFormatType::None,
         }
@@ -92,6 +119,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["list"] => Ok(Command::List),
+        ["open", "--index", index, rest @ ..] => Ok(Command::Open {
+            device: Device::Index(parse_index(index)?),
+            exclude: None,
+            case: parse_case(rest)?,
+        }),
         ["open", "--exclude", exclude, rest @ ..] => parse_open(rest, Some((*exclude).to_owned())),
         ["open", rest @ ..] => parse_open(rest, None),
         _ => Err("unknown or missing command".to_owned()),
@@ -99,25 +131,68 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_open(words: &[&str], exclude: Option<String>) -> Result<Command, String> {
-    let (unique_id, case) = match words {
-        [id, "closest", format] => {
-            let format = format
-                .parse::<FrameFormat>()
-                .map_err(|_| format!("unknown frame format {format:?}"))?;
-            (*id, Case::Closest(format))
-        }
-        [id, "highest-rate"] => (*id, Case::HighestRate),
-        [id, "none"] => (*id, Case::None),
-        _ => return Err("open needs a unique id and one case".to_owned()),
+    let [unique_id, rest @ ..] = words else {
+        return Err("open needs a unique id and one case".to_owned());
     };
+    // Also rejects `--index` after `--exclude`, which could not be honoured.
     if unique_id.starts_with("--") {
         return Err(format!("unexpected option {unique_id:?}"));
     }
     Ok(Command::Open {
-        unique_id: unique_id.to_owned(),
+        device: Device::UniqueId((*unique_id).to_owned()),
         exclude,
-        case,
+        case: parse_case(rest)?,
     })
+}
+
+fn parse_index(word: &str) -> Result<u32, String> {
+    parse_digits(word).ok_or_else(|| format!("the index must be a number, not {word:?}"))
+}
+
+/// Digits only: `u32::from_str` would also take a leading `+`.
+fn parse_digits(word: &str) -> Option<u32> {
+    if word.is_empty() || !word.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    word.parse().ok()
+}
+
+fn parse_case(words: &[&str]) -> Result<Case, String> {
+    match words {
+        ["closest", size, format] => Ok(Case::Closest {
+            size: parse_size(size)?,
+            format: format
+                .parse::<FrameFormat>()
+                .map_err(|_| format!("unknown frame format {format:?}"))?,
+        }),
+        ["highest-rate"] => Ok(Case::HighestRate),
+        ["none"] => Ok(Case::None),
+        _ => Err("open needs one case".to_owned()),
+    }
+}
+
+/// `<width>x<height>`, both positive.
+fn parse_size(word: &str) -> Result<Resolution, String> {
+    let invalid = || format!("the size must be <width>x<height>, not {word:?}");
+    let (width, height) = word.split_once('x').ok_or_else(invalid)?;
+    match (parse_digits(width), parse_digits(height)) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            Ok(Resolution::new(width, height))
+        }
+        _ => Err(invalid()),
+    }
+}
+
+/// `--index` bypasses the identifier check and the exclusion of Garim Camera,
+/// so it is honoured only where identifiers are empty.
+fn index_allowed_on(backend: ApiBackend) -> Result<(), Failure> {
+    if backend == ApiBackend::Video4Linux {
+        Ok(())
+    } else {
+        Err(Failure::Usage(format!(
+            "--index is for Video4Linux only; this system's backend is {backend}"
+        )))
+    }
 }
 
 /// Median and worst interval between consecutive arrivals (offsets from one
@@ -215,12 +290,15 @@ fn list(out: &mut impl Write) -> Result<(), Failure> {
     writeln!(out, "authorized={}", u8::from(nokhwa::nokhwa_check()))?;
     let backend = backend()?;
     let devices = step(out, "query", || nokhwa::query(backend))?;
-    for (index, device) in devices.iter().enumerate() {
-        // The name goes last: it may hold spaces, tabs or `=`.
+    for device in &devices {
+        // The name goes last: it may hold spaces, tabs or `=`. Tabs and line
+        // breaks in the description would shift the name's field.
         writeln!(
             out,
-            "device={index}\tunique_id={}\tname={}",
+            "index={}\tunique_id={}\tdescription={}\tname={}",
+            device.index(),
             device.misc(),
+            device.description().replace(['\t', '\n'], " "),
             device.human_name()
         )?;
     }
@@ -242,19 +320,24 @@ fn wait_for_permission() -> Result<(), Failure> {
     }
 }
 
-/// Devices are chosen by unique identifier only, never by index or name.
-fn check_device(
+/// A unique identifier must name a queried device and not the excluded one;
+/// an index (Video4Linux only, `index_allowed_on`) is passed on unchecked.
+fn camera_index(
     out: &mut impl Write,
-    unique_id: &str,
+    device: &Device,
     exclude: Option<&str>,
-) -> Result<(), Failure> {
-    if exclude == Some(unique_id) {
+    backend: ApiBackend,
+) -> Result<CameraIndex, Failure> {
+    let unique_id = match device {
+        Device::Index(index) => return Ok(CameraIndex::Index(*index)),
+        Device::UniqueId(unique_id) => unique_id,
+    };
+    if exclude == Some(unique_id.as_str()) {
         return Err(Failure::Device(format!("{unique_id} is excluded")));
     }
-    let backend = backend()?;
     let devices = step(out, "query", || nokhwa::query(backend))?;
-    if devices.iter().any(|device| device.misc() == unique_id) {
-        Ok(())
+    if devices.iter().any(|device| device.misc() == *unique_id) {
+        Ok(CameraIndex::String(unique_id.clone()))
     } else {
         Err(Failure::Device(format!(
             "no device with unique id {unique_id}"
@@ -305,17 +388,20 @@ fn print_frames(out: &mut impl Write, lengths: &[usize], arrivals: &[Duration]) 
 
 fn open(
     out: &mut impl Write,
-    unique_id: &str,
+    device: &Device,
     exclude: Option<&str>,
     case: &Case,
 ) -> Result<(), Failure> {
+    let backend = backend()?;
+    // Before the permission request, so that a refused run raises no prompt.
+    if let Device::Index(_) = device {
+        index_allowed_on(backend)?;
+    }
     writeln!(out, "case={}", case.label())?;
     wait_for_permission()?;
-    check_device(out, unique_id, exclude)?;
-    let backend = backend()?;
+    let index = camera_index(out, device, exclude, backend)?;
     // Every frame format, so that no decoder filters out what the device offers.
     let request = RequestedFormat::with_formats(case.request_type(), frame_formats());
-    let index = CameraIndex::String(unique_id.to_owned());
     let mut camera = step(out, "create", || {
         Camera::with_backend(index, request, backend)
     })?;
@@ -341,10 +427,10 @@ fn run(out: &mut impl Write) -> Result<(), Failure> {
     match parse_args(&args).map_err(Failure::Usage)? {
         Command::List => list(out),
         Command::Open {
-            unique_id,
+            device,
             exclude,
             case,
-        } => open(out, &unique_id, exclude.as_deref(), &case),
+        } => open(out, &device, exclude.as_deref(), &case),
     }
 }
 
@@ -413,10 +499,17 @@ mod tests {
         assert_eq!(parse_args(&args("list")), Ok(Command::List));
     }
 
+    fn closest(width: u32, height: u32, format: FrameFormat) -> Case {
+        Case::Closest {
+            size: Resolution::new(width, height),
+            format,
+        }
+    }
+
     #[test]
     fn parses_each_open_case() {
         let open = |case| Command::Open {
-            unique_id: "ID".into(),
+            device: Device::UniqueId("ID".into()),
             exclude: None,
             case,
         };
@@ -426,12 +519,12 @@ mod tests {
         );
         assert_eq!(parse_args(&args("open ID none")), Ok(open(Case::None)));
         assert_eq!(
-            parse_args(&args("open ID closest YUYV")),
-            Ok(open(Case::Closest(FrameFormat::YUYV)))
+            parse_args(&args("open ID closest 640x480 YUYV")),
+            Ok(open(closest(640, 480, FrameFormat::YUYV)))
         );
         assert_eq!(
-            parse_args(&args("open ID closest MJPEG")),
-            Ok(open(Case::Closest(FrameFormat::MJPEG)))
+            parse_args(&args("open ID closest 1280x720 MJPEG")),
+            Ok(open(closest(1280, 720, FrameFormat::MJPEG)))
         );
     }
 
@@ -440,9 +533,29 @@ mod tests {
         assert_eq!(
             parse_args(&args("open --exclude GARIM ID none")),
             Ok(Command::Open {
-                unique_id: "ID".into(),
+                device: Device::UniqueId("ID".into()),
                 exclude: Some("GARIM".into()),
                 case: Case::None,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_selection_by_index() {
+        assert_eq!(
+            parse_args(&args("open --index 0 none")),
+            Ok(Command::Open {
+                device: Device::Index(0),
+                exclude: None,
+                case: Case::None,
+            })
+        );
+        assert_eq!(
+            parse_args(&args("open --index 2 closest 1280x720 MJPEG")),
+            Ok(Command::Open {
+                device: Device::Index(2),
+                exclude: None,
+                case: closest(1280, 720, FrameFormat::MJPEG),
             })
         );
     }
@@ -455,17 +568,70 @@ mod tests {
             "open",
             "open ID",
             "open ID closest",
-            "open ID closest YUYV extra",
+            "open ID closest YUYV",
+            "open ID closest 1280x720",
+            "open ID closest 1280x720 YUYV extra",
             "open ID none extra",
             "open ID highest-rate extra",
             "open --exclude",
             "open --exclude GARIM",
             "open --exclude GARIM ID",
             "open ID fastest",
-            "open ID closest yuyv",
+            "open ID closest 1280x720 yuyv",
             "frobnicate",
         ] {
             assert!(parse_args(&args(line)).is_err(), "accepted {line:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_sizes_are_usage_errors() {
+        for size in [
+            "1280",
+            "1280x",
+            "x720",
+            "1280x720x3",
+            "0x720",
+            "1280x0",
+            "0x0",
+            "-1x720",
+            "+1280x720",
+            "99999999999x720",
+            "axb",
+            "1280X720",
+            "1280x 720",
+        ] {
+            let line = ["open", "ID", "closest", size, "MJPEG"].map(String::from);
+            assert!(parse_args(&line).is_err(), "accepted size {size:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_index_selections_are_usage_errors() {
+        for line in [
+            "open --index",
+            "open --index none",
+            "open --index 0",
+            "open --index -1 none",
+            "open --index +1 none",
+            "open --index 4294967296 none",
+            "open --index x none",
+            "open --index 0x1 none",
+            "open --index 0 ID none",
+            "open --index 0 --exclude GARIM none",
+            "open --exclude GARIM --index 0 none",
+            "open ID --index 0 none",
+            "open --index 0 none extra",
+        ] {
+            assert!(parse_args(&args(line)).is_err(), "accepted {line:?}");
+        }
+    }
+
+    #[test]
+    fn selection_by_index_is_for_video4linux_only() {
+        assert!(index_allowed_on(ApiBackend::Video4Linux).is_ok());
+        for backend in [ApiBackend::AVFoundation, ApiBackend::MediaFoundation] {
+            assert!(index_allowed_on(backend).is_err(), "allowed on {backend}");
         }
     }
 }
