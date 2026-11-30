@@ -16,8 +16,9 @@ paths:
 - Every vision/render feature has, at minimum:
   `<feature>_follows_cover_policy_when_model_returns_nothing` and
   `<feature>_sends_neutral_frame_when_model_errors_or_times_out`.
-- Time is injected: construct the state machine with a `FakeClock` and
-  advance it explicitly. A test that sleeps is rejected.
+- Time is injected: it comes in as a parameter, on the frame's stamp, and
+  a test advances it explicitly by building later stamps. There is no
+  clock type (`engineering.md`, ADR-0017). A test that sleeps is rejected.
 - Golden images: `insta` snapshots with a per-test tolerance comment
   explaining why that tolerance (e.g. "guided-filter edge jitter <= 2 px").
   Regenerate snapshots only after viewing the diff; say so in the commit.

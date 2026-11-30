@@ -12,19 +12,26 @@ paths:
   `.context()` only in binaries. `unwrap()`/`expect()` are for tests. Use
   `#[expect(clippy::..., reason = "...")]` instead of `#[allow]`.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; the one exception is the
-  Motion-JPEG decoder's own allocation inside the Linux backend,
-  ADR-0016): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
+  `garim-capture` from its trait onward): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
+  Two exceptions: the Motion-JPEG decoder's own allocation inside the
+  Linux backend (ADR-0016), and the allocations `ort` and ONNX Runtime
+  make inside a run (ADR-0007); Garim's own code around the run stays
+  allocation-free.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
-  connected by bounded channels; drop frames rather than queue them.
+  connected by bounded channels; drop frames rather than queue them. A
+  one-slot mailbox in which the newest frame replaces a waiting one is
+  such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. One exception, approved by the
-  maintainer on 2026-11-30: `garim-app`'s `main` may call
+  `// SAFETY:` comment naming the invariant. Two exceptions, approved by
+  the maintainer on 2026-11-30: `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
-  (ADR-0007).
+  (ADR-0007); and test code, and only test code, may define a global
+  allocator that counts allocations (`unsafe impl GlobalAlloc`), with its
+  `// SAFETY:` comment, for the allocation-counting harness
+  `engineering.md` names.
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
