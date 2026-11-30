@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The capture trait every per-system backend implements, and the types it
+//! lists devices and formats with.
+//!
+//! A backend converts each camera picture once, on its capture thread, into
+//! a pooled BGRA frame at the requested output size (ADR-0013, ADR-0017),
+//! and hands consumers a [`PooledFrame`](crate::PooledFrame) through their
+//! [`FrameReceiver`]. No platform type and no camera buffer crosses the
+//! trait.
+
+use std::num::{NonZeroU8, NonZeroU32};
+
+use garim_core::{FrameSize, StageError};
+
+use crate::handoff::FrameReceiver;
+
+/// A camera system: lists devices and formats, and opens one device.
+///
+/// Errors follow the W3C vocabulary of [`garim_core::CaptureErrorKind`]:
+/// `Permission` when access is refused or not yet granted, `NotFound` for an
+/// unknown or unplugged device, `Busy` when the device is held elsewhere
+/// (including by a second `open` here), `FormatNotOffered` when no size
+/// has one side equal to the output's (or the output size has an odd side),
+/// and `Other` for the rest, each with the kind's own recovery. A system
+/// without a backend returns `Fatal` ([`crate::NoBackend`]).
+///
+/// Every method runs on the host's control thread.
+pub trait Capture {
+    /// An open camera. Dropping it closes it: when the drop returns,
+    /// capture has stopped, no further frame is published, every receiver
+    /// has been woken and from then on returns `capture(Other)`, and the
+    /// device is released. Handles still held stay valid; their memory is
+    /// freed when the last one drops. A drop never panics.
+    type Camera: Send;
+
+    /// The cameras present now. Allocates; not for the frame path.
+    fn devices(&self) -> Result<Vec<Device>, StageError>;
+
+    /// The formats `device` offers, reported as the device states them,
+    /// without configuring it. Fails with `NotFound` for an unknown id.
+    fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError>;
+
+    /// Opens `device` and starts capture at `request.output_size`. Returns
+    /// the camera and exactly `request.consumers` receivers, one per
+    /// consumer thread; none can be added later. The pool is allocated
+    /// here, once.
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError>;
+}
+
+/// A device's stable identifier on its system: the AVFoundation `uniqueID`,
+/// the Media Foundation symbolic link, or the V4L2 device path.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DeviceId(pub String);
+
+/// A camera as the system lists it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Device {
+    /// How to open it.
+    pub id: DeviceId,
+    /// The name the system shows the user.
+    pub name: String,
+}
+
+/// One format a device offers.
+#[derive(Clone, PartialEq, Debug)]
+pub struct DeviceFormat {
+    /// The picture size.
+    pub size: FrameSize,
+    /// The device's own four-character pixel format code, as it reports it.
+    pub code: [u8; 4],
+    /// The frame rates offered at this size and code.
+    pub rates: Vec<RateRange>,
+}
+
+/// A range of frame rates; `min_fps == max_fps` for a single rate.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RateRange {
+    /// Lowest rate, in frames per second.
+    pub min_fps: f64,
+    /// Highest rate, in frames per second.
+    pub max_fps: f64,
+}
+
+/// What [`Capture::open`] is asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CaptureRequest {
+    /// The size of every delivered frame. Fixed while the camera is open;
+    /// both sides must be even.
+    pub output_size: FrameSize,
+    /// The frame rate to ask the device for.
+    pub fps: NonZeroU32,
+    /// How many consumer threads receive frames (inference, output).
+    pub consumers: NonZeroU8,
+}

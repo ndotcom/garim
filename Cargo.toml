@@ -21,6 +21,9 @@ anyhow = "1"
 # Exact pins are ADR decisions (ADR-0007, ADR-0008); Dependabot ignores both.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "tracing"] }
 nokhwa = { version = "=0.10.11", default-features = false, features = ["input-native"] }
+# Pixel conversion (ADR-0016). Its default features are listed so a new
+# default (such as `rayon`) cannot slip in.
+yuv = { version = "0.8.21", default-features = false, features = ["avx", "sse", "rdm"] }
 # Provisional renderer; track A4's design confirms it. Never `default_fonts`.
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
 egui = { version = "0.37", default-features = false }
