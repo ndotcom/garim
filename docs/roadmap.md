@@ -1269,3 +1269,92 @@ Added to later tasks by the work so far:
   rebuild after a panic is checked as the first build is. Next for
   `main`: the switches and ADR-0007's test, ADR-0018's `harden`,
   ADR-0019's paths and hash.
+- **A6 task 3, step B of four: the Media Foundation gate** (2026-12-01).
+  On Windows, `crates/garim-capture/src/windows/available.rs` checks
+  that `mf.dll`, `mfplat.dll` and `mfreadwrite.dll` load from the system
+  directory and hands out a `Ready` token that every backend function
+  calling Media Foundation takes. The build scripts of `garim-capture`
+  and `garim-app` delay-load `mfplat.dll` (the one library imported so
+  far; the other two join in step D with their first import), so a
+  system without Media Foundation starts the process and the gate says
+  no (ADR-0016, amendment). Shown in the Windows guest: without a
+  build script each package's `tests/delay_load.rs` fails ("mfplat.dll
+  was loaded at start"), with it the library loads only on the first
+  call behind the gate. `SystemCapture` on Windows is still
+  `NoBackend`. CI's `windows-latest` test job installs
+  `Server-Media-Foundation` first; whether that works on the runner, how
+  long it takes and whether it asks for a restart was not knowable
+  before the pull request's first run (see the pull request). Known
+  until step D: four binaries that make no Media Foundation call print
+  the linker's LNK4199 ("/DELAYLOAD ignored; no imports found"), which
+  rustc reports as a warning that `-D warnings` does not raise; from
+  step D on that warning means a misspelled name and its red team
+  checks for it. Not exercised: the windows-rs issue 5442 trap (the
+  same library imported under another spelling), which needs a second
+  import to exist.
+- **Decision of 2026-12-01 on the Linux capture backend.** The
+  maintainer chose own V4L2 calls on `uoctl` and `libc` over the
+  `linuxvideo` crate ADR-0016 had named (ADR-0016, second amendment):
+  the crate cannot give a frame's length or index without a slice or an
+  index that panics on a driver's value. The same day the maintainer
+  allowed any `sudo` inside the test guests, so the backend can also be
+  run against a kernel test camera (`vivid`, `v4l2loopback`) in the
+  Linux guest without the maintainer present.
+- **P2.2b T1: `garim-app::harden`** (2026-12-01). The start-up calls of
+  ADR-0018: Linux `prctl(PR_SET_DUMPABLE, 0)` (release builds) and
+  `setrlimit(RLIMIT_CORE, 0)`; macOS the limit; Windows the two error
+  mode flags added to the mode already set and
+  `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`. It returns a `Report`
+  and is not called yet: `main` calls it in T3. `garim-app`'s library
+  now denies `unsafe` outside this module. Tested on macOS, in a Linux
+  container as a non-root user (debug and release) and in the Windows
+  guest; CI's Linux job runs the module's tests once in the release
+  profile, the only one that makes the process not dumpable. Owed:
+  ADR-0018's second confirmation (a CI job that aborts a child holding a
+  marker and searches for it) and its three unverified cases (Windows
+  fast-fail with `LocalDumps`/WER, stack memory in a macOS `.ips`
+  report, Debian's collectors); the status line when a step fails (T3).
+  Not catchable by a test: a failed system call reported as done.
+- **A3.2 T1: the cover artwork** (2026-12-01). `assets/covers/`: the
+  project's own mask drawing (one grey SVG, recoloured at run time; the
+  maintainer asked for a simple drawing, the 3D mask of 4B being the
+  main form) and six Noto Emoji SVGs (1f600, 1f602, 1f60e, 1f431,
+  1f436, 1f43c; unmodified, Apache-2.0, with the folder's notice and
+  the full licence text), each with a 512×512 PNG, and `SOURCES.md`
+  with every hash. Nothing reads them yet. Owed before a binary embeds
+  them: the release archive must carry the Noto licence files (and
+  Pretendard's `OFL.txt`, which it does not carry today either).
+- **A6 task 3, step C of four: the Windows sample path** (2026-12-01).
+  Under `crates/garim-capture/src/windows/`: a Media Foundation sample
+  read in place with its bounds from the lock itself (`sample.rs`),
+  the colour range and matrix read from the media type (`types.rs`),
+  the capture clock, and the source reader callback (`callback.rs`):
+  the next sample requested under the lock the close path takes, a
+  re-entry guard, panics caught at the COM boundary, nothing published
+  after a loss or a close. Tested in the Windows guest on samples
+  built in memory; no device is opened and `SystemCapture` on Windows
+  is still `NoBackend`. `windows-core` is a direct dependency
+  (ADR-0016, third amendment). Decided here with cited precedent: a
+  camera that states no matrix gets the crate's height rule (BT.601 up
+  to 576 lines, BT.709 above), as Qt and Microsoft's DXVA2 page, not
+  BT.709 always as Chromium and Microsoft's enum page. Not tested: a
+  buffer offering `IMF2DBuffer` without `IMF2DBuffer2` (skipped by
+  design); a decoder that pads the picture's height (wrong colour, in
+  bounds; part 2). Step D (the owner thread, open and close) must make
+  the owner thread fail when it cannot enter the multithreaded
+  apartment: the callback's `Send`/`Sync` claim rests on it.
+- **A flaky property test fixed** (2026-12-01, pull request #68).
+  `held_region_contains_the_detected_region_for_every_margin_and_
+  predicted_box` failed about once in sixteen CI runs, only for an
+  empty generated face box, which has no pixel to cover; the product
+  code was right. Follow-up: issue #67 (`Face::first_seen` and
+  `FaceTrack::new` accept boxes `Face::update` would ignore).
+- **Decisions of 2026-12-01, later the same day.** The 2D mask is a
+  simple drawing made by the project's agents, the 3D mask (4B) being
+  the main form; the six preset emoji and how artwork is decoded are
+  the agents' choice (no decoder dependency was needed). `windows-core`
+  is a direct dependency on Windows (ADR-0016, third amendment). The
+  release archive is to carry the licence files of bundled assets,
+  and CI is to require one aggregate check (`ci-ok`) in place of 14
+  names, with text-only pull requests skipping the heavy jobs.
+  Independent work runs in parallel, always (`orchestration.md`).
