@@ -1236,6 +1236,12 @@ Added to later tasks by the work so far:
   cited precedent for holding the reader's lock across the next read
   request. Part 2, with the maintainer, blocks any Windows release: a
   real camera, the drop, unplug, sleep and wake.
+- **Two rule changes approved by the maintainer** (2026-12-01):
+  `engineering.md` allows `cfg(target_os)` in `garim-app`'s `harden`
+  (ADR-0018) and `install` (ADR-0019) modules, which those ADRs need;
+  `licensing.md` records that the Microsoft C++ runtime and toolchain
+  libraries a Windows build links (`delayimp.lib` among them) are system
+  libraries and need no `THIRD_PARTY.md` row.
 - **P2.2a, the real detector in the frame loop** (2026-12-01).
   `garim-app::pipeline::yunet`: `YunetDetector` implements the loop's
   `Detect`, and `yunet_factory` loads ONNX Runtime and the model for
