@@ -986,3 +986,23 @@ Added to later tasks by the work so far:
   the maintainer, because it relaxes `forbid(unsafe_code)` under the
   feature; a file shared across crates needs precedent); the `/bench`
   skill names a fixtures directory that does not exist.
+- **A5.2, the macOS transport** (2026-11-30). `garim-vcam`'s `SinkCamera`
+  feeds Garim Camera's sink stream (ADR-0011): compose into the private
+  staging buffer, copy into a pool buffer with every padding byte
+  zeroed, unlock, wrap in a sample stamped with host time, enqueue. The
+  two tests A5.1 made obligatory exist
+  (`the_enqueued_image_buffer_comes_from_the_pool`,
+  `the_enqueued_buffer_lies_outside_the_staging_range`). The reader
+  count is `Known` only for the canonical decimal text the extension
+  writes; anything else is `Unknown`. `NotOwner` is judged from the
+  queue's count over a 2 s window, provisional on one precedent. The
+  send path allocates nothing in Garim's code. Proven without the
+  extension only: no automated test starts a stream on the real device.
+  Waiting for the maintainer's hands-on session: the six `#[ignore]`
+  rows of `crates/garim-vcam/src/macos/tests.rs` and the checks listed
+  at the top of that file (among them whether removing a listener waits
+  for a callback in flight, which the documentation does not settle).
+  Known limit: when the stream stop fails the queue is not drained, so
+  up to its capacity of old samples is leaked and only the extension's
+  freshness gate keeps them from being shown late. Next: A5.3, the
+  usage monitor.
