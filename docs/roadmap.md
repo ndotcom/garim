@@ -1026,3 +1026,31 @@ Added to later tasks by the work so far:
   pipeline. Owed in the serial documentation task: `Cover::cover`'s doc
   should say that under `Covered` and `Holding` pixels outside every
   region may be the camera's.
+- **A5.3, the macOS usage monitor** (2026-11-30). `garim-vcam`'s
+  `SystemUsage` implements `CameraUsageMonitor` (ADR-0012 rule 4): each
+  `snapshot` reads the Core Media I/O device list and, for every device
+  but Garim Camera, "running somewhere". Unreadable or dead is `Unknown`,
+  never `NotInUse`; the held device is `InUseByGarim`; a device whose UID
+  cannot be read, is over 1024 units or is not valid Unicode is left out.
+  Decided against the plan's listeners, on precedent: projects that must
+  report a change at once use listeners and read again in each callback
+  (`objective-see/OverSight` `AVMonitor.m`, `Hammerspoon/hammerspoon`,
+  `AerialScreensaver/Aerial`, `home-assistant/iOS`); projects that ask at
+  a moment of their own poll every device with no listener
+  (`timrogers/litra-autotoggle` `src/macos_camera.rs`, 500 ms, a failed
+  read keeps the previous state; `macadmins/nudge`;
+  `samuelcolvin/nextcall`). The trait is poll-only, so Garim polls. One
+  `snapshot` took 3.5 µs in a debug build with two devices. Constraint
+  found in litra-autotoggle: the system updates the device list on the
+  main run loop, so the list follows plug and unplug only while the
+  owning process's main thread runs its loop. The real property reads
+  are proven by no automated test. Waiting for the maintainer's hands-on
+  session: the state follows a physical camera opened and closed by
+  another program (OverSight reports the value sometimes staying on, on
+  Apple Silicon); a camera plugged or unplugged while the app runs
+  appears and disappears; Continuity Camera as the held device reads
+  `InUseByGarim` (the equality of the capture id and the Core Media I/O
+  UID is proven for a built-in camera and one USB webcam only); reading
+  the property lights no camera and raises no prompt. For phase 3:
+  `FakeUsageMonitor` compares Garim Camera's UID exactly, the real
+  monitor ignoring ASCII case.
