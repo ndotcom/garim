@@ -14,8 +14,7 @@ The UI specification's reviews raised behaviour no ADR decides
 (`docs/ui-spec.md` section 10, items 1 to 5 and 8): what an application
 sees when Garim is not running, who starts the host, when the physical
 camera is let go, how use of another camera is noticed, what happens on
-wake, and when start at login is registered. Items 6 and 7 wait for
-phase 3.
+wake, and when start at login is registered. Items 6 and 7 wait.
 
 ## Decision Drivers
 
@@ -64,8 +63,7 @@ resident from login. Releasing the camera: (i) at once; (ii) after a grace.
    host itself holds a camera, that camera's state is "in use by Garim" and
    other readers of it cannot be told apart. A state that cannot be read is
    "unknown", never "not in use", and the notice is then not shown. The
-   application's name is shown only where the system gives it (macOS does
-   not).
+   application's name is shown only where the system gives it.
 5. **Wake.** The host listens for the system's sleep and wake notices
    (the workspace notifications on macOS, power broadcasts on Windows,
    logind on Linux). On sleep it stops capture and inference; on wake it
@@ -93,13 +91,12 @@ resident from login. Releasing the camera: (i) at once; (ii) after a grace.
 
 ### Confirmation
 
-Tests named in the lanes: `the_camera_is_closed_when_the_last_reader_leaves`,
+Tests in the lanes: `the_camera_is_closed_when_the_last_reader_leaves`,
 `the_preview_keeps_the_camera_open`,
 `wake_sends_neutral_until_the_first_new_frame`,
 `an_unreadable_camera_state_is_unknown`,
-`login_start_follows_the_driver_install_state`, and the drivers' "not
-running" frame test in CI (roadmap phase 1); the phase 3 checklist
-measures release time and the renegotiation gap per application.
+`login_start_follows_the_driver_install_state`, the drivers' "not running"
+frame test in CI; phase 3 measures release time and the renegotiation gap.
 
 ## Pros and Cons of the Options
 
@@ -112,13 +109,11 @@ measures release time and the renegotiation gap per application.
 - **(c) Resident host.** NVIDIA Broadcast stays resident and sleeps; OBS
   launches nothing from its drivers.
 - **(ii) A grace.** WirePlumber waits 5 s, NVIDIA Broadcast 30 s. Bad: the
-  camera light stays on after the call, beyond ADR-0008's second.
+  camera light stays on after the call, past ADR-0008's second.
 
 ## More Information
 
 Every precedent above, with repository, commit and lines, is in
-`research_notes/가림 캠 필터 공개코드 조사/virtual_camera_lifecycle.md`
-(placeholder pictures, host start, release timing, monitors and their
-blind spots, sleep and wake, start at login) and
+`research_notes/가림 캠 필터 공개코드 조사/virtual_camera_lifecycle.md` and
 `camera_in_use_auto_activation.md`. Not researched: systemd or D-Bus
 activation on Linux (B3). Relates to ADR-0004, ADR-0008, ADR-0011.
