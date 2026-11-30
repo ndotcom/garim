@@ -21,3 +21,4 @@ the `/adr` skill.
 | [0013](0013-macos-capture-on-avfoundation-bindings.md) | macOS capture is Garim's own code on the AVFoundation bindings, not nokhwa | accepted |
 | [0014](0014-fuzzing-on-the-stable-toolchain.md) | Fuzz targets live in their own workspace and run on the stable toolchain | proposed |
 | [0015](0015-cover-artwork-and-the-mask-before-the-mesh.md) | Garim draws its mask, takes its emoji from Noto, and places both from the face box until the mesh exists | proposed |
+| [0016](0016-own-capture-on-windows-and-linux-and-the-mjpeg-decoder.md) | Capture on Windows and Linux is Garim's own code; Motion-JPEG is decoded by the system where it can be and by zune-jpeg on Linux | proposed |
