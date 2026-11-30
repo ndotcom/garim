@@ -58,10 +58,12 @@ Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
   straight to BGRA, as measured (RGBA if the type freeze chooses it); its
   YCbCr output is interleaved, which `yuv` does not take.
   - Published `zune-jpeg` supplies missing Huffman tables only for frames
-    with an `AVI1` marker (the fix is merged, unreleased). Until then the
-    backend inserts the standard tables in a reused buffer (libjpeg-turbo
-    supplies them in its decoder); that code reads device bytes, so it
-    gets a fuzz target (ADR-0014).
+    with an `AVI1` marker, filling the empty table slots as libjpeg-turbo
+    does in its decoder. The backend therefore inserts that nine-byte
+    `APP0` segment after the start-of-image marker of every frame, in a
+    reused buffer, and parses nothing (maintainer, 2026-12-01; this
+    replaces inserting the tables themselves, and with it the fuzz
+    target that parsing device bytes would have needed).
   - It allocates on every frame (17 allocations, 142 kB at 1280x720,
     measured), as every candidate does. **The maintainer is asked to
     approve this as the hot path's one exception**, on Linux, inside the
@@ -117,3 +119,20 @@ Windows included; the allocation harness; `cargo deny check`.
 - Not verified: Media Foundation's decoding cost; Windows N without the
   Media Feature Pack (opening should fail: neutral frame); whether webcams
   send `AVI1`; x86 decode time. `zune-jpeg` 0.5.15: open issue 496.
+
+## Amendment, 2026-12-01 (maintainer)
+
+On Windows the three Media Foundation libraries (`mf.dll`, `mfplat.dll`,
+`mfreadwrite.dll`) are delay-loaded, and the backend checks that they
+load from the system directory before its first call; without them
+(Windows N without the Media Feature Pack, a server without the
+feature) the device list is empty and opening fails, so the host starts
+and shows the neutral frame, as this ADR expects. Chromium does this
+(`media/base/win/BUILD.gn`, `mf_initializer.cc`). Load-time imports, the
+`windows` crate's default, would keep the process from starting. The
+linker arguments are set by the build scripts of the packages whose
+binaries link the backend (`garim-capture`, `garim-app`), not in
+`.cargo/config.toml`: a `RUSTFLAGS` variable in the environment, which
+CI sets, replaces the configuration file's flags, and would silently
+drop them. CI installs the Media Foundation feature on its server
+runners.

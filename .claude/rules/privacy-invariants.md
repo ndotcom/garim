@@ -59,7 +59,9 @@ that weakens one needs an ADR and explicit user approval.
 1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
    `FaceNotFound` with the setting "show as is")? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
-   forms ADR-0010 names, or open files outside the config dir?
+   forms ADR-0010 names, or open files outside the config dir? (The host
+   reading the ONNX Runtime library and the model from its own
+   installation, at the places ADR-0019 fixes, is allowed.)
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
 5. Is ONNX Runtime still initialised in one place, behind the two

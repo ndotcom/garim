@@ -242,7 +242,8 @@ cover, preview in the app window.
   ONNX Runtime cannot be initialised (library missing, or a telemetry
   switch not set), inference times
   out, inference panics, wake from sleep.
-- The task that first calls `onnx_runtime` from `garim-app` sets
+- The task that first calls `onnx_runtime` from the product binary
+  (`main`; not `garim-app`'s library code or tests) sets
   `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` as the first action
   of `main` and carries the test ADR-0007 asks for (the built program run
   with an emptied environment). The call needs `unsafe`; `rust.md` allows
@@ -1160,3 +1161,51 @@ Added to later tasks by the work so far:
   `tray-icon` does not cross-compile here); CI builds it. A1b's
   sequence generator still lives in `garim-core`'s integration tests;
   the loop's sequences are a small local script.
+- **The maintainer's decisions of 2026-12-01.** Asked with the
+  orchestrator's recommendations and answered "all as recommended",
+  then three more answered one by one:
+  1. The two ONNX Runtime switches in `main` and the emptied-environment
+     test belong to the task that first calls `onnx_runtime` from the
+     product binary (`main`), not from `garim-app`'s library code or
+     tests (ADR-0007 and phase 2's text reworded). P2.2a, the real
+     detector behind the frame loop's `Detect`, proceeds.
+  2. On Windows the Media Foundation libraries are delay-loaded and
+     checked before the first call (ADR-0016, amendment): linker
+     arguments from the build scripts of `garim-capture` and
+     `garim-app` (not `.cargo/config.toml`, whose flags a `RUSTFLAGS`
+     variable replaces, as CI's does) and the Media Foundation feature
+     on CI's server runners follow.
+  3. Motion-JPEG frames without Huffman tables: the Linux backend
+     inserts the nine-byte `AVI1` marker and lets `zune-jpeg` fill the
+     empty slots; no tables are inserted and nothing is parsed
+     (ADR-0016 reworded). The fuzz target ADR-0016 asked for falls away
+     with the parsing.
+  4. ADR-0018 accepted as drafted: core dumps and error-report memory
+     are switched off at start-up by system calls in
+     `garim-app::harden`; `libc` and `windows-sys` become direct
+     dependencies; `rust.md` names the module as a third `unsafe`
+     exception. Its unverified cases stay hands-on or guest checks.
+  5. ADR-0019 accepted as drafted, with the model's hash check (`sha2`):
+     fixed places beside the executable, the Rust host as `Garim.app`'s
+     main executable with a camera usage string;
+     `privacy-invariants.md` allows reading the two files from the
+     installation.
+  6. Inside the test guests (Linux and Windows) an agent may use
+     `sudo` and elevated commands for whatever the work needs (first
+     answered as `modprobe` and `rmmod` in the Linux guest only, then
+     widened the same day); never on the Mac. Passwords stay the
+     maintainer's: this works only where no password is asked. What
+     is changed in a guest is recorded.
+  7. Track A4's open points, as recommended in its plan: M1 the app's
+     own top bar; M3 option (b) for platform code; M4 the tray-icon
+     `ksni` feature on Linux (its Unlicense needs a `deny.toml` change,
+     which is confirmed again when that change is made); M6 the new
+     rows of the UI specification; M10 the "not running" pictures by an
+     amendment of ADR-0012; M11 high contrast deferred; the warning
+     glyph in the tray while a bare picture goes out under "show as
+     is". Still the maintainer's to choose: M2, the notice card, which
+     has no recommendation.
+  Not decided by this answer because nothing was recommended: A3.2's
+  questions (who draws the mask artwork, the six emoji, phase 1's
+  minimum set of styles; the PNG decoder goes with A4's design).
+  Standing as provisional: issues #49, #10, #51; the per-stage budgets.
