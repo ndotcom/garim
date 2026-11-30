@@ -21,9 +21,8 @@ macOS only.
 ## Decision Drivers
 
 - A camera the user plugs in must open at a useful size without a crash.
-- The hot path allocates nothing per frame; a timeout is an error that
-  becomes the neutral frame (ADR-0008, invariant 1).
-- crates.io only, no git dependencies (`rust.md`).
+- No allocation per frame; a timeout is an error that becomes the neutral
+  frame (ADR-0008, invariant 1). crates.io only, no git dependencies.
 
 ## Considered Options
 
@@ -80,9 +79,8 @@ guest measurements. OBS and Cap both write their own AVFoundation capture
 - Bad, because Garim owns device quirks on macOS with two cameras to test
   on, a second capture implementation exists beside nokhwa, and
   `garim-capture` now holds `unsafe` FFI and platform modules.
-- License consequence: as listed; `cameras` (MIT OR Apache-2.0) is read as
-  a reference for the calls, and copied code would keep its header and be
-  listed in `THIRD_PARTY.md`.
+- License consequence: as listed; `cameras` (MIT OR Apache-2.0) is a
+  reference for the calls; copied code keeps its header (`THIRD_PARTY.md`).
 
 ### Confirmation
 
