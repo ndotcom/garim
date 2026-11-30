@@ -31,6 +31,7 @@ mod handoff;
 mod inference;
 mod output;
 mod status;
+mod yunet;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,9 +50,10 @@ use garim_vision::Detection;
 
 use handoff::Slot;
 pub use status::{InferenceState, Status};
+pub use yunet::{DetectorSource, yunet_factory};
 
-/// What the inference thread runs on each frame. `YunetDetector` gets an
-/// implementation when the real detector is wired in.
+/// What the inference thread runs on each frame. Implemented by
+/// `YunetDetector` (`yunet.rs`).
 pub trait Detect {
     /// The faces found in `frame`. An `Err` is never read as "no face": the
     /// frame goes neutral and the tracker is not updated. A `Restart` or
