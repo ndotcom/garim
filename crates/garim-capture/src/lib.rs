@@ -38,6 +38,22 @@ mod handoff;
 mod macos;
 #[cfg(not(target_os = "macos"))]
 mod no_backend;
+#[cfg(windows)]
+#[cfg_attr(
+    not(feature = "fake"),
+    expect(
+        dead_code,
+        reason = "only the test hooks call it until step D of A6 task 3 adds the backend"
+    )
+)]
+#[expect(
+    unsafe_code,
+    reason = "FFI glue to Media Foundation and the library loader, ADR-0013, ADR-0016"
+)]
+mod windows;
+// Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
+#[cfg(all(windows, feature = "fake"))]
+pub use windows::{media_foundation_is_loaded, media_foundation_starts_if_available};
 
 pub use capture::{
     ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,

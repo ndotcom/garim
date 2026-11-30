@@ -424,7 +424,11 @@ pub struct Setup {
     pub camera: Box<dyn FnOnce(&mut VirtualCamera) + Send>,
     pub settings: Settings,
     pub limits: Limits,
-    /// The size the capture is opened at; the pipeline's is `size()`.
+    /// The pipeline's frame size.
+    pub size: FrameSize,
+    /// Frames the virtual camera's ring keeps for the observer.
+    pub ring: usize,
+    /// The size the capture is opened at.
     pub capture_size: FrameSize,
     /// Reads the calling thread's allocation count (the allocation test).
     pub counter: Option<fn() -> u64>,
@@ -443,6 +447,8 @@ impl Default for Setup {
             camera: Box::new(|_| {}),
             settings: settings(FaceLostSetting::StrongBlur),
             limits: PACED,
+            size: size(),
+            ring: 64,
             capture_size: size(),
             counter: None,
             clock_panics_at: None,
@@ -456,6 +462,7 @@ pub struct Harness {
     pub observer: SentObserver,
     pub detector: Arc<Probe>,
     pub cover: Arc<Probe>,
+    size: FrameSize,
     clock: Arc<AtomicU64>,
     /// Records read so far.
     cursor: u64,
@@ -463,10 +470,34 @@ pub struct Harness {
 
 impl Setup {
     pub fn start(self) -> Harness {
+        let detector = Probe::new(self.counter);
+        let make_detector = detector_factory(
+            &detector,
+            Arc::clone(&self.detect),
+            Arc::clone(&self.detector_builds),
+        );
+        self.launch(detector, make_detector)
+    }
+
+    /// Starts with `make_detector` in place of the scripted detector; the
+    /// detector script, its build script and `Harness::detector` go unused.
+    pub fn start_with_detector<D: Detect + 'static>(
+        self,
+        make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+    ) -> Harness {
+        let detector = Probe::new(self.counter);
+        self.launch(detector, make_detector)
+    }
+
+    fn launch<D: Detect + 'static>(
+        self,
+        detector: Arc<Probe>,
+        make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+    ) -> Harness {
         let capture = FakeCapture::new();
         let (camera, mut receivers) =
             open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
-        let mut virtual_camera = VirtualCamera::new(size()).unwrap().with_ring(64);
+        let mut virtual_camera = VirtualCamera::new(self.size).unwrap().with_ring(self.ring);
         (self.camera)(&mut virtual_camera);
         let observer = virtual_camera.observer();
         let clock = Arc::new(AtomicU64::new(0));
@@ -477,14 +508,13 @@ impl Setup {
             assert!(now < poison, "scripted clock panic");
             at(now)
         });
-        let detector = Probe::new(self.counter);
         let cover = Probe::new(self.counter);
         let pipeline = Pipeline::start(
             receivers.remove(0),
-            size(),
+            self.size,
             camera_factory(self.camera_fails, virtual_camera),
-            detector_factory(&detector, self.detect, self.detector_builds),
-            cover_factory(&cover, self.cover, self.cover_builds),
+            make_detector,
+            cover_factory(&cover, self.cover, self.cover_builds, self.size),
             self.settings,
             self.limits,
             PolicyConfig::default(),
@@ -497,6 +527,7 @@ impl Setup {
             observer,
             detector,
             cover,
+            size: self.size,
             clock,
             cursor: 0,
         }
@@ -541,6 +572,7 @@ fn cover_factory(
     probe: &Arc<Probe>,
     script: Script<CoverStep>,
     builds: Script<Option<StageError>>,
+    size: FrameSize,
 ) -> impl FnMut(RenderSettings) -> Result<ScriptedCover, StageError> + Send + 'static {
     let probe = Arc::clone(probe);
     move |render| {
@@ -554,7 +586,7 @@ fn cover_factory(
         }
         probe.change(|state| state.alive += 1);
         Ok(ScriptedCover {
-            inner: FrameCover::new(size(), render)?,
+            inner: FrameCover::new(size, render)?,
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
         })
@@ -582,7 +614,7 @@ impl Harness {
 
     /// Delivers frame `n`, captured at `millis`, at the pipeline's size.
     pub fn deliver(&mut self, n: u32, millis: u64) {
-        self.deliver_from(n, millis, size());
+        self.deliver_from(n, millis, self.size);
     }
 
     /// Delivers frame `n` from a picture of `source` size (another size

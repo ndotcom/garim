@@ -136,3 +136,25 @@ binaries link the backend (`garim-capture`, `garim-app`), not in
 CI sets, replaces the configuration file's flags, and would silently
 drop them. CI installs the Media Foundation feature on its server
 runners.
+
+## Amendment, 2026-12-01 (maintainer): Linux streams through its own V4L2 calls
+
+The Linux backend does not use the `linuxvideo` crate. Read at 0.3.5,
+it cannot do what this ADR asks of the backend: a dequeued frame's
+length (`bytesused`) is reachable only through a slice that panics when
+the driver reports more than the buffer holds (`stream.rs` L331; the
+crate's open issue 2 asks for the accessor), the buffer index is not
+exposed and an index out of range panics inside the crate (L226),
+frame-size and interval queries panic on values a driver controls, two
+buffers are always requested, and its drop makes no `REQBUFS(0)`.
+The backend makes the V4L2 calls itself: ioctls declared with `uoctl`
+(0BSD, as this ADR already names), and `poll`, `mmap`, `munmap`, `open`
+and the clock through `libc` (MIT OR Apache-2.0, already in the
+dependency tree), which becomes a direct dependency of `garim-capture`
+on Linux. Every value a driver returns is checked by Garim's own code,
+and the whole streaming loop is tested against a scripted
+implementation of those calls, as Chromium tests its V4L2 capture
+(`fake_v4l2_impl.cc`). `linuxvideo`'s source (0BSD) may be read for the
+structures and ioctl numbers; nothing is copied without the notice the
+licence asks for. The dependencies this ADR approves for Linux are now
+`uoctl`, `libc`, `zune-jpeg` and `yuv`.

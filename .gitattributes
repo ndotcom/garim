@@ -2,3 +2,5 @@
 *.onnx binary
 # Golden images are exact bytes; a plain-colour one would pass git's text heuristic.
 *.pam binary
+# Every file under assets/covers has a SHA-256 in its SOURCES.md; keep the bytes on every OS.
+assets/covers/** -text

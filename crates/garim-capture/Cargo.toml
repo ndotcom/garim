@@ -31,6 +31,9 @@ objc2-av-foundation.workspace = true
 block2.workspace = true
 dispatch2.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
 # The crate itself with `fake`, so the integration tests and the benchmark
