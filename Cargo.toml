@@ -28,6 +28,9 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "AVError", "AVCaptureDevice", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureSession", "AVCaptureVideoDataOutput", "AVMediaFormat"] }
+# The macOS virtual-camera transport's bindings (ADR-0011): the C API to
+# find Garim Camera, watch its properties and feed its sink stream.
+objc2-core-media-io = { version = "0.3", default-features = false, features = ["std", "CMIOHardwareObject", "CMIOHardwareDevice", "CMIOHardwareStream", "CMIOHardwareSystem", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-media"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 # Pixel conversion (ADR-0016). Its default features are listed so a new

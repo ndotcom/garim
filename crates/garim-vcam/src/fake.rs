@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use garim_core::{FrameError, FrameSize, OutputLoan, Published, StageError};
 
+#[doc(hidden)]
+pub use crate::copy::copy_rows;
+
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::sealed::Sealed;
 use crate::usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
@@ -131,6 +134,7 @@ impl VirtualCamera for FakeCamera {
         self.feeding = false;
         // `SessionState::Unknown` covers a stopped transport.
         self.signals.set_session(SessionState::Unknown);
+        self.signals.set_readers(ReaderCount::Unknown);
     }
 
     fn signals(&self) -> Signals {
@@ -374,6 +378,15 @@ mod tests {
         camera.set_session(SessionState::Owner);
         camera.stop();
         assert_eq!(camera.signals().session(), SessionState::Unknown);
+    }
+
+    #[test]
+    fn stop_makes_the_readers_unknown() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        camera.set_readers(ReaderCount::Known(2));
+        camera.stop();
+        assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
     }
 
     #[test]
