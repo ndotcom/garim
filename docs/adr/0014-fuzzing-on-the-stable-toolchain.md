@@ -71,7 +71,8 @@ Chosen option: A.
   and `arbitrary`, in `fuzz/` only, never shipped. `libfuzzer-sys` is
   `(MIT OR Apache-2.0) AND NCSA`, and NCSA is not on the allow list.
   Accepting this ADR approves one change to `deny.toml`: an exception
-  that allows NCSA for `libfuzzer-sys` alone (`[[licenses.exceptions]]`),
+  that allows NCSA for `libfuzzer-sys` alone (one entry in the
+  existing `exceptions` list of `[licenses]`),
   and `cargo deny` then also checks `fuzz/Cargo.toml`. No second deny
   file. `cargo-fuzz` (MIT OR Apache-2.0) is a tool installed in CI at a
   pinned version, as the other tools in `ci.yml` are.

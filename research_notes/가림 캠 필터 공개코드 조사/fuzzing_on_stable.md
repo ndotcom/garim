@@ -159,3 +159,17 @@ Any option that runs cargo-deny over `fuzz/Cargo.toml` needs `NCSA` approved in 
 - `rust-toolchain.toml:4-5`: `channel = "stable"`.
 
 The roadmap itself records that a nightly for `fuzz/` conflicts with the current text of `CLAUDE.md` and `rust.md`, and that the edit goes in with A5's ADR approval. Option A uses no `-Z` flag and no `#![feature]`. Whether it counts as a "nightly feature" under the quoted text is for the maintainer to judge.
+
+## Added while the ADR was reviewed (2026-11-30)
+
+- libFuzzer's per-input timeout: "`-timeout` Timeout in seconds, default
+  1200. If an input takes longer than this timeout, the process is treated
+  as a failure case." (<https://llvm.org/docs/LibFuzzer.html>, Options).
+  So a pull-request run needs its own small `-timeout`, or one hanging
+  input holds the job for twenty minutes.
+- NCSA: the FSF's licence list says "This license is based on the terms of
+  the Expat and modified BSD licenses. It is a lax, permissive non-copyleft
+  free software license, compatible with the GNU GPL."
+  (<https://www.gnu.org/licenses/license-list.html#NCSA>).
+- `deny.toml` already has `exceptions = [ ... ]` as an inline list under
+  `[licenses]`; an exception for `libfuzzer-sys` is one more entry there.
