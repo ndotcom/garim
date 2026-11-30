@@ -345,7 +345,7 @@ mode_case() {
       return 0
     fi
     echo "closest_format=$format"
-    args=(closest "$format")
+    args=(closest 1280x720 "$format")
   fi
   list_reports >"$scratch/reports.before"
   "$probe" "$id" --poll 100 >"$scratch/probe.log" 2>"$scratch/probe.err" &
@@ -394,7 +394,8 @@ mode_system_rate() {
   [ -x "$example" ] || refuse "build the example first: $example"
   guard_capture
   "$example" list >"$scratch/list.out"
-  name=$(awk -F '\t' -v id="unique_id=$id" '$2 == id { sub("^name=", "", $3); print $3 }' "$scratch/list.out")
+  # The name is everything after the first `name=` field (it may hold tabs).
+  name=$(awk -F '\t' -v id="unique_id=$id" '$2 == id { print substr($0, index($0, "\tname=") + 6) }' "$scratch/list.out")
   [ -n "$name" ] || refuse "no device with unique id $id"
   ffmpeg_name_is_unique "$name" || refuse "ffmpeg does not list exactly one video device named '$name'"
   list_reports >"$scratch/reports.before"
