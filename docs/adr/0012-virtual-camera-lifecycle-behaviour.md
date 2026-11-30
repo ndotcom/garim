@@ -80,8 +80,7 @@ resident from login. Releasing the camera: (i) at once; (ii) after a grace.
 ### Consequences
 
 - Good, because an application never finds the camera missing or sees a
-  stale or uncovered frame around start, stop, sleep or wake, and no
-  driver starts programs.
+  stale or uncovered frame, and no driver starts programs.
 - Bad, because a resident host costs a process from login (idle budget:
   under one percent of a core), and a user who turns start at login off
   must open Garim before a call.
