@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# C and C++ style for platform/windows (windows-dshow.md): clang-format's own
+# LLVM style, no overrides. CI pins the clang-format version.
+BasedOnStyle: LLVM

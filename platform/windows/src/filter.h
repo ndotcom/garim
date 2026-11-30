@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The camera: a live DirectShow source filter with one output pin, written
+// against Microsoft's interface documentation rather than the DirectShow base
+// classes.
+//
+// Invariants:
+// - The pin has a COM identity of its own (its IUnknown differs from the
+//   filter's) but no reference count of its own: AddRef and Release forward
+//   to the filter, as CBasePin does, so a pin can never point at a freed
+//   filter.
+// - Live-source states (Microsoft, "Filter States"): no sample while paused,
+//   and GetState answers VFW_S_CANT_CUE then. The streaming thread exists
+//   only from the first Run to Stop; a filter that is loaded but not run
+//   costs nothing. Pause does not join the thread: the thread checks the
+//   state before each GetBuffer and waits on the stop and run events while
+//   paused. Stop sets the state, signals the thread, decommits the
+//   allocator so a blocked GetBuffer returns, and then joins. Called on the
+//   streaming thread itself (a sink stopping the filter from inside
+//   Receive), Stop does not join: that thread ends after the Receive
+//   returns, and holds a reference to the filter and to the DLL until it
+//   has left their code.
+// - Every method is noexcept; nothing inside can throw (allocation is
+//   new (std::nothrow), no STL containers on COM paths).
+#pragma once
+
+#include "com_util.h"
+#include "media_types.h"
+#include "module.h"
+
+#include <atomic>
+#include <cstdint>
+
+namespace garim {
+
+class Filter final : public IBaseFilter, public IAMFilterMiscFlags {
+public:
+  // A new filter with one reference, which the caller owns; null when out of
+  // memory or when its events cannot be created.
+  static Filter *create() noexcept;
+
+  // IUnknown
+  STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;
+  STDMETHODIMP_(ULONG) AddRef() noexcept override;
+  STDMETHODIMP_(ULONG) Release() noexcept override;
+
+  // IPersist
+  STDMETHODIMP GetClassID(CLSID *clsid) noexcept override;
+
+  // IMediaFilter
+  STDMETHODIMP Stop() noexcept override;
+  STDMETHODIMP Pause() noexcept override;
+  STDMETHODIMP Run(REFERENCE_TIME start) noexcept override;
+  STDMETHODIMP GetState(DWORD timeout_ms,
+                        FILTER_STATE *state) noexcept override;
+  STDMETHODIMP SetSyncSource(IReferenceClock *clock) noexcept override;
+  STDMETHODIMP GetSyncSource(IReferenceClock **clock) noexcept override;
+
+  // IBaseFilter
+  STDMETHODIMP EnumPins(IEnumPins **pins) noexcept override;
+  STDMETHODIMP FindPin(LPCWSTR id, IPin **pin) noexcept override;
+  STDMETHODIMP QueryFilterInfo(FILTER_INFO *info) noexcept override;
+  STDMETHODIMP JoinFilterGraph(IFilterGraph *graph,
+                               LPCWSTR name) noexcept override;
+  STDMETHODIMP QueryVendorInfo(LPWSTR *vendor) noexcept override;
+
+  // IAMFilterMiscFlags
+  STDMETHODIMP_(ULONG) GetMiscFlags() noexcept override;
+
+private:
+  class Pin final : public IPin, public IAMStreamConfig, public IKsPropertySet {
+  public:
+    explicit Pin(Filter &filter) noexcept : filter_(filter) {}
+
+    // IUnknown: identity of its own, count forwarded to the filter.
+    STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;
+    STDMETHODIMP_(ULONG) AddRef() noexcept override;
+    STDMETHODIMP_(ULONG) Release() noexcept override;
+
+    // IPin
+    STDMETHODIMP Connect(IPin *receive,
+                         const AM_MEDIA_TYPE *type) noexcept override;
+    STDMETHODIMP ReceiveConnection(IPin *connector,
+                                   const AM_MEDIA_TYPE *type) noexcept override;
+    STDMETHODIMP Disconnect() noexcept override;
+    STDMETHODIMP ConnectedTo(IPin **pin) noexcept override;
+    STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE *type) noexcept override;
+    STDMETHODIMP QueryPinInfo(PIN_INFO *info) noexcept override;
+    STDMETHODIMP QueryDirection(PIN_DIRECTION *direction) noexcept override;
+    STDMETHODIMP QueryId(LPWSTR *id) noexcept override;
+    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE *type) noexcept override;
+    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes **types) noexcept override;
+    STDMETHODIMP QueryInternalConnections(IPin **pins,
+                                          ULONG *count) noexcept override;
+    STDMETHODIMP EndOfStream() noexcept override;
+    STDMETHODIMP BeginFlush() noexcept override;
+    STDMETHODIMP EndFlush() noexcept override;
+    STDMETHODIMP NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop,
+                            double rate) noexcept override;
+
+    // IAMStreamConfig
+    STDMETHODIMP SetFormat(AM_MEDIA_TYPE *type) noexcept override;
+    STDMETHODIMP GetFormat(AM_MEDIA_TYPE **type) noexcept override;
+    STDMETHODIMP GetNumberOfCapabilities(int *count,
+                                         int *size) noexcept override;
+    STDMETHODIMP GetStreamCaps(int index, AM_MEDIA_TYPE **type,
+                               BYTE *caps) noexcept override;
+
+    // IKsPropertySet
+    STDMETHODIMP Set(REFGUID set, DWORD id, void *instance, DWORD instance_size,
+                     void *data, DWORD data_size) noexcept override;
+    STDMETHODIMP Get(REFGUID set, DWORD id, void *instance, DWORD instance_size,
+                     void *data, DWORD data_size,
+                     DWORD *returned) noexcept override;
+    STDMETHODIMP QuerySupported(REFGUID set, DWORD id,
+                                DWORD *support) noexcept override;
+
+  private:
+    // Offers one type to `receive`. `accepted` says whether the other pin
+    // took the type; a failure after that (allocator) is final.
+    HRESULT try_connect(IPin *receive, Requested requested,
+                        bool &accepted) noexcept;
+
+    Filter &filter_;
+  };
+
+  // How the streaming thread leaves the paused state.
+  enum class Resume { Running, AfterPause, Stop };
+
+  Filter() noexcept;
+  ~Filter();
+  Filter(const Filter &) = delete;
+  Filter &operator=(const Filter &) = delete;
+
+  HRESULT pause_locked() noexcept;
+  // True when called on the streaming thread itself, which it then did not
+  // join.
+  bool stop_streaming() noexcept;
+  static DWORD WINAPI thread_main(void *self) noexcept;
+  // What the streaming thread copied at its start, plus its own state.
+  struct Stream {
+    uint64_t generation = 0; // generation_ when the thread started
+    Format format = Format::I420;
+    long size = 0;
+    REFERENCE_TIME interval = kDefaultInterval;
+    ComPtr<IMemInputPin> input;
+    ComPtr<IMemAllocator> allocator;
+    bool first = true;
+    REFERENCE_TIME last_start = -1;
+  };
+  void stream() noexcept;
+  Resume wait_while_paused(uint64_t generation) noexcept;
+  bool wait_until(HANDLE timer, int64_t deadline, int64_t frequency) noexcept;
+  HRESULT deliver(Stream &stream, uint64_t index) noexcept;
+  void stamp(IMediaSample *sample, Stream &stream) noexcept;
+  bool stop_requested() const noexcept;
+
+  // First member, so the module count drops only after everything else of
+  // the filter has been torn down.
+  ModuleRef module_ref_;
+  std::atomic<ULONG> refs_{1};
+
+  // Guards every member below except the events and the streaming thread's
+  // next_index_.
+  mutable SRWLOCK lock_ = SRWLOCK_INIT;
+  FILTER_STATE state_ = State_Stopped;
+  IFilterGraph *graph_ = nullptr; // not AddRef'd: the graph owns the filter
+  wchar_t name_[MAX_FILTER_NAME] = {};
+  ComPtr<IReferenceClock> clock_;
+  REFERENCE_TIME start_time_ = 0;
+  ComPtr<IPin> peer_;
+  ComPtr<IMemInputPin> input_;
+  ComPtr<IMemAllocator> allocator_;
+  Format format_ = Format::I420;
+  REFERENCE_TIME interval_ = kDefaultInterval;
+  UniqueHandle thread_;
+  // Of thread_, set by Run and cleared by Stop (atomic for the assertion in
+  // Release, which reads it without the lock).
+  std::atomic<DWORD> thread_id_{0};
+  // Advanced by every Stop: a streaming thread whose generation is no
+  // longer current stops at its next tick.
+  uint64_t generation_ = 0;
+
+  // Manual reset; set by Stop and reset by the next Run. Stop normally
+  // joins the thread while it is set; a Stop called on the streaming thread
+  // does not join, and that thread sees the event (or its stale run
+  // generation) once the Receive it is in returns.
+  UniqueHandle stop_event_;
+  UniqueHandle run_event_; // manual reset; set while Running
+  // The frame index; advances on every tick, delivered or skipped, and is
+  // never reset, so a restarted stream keeps moving.
+  uint64_t next_index_ = 0;
+
+  Pin pin_{*this};
+};
+
+} // namespace garim
