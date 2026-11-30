@@ -895,7 +895,10 @@ proptest! {
         face in frame_rect(), predicted in prop::option::of(frame_rect()), margin in any_margin(),
     ) {
         let held = held_region_for(face, predicted, margin);
-        prop_assert!(contains(held, cover_region_for(face, margin)));
+        // An empty face box has no pixel to leave uncovered, while `contains`
+        // compares edges and so rejects an empty box placed elsewhere (CI run
+        // 46533490530).
+        prop_assert!(face.is_empty() || contains(held, cover_region_for(face, margin)));
         if let Some(p) = predicted.filter(|p| !p.is_empty()) {
             prop_assert!(contains(held, cover_region_for(p, margin)));
         }
@@ -1461,6 +1464,16 @@ fn a_held_face_overlapped_by_a_new_detection_keeps_its_region() {
     assert_eq!(rig.step(100, &other), PolicyOutput::Holding);
     assert!(rig.covers(face_at(100)));
     assert_eq!(rig.records().len(), 2);
+}
+
+#[test]
+fn held_region_of_an_empty_face_box_has_no_pixel_to_miss() {
+    let face = rect(0, 0, 0, 0);
+    let predicted = rect(0, -9584, 0, 0);
+    assert!(cover_region_for(face, CoverMargin::Snug).is_empty());
+    // An empty face and an empty prediction leave nothing to cover, so an
+    // empty held region misses no pixel.
+    assert!(held_region_for(face, Some(predicted), CoverMargin::Snug).is_empty());
 }
 
 #[test]

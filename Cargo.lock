@@ -1534,9 +1534,11 @@ dependencies = [
  "garim-render",
  "garim-vcam",
  "garim-vision",
+ "libc",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
