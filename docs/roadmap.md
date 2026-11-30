@@ -1236,3 +1236,26 @@ Added to later tasks by the work so far:
   cited precedent for holding the reader's lock across the next read
   request. Part 2, with the maintainer, blocks any Windows release: a
   real camera, the drop, unplug, sleep and wake.
+- **A6 task 3, step B of four: the Media Foundation gate** (2026-12-01).
+  On Windows, `crates/garim-capture/src/windows/available.rs` checks
+  that `mf.dll`, `mfplat.dll` and `mfreadwrite.dll` load from the system
+  directory and hands out a `Ready` token that every backend function
+  calling Media Foundation takes. The build scripts of `garim-capture`
+  and `garim-app` delay-load `mfplat.dll` (the one library imported so
+  far; the other two join in step D with their first import), so a
+  system without Media Foundation starts the process and the gate says
+  no (ADR-0016, amendment). Shown in the Windows guest: without a
+  build script each package's `tests/delay_load.rs` fails ("mfplat.dll
+  was loaded at start"), with it the library loads only on the first
+  call behind the gate. `SystemCapture` on Windows is still
+  `NoBackend`. CI's `windows-latest` test job installs
+  `Server-Media-Foundation` first; whether that works on the runner, how
+  long it takes and whether it asks for a restart was not knowable
+  before the pull request's first run (see the pull request). Known
+  until step D: four binaries that make no Media Foundation call print
+  the linker's LNK4199 ("/DELAYLOAD ignored; no imports found"), which
+  rustc reports as a warning that `-D warnings` does not raise; from
+  step D on that warning means a misspelled name and its red team
+  checks for it. Not exercised: the windows-rs issue 5442 trap (the
+  same library imported under another spelling), which needs a second
+  import to exist.
