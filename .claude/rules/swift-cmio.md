@@ -16,9 +16,10 @@ paths:
   copying allowed with attribution) and `ldenoue/cameraextension` (MIT).
   Keep original copyright headers on any copied file and list it in
   `THIRD_PARTY.md`.
-- Wake/sleep: `startStream`/`stopStream` (and `authorizedToStartStream`) are
-  the authoritative "someone is reading us" signal. Forward them to the host
-  over the agreed IPC (custom CMIO property or XPC); the host, not the
+- Wake/sleep: the source stream's list of streaming clients is the
+  authoritative "someone is reading us" signal (`startStream`/`stopStream`
+  alone miss a reader that is killed). The extension pushes the count to
+  the host as a custom device property (ADR-0011); the host, not the
   extension, decides when to open the physical camera.
 - Host absence: if the host stops sending frames, the
   extension emits its own placeholder (blank/branded) frame, never a stale

@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [spike S1 (#22, #23), roadmap section 9, swift-cmio.md, ADR-0002, ADR-0010]
