@@ -1170,9 +1170,11 @@ Added to later tasks by the work so far:
      tests (ADR-0007 and phase 2's text reworded). P2.2a, the real
      detector behind the frame loop's `Detect`, proceeds.
   2. On Windows the Media Foundation libraries are delay-loaded and
-     checked before the first call (ADR-0016, amendment): a
-     workspace-wide linker setting for Windows targets and the Media
-     Foundation feature on CI's server runners follow.
+     checked before the first call (ADR-0016, amendment): linker
+     arguments from the build scripts of `garim-capture` and
+     `garim-app` (not `.cargo/config.toml`, whose flags a `RUSTFLAGS`
+     variable replaces, as CI's does) and the Media Foundation feature
+     on CI's server runners follow.
   3. Motion-JPEG frames without Huffman tables: the Linux backend
      inserts the nine-byte `AVI1` marker and lets `zune-jpeg` fill the
      empty slots; no tables are inserted and nothing is parsed

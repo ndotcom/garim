@@ -130,5 +130,9 @@ feature) the device list is empty and opening fails, so the host starts
 and shows the neutral frame, as this ADR expects. Chromium does this
 (`media/base/win/BUILD.gn`, `mf_initializer.cc`). Load-time imports, the
 `windows` crate's default, would keep the process from starting. The
-linker arguments are set for Windows targets in `.cargo/config.toml`,
-and CI installs the Media Foundation feature on its server runners.
+linker arguments are set by the build scripts of the packages whose
+binaries link the backend (`garim-capture`, `garim-app`), not in
+`.cargo/config.toml`: a `RUSTFLAGS` variable in the environment, which
+CI sets, replaces the configuration file's flags, and would silently
+drop them. CI installs the Media Foundation feature on its server
+runners.
