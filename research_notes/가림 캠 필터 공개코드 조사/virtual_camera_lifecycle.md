@@ -45,6 +45,15 @@ none: from those only behaviour and numbers are taken.
   already running over a named pipe and does not launch it
   (<https://github.com/microsoft/Windows-Camera/blob/626f8b19c5f3/Samples/VirtualCamera/README.md>
   L17).
+- Camo announced in July 2020 that it loads its application when the
+  camera is opened (release notes cited in
+  `camera_in_use_auto_activation.md`). That was before camera extensions
+  existed (macOS 12.3): the driver was a DAL plug-in running inside the
+  reading application, like the Windows filter, so it is a precedent for
+  a driver that launches its host from the reader's process, not for a
+  sandboxed camera extension doing so. The sentence in that older note
+  that an extension "can `NSWorkspace.open` the container app" has no
+  source and is not relied on.
 - OBS launches nothing from its drivers on either system. NVIDIA Broadcast
   stays resident and sleeps (see `camera_in_use_auto_activation.md`).
 - macOS: Apple DTS says the extension's Mach service "is not something you
@@ -58,8 +67,9 @@ none: from those only behaviour and numbers are taken.
 ## 3. When the physical camera is released
 
 - WirePlumber suspends idle video nodes after
-  `session.suspend-timeout-seconds`, default 5 s
-  (`src/scripts/node/suspend-node.lua` L101-141 at `41be34de5847`).
+  `session.suspend-timeout-seconds`, default 5 s (`pipewire/wireplumber`
+  on gitlab.freedesktop.org, `src/scripts/node/suspend-node.lua` L101-141
+  at `41be34de5847`).
 - NVIDIA Broadcast sleeps after 30 s without consumers (per
   `camera_in_use_auto_activation.md`).
 - No project was found that times the release to a browser renegotiating
@@ -77,16 +87,19 @@ none: from those only behaviour and numbers are taken.
   `extensions/camera/libcamera.m` L24-26, L141, L290, L407-419).
 - Windows: `IMFSensorActivityMonitor` gives a process and streaming state
   per camera. Linux: v4l2loopback raises a client-usage event on its own
-  devices (`v4l2loopback.c` L831, L2165-2175); i3status-rs watches open
-  and close and scans `/proc`, which misses applications reading through
-  PipeWire.
+  devices (`v4l2loopback.c` L831, L2165-2175); i3status-rs
+  (`greshake/i3status-rust`, see `camera_in_use_auto_activation.md` for
+  the file) watches open and close and scans `/proc`, which misses
+  applications reading through PipeWire. `IMFSensorActivityMonitor`:
+  <https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nn-mfidl-imfsensoractivitymonitor>.
 - The macOS property carries no process identifier.
 
 ## 5. Sleep and wake
 
 - gaze watches logind's `PrepareForSleep` and gates its camera on a
   sleeping flag (`crates/gazed/src/main.rs` L338, L373-395 at
-  `0100d768d5c0`).
+  `0100d768d5c0`; the report did not record the owner, a code search
+  finds that path in `GunduLabs/gaze`, not re-read).
 - blink-cocoa stops its capture session on the workspace's will-sleep
   notification (`MyVideoWindowController.py` L487-488, L554-560 at
   `98711656cfec`).
@@ -102,7 +115,9 @@ none: from those only behaviour and numbers are taken.
   Windows; an XDG desktop file or a systemd user unit on Linux.
 - CropCam offers `SMAppService.mainApp.register()` as a user toggle that
   does not depend on its extension's activation
-  (`CropCam/App.swift` L60, L184-195, L388-393 at `24ba2a5582a7`).
+  (`CropCam/App.swift` L60, L184-195, L388-393 at `24ba2a5582a7`; owner
+  not recorded in the report, a search finds `neiltonline/cropcam`, not
+  re-read).
 - No project was found that registers login start only after its driver
   is installed (searched for `SMAppService.mainApp.register` together
   with `activationRequest`).
