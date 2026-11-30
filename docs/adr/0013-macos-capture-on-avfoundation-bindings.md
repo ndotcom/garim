@@ -47,7 +47,9 @@ our own too, and nokhwa leaves the workspace). OBS and Cap both write their own 
   invariant line; the hot-path exception for the backend's allocation
   (ADR-0008, `CLAUDE.md`, `rust.md`) no longer applies on macOS.
 - **The trait** hands out a borrowed view of the newest frame: planes,
-  strides, size and the pixel format, valid for the call. The backend keeps
+  strides, size and the pixel format, valid for the call. (Amended
+  2026-11-30 by ADR-0017: the view is one BGRA plane with a stride,
+  already at the output size.) The backend keeps
   the retained system buffer and its lock to itself; no platform type and
   no `unsafe` appears after the trait. Conversion runs on the capture
   thread, inside the call, into a buffer from a fixed pool reused across

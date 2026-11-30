@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-11-30
 decision-makers: [project owner]
 consulted: [roadmap task 0.8 (the type freeze), ADR-0011, ADR-0013, ADR-0015, ADR-0016, engineering.md]
@@ -34,8 +34,8 @@ Camera shape against output shape: (e) crop to fill, centred; (f) bars;
 
 ## Decision Outcome
 
-Chosen: (a) and (c). For the framing the recommendation is (e); the
-maintainer chooses among (e), (f) and (g) when accepting.
+Chosen: (a), (c) and (e). The maintainer chose (e) for the framing when
+accepting, on 2026-11-30.
 
 - **Format.** After the capture trait a frame is 8-bit BGRA in one plane
   with a stride, full-range sRGB, no colour attachments, alpha `0xFF` on
