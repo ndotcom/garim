@@ -14,13 +14,13 @@ informed: [contributors]
 and 8): what an application sees when Garim is not running, who starts the
 host, when the camera is let go, how use of another camera is noticed,
 wake, and start at login. The maintainer asked on 2026-11-30 that the tray
-program appear quietly when the camera is used, leave by itself
-afterwards, and stay when started by hand.
+program appear when the camera is used, leave by itself afterwards, and
+stay when started by hand.
 
 ## Decision Drivers
 
-- Invariant 1: start-up, wake and errors send a neutral frame.
-- The real camera is open only while needed (ADR-0008: one second).
+- Invariant 1: start-up, wake and errors send a neutral frame. The real
+  camera is open only while needed (ADR-0008: one second).
 - Nothing of Garim runs when nobody uses it, where the system allows.
 
 ## Considered Options
@@ -42,11 +42,10 @@ the rules below, and both macOS shapes; the spike only picks between them.
    sees. The allowance is set from the start-up time phase 2 measures.
 2. **On demand.** The first reader starts the host without a window; the
    start request carries nothing. The host learns how it was started (the
-   launch event on macOS; an argument from the filter or the agent
-   elsewhere). Started this way it opens the camera only while the reader
+   launch event on macOS; an argument from the filter or agent elsewhere). Started this way it opens the camera only while the reader
    count of ADR-0011 is above zero, and quits 30 s after the count returned
-   to zero, with its timers stopped meanwhile; a reader arriving in that
-   time cancels the quit, and one arriving during exit starts it again.
+   to zero, timers stopped meanwhile; a reader arriving in that time
+   cancels the quit, and one arriving during exit starts it again.
    Started by the user, or once its window was opened, it stays. One
    instance runs per user. The "start at login" row of ui-spec 7 becomes
    "keep Garim in the tray", off by default.
@@ -60,24 +59,24 @@ the rules below, and both macOS shapes; the spike only picks between them.
      starts the host with `NSWorkspace` (Apple's engineers advise a
      resident agent that launches the application). B1's first task is the
      spike: the first shape passes if a post from the sandboxed extension
-     starts the agent on a stock Mac; what happens with several users
-     logged in is its open question.
-   - Any local process can post that notification or start the host. That
-     is accepted: such a start opens no camera and ends after 30 s.
-     Accepting this ADR amends ADR-0010's operating-system row to name the
-     notification centre for this request.
+     starts the agent on a stock Mac; several logged-in users are its open
+     question.
+   - Any local process can post that notification or start the host:
+     accepted, since such a start opens no camera and ends after 30 s.
+     Accepting this ADR names the notification centre in ADR-0010's
+     operating-system row.
 3. **Release at once.** The host closes the physical camera when the
    reader count is zero and its preview is closed: Garim's own rule, since
    the camera light going off is the user's proof. WirePlumber suspends
-   after 5 s and NVIDIA Broadcast sleeps after 30 s. If phase 3 finds
-   browsers renegotiating make it flap, a grace under one second is added.
+   after 5 s, NVIDIA Broadcast sleeps after 30 s. If phase 3 finds browsers
+   renegotiating make it flap, a grace under one second is added.
 4. **Normal-camera monitor.** It runs only while the host runs, watches
    every video device but Garim Camera, and treats an unreadable state as
    "unknown" (no notice). A camera the host holds is "in use by Garim".
    macOS reads again after the host releases its camera. So the notice of
    ui-spec 6, which warns that a meeting is using the normal camera, no
-   longer appears by default: in that case nothing of Garim runs. It
-   appears with the tray setting on.
+   longer appears by default (nothing of Garim runs then), only with the
+   tray setting on.
 5. **Wake.** On sleep the host stops capture and inference; on wake it
    sends the neutral frame until the first frame processed after wake.
    Each transport drops frames queued across sleep (ADR-0011 on macOS).
@@ -87,25 +86,24 @@ the rules below, and both macOS shapes; the spike only picks between them.
 
 ### Consequences
 
-- Good, because nothing of Garim runs between calls (macOS: with the
-  first shape), and an application never finds the camera missing.
+- Good, because nothing of Garim runs between calls (macOS: first shape)
+  and an application never finds the camera missing.
 - Bad, because each call starts with the neutral frame while the host
   starts, and the normal-camera notice is lost in its main case.
-- Bad, because a driver starting a program inside the reader (Windows) is
-  what security software may distrust.
+- Bad, because security software may distrust a driver that starts a
+  program inside the reader (Windows).
 - License consequence: none; no code or dependency is taken here.
 
 ### Confirmation
 
-Tests in the lanes: `the_host_quits_after_the_last_reader_unless_user_started`,
+Lane tests: `the_host_quits_after_the_last_reader_unless_user_started`,
 `a_reader_arriving_before_quit_cancels_it`,
 `a_spurious_trigger_does_not_open_the_camera`,
 `the_camera_is_closed_when_the_last_reader_leaves`,
 `wake_sends_neutral_until_the_first_new_frame`,
-`an_unreadable_camera_state_is_unknown`,
-`every_shipped_language_has_a_not_running_picture`; B1's spike; phase 3
-measures start-up, release and the renegotiation gap. Accepting this ADR
-edits ui-spec 6, 7, 9 and 10 and the drivers' host-absence rules.
+`an_unreadable_camera_state_is_unknown`; B1's spike; phase 3 measures
+start-up, release and the renegotiation gap. Accepting this ADR edits
+ui-spec 6, 7, 9 and 10 and the drivers' host-absence rules.
 
 ## Pros and Cons of the Options
 
@@ -114,12 +112,11 @@ edits ui-spec 6, 7, 9 and 10 and the drivers' host-absence rules.
   NVIDIA Broadcast sleeps after 30 s but stays. No camera program found
   quits by itself, so the quit is Garim's own.
 - **(b) Resident.** NVIDIA Broadcast; Microsoft's Media Foundation sample.
-  Bad: a process from login for a tool used in calls. Kept as the setting.
-- **(c) By hand.** OBS. Bad: the user meets "not running" inside a call.
+  Bad: a process from login for a tool used in calls. Kept as a setting.
+  **(c) By hand.** OBS. Bad: the user meets "not running" inside a call.
 
 ## More Information
 
 Precedents with repository, commit and lines where recorded:
 `research_notes/가림 캠 필터 공개코드 조사/virtual_camera_lifecycle.md`
-(section 7: starting on demand) and `camera_in_use_auto_activation.md`.
-Relates to ADR-0004, ADR-0008, ADR-0010, ADR-0011.
+and `camera_in_use_auto_activation.md`. Relates to ADR-0004, 0008, 0011.
