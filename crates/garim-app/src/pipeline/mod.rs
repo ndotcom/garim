@@ -378,8 +378,11 @@ struct OutputDone<'a>(&'a Shared);
 
 impl Drop for OutputDone<'_> {
     fn drop(&mut self) {
-        self.0.update_status(|status| status.running = false);
+        // Stop first: whoever sees `running == false` must find the stop
+        // flag set, or the inference thread can take one more frame, find
+        // no stop, and wait a whole capture timeout in `next_frame`.
         self.0.request_stop();
+        self.0.update_status(|status| status.running = false);
     }
 }
 
