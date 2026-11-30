@@ -83,7 +83,7 @@ emoji; placement (b).
   points, and nothing with an unclear licence is bundled.
 - Bad, because the mask does not follow yaw or pitch until 4B and looks
   flat on a turned head, and Garim owns drawing its masks.
-- License consequence: six Apache-2.0 SVG files with their licence text
+- License consequence: six Apache-2.0 SVG files, PNGs rendered from them, their licence text
   (compatible with GPL-3.0, per the FSF); own drawings under
   GPL-3.0-or-later. No dependency is added.
 
