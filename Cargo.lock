@@ -1586,8 +1586,15 @@ dependencies = [
 name = "garim-vcam"
 version = "0.0.0"
 dependencies = [
+ "block2 0.6.2",
+ "criterion",
+ "dispatch2",
  "garim-core",
  "garim-vcam",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-media-io",
+ "objc2-core-video",
  "proptest",
  "thiserror 2.0.21",
  "tracing",
@@ -2778,6 +2785,20 @@ dependencies = [
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-video",
+]
+
+[[package]]
+name = "objc2-core-media-io"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "705c4d968c0c4ca4827d6af083648809370c2276c286fe1ec468d339a0089fc0"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]

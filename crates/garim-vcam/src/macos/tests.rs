@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The transport against the real frameworks with no extension: a feeding
+//! camera over a queue the test makes, whose samples the test dequeues
+//! itself, and a lookup by a UID that cannot exist. No test starts a
+//! stream on any device.
+//!
+//! The rows marked `#[ignore]` need the installed extension and run only
+//! in a hands-on session with the maintainer
+//! (`cargo nextest run -p garim-vcam --run-ignored only`). Besides what
+//! each row asserts, the session checks by hand:
+//! - the pool's growth while readers hold surfaces, and the copy figure for
+//!   the output budget;
+//! - that removals show as a falling queue count (otherwise the
+//!   queue-altered proc is the fallback);
+//! - whether removing a listener waits for a callback in flight, which the
+//!   documentation does not settle: a `stop` during heavy property churn
+//!   (readers joining and leaving, the device list changing) must return;
+//! - that a stop while the extension consumes, repeated, neither crashes
+//!   nor grows the process's memory.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use garim_core::test_support::{FakeCover, fake_plan, fixed_generation};
+use garim_core::{
+    CaptureTime, CoverPlan, FrameBuffer, FrameSize, OutputFrame, OutputLoan, PixelFormat,
+    PolicyConfig, PolicyOutput, Published, Recovery, Stage, StageError, compose,
+};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use std::ffi::c_void;
+
+use objc2_core_media::{
+    CMClock, CMSampleBuffer, CMSimpleQueue, CMVideoFormatDescriptionMatchesImageBuffer,
+};
+use objc2_core_media_io::{kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject};
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
+    CVPixelBufferUnlockBaseAddress, CVReturn, kCVPixelBufferHeightKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferPoolAllocationThresholdKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32ARGB,
+    kCVPixelFormatType_32BGRA, kCVReturnSuccess, kCVReturnWouldExceedAllocationThreshold,
+};
+
+use super::device::{Listening, Watch, readers_from, take_object};
+use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
+use super::{Feed, SinkCamera};
+use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
+
+// --- the counting allocator: `rust.md` allows test code a counting
+// `GlobalAlloc` (approved by the maintainer on 2026-11-30) --------------
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // `const` initialisation with no destructor: reading it never allocates.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Counting;
+
+fn count_one() {
+    if ARMED.with(Cell::get) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged, so `System`'s contract is this allocator's; the counting
+// touches only an atomic and a const thread-local, neither of which
+// allocates or frees.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_one();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count_one();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Allocations made by `work` on this thread.
+fn allocations_in(work: impl FnOnce()) -> usize {
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    ARMED.with(|armed| armed.set(true));
+    work();
+    ARMED.with(|armed| armed.set(false));
+    ALLOCATIONS.load(Ordering::Relaxed) - before
+}
+
+// --- seams the send path calls in test builds ----------------------------
+
+/// Thread-local, so tests on other threads of `cargo test` do not see
+/// each other's settings.
+pub(super) mod seams {
+    use std::cell::Cell;
+
+    use objc2_core_media::CMSimpleQueue;
+
+    thread_local! {
+        /// Makes the next copy write the marker over half the region, then
+        /// panic: a copy that dies half-way.
+        pub(super) static PANIC_MID_COPY: Cell<bool> = const { Cell::new(false) };
+        /// Makes the next send dequeue and release one sample right after
+        /// its enqueue, as a consumer that takes it at once.
+        pub(super) static DEQUEUE_AFTER_ENQUEUE: Cell<bool> = const { Cell::new(false) };
+        /// Makes the next feed tear-down treat its stream stop as failed.
+        pub(super) static STOP_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(in crate::macos) fn stop_fails() -> bool {
+        STOP_FAILS.with(|armed| armed.replace(false))
+    }
+
+    pub(in crate::macos) fn before_copy(region: &mut [u8]) {
+        if PANIC_MID_COPY.with(|armed| armed.replace(false)) {
+            let half = region.len() / 2;
+            region[..half].fill(super::MARKER);
+            panic!("the copy died half-way");
+        }
+    }
+
+    pub(in crate::macos) fn after_enqueue(queue: &CMSimpleQueue) {
+        if DEQUEUE_AFTER_ENQUEUE.with(|armed| armed.replace(false)) {
+            drop(super::dequeue_from(queue));
+        }
+    }
+}
+
+// --- helpers -------------------------------------------------------------
+
+const MARKER: u8 = 0x5A;
+const SECOND: u64 = 1_000_000_000;
+
+const RETRY: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Retry,
+};
+const WAIT_FOR_DEVICE: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::WaitForDevice,
+};
+const WRONG_SLOT: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Fatal,
+};
+
+thread_local! {
+    static NOW: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The time source of test cameras: what `set_now` set on this thread.
+fn test_now(_: &CMClock) -> u64 {
+    NOW.with(Cell::get)
+}
+
+fn set_now(nanos: u64) {
+    NOW.with(|now| now.set(nanos));
+}
+
+/// Now on the host clock, for tests that compare with it.
+fn host_now() -> u64 {
+    sink::host_now(&sink::host_clock())
+}
+
+/// A UID no device has: Garim Camera's is a UUID, this is not one.
+fn no_such_uid() -> String {
+    format!("garim-test-{:x}-{}", host_now(), std::process::id())
+}
+
+impl SinkCamera {
+    /// A feeding camera over `queue`, with its device present and no Core
+    /// Media I/O: the test is the consumer.
+    fn with_test_queue(
+        queue: CFRetained<CMSimpleQueue>,
+        output: Output,
+        now: fn(&CMClock) -> u64,
+    ) -> SinkCamera {
+        let mut camera = SinkCamera::build(no_such_uid(), output, now).unwrap();
+        camera.feed = Some(Feed {
+            queue,
+            watch: Arc::new(Watch::new(camera.signals.clone(), None)),
+            listening: None,
+            stream: None,
+        });
+        camera
+    }
+
+    fn queue(&self) -> &CMSimpleQueue {
+        &self.feed.as_ref().unwrap().queue
+    }
+
+    fn watch(&self) -> &Watch {
+        &self.feed.as_ref().unwrap().watch
+    }
+}
+
+fn queue(capacity: i32) -> CFRetained<CMSimpleQueue> {
+    let mut queue: *mut CMSimpleQueue = ptr::null_mut();
+    // SAFETY: `queue` is a writable local.
+    let status = unsafe { CMSimpleQueue::create(None, capacity, NonNull::from(&mut queue)) };
+    assert_eq!(status, 0);
+    // SAFETY: a +1 queue, owned here once.
+    unsafe { CFRetained::from_raw(NonNull::new(queue).unwrap()) }
+}
+
+fn camera_with(capacity: i32, output: Output) -> SinkCamera {
+    SinkCamera::with_test_queue(queue(capacity), output, test_now)
+}
+
+fn camera() -> SinkCamera {
+    camera_with(4, Output::new().unwrap())
+}
+
+fn output_of(width: usize, height: usize, pixel_format: u32) -> Output {
+    Output::with_pool(sink::pool(width, height, pixel_format, None).unwrap()).unwrap()
+}
+
+fn wrong_size_output() -> Output {
+    output_of(640, 480, kCVPixelFormatType_32BGRA)
+}
+
+fn dequeue_from(queue: &CMSimpleQueue) -> Option<CFRetained<CMSampleBuffer>> {
+    // SAFETY: the queue is live; its elements are +1 samples a camera
+    // enqueued, each now owned here once.
+    unsafe {
+        let element = queue.dequeue();
+        NonNull::new(element.cast_mut().cast::<CMSampleBuffer>()).map(|p| CFRetained::from_raw(p))
+    }
+}
+
+fn dequeue(camera: &SinkCamera) -> CFRetained<CMSampleBuffer> {
+    dequeue_from(camera.queue()).unwrap()
+}
+
+fn image_of(sample: &CMSampleBuffer) -> CFRetained<CVPixelBuffer> {
+    // SAFETY: a live sample made over an image buffer.
+    unsafe { sample.image_buffer() }.unwrap()
+}
+
+/// A copy of what a reader of `buffer` sees: `bytes_per_row * 720` bytes,
+/// the stride and the base address (compared, never printed).
+fn read_back(buffer: &CVPixelBuffer) -> (Vec<u8>, usize, usize) {
+    // SAFETY: the buffer is live; the read-only lock is paired below.
+    let status = unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+    assert_eq!(status, kCVReturnSuccess);
+    let stride = CVPixelBufferGetBytesPerRow(buffer);
+    let base = CVPixelBufferGetBaseAddress(buffer).cast::<u8>();
+    // SAFETY: locked, and the transport checked `stride * 720` lies within
+    // the data before writing it.
+    let bytes = unsafe { std::slice::from_raw_parts(base, stride * HEIGHT) }.to_vec();
+    // SAFETY: pairs the read-only lock above.
+    unsafe { CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+    (bytes, stride, base as usize)
+}
+
+/// Fills a fresh buffer of `pool` with `value` and returns it to the pool;
+/// its base address.
+fn dirty_one_buffer(pool: &CVPixelBufferPool, value: u8) -> usize {
+    let mut buffer: *mut CVPixelBuffer = ptr::null_mut();
+    // SAFETY: the pool is live and `buffer` a writable local.
+    let status =
+        unsafe { CVPixelBufferPool::create_pixel_buffer(None, pool, NonNull::from(&mut buffer)) };
+    assert_eq!(status, kCVReturnSuccess);
+    // SAFETY: a +1 buffer, owned here once.
+    let buffer = unsafe { CFRetained::from_raw(NonNull::new(buffer).unwrap()) };
+    // SAFETY: the buffer is live; the lock is paired below.
+    let status = unsafe { CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)) };
+    assert_eq!(status, kCVReturnSuccess);
+    let base = CVPixelBufferGetBaseAddress(&buffer).cast::<u8>();
+    let len = CVPixelBufferGetBytesPerRow(&buffer) * CVPixelBufferGetHeight(&buffer);
+    // SAFETY: locked for writing; the region is the buffer's rows.
+    unsafe { std::slice::from_raw_parts_mut(base, len) }.fill(value);
+    // SAFETY: pairs the lock above.
+    unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0)) };
+    base as usize
+}
+
+/// Whether `pool` may make one more buffer while it may hold only one.
+fn one_more_buffer(pool: &CVPixelBufferPool) -> CVReturn {
+    let one = CFNumber::new_i32(1);
+    // SAFETY: a Core Video constant key.
+    let key = unsafe { kCVPixelBufferPoolAllocationThresholdKey };
+    let aux = CFDictionary::<CFString, CFNumber>::from_slices(&[key], &[&one]);
+    let mut buffer: *mut CVPixelBuffer = ptr::null_mut();
+    // SAFETY: the pool is live, the dictionary holds a `CFNumber` under a
+    // `CFString` key and `buffer` is a writable local.
+    let status = unsafe {
+        CVPixelBufferPool::create_pixel_buffer_with_aux_attributes(
+            None,
+            pool,
+            Some(aux.as_opaque()),
+            NonNull::from(&mut buffer),
+        )
+    };
+    if let Some(made) = NonNull::new(buffer) {
+        // SAFETY: a +1 buffer, released here once.
+        drop(unsafe { CFRetained::from_raw(made) });
+    }
+    status
+}
+
+/// A camera picture and a `NoPerson` plan for it, so `compose` runs the
+/// marker cover.
+struct Scene {
+    input: FrameBuffer,
+    plan: CoverPlan,
+    cover: FakeCover,
+}
+
+fn scene() -> Scene {
+    let size = FrameSize::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    let mut input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    input.frame_mut().plane_mut().0.fill(0x11);
+    let stamp = input.frame(fixed_generation(1), 0, at_zero()).stamp();
+    let plan = fake_plan(stamp, PolicyOutput::NoPerson, &[]);
+    Scene {
+        input,
+        plan,
+        cover: FakeCover::marker(),
+    }
+}
+
+fn at_zero() -> CaptureTime {
+    CaptureTime::from_duration(Duration::ZERO)
+}
+
+impl Scene {
+    fn compose<'a>(&mut self, loan: OutputLoan<'a>) -> OutputFrame<'a> {
+        let input = self.input.frame(fixed_generation(1), 0, at_zero());
+        compose(
+            input,
+            &self.plan,
+            &PolicyConfig::default(),
+            &mut self.cover,
+            loan,
+        )
+    }
+}
+
+/// Publishes what `make_frame` composed; the proof's bytes and their
+/// address range (compared, never printed).
+fn send(
+    camera: &mut SinkCamera,
+    make_frame: impl for<'a> FnOnce(OutputLoan<'a>) -> OutputFrame<'a>,
+) -> (Result<SendOutcome, StageError>, Vec<u8>, Range<usize>) {
+    let (mut recorded, mut range) = (Vec::new(), 0..0);
+    let outcome = camera.send_with(|loan| {
+        let id = loan.id();
+        let proof = make_frame(loan).publish(id).ok()?;
+        recorded = proof.bytes().to_vec();
+        let bytes = proof.bytes().as_ptr_range();
+        range = bytes.start as usize..bytes.end as usize;
+        Some(proof)
+    });
+    (outcome, recorded, range)
+}
+
+/// `OutputFrame::neutral` as a function general over the loan's lifetime.
+fn neutral(loan: OutputLoan<'_>) -> OutputFrame<'_> {
+    OutputFrame::neutral(loan)
+}
+
+fn send_neutral(camera: &mut SinkCamera) -> (Result<SendOutcome, StageError>, Vec<u8>) {
+    let (outcome, bytes, _) = send(camera, neutral);
+    (outcome, bytes)
+}
+
+/// The neutral frame, recording nothing: allocates nothing itself.
+fn send_neutral_quietly(camera: &mut SinkCamera) -> Result<SendOutcome, StageError> {
+    camera.send_with(|loan| {
+        let id = loan.id();
+        OutputFrame::neutral(loan).publish(id).ok()
+    })
+}
+
+/// A proof made from a leaked buffer, not from the lent one.
+fn send_foreign(camera: &mut SinkCamera) -> Result<SendOutcome, StageError> {
+    let size = FrameSize::new(WIDTH as u32, HEIGHT as u32).unwrap();
+    let other: &'static mut FrameBuffer = Box::leak(Box::new(
+        FrameBuffer::new(PixelFormat::Bgra8, size).unwrap(),
+    ));
+    camera.send_with(move |_| {
+        let foreign = OutputLoan::new(other.frame_mut());
+        let id = foreign.id();
+        OutputFrame::neutral(foreign).publish(id).ok()
+    })
+}
+
+/// The picture rows equal `picture` and every padding byte is zero.
+fn assert_rows_and_zero_padding(seen: &[u8], stride: usize, picture: &[u8]) {
+    assert_eq!(picture.len(), ROW * HEIGHT);
+    for (y, row) in seen.chunks_exact(stride).enumerate() {
+        assert!(
+            row[..ROW] == picture[y * ROW..(y + 1) * ROW],
+            "row {y} differs"
+        );
+        assert!(
+            row[ROW..].iter().all(|&b| b == 0),
+            "padding of row {y} is not zero"
+        );
+    }
+}
+
+fn queue_is_empty(camera: &SinkCamera) -> bool {
+    sink::count(camera.queue()) == 0
+}
+
+// --- where the bytes go ---------------------------------------------------
+
+#[test]
+fn the_enqueued_image_buffer_comes_from_the_pool() {
+    let mut camera = camera();
+    assert_eq!(send_neutral(&mut camera).0, Ok(SendOutcome::Sent));
+    let attributes = camera.output.pool().pixel_buffer_attributes().unwrap();
+    // SAFETY: Core Video's pixel buffer attributes have `CFString` keys.
+    let attributes = unsafe { attributes.cast_unchecked::<CFString, CFType>() };
+    // SAFETY: Core Video's constant keys.
+    let (width, height, format, surface) = unsafe {
+        (
+            kCVPixelBufferWidthKey,
+            kCVPixelBufferHeightKey,
+            kCVPixelBufferPixelFormatTypeKey,
+            kCVPixelBufferIOSurfacePropertiesKey,
+        )
+    };
+    assert!(attributes.contains_key(surface));
+    let number = |key| attributes.get(key)?.downcast::<CFNumber>().ok()?.as_i64();
+    let sample = dequeue(&camera);
+    let image = image_of(&sample);
+    assert_eq!(number(width), Some(CVPixelBufferGetWidth(&image) as i64));
+    assert_eq!(number(height), Some(CVPixelBufferGetHeight(&image) as i64));
+    assert_eq!(
+        number(format),
+        Some(i64::from(CVPixelBufferGetPixelFormatType(&image)))
+    );
+    // The pool holds one buffer, the sample's: it cannot make a second
+    // under a threshold of one until the sample is released.
+    let pool = camera.output.pool();
+    assert_eq!(
+        one_more_buffer(pool),
+        kCVReturnWouldExceedAllocationThreshold
+    );
+    drop((image, sample));
+    assert_eq!(one_more_buffer(pool), kCVReturnSuccess);
+}
+
+#[test]
+fn the_enqueued_buffer_lies_outside_the_staging_range() {
+    let mut camera = camera();
+    let (outcome, _, staging) = send(&mut camera, neutral);
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    let (bytes, _, base) = read_back(&image_of(&dequeue(&camera)));
+    let driver = base..base + bytes.len();
+    assert!(staging.end <= driver.start || driver.end <= staging.start);
+}
+
+#[test]
+fn the_enqueued_bytes_equal_the_proofs_bytes_after_compose() {
+    let (mut camera, mut scene) = (camera(), scene());
+    let (outcome, recorded, _) = send(&mut camera, |loan| scene.compose(loan));
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    assert_eq!(scene.cover.calls(), 1);
+    assert!(recorded.contains(&MARKER));
+    let (seen, stride, _) = read_back(&image_of(&dequeue(&camera)));
+    assert_rows_and_zero_padding(&seen, stride, &recorded);
+}
+
+#[test]
+fn the_enqueued_bytes_equal_the_proofs_bytes_after_the_neutral_frame() {
+    let mut camera = camera();
+    let (outcome, recorded) = send_neutral(&mut camera);
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    assert_eq!(&recorded[..4], [0x80, 0x80, 0x80, 0xFF]);
+    let (seen, stride, _) = read_back(&image_of(&dequeue(&camera)));
+    assert_rows_and_zero_padding(&seen, stride, &recorded);
+}
+
+#[test]
+fn padding_of_a_padded_pool_buffer_is_zeroed() {
+    // Rows aligned to 3072 bytes: 5120 rounds up to 6144.
+    let output = Output::with_pool(
+        sink::pool(WIDTH, HEIGHT, kCVPixelFormatType_32BGRA, Some(3072)).unwrap(),
+    )
+    .unwrap();
+    let dirtied = dirty_one_buffer(output.pool(), 0xAA);
+    let mut camera = camera_with(4, output);
+    let (outcome, recorded) = send_neutral(&mut camera);
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    let (seen, stride, base) = read_back(&image_of(&dequeue(&camera)));
+    assert!(stride > ROW, "the pool ignored the row alignment");
+    assert_eq!(base, dirtied, "the pool did not recycle the dirtied buffer");
+    assert_rows_and_zero_padding(&seen, stride, &recorded);
+}
+
+#[test]
+fn the_sample_matches_the_streams_plain_format() {
+    let mut camera = camera();
+    assert_eq!(send_neutral(&mut camera).0, Ok(SendOutcome::Sent));
+    let image = image_of(&dequeue(&camera));
+    // SAFETY: both objects are live.
+    let matches =
+        unsafe { CMVideoFormatDescriptionMatchesImageBuffer(camera.output.format(), &image) };
+    assert!(matches);
+}
+
+#[test]
+fn the_presentation_time_is_host_time_at_enqueue() {
+    let mut camera = SinkCamera::with_test_queue(queue(4), Output::new().unwrap(), sink::host_now);
+    let before = host_now();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    let after = host_now();
+    // SAFETY: a live sample.
+    let stamp = sink::nanos_of(unsafe { dequeue(&camera).presentation_time_stamp() });
+    assert!((before..=after).contains(&stamp));
+}
+
+// --- what is not sent -----------------------------------------------------
+
+#[test]
+fn a_full_queue_drops_and_takes_no_pool_buffer() {
+    let full = queue(1);
+    let mut first = SinkCamera::with_test_queue(full.clone(), Output::new().unwrap(), test_now);
+    assert_eq!(send_neutral_quietly(&mut first), Ok(SendOutcome::Sent));
+    assert_eq!(send_neutral_quietly(&mut first), Ok(SendOutcome::Dropped));
+    // A camera over the same full queue whose pool gives only wrong-sized
+    // buffers: taking one would fail with `Retry`, so `Dropped` shows no
+    // buffer was taken.
+    let mut second = SinkCamera::with_test_queue(full, wrong_size_output(), test_now);
+    assert_eq!(send_neutral_quietly(&mut second), Ok(SendOutcome::Dropped));
+    assert_eq!(sink::count(first.queue()), 1);
+}
+
+#[test]
+fn a_pool_buffer_of_the_wrong_size_is_not_sent() {
+    let shapes = [
+        (640, 480, kCVPixelFormatType_32BGRA),
+        (1920, 1080, kCVPixelFormatType_32BGRA),
+        (WIDTH, HEIGHT, kCVPixelFormatType_32ARGB),
+    ];
+    for (width, height, format) in shapes {
+        let mut camera = camera_with(4, output_of(width, height, format));
+        assert_eq!(
+            send_neutral_quietly(&mut camera),
+            Err(RETRY),
+            "{width}x{height}"
+        );
+        assert!(queue_is_empty(&camera));
+    }
+}
+
+/// Core Media also refuses a sample whose buffer does not match the
+/// description, so the send above would fail without the transport's own
+/// check; this proves the check itself, before any byte is written.
+#[test]
+fn a_buffer_of_another_shape_is_refused_before_the_copy() {
+    let shapes = [
+        (WIDTH, HEIGHT, kCVPixelFormatType_32BGRA, Ok(())),
+        (1920, 1080, kCVPixelFormatType_32BGRA, Err(RETRY)),
+        (WIDTH, 1080, kCVPixelFormatType_32BGRA, Err(RETRY)),
+        (WIDTH, HEIGHT, kCVPixelFormatType_32ARGB, Err(RETRY)),
+    ];
+    for (width, height, format, expected) in shapes {
+        let buffer = output_of(width, height, format).take_buffer().unwrap();
+        let locked = Locked::new(&buffer).map(drop);
+        assert_eq!(locked, expected, "{width}x{height} {format:x}");
+    }
+}
+
+#[test]
+fn a_panic_mid_copy_enqueues_nothing_and_the_next_send_succeeds() {
+    let mut camera = camera();
+    seams::PANIC_MID_COPY.with(|armed| armed.set(true));
+    let unwound = catch_unwind(AssertUnwindSafe(|| send_neutral_quietly(&mut camera)));
+    assert!(unwound.is_err());
+    assert!(queue_is_empty(&camera));
+    let (outcome, recorded) = send_neutral(&mut camera);
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    let (seen, stride, _) = read_back(&image_of(&dequeue(&camera)));
+    assert!(!seen.contains(&MARKER));
+    assert_rows_and_zero_padding(&seen, stride, &recorded);
+}
+
+#[test]
+fn a_dropped_loan_sends_nothing() {
+    let mut camera = camera();
+    assert_eq!(camera.send_with(|_| None), Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_closure_returning_none_sends_nothing() {
+    let mut camera = camera();
+    let outcome = camera.send_with(|loan| {
+        let id = loan.id();
+        let _ = OutputFrame::neutral(loan).publish(id);
+        None
+    });
+    assert_eq!(outcome, Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_proof_from_another_buffer_is_refused_and_nothing_is_sent() {
+    let mut camera = camera();
+    assert_eq!(send_foreign(&mut camera), Err(WRONG_SLOT));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_proof_from_another_buffer_is_refused_even_when_not_feeding() {
+    let mut camera = SinkCamera::build(no_such_uid(), Output::new().unwrap(), test_now).unwrap();
+    assert_eq!(send_foreign(&mut camera), Err(WRONG_SLOT));
+}
+
+#[test]
+fn a_panic_in_the_closure_enqueues_nothing_and_leaves_the_camera_usable() {
+    let mut camera = camera();
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        camera.send_with(|_| -> Option<Published<'_>> { panic!("cover panicked") })
+    }));
+    assert!(unwound.is_err());
+    assert!(queue_is_empty(&camera));
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+}
+
+#[test]
+fn the_closure_runs_once_when_not_feeding() {
+    let mut camera = SinkCamera::build(no_such_uid(), Output::new().unwrap(), test_now).unwrap();
+    let mut calls = 0;
+    let outcome = camera.send_with(|loan| {
+        calls += 1;
+        let id = loan.id();
+        OutputFrame::neutral(loan).publish(id).ok()
+    });
+    assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
+    assert_eq!(calls, 1);
+}
+
+// --- ownership -------------------------------------------------------------
+
+#[test]
+fn a_dequeue_between_two_sends_is_a_removal() {
+    set_now(0);
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    drop(dequeue(&camera));
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.signals().session(), SessionState::Owner);
+}
+
+#[test]
+fn a_dequeue_right_after_the_enqueue_is_a_removal() {
+    set_now(0);
+    let mut camera = camera();
+    seams::DEQUEUE_AFTER_ENQUEUE.with(|armed| armed.set(true));
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert!(queue_is_empty(&camera));
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.signals().session(), SessionState::Owner);
+}
+
+#[test]
+fn a_full_queue_for_the_window_with_readers_is_not_owner() {
+    let mut camera = camera_with(1, Output::new().unwrap());
+    camera.signals.set_readers(ReaderCount::Known(1));
+    set_now(0);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    set_now(SECOND);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Dropped));
+    assert_eq!(camera.signals().session(), SessionState::Unknown);
+    set_now(2 * SECOND);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Dropped));
+    assert_eq!(camera.signals().session(), SessionState::NotOwner);
+}
+
+#[test]
+fn a_device_gone_sets_driver_absent() {
+    set_now(0);
+    let mut camera = camera_with(1, Output::new().unwrap());
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    camera.watch().set_present(false);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Dropped));
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    drop(dequeue(&camera));
+    camera.signals.set_session(SessionState::Unknown);
+    assert_eq!(send_neutral_quietly(&mut camera), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    assert!(queue_is_empty(&camera));
+}
+
+// --- the reader count ------------------------------------------------------
+
+#[test]
+fn a_gclc_value_that_is_not_a_short_string_is_unknown() {
+    let string = |text: &str| Some(CFRetained::<CFType>::from(CFString::from_str(text)));
+    assert_eq!(readers_from(string("3")), ReaderCount::Known(3));
+    assert_eq!(readers_from(None), ReaderCount::Unknown);
+    let number = CFRetained::<CFType>::from(CFNumber::new_i32(3));
+    assert_eq!(readers_from(Some(number)), ReaderCount::Unknown);
+    assert_eq!(readers_from(string("00000000003")), ReaderCount::Unknown);
+    assert_eq!(readers_from(string("")), ReaderCount::Unknown);
+    assert_eq!(readers_from(string("١")), ReaderCount::Unknown);
+}
+
+// --- start and stop --------------------------------------------------------
+
+#[test]
+fn start_without_garim_camera_listed_waits_for_the_device() {
+    let mut camera = SinkCamera::build(no_such_uid(), Output::new().unwrap(), test_now).unwrap();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    assert!(camera.feed.is_none());
+    assert_eq!(
+        send_neutral_quietly(&mut camera),
+        Ok(SendOutcome::NotFeeding)
+    );
+    camera.stop();
+    assert!(camera.feed.is_none());
+}
+
+#[test]
+fn start_while_feeding_a_present_device_does_nothing() {
+    let mut camera = camera();
+    let before = NonNull::from(camera.queue());
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(NonNull::from(camera.queue()), before);
+}
+
+#[test]
+fn start_after_the_device_went_looks_it_up_again() {
+    let mut camera = camera();
+    camera.watch().set_present(false);
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert!(camera.feed.is_none());
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+}
+
+#[test]
+fn stop_drains_the_queue() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(
+        one_more_buffer(camera.output.pool()),
+        kCVReturnWouldExceedAllocationThreshold
+    );
+    camera.stop();
+    assert_eq!(one_more_buffer(camera.output.pool()), kCVReturnSuccess);
+}
+
+#[test]
+fn a_failed_stop_leaves_the_queue_undrained() {
+    let shared = queue(4);
+    let mut camera = SinkCamera::with_test_queue(shared.clone(), Output::new().unwrap(), test_now);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    seams::STOP_FAILS.with(|armed| armed.set(true));
+    camera.stop();
+    assert_eq!(sink::count(&shared), 1);
+    assert_eq!(sink::drain(&shared), 1);
+}
+
+#[test]
+fn a_refused_enqueue_releases_the_sample() {
+    let mut first = camera_with(1, Output::new().unwrap());
+    assert_eq!(send_neutral_quietly(&mut first), Ok(SendOutcome::Sent));
+    let output = Output::new().unwrap();
+    let buffer = output.take_buffer().unwrap();
+    let sample = output.sample(Locked::new(&buffer).unwrap().unlock().unwrap(), 0);
+    drop(buffer);
+    let enqueued = sink::enqueue(first.queue(), sample.unwrap());
+    assert_eq!(enqueued, Ok(SendOutcome::Dropped));
+    assert_eq!(one_more_buffer(output.pool()), kCVReturnSuccess);
+}
+
+#[test]
+fn dropping_the_listeners_removes_them() {
+    let watch = Arc::new(Watch::new(Signals::new(), None));
+    let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+    let listening = Listening::over(&watch, &devices).unwrap();
+    // The test, the listening, its block and the pending backstop tick.
+    assert_eq!(Arc::strong_count(&watch), 4);
+    drop(listening);
+    // Only the test and the backstop tick, which drops its own when it
+    // fires and finds the watch closed.
+    assert!(Arc::strong_count(&watch) <= 2);
+}
+
+#[test]
+fn a_partial_property_read_releases_nothing() {
+    let string = CFString::from_str("a string long enough not to be a tagged pointer: \u{fc}");
+    let before = string.retain_count();
+    let extra = CFRetained::into_raw(string.clone())
+        .as_ptr()
+        .cast::<c_void>();
+    let pointer = size_of::<*mut c_void>() as u32;
+    for (status, used) in [(0, 4), (-1, pointer)] {
+        // SAFETY: on the refused reads `extra` must not be taken.
+        assert!(unsafe { take_object(status, used, pointer, extra) }.is_none());
+        assert_eq!(string.retain_count(), before + 1);
+    }
+    // SAFETY: a complete read: the +1 reference made above, owned once.
+    let taken = unsafe { take_object(0, pointer, pointer, extra) };
+    drop(taken);
+    assert_eq!(string.retain_count(), before);
+    // SAFETY: a null pointer from a complete read is no object.
+    assert!(unsafe { take_object(0, pointer, pointer, ptr::null_mut()) }.is_none());
+}
+
+#[test]
+fn stop_makes_both_signals_unknown() {
+    let mut camera = camera();
+    camera.signals.set_readers(ReaderCount::Known(2));
+    camera.signals.set_session(SessionState::Owner);
+    camera.stop();
+    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+    assert_eq!(camera.signals().session(), SessionState::Unknown);
+    camera.stop();
+    assert!(camera.feed.is_none());
+}
+
+#[test]
+fn send_with_allocates_nothing_in_steady_state() {
+    let mut camera = camera();
+    for _ in 0..3 {
+        assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+        drop(dequeue(&camera));
+    }
+    let mut outcome = None;
+    let allocations = allocations_in(|| outcome = Some(send_neutral_quietly(&mut camera)));
+    assert_eq!(outcome, Some(Ok(SendOutcome::Sent)));
+    assert_eq!(allocations, 0);
+}
+
+// --- hands-on rows: the installed extension, with the maintainer ---------
+
+/// Sends the neutral frame as fast as the queue takes it until `until`,
+/// or until `done` holds; whether it held.
+fn feed_until(
+    camera: &mut SinkCamera,
+    until: Duration,
+    done: impl Fn(&SinkCamera) -> bool,
+) -> bool {
+    let end = Instant::now() + until;
+    while Instant::now() < end {
+        let _ = send_neutral_quietly(camera);
+        if done(camera) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+#[ignore = "needs the installed Garim Camera extension and a reading application"]
+fn feeding_reaches_the_extension() {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.start().unwrap();
+    let owner = |c: &SinkCamera| c.signals().session() == SessionState::Owner;
+    assert!(feed_until(&mut camera, Duration::from_secs(10), owner));
+}
+
+#[test]
+#[ignore = "needs the installed extension and a browser page reading Garim Camera"]
+fn reader_count_follows_a_reader() {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.start().unwrap();
+    let reading = |c: &SinkCamera| matches!(c.signals().readers(), ReaderCount::Known(n) if n > 0);
+    assert!(feed_until(&mut camera, Duration::from_secs(60), reading));
+    let stopped = |c: &SinkCamera| c.signals().readers() == ReaderCount::Known(0);
+    assert!(feed_until(&mut camera, Duration::from_secs(60), stopped));
+}
+
+#[test]
+#[ignore = "needs the installed extension, a reader, and `Garim --feed` started after this test"]
+fn the_host_reports_when_it_is_not_the_owner() {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.start().unwrap();
+    let not_owner = |c: &SinkCamera| c.signals().session() == SessionState::NotOwner;
+    assert!(feed_until(&mut camera, Duration::from_secs(60), not_owner));
+}
+
+#[test]
+#[ignore = "needs the installed extension; run from a fresh process, on a thread with no run loop"]
+fn start_on_a_thread_without_a_run_loop_finds_the_device() {
+    let started = std::thread::spawn(|| SinkCamera::new().unwrap().start())
+        .join()
+        .unwrap();
+    assert_eq!(started, Ok(()));
+}
+
+#[test]
+#[ignore = "needs the installed extension and a reader; watch the process's memory between rounds"]
+fn stop_while_the_extension_consumes_leaks_nothing() {
+    let mut camera = SinkCamera::new().unwrap();
+    for _ in 0..20 {
+        camera.start().unwrap();
+        feed_until(&mut camera, Duration::from_secs(1), |_| false);
+        let watch = Arc::downgrade(&camera.feed.as_ref().unwrap().watch);
+        camera.stop();
+        // The feed's own reference and the listener block's are gone; at
+        // most the pending backstop tick still holds the watch.
+        assert!(watch.strong_count() <= 1);
+    }
+}
+
+#[test]
+#[ignore = "needs the extension replaced while feeding, which asks the maintainer for approval"]
+fn the_device_is_found_again_after_the_list_changes() {
+    let mut camera = SinkCamera::new().unwrap();
+    camera.start().unwrap();
+    let absent = |c: &SinkCamera| c.signals().session() == SessionState::DriverAbsent;
+    assert!(feed_until(&mut camera, Duration::from_secs(120), absent));
+    let back = |c: &mut SinkCamera| c.start().is_ok();
+    let end = Instant::now() + Duration::from_secs(120);
+    let mut found = false;
+    while Instant::now() < end && !found {
+        found = back(&mut camera);
+    }
+    assert!(found);
+}

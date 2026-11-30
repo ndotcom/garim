@@ -20,9 +20,24 @@ garim-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+# The macOS transport (ADR-0011): Core Media I/O to find and feed Garim
+# Camera, Core Media and Core Video for the queue, samples and pool.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-media-io.workspace = true
+objc2-core-media = { workspace = true, features = ["CMSimpleQueue", "CMSync"] }
+objc2-core-video = { workspace = true, features = ["CVPixelBufferPool"] }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
+block2.workspace = true
+dispatch2.workspace = true
+
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
 # The crate itself with `fake`, so the convention tests in `tests/` run in a
 # plain `cargo nextest run` without `--features`.
 garim-vcam = { workspace = true, features = ["fake"] }
 proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "copy"
+harness = false
