@@ -85,6 +85,35 @@ public enum BufferCheck {
     }
 }
 
+/// How long a fed sample may be shown, judged when the sink takes it. The
+/// feeder's presentation time is input from another process, so it can only
+/// shorten a frame's life, never lengthen it: the time from queueing to the
+/// last send stays within the timeout (swift-cmio.md, host absence).
+public enum FedAge {
+    public enum Verdict: Equatable {
+        /// Kept: `showableFrom` replaces the arrival on the staleness clock.
+        case keep(showableFrom: UInt64)
+        /// Queued longer ago than the timeout.
+        case tooOld
+        /// No valid presentation time; a feeder must stamp what it sends.
+        case badTimestamp
+    }
+
+    /// `arrival` is the staleness clock at take (`CLOCK_MONOTONIC_RAW`);
+    /// `hostNow` and `presented` are host-clock nanoseconds, `presented` nil
+    /// when the sample's time was invalid, not numeric or negative. A time
+    /// in the future counts as now. The queueing age is moved onto the
+    /// staleness clock by subtracting it from `arrival`, saturating at 0.
+    public static func judge(arrival: UInt64, hostNow: UInt64, presented: UInt64?, timeout: UInt64)
+        -> Verdict
+    {
+        guard let presented else { return .badTimestamp }
+        let queued = hostNow > presented ? hostNow - presented : 0
+        guard queued <= timeout else { return .tooOld }
+        return .keep(showableFrom: arrival > queued ? arrival - queued : 0)
+    }
+}
+
 public enum FrameTimerChange {
     case start
     case stop
@@ -109,13 +138,19 @@ public struct DelayStats {
     public static let capacity = 300
 
     /// Sends whose enqueue time was missing, not numeric or later than the
-    /// send; they are not recorded.
+    /// send, and samples the sink refused for an invalid presentation time;
+    /// none is recorded as a delay.
     public private(set) var badTimestamps = 0
     private var values: [UInt64] = []
     private var next = 0
 
     public init() {
         values.reserveCapacity(Self.capacity)
+    }
+
+    /// Counts a sample the sink refused for its invalid presentation time.
+    public mutating func countBadTimestamp() {
+        badTimestamps += 1
     }
 
     /// Records `sentAt - enqueuedAt`, both host time in nanoseconds.

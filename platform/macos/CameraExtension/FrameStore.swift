@@ -10,7 +10,9 @@ import TestPicture
 struct FedFrame {
     let pixelBuffer: CVPixelBuffer
     let format: CMVideoFormatDescription
-    /// `StreamSource.staleClockNow()` when the sink took it.
+    /// When the frame became showable on the staleness clock: the sink's
+    /// `StreamSource.staleClockNow()` at take, moved back by how long the
+    /// sample had been queued (`FedAge`), so the timeout runs from queueing.
     let arrival: UInt64
     /// The feeder's presentation time, host-clock nanoseconds; nil when it
     /// was not a non-negative number.

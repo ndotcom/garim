@@ -143,7 +143,12 @@ Tasks on the same line run in parallel; lines run in order.
     timings only, with the pass criteria of ADR-0008.
 - **0.8 Second ADRs**, from what the spikes showed: the macOS transport
   (the host pushes sample buffers into the extension's sink, so one shared
-  ring format for every system may be the wrong abstraction), and behaviour
+  ring format for every system may be the wrong abstraction; the ADR must
+  require that the extension's sink accepts only the host's signing
+  identifier and team, with no takeover by another process, that a frame's
+  age is counted from when the host queued it, and it must settle how a
+  camera frame's colour attachments reach a stream format that matches
+  them, all of which spike S1 part 2 showed), and behaviour
   requirements 1 to 5 and 8 of `docs/ui-spec.md` section 10. The Windows
   and Linux transport ADRs are written at the start of B2 and B3 from
   their own spikes; items 6 and 7 of section 10 wait for phase 3; the

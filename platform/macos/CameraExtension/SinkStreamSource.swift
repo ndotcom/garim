@@ -35,9 +35,9 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     // State below is touched only on `source.queue`.
     private var ownership = SinkOwnership<SinkClient>()
     private var wait = SinkWait()
-    /// Taken once here and moved on by every completed request, never reset
-    /// when a session begins (`SleepWatch`).
-    private var sleepWatch = SleepWatch(offset: SinkStreamSource.sleepOffsetNow())
+    /// Its baseline is taken once here and moved on by every completed
+    /// request, never reset when a session begins (`AfterSleepGate`).
+    private var sleepGate = AfterSleepGate(offset: SinkStreamSource.sleepOffsetNow())
 
     init(streamID: UUID, source: StreamSource) {
         self.streamID = streamID
@@ -177,7 +177,8 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
             }
             return
         }
-        let slept = sleepWatch.slept(at: Self.sleepOffsetNow(), frameInterval: frameInterval)
+        let slept = sleepGate.drops(
+            at: Self.sleepOffsetNow(), frameInterval: frameInterval, delivered: sample != nil)
         if let sample {
             take(sample, slept: slept)
             reportConsumed(sequenceNumber)
@@ -225,11 +226,22 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
             source.store.counters.dropped += 1
             return
         }
-        source.store.frame = FedFrame(
-            pixelBuffer: buffer, format: source.streamFormat.formatDescription,
+        let presented = HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample))
+        let verdict = FedAge.judge(
             arrival: StreamSource.staleClockNow(),
-            enqueued: HostTime.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sample)))
-        source.store.counters.received += 1
+            hostNow: HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) ?? 0,
+            presented: presented, timeout: FramePolicy.timeout)
+        switch verdict {
+        case .badTimestamp:
+            source.store.counters.delay.countBadTimestamp()
+        case .tooOld:
+            source.store.counters.droppedQueuedTooLong += 1
+        case .keep(let showableFrom):
+            source.store.frame = FedFrame(
+                pixelBuffer: buffer, format: source.streamFormat.formatDescription,
+                arrival: showableFrom, enqueued: presented)
+            source.store.counters.received += 1
+        }
     }
 
     private static func sleepOffsetNow() -> UInt64 {

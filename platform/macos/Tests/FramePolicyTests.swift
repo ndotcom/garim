@@ -184,3 +184,61 @@ final class FrameTimerRuleTests: XCTestCase {
         XCTAssertNil(FrameTimerRule.change(readers: 2, timerRunning: true))
     }
 }
+
+final class FedAgeTests: XCTestCase {
+    private let ms: UInt64 = 1_000_000
+    private let timeout = FramePolicy.timeout
+
+    func test_a_sample_queued_100_ms_before_it_is_taken_is_shown_for_at_most_233_ms_more() {
+        let arrival: UInt64 = 50_000 * ms
+        let hostNow: UInt64 = 7_000 * ms
+        let verdict = FedAge.judge(
+            arrival: arrival, hostNow: hostNow, presented: hostNow - 100 * ms, timeout: timeout)
+        guard case .keep(let showableFrom) = verdict else { return XCTFail("\(verdict)") }
+        XCTAssertEqual(showableFrom, arrival - 100 * ms)
+        let lastShown = arrival + timeout - 100 * ms
+        XCTAssertEqual(
+            FramePolicy.choose(now: lastShown, newestArrival: showableFrom, timeout: timeout), .fed)
+        XCTAssertEqual(
+            FramePolicy.choose(now: lastShown + 1, newestArrival: showableFrom, timeout: timeout),
+            .placeholder, "never longer than the timeout after it was queued")
+    }
+
+    func test_a_sample_older_than_the_timeout_at_take_is_refused() {
+        let hostNow: UInt64 = 7_000 * ms
+        XCTAssertEqual(
+            FedAge.judge(
+                arrival: 50_000 * ms, hostNow: hostNow, presented: hostNow - timeout - 1,
+                timeout: timeout), .tooOld)
+        XCTAssertEqual(
+            FedAge.judge(
+                arrival: 50_000 * ms, hostNow: hostNow, presented: hostNow - timeout,
+                timeout: timeout), .keep(showableFrom: 50_000 * ms - timeout))
+    }
+
+    func test_a_timestamp_in_the_future_gives_the_arrival_unchanged() {
+        XCTAssertEqual(
+            FedAge.judge(
+                arrival: 50_000 * ms, hostNow: 7_000 * ms, presented: 9_000 * ms, timeout: timeout),
+            .keep(showableFrom: 50_000 * ms))
+    }
+
+    func test_an_invalid_timestamp_is_refused() {
+        XCTAssertEqual(
+            FedAge.judge(
+                arrival: 50_000 * ms, hostNow: 7_000 * ms, presented: nil, timeout: timeout),
+            .badTimestamp)
+    }
+
+    func test_small_clock_values_do_not_underflow() {
+        // Queued 200 ms ago by the host clock, but the staleness clock reads
+        // only 50 ms: the frame is showable from 0, not from a wrapped value.
+        XCTAssertEqual(
+            FedAge.judge(
+                arrival: 50 * ms, hostNow: 300 * ms, presented: 100 * ms, timeout: timeout),
+            .keep(showableFrom: 0))
+        XCTAssertEqual(
+            FedAge.judge(arrival: 0, hostNow: 0, presented: 0, timeout: timeout),
+            .keep(showableFrom: 0))
+    }
+}

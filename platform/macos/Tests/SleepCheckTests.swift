@@ -40,4 +40,28 @@ final class SleepCheckTests: XCTestCase {
         XCTAssertFalse(watch.slept(at: interval * 2, frameInterval: interval))
         XCTAssertTrue(watch.slept(at: interval * 4, frameInterval: interval))
     }
+
+    func test_after_sleep_every_waiting_sample_is_dropped_until_an_empty_answer() {
+        var gate = AfterSleepGate(offset: 1_000_000_000)
+        let afterWake: UInt64 = 6_000_000_000
+        XCTAssertTrue(gate.drops(at: afterWake, frameInterval: interval, delivered: true), "first")
+        XCTAssertTrue(
+            gate.drops(at: afterWake + 10, frameInterval: interval, delivered: true), "second")
+        XCTAssertFalse(gate.drops(at: afterWake + 20, frameInterval: interval, delivered: false))
+        XCTAssertFalse(
+            gate.drops(at: afterWake + 30, frameInterval: interval, delivered: true),
+            "queued after wake")
+    }
+
+    func test_without_sleep_nothing_is_dropped() {
+        var gate = AfterSleepGate(offset: 1_000_000_000)
+        XCTAssertFalse(gate.drops(at: 1_000_000_000, frameInterval: interval, delivered: true))
+        XCTAssertFalse(gate.drops(at: 1_000_000_010, frameInterval: interval, delivered: true))
+    }
+
+    func test_sleep_found_on_an_empty_answer_drops_nothing_after_it() {
+        var gate = AfterSleepGate(offset: 1_000_000_000)
+        XCTAssertFalse(gate.drops(at: 6_000_000_000, frameInterval: interval, delivered: false))
+        XCTAssertFalse(gate.drops(at: 6_000_000_010, frameInterval: interval, delivered: true))
+    }
 }

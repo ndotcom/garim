@@ -17,6 +17,9 @@ public struct Counters {
     /// Samples that reached the handler of a session that had already
     /// ended (a stop, a takeover or a disconnect while a request was out).
     public var droppedEndedSession = 0
+    /// Samples whose presentation time showed they had been queued longer
+    /// than `FramePolicy.timeout` when the sink took them.
+    public var droppedQueuedTooLong = 0
     public var fedTicks = 0
     public var resends = 0
     public var changedWhileHeld = 0
@@ -47,6 +50,7 @@ public struct Counters {
         let counts: [String: Int] = [
             "received": received, "dropped": dropped, "droppedAfterSleep": droppedAfterSleep,
             "droppedEndedSession": droppedEndedSession,
+            "droppedQueuedTooLong": droppedQueuedTooLong,
             "fedTicks": fedTicks, "resends": resends, "changedWhileHeld": changedWhileHeld,
             "placeholderTicks": placeholderTicks, "spareTicks": spareTicks,
             "skippedTicks": skippedTicks, "badTimestamps": delay.badTimestamps,

@@ -4,8 +4,9 @@ A minimal Core Media I/O camera extension, "Garim Camera", and the faceless
 container app `Garim.app` that installs it and feeds it. The device has a
 source stream (what applications read, 1280x720 BGRA at 30 frames per second)
 and a sink stream (what a feeder writes into). Each tick the source sends the
-newest frame the sink accepted if it arrived within 333 ms (ten frame
-intervals), else its placeholder: a synthetic test picture (dark grey, a
+newest frame the sink accepted if the feeder queued it within 333 ms (ten
+frame intervals; counted from the earlier of its presentation time and its
+arrival), else its placeholder: a synthetic test picture (dark grey, a
 moving bar and the frame index as eight blocks). Neither the extension nor
 the app opens a camera, and neither has a camera entitlement. Plan: issue
 #14. Apple Silicon only, macOS 13 or later (ADR-0009).
@@ -114,7 +115,7 @@ The device's custom properties, both read-only strings:
 | Property | Value |
 | --- | --- |
 | `4cc_gclc_glob_0000` | clients reading the source stream, in decimal; pushed on every change |
-| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `droppedAfterSleep` (taken after the Mac slept, so possibly queued before sleep), `droppedEndedSession` (reached the handler of a session that had already ended), `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps`, `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
+| `4cc_gsta_glob_0000` | JSON: `received`, `dropped`, `droppedAfterSleep` (taken after the Mac slept, so possibly queued before sleep; every sample is dropped until the queue answers empty), `droppedEndedSession` (reached the handler of a session that had already ended), `droppedQueuedTooLong` (queued longer than 333 ms before the sink took it, by its presentation time), `fedTicks`, `resends`, `changedWhileHeld`, `placeholderTicks`, `spareTicks`, `skippedTicks`, `badTimestamps` (samples refused for an invalid presentation time, and sends whose enqueue time could not be used), `delayNs` (`count`, `min`, `median`, `max` of the last 300 enqueue-to-send delays) and `feeders` (`signingID`, `pid` of the last four sink clients) |
 
 They carry counts, timings and feeder identities, never frame content. Both
 pictures are synthetic. In this spike any local process may feed the sink.
