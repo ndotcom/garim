@@ -170,3 +170,12 @@ repository and release as `windows`, already in `Cargo.lock` at the
 same version) becomes a direct dependency of `garim-capture` on
 Windows. The other route, a hand-written COM vtable, would add
 `unsafe` code for no gain.
+
+## Amendment, 2026-12-01 (maintainer): the Linux backend's wake pipe
+
+The capture thread waits in `poll` on the device and on a pipe made
+with `pipe2(O_CLOEXEC | O_NONBLOCK)` (through `libc`), which the
+camera's drop writes to. Both ends stay in this process, the pipe is
+never inherited, and it carries one byte and no frame data: an
+in-process wake-up, not inter-process communication, so ADR-0010's
+list of IPC forms does not apply to it.
