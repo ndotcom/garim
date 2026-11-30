@@ -1223,7 +1223,9 @@ Added to later tasks by the work so far:
   camera and the fake virtual camera with the real runtime and model:
   a blank scene follows the face-lost setting and the model ran once
   per frame; each failure ends in neutral frames under "show as is".
-  Twelve wrong implementations are each caught by a test. `main` is
+  Nine wrong implementations tried by the implementer are each caught
+  by a test, as are the red team's, except `Environment` mapped to
+  another recovery. `main` is
   untouched (the maintainer's decision 1 of 2026-12-01). Not covered:
   a face found by the real model through the loop (the drawn-face
   helper lives in `garim-vision`'s own tests; owed when it has a home
