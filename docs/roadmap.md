@@ -379,7 +379,8 @@ Decisions:
   `privacy-reviewer.md`, `CLAUDE.md`, `rust.md`, `engineering.md`,
   `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. The fuzz
   crate runs on the stable toolchain (ADR-0014), so no rule changes for it;
-  its one `deny.toml` exception goes in with A5's first fuzz target.
+  its one `deny.toml` exception goes in with the first fuzz target, which
+  waits for the codecs of B2 and B3 (decided 2026-11-30, section 9).
 
 Later: the reference laptop, for 4C and the two untested rows of phase 3.
 
@@ -709,17 +710,11 @@ Found on the way, to be used by later tasks:
 
 Waiting for the maintainer:
 
-1. **Capture on macOS**: nokhwa cannot open the USB webcam at a useful
-   size (spike S3). ADR-0008 calls for a new ADR moving macOS to capture
-   code of our own; the maintainer decides whether to go that way.
-   **Spike S3's rest**: someone at the Mac to unplug the webcam and to
+1. **Spike S3's rest**: someone at the Mac to unplug the webcam and to
    sleep and wake it, in the one session planned in
    `research_notes/…/exceptional_situations_session.md`, after A6's macOS
-   backend exists.
-   **Capture on Windows and Linux**: nokhwa dies at drop on Windows, and
-   on both systems it keeps the device until the camera is dropped, not
-   until the stop ADR-0008 words its criterion with; an ADR on capture
-   code of our own for both follows the Windows result.
+   backend exists. (Capture itself is settled: Garim's own code on macOS,
+   ADR-0013, and on Windows and Linux, ADR-0016, both accepted.)
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
@@ -751,6 +746,8 @@ Added to later tasks by the work so far:
   changes; the preview is derived from the output frame.
 - **Phase 5**: the release workflow runs the model licence checker; a
   Linux package that bundles GTK carries its licence texts.
+- **The next change under `platform/macos`**: `README.md` cites ADR-0009
+  for "macOS 13 or later", but ADR-0013 is the ADR that states it.
 - **The shared types are frozen** (2026-11-30, after ADR-0017). From here
   a type in `garim-core`'s public surface changes only through a serial
   task. What the freeze settled: one working format after capture (BGRA,
@@ -789,3 +786,30 @@ Added to later tasks by the work so far:
   camera on it. The convention test and CI's tree check now cover four
   test-only features (`garim-core` `test-support`, `garim-vcam` `fake`,
   `garim-capture` `fake`, `garim-vision` `test-hooks`).
+
+- **The maintainer's decisions for phase 1** (2026-11-30; items 1 to 12
+  "as recommended" in the designs of A1a, A2, A5 and A6, item 13 the same
+  day):
+  1. A face lost among several, past the grace period: while another face
+     is detected or held, its remembered region stays covered (ADR-0004).
+  2. The allocation-counting harness uses a test-only
+     `unsafe impl GlobalAlloc` (`rust.md`).
+  3. What `ort` and ONNX Runtime allocate inside a run is excepted from
+     the hot-path rule; four Rust allocations per run (ADR-0007).
+  4. The capture trait hands out a `PooledFrame` (ADR-0013).
+  5. The minimum macOS version is 13.0 (ADR-0013).
+  6. Time comes in on the frame's stamp; no clock type (`testing.md`).
+  7. Faces smaller than about 48 px at 720p (about 3.6 m from the camera)
+     are not reliably covered. Provisional rule: score >= 0.3 and box
+     height >= 32/720 of the frame height; issue #38 tracks it.
+  8. `MAX_FACES` = 32; beyond it the neutral frame.
+  9. A one-slot newest-wins mailbox is a bounded channel (`rust.md`).
+  10. A run that never returns keeps the designed handling (the thread is
+      abandoned and the neutral frame goes out; after a second loss the
+      app needs a restart); a child process would need its own ADR.
+  11. The first fuzz target and `fuzz/` wait for the codecs of B2 and B3
+      (ADR-0014).
+  12. `block2` and `dispatch2` are direct dependencies of `garim-vcam`'s
+      macOS transport (ADR-0011).
+  13. A new face that finds no free record gets the neutral frame; no
+      record is dropped (ADR-0004).

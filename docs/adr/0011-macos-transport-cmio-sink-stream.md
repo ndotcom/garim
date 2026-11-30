@@ -68,8 +68,9 @@ send and 71 ms to a browser frame.
   extension update replaces the device; B1 measures this), and uses
   `objc2-core-media-io` 0.3 with `default-features = false` and the
   modules it needs, plus `objc2-core-media`, `objc2-core-video`,
-  `objc2-core-foundation`, behind the `VirtualCamera` and
-  `CameraUsageMonitor` traits.
+  `objc2-core-foundation`, and `block2` and `dispatch2` directly (the
+  property listener takes a block and a queue), behind the `VirtualCamera`
+  and `CameraUsageMonitor` traits.
 - B1 decides by measurement whether the host strips a camera frame's
   colour attachments or the format declares them. The spike's counters
   property, feeding modes and "newest client takes over" rule do not ship.

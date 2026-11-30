@@ -105,15 +105,18 @@ Platform drivers are built separately and only on their OS:
   over `#[allow]`. No `unwrap()`/`expect()` outside tests; errors are
   `thiserror` enums in libraries, `anyhow` at binary boundaries.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; the one exception is the
-  Motion-JPEG decoder's own allocation inside the Linux backend,
-  ADR-0016) is allocation-free per
+  `garim-capture` from its trait onward) is allocation-free per
   frame: reuse buffers, no `clone()` of frames, measure with criterion
-  before and after. Target: 720p30 on a 2018-class laptop CPU.
+  before and after. Two exceptions: the Motion-JPEG decoder's own
+  allocation inside the Linux backend (ADR-0016), and the allocations
+  `ort` and ONNX Runtime make inside a run (ADR-0007); Garim's own code
+  around the run stays allocation-free. Target: 720p30 on a 2018-class
+  laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (one
-  exception in `main`, see `rust.md`).
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (two
+  exceptions, in `main` and in a test-only counting allocator, see
+  `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.

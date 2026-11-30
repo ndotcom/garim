@@ -111,5 +111,10 @@ including "inference errors or times out" (never the raw frame) and
 - 2026-11-29: the whole-frame cover may show an image the user chose
   instead of a solid colour (`docs/ui-spec.md` section 7). It replaces the
   whole frame like the solid one, so the decision above is unchanged.
+- 2026-11-30, a face lost among several past the grace period: while another
+  face is detected or held, only the lost face's remembered region stays
+  covered, under every setting, and the frame gets no whole-frame treatment;
+  with nobody detected or held, the rows above apply as written. A new face
+  that finds no free record gets the neutral frame; no record is dropped.
 - `docs/ui-spec.md` (v3) and `docs/ui-review/` (reviews written under the
   earlier premise).
