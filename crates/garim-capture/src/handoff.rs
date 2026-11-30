@@ -82,7 +82,7 @@ impl Mailbox {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "fake", target_os = "macos")),
+        not(any(test, feature = "fake", target_os = "macos", windows)),
         expect(dead_code, reason = "called by the publisher's drop; see `Publisher`")
     )]
     fn close(&self) {

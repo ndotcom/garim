@@ -40,10 +40,10 @@ mod macos;
 mod no_backend;
 #[cfg(windows)]
 #[cfg_attr(
-    not(feature = "fake"),
+    not(test),
     expect(
         dead_code,
-        reason = "only the test hooks call it until step D of A6 task 3 adds the backend"
+        reason = "only the tests and the test hooks call it until step D of A6 task 3 adds the backend"
     )
 )]
 #[expect(

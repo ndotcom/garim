@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Windows capture backend on Media Foundation (ADR-0016), built in
-//! steps (A6 task 3). So far only the gate before any Media Foundation
-//! call; `SystemCapture` on Windows is still `NoBackend`.
+//! steps (A6 task 3). So far the gate before any Media Foundation call and
+//! the frame path on samples (`types`, `sample`, `callback`, `clock`), which
+//! only the tests drive until step D adds the owner thread that opens a
+//! camera; `SystemCapture` on Windows is still `NoBackend`.
 
 pub(crate) mod available;
+mod callback;
+mod clock;
+mod sample;
+#[cfg(test)]
+mod tests;
+mod types;
 
 use ::windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
 
