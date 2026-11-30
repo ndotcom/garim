@@ -23,3 +23,4 @@ the `/adr` skill.
 | [0015](0015-cover-artwork-and-the-mask-before-the-mesh.md) | Garim draws its mask, takes its emoji from Noto, and places both from the face box until the mesh exists | accepted |
 | [0016](0016-own-capture-on-windows-and-linux-and-the-mjpeg-decoder.md) | Capture on Windows and Linux is Garim's own code; Motion-JPEG is decoded by the system where it can be and by zune-jpeg on Linux | accepted |
 | [0017](0017-working-format-capture-clock-and-framing.md) | One working format (BGRA), one capture clock, and a picture cropped to fill the output | accepted |
+| [0018](0018-dumps-off-at-start-up.md) | The host switches off core dumps and error-report memory at start-up, by system calls of its own | proposed |
