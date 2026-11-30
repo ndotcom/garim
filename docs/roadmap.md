@@ -450,7 +450,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3 partly done (#25): the Mac's hands-off cases are measured, and nokhwa fails on the USB webcam; unplug, sleep and wake and both guests remain, see below |
+| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3 partly done (#25, #28): the Mac's hands-off cases are measured, and nokhwa fails on the USB webcam there; in the Linux guest it passes; unplug, sleep and wake and the Windows guest remain, see below |
 
 Found on the way, to be used by later tasks:
 
@@ -616,7 +616,41 @@ Found on the way, to be used by later tasks:
     setting avoids it, the system moves to option 3 (capture code per
     system) by a new ADR. That is the case on macOS for this webcam.
   - **Still open in S3:** unplugging the webcam mid-stream, sleep and wake,
-    and both guests. Phase 0's exit ("all spikes") is not met.
+    and the Windows guest. Phase 0's exit ("all spikes") is not met.
+- **Spike S3, Linux guest part (#28), 2026-11-30.** nokhwa 0.10.11 on
+  Video4Linux, Ubuntu 26.04 aarch64 guest, the same USB webcam through USB
+  passthrough, run by `scripts/run_spike_s3_linux.sh`. A guest shows that
+  the code works, not how fast: the figures are compared with `v4l2-ctl`
+  in the same guest and are not a native machine's.
+  - **Passes every hands-off criterion.** No abort, no call that did not
+    return, the format asked for was the format granted, and the device
+    was free at the reading 1.1 s after drop and after exit, in all four
+    cases (the probe saw the example hold it while streaming each time).
+
+    | Case | Granted | nokhwa, 300 frames | `v4l2-ctl`, 300 frames |
+    | --- | --- | --- | --- |
+    | closest 640x480 YUYV | 640x480 YUYV 30 | 38.3 s (7.8 fps) | 7.7 fps |
+    | closest 1280x720 MJPEG | 1280x720 MJPEG 30 | 16.1 s (18.7 fps) | 18.9 fps |
+    | highest-rate | 1280x720 MJPEG 60 | 8.2 s (36.7 fps) | 36.5 fps |
+    | none | 640x480 YUYV 30 | 39.0 s (7.7 fps) | as the first row |
+
+    Both tools deliver the same rate, far under the nominal one: the limit
+    is the passthrough, not nokhwa. Open took under 20 ms, the first frame
+    about 0.3 s, stop about 0.15 s.
+  - **Findings for the trait (A6).** Every frame is handed out as the
+    whole mapped buffer (1,843,200 bytes for each Motion-JPEG frame at
+    1280x720), so the frame's real length is lost and a decoder gets
+    padding (v4l 0.14.0 `io/mmap/stream.rs` L190-209). The wait for a
+    frame has no timeout (L163). `none` took the first format in driver
+    order whatever the device was set to before. Identifiers are empty, so
+    a device is chosen by its `/dev/video<n>` number and a metadata node
+    is listed beside the capture node under the same name.
+  - **Guards as run.** apport stayed on in the guest (ADR-0008's
+    deviation); both binaries were in the user's apport ignore list, no
+    crash trace and no apport log line appeared, PipeWire's node for the
+    camera was suspended, `v4l2loopback` was not loaded.
+  - **Not measured on Linux:** unplugging, sleep and wake, a native
+    machine's rates, PipeWire's camera portal.
 
 Waiting for the maintainer:
 
@@ -624,7 +658,7 @@ Waiting for the maintainer:
    size (spike S3). ADR-0008 calls for a new ADR moving macOS to capture
    code of our own; the maintainer decides whether to go that way.
    **Spike S3's rest**: someone at the Mac to unplug the webcam and to
-   sleep and wake it; a camera attached to each guest.
+   sleep and wake it; the Windows guest.
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
