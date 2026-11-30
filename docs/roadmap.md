@@ -1209,3 +1209,28 @@ Added to later tasks by the work so far:
   questions (who draws the mask artwork, the six emoji, phase 1's
   minimum set of styles; the PNG decoder goes with A4's design).
   Standing as provisional: issues #49, #10, #51; the per-stage budgets.
+- **P2.2a, the real detector in the frame loop** (2026-12-01).
+  `garim-app::pipeline::yunet`: `YunetDetector` implements the loop's
+  `Detect`, and `yunet_factory` loads ONNX Runtime and the model for
+  `Pipeline::start`. Every load failure (runtime missing, a relative
+  path, not a library, a telemetry switch unset, model missing or not
+  the model, an invalid rule) is `Fatal` for the pipeline that met it:
+  neutral frames, the failure in the status, no rebuild; a new pipeline
+  tries afresh. No project read retries a failed load on a timer
+  (obs-backgroundremoval's rewrite, OBS `nv-filters`, MediaPipe); the
+  old obs-backgroundremoval passed the raw frame on such a failure and
+  its rewrite reversed that. Tested through the whole loop on the fake
+  camera and the fake virtual camera with the real runtime and model:
+  a blank scene follows the face-lost setting and the model ran once
+  per frame; each failure ends in neutral frames under "show as is".
+  Twelve wrong implementations are each caught by a test. `main` is
+  untouched (the maintainer's decision 1 of 2026-12-01). Not covered:
+  a face found by the real model through the loop (the drawn-face
+  helper lives in `garim-vision`'s own tests; owed when it has a home
+  both crates can use: `a_face_the_real_model_finds_is_covered`);
+  `RuntimeError::Environment` (not constructible without `ort`); the
+  model's hash check, which ADR-0019 requires and which goes **inside
+  the factory, on every build**, in the task that adds `sha2`, so a
+  rebuild after a panic is checked as the first build is. Next for
+  `main`: the switches and ADR-0007's test, ADR-0018's `harden`,
+  ADR-0019's paths and hash.
