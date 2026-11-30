@@ -27,10 +27,9 @@ phase 3.
 
 ## Considered Options
 
-For "who starts the host": (a) the driver launches the host when an
-application opens the camera; (b) the driver signals a host that is
-already running; (c) the host is resident from login and sleeps.
-For "when the camera is released": (i) at once; (ii) after a grace period.
+Who starts the host: (a) the driver launches it when an application opens
+the camera; (b) the driver signals a running host; (c) the host is
+resident from login. Releasing the camera: (i) at once; (ii) after a grace.
 
 ## Decision Outcome
 
@@ -71,9 +70,9 @@ For "when the camera is released": (i) at once; (ii) after a grace period.
 
 ### Consequences
 
-- Good, because an application never finds the camera missing, and never
-  sees a stale or uncovered frame around start, stop, sleep or wake.
-- Good, because no driver starts programs.
+- Good, because an application never finds the camera missing or sees a
+  stale or uncovered frame around start, stop, sleep or wake, and no
+  driver starts programs.
 - Bad, because a resident host costs a process from login; its idle budget
   (under one percent of a core) is a roadmap exit criterion.
 - Bad, because after quitting Garim an application shows the "not
