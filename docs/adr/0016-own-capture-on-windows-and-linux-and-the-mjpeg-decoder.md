@@ -43,20 +43,20 @@ Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
   at 30 and 60 fps (Chromium: such NV12 "is usually just an unpacked
   MJPG"). Only for a size offered as Motion-JPEG alone does it leave the
   reader's converters on and ask for a decoded type, as OpenCV's backend
-  does; nokhwa switches them off. Hardware transforms: A6 measures. On
-  Windows N without the Media Feature Pack opening fails: neutral frame.
+  does; nokhwa switches them off. Hardware transforms: A6 measures.
 - **Linux.** A module on the `linuxvideo` crate (0BSD): memory-mapped
   streaming, each frame cut to the length the driver reports (as
   Chromium, OBS and libwebrtc do), a wait with a timeout, no panic on
   drop, no `bindgen` (the build stops needing libclang). `v4l`, under
-  nokhwa, panics on drop and on values it does not know. `linuxvideo`'s
-  few `unwrap`s and its slice by a driver-reported length are met by
-  checks before the call, or A6 writes those calls itself. Direct V4L2
-  matches the driver side (B3); the camera portal can follow.
+  nokhwa, panics on drop and on values it does not know. `linuxvideo`
+  (one author; no project using it was found) can panic on what a driver
+  returns, so the backend cuts frames from its raw buffer with its own
+  bounds check and makes the format and string queries itself on `uoctl`.
+  Direct V4L2 matches the driver side (B3); the portal can follow.
 - **Motion-JPEG on Linux** is decoded inside the backend, before the
   trait, by `zune-jpeg` (MIT OR Apache-2.0 OR Zlib, pure Rust, pinned),
-  straight to the pipeline's pixel format; its YCbCr output is
-  interleaved, which `yuv` does not take.
+  straight to BGRA, as measured (RGBA if the type freeze chooses it); its
+  YCbCr output is interleaved, which `yuv` does not take.
   - Published `zune-jpeg` supplies missing Huffman tables only for frames
     with an `AVI1` marker (the fix is merged, unreleased). Until then the
     backend inserts the standard tables in a reused buffer (libjpeg-turbo
@@ -114,6 +114,7 @@ Windows included; the allocation harness; `cargo deny check`.
   `research_notes/가림 캠 필터 공개코드 조사/`:
   `mjpeg_decoders_and_conversion.md`,
   `capture_crates_on_windows_and_linux.md`.
-- Not verified: Media Foundation's decoding cost; whether webcams send
-  `AVI1`; decode time on a 2018-class x86 laptop (budget: 33 ms a frame).
+- Not verified: Media Foundation's decoding cost, and Windows N without
+  the Media Feature Pack (opening is expected to fail: neutral frame);
+  whether webcams send `AVI1`; decode time on a 2018-class x86 laptop.
   `zune-jpeg` 0.5.15 has an open colour bug on small flat images (496).
