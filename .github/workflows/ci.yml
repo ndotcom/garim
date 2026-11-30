@@ -3,7 +3,8 @@
 # Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
 # afterwards check that ONNX Runtime produces no telemetry.
 # Platform drivers get their own jobs: macos-extension for the Swift CMIO
-# extension; the C++ DirectShow filter once it exists (the TODO at the bottom).
+# extension; windows-dshow for the C++ DirectShow filter, with
+# windows-dshow-format for its clang-format check.
 name: CI
 
 on:
@@ -357,10 +358,80 @@ jobs:
           CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
       - run: xcrun swift-format lint --strict --recursive platform/macos
 
-  # TODO(platform): enable when platform/windows has a CMake project.
-  # windows-dshow:
-  #   runs-on: windows-latest
-  #   steps:
-  #     - uses: actions/checkout@v7
-  #     - run: cmake -S platform/windows -B build -A x64 && cmake --build build --config Release
-  #     - run: cmake -S platform/windows -B build32 -A Win32 && cmake --build build32 --config Release
+  # Lane B2's spike, part 1: the DirectShow filter for x64, x86 and, where
+  # the runner's toolchain can, ARM64 and the merged Arm64X image (ADR-0009),
+  # with the unit tests, load_dll and the dumpbin checks. The first step
+  # records what the toolchain builds, since runner images cannot pin Visual
+  # Studio; what it cannot build is skipped with a warning and stays on the
+  # Windows guest. The probe is built but not run: registering and pulling
+  # frames in CI is a later task of the lane.
+  windows-dshow:
+    name: DirectShow filter (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: platform/windows
+    steps:
+      - uses: actions/checkout@v7
+      - name: toolchain check
+        id: toolchain
+        run: scripts/check_toolchain.ps1
+      - name: arm builds skipped
+        if: steps.toolchain.outputs.arm64x != 'true'
+        run: |
+          $msg = "ARM64 ${{ steps.toolchain.outputs.arm64 }}, Arm64X ${{ steps.toolchain.outputs.arm64x }}: the ARM builds that are false stay on the Windows guest"
+          Write-Output "::warning::$msg"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $msg
+      - name: build
+        run: |
+          $arch = @('x64', 'x86')
+          if ('${{ steps.toolchain.outputs.arm64 }}' -eq 'true') { $arch += 'arm64' }
+          if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
+          scripts/build.ps1 -Arch ($arch -join ',')
+      - name: unit tests x64 and x86
+        run: |
+          foreach ($a in 'x64', 'x86') {
+            ctest --test-dir build/$a -C Release --output-on-failure
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: unit tests arm64
+        if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64 == 'true'
+        run: ctest --test-dir build/arm64 -C Release --output-on-failure
+      - name: load_dll x64 and x86
+        run: |
+          build/x64/Release/load_dll.exe build/x64/Release/garim-camera-x64.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build/x86/Release/load_dll.exe build/x86/Release/garim-camera-x86.dll
+      - name: load_dll Arm64X from ARM64 and x64 processes
+        if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64x == 'true'
+        run: |
+          build/arm64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
+      # ADR-0009: that Arm64X does not load on Intel and AMD is expected, not
+      # documented; this records what happens and does not fail the job.
+      - name: load_dll Arm64X on x64 (recorded only)
+        if: matrix.os == 'windows-latest' && steps.toolchain.outputs.arm64x == 'true'
+        continue-on-error: true
+        run: build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
+      - name: dumpbin checks
+        run: scripts/check_binaries.ps1
+
+  # clang-format over platform/windows with the repository's .clang-format,
+  # the version pinned through its PyPI wheel.
+  windows-dshow-format:
+    name: clang-format (platform/windows)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - run: python -m pip install clang-format==19.1.5
+      - run: git ls-files -z 'platform/windows/*.cpp' 'platform/windows/*.h' | xargs -0 clang-format --dry-run --Werror

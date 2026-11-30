@@ -1,0 +1,847 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// garim-camera-probe [--frames N] [--list]: finds "Garim Camera" among the
+// video input devices as a consumer does, and pulls frames through
+// DirectShow graphs into the probe's own sink, one pass per behaviour. It
+// prints one line per pass with counters and timings only; no frame is kept.
+// This is where the real-time checks live (they need a clock and a
+// registered filter, so they are not unit tests).
+//
+// Exit: 0 every pass ok; 1 a pass failed its checks; 2 no Garim Camera
+// device; 3 a COM or graph call failed (the call and its HRESULT are
+// printed); 64 bad arguments.
+
+#include "com_util.h"
+#include "identity.h"
+#include "media_types.h"
+#include "sink.h"
+
+#include <ks.h>
+#include <ksmedia.h>
+#include <uuids.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+
+using namespace garim;
+using garim::probe::Sink;
+using garim::probe::SinkOptions;
+using garim::probe::SinkStats;
+
+namespace {
+
+// Microsoft's Null Renderer (qedit.dll), declared here because qedit.h is
+// no longer in the SDK.
+constexpr CLSID kNullRenderer = {
+    0xc1f400a4,
+    0x3f08,
+    0x11d3,
+    {0x9f, 0x0b, 0x00, 0x60, 0x08, 0x03, 0x9e, 0x37}};
+
+enum class Outcome { Ok, Failed, ComError };
+
+constexpr DWORD kTimeoutMs = 20000;
+uint64_t g_frames = 300;
+
+const char *architecture() {
+#if defined(_M_ARM64)
+  return "arm64";
+#elif defined(_M_X64)
+  return "x64";
+#elif defined(_M_IX86)
+  return "x86";
+#else
+  return "unknown";
+#endif
+}
+
+// Prints a failed call; true when `hr` succeeded.
+bool call(const char *what, HRESULT hr) {
+  if (FAILED(hr)) {
+    std::printf("  call %s failed: 0x%08lx\n", what,
+                static_cast<unsigned long>(hr));
+  }
+  return SUCCEEDED(hr);
+}
+
+int64_t qpc_now() {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+
+// Waits up to `ms`, dispatching window messages as an STA must.
+bool pump_until(HANDLE event, DWORD ms) {
+  const ULONGLONG end = GetTickCount64() + ms;
+  for (;;) {
+    const ULONGLONG now = GetTickCount64();
+    const DWORD left = now >= end ? 0 : static_cast<DWORD>(end - now);
+    const DWORD count = event == nullptr ? 0 : 1;
+    const DWORD r =
+        MsgWaitForMultipleObjects(count, &event, FALSE, left, QS_ALLINPUT);
+    if (count == 1 && r == WAIT_OBJECT_0) {
+      return true;
+    }
+    if (r == WAIT_OBJECT_0 + count) {
+      MSG msg;
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        DispatchMessageW(&msg);
+      }
+      continue;
+    }
+    return false; // timeout or failure
+  }
+}
+
+void read_property(IPropertyBag *bag, const wchar_t *name, wchar_t *buffer,
+                   size_t size) {
+  VARIANT value;
+  VariantInit(&value);
+  buffer[0] = L'\0';
+  if (SUCCEEDED(bag->Read(name, &value, nullptr)) && value.vt == VT_BSTR) {
+    wcsncpy_s(buffer, size, value.bstrVal, _TRUNCATE);
+  }
+  VariantClear(&value);
+}
+
+// Lists the video input devices and returns the moniker of Garim Camera.
+// S_FALSE when it is not among them.
+HRESULT find_camera(ComPtr<IMoniker> &camera) {
+  ComPtr<ICreateDevEnum> devices;
+  ComPtr<IEnumMoniker> monikers;
+  HRESULT hr = CoCreateInstance(CLSID_SystemDeviceEnum, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devices));
+  if (!call("CoCreateInstance(SystemDeviceEnum)", hr)) {
+    return hr;
+  }
+  hr = devices->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &monikers,
+                                      0);
+  if (hr != S_OK) {
+    return call("CreateClassEnumerator", hr) ? S_FALSE : hr;
+  }
+  ComPtr<IMoniker> moniker;
+  while (monikers->Next(1, &moniker, nullptr) == S_OK) {
+    ComPtr<IPropertyBag> bag;
+    if (SUCCEEDED(
+            moniker->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&bag)))) {
+      wchar_t name[128], path[256], clsid[64];
+      read_property(bag.Get(), L"FriendlyName", name, _countof(name));
+      read_property(bag.Get(), L"DevicePath", path, _countof(path));
+      read_property(bag.Get(), L"CLSID", clsid, _countof(clsid));
+      std::printf("device: \"%ls\" DevicePath \"%ls\" CLSID %ls\n", name, path,
+                  clsid);
+      if (wcscmp(name, kFriendlyName) == 0 && !camera) {
+        camera = moniker;
+      }
+    }
+    moniker.Reset();
+  }
+  return camera ? S_OK : S_FALSE;
+}
+
+// The capture pin as Chromium finds it: an output pin whose category is
+// PIN_CATEGORY_CAPTURE.
+HRESULT capture_pin(IBaseFilter *filter, ComPtr<IPin> &out) {
+  ComPtr<IEnumPins> pins;
+  HRESULT hr = filter->EnumPins(&pins);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  ComPtr<IPin> pin;
+  while (pins->Next(1, &pin, nullptr) == S_OK) {
+    PIN_DIRECTION direction;
+    ComPtr<IKsPropertySet> props;
+    GUID category = GUID_NULL;
+    DWORD returned = 0;
+    if (SUCCEEDED(pin->QueryDirection(&direction)) &&
+        direction == PINDIR_OUTPUT && SUCCEEDED(pin.As(&props)) &&
+        SUCCEEDED(props->Get(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, nullptr,
+                             0, &category, sizeof(category), &returned)) &&
+        returned == sizeof(GUID) && category == PIN_CATEGORY_CAPTURE) {
+      out = pin;
+      return S_OK;
+    }
+    pin.Reset();
+  }
+  return VFW_E_NOT_FOUND;
+}
+
+HRESULT new_camera(IMoniker *moniker, ComPtr<IBaseFilter> &camera,
+                   ComPtr<IPin> &out) {
+  HRESULT hr = moniker->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&camera));
+  if (!call("BindToObject", hr)) {
+    return hr;
+  }
+  hr = capture_pin(camera.Get(), out);
+  call("find capture pin", hr);
+  return hr;
+}
+
+// One graph: the camera, the sink and their connection.
+struct Graph {
+  ComPtr<IGraphBuilder> graph;
+  ComPtr<IMediaControl> control;
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  ComPtr<Sink> sink;
+};
+
+HRESULT set_caps(IPin *out, int index) {
+  ComPtr<IAMStreamConfig> config;
+  HRESULT hr = out->QueryInterface(IID_PPV_ARGS(&config));
+  if (!call("IAMStreamConfig", hr)) {
+    return hr;
+  }
+  MediaTypePtr type;
+  VIDEO_STREAM_CONFIG_CAPS caps{};
+  hr =
+      config->GetStreamCaps(index, type.put(), reinterpret_cast<BYTE *>(&caps));
+  if (!call("GetStreamCaps", hr)) {
+    return hr;
+  }
+  hr = config->SetFormat(type.get());
+  call("SetFormat", hr);
+  return hr;
+}
+
+// caps_index < 0: no SetFormat. intelligent: IGraphBuilder::Connect rather
+// than ConnectDirect.
+HRESULT build_graph(IMoniker *moniker, const SinkOptions &options,
+                    int caps_index, bool intelligent, Graph &g) {
+  HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g.graph));
+  if (!call("CoCreateInstance(FilterGraph)", hr) ||
+      FAILED(hr = new_camera(moniker, g.camera, g.out))) {
+    return hr;
+  }
+  if (caps_index >= 0 && FAILED(hr = set_caps(g.out.Get(), caps_index))) {
+    return hr;
+  }
+  g.sink.Attach(Sink::create(options));
+  if (!g.sink) {
+    return E_OUTOFMEMORY;
+  }
+  if (!call("AddFilter(camera)",
+            hr = g.graph->AddFilter(g.camera.Get(), kFriendlyName)) ||
+      !call("AddFilter(sink)",
+            hr = g.graph->AddFilter(g.sink.Get(), L"Sink"))) {
+    return hr;
+  }
+  hr = intelligent
+           ? g.graph->Connect(g.out.Get(), g.sink->input())
+           : g.graph->ConnectDirect(g.out.Get(), g.sink->input(), nullptr);
+  if (!call(intelligent ? "Connect" : "ConnectDirect", hr)) {
+    return hr;
+  }
+  hr = g.graph.As(&g.control);
+  call("IMediaControl", hr);
+  return hr;
+}
+
+HRESULT tear_down(Graph &g) {
+  HRESULT hr = S_OK;
+  if (g.control) {
+    call("Stop", hr = g.control->Stop());
+  }
+  if (g.out) {
+    g.out->Disconnect();
+  }
+  if (g.sink) {
+    g.sink->input()->Disconnect();
+  }
+  if (g.graph) {
+    if (g.camera) {
+      g.graph->RemoveFilter(g.camera.Get());
+    }
+    if (g.sink) {
+      g.graph->RemoveFilter(g.sink.Get());
+    }
+  }
+  g = Graph{};
+  return hr;
+}
+
+bool wait_frames(Sink *sink, uint64_t frames) {
+  sink->set_frame_target(frames);
+  return pump_until(sink->target_event(), kTimeoutMs);
+}
+
+// The checks of a streamed pass. `timed`: the graph had a clock, so every
+// sample must carry a start time near stream time.
+bool judge(const char *name, const SinkStats &s, uint64_t wanted,
+           REFERENCE_TIME interval, bool timed) {
+  const double interval_ms = static_cast<double>(interval) / 10000.0;
+  const char *why = nullptr;
+  if (s.frames < wanted) {
+    why = "too few frames in time";
+  } else if (s.repeated != 0) {
+    why = "repeated frames";
+  } else if (s.size_bad + s.decode_bad + s.chroma_bad != 0) {
+    why = "wrong size, picture or chroma";
+  } else if (s.jumped > s.skipped_ticks) {
+    why = "more jumps than skipped ticks";
+  } else if (s.skipped_ticks > (s.frames + 99) / 100) {
+    // Consistent bookkeeping is not enough: a steady stream skips at most
+    // one tick per hundred frames (rounded up).
+    why = "more than one skipped tick per hundred frames";
+  } else if (s.interval_median_ms < interval_ms * 0.9 ||
+             s.interval_median_ms > interval_ms * 1.11) {
+    why = "median interval out of range";
+  } else if (s.no_media_time != 0) {
+    why = "samples without media time";
+  } else if (timed && (s.no_time != 0 || !s.clock_checked)) {
+    why = "samples without time";
+  } else if (timed && (s.negative_time != 0 || s.not_increasing != 0)) {
+    why = "negative or non-increasing start times";
+  } else if (timed && (s.lag_max > 10000000 || s.lead_max > interval)) {
+    why = "start time too far from stream time";
+  } else if (s.blocked_timeouts != 0) {
+    why = "sink stayed blocked";
+  }
+  std::printf("pass %s: %llu frames, interval median %.1f ms (min %.1f, max "
+              "%.1f), advanced %llu, repeated %llu, jumped %llu, skipped "
+              "ticks %llu, chroma bad %llu, ts lead max %.1f ms lag max %.1f "
+              "ms: %s%s\n",
+              name, static_cast<unsigned long long>(s.frames),
+              s.interval_median_ms, s.interval_min_ms, s.interval_max_ms,
+              static_cast<unsigned long long>(s.advanced),
+              static_cast<unsigned long long>(s.repeated),
+              static_cast<unsigned long long>(s.jumped),
+              static_cast<unsigned long long>(s.skipped_ticks),
+              static_cast<unsigned long long>(s.chroma_bad),
+              static_cast<double>(s.lead_max) / 10000.0,
+              static_cast<double>(s.lag_max) / 10000.0, why ? "FAILED: " : "ok",
+              why ? why : "");
+  return why == nullptr;
+}
+
+// Passes 1 to 3, 5 and 6: one graph, one run of g_frames.
+Outcome stream_pass(const char *name, IMoniker *moniker,
+                    const SinkOptions &options, int caps_index,
+                    bool intelligent) {
+  Graph g;
+  if (FAILED(build_graph(moniker, options, caps_index, intelligent, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), g_frames);
+  const SinkStats stats = g.sink->stats();
+  Format format = Format::I420;
+  g.sink->connected_format(format);
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  std::printf("  (%s negotiated)\n", format == Format::I420   ? "I420"
+                                     : format == Format::YUY2 ? "YUY2"
+                                                              : "NV12");
+  return judge(name, stats, g_frames, kDefaultInterval, true) ? Outcome::Ok
+                                                              : Outcome::Failed;
+}
+
+// Pass 4: three cycles of Run, 30 frames, Stop in one graph (OBS issue 8057
+// was "one frame, then nothing").
+Outcome restart_pass(IMoniker *moniker) {
+  Graph g;
+  if (FAILED(build_graph(moniker, {}, -1, false, g))) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  bool ok = true;
+  for (int cycle = 1; cycle <= 3; ++cycle) {
+    g.sink->reset_stats();
+    if (!call("Run", g.control->Run())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    wait_frames(g.sink.Get(), 30);
+    const SinkStats stats = g.sink->stats();
+    if (!call("Stop", g.control->Stop())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    char name[32];
+    std::snprintf(name, sizeof(name), "restart %d", cycle);
+    ok = judge(name, stats, 30, kDefaultInterval, true) && ok;
+  }
+  return FAILED(tear_down(g)) ? Outcome::ComError
+         : ok                 ? Outcome::Ok
+                              : Outcome::Failed;
+}
+
+// Pass 7: Run -> Pause -> Run -> Stop against a sink that blocks while
+// paused, as a renderer does. No sample may arrive while paused, the
+// camera must answer VFW_S_CANT_CUE, and frames resume after Run.
+Outcome pause_pass(IMoniker *moniker) {
+  SinkOptions options;
+  options.block_while_paused = true;
+  Graph g;
+  if (FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), 30);
+  if (!call("Pause", g.control->Pause())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  pump_until(nullptr, 200); // a Receive under way when Pause came may land
+  const uint64_t at_pause = g.sink->stats().frames;
+  pump_until(nullptr, 1000);
+  const uint64_t after_pause = g.sink->stats().frames;
+  FILTER_STATE state = State_Stopped;
+  const HRESULT cant_cue = g.camera->GetState(0, &state);
+  if (!call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), after_pause + 30);
+  const SinkStats stats = g.sink->stats();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  std::printf("  paused: %llu frames in 1 s, GetState 0x%08lx state %d\n",
+              static_cast<unsigned long long>(after_pause - at_pause),
+              static_cast<unsigned long>(cant_cue), static_cast<int>(state));
+  const bool ok =
+      judge("pause", stats, after_pause + 30, kDefaultInterval, true) &&
+      after_pause == at_pause && cant_cue == VFW_S_CANT_CUE &&
+      state == State_Paused;
+  if (!ok) {
+    std::printf("pass pause: FAILED\n");
+  }
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// Pass 8: Run -> Pause -> Stop: the parked thread must take the stop.
+Outcome pause_stop_pass(IMoniker *moniker) {
+  Graph g;
+  if (FAILED(build_graph(moniker, {}, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), 10);
+  if (!call("Pause", g.control->Pause())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  pump_until(nullptr, 300);
+  const int64_t before = qpc_now();
+  const HRESULT hr = g.control->Stop();
+  const int64_t after = qpc_now();
+  g.control.Reset();
+  tear_down(g);
+  LARGE_INTEGER frequency;
+  QueryPerformanceFrequency(&frequency);
+  const double ms = static_cast<double>(after - before) * 1000.0 /
+                    static_cast<double>(frequency.QuadPart);
+  const bool ok = SUCCEEDED(hr) && ms < 1000.0;
+  std::printf("pass pause-stop: Stop 0x%08lx after %.1f ms: %s\n",
+              static_cast<unsigned long>(hr), ms, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+struct StopCall {
+  IBaseFilter *camera;
+  std::atomic<int64_t> returned{0};
+};
+
+DWORD WINAPI call_stop(void *arg) {
+  auto *stop = static_cast<StopCall *>(arg);
+  stop->camera->Stop();
+  stop->returned = qpc_now();
+  return 0;
+}
+
+// The loaded camera DLL's name, or null when none is loaded.
+const wchar_t *loaded_camera_dll(HMODULE &dll) {
+  for (const wchar_t *name :
+       {L"garim-camera-arm64x.dll", L"garim-camera-x64.dll",
+        L"garim-camera-x86.dll", L"garim-camera-arm64.dll"}) {
+    dll = GetModuleHandleW(name);
+    if (dll != nullptr) {
+      return name;
+    }
+  }
+  return nullptr;
+}
+
+// DllCanUnloadNow of the loaded camera DLL; E_FAIL when none is loaded.
+HRESULT dll_can_unload_now() {
+  HMODULE dll = nullptr;
+  if (loaded_camera_dll(dll) == nullptr) {
+    return E_FAIL;
+  }
+  using CanUnloadNow = HRESULT(STDAPICALLTYPE *)();
+  auto can_unload = reinterpret_cast<CanUnloadNow>(
+      reinterpret_cast<void *>(GetProcAddress(dll, "DllCanUnloadNow")));
+  return can_unload == nullptr ? E_FAIL : can_unload();
+}
+
+bool camera_can_unload() {
+  HMODULE dll = nullptr;
+  const wchar_t *name = loaded_camera_dll(dll);
+  if (name == nullptr) {
+    std::printf("  no garim-camera DLL loaded\n");
+    return false;
+  }
+  const HRESULT hr = dll_can_unload_now();
+  std::printf("  %ls DllCanUnloadNow 0x%08lx\n", name,
+              static_cast<unsigned long>(hr));
+  return hr == S_OK;
+}
+
+// Pass 9, no graph and no clock: the sink holds a Receive, Stop is called
+// from another thread and must not return before that Receive does. Then,
+// with every object released, the DLL must agree to unload.
+Outcome stop_waits_pass(IMoniker *moniker) {
+  bool ok = false;
+  {
+    ComPtr<IBaseFilter> camera;
+    ComPtr<IPin> out;
+    ComPtr<Sink> sink;
+    sink.Attach(Sink::create({}));
+    if (!sink || FAILED(new_camera(moniker, camera, out)) ||
+        !call("Connect", out->Connect(sink->input(), nullptr)) ||
+        !call("sink Run", sink->Run(0)) || !call("Run", camera->Run(0))) {
+      return Outcome::ComError;
+    }
+    wait_frames(sink.Get(), 10);
+    sink->hold_next_receive();
+    const bool held = WaitForSingleObject(sink->held_event(), 5000) == 0;
+    StopCall stop{camera.Get()};
+    UniqueHandle thread(CreateThread(nullptr, 0, call_stop, &stop, 0, nullptr));
+    Sleep(300);
+    const bool stop_waited = stop.returned.load() == 0;
+    sink->release_hold();
+    const bool joined =
+        thread && WaitForSingleObject(thread.get(), 5000) == WAIT_OBJECT_0;
+    const bool order =
+        joined && stop.returned.load() >= sink->last_receive_return_qpc();
+    out->Disconnect();
+    sink->input()->Disconnect();
+    std::printf("  held %d, Stop still waiting after 300 ms %d, joined %d, "
+                "Stop returned after Receive %d\n",
+                held, stop_waited, joined, order);
+    ok = held && stop_waited && joined && order;
+  }
+  const bool unload = camera_can_unload();
+  std::printf("pass stop-waits: %s\n", ok && unload ? "ok" : "FAILED");
+  return ok && unload ? Outcome::Ok : Outcome::Failed;
+}
+
+// Pass 10: Microsoft's Null Renderer as an independent reader.
+Outcome null_renderer_pass(IMoniker *moniker) {
+  ComPtr<IBaseFilter> renderer;
+  HRESULT hr = CoCreateInstance(kNullRenderer, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&renderer));
+  if (hr == REGDB_E_CLASSNOTREG) {
+    std::printf("pass null-renderer: skipped, not registered\n");
+    return Outcome::Ok;
+  }
+  ComPtr<IGraphBuilder> graph;
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  ComPtr<IEnumPins> pins;
+  ComPtr<IPin> in;
+  ComPtr<IMediaControl> control;
+  if (!call("CoCreateInstance(NullRenderer)", hr) ||
+      !call("CoCreateInstance(FilterGraph)",
+            CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(&graph))) ||
+      FAILED(new_camera(moniker, camera, out)) ||
+      !call("AddFilter", graph->AddFilter(camera.Get(), kFriendlyName)) ||
+      !call("AddFilter", graph->AddFilter(renderer.Get(), L"Null")) ||
+      !call("EnumPins", renderer->EnumPins(&pins)) ||
+      pins->Next(1, &in, nullptr) != S_OK ||
+      !call("ConnectDirect",
+            graph->ConnectDirect(out.Get(), in.Get(), nullptr)) ||
+      !call("IMediaControl", graph.As(&control)) ||
+      !call("Run", control->Run())) {
+    return Outcome::ComError;
+  }
+  pump_until(nullptr, 2000);
+  OAFilterState state = State_Stopped;
+  const HRESULT got = control->GetState(1000, &state);
+  // A renderer built on the base classes reports the frames it rendered
+  // through IQualProp. If this one lacks it, only the running state and
+  // the connection can be asserted, and the line says so.
+  ComPtr<IQualProp> quality;
+  int drawn = -1;
+  const bool counted =
+      SUCCEEDED(renderer->QueryInterface(
+          IID_IQualProp, reinterpret_cast<void **>(quality.GetAddressOf()))) &&
+      SUCCEEDED(quality->get_FramesDrawn(&drawn));
+  call("Stop", control->Stop());
+  const bool ok =
+      SUCCEEDED(got) && state == State_Running && (!counted || drawn > 0);
+  if (counted) {
+    std::printf("pass null-renderer: GetState 0x%08lx state %ld, %d frames "
+                "drawn in 2 s: %s\n",
+                static_cast<unsigned long>(got), static_cast<long>(state),
+                drawn, ok ? "ok" : "FAILED");
+  } else {
+    std::printf("pass null-renderer: GetState 0x%08lx state %ld, no frame "
+                "count (no IQualProp; running state only): %s\n",
+                static_cast<unsigned long>(got), static_cast<long>(state),
+                ok ? "ok" : "FAILED");
+  }
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// Runs the camera straight into `sink` without a graph or clock; the caller
+// stops it. ComError when a call fails.
+bool start_direct(IMoniker *moniker, Sink *sink, ComPtr<IBaseFilter> &camera,
+                  ComPtr<IPin> &out) {
+  return SUCCEEDED(new_camera(moniker, camera, out)) &&
+         call("Connect", out->Connect(sink->input(), nullptr)) &&
+         call("sink Run", sink->Run(0)) && call("Run", camera->Run(0));
+}
+
+// deliver_refuses_short_sample: the sink's allocator claims the picture's
+// size but hands out samples one byte short. The filter must not call
+// Receive, must not write past the sample (a guard region follows it), and
+// its stream must end after the first such sample.
+Outcome short_sample_pass(IMoniker *moniker) {
+  SinkOptions options;
+  options.allocator_fault = garim::probe::AllocatorFault::ShortSamples;
+  ComPtr<Sink> sink;
+  sink.Attach(Sink::create(options));
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  if (!sink || !start_direct(moniker, sink.Get(), camera, out)) {
+    return Outcome::ComError;
+  }
+  pump_until(nullptr, 1000);
+  const garim::probe::FaultReport report = sink->fault_report();
+  const uint64_t frames = sink->stats().frames;
+  camera->Stop();
+  out->Disconnect();
+  sink->input()->Disconnect();
+  const bool ok =
+      frames == 0 && report.guard_intact && report.get_buffer_calls == 1;
+  std::printf("pass short-sample: %llu Receive calls, %llu GetBuffer calls, "
+              "guard intact %d: %s\n",
+              static_cast<unsigned long long>(frames),
+              static_cast<unsigned long long>(report.get_buffer_calls),
+              report.guard_intact, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// Receive answers S_FALSE (flushing) for the first 30 frames: delivery goes
+// on, and the frames keep advancing.
+Outcome receive_false_pass(IMoniker *moniker) {
+  SinkOptions options;
+  options.false_until = 30;
+  Graph g;
+  if (FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), 90);
+  const SinkStats stats = g.sink->stats();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  return judge("receive-s-false", stats, 90, kDefaultInterval, true)
+             ? Outcome::Ok
+             : Outcome::Failed;
+}
+
+double ms_between(int64_t from, int64_t to) {
+  LARGE_INTEGER frequency;
+  QueryPerformanceFrequency(&frequency);
+  return static_cast<double>(to - from) * 1000.0 /
+         static_cast<double>(frequency.QuadPart);
+}
+
+// Receive answers E_FAIL for frame 10: the stream ends there (the count
+// stays at 10). Pause and Run then start a new stream (no stale thread
+// handle), and Stop returns promptly.
+Outcome receive_fail_pass(IMoniker *moniker) {
+  SinkOptions options;
+  options.fail_at = 10;
+  Graph g;
+  if (FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_frames(g.sink.Get(), 10);
+  pump_until(nullptr, 1000);
+  const uint64_t stalled = g.sink->stats().frames;
+  if (!call("Pause", g.control->Pause()) || !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool resumed = wait_frames(g.sink.Get(), stalled + 30);
+  const int64_t before = qpc_now();
+  const HRESULT stop = g.control->Stop();
+  const double stop_ms = ms_between(before, qpc_now());
+  g.control.Reset();
+  tear_down(g);
+  const bool ok =
+      stalled == 10 && resumed && SUCCEEDED(stop) && stop_ms < 1000.0;
+  std::printf("pass receive-fail: %llu frames then stalled, resumed after "
+              "Pause and Run %d, Stop 0x%08lx after %.1f ms: %s\n",
+              static_cast<unsigned long long>(stalled), resumed,
+              static_cast<unsigned long>(stop), stop_ms, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// The sink calls the camera's Stop from inside the first Receive, on the
+// streaming thread. That Stop must return (it cannot join its own thread),
+// the stream must end, and a later Run must stream again from one thread
+// only (no repeated or jumped frames). If Stop never returns the streaming
+// thread is stuck for good, so the probe reports and exits at once.
+Outcome stop_in_receive_pass(IMoniker *moniker) {
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  if (FAILED(new_camera(moniker, camera, out))) {
+    return Outcome::ComError;
+  }
+  SinkOptions options;
+  options.stop_in_receive = camera.Get();
+  ComPtr<Sink> sink;
+  sink.Attach(Sink::create(options));
+  if (!sink || !call("Connect", out->Connect(sink->input(), nullptr)) ||
+      !call("sink Run", sink->Run(0)) || !call("Run", camera->Run(0))) {
+    return Outcome::ComError;
+  }
+  HRESULT stop = E_FAIL;
+  bool returned = false;
+  for (int i = 0; i < 40 && !returned; ++i) {
+    pump_until(nullptr, 50);
+    returned = sink->stopped_in_receive(stop);
+  }
+  if (!returned) {
+    std::printf("pass stop-in-receive: Stop called from Receive did not "
+                "return within 2 s: FAILED\n");
+    std::printf("garim-camera-probe: exit 1\n");
+    ExitProcess(1);
+  }
+  pump_until(nullptr, 500);
+  const uint64_t after_stop = sink->stats().frames;
+  FILTER_STATE state = State_Running;
+  camera->GetState(0, &state);
+  sink->reset_stats();
+  if (!call("Run", camera->Run(0))) {
+    return Outcome::ComError;
+  }
+  const bool resumed = wait_frames(sink.Get(), 30);
+  camera->Stop();
+  const SinkStats stats = sink->stats();
+  out->Disconnect();
+  sink->input()->Disconnect();
+  // The thread stopped from inside Receive holds a reference to the filter
+  // until it has left the filter's code. With every reference of the probe
+  // released, DllCanUnloadNow turns S_OK only once that thread has dropped
+  // its own: polling it shows the old thread ending.
+  sink.Reset(); // first: it points at the camera
+  out.Reset();
+  camera.Reset();
+  HRESULT unload = S_FALSE;
+  int waited_ms = 0;
+  for (; waited_ms <= 5000; waited_ms += 50) {
+    unload = dll_can_unload_now();
+    if (unload == S_OK) {
+      break;
+    }
+    pump_until(nullptr, 50);
+  }
+  const bool ok = SUCCEEDED(stop) && after_stop == 1 &&
+                  state == State_Stopped && resumed && stats.repeated == 0 &&
+                  stats.jumped == 0 && unload == S_OK;
+  std::printf(
+      "pass stop-in-receive: Stop 0x%08lx returned, %llu frame, "
+      "state %d; after Run %llu frames, repeated %llu, jumped %llu; "
+      "everything released, DllCanUnloadNow 0x%08lx after %d ms: %s\n",
+      static_cast<unsigned long>(stop),
+      static_cast<unsigned long long>(after_stop), static_cast<int>(state),
+      static_cast<unsigned long long>(stats.frames),
+      static_cast<unsigned long long>(stats.repeated),
+      static_cast<unsigned long long>(stats.jumped),
+      static_cast<unsigned long>(unload), waited_ms, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+bool parse(int argc, wchar_t **argv, bool &list) {
+  for (int i = 1; i < argc; ++i) {
+    if (wcscmp(argv[i], L"--list") == 0) {
+      list = true;
+    } else if (wcscmp(argv[i], L"--frames") == 0 && i + 1 < argc) {
+      wchar_t *end = nullptr;
+      const unsigned long long n = wcstoull(argv[++i], &end, 10);
+      if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
+        return false;
+      }
+      g_frames = n;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t **argv) {
+  bool list = false;
+  if (!parse(argc, argv, list)) {
+    std::printf("usage: garim-camera-probe [--frames N] [--list]\n");
+    return 64;
+  }
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  CoInit com(COINIT_APARTMENTTHREADED);
+  if (!call("CoInitializeEx", com.result())) {
+    return 3;
+  }
+  std::printf("garim-camera-probe: %s process\n", architecture());
+  ComPtr<IMoniker> moniker;
+  const HRESULT found = find_camera(moniker);
+  if (FAILED(found)) {
+    return 3;
+  }
+  if (found == S_FALSE) {
+    std::printf("no \"Garim Camera\" device\n");
+    return 2;
+  }
+  if (list) {
+    return 0;
+  }
+  IMoniker *m = moniker.Get();
+  SinkOptions own_allocator;
+  own_allocator.refuse_allocator = true;
+  const Outcome outcomes[] = {
+      stream_pass("i420", m, {}, 0, false),
+      stream_pass("yuy2", m, {}, 1, false),
+      stream_pass("nv12", m, {}, 2, false),
+      restart_pass(m),
+      stream_pass("intelligent-connect", m, {}, -1, true),
+      stream_pass("own-allocator", m, own_allocator, -1, false),
+      pause_pass(m),
+      pause_stop_pass(m),
+      null_renderer_pass(m),
+      short_sample_pass(m),
+      receive_false_pass(m),
+      receive_fail_pass(m),
+      stop_in_receive_pass(m),
+      // Last: it checks that every object of the DLL has been released.
+      stop_waits_pass(m),
+  };
+  int code = 0;
+  for (const Outcome outcome : outcomes) {
+    if (outcome == Outcome::ComError) {
+      code = 3;
+    } else if (outcome == Outcome::Failed && code == 0) {
+      code = 1;
+    }
+  }
+  std::printf("garim-camera-probe: exit %d\n", code);
+  return code;
+}

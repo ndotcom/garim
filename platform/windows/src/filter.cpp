@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Written from Microsoft's DirectShow documentation (IBaseFilter, IPin,
+// IAMStreamConfig, IKsPropertySet, "Filter States", "Live Sources"), except
+// two functions adapted from libdshowcapture and marked where they stand:
+// Filter::Pin::Get (from OutputPin::Get) and Filter::Pin::QuerySupported
+// (from OutputPin::QuerySupported). Which behaviour follows which consumer
+// or producer is in platform/windows/README.md.
+//
+// The adapted functions come from libdshowcapture, source/output-filter.cpp
+// (https://github.com/obsproject/libdshowcapture, commit
+// 8878638324393815512f802640b0d5ce940161f1), whose header reads:
+//
+//   Copyright (C) 2023 Lain Bailey <lain@obsproject.com>
+//
+//   This library is free software; you can redistribute it and/or
+//   modify it under the terms of the GNU Lesser General Public
+//   License as published by the Free Software Foundation; either
+//   version 2.1 of the License, or (at your option) any later version.
+//
+//   This library is distributed in the hope that it will be useful,
+//   but WITHOUT ANY WARRANTY; without even the implied warranty of
+//   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+//   Lesser General Public License for more details.
+//
+//   You should have received a copy of the GNU Lesser General Public
+//   License along with this library; if not, write to the Free Software
+//   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301
+//   USA
+//
+// That is LGPL-2.1-or-later; the full licence text is the COPYING file of
+// that repository at that commit (also at
+// https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). The adapted
+// functions are listed in THIRD_PARTY.md.
+
+#include "filter.h"
+
+#include "enums.h"
+#include "identity.h"
+#include "test_picture.h"
+
+#include <ks.h>
+#include <ksmedia.h>
+#include <uuids.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <new>
+
+namespace garim {
+
+namespace {
+
+// Set on a streaming thread that Stop was called on (from inside Receive):
+// that thread holds a reference to the filter, dropped as it leaves.
+thread_local bool t_release_filter_on_exit = false;
+
+// Any address inside this module, to find the module's handle.
+const char kModuleAnchor = 0;
+
+int64_t qpc_now() noexcept {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+
+// The other pin's requirements where it states them, at least three buffers
+// (one held downstream, one being drawn, one spare), and its allocator or
+// else a CLSID_MemoryAllocator of our own, as CBaseOutputPin::DecideAllocator
+// and libdshowcapture do.
+HRESULT negotiate_allocator(IPin *receive, long size,
+                            ComPtr<IMemInputPin> &input,
+                            ComPtr<IMemAllocator> &allocator) noexcept {
+  if (FAILED(receive->QueryInterface(IID_PPV_ARGS(&input)))) {
+    return VFW_E_NO_TRANSPORT;
+  }
+  ALLOCATOR_PROPERTIES request{};
+  if (FAILED(input->GetAllocatorRequirements(&request))) {
+    request = {}; // E_NOTIMPL is common (WebRTC's sink)
+  }
+  ALLOCATOR_PROPERTIES wanted{};
+  wanted.cBuffers = std::max<long>(request.cBuffers, 3);
+  wanted.cbBuffer = size;
+  wanted.cbAlign = std::max<long>(request.cbAlign, 1);
+  wanted.cbPrefix = request.cbPrefix;
+  if (FAILED(input->GetAllocator(&allocator))) {
+    const HRESULT hr =
+        CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&allocator));
+    if (FAILED(hr)) {
+      return hr;
+    }
+  }
+  ALLOCATOR_PROPERTIES actual{};
+  HRESULT hr = allocator->SetProperties(&wanted, &actual);
+  if (SUCCEEDED(hr) && actual.cbBuffer < size) {
+    hr = VFW_E_NO_TRANSPORT;
+  }
+  if (SUCCEEDED(hr)) {
+    hr = input->NotifyAllocator(allocator.Get(), FALSE);
+  }
+  return hr;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Filter: lifetime and identity
+
+Filter *Filter::create() noexcept {
+  Filter *filter = new (std::nothrow) Filter();
+  if (filter != nullptr && (!filter->stop_event_ || !filter->run_event_)) {
+    filter->Release();
+    return nullptr;
+  }
+  return filter;
+}
+
+Filter::Filter() noexcept
+    : stop_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      run_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+Filter::~Filter() { stop_streaming(); }
+
+STDMETHODIMP Filter::QueryInterface(REFIID iid, void **out) noexcept {
+  if (out == nullptr) {
+    return E_POINTER;
+  }
+  if (iid == IID_IUnknown || iid == IID_IPersist || iid == IID_IMediaFilter ||
+      iid == IID_IBaseFilter) {
+    *out = static_cast<IBaseFilter *>(this);
+  } else if (iid == IID_IAMFilterMiscFlags) {
+    *out = static_cast<IAMFilterMiscFlags *>(this);
+  } else {
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  AddRef();
+  return S_OK;
+}
+
+STDMETHODIMP_(ULONG) Filter::AddRef() noexcept { return ++refs_; }
+
+STDMETHODIMP_(ULONG) Filter::Release() noexcept {
+  const ULONG left = --refs_;
+  if (left == 0) {
+    // The destructor joins the current run's streaming thread, so it must
+    // never run on that thread. It may run on an older streaming thread
+    // that a Stop called from inside Receive left unjoined (thread_main's
+    // last Release): that Stop cleared thread_ and thread_id_, so there is
+    // nothing to join and the assertion holds.
+    assert(GetCurrentThreadId() != thread_id_.load());
+    delete this;
+  }
+  return left;
+}
+
+STDMETHODIMP Filter::GetClassID(CLSID *clsid) noexcept {
+  if (clsid == nullptr) {
+    return E_POINTER;
+  }
+  *clsid = kCameraClsid;
+  return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Filter: states
+
+STDMETHODIMP Filter::Stop() noexcept {
+  if (stop_streaming()) {
+    // Stopped from the streaming thread, which nobody joins: it keeps the
+    // filter alive until it has left the filter's code (thread_main).
+    AddRef();
+    t_release_filter_on_exit = true;
+  }
+  return S_OK;
+}
+
+// Under the lock: Stopped -> Paused commits the allocator; Running -> Paused
+// only clears the run event, and the thread parks before its next GetBuffer.
+HRESULT Filter::pause_locked() noexcept {
+  if (state_ == State_Stopped && allocator_) {
+    const HRESULT hr = allocator_->Commit();
+    if (FAILED(hr)) {
+      debug_log(L"commit failed: 0x%08lx", static_cast<unsigned long>(hr));
+      return hr;
+    }
+  }
+  ResetEvent(run_event_.get());
+  state_ = State_Paused;
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pause() noexcept {
+  ExclusiveLock lock(lock_);
+  return pause_locked();
+}
+
+STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
+  ExclusiveLock lock(lock_);
+  if (state_ == State_Stopped) {
+    const HRESULT hr = pause_locked();
+    if (FAILED(hr)) {
+      return hr;
+    }
+  }
+  start_time_ = start;
+  state_ = State_Running;
+  SetEvent(run_event_.get());
+  // A stream that ended by itself (a failed draw or Receive) left its thread
+  // handle behind; that thread has exited, so it is closed and a new one
+  // started.
+  if (thread_ && WaitForSingleObject(thread_.get(), 0) == WAIT_OBJECT_0) {
+    thread_.reset();
+    thread_id_ = 0;
+  }
+  if (peer_ && !thread_) {
+    ResetEvent(stop_event_.get());
+    DWORD id = 0;
+    thread_.reset(CreateThread(nullptr, 0, thread_main, this, 0, &id));
+    thread_id_ = id;
+    if (!thread_) {
+      const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+      debug_log(L"no streaming thread: 0x%08lx",
+                static_cast<unsigned long>(hr));
+      ResetEvent(run_event_.get());
+      state_ = State_Paused;
+      return hr;
+    }
+  }
+  return S_OK;
+}
+
+// Microsoft's order for a source stopping (CSourceStream::Inactive): state
+// first, then wake the thread, decommit so a blocked GetBuffer returns, and
+// join. The graph has stopped the downstream filters already, so a Receive
+// in progress returns; no Receive starts after this returns.
+// Called on the streaming thread itself (a sink that stops the filter from
+// inside Receive), it cannot join: it returns at once, and the thread ends
+// after that Receive returns, since its run is no longer the current one.
+bool Filter::stop_streaming() noexcept {
+  UniqueHandle thread;
+  ComPtr<IMemAllocator> allocator;
+  bool on_streaming_thread = false;
+  {
+    ExclusiveLock lock(lock_);
+    state_ = State_Stopped;
+    ++generation_;
+    ResetEvent(run_event_.get());
+    thread.reset(thread_.release());
+    on_streaming_thread = thread && thread_id_ == GetCurrentThreadId();
+    thread_id_ = 0;
+    allocator = allocator_;
+  }
+  SetEvent(stop_event_.get());
+  if (allocator) {
+    allocator->Decommit();
+  }
+  if (thread && !on_streaming_thread) {
+    WaitForSingleObject(thread.get(), INFINITE);
+  }
+  return on_streaming_thread;
+}
+
+STDMETHODIMP Filter::GetState(DWORD, FILTER_STATE *state) noexcept {
+  if (state == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(lock_);
+  *state = state_;
+  // A live source cannot cue data while paused.
+  return state_ == State_Paused ? VFW_S_CANT_CUE : S_OK;
+}
+
+STDMETHODIMP Filter::SetSyncSource(IReferenceClock *clock) noexcept {
+  ExclusiveLock lock(lock_);
+  clock_ = clock;
+  return S_OK;
+}
+
+STDMETHODIMP Filter::GetSyncSource(IReferenceClock **clock) noexcept {
+  if (clock == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(lock_);
+  *clock = clock_.Get();
+  if (*clock != nullptr) {
+    (*clock)->AddRef();
+  }
+  return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Filter: IBaseFilter and IAMFilterMiscFlags
+
+STDMETHODIMP Filter::EnumPins(IEnumPins **pins) noexcept {
+  return new_pin_enumerator(static_cast<IBaseFilter *>(this), &pin_, 0, pins);
+}
+
+STDMETHODIMP Filter::FindPin(LPCWSTR id, IPin **pin) noexcept {
+  if (pin == nullptr) {
+    return E_POINTER;
+  }
+  if (id == nullptr || wcscmp(id, kPinName) != 0) {
+    *pin = nullptr;
+    return VFW_E_NOT_FOUND;
+  }
+  *pin = &pin_;
+  pin_.AddRef();
+  return S_OK;
+}
+
+STDMETHODIMP Filter::QueryFilterInfo(FILTER_INFO *info) noexcept {
+  if (info == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(lock_);
+  wcscpy_s(info->achName, name_);
+  info->pGraph = graph_;
+  if (graph_ != nullptr) {
+    graph_->AddRef();
+  }
+  return S_OK;
+}
+
+STDMETHODIMP Filter::JoinFilterGraph(IFilterGraph *graph,
+                                     LPCWSTR name) noexcept {
+  ExclusiveLock lock(lock_);
+  graph_ = graph;
+  name_[0] = L'\0';
+  if (name != nullptr) {
+    wcsncpy_s(name_, name, _TRUNCATE);
+  }
+  return S_OK;
+}
+
+STDMETHODIMP Filter::QueryVendorInfo(LPWSTR *) noexcept { return E_NOTIMPL; }
+
+STDMETHODIMP_(ULONG) Filter::GetMiscFlags() noexcept {
+  return AM_FILTER_MISC_FLAGS_IS_SOURCE;
+}
+
+// ---------------------------------------------------------------------------
+// Filter: the streaming thread
+
+// The thread holds its own reference to the DLL and drops it with
+// FreeLibraryAndExitThread, its last instruction: a thread stopped from
+// itself is not joined and may outlive every object of the DLL, so no code
+// of the DLL may run after the module count could reach zero.
+DWORD WINAPI Filter::thread_main(void *self) noexcept {
+  HMODULE module = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                     reinterpret_cast<LPCWSTR>(&kModuleAnchor), &module);
+  {
+    // The thread joins the multithreaded apartment for its whole life, as
+    // the DirectShow base classes' streaming threads do (CAMThread::
+    // InitialThreadProc, wxutil.cpp), since it calls COM objects of the
+    // consumer (allocator, input pin, clock). The scope covers the Release
+    // below too: if it is the last one, the filter's destructor releases
+    // those objects on this thread, inside the apartment.
+    CoInit com(COINIT_MULTITHREADED);
+    auto *filter = static_cast<Filter *>(self);
+    filter->stream();
+    if (t_release_filter_on_exit) {
+      t_release_filter_on_exit = false;
+      filter->Release();
+    }
+  }
+  if (module != nullptr) {
+    FreeLibraryAndExitThread(module, 0);
+  }
+  return 0;
+}
+
+bool Filter::stop_requested() const noexcept {
+  return WaitForSingleObject(stop_event_.get(), 0) == WAIT_OBJECT_0;
+}
+
+// While paused, waits on {stop, run}; stop is listed first, so it wins when
+// both are set. A thread whose run was stopped (its generation is no longer
+// the current one) always gets Stop, even if a new Run has begun since:
+// after a Stop called on this thread itself, no one joins it, and it must
+// not keep streaming beside the next run's thread.
+Filter::Resume Filter::wait_while_paused(uint64_t generation) noexcept {
+  bool waited = false;
+  for (;;) {
+    FILTER_STATE state;
+    {
+      SharedLock lock(lock_);
+      state = generation == generation_ ? state_ : State_Stopped;
+    }
+    if (state == State_Running) {
+      return waited ? Resume::AfterPause : Resume::Running;
+    }
+    if (state == State_Stopped) {
+      return Resume::Stop;
+    }
+    const HANDLE events[] = {stop_event_.get(), run_event_.get()};
+    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) !=
+        WAIT_OBJECT_0 + 1) {
+      return Resume::Stop;
+    }
+    waited = true;
+  }
+}
+
+// Waits until `deadline` (QPC ticks) or Stop. False on Stop.
+bool Filter::wait_until(HANDLE timer, int64_t deadline,
+                        int64_t frequency) noexcept {
+  const int64_t due = deadline - qpc_now();
+  if (due <= 0) {
+    return !stop_requested();
+  }
+  LARGE_INTEGER relative; // negative: relative, in 100 ns units
+  relative.QuadPart = -std::max<int64_t>(due * 10000000 / frequency, 1);
+  if (!SetWaitableTimer(timer, &relative, 0, nullptr, nullptr, FALSE)) {
+    return false;
+  }
+  const HANDLE events[] = {stop_event_.get(), timer};
+  return WaitForMultipleObjects(2, events, FALSE, INFINITE) ==
+         WAIT_OBJECT_0 + 1;
+}
+
+// Stream time from the graph's clock, so a renderer schedules the sample
+// for now: never negative, and strictly increasing within one thread's run.
+// Without a clock the sample carries no time.
+void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
+  ComPtr<IReferenceClock> clock;
+  REFERENCE_TIME base = 0;
+  {
+    SharedLock lock(lock_);
+    clock = clock_;
+    base = start_time_;
+  }
+  REFERENCE_TIME now = 0;
+  if (!clock || FAILED(clock->GetTime(&now))) {
+    sample->SetTime(nullptr, nullptr);
+    return;
+  }
+  REFERENCE_TIME start = std::max<REFERENCE_TIME>(now - base, 0);
+  start = std::max(start, s.last_start + 1);
+  REFERENCE_TIME end = start + s.interval;
+  sample->SetTime(&start, &end);
+  s.last_start = start;
+}
+
+// S_OK when delivered or when the sink is flushing (S_FALSE from Receive:
+// keep delivering, as akvirtualcamera does, rather than stop for good as the
+// base classes do, which would freeze the picture). S_FALSE: no buffer this
+// tick, skip it. A failure ends the stream.
+HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
+  ComPtr<IMediaSample> sample;
+  HRESULT hr = s.allocator->GetBuffer(&sample, nullptr, nullptr, 0);
+  if (FAILED(hr)) {
+    return stop_requested() ? hr : S_FALSE;
+  }
+  BYTE *data = nullptr;
+  // A sample smaller than the picture ends the stream before anything is
+  // written: the buffer belongs to another component of the consumer.
+  if (FAILED(sample->GetPointer(&data)) || sample->GetSize() < s.size ||
+      !picture::draw(s.format, data, static_cast<size_t>(s.size), index)) {
+    return E_UNEXPECTED;
+  }
+  sample->SetActualDataLength(s.size);
+  sample->SetSyncPoint(TRUE);
+  sample->SetDiscontinuity(s.first ? TRUE : FALSE);
+  LONGLONG media_start = static_cast<LONGLONG>(index);
+  LONGLONG media_end = media_start + 1;
+  sample->SetMediaTime(&media_start, &media_end);
+  stamp(sample.Get(), s);
+  s.first = false;
+  hr = s.input->Receive(sample.Get());
+  return hr == S_FALSE ? S_OK : hr;
+}
+
+void Filter::stream() noexcept {
+  Stream s;
+  {
+    SharedLock lock(lock_);
+    s.generation = generation_;
+    s.format = format_;
+    s.interval = interval_;
+    s.input = input_;
+    s.allocator = allocator_;
+  }
+  s.size = static_cast<long>(info(s.format).image_size);
+  UniqueHandle timer(CreateWaitableTimerExW(
+      nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+      TIMER_ALL_ACCESS));
+  if (!timer) { // before Windows 10 1803
+    timer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
+  }
+  LARGE_INTEGER frequency;
+  QueryPerformanceFrequency(&frequency);
+  const int64_t period = s.interval * frequency.QuadPart / 10000000;
+  if (!timer || !s.input || !s.allocator || period <= 0) {
+    debug_log(L"stream not started");
+    return;
+  }
+  debug_log(L"stream start: format %d, interval %lld",
+            static_cast<int>(s.format), static_cast<long long>(s.interval));
+  uint64_t skipped = 0;
+  int64_t deadline = qpc_now();
+  for (;;) {
+    if (!wait_until(timer.get(), deadline, frequency.QuadPart)) {
+      break;
+    }
+    const Resume resume = wait_while_paused(s.generation);
+    if (resume == Resume::Stop) {
+      break;
+    }
+    const int64_t now = qpc_now();
+    if (resume == Resume::AfterPause) {
+      deadline = now;
+    } else if (now - deadline > period) {
+      // Late by more than an interval: the next deadline moves to now plus
+      // one interval, so there is no burst. The index still advances by the
+      // ticks missed, so a skip shows as a jump.
+      const int64_t missed = (now - deadline) / period;
+      skipped += static_cast<uint64_t>(missed);
+      next_index_ += static_cast<uint64_t>(missed);
+      deadline = now;
+    }
+    deadline += period;
+    const HRESULT hr = deliver(s, next_index_++);
+    if (hr == S_FALSE) {
+      ++skipped;
+    } else if (FAILED(hr)) {
+      debug_log(L"stream ends: 0x%08lx", static_cast<unsigned long>(hr));
+      break;
+    }
+  }
+  debug_log(L"stream stop: %llu ticks skipped",
+            static_cast<unsigned long long>(skipped));
+}
+
+// ---------------------------------------------------------------------------
+// Pin: identity and connection
+
+STDMETHODIMP Filter::Pin::QueryInterface(REFIID iid, void **out) noexcept {
+  if (out == nullptr) {
+    return E_POINTER;
+  }
+  if (iid == IID_IUnknown || iid == IID_IPin) {
+    *out = static_cast<IPin *>(this);
+  } else if (iid == IID_IAMStreamConfig) {
+    *out = static_cast<IAMStreamConfig *>(this);
+  } else if (iid == IID_IKsPropertySet) {
+    *out = static_cast<IKsPropertySet *>(this);
+  } else {
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  AddRef();
+  return S_OK;
+}
+
+STDMETHODIMP_(ULONG) Filter::Pin::AddRef() noexcept { return filter_.AddRef(); }
+
+STDMETHODIMP_(ULONG) Filter::Pin::Release() noexcept {
+  return filter_.Release();
+}
+
+HRESULT Filter::Pin::try_connect(IPin *receive, Requested requested,
+                                 bool &accepted) noexcept {
+  AM_MEDIA_TYPE type;
+  VIDEOINFOHEADER header;
+  fill_media_type(requested.format, requested.interval, type, header);
+  HRESULT hr = receive->ReceiveConnection(this, &type);
+  accepted = hr == S_OK;
+  if (!accepted) {
+    return FAILED(hr) ? hr : VFW_E_TYPE_NOT_ACCEPTED;
+  }
+  ComPtr<IMemInputPin> input;
+  ComPtr<IMemAllocator> allocator;
+  hr = negotiate_allocator(receive,
+                           static_cast<long>(info(requested.format).image_size),
+                           input, allocator);
+  if (FAILED(hr)) {
+    receive->Disconnect();
+    debug_log(L"allocator refused: 0x%08lx", static_cast<unsigned long>(hr));
+    return hr;
+  }
+  ExclusiveLock lock(filter_.lock_);
+  filter_.peer_ = receive;
+  filter_.input_ = input;
+  filter_.allocator_ = allocator;
+  filter_.format_ = requested.format;
+  filter_.interval_ = requested.interval;
+  debug_log(L"connected: format %d, interval %lld",
+            static_cast<int>(requested.format),
+            static_cast<long long>(requested.interval));
+  return S_OK;
+}
+
+// A full type is taken as it is or refused. A partial type (a GUID_NULL
+// wildcard) or none: the current format first, then the table in order,
+// skipping entries a partial type does not admit.
+STDMETHODIMP Filter::Pin::Connect(IPin *receive,
+                                  const AM_MEDIA_TYPE *type) noexcept {
+  if (receive == nullptr) {
+    return E_POINTER;
+  }
+  Requested current{};
+  {
+    SharedLock lock(filter_.lock_);
+    if (filter_.state_ != State_Stopped) {
+      return VFW_E_NOT_STOPPED;
+    }
+    if (filter_.peer_) {
+      return VFW_E_ALREADY_CONNECTED;
+    }
+    current = {filter_.format_, filter_.interval_};
+  }
+  bool accepted = false;
+  if (type != nullptr && type->majortype != GUID_NULL &&
+      type->subtype != GUID_NULL && type->formattype != GUID_NULL) {
+    const std::optional<Requested> requested = validate_requested(*type);
+    if (!requested) {
+      return VFW_E_TYPE_NOT_ACCEPTED;
+    }
+    return try_connect(receive, *requested, accepted);
+  }
+  Requested candidates[1 + kFormats.size()];
+  size_t count = 0;
+  candidates[count++] = current;
+  for (const FormatInfo &entry : kFormats) {
+    if (entry.format != current.format) {
+      candidates[count++] = {entry.format, kDefaultInterval};
+    }
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (type != nullptr && !partial_type_admits(*type, candidates[i].format)) {
+      continue;
+    }
+    const HRESULT hr = try_connect(receive, candidates[i], accepted);
+    if (accepted) {
+      return hr;
+    }
+  }
+  return VFW_E_NO_ACCEPTABLE_TYPES;
+}
+
+// Input pins only.
+STDMETHODIMP Filter::Pin::ReceiveConnection(IPin *,
+                                            const AM_MEDIA_TYPE *) noexcept {
+  return E_UNEXPECTED;
+}
+
+STDMETHODIMP Filter::Pin::Disconnect() noexcept {
+  ComPtr<IPin> peer;
+  ComPtr<IMemInputPin> input;
+  ComPtr<IMemAllocator> allocator;
+  ExclusiveLock lock(filter_.lock_);
+  if (filter_.state_ != State_Stopped) {
+    return VFW_E_NOT_STOPPED;
+  }
+  if (!filter_.peer_) {
+    return S_FALSE;
+  }
+  // Swapped out and released after the lock, never under it.
+  peer.Swap(filter_.peer_);
+  input.Swap(filter_.input_);
+  allocator.Swap(filter_.allocator_);
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::ConnectedTo(IPin **pin) noexcept {
+  if (pin == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(filter_.lock_);
+  *pin = filter_.peer_.Get();
+  if (*pin == nullptr) {
+    return VFW_E_NOT_CONNECTED;
+  }
+  (*pin)->AddRef();
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::ConnectionMediaType(AM_MEDIA_TYPE *type) noexcept {
+  if (type == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(filter_.lock_);
+  if (!filter_.peer_) {
+    return VFW_E_NOT_CONNECTED;
+  }
+  return copy_media_type(filter_.format_, filter_.interval_, *type);
+}
+
+STDMETHODIMP Filter::Pin::QueryPinInfo(PIN_INFO *info) noexcept {
+  if (info == nullptr) {
+    return E_POINTER;
+  }
+  info->pFilter = static_cast<IBaseFilter *>(&filter_);
+  info->pFilter->AddRef();
+  info->dir = PINDIR_OUTPUT;
+  wcscpy_s(info->achName, kPinName);
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::QueryDirection(PIN_DIRECTION *direction) noexcept {
+  if (direction == nullptr) {
+    return E_POINTER;
+  }
+  *direction = PINDIR_OUTPUT;
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::QueryId(LPWSTR *id) noexcept {
+  if (id == nullptr) {
+    return E_POINTER;
+  }
+  *id = static_cast<LPWSTR>(CoTaskMemAlloc(sizeof(kPinName)));
+  if (*id == nullptr) {
+    return E_OUTOFMEMORY;
+  }
+  std::memcpy(*id, kPinName, sizeof(kPinName));
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::QueryAccept(const AM_MEDIA_TYPE *type) noexcept {
+  if (type == nullptr) {
+    return E_POINTER;
+  }
+  return validate_requested(*type) ? S_OK : S_FALSE;
+}
+
+STDMETHODIMP Filter::Pin::EnumMediaTypes(IEnumMediaTypes **types) noexcept {
+  return new_media_type_enumerator(static_cast<IBaseFilter *>(&filter_), 0,
+                                   types);
+}
+
+STDMETHODIMP Filter::Pin::QueryInternalConnections(IPin **, ULONG *) noexcept {
+  return E_NOTIMPL;
+}
+
+STDMETHODIMP Filter::Pin::EndOfStream() noexcept { return E_UNEXPECTED; }
+STDMETHODIMP Filter::Pin::BeginFlush() noexcept { return E_UNEXPECTED; }
+STDMETHODIMP Filter::Pin::EndFlush() noexcept { return E_UNEXPECTED; }
+STDMETHODIMP Filter::Pin::NewSegment(REFERENCE_TIME, REFERENCE_TIME,
+                                     double) noexcept {
+  return E_UNEXPECTED;
+}
+
+// ---------------------------------------------------------------------------
+// Pin: IAMStreamConfig
+
+// Microsoft's remarks say a connected pin reconnects with the new format.
+// This one refuses instead (VFW_E_ALREADY_CONNECTED) unless the type equals
+// the current one: neither consumer read calls SetFormat on a connected pin
+// (Chromium calls it before ConnectDirect), and WebRTC's sink answers
+// QueryAccept with S_FALSE even for types it supports.
+STDMETHODIMP Filter::Pin::SetFormat(AM_MEDIA_TYPE *type) noexcept {
+  if (type == nullptr) {
+    return E_POINTER;
+  }
+  ExclusiveLock lock(filter_.lock_);
+  if (filter_.state_ != State_Stopped) {
+    return VFW_E_NOT_STOPPED;
+  }
+  const std::optional<Requested> requested = validate_requested(*type);
+  if (!requested) {
+    debug_log(L"format refused");
+    return VFW_E_INVALIDMEDIATYPE;
+  }
+  if (filter_.peer_) {
+    return requested->format == filter_.format_ &&
+                   requested->interval == filter_.interval_
+               ? S_OK
+               : VFW_E_ALREADY_CONNECTED;
+  }
+  filter_.format_ = requested->format;
+  filter_.interval_ = requested->interval;
+  debug_log(L"format set: %d, interval %lld",
+            static_cast<int>(requested->format),
+            static_cast<long long>(requested->interval));
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::GetFormat(AM_MEDIA_TYPE **type) noexcept {
+  if (type == nullptr) {
+    return E_POINTER;
+  }
+  SharedLock lock(filter_.lock_);
+  *type = new_media_type(filter_.format_, filter_.interval_);
+  return *type == nullptr ? E_OUTOFMEMORY : S_OK;
+}
+
+STDMETHODIMP Filter::Pin::GetNumberOfCapabilities(int *count,
+                                                  int *size) noexcept {
+  if (count == nullptr || size == nullptr) {
+    return E_POINTER;
+  }
+  *count = static_cast<int>(kFormats.size());
+  *size = sizeof(VIDEO_STREAM_CONFIG_CAPS);
+  return S_OK;
+}
+
+STDMETHODIMP Filter::Pin::GetStreamCaps(int index, AM_MEDIA_TYPE **type,
+                                        BYTE *caps) noexcept {
+  if (type == nullptr || caps == nullptr) {
+    return E_POINTER;
+  }
+  *type = nullptr;
+  if (index < 0) {
+    return E_INVALIDARG;
+  }
+  if (static_cast<size_t>(index) >= kFormats.size()) {
+    return S_FALSE;
+  }
+  const Format format = kFormats[static_cast<size_t>(index)].format;
+  *type = new_media_type(format, kDefaultInterval);
+  if (*type == nullptr) {
+    return E_OUTOFMEMORY;
+  }
+  VIDEO_STREAM_CONFIG_CAPS filled;
+  fill_stream_caps(format, filled);
+  std::memcpy(caps, &filled, sizeof(filled));
+  return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Pin: IKsPropertySet, the pin category Chromium and WebRTC look for
+
+STDMETHODIMP Filter::Pin::Set(REFGUID, DWORD, void *, DWORD, void *,
+                              DWORD) noexcept {
+  return E_PROP_SET_UNSUPPORTED;
+}
+
+// Adapted from libdshowcapture's OutputPin::Get, Copyright (C) 2023 Lain
+// Bailey, LGPL-2.1-or-later: see the notice at the top of this file. Both
+// consumers need *returned == 16.
+STDMETHODIMP Filter::Pin::Get(REFGUID set, DWORD id, void *, DWORD, void *data,
+                              DWORD data_size, DWORD *returned) noexcept {
+  if (set != AMPROPSETID_Pin) {
+    return E_PROP_SET_UNSUPPORTED;
+  }
+  if (id != AMPROPERTY_PIN_CATEGORY) {
+    return E_PROP_ID_UNSUPPORTED;
+  }
+  if (data == nullptr && returned == nullptr) {
+    return E_POINTER;
+  }
+  if (returned != nullptr) {
+    *returned = sizeof(GUID);
+  }
+  if (data == nullptr) {
+    return S_OK;
+  }
+  if (data_size < sizeof(GUID)) {
+    return E_UNEXPECTED;
+  }
+  *static_cast<GUID *>(data) = PIN_CATEGORY_CAPTURE;
+  return S_OK;
+}
+
+// Adapted from libdshowcapture's OutputPin::QuerySupported, Copyright (C)
+// 2023 Lain Bailey, LGPL-2.1-or-later: see the notice at the top of this
+// file.
+STDMETHODIMP Filter::Pin::QuerySupported(REFGUID set, DWORD id,
+                                         DWORD *support) noexcept {
+  if (set != AMPROPSETID_Pin) {
+    return E_PROP_SET_UNSUPPORTED;
+  }
+  if (id != AMPROPERTY_PIN_CATEGORY) {
+    return E_PROP_ID_UNSUPPORTED;
+  }
+  if (support != nullptr) {
+    *support = KSPROPERTY_SUPPORT_GET;
+  }
+  return S_OK;
+}
+
+} // namespace garim
