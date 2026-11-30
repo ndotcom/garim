@@ -34,8 +34,7 @@ where it decodes, `zune-jpeg` elsewhere; (B) `zune-jpeg` everywhere;
 
 ## Decision Outcome
 
-Chosen: 1 and A. The trait and what a backend must meet are ADR-0013's;
-macOS is built first and fixes the trait.
+Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
 
 - **Windows.** A module of `garim-capture` on Microsoft's `windows` crate
   (MIT OR Apache-2.0): a Media Foundation source reader. It takes an
