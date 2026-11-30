@@ -18,6 +18,14 @@
 #![deny(unsafe_code)]
 
 mod capture;
+#[cfg_attr(
+    not(any(test, target_os = "macos")),
+    expect(
+        dead_code,
+        reason = "only the macOS backend calls it until step D of A6 task 3 adds Windows"
+    )
+)]
+mod choose;
 mod convert;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;

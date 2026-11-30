@@ -1209,6 +1209,33 @@ Added to later tasks by the work so far:
   questions (who draws the mask artwork, the six emoji, phase 1's
   minimum set of styles; the PNG decoder goes with A4's design).
   Standing as provisional: issues #49, #10, #51; the per-stage budgets.
+- **A6 task 3, step A of four: the shared format choice** (2026-12-01).
+  The Windows capture backend (ADR-0016) is built in four steps, each
+  its own pull request: A the choice, B the Media Foundation gate with
+  delay-loading and CI, C samples and the callback on samples built in
+  memory, D the owner thread with open and close. Step A:
+  `choose_format` moved from the macOS backend to
+  `crates/garim-capture/src/choose.rs` unchanged (the same 99 macOS
+  tests before and after), with the ranking as a parameter; and
+  `choose/media_foundation.rs`, the pure choice among a camera's native
+  media types (NV12, YUY2, Motion-JPEG), not yet called. It groups
+  types by subtype and size and sorts them, so the answer does not
+  depend on the order a camera lists them in (first written without
+  the grouping: 29.97 or 15 fps was opened for a request of 30
+  depending on listing order). Tested on the Mac and in the Windows
+  guest (44 tests there, through `scratchpad/winguest/run.sh`, which is
+  how workers run Windows tests). The order of preference is the
+  merged macOS one and the docs now say it: a rate containing the
+  request first, then exact size before cropped, then the lower
+  maximum, then the pixel format. Open, issue #59, to decide with
+  precedent before step D and for the maintainer to confirm since it
+  changes macOS too: when no rate contains the request the highest is
+  opened (24 and 120 offered, 30 asked: 120), where the plan said the
+  nearest. For step D, not settled yet: a guard against a second open
+  while a detached owner thread still closes; the bound on open; a
+  cited precedent for holding the reader's lock across the next read
+  request. Part 2, with the maintainer, blocks any Windows release: a
+  real camera, the drop, unplug, sleep and wake.
 - **P2.2a, the real detector in the frame loop** (2026-12-01).
   `garim-app::pipeline::yunet`: `YunetDetector` implements the loop's
   `Detect`, and `yunet_factory` loads ONNX Runtime and the model for
