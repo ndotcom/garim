@@ -379,7 +379,8 @@ Decisions:
   `privacy-reviewer.md`, `CLAUDE.md`, `rust.md`, `engineering.md`,
   `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. The fuzz
   crate runs on the stable toolchain (ADR-0014), so no rule changes for it;
-  its one `deny.toml` exception goes in with A5's first fuzz target.
+  its one `deny.toml` exception goes in with the first fuzz target, which
+  waits for the codecs of B2 and B3 (decided 2026-11-30, section 9).
 
 Later: the reference laptop, for 4C and the two untested rows of phase 3.
 
@@ -709,17 +710,11 @@ Found on the way, to be used by later tasks:
 
 Waiting for the maintainer:
 
-1. **Capture on macOS**: nokhwa cannot open the USB webcam at a useful
-   size (spike S3). ADR-0008 calls for a new ADR moving macOS to capture
-   code of our own; the maintainer decides whether to go that way.
-   **Spike S3's rest**: someone at the Mac to unplug the webcam and to
+1. **Spike S3's rest**: someone at the Mac to unplug the webcam and to
    sleep and wake it, in the one session planned in
    `research_notes/…/exceptional_situations_session.md`, after A6's macOS
-   backend exists.
-   **Capture on Windows and Linux**: nokhwa dies at drop on Windows, and
-   on both systems it keeps the device until the camera is dropped, not
-   until the stop ADR-0008 words its criterion with; an ADR on capture
-   code of our own for both follows the Windows result.
+   backend exists. (Capture itself is settled: Garim's own code on macOS,
+   ADR-0013, and on Windows and Linux, ADR-0016, both accepted.)
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
@@ -751,6 +746,8 @@ Added to later tasks by the work so far:
   changes; the preview is derived from the output frame.
 - **Phase 5**: the release workflow runs the model licence checker; a
   Linux package that bundles GTK carries its licence texts.
+- **The next change under `platform/macos`**: `README.md` cites ADR-0009
+  for "macOS 13 or later", but ADR-0013 is the ADR that states it.
 - **The shared types are frozen** (2026-11-30, after ADR-0017). From here
   a type in `garim-core`'s public surface changes only through a serial
   task. What the freeze settled: one working format after capture (BGRA,
@@ -839,3 +836,58 @@ Added to later tasks by the work so far:
     ARM64", "Firefox opened and closed twenty times" and "Zoom ARM64 and
     x64" wait for the maintainer. CI's two new jobs first run with the
     pull request.
+
+- **The maintainer's decisions for phase 1** (2026-11-30; items 1 to 12
+  "as recommended" in the designs of A1a, A2, A5 and A6, item 13 the same
+  day):
+  1. A face lost among several, past the grace period: while another face
+     is detected or held, its remembered region stays covered (ADR-0004).
+  2. The allocation-counting harness uses a test-only
+     `unsafe impl GlobalAlloc` (`rust.md`).
+  3. What `ort` and ONNX Runtime allocate inside a run is excepted from
+     the hot-path rule; four Rust allocations per run (ADR-0007).
+  4. The capture trait hands out a `PooledFrame` (ADR-0013).
+  5. The minimum macOS version is 13.0 (ADR-0013).
+  6. Time comes in on the frame's stamp; no clock type (`testing.md`).
+  7. Faces smaller than about 48 px at 720p (about 3.6 m from the camera)
+     are not reliably covered. Provisional rule: score >= 0.3 and box
+     height >= 32/720 of the frame height; issue #38 tracks it.
+  8. `MAX_FACES` = 32; beyond it the neutral frame.
+  9. A one-slot newest-wins mailbox is a bounded channel (`rust.md`).
+  10. A run that never returns keeps the designed handling (the thread is
+      abandoned and the neutral frame goes out; after a second loss the
+      app needs a restart); a child process would need its own ADR.
+  11. The first fuzz target and `fuzz/` wait for the codecs of B2 and B3
+      (ADR-0014).
+  12. `block2` and `dispatch2` are direct dependencies of `garim-vcam`'s
+      macOS transport (ADR-0011).
+  13. A new face that finds no free record gets the neutral frame; no
+      record is dropped (ADR-0004).
+- **A6, task 1: the capture trait, the pool and conversion** (2026-11-30).
+  `garim-capture` has the `Capture` trait, a pool of `consumers + 2` BGRA
+  slots written only while nobody else holds them, a one-slot newest-wins
+  mailbox per consumer, and the one conversion of NV12, UYVY, YUY2 and
+  BGRA pictures into the working format, cropped to fill and centred
+  (`yuv` 0.8.21, ADR-0016, required as an ordinary version, not an exact
+  pin). Every error and timeout ends in a `StageError` and the neutral
+  frame; a `Debug` of a picture prints lengths, never pixels. Found in
+  review and fixed: `yuv` skips a row pair that is short of a whole
+  chunk without an error, so a cropped or minimally long NV12 picture
+  left its last two rows unwritten and an earlier frame's pixels went out
+  under the new stamp; every output row is now tested for every layout.
+  An allocation test with a counting allocator local to that test file
+  shows no allocation per frame after open. Medians on an Apple M1 under
+  load, 1280x720: NV12 about 0.25 ms, UYVY and YUY2 0.33 to 0.62 ms, far
+  under the 11.1 ms budget; `BUDGETS.md` takes its rows with A1c. Left
+  for task 2: the macOS backend, the removal of nokhwa and of the
+  `expect(dead_code)` marks on the publisher, `NoBackend` only where no
+  backend exists.
+- **Lane B2's spike, part 1, the rows added later** (2026-11-30, after the
+  maintainer allowed installing Chrome and Firefox in the guest). Firefox
+  160 (ARM64, headless) lists "Garim Camera", opens it at 1280x720 and 30
+  frames per second and reads the moving picture; opened, read and closed
+  twenty times: twenty passes, no process left, no crash file. Chrome
+  x64 is not installed: `winget` reported success twice (the enterprise
+  MSI) and left only the updater, cause not found; an x64 consumer
+  reading the Arm64X DLL is covered by the x64 test program. Zoom still
+  waits for someone logged on at the guest's desktop.

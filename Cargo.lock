@@ -1732,10 +1732,14 @@ dependencies = [
 name = "garim-capture"
 version = "0.0.0"
 dependencies = [
+ "criterion",
+ "garim-capture",
  "garim-core",
  "nokhwa",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
+ "yuv",
 ]
 
 [[package]]
@@ -5303,6 +5307,15 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "yuv"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2145858fb536669bf8eef4ddfdd3dee3504239af508c4468705c4dc4d518112"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "zbus"

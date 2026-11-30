@@ -10,13 +10,12 @@ informed: [contributors]
 
 ## Context and Problem Statement
 
-ADR-0008 chose `nokhwa` behind a `garim-capture` trait on condition that
-spike S3 showed it working, and said a system where nokhwa causes a
-failure "moves to option 3 by a new ADR". S3 measured that on macOS nokhwa
-0.10.11 panics when a common USB webcam is asked for 1280x720 at 30 fps or
-for its highest frame rate, and opened it only at 160x90; its code pairs a
-format with another format's frame-rate range. This is that ADR, for
-macOS only.
+ADR-0008 chose `nokhwa` behind a `garim-capture` trait if spike S3 showed
+it working; a system where nokhwa causes a failure "moves to option 3 by a
+new ADR". On macOS S3 measured nokhwa 0.10.11 panicking when a common USB
+webcam is asked for 1280x720 at 30 fps or for its highest frame rate, and
+opening it only at 160x90; its code pairs a format with another format's
+frame-rate range. This is that ADR, for macOS only.
 
 ## Decision Drivers
 
@@ -40,30 +39,31 @@ output size). OBS and Cap both write their own AVFoundation capture
 (`obsproject/obs-studio` `plugins/mac-avcapture`; `CapSoftware/Cap`
 `crates/camera-avfoundation`).
 
-- **Where it lives.** A module of `garim-capture` compiled only on macOS.
-  Accepting this ADR therefore amends the rules that kept platform code
-  out of that crate: `engineering.md` and `CLAUDE.md` (`cfg(target_os)`
-  is allowed in `garim-vcam` and in `garim-capture`'s backends), `rust.md`
-  (`unsafe` FFI glue is allowed there too), ADR-0008 and the crate's own
-  invariant line; the hot-path exception for the backend's allocation
-  (ADR-0008, `CLAUDE.md`, `rust.md`) no longer applies on macOS.
-- **The trait** hands out a borrowed view of the newest frame: planes,
-  strides, size and the pixel format, valid for the call. The backend keeps
-  the retained system buffer and its lock to itself; no platform type and
-  no `unsafe` appears after the trait. Conversion runs on the capture
-  thread, inside the call, into a buffer from a fixed pool reused across
-  frames: the only copy, no allocation per frame, its cost in `BUDGETS.md`.
-  That buffer crosses to the inference thread; the camera's own buffer
+- **Where it lives.** A module of `garim-capture` compiled only on macOS,
+  for macOS 13.0 and later (amended 2026-11-30; the deployment target in
+  `platform/macos/scripts/build.sh`). Accepting this ADR amends the rules
+  that kept platform code out of that crate: `engineering.md` and
+  `CLAUDE.md` (`cfg(target_os)` in `garim-vcam` and `garim-capture`'s
+  backends), `rust.md` (`unsafe` FFI glue there too), ADR-0008 and the
+  crate's invariant line; the hot-path exception for the backend's
+  allocation (ADR-0008, `CLAUDE.md`, `rust.md`) no longer applies on macOS.
+- **The trait** hands out a handle to a pooled frame, `PooledFrame` (amended
+  2026-11-30): while it is held its bytes and stamp do not change and its
+  pool slot is not reused; only dropping it releases the slot. It holds no
+  camera buffer; the backend keeps the retained system buffer and its lock
+  to itself, and no platform type or `unsafe` appears after the trait.
+  Conversion runs on the capture thread into a slot of a fixed pool reused
+  across frames: the only copy, no allocation per frame, its cost in
+  `BUDGETS.md`. The slot crosses to the consumers; the camera's own buffer
   never leaves the capture thread or reaches the driver.
 - **The backend must**: choose size, pixel format and frame rate from one
-  device format; catch the Objective-C exception around configuration and
-  return an error; list formats without configuring the device; report the
-  native four-character code as it is; keep one slot, newest wins, with no
-  copy before conversion; return an error when no frame arrives within the
+  device format; turn the Objective-C exception around configuration into
+  an error; list formats without configuring the device; report the native
+  four-character code as it is; keep one slot, newest wins, with no copy
+  before conversion; return an error when no frame arrives within the
   trait's timeout; release the device so a second process sees it free
   within a second; never unwrap on drop; never block forever on the
-  permission request, and report "no permission yet" as an error, which is
-  the neutral frame.
+  permission request; "no permission yet" is an error: the neutral frame.
 - **Left to A6's design, with precedent**: which native pixel formats are
   accepted and the error for a device offering none; the timeout values;
   how long the slot may hold a buffer before the capture pool starves.
@@ -113,9 +113,8 @@ wake; `cargo deny check`.
 
 ## More Information
 
-- S3: `docs/roadmap.md` section 9 and pull request #25. The crates, with
-  versions, licences and source lines:
-  `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
-- Not verified: nokhwa's Windows and Linux backends (S3's guests); that
-  the webcam delivers 30 fps at 1280x720 through AVFoundation. Amends
-  ADR-0008 for macOS; relates to ADR-0007 and ADR-0011.
+- S3: `docs/roadmap.md` section 9 and pull request #25. Not verified:
+  nokhwa's Windows and Linux backends (S3's guests); that the webcam
+  delivers 30 fps at 1280x720 through AVFoundation. Amends ADR-0008 for
+  macOS; relates to ADR-0007 and ADR-0011. Crates, versions, licences and
+  source lines: `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
