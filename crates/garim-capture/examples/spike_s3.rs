@@ -34,8 +34,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use garim_capture::{
-    Capture, CaptureRequest, DeviceId, FrameReceiver, SystemCapture, camera_diagnostics,
-    serve_main_thread_until,
+    Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture,
+    camera_diagnostics, serve_main_thread_until,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, FrameSize, Recovery, StageError};
 
@@ -287,19 +287,29 @@ fn highest_rate(id: &DeviceId, size: FrameSize) -> Result<NonZeroU32, Failure> {
         .ok_or_else(|| Failure::Device(format!("no format of {}x{}", size.width(), size.height())))
 }
 
-type Camera = <SystemCapture as Capture>::Camera;
-type Opened = (Camera, Vec<FrameReceiver>);
+/// A camera system and how to read its cameras' diagnostics. Everything
+/// that holds an open camera is generic over it: where the system has no
+/// backend its camera type is uninhabited (`Infallible`), and lints such as
+/// `unreachable_code` judge generic code without that instantiation, so the
+/// same source compiles warning-free on every system.
+struct Tool<S: Capture> {
+    capture: S,
+    diagnostics: fn(&S::Camera) -> Option<Diagnostics>,
+}
+
+type Opened<C> = (C, Vec<FrameReceiver>);
 
 /// Opens, retrying every 250 ms for up to 30 s while the answer to the
 /// camera prompt is pending.
-fn open_camera(
+fn open_camera<S: Capture>(
     out: &mut impl Write,
+    tool: &Tool<S>,
     id: &DeviceId,
     request: CaptureRequest,
-) -> Result<Opened, Failure> {
+) -> Result<Opened<S::Camera>, Failure> {
     let began = Instant::now();
     loop {
-        match step(out, "open", || SystemCapture.open(id, request)) {
+        match step(out, "open", || tool.capture.open(id, request)) {
             Err(Failure::Capture { error, .. })
                 if error == StageError::capture(CaptureErrorKind::Permission) =>
             {
@@ -343,8 +353,9 @@ fn read_frames(receiver: &mut FrameReceiver) -> Result<(Vec<Duration>, usize), S
     Ok((arrivals, changes))
 }
 
-fn open(
+fn open<S: Capture>(
     out: &mut impl Write,
+    tool: &Tool<S>,
     exclude: Option<&str>,
     id: &str,
     size: FrameSize,
@@ -356,7 +367,7 @@ fn open(
         Rate::Max => highest_rate(&id, size)?,
     };
     writeln!(out, "case={}x{} fps={fps}", size.width(), size.height())?;
-    let (camera, mut receivers) = open_camera(out, &id, request(size, fps))?;
+    let (camera, mut receivers) = open_camera(out, tool, &id, request(size, fps))?;
     let receiver = &mut receivers[0];
     step(out, "first_frame", || {
         receiver.next_frame(FRAME_WAIT).map(drop)
@@ -368,16 +379,20 @@ fn open(
         writeln!(out, "interval_worst_us={}", worst.as_micros())?;
     }
     writeln!(out, "generation_changes={changes}")?;
-    print_diagnostics(out, &camera)?;
-    step(out, "close", || {
+    print_diagnostics(out, &camera, tool.diagnostics)?;
+    step(out, "close", move || {
         drop(camera);
         Ok(())
     })
 }
 
 /// What the backend saw, when the system's camera can tell.
-fn print_diagnostics(out: &mut impl Write, camera: &Camera) -> io::Result<()> {
-    let Some(seen) = camera_diagnostics(camera) else {
+fn print_diagnostics<C>(
+    out: &mut impl Write,
+    camera: &C,
+    diagnostics: fn(&C) -> Option<Diagnostics>,
+) -> io::Result<()> {
+    let Some(seen) = diagnostics(camera) else {
         return Ok(());
     };
     let fourcc = |code: [u8; 4]| String::from_utf8_lossy(&code).into_owned();
@@ -439,20 +454,21 @@ fn wait_for_device(out: &mut impl Write, id: &DeviceId) -> Result<(), Failure> {
 
 /// What `watch` holds: the open camera, its receiver, the last generation,
 /// and when the device came back (until the first frame after it).
-struct Watching {
-    opened: Option<Opened>,
+struct Watching<S: Capture> {
+    opened: Option<Opened<S::Camera>>,
     generation: Option<CaptureGeneration>,
     returned: Option<Instant>,
 }
 
-impl Watching {
+impl<S: Capture> Watching<S> {
     fn reopen(
         &mut self,
         out: &mut impl Write,
+        tool: &Tool<S>,
         id: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(), Failure> {
-        self.opened = Some(open_camera(out, id, request)?);
+        self.opened = Some(open_camera(out, tool, id, request)?);
         Ok(())
     }
 
@@ -461,6 +477,7 @@ impl Watching {
     fn tick(
         &mut self,
         out: &mut impl Write,
+        tool: &Tool<S>,
         id: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(), Failure> {
@@ -469,7 +486,7 @@ impl Watching {
             return Ok(());
         };
         match receivers[0].next_frame(POLL) {
-            Ok(frame) => self.frame_seen(out, frame.stamp().generation()),
+            Ok(frame) => self.frame_seen(out, tool, frame.stamp().generation()),
             Err(error) if error.stage == garim_core::Stage::Capture(CaptureErrorKind::Timeout) => {
                 Ok(())
             }
@@ -482,7 +499,7 @@ impl Watching {
                 }
                 wait_for_device(out, id)?;
                 self.returned = Some(Instant::now());
-                self.reopen(out, id, request)
+                self.reopen(out, tool, id, request)
             }
         }
     }
@@ -490,6 +507,7 @@ impl Watching {
     fn frame_seen(
         &mut self,
         out: &mut impl Write,
+        tool: &Tool<S>,
         generation: CaptureGeneration,
     ) -> Result<(), Failure> {
         if let Some(returned) = self.returned.take() {
@@ -503,23 +521,29 @@ impl Watching {
             self.generation = Some(generation);
             writeln!(out, "generation_change wall_ms={}", wall_ms())?;
             if let Some((camera, _)) = &self.opened {
-                print_diagnostics(out, camera)?;
+                print_diagnostics(out, camera, tool.diagnostics)?;
             }
         }
         Ok(())
     }
 }
 
-fn watch(out: &mut impl Write, id: &str, size: FrameSize, fps: NonZeroU32) -> Result<(), Failure> {
+fn watch<S: Capture>(
+    out: &mut impl Write,
+    tool: &Tool<S>,
+    id: &str,
+    size: FrameSize,
+    fps: NonZeroU32,
+) -> Result<(), Failure> {
     let id = checked_id(id, None)?;
     let request = request(size, fps);
     let commands = stdin_lines();
-    let mut watching = Watching {
+    let mut watching = Watching::<S> {
         opened: None,
         generation: None,
         returned: None,
     };
-    watching.reopen(out, &id, request)?;
+    watching.reopen(out, tool, &id, request)?;
     loop {
         match commands.try_recv().as_deref() {
             Ok("quit") => return Ok(()),
@@ -531,12 +555,12 @@ fn watch(out: &mut impl Write, id: &str, size: FrameSize, fps: NonZeroU32) -> Re
             }
             Ok("open") if watching.opened.is_none() => {
                 watching.returned = Some(Instant::now());
-                watching.reopen(out, &id, request)?;
+                watching.reopen(out, tool, &id, request)?;
             }
             Ok(other) => writeln!(out, "ignored_command={other}")?,
             Err(_) => {}
         }
-        watching.tick(out, &id, request)?;
+        watching.tick(out, tool, &id, request)?;
     }
 }
 
@@ -546,6 +570,10 @@ fn run(out: &mut impl Write) -> Result<(), Failure> {
     {
         return Err(Failure::NoBackend);
     }
+    let tool = Tool {
+        capture: SystemCapture,
+        diagnostics: camera_diagnostics,
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args).map_err(Failure::Usage)? {
         Command::List => list(out),
@@ -554,8 +582,8 @@ fn run(out: &mut impl Write) -> Result<(), Failure> {
             id,
             size,
             rate,
-        } => open(out, exclude.as_deref(), &id, size, &rate),
-        Command::Watch { id, size, fps } => watch(out, &id, size, fps),
+        } => open(out, &tool, exclude.as_deref(), &id, size, &rate),
+        Command::Watch { id, size, fps } => watch(out, &tool, &id, size, fps),
     }
 }
 
