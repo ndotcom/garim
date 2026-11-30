@@ -158,3 +158,15 @@ implementation of those calls, as Chromium tests its V4L2 capture
 structures and ioctl numbers; nothing is copied without the notice the
 licence asks for. The dependencies this ADR approves for Linux are now
 `uoctl`, `libc`, `zune-jpeg` and `yuv`.
+
+## Amendment, 2026-12-01 (maintainer): `windows-core` as a direct dependency
+
+The Windows backend implements `IMFSourceReaderCallback` with the
+`windows` crate's `implement` macro. The macro's expansion names
+`::windows_core::…`, so it compiles only when `windows-core` is a
+direct dependency (with `windows` alone: `E0433: cannot find
+windows_core`). `windows-core` (MIT OR Apache-2.0, the same
+repository and release as `windows`, already in `Cargo.lock` at the
+same version) becomes a direct dependency of `garim-capture` on
+Windows. The other route, a hand-written COM vtable, would add
+`unsafe` code for no gain.
