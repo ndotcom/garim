@@ -76,11 +76,10 @@ send and 71 ms to a browser frame.
 
 ### Consequences
 
-- Good, because Garim opens no socket, XPC service or shared file on
-  macOS, and host absence is decided inside the extension (a killed feeder
-  gave the placeholder after 349 ms).
-- Bad, because the timer adds up to one frame interval of delay, and macOS
-  shares only the trait with the other systems.
+- Good, because Garim opens no socket, XPC service or shared file, and
+  host absence is decided in the extension (placeholder 349 ms after a kill).
+- Bad, because the timer adds up to a frame interval of delay; macOS shares
+  only the trait with the other systems.
 - Bad, because a local program that feeds first is not prevented, only
   reported.
 - License consequence: the binding crates and what they pull in (`objc2`,
@@ -117,5 +116,4 @@ ADR-0002 and `swift-cmio.md` in the same change.
 - Feeder: Apple forum threads 72881, 681053, 853041; Fitzl,
   CVE-2020-14977; isocast `Camera.swift`; anarlog `SinkGate.swift`.
 - Not verified: a killed reader; an extension update while feeding; sleep
-  and wake on the device; a stock Mac. Amends ADR-0002 (macOS); relates to
-  ADR-0007, ADR-0009, ADR-0010.
+  and wake; a stock Mac. Amends ADR-0002; relates to ADR-0007, 0009, 0010.
