@@ -87,7 +87,7 @@ impl PolicyConfig {
     ///
     /// Provisional, 500 ms: 15 frames at 30 fps written as a time, so it
     /// allows fewer frames at a lower frame rate and more at a higher one.
-    /// Track A1 chooses the value with precedent
+    /// The value is still to be chosen with precedent
     /// (<https://github.com/ndotcom/garim/issues/10>). One limit serves every
     /// policy; a shorter one for plans that pass camera pixels can be added
     /// later without breaking callers.
@@ -95,13 +95,23 @@ impl PolicyConfig {
         self.max_plan_age
     }
 
-    /// How long `Holding` lasts before `FaceNotFound`.
+    /// How long a lost face is held before it is remembered: up to and
+    /// including this time since its last detection the policy keeps its
+    /// enlarged region and the frame is never passed through; after it the
+    /// face is remembered at its last position and, once no face is
+    /// detected or held, the person signal and the face-lost setting
+    /// decide the frame (ADR-0004, [`CoverPolicy`](crate::CoverPolicy)).
+    /// The same length is the start-up wait and the neutral window after
+    /// a frame refused for its tracks.
     ///
-    /// Provisional, 500 ms: edgefirst-tracker keeps a lost track for 500 ms
-    /// by default (`track_extra_lifespan`), while ByteTrack keeps one for a
-    /// frame count scaled by the frame rate (`frame_rate / 30 × track_buffer`),
-    /// per `research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`.
-    /// Track A1 sets the value (<https://github.com/ndotcom/garim/issues/33>).
+    /// 500 ms (`docs/roadmap.md`, section 9, A1a): edgefirst-tracker keeps
+    /// a lost track for 500 ms by default (`track_extra_lifespan`), while
+    /// ByteTrack keeps one for a frame count scaled by the frame rate
+    /// (`frame_rate / 30 × track_buffer`), per
+    /// `research_notes/가림 캠 필터 공개코드 조사/face_detection_tracking.md`.
+    /// This period decides when holding ends; the tracker's lost-track
+    /// buffer is longer by default, which `garim-vision`'s test
+    /// `lost_track_buffer_outlives_the_cover_grace_period` pins.
     pub const fn grace_period(&self) -> Duration {
         self.grace_period
     }
@@ -121,7 +131,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_config_defaults_are_the_provisional_values() {
+    fn policy_config_defaults_are_500_ms() {
         let config = PolicyConfig::default();
         assert_eq!(config.max_plan_age(), Duration::from_millis(500));
         assert_eq!(config.grace_period(), Duration::from_millis(500));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Making the output frame: the plan checks, the one path to the cover, and
 //! the proof that a frame left `garim-core` for the slot it was written in.
+//! The slot is the memory a transport lends: its private staging buffer,
+//! not driver memory.
 //!
 //! An [`OutputFrame`] is either the neutral frame or what a [`Cover`] wrote
 //! over a freshly neutral-filled buffer. The compiler enforces this rather
@@ -13,7 +15,7 @@
 //!
 //! A transport lends its slot as an [`OutputLoan`], keeps the loan's
 //! [`SlotId`], and after [`compose`] calls [`OutputFrame::publish`] with
-//! it. Only the [`Published`] proof that returns lets its push function
+//! it. Only the [`Published`] proof that returns lets its `send_with`
 //! run. Dropping a loan or an output frame publishes nothing; there is no
 //! commit on drop, and the transport's next lend reclaims the slot.
 
@@ -66,9 +68,13 @@ pub struct OutputLoan<'a> {
 }
 
 impl<'a> OutputLoan<'a> {
-    /// Lends `frame`, the slot's memory. The view must be the whole region
-    /// the driver reads, stride padding included: bytes outside it are not
-    /// filled and a driver reading them would see whatever they held.
+    /// Lends `frame`. A transport lends its private staging buffer, which
+    /// holds exactly the frame and which no driver reads; it copies a
+    /// [`Published`] proof's bytes into driver memory afterwards and writes
+    /// every byte of the picture's rows there, stride padding included
+    /// (`garim-vcam`'s crate documentation). This type does not check
+    /// where `frame` lives: `garim-vcam` keeps it for its transports, partly
+    /// by its types and partly by convention (its crate documentation).
     pub fn new(frame: FrameMut<'a>) -> OutputLoan<'a> {
         OutputLoan { frame }
     }
@@ -143,11 +149,13 @@ pub trait Cover {
     /// included, in every state, and every pixel's fourth byte is 0xFF. It
     /// returns `Err` when it cannot draw.
     ///
-    /// Privacy obligation (ADR-0004): camera pixels are copied unchanged only
-    /// under `NoPerson` and `FaceNotFound(ShowAsIs)`; under
-    /// `FaceNotFound(StrongBlur)` only blurred pixels are written; under
-    /// `FaceNotFound(WholeFrameCover(_))` no camera pixel is written; under
-    /// `Covered` and `Holding` every pixel of every region is drawn over.
+    /// Privacy obligation (ADR-0004): the camera picture is copied unchanged
+    /// over the whole frame only under `NoPerson` and
+    /// `FaceNotFound(ShowAsIs)`. Under `Covered` and `Holding` it is copied
+    /// unchanged only outside the regions, and every pixel of every region
+    /// is drawn over; under `FaceNotFound(StrongBlur)` only blurred pixels
+    /// are written; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
+    /// is written.
     /// [`compose`] cannot check this; each implementation's tests must
     /// (track A3).
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError>;
