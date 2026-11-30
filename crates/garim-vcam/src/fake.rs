@@ -4,12 +4,17 @@
 //!
 //! [`FakeCamera`] runs the same [`Staging::lend_and_check`] as the real
 //! transports, so tests of the send convention exercise the shared check,
-//! not a copy of it. The fakes allocate freely; they are never on the frame
-//! path of a shipped build.
+//! not a copy of it. The fakes allocate freely, except a send on a camera
+//! built [`FakeCamera::with_ring`], which allocation-counting tests of the
+//! frame path can stand on; they are never on the frame path of a shipped
+//! build.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use garim_core::{FrameError, FrameSize, OutputLoan, Published, StageError};
+use garim_core::{
+    Fallback, FrameError, FrameSize, OutputLoan, PolicyOutput, Published, StageError,
+};
 
 #[doc(hidden)]
 pub use crate::copy::copy_rows;
@@ -26,8 +31,11 @@ pub struct FakeCamera {
     room: bool,
     fail_send: Option<StageError>,
     fail_start: Option<StageError>,
+    size: FrameSize,
     sent: Vec<Vec<u8>>,
     last: Arc<Mutex<Vec<u8>>>,
+    /// Holds no slot until [`FakeCamera::with_ring`] gives it some.
+    observed: Arc<Observed>,
     signals: Signals,
 }
 
@@ -41,13 +49,46 @@ impl FakeCamera {
             room: true,
             fail_send: None,
             fail_start: None,
+            size,
             sent: Vec::new(),
             last: Arc::new(Mutex::new(Vec::new())),
+            observed: Arc::new(Observed::default()),
             signals: Signals::new(),
         })
     }
 
-    /// Every byte string handed to the driver, oldest first.
+    /// This camera, recording the last `frames` frames it sends (0 counts
+    /// as 1) into a ring allocated here, so a send allocates nothing. Such
+    /// a camera no longer adds to [`FakeCamera::sent`]; its frames are read
+    /// through [`FakeCamera::observer`], also by observers taken before
+    /// this call, since the ring goes into the state they share.
+    pub fn with_ring(self, frames: usize) -> FakeCamera {
+        let pixels = u64::from(self.size.width()) * u64::from(self.size.height());
+        // A staging buffer of this size was allocated already, so the
+        // product fits; the fallback only keeps this free of a panic.
+        let bytes = usize::try_from(pixels * 4).unwrap_or(0);
+        let slots = (0..frames.max(1))
+            .map(|_| Slot {
+                policy: PolicyOutput::Neutral,
+                fallback: None,
+                bytes: Vec::with_capacity(bytes),
+            })
+            .collect();
+        self.observed.lock().slots = slots;
+        self
+    }
+
+    /// A handle that counts this camera's [`SendOutcome::Sent`] frames and
+    /// reads those its ring still holds, from any thread. Without a ring it
+    /// counts and holds no record.
+    pub fn observer(&self) -> SentObserver {
+        SentObserver {
+            observed: Arc::clone(&self.observed),
+        }
+    }
+
+    /// Every byte string handed to the driver, oldest first; always empty
+    /// for a camera built [`FakeCamera::with_ring`].
     pub fn sent(&self) -> &[Vec<u8>] {
         &self.sent
     }
@@ -118,7 +159,9 @@ impl VirtualCamera for FakeCamera {
         let mut shown = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         shown.clear();
         shown.extend_from_slice(bytes);
-        self.sent.push(bytes.to_vec());
+        if !self.observed.record(&published) {
+            self.sent.push(bytes.to_vec());
+        }
         Ok(SendOutcome::Sent)
     }
 
@@ -163,6 +206,171 @@ impl FakeReader {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+}
+
+/// One frame as the driver received it: a copy owned by the reader. Its
+/// `Debug` prints the byte count, never the bytes, so a failed assertion
+/// does not print a picture.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Sent {
+    /// The decision the frame was made under.
+    pub policy: PolicyOutput,
+    /// Why the frame is neutral, if it is.
+    pub fallback: Option<Fallback>,
+    /// The bytes handed to the driver.
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for Sent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Sent")
+            .field("policy", &self.policy)
+            .field("fallback", &self.fallback)
+            .field("byte_count", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// [`SentObserver::wait_for`]'s guard ran out before a wake-up delivered
+/// the count.
+#[derive(thiserror::Error, Clone, Copy, PartialEq, Eq, Debug)]
+#[error("{sent} frames were sent while {wanted} were waited for")]
+pub struct ObserverTimeout {
+    /// The count waited for.
+    pub wanted: u64,
+    /// The count when the guard ran out.
+    pub sent: u64,
+}
+
+/// A cloneable, `Send` view of a [`FakeCamera`]'s sent frames, readable
+/// while the camera sends on another thread.
+#[derive(Clone)]
+pub struct SentObserver {
+    observed: Arc<Observed>,
+}
+
+impl SentObserver {
+    /// Blocks until at least `count` frames were sent: returns at once if
+    /// they were, otherwise when a send's wake-up delivers the count.
+    /// `guard` bounds each wait between two wake-ups and exists only for a
+    /// hung test: reaching it is always an error, even if the count is
+    /// there by then, so a lost wake-up cannot hide as a slow pass.
+    pub fn wait_for(&self, count: u64, guard: Duration) -> Result<(), ObserverTimeout> {
+        let mut ring = self.observed.lock();
+        while ring.sent < count {
+            let (woken, wait) = self
+                .observed
+                .changed
+                .wait_timeout(ring, guard)
+                .unwrap_or_else(PoisonError::into_inner);
+            ring = woken;
+            if wait.timed_out() {
+                return Err(ObserverTimeout {
+                    wanted: count,
+                    sent: ring.sent,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// A copy of frame `n`, made on the caller's thread. `n` is the
+    /// sequence number counted from 0 over the [`SendOutcome::Sent`] frames
+    /// only. `None` when `n` was not sent yet or the ring has overwritten
+    /// it, and always for a camera without a ring.
+    pub fn record(&self, n: u64) -> Option<Sent> {
+        let ring = self.observed.lock();
+        let slot = ring.slot_of(n)?;
+        Some(Sent {
+            policy: slot.policy,
+            fallback: slot.fallback,
+            bytes: slot.bytes.clone(),
+        })
+    }
+
+    /// How many frames were sent.
+    pub fn sent(&self) -> u64 {
+        self.observed.lock().sent
+    }
+
+    /// How many sent frames the ring no longer holds.
+    pub fn overwritten(&self) -> u64 {
+        let ring = self.observed.lock();
+        ring.sent.saturating_sub(ring.len())
+    }
+}
+
+/// What a [`FakeCamera`] shares with its observers.
+#[derive(Default)]
+struct Observed {
+    ring: Mutex<Ring>,
+    changed: Condvar,
+}
+
+impl Observed {
+    fn lock(&self) -> MutexGuard<'_, Ring> {
+        self.ring.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts a sent frame and copies it into its slot, under one lock and
+    /// into capacity reserved at construction: allocates nothing. Returns
+    /// whether a ring holds it.
+    fn record(&self, published: &Published<'_>) -> bool {
+        let mut ring = self.lock();
+        let n = ring.sent;
+        ring.sent += 1;
+        let held = match ring.slot_index(n) {
+            Some(index) => {
+                let slot = &mut ring.slots[index];
+                slot.policy = published.policy();
+                slot.fallback = published.fallback();
+                slot.bytes.clear();
+                slot.bytes.extend_from_slice(published.bytes());
+                true
+            }
+            None => false,
+        };
+        drop(ring);
+        self.changed.notify_all();
+        held
+    }
+}
+
+/// Frame `n` lives in slot `n % slots.len()` until frame `n + slots.len()`
+/// is sent.
+#[derive(Default)]
+struct Ring {
+    slots: Vec<Slot>,
+    sent: u64,
+}
+
+impl Ring {
+    fn len(&self) -> u64 {
+        u64::try_from(self.slots.len()).unwrap_or(u64::MAX)
+    }
+
+    fn slot_index(&self, n: u64) -> Option<usize> {
+        let len = self.len();
+        if len == 0 {
+            return None;
+        }
+        usize::try_from(n % len).ok()
+    }
+
+    fn slot_of(&self, n: u64) -> Option<&Slot> {
+        let overwritten = n.saturating_add(self.len()) < self.sent;
+        if n >= self.sent || overwritten {
+            return None;
+        }
+        self.slots.get(self.slot_index(n)?)
+    }
+}
+
+struct Slot {
+    policy: PolicyOutput,
+    fallback: Option<Fallback>,
+    bytes: Vec<u8>,
 }
 
 /// A device's state as the fake "system" reports it.
@@ -292,6 +500,11 @@ impl CameraUsageMonitor for FakeUsageMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use garim_core::test_support::{fake_plan, fixed_generation};
+    use garim_core::{
+        CaptureTime, Cover, CoverInput, CoverPlan, FrameBuffer, FrameMut, OutputFrame, PixelFormat,
+        PolicyConfig, compose,
+    };
 
     fn camera() -> FakeCamera {
         FakeCamera::new(FrameSize::new(6, 4).unwrap()).unwrap()
@@ -496,6 +709,239 @@ mod tests {
             [("a".to_owned(), CameraUse::NotInUse)]
         );
         assert_eq!(monitor.reads(), reads + 1);
+    }
+
+    // --- the observer ----------------------------------------------------
+
+    /// Fills the whole output with one byte, so each frame can be told apart.
+    struct Fill(u8);
+
+    impl Cover for Fill {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            out.plane_mut().0.fill(self.0);
+            Ok(())
+        }
+    }
+
+    /// A camera picture, a plan under `policy` and a cover filling `value`:
+    /// made before a send, so the send itself is all an allocation count
+    /// sees.
+    struct Shot {
+        input: FrameBuffer,
+        plan: CoverPlan,
+        cover: Fill,
+    }
+
+    const GUARD: Duration = Duration::from_secs(5);
+
+    fn shot(value: u8, policy: PolicyOutput) -> Shot {
+        let input = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(6, 4).unwrap()).unwrap();
+        let stamp = input.frame(fixed_generation(1), 0, zero()).stamp();
+        Shot {
+            plan: fake_plan(stamp, policy, &[]),
+            input,
+            cover: Fill(value),
+        }
+    }
+
+    fn zero() -> CaptureTime {
+        CaptureTime::from_duration(Duration::ZERO)
+    }
+
+    fn try_take(camera: &mut FakeCamera, shot: &mut Shot) -> Result<SendOutcome, StageError> {
+        let config = PolicyConfig::default();
+        camera.send_with(|loan| {
+            let id = loan.id();
+            let input = shot.input.frame(fixed_generation(1), 0, zero());
+            compose(input, &shot.plan, &config, &mut shot.cover, loan)
+                .publish(id)
+                .ok()
+        })
+    }
+
+    fn take(camera: &mut FakeCamera, shot: &mut Shot) -> SendOutcome {
+        try_take(camera, shot).unwrap()
+    }
+
+    fn ringed(frames: usize) -> FakeCamera {
+        let mut camera = camera().with_ring(frames);
+        camera.start().unwrap();
+        camera
+    }
+
+    fn filled(value: u8) -> Vec<u8> {
+        vec![value; 6 * 4 * 4]
+    }
+
+    #[test]
+    fn the_observer_sees_every_sent_frame_in_order() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        for value in 1..=3 {
+            take(&mut camera, &mut shot(value, PolicyOutput::NoPerson));
+        }
+        take(&mut camera, &mut shot(9, PolicyOutput::Neutral));
+        assert_eq!(observer.sent(), 4);
+        for (n, value) in [(0, 1), (1, 2), (2, 3)] {
+            let record = observer.record(n).unwrap();
+            assert_eq!(record.policy, PolicyOutput::NoPerson);
+            assert_eq!(record.fallback, None);
+            assert_eq!(record.bytes, filled(value));
+        }
+        let neutral = observer.record(3).unwrap();
+        assert_eq!(neutral.policy, PolicyOutput::Neutral);
+        assert_eq!(neutral.fallback, Some(Fallback::NeutralPolicy));
+        assert_ne!(neutral.bytes, filled(9));
+        assert_eq!(observer.record(4), None);
+        assert!(camera.sent().is_empty());
+    }
+
+    /// Ping-pong: the sender sends frame `k` and then waits for the waiter
+    /// to acknowledge it, so the sender can never run ahead. A wait that
+    /// returns before its count shows as `sent() == k - 1`; a lost wake-up
+    /// shows as the guard's error.
+    #[test]
+    fn the_observer_wait_returns_when_the_count_is_reached() {
+        const ROUNDS: u64 = 1000;
+        let mut camera = ringed(2);
+        let observer = camera.observer();
+        let (ack, acked) = std::sync::mpsc::channel::<()>();
+        let sender = std::thread::spawn(move || {
+            let mut frame = shot(1, PolicyOutput::NoPerson);
+            for _ in 0..ROUNDS {
+                take(&mut camera, &mut frame);
+                if acked.recv().is_err() {
+                    break;
+                }
+            }
+            camera
+        });
+        for k in 1..=ROUNDS {
+            assert_eq!(observer.wait_for(k, GUARD), Ok(()));
+            assert_eq!(observer.sent(), k);
+            ack.send(()).unwrap();
+        }
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn the_observer_wait_times_out_with_its_guard() {
+        let mut camera = ringed(2);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+        assert_eq!(
+            observer.wait_for(2, Duration::ZERO),
+            Err(ObserverTimeout { wanted: 2, sent: 1 })
+        );
+        assert_eq!(observer.wait_for(1, Duration::ZERO), Ok(()));
+    }
+
+    #[test]
+    fn a_ring_of_zero_or_one_keeps_one_record() {
+        for frames in [0, 1] {
+            let mut camera = ringed(frames);
+            let observer = camera.observer();
+            take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+            take(&mut camera, &mut shot(2, PolicyOutput::NoPerson));
+            assert_eq!(observer.record(0), None, "ring of {frames}");
+            assert_eq!(observer.record(1).unwrap().bytes, filled(2));
+            assert_eq!(observer.overwritten(), 1, "ring of {frames}");
+        }
+    }
+
+    #[test]
+    fn an_observer_of_a_camera_without_a_ring_counts_but_keeps_no_record() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+        assert_eq!(observer.sent(), 1);
+        assert_eq!(observer.record(0), None);
+        assert_eq!(observer.overwritten(), 1);
+        assert_eq!(camera.sent(), [filled(1)]);
+    }
+
+    #[test]
+    fn an_observer_taken_before_the_ring_sees_its_records() {
+        let camera = camera();
+        let observer = camera.observer();
+        let mut camera = camera.with_ring(2);
+        camera.start().unwrap();
+        take(&mut camera, &mut shot(7, PolicyOutput::NoPerson));
+        assert_eq!(observer.wait_for(1, Duration::ZERO), Ok(()));
+        assert_eq!(observer.record(0).unwrap().bytes, filled(7));
+    }
+
+    #[test]
+    fn a_refused_proof_is_not_recorded() {
+        let mut camera = ringed(2);
+        let observer = camera.observer();
+        // Leaked: only a `'static` proof coerces to the closure's lifetime.
+        let other: &'static mut FrameBuffer = Box::leak(Box::new(
+            FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(6, 4).unwrap()).unwrap(),
+        ));
+        let refused = camera.send_with(move |_| {
+            let foreign = OutputLoan::new(other.frame_mut());
+            let id = foreign.id();
+            OutputFrame::neutral(foreign).publish(id).ok()
+        });
+        assert!(refused.is_err());
+        assert_eq!(observer.sent(), 0);
+        assert_eq!(observer.record(0), None);
+    }
+
+    #[test]
+    fn a_record_prints_no_byte_of_the_picture() {
+        let mut camera = ringed(1);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(0xAB, PolicyOutput::NoPerson));
+        let printed = format!("{:?}", observer.record(0).unwrap());
+        assert!(!printed.contains("171"), "{printed}");
+        assert!(!printed.to_lowercase().contains("ab,"), "{printed}");
+        assert!(printed.contains("96"), "{printed}");
+    }
+
+    #[test]
+    fn a_full_ring_overwrites_the_oldest_and_counts_it() {
+        let mut camera = ringed(2);
+        let observer = camera.observer();
+        for value in 1..=5 {
+            take(&mut camera, &mut shot(value, PolicyOutput::NoPerson));
+        }
+        assert_eq!(observer.overwritten(), 3);
+        for n in 0..3 {
+            assert_eq!(observer.record(n), None);
+        }
+        assert_eq!(observer.record(3).unwrap().bytes, filled(4));
+        assert_eq!(observer.record(4).unwrap().bytes, filled(5));
+    }
+
+    #[test]
+    fn only_sent_frames_are_recorded() {
+        let mut camera = camera().with_ring(4);
+        let observer = camera.observer();
+        let outcome = take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+        assert_eq!(outcome, SendOutcome::NotFeeding);
+        camera.start().unwrap();
+        assert_eq!(camera.send_with(|_| None), Ok(SendOutcome::NothingToSend));
+        camera.set_room(false);
+        let outcome = take(&mut camera, &mut shot(2, PolicyOutput::NoPerson));
+        assert_eq!(outcome, SendOutcome::Dropped);
+        camera.set_room(true);
+        camera.fail_next_send(ERROR);
+        let mut failing = shot(3, PolicyOutput::NoPerson);
+        assert_eq!(try_take(&mut camera, &mut failing), Err(ERROR));
+        assert_eq!(observer.sent(), 0);
+        assert_eq!(observer.record(0), None);
+        take(&mut camera, &mut shot(4, PolicyOutput::NoPerson));
+        assert_eq!(observer.sent(), 1);
+        assert_eq!(observer.record(0).unwrap().bytes, filled(4));
+    }
+
+    #[test]
+    fn the_observer_is_send_and_clone() {
+        fn assert_shared<T: Send + Sync + Clone>() {}
+        assert_shared::<SentObserver>();
     }
 
     #[test]
