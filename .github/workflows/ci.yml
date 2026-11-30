@@ -150,6 +150,10 @@ jobs:
             exit 1
           }
       - run: cargo nextest run --locked --workspace --all-features --profile ci
+      # A release build is the only one that makes the process not dumpable
+      # (ADR-0018), and no other job runs tests in that profile.
+      - if: matrix.os == 'ubuntu-24.04'
+        run: cargo test --locked --release -p garim-app --lib harden
       - run: cargo test --locked --workspace --doc
       # ADR-0007: ONNX Runtime loads only with ORT_DISABLE_TELEMETRY=1 and
       # ORT_RUNNING_UNIT_TESTS=1 (set for the whole workflow above), and the
