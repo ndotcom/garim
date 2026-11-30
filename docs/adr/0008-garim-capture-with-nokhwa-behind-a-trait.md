@@ -78,6 +78,12 @@ allow, and the trait keeps the cost of being wrong to one crate.
   are not switched off, and others may be in the cameras' view ("응
   상관없음"). The runner records the setting and lists any new report; a
   report is deleted only on the maintainer's word.
+  For the Linux guest part the maintainer left the same point to the
+  spike on 2026-11-30 ("굳이 물어보지 말고 알아서 해 시스템에 해가 가는것도
+  아니잖아"): apport stays on in the guest, which only root can switch off,
+  and the runner requires instead that the binary it runs is in the user's
+  apport ignore list, that automatic reporting and the upload service are
+  off, and that the core limit is 0 (`scripts/run_spike_s3_linux.sh`).
 - nokhwa's macOS backend queues frames in an unbounded channel, allocates
   and copies each frame, and blocks forever when frames stop. The trait
   therefore hands out the newest frame and reports a timeout as an error;
