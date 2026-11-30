@@ -34,12 +34,13 @@ Chosen option: (a), which is ui-spec 10.2 as written. Decided now: (a),
 the rules below, and both macOS shapes; the spike only picks between them.
 
 1. **Always listed** (macOS, Windows; Linux: B3). The driver shows two
-   pictures of its own. While a start is under way it shows the neutral
-   frame; if no host frame has come when the start-up allowance ends, and
-   whenever no start is under way, it shows "Garim is not running"
-   (ui-spec 9), a picture made at build time from the fluent strings by
-   lane A4, one per shipped language, chosen by the locale the driver
-   sees. The allowance is set from the start-up time phase 2 measures.
+   pictures of its own: the neutral frame while a start is under way, and
+   "Garim is not running" (ui-spec 9) when the start-up allowance ended
+   without a host frame or no start is under way. That picture is made at
+   build time from the fluent strings by lane A4, one per shipped language,
+   chosen by the locale the driver sees. The allowance is a driver
+   parameter owned by B1 and B2, set from the start-up time phase 2 now
+   measures (roadmap); until then their tests take it as a parameter.
 2. **On demand.** The first reader starts the host without a window; the
    start request carries nothing. The host learns how it was started (the
    launch event on macOS; an argument from the filter or agent elsewhere). Started this way it opens the camera only while the reader
@@ -66,10 +67,9 @@ the rules below, and both macOS shapes; the spike only picks between them.
      Accepting this ADR names the notification centre in ADR-0010's
      operating-system row.
 3. **Release at once.** The host closes the physical camera when the
-   reader count is zero and its preview is closed: Garim's own rule, since
-   the camera light going off is the user's proof. WirePlumber suspends
-   after 5 s, NVIDIA Broadcast sleeps after 30 s. If phase 3 finds browsers
-   renegotiating make it flap, a grace under one second is added.
+   reader count is zero and its preview is closed: Garim's own rule (the
+   camera light going off is the user's proof), where WirePlumber waits 5 s
+   and NVIDIA Broadcast 30 s. Phase 3 measures browser renegotiation.
 4. **Normal-camera monitor.** It runs only while the host runs, watches
    every video device but Garim Camera, and treats an unreadable state as
    "unknown" (no notice). A camera the host holds is "in use by Garim".
