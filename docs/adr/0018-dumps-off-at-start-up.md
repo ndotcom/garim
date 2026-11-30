@@ -1,7 +1,7 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-01
-decision-makers: []
+decision-makers: [maintainer]
 consulted: []
 informed: []
 ---
@@ -70,7 +70,7 @@ Calls, each with precedent read in source (2026-12-01):
 Where the code lives: a module `garim-app::harden`, called from `main`.
 Through `libc` (already in the dependency tree) and `windows-sys`, each
 call needs `unsafe`; `rust.md`'s list of exceptions gains this module by
-name (the maintainer's change, with this ADR).
+name (approved by the maintainer with this ADR, 2026-12-01).
 
 ### Consequences
 

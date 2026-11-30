@@ -24,14 +24,17 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Two exceptions, approved by
-  the maintainer on 2026-11-30: `garim-app`'s `main` may call
+  `// SAFETY:` comment naming the invariant. Three exceptions, approved by
+  the maintainer (the first two on 2026-11-30, the third on 2026-12-01):
+  `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
   (ADR-0007); and test code, and only test code, may define a global
   allocator that counts allocations (`unsafe impl GlobalAlloc`), with its
   `// SAFETY:` comment, for the allocation-counting harness
-  `engineering.md` names.
+  `engineering.md` names; and `garim-app`'s module `harden` may make the
+  system calls that switch off core dumps and error-report memory at
+  start-up (ADR-0018).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
