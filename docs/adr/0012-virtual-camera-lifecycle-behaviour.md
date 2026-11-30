@@ -14,8 +14,8 @@ The reviews of the UI specification raised behaviour that no ADR decides
 (`docs/ui-spec.md` section 10, items 1 to 5 and 8): what an application
 sees when Garim is not running, who starts the host, when the physical
 camera is let go, how "another camera is in use" is noticed, what happens
-on wake, and when start at login is registered. Lanes A and B need the
-answers before they build. Items 6 and 7 wait for phase 3.
+on wake, and when start at login is registered. Items 6 and 7 wait for
+phase 3.
 
 ## Decision Drivers
 
@@ -63,7 +63,7 @@ For "when the camera is released": (i) at once; (ii) after a grace period.
    sleep it stops capture and inference. On wake it sends the neutral
    frame until the first frame processed after wake; nothing captured
    before sleep is sent. The macOS extension drops frames queued across
-   sleep by itself (ADR-0011).
+   sleep itself (ADR-0011).
 6. **Start at login** is registered only when the driver is installed (on
    macOS: the extension is activated) and is removed when it is
    uninstalled. Without a camera to serve, a resident host has no purpose.
@@ -76,8 +76,8 @@ For "when the camera is released": (i) at once; (ii) after a grace period.
 - Good, because no driver starts programs.
 - Bad, because a resident host costs a process from login; its idle budget
   (under one percent of a core) is a roadmap exit criterion.
-- Bad, because a user who quits Garim sees the "not running" frame until
-  they start it again; the frame says so.
+- Bad, because after quitting Garim an application shows the "not
+  running" frame until Garim is started again.
 - License consequence: none; no code or dependency is taken here.
 
 ### Confirmation
@@ -116,7 +116,6 @@ measures release time and the renegotiation gap in each application.
   no virtual camera read handles wake explicitly. Login: CropCam registers
   `SMAppService` as a toggle separate from installing its extension; no
   project read ties the two, which is Garim's own rule.
-- Sources and line references: `research_notes/` (camera in use; virtual
-  camera capture) and the research report of 2026-11-30 in pull request
-  #26. Not researched: starting a host by systemd or D-Bus activation on
-  Linux (B3). Relates to ADR-0004, ADR-0008, ADR-0011.
+- Sources with line references: `research_notes/` and pull request #26.
+  Not researched: systemd or D-Bus activation on Linux (B3). Relates to
+  ADR-0004, ADR-0008, ADR-0011.
