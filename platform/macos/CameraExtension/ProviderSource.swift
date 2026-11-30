@@ -11,6 +11,7 @@ let extensionIdentifier = "me.netwalk.garim.camera-extension"
 enum ExtensionSetupError: Error {
     case formatDescription(OSStatus)
     case pixelBufferPool(CVReturn)
+    case spareBuffer(CVReturn)
 }
 
 /// The provider: one device.
@@ -35,6 +36,7 @@ final class ProviderSource: NSObject, CMIOExtensionProviderSource {
 
     func disconnect(from client: CMIOExtensionClient) {
         logger.info("client disconnected")
+        deviceSource.clientDisconnected(client)
     }
 
     var availableProperties: Set<CMIOExtensionProperty> {

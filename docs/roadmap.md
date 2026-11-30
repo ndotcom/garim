@@ -143,7 +143,12 @@ Tasks on the same line run in parallel; lines run in order.
     timings only, with the pass criteria of ADR-0008.
 - **0.8 Second ADRs**, from what the spikes showed: the macOS transport
   (the host pushes sample buffers into the extension's sink, so one shared
-  ring format for every system may be the wrong abstraction), and behaviour
+  ring format for every system may be the wrong abstraction; the ADR must
+  require that the extension's sink accepts only the host's signing
+  identifier and team, with no takeover by another process, that a frame's
+  age is counted from when the host queued it, and it must settle how a
+  camera frame's colour attachments reach a stream format that matches
+  them, all of which spike S1 part 2 showed), and behaviour
   requirements 1 to 5 and 8 of `docs/ui-spec.md` section 10. The Windows
   and Linux transport ADRs are written at the start of B2 and B3 from
   their own spikes; items 6 and 7 of section 10 wait for phase 3; the
@@ -445,7 +450,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | S2 done (#19) and S1 part 1 done (#22), see below. S1 part 2 (the sink stream) is next; S3 needs a session in which the maintainer agrees to a real camera |
+| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23), see below. S3 needs a session in which the maintainer agrees to a real camera |
 
 Found on the way, to be used by later tasks:
 
@@ -510,10 +515,69 @@ Found on the way, to be used by later tasks:
   reports a custom System Integrity Protection configuration), and Zoom's
   browser test meeting (not tried; it asks to accept terms).
 
+- **Spike S1, part 2 (#23): constants and their precedents.** The
+  extension's sink asks the framework for the next sample; after an empty
+  answer it waits 4 ms, doubling to a cap of 100 ms, and after a delivered
+  sample it rests a third of a frame interval (11.1 ms) unless more are
+  queued. Precedents for the numbers: FastBG backs off from 4 ms to 100 ms
+  and rests 20 ms after a frame (`heathdutton/FastBG@fb03f5a`,
+  `Extension/Relay.swift` L146-164); lensbar waits a fixed 5 ms
+  (`andrew-craig/lensbar@11df387`, `LensBar/LensBarCamera/CameraDevice.swift`
+  L39, L318-322); OBS polls on a timer three times per frame interval
+  (`obsproject/obs-studio@6b658101`, `OBSCameraDeviceSource.swift`
+  L278-288). What was open: how long to wait after an empty answer. A
+  doubling wait keeps a silent or dead feeder from keeping the extension
+  busy, which a fixed 5 ms does not, and it still reacts within a few
+  milliseconds when frames return; so Garim takes the doubling range from
+  the first and the rest after a frame from OBS. The staleness timeout is ten frame intervals (333 ms), after
+  OBS's Windows camera (`shared-memory-queue.c` L194-217); Unity Capture
+  uses 1 s and v4l2loopback a configurable value, off by default. FastBG
+  and lensbar have no licence: only numbers and behaviour were taken from
+  them. The sink stream source, the feeder and the reader-count handling
+  were written clean-room: a specification team read both projects in full
+  and wrote 97 numbered requirements, a screener went through each one
+  against the sources (37 reworded, 15 facts corrected, 14 marked as
+  context), and an implementer who had not seen the sources worked from the
+  screened text; a final comparison found no copied code.
+- **Spike S1, part 2 (#23): what was measured** on the maintainer's Mac on
+  2026-11-30 with the notarised build (all pictures synthetic, read back by
+  a page in Chrome 158; no camera opened, and the page did not open another
+  camera because the permission was already granted).
+  - The container app, run from a terminal, feeds the sink through the Core
+    Media I/O C API. No permission prompt appeared and the app has no camera
+    entitlement or usage string. A copy of the executable outside
+    `/Applications`, re-signed ad hoc, fed it just the same: in this spike
+    any local process can. The extension saw every feeder's signing
+    identifier as absent (`CMIOExtensionClient.signingID` gave nothing for
+    these command-line clients), so the ADR cannot assume that property
+    identifies the host; it must find what does.
+  - The sink's queue held 10 samples although the stream declares 1.
+  - Delay from the feeder's timestamp to the extension's send: median
+    33.1 ms (31.7 to 34.9 ms over 300 frames), about one frame interval,
+    which is the cost of the timer-driven send. To a frame in the browser:
+    median 71 ms, worst 89 ms while feeding.
+  - Host absence, as seen by the page: with no feeder, the placeholder; a
+    feeder killed with `kill -9` was replaced by the placeholder 349 ms
+    later; one that stalled, about 300 ms after its last frame; a restarted
+    feeder showed again within 160 ms of the process starting. Wrong
+    buffers (640x480, or 1280x720 in another pixel format) were dropped (59
+    of 60 counted) and the placeholder stayed.
+  - Two feeders at once: the later one took the session; the earlier one's
+    queue filled and it dropped 50 of 150 frames itself.
+  - The reader-count property reached a listener 85 ms before the page got
+    its first frame, and 13 ms after the page stopped. No poll was needed
+    in either case.
+  - The extension used about 2% of a core while read and 0.0% with no
+    reader. Replacing the removed part 1 extension with this build asked for
+    approval in System Settings again.
+  - Not measured: a killed reader, two readers with one closing, replacing
+    the extension while a feeder runs, sleep and wake, a Developer ID signed
+    copy outside the app bundle, and Safari. The extension is left
+    installed for lane B1.
+
 Waiting for the maintainer:
 
-1. **Spike S1 part 2**: approving the extension again and authenticating
-   when the new build is installed.
+1. **Spike S3**: agreeing, in that session, to a check on a real camera.
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
