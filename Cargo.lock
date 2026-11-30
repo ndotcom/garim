@@ -1565,6 +1565,7 @@ name = "garim-core"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "garim-core",
  "gungraun",
  "proptest",
  "thiserror 2.0.21",

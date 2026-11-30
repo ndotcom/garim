@@ -19,6 +19,13 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The crate itself with `test-support`, so the allocation test and the
+# benchmark reach `FakeCover` in a plain `cargo nextest run`.
+garim-core = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 criterion.workspace = true
 gungraun.workspace = true
+
+[[bench]]
+name = "policy"
+harness = false
