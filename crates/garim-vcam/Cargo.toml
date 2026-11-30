@@ -9,7 +9,20 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Fakes of both traits for this crate's and other crates' tests
+# (`garim_vcam::fake`). Only `[dev-dependencies]` may enable it; CI and a
+# convention test in garim-core check.
+fake = []
+
 [dependencies]
 garim-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+garim-core = { workspace = true, features = ["test-support"] }
+# The crate itself with `fake`, so the convention tests in `tests/` run in a
+# plain `cargo nextest run` without `--features`.
+garim-vcam = { workspace = true, features = ["fake"] }
+proptest.workspace = true
