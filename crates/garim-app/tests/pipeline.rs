@@ -1,0 +1,967 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The pipeline on fakes: whatever the camera, the detector, the cover or
+//! the virtual camera does, a face is covered in the frame it was found in,
+//! and every failure ends in the neutral frame (ADR-0004).
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "harness helpers outside #[test] functions; a failed setup fails the test"
+)]
+
+#[path = "pipeline/support.rs"]
+#[expect(
+    dead_code,
+    reason = "the allocation test binary reads what this one does not"
+)]
+mod support;
+
+use std::sync::mpsc;
+use std::time::Duration;
+
+use garim_app::pipeline::{InferenceState, Limits, Pipeline};
+use garim_capture::fake::{FakeCapture, open_fake};
+use garim_core::{
+    CaptureErrorKind, FaceLostSetting, Fallback, FrameSize, PolicyConfig, PolicyOutput, Recovery,
+    Stage, StageError, WholeFrameFill,
+};
+use garim_vcam::fake::Sent;
+use support::*;
+
+fn covered(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
+    sent.policy == PolicyOutput::Covered
+        && sent.fallback.is_none()
+        && frame_number(&sent.bytes) == Some(n)
+        && bare_pixels(sent, n, face) == 0
+}
+
+fn whole_frame() -> garim_core::PixelRect {
+    garim_core::PixelRect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    }
+}
+
+fn moving(n: u32) -> garim_core::PixelRect {
+    rect(30 + 6 * n as i32, 30, 12)
+}
+
+const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
+
+#[test]
+fn start_up_sends_one_neutral_frame_first() {
+    let mut harness = Setup::default().start();
+    assert!(is_neutral(&harness.next()));
+    let sent = harness.send(1, 0);
+    assert!(covered(&sent, 1, face_a()), "{sent:?}");
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.neutral_sent, 1);
+}
+
+#[test]
+fn start_up_before_the_first_plan_sends_nothing_or_neutral() {
+    let mut harness = Setup {
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    for _ in 0..3 {
+        assert!(is_neutral(&harness.next()));
+    }
+}
+
+#[test]
+fn a_detected_face_is_covered_in_the_frame_it_was_detected_in() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    let sent = harness.send(1, 0);
+    assert!(covered(&sent, 1, face_a()), "{sent:?}");
+    assert!(filled(&sent, face_a(), COLOUR));
+    // Outside the cover the picture passes: only the face is covered.
+    assert_eq!(bare_pixels(&sent, 1, rect(4, 4, 8)), 64);
+}
+
+#[test]
+fn a_face_moving_half_its_width_per_100ms_stays_covered_on_every_output_frame() {
+    let mut harness = Setup {
+        detect: script(|n| one(moving(n))),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=10 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(covered(&sent, n, moving(n)), "frame {n}: {sent:?}");
+    }
+}
+
+#[test]
+fn output_never_composes_a_frame_with_another_frames_plan() {
+    // A slow sender: the cover holds frame 1 while frames 2 to 6 are
+    // detected, so pairs 2 to 5 are displaced in the mailbox.
+    let mut harness = Setup {
+        detect: script(|n| one(moving(n))),
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 100);
+    harness.cover.wait_held(1);
+    for n in 2..=6 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.detector.wait_frame(n);
+        // Pair n displaces pair n - 1, which frees a pool slot for frame
+        // n + 1 (three slots: the cover's frame, the mailbox's, this one).
+        if n >= 3 {
+            let displaced = u64::from(n) - 2;
+            harness.wait_status(|status| status.dropped_pairs == displaced);
+        }
+    }
+    assert_eq!(harness.capture.as_ref().unwrap().dropped_frames(), 0);
+    harness.cover.release();
+    for expected in [1, 6] {
+        let sent = harness.next();
+        assert_eq!(frame_number(&sent.bytes), Some(expected));
+        assert!(covered(&sent, expected, moving(expected)), "{sent:?}");
+        assert!(filled(&sent, moving(expected), COLOUR));
+    }
+}
+
+#[test]
+fn an_unplugged_camera_is_neutral_on_the_next_send_without_the_watchdog() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    assert!(covered(&harness.send(1, 0), 1, face_a()));
+    let unplugged = StageError::capture(CaptureErrorKind::NotFound);
+    harness.fail(unplugged);
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.capture, Some(unplugged));
+    assert_eq!(status.inference, InferenceState::Running);
+}
+
+#[test]
+fn a_capture_timeout_sends_neutral() {
+    let mut harness = Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    // Nothing more is delivered: the camera's silence times out.
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
+    assert_ne!(status.inference, InferenceState::Unavailable);
+}
+
+#[test]
+fn a_device_switch_forgets_faces_and_starts_up_again() {
+    let other_device = FrameSize::new(WIDTH, HEIGHT + 4).unwrap();
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            1 | 2 => one(face_a()),
+            3 => NOTHING,
+            _ => one(face_b()),
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(covered(&harness.send(1, 0), 1, face_a()));
+    assert!(covered(&harness.send(2, 100), 2, face_a()));
+    // In the old generation face A would be held; in the new one it is
+    // forgotten, and a frame with no face is start-up.
+    harness.deliver_from(3, 200, other_device);
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy));
+    harness.deliver_from(4, 300, other_device);
+    let sent = harness.next();
+    assert!(covered(&sent, 4, face_b()), "{sent:?}");
+    assert_eq!(bare_pixels(&sent, 4, face_a()), 144, "face A was forgotten");
+}
+
+#[test]
+fn a_frame_of_another_size_sends_neutral() {
+    let small = FrameSize::new(64, 36).unwrap();
+    let mut harness = Setup {
+        capture_size: small,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver_from(1, 0, small);
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy));
+    assert_eq!(
+        harness.detector.calls(),
+        0,
+        "a frame of another size was detected"
+    );
+    let other_size = StageError::capture(CaptureErrorKind::FormatNotOffered);
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.inference, InferenceState::Failed(other_size));
+}
+
+#[test]
+fn an_inference_error_sends_neutral_and_does_not_update_the_tracker() {
+    // Frame 3 is stamped between frames 1 and 2. Had the tracker taken
+    // frame 2's time after its detect error, it would refuse frame 3 as
+    // going back in time, and frame 3 would be neutral.
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            2 => Step::Fail(DETECT_RETRY),
+            _ => one(face_a()),
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(covered(&harness.send(1, 1000), 1, face_a()));
+    let sent = harness.send(2, 3000);
+    assert!(is_neutral(&sent));
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy));
+    let sent = harness.send(3, 2000);
+    assert!(covered(&sent, 3, face_a()), "{sent:?}");
+}
+
+#[test]
+fn a_hung_detector_sends_neutral_within_the_limit_without_a_new_plan() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                NOTHING
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent));
+        assert_eq!(frame_number(&sent.bytes), None);
+    }
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+}
+
+#[test]
+fn a_late_pair_is_not_sent() {
+    // Timed from capture: the run returns after the limit, so its pair is
+    // late however fresh its hand-over is.
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 1000);
+    harness.detector.wait_held(1);
+    harness.set_clock(1000 + 61_000);
+    harness.detector.release();
+    assert!(is_neutral(&harness.next()));
+    let sent = harness.send(2, 62_100);
+    assert!(covered(&sent, 2, face_a()), "{sent:?}");
+    assert_eq!(harness.wait_status(|status| status.sent == 3).late, 1);
+}
+
+#[test]
+fn a_frame_taken_before_sleep_is_not_sent_after_wake() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 1000);
+    harness.cover.wait_held(1);
+    harness.deliver(2, 1100);
+    harness.detector.wait_frame(2);
+    // The machine sleeps for a minute while pair 2 waits behind the send.
+    harness.set_clock(1100 + 61_000);
+    harness.cover.release();
+    // Frame 1 was fresh when taken and turned late while it was drawn;
+    // pair 2 was late when taken.
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{sent:?}");
+    }
+    assert_eq!(harness.wait_status(|status| status.sent == 3).late, 2);
+}
+
+#[test]
+fn a_frame_shown_as_is_before_sleep_is_not_sent_after_wake() {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        cover: script(|n| {
+            if n == 2 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        settings: settings(FaceLostSetting::ShowAsIs),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(is_neutral(&harness.send(1, 0)));
+    harness.deliver(2, 600);
+    harness.cover.wait_held(1);
+    harness.set_clock(600 + 61_000);
+    harness.cover.release();
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
+    assert_eq!(harness.wait_status(|status| status.sent == 3).late, 1);
+}
+
+#[test]
+fn a_no_person_plan_is_not_reused_after_the_inference_timeout() {
+    // Frame 2 is shown as is (no face past the start-up window); then the
+    // detector hangs on frame 3. Frame 2 waits in the capture mailbox while
+    // frame 1 is held, so no capture timeout falls between them.
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            1 | 3 => Step::Hold([None, None]),
+            _ => NOTHING,
+        }),
+        settings: settings(FaceLostSetting::ShowAsIs),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    harness.deliver(2, 600);
+    harness.detector.release();
+    let shown = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+    let sent = harness.next_matching(|sent| sent.policy == shown);
+    assert_eq!(
+        bare_pixels(&sent, 2, whole_frame()),
+        (WIDTH * HEIGHT) as usize
+    );
+    harness.deliver(3, 700);
+    harness.detector.wait_held(2);
+    harness.skip_sent();
+    for _ in 0..2 {
+        assert!(is_neutral(&harness.next()));
+    }
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+}
+
+#[test]
+fn a_panic_in_inference_sends_neutral_and_the_detector_is_rebuilt() {
+    let mut harness = Setup {
+        detect: script(|n| if n == 2 { Step::Panic } else { one(face_a()) }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.deliver(2, 100);
+    harness.detector.wait_frame(2);
+    harness.skip_sent();
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(3, 200);
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(3));
+    assert!(covered(&sent, 3, face_a()), "{sent:?}");
+    assert_eq!(harness.detector.builds(), 2);
+    assert_eq!(harness.detector.alive(), 1);
+}
+
+#[test]
+fn a_panic_in_the_cover_sends_nothing_for_that_frame_then_recovers() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 2 {
+                CoverStep::Panic
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(covered(&harness.send(1, 0), 1, face_a()));
+    harness.deliver(2, 100);
+    harness.cover.wait_frame(2);
+    let sent = harness.send(3, 200);
+    assert!(covered(&sent, 3, face_a()), "{sent:?}");
+    assert_eq!(harness.cover.builds(), 2);
+    assert_eq!(harness.wait_status(|status| status.sent == 3).sent, 3);
+}
+
+#[test]
+fn panics_on_both_threads_never_exhaust_the_plans() {
+    // All three plans in use: the output holds frame 1's in the cover, the
+    // mailbox holds pair 2's, inference holds its own; then inference
+    // panics once and the cover twice.
+    let mut harness = Setup {
+        detect: script(|n| if n == 3 { Step::Panic } else { one(face_a()) }),
+        cover: script(|n| match n {
+            1 => CoverStep::Hold,
+            4 | 5 => CoverStep::Panic,
+            _ => CoverStep::Draw,
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 100);
+    harness.cover.wait_held(1);
+    for n in 2..=4 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.detector.wait_frame(n);
+        if n == 3 {
+            // Frame 3's pool slot must be free before frame 4 arrives, or
+            // the capture drops frame 4 (three slots: frames 1 to 3).
+            harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+        }
+    }
+    harness.wait_status(|status| status.dropped_pairs == 1);
+    harness.cover.release();
+    harness.cover.wait_frame(4);
+    harness.deliver(5, 500);
+    harness.cover.wait_frame(5);
+    harness.skip_sent();
+    for n in 6..=9 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+}
+
+#[test]
+fn a_detector_that_cannot_be_built_sends_neutral_and_reports_it() {
+    let mut harness = Setup {
+        detector_builds: script(|_| Some(DETECT_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(is_neutral(&harness.send(1, 0)));
+    assert!(is_neutral(&harness.send(2, 100)));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.inference, InferenceState::Failed(DETECT_RESTART));
+    assert_eq!(
+        harness.detector.builds(),
+        1,
+        "rebuilt before a capture timeout passed"
+    );
+    assert!(is_neutral(&harness.send(3, 31_000)));
+    assert_eq!(harness.detector.builds(), 2);
+}
+
+#[test]
+fn a_cover_that_cannot_be_built_sends_neutral_and_reports_it() {
+    let mut harness = Setup {
+        cover_builds: script(|build| (build == 0).then_some(RENDER_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(is_neutral(&harness.send(1, 0)));
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.output, Some(RENDER_RESTART));
+    // Built again once a capture timeout of capture time has passed.
+    assert!(covered(&harness.send(2, 31_000), 2, face_a()));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.output, None);
+}
+
+#[test]
+fn a_camera_that_cannot_be_made_reports_fatal_and_stops() {
+    let mut harness = Setup {
+        camera_fails: Some(OUTPUT_FATAL),
+        ..Setup::default()
+    }
+    .start();
+    let status = harness.wait_status(|status| !status.running);
+    assert_eq!(status.output, Some(OUTPUT_FATAL));
+    // The inference thread ends by itself, at the latest with its next
+    // frame; nothing is ever sent.
+    harness.deliver(1, 0);
+    harness.wait_status(|status| status.inference == InferenceState::Stopped);
+    assert_eq!(harness.detector.alive(), 0);
+    assert_eq!(harness.observer.sent(), 0);
+}
+
+#[test]
+fn a_camera_that_fails_to_start_sends_nothing_until_it_starts() {
+    let absent = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::WaitForDevice,
+    };
+    let mut harness = Setup {
+        camera: Box::new(move |camera| camera.fail_next_start(absent)),
+        ..Setup::default()
+    }
+    .start();
+    harness.wait_status(|status| status.output == Some(absent));
+    // The pair of frame 1 ends the wait; the camera starts and its first
+    // frame is the neutral one, not frame 1.
+    harness.deliver(1, 0);
+    assert!(is_neutral(&harness.next()));
+    assert!(covered(&harness.send(2, 100), 2, face_a()));
+}
+
+#[test]
+fn wake_from_sleep_at_the_same_size_sends_the_neutral_frame() {
+    let mut harness = Setup {
+        detect: script(|n| if n == 3 { NOTHING } else { one(face_a()) }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert!(covered(&harness.send(1, 0), 1, face_a()));
+    assert!(covered(&harness.send(2, 100), 2, face_a()));
+    // The wake: a capture error, then frames of a new generation an hour on.
+    harness.fail(TIMEOUT);
+    assert!(is_neutral(&harness.next()));
+    let sent = harness.send(3, 3_600_000);
+    assert!(is_neutral(&sent), "face A held across the sleep");
+    assert!(covered(&harness.send(4, 3_600_100), 4, face_a()));
+}
+
+#[test]
+fn model_returns_nothing_follows_the_cover_policy() {
+    use FaceLostSetting::*;
+    for face_lost in [StrongBlur, WholeFrameCover(WholeFrameFill::Solid), ShowAsIs] {
+        let mut harness = Setup {
+            detect: script(|_| NOTHING),
+            settings: settings(face_lost),
+            ..Setup::default()
+        }
+        .start();
+        harness.next();
+        assert!(
+            is_neutral(&harness.send(1, 0)),
+            "start-up under {face_lost:?}"
+        );
+        let sent = harness.send(2, 600);
+        assert_eq!(sent.policy, PolicyOutput::FaceNotFound(face_lost));
+        let bare = bare_pixels(&sent, 2, whole_frame());
+        if face_lost == ShowAsIs {
+            assert_eq!(bare, (WIDTH * HEIGHT) as usize);
+            let status = harness.wait_status(|status| status.sent == 3);
+            assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(ShowAsIs)));
+        } else {
+            assert_eq!(bare, 0, "{face_lost:?}");
+        }
+    }
+}
+
+#[test]
+fn settings_changed_while_running_take_effect() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    assert!(filled(&harness.send(1, 0), face_a(), COLOUR));
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render = render(OTHER_COLOUR);
+    harness.pipeline().set_settings(changed);
+    assert!(filled(&harness.send(2, 100), face_a(), OTHER_COLOUR));
+    assert_eq!(harness.cover.builds(), 2);
+}
+
+#[test]
+fn stop_joins_and_nothing_is_sent_afterwards() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 0);
+    harness.cover.wait_held(1);
+    drop(harness.capture.take());
+    let pipeline = harness.pipeline.take().unwrap();
+    let (done, stopped) = mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        pipeline.stop();
+        done.send(()).unwrap();
+    });
+    // Frame 1 is still being drawn, so `stop` cannot have returned.
+    assert!(
+        stopped.recv_timeout(Duration::from_millis(100)).is_err(),
+        "stop returned while a frame was in flight"
+    );
+    harness.cover.release();
+    stopped.recv_timeout(GUARD).unwrap();
+    stopper.join().unwrap();
+    let sent = harness.observer.sent();
+    assert_eq!(harness.cover.alive(), 0, "the output thread outlived stop");
+    assert_eq!(harness.observer.sent(), sent);
+}
+
+#[test]
+fn stop_returns_while_the_detector_is_hung() {
+    let mut harness = Setup {
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    let pipeline = harness.pipeline.take().unwrap();
+    let (done, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        pipeline.stop();
+        let _ = done.send(());
+    });
+    let returned = stopped.recv_timeout(Duration::from_secs(2));
+    harness.detector.release();
+    assert!(returned.is_ok(), "stop waited for the hung detector");
+}
+
+#[test]
+fn the_status_follows_what_was_sent() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    harness.send(1, 0);
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.published, Some(PolicyOutput::Covered));
+    assert_eq!(status.fallback, None);
+    assert_eq!((status.neutral_sent, status.capture), (1, None));
+    assert_eq!(status.inference, InferenceState::Running);
+    harness.fail(TIMEOUT);
+    harness.next();
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    assert_eq!((status.neutral_sent, status.capture), (2, Some(TIMEOUT)));
+    harness.send(2, 100);
+    let status = harness.wait_status(|status| status.sent == 4);
+    assert_eq!(status.capture, None);
+}
+
+#[test]
+fn a_dropped_frame_does_not_change_what_was_published() {
+    let mut harness = Setup {
+        camera: Box::new(|camera| camera.set_room(false)),
+        ..Setup::default()
+    }
+    .start();
+    harness.wait_status(|status| status.not_sent == 1);
+    harness.deliver(1, 0);
+    let status = harness.wait_status(|status| status.not_sent == 2);
+    assert_eq!(
+        (status.published, status.fallback, status.sent),
+        (None, None, 0)
+    );
+}
+
+#[test]
+fn after_a_send_error_the_next_frame_is_neutral() {
+    // The start-up frame's send fails; frame 1, which has a face, must
+    // still go out neutral.
+    let mut harness = Setup {
+        camera: Box::new(|camera| camera.fail_next_send(OUTPUT_RETRY)),
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(frame_number(&sent.bytes), None);
+    assert!(covered(&harness.send(2, 100), 2, face_a()));
+}
+
+#[test]
+fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
+    let capture = FakeCapture::new();
+    let (_camera, mut receivers) = open_fake(&capture, size(), std::num::NonZeroU8::MIN).unwrap();
+    let limits = Limits {
+        capture_timeout: Duration::from_millis(100),
+        output_limit: Duration::from_millis(100),
+    };
+    let started = Pipeline::start(
+        receivers.remove(0),
+        size(),
+        || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
+        || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
+        |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
+        settings(FaceLostSetting::StrongBlur),
+        limits,
+        PolicyConfig::default(),
+        std::sync::Arc::new(|| at(0)),
+    );
+    assert_eq!(started.err(), Some(OUTPUT_FATAL));
+}
+
+/// One scripted scene: each frame's time and the faces A and B detected in
+/// it.
+fn sequence() -> Vec<(u64, [Option<garim_core::PixelRect>; 2])> {
+    let (a, b) = (Some(face_a()), Some(face_b()));
+    let mut frames = Vec::new();
+    let mut add = |count: u64, faces| {
+        for _ in 0..count {
+            frames.push((100 * frames.len() as u64, faces));
+        }
+    };
+    add(4, [a, None]); // sitting still
+    add(2, [None, None]); // turning away within the grace period
+    add(1, [a, None]);
+    add(7, [None, None]); // turning away past it
+    add(1, [a, None]);
+    add(3, [a, b]); // two people
+    add(1, [None, b]); // a hand over face A
+    add(1, [a, b]);
+    add(8, [None, None]); // both leave
+    frames
+}
+
+#[test]
+fn scripted_sequences_keep_every_required_face_covered_under_each_face_lost_setting() {
+    use FaceLostSetting::*;
+    let grace = PolicyConfig::default().grace_period().as_millis() as u64;
+    for face_lost in [StrongBlur, WholeFrameCover(WholeFrameFill::Solid), ShowAsIs] {
+        let frames = sequence();
+        let script_frames = frames.clone();
+        let mut harness = Setup {
+            detect: script(move |n| Step::Faces(script_frames[n as usize - 1].1)),
+            settings: settings(face_lost),
+            ..Setup::default()
+        }
+        .start();
+        harness.next();
+        let mut last_seen = [None::<u64>; 2];
+        for (index, (time, faces)) in frames.iter().enumerate() {
+            let n = index as u32 + 1;
+            let sent = harness.send(n, *time);
+            for (seen, face) in last_seen.iter_mut().zip(faces) {
+                if face.is_some() {
+                    *seen = Some(*time);
+                }
+            }
+            // A face lost within the grace period makes the frame Holding,
+            // even while another is detected.
+            let held = last_seen.iter().zip(faces).any(|(seen, face)| {
+                face.is_none() && seen.is_some_and(|seen| time - seen <= grace)
+            });
+            let expected = if held {
+                PolicyOutput::Holding
+            } else if faces.iter().any(Option::is_some) {
+                PolicyOutput::Covered
+            } else {
+                PolicyOutput::FaceNotFound(face_lost)
+            };
+            assert_eq!(sent.policy, expected, "{face_lost:?}, frame {n}");
+            for (seen, face) in last_seen.iter().zip([face_a(), face_b()]) {
+                let Some(seen) = seen else { continue };
+                let bare = bare_pixels(&sent, n, face);
+                let held = time - seen <= grace;
+                if held || face_lost != ShowAsIs {
+                    assert_eq!(bare, 0, "{face_lost:?}, frame {n}: {sent:?}");
+                } else if bare > 0 {
+                    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(ShowAsIs));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_detector_that_restarts_on_every_frame_is_rebuilt_at_most_once_per_capture_timeout() {
+    let mut harness = Setup {
+        detect: script(|_| Step::Fail(DETECT_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for (n, time) in [(1, 0), (2, 100), (3, 200)] {
+        assert!(is_neutral(&harness.send(n, time)));
+    }
+    assert_eq!(harness.detector.builds(), 1);
+    assert!(is_neutral(&harness.send(4, 31_000)));
+    assert_eq!(harness.detector.builds(), 2);
+}
+
+#[test]
+fn a_cover_that_fails_to_build_is_rebuilt_at_most_once_per_capture_timeout() {
+    let mut harness = Setup {
+        cover_builds: script(|_| Some(RENDER_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for (n, time) in [(1, 0), (2, 100), (3, 200)] {
+        assert!(is_neutral(&harness.send(n, time)));
+    }
+    assert_eq!(harness.cover.builds(), 1);
+    assert!(is_neutral(&harness.send(4, 31_000)));
+    assert_eq!(harness.cover.builds(), 2);
+}
+
+#[test]
+fn a_panic_on_the_output_thread_outside_the_frame_stops_the_loop() {
+    // The clock panics when the output thread reads it for frame 1's age,
+    // outside the frame's panic boundary.
+    let mut harness = Setup {
+        clock_panics_at: Some(1000),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 1000);
+    harness.wait_status(|status| !status.running);
+    harness.deliver(2, 1100);
+    harness.wait_status(|status| status.inference == InferenceState::Stopped);
+    assert_eq!(harness.observer.sent(), 1);
+}
+
+#[test]
+fn a_face_lost_setting_changed_while_running_takes_effect_on_the_next_frame() {
+    use FaceLostSetting::*;
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    assert_eq!(
+        harness.send(2, 600).policy,
+        PolicyOutput::FaceNotFound(StrongBlur)
+    );
+    harness.pipeline().set_settings(settings(ShowAsIs));
+    assert_eq!(
+        harness.send(3, 700).policy,
+        PolicyOutput::FaceNotFound(ShowAsIs)
+    );
+}
+
+#[test]
+fn a_margin_changed_while_running_takes_effect_on_the_next_frame() {
+    // Face A spans columns 56 to 67; column 52 is outside its snug region
+    // (one pixel each side) and inside its very generous one (six).
+    let beside = rect(52, 36, 1);
+    let mut snug = settings(FaceLostSetting::StrongBlur);
+    snug.margin = garim_core::CoverMargin::Snug;
+    let mut harness = Setup {
+        settings: snug,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    assert_eq!(bare_pixels(&harness.send(1, 0), 1, beside), 1);
+    let mut generous = snug;
+    generous.margin = garim_core::CoverMargin::VeryGenerous;
+    harness.pipeline().set_settings(generous);
+    assert!(filled(&harness.send(2, 100), beside, COLOUR));
+}
+
+#[test]
+fn every_plan_comes_back_through_displaced_pairs() {
+    let mut harness = Setup {
+        detect: script(|n| one(moving(n))),
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 100);
+    harness.cover.wait_held(1);
+    for n in 2..=6 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.detector.wait_frame(n);
+        if n >= 3 {
+            let displaced = u64::from(n) - 2;
+            harness.wait_status(|status| status.dropped_pairs == displaced);
+        }
+    }
+    harness.cover.release();
+    harness.next();
+    harness.next();
+    for n in 7..=11 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(covered(&sent, n, moving(n)), "frame {n}: {sent:?}");
+    }
+    assert_eq!(harness.status_now().dropped_pairs, 4);
+}
+
+#[test]
+fn a_pair_exactly_at_the_limit_is_sent_and_one_millisecond_older_is_not() {
+    let mut harness = Setup {
+        detect: script(|_| Step::Hold([Some(face_a()), None])),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 1000);
+    harness.detector.wait_held(1);
+    harness.set_clock(1000 + 60_000);
+    harness.detector.release();
+    assert!(covered(&harness.next(), 1, face_a()));
+    harness.deliver(2, 70_000);
+    harness.detector.wait_held(2);
+    harness.set_clock(70_000 + 60_001);
+    harness.detector.release();
+    assert!(is_neutral(&harness.next()));
+}
+
+#[test]
+fn a_pair_whose_age_cannot_be_computed_is_not_sent() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    // The clock still reads 0 while the frame says it was captured at 5 s.
+    harness.deliver_ahead_of_clock(1, 5000, size());
+    assert!(is_neutral(&harness.next()));
+}
+
+#[test]
+fn wait_for_status_gives_up_on_a_predicate_that_never_holds() {
+    // Capture timeouts keep frames flowing, and so the status changing.
+    let harness = Setup {
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    let gave_up = harness.pipeline().wait_for_status(|_| false, GUARD, 10);
+    assert_eq!(gave_up, None);
+    assert!(harness.observer.sent() >= 2, "frames were not flowing");
+}

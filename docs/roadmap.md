@@ -1104,3 +1104,59 @@ Added to later tasks by the work so far:
   For phase 2: `CoverRegion` carries the clipped rect only, so a face
   clipped at one edge gets blocks up to its aspect ratio finer; the
   caller rebuilds `FrameCover` on every new capture generation.
+- **P2.1, the frame loop on fakes** (2026-12-01). `garim-app::pipeline`
+  runs an inference thread and an output thread between one camera
+  receiver and one virtual camera, generic over the detector (`Detect`),
+  the cover and the camera, and tested on the crates' fakes only; no
+  real camera, model, ONNX Runtime or driver is touched, and `main` is
+  still empty. Decided, with precedent:
+  - **A plan covers only the frame it was made for.** The inference
+    thread hands each frame together with its own plan to the output
+    thread (one receiver, a one-slot newest-wins mailbox), so a cover is
+    drawn where the face was in the very frame sent, however fast it
+    moves; the output rate is the inference rate. MediaPipe
+    (`face_detection_mobile_gpu.pbtxt`, `synchronization.md`) and deface
+    keep result and frame together; obs-backgroundremoval and
+    obs-face-tracker draw the newest frame with an older result. A
+    misplaced cover is a bare face; a lower frame rate is not. Cost: on
+    a machine where one detection takes longer than a frame period the
+    output falls below 30 fps (17.4 ms on an M1; a 2018-class laptop is
+    unmeasured). This settles both bullets of issue #10's "old plan"
+    question for this loop; `max_plan_age` itself stays provisional.
+  - **Inference that hangs.** ONNX Runtime has no run timeout and no
+    project found documents a watchdog that falls back; the output
+    thread sends the neutral frame itself when no frame-and-plan
+    arrives within `output_limit`, and does not send a pair older than
+    that in capture time (measured on the injected sleep-counting
+    clock, ADR-0017; checked when taken and again after the cover
+    drew). Ceiling 333 ms (ADR-0011's driver freshness); the value is
+    P2.2's. Residual: a sleep that begins in the about one millisecond
+    between the last check and the copy into driver memory can still
+    send a frame from before it.
+  - **After a panic** the detector, tracker and policy (inference) or
+    the cover (output) are dropped and built again; MediaPipe destroys a
+    failed calculator, obs-backgroundremoval keeps its session.
+  Every error, timeout and panic ends in the neutral frame: tests for a
+  camera unplugged, a capture timeout, a device switch, a frame of
+  another size, inference errors, a hung detector, a late pair, a pair
+  from before a sleep, panics in inference and in the cover, stages and
+  a camera that cannot be built, a failed send, and stop. Twenty-five
+  wrong implementations tried by the implementer are each caught by a
+  test, and so were the red team's, except one in the plan hand-off that
+  a unit test of the mailbox now catches; the loop allocates
+  nothing per frame. `garim-vcam`'s fake gained an observer for these
+  tests (task 1). Not done here, for P2.2 and partly with the
+  maintainer: `main` with the two ONNX Runtime switches and ADR-0007's
+  emptied-environment test; core dumps and error reports off
+  (ADR-0008); the real detector behind `Detect` ("model fails to load"
+  and "runtime cannot be initialised" are tested only as a factory that
+  fails); the real camera and `SinkCamera`; `garim-capture`'s capture
+  clock made public for the loop; the values of the two limits; start-up
+  time; wake from sleep on the real system; the preview (after A4).
+  Open for the maintainer: `testing.md` says "there is no clock type",
+  while this loop takes an injected clock because ADR-0017 needs the
+  sleep-counting one; the rule's wording should say which. Not checked
+  from the Mac: `garim-app`'s clippy for a Linux target (GTK through
+  `tray-icon` does not cross-compile here); CI builds it. A1b's
+  sequence generator still lives in `garim-core`'s integration tests;
+  the loop's sequences are a small local script.

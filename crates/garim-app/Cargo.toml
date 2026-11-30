@@ -22,3 +22,9 @@ fluent-bundle.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# The fakes the pipeline's tests drive it with; only a dev-dependency may
+# enable these test-only features (garim-core's convention test checks).
+garim-capture = { workspace = true, features = ["fake"] }
+garim-vcam = { workspace = true, features = ["fake"] }

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the loop reports to the app: what was last sent and why, and how
+//! each stage is doing. Holds no pixel, rect, landmark or device id.
+
+use garim_core::{Fallback, PolicyOutput, StageError};
+
+/// How the inference side is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferenceState {
+    /// Detections are arriving.
+    Running,
+    /// No plan has arrived yet, a panic is being recovered from, or the
+    /// output waited longer than [`super::Limits::output_limit`] for one.
+    Unavailable,
+    /// The detector failed (to build, or with `Fatal`); frames are neutral.
+    Failed(StageError),
+    /// The inference thread has ended: the loop was stopped, or gave up
+    /// because the virtual camera could not be made.
+    Stopped,
+}
+
+/// A copy of the loop's state, read with [`super::Pipeline::status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    /// The policy of the last frame the driver took (`SendOutcome::Sent`),
+    /// as published, so a frame that fell back reads as `Neutral`. `None`
+    /// before the first.
+    pub published: Option<PolicyOutput>,
+    /// Why that frame is neutral, if `compose` said.
+    pub fallback: Option<Fallback>,
+    /// The last capture error, cleared by the next frame.
+    pub capture: Option<StageError>,
+    /// The inference side.
+    pub inference: InferenceState,
+    /// The last error of the output side: making or starting the camera,
+    /// building the cover, or a send. Cleared by the next frame sent.
+    pub output: Option<StageError>,
+    /// Whether the output thread runs; `false` once it ended: stopped, gave
+    /// up because the camera could not be made, or ended by a panic.
+    pub running: bool,
+    /// Frames the driver took.
+    pub sent: u64,
+    /// Of those, neutral frames.
+    pub neutral_sent: u64,
+    /// Frames composed but not taken (`Dropped`, `NotFeeding`,
+    /// `NothingToSend`).
+    pub not_sent: u64,
+    /// Frame-and-plan pairs replaced in the mailbox before the output took
+    /// them.
+    pub dropped_pairs: u64,
+    /// Pairs sent as the neutral frame because they were older than
+    /// `Limits::output_limit` when taken, or turned so while drawn (a
+    /// sleep, a stall). The second kind also shows as `fallback`
+    /// `CoverFailed` with stage `Output`; this count is what tells such a
+    /// timing drop from a cover failure.
+    pub late: u64,
+}
+
+impl Status {
+    pub(super) const STARTING: Status = Status {
+        published: None,
+        fallback: None,
+        capture: None,
+        inference: InferenceState::Unavailable,
+        output: None,
+        running: true,
+        sent: 0,
+        neutral_sent: 0,
+        not_sent: 0,
+        dropped_pairs: 0,
+        late: 0,
+    };
+}
+
+/// One `tracing` event when what was published, its fallback or the
+/// inference state changes; state names only.
+pub(super) fn log_change(before: &Status, after: &Status) {
+    if (before.published, before.fallback) != (after.published, after.fallback) {
+        tracing::info!(published = ?after.published, fallback = ?after.fallback, "output changed");
+    }
+    if before.inference != after.inference {
+        tracing::info!(inference = ?after.inference, "inference state changed");
+    }
+}

@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The frame loop: an inference thread and an output thread between one
+//! camera receiver and one virtual camera.
+//!
+//! The inference thread takes each frame, detects, tracks and decides its
+//! [`CoverPlan`](garim_core::CoverPlan), and hands the frame **together
+//! with its own plan** to the output thread through a one-slot mailbox in
+//! which the newest pair replaces a waiting one. The output thread composes
+//! that frame with that plan and nothing else, so a cover is drawn where
+//! the face was in the very frame that is sent. MediaPipe does the same
+//! (`face_detection_mobile_gpu.pbtxt` draws on the throttled input stream;
+//! `synchronization.md`: packets with one timestamp are processed
+//! together), as does deface (`deface.py`, detect then cover the same
+//! frame); `docs/roadmap.md`, section 9, P2.1. The output rate is the
+//! inference rate.
+//!
+//! Invariants:
+//! - every error, timeout and panic on either thread ends in the neutral
+//!   frame, never the camera picture (ADR-0004): a capture error travels
+//!   with its pair and becomes neutral on the next send; a pair older than
+//!   [`Limits::output_limit`] in capture time is not sent; when no pair
+//!   arrives within that limit the output thread sends neutral itself;
+//! - no `Instant` is read: ages are measured with the injected [`Clock`],
+//!   the sleep-counting capture clock in production (ADR-0017);
+//! - after start the loop allocates nothing per frame in Garim's code: the
+//!   three plans are made once and only move between the threads;
+//! - no lock is held across `detect`, a cover or a send; no frame, rect or
+//!   landmark is logged.
+
+mod handoff;
+mod inference;
+mod output;
+mod status;
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use garim_capture::FrameReceiver;
+use garim_core::{
+    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting, Frame, FrameSize,
+    PolicyConfig, Recovery, Stage, StageError,
+};
+use garim_render::RenderSettings;
+use garim_vcam::VirtualCamera;
+use garim_vision::Detection;
+
+use handoff::Slot;
+pub use status::{InferenceState, Status};
+
+/// What the inference thread runs on each frame. `YunetDetector` gets an
+/// implementation when the real detector is wired in.
+pub trait Detect {
+    /// The faces found in `frame`. An `Err` is never read as "no face": the
+    /// frame goes neutral and the tracker is not updated. A `Restart` or
+    /// `Fatal` recovery drops the detector; after `Fatal` none is built
+    /// again.
+    fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError>;
+}
+
+/// The sleep-counting capture clock: what "now" is for the late-pair rule.
+/// Must read the same clock the capture backend stamps frames with.
+pub type Clock = Arc<dyn Fn() -> CaptureTime + Send + Sync>;
+
+/// The user's choices the loop reads once per frame; replaced whole with
+/// [`Pipeline::set_settings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// What to send once no face is detected or held.
+    pub face_lost: FaceLostSetting,
+    /// How far the cover reaches beyond each face box.
+    pub margin: CoverMargin,
+    /// How the cover draws; a change rebuilds the cover through the
+    /// factory given to [`Pipeline::start`].
+    pub render: RenderSettings,
+}
+
+/// The loop's two time limits, both in real waiting time except where said.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// How long the inference thread waits for each camera frame before it
+    /// hands a capture timeout to the output. Also how long it pauses after
+    /// a capture error that retrying cannot fix, and the capture time
+    /// between two attempts to build a detector that failed with `Restart`.
+    pub capture_timeout: Duration,
+    /// How long the output thread waits for a frame-and-plan before it sends
+    /// the neutral frame itself, and the oldest a pair may be, in capture
+    /// time from its frame's capture to the moment it is taken, to be sent.
+    ///
+    /// The ceiling is the driver's freshness limit of 333 ms (ADR-0011),
+    /// so the host's neutral frame arrives before the driver's placeholder.
+    /// The floor is a latency: one camera frame period plus conversion, two
+    /// detections (a frame may wait one detection in the mailbox, then be
+    /// detected) and one compose and send. Below the floor frames go
+    /// neutral between camera frames; that is correct, not a fault.
+    pub output_limit: Duration,
+}
+
+/// The running loop. Dropping it stops it as [`Pipeline::stop`] does.
+pub struct Pipeline {
+    shared: Arc<Shared>,
+    output: Option<JoinHandle<()>>,
+    inference: Option<JoinHandle<()>>,
+    capture_timeout: Duration,
+}
+
+/// The error `start` returns for limits it refuses or a thread it cannot
+/// spawn: a host bug or an exhausted system, neither of which retrying fixes.
+const START_FAILED: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Fatal,
+};
+
+impl Pipeline {
+    /// Starts the inference and output threads for frames of `size`.
+    ///
+    /// `receiver` is the camera's one receiver. The output thread calls
+    /// `make_camera` and starts the camera; the inference thread calls
+    /// `make_detector` and the output thread `make_cover`, each at its
+    /// start, after a panic and after a `Restart` error (`make_cover` also
+    /// when the render settings change). `clock` reads the capture clock.
+    ///
+    /// Fails with stage `Output`, `Fatal`, unless `limits.capture_timeout <
+    /// limits.output_limit` (so a silent camera reaches the output as
+    /// capture errors before the watchdog fires, and a watchdog firing
+    /// means inference is stuck), and when a thread cannot be spawned.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each factory goes to its own thread; a struct would only rename them"
+    )]
+    pub fn start<D, C, V>(
+        receiver: FrameReceiver,
+        size: FrameSize,
+        make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
+        make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+        settings: Settings,
+        limits: Limits,
+        policy: PolicyConfig,
+        clock: Clock,
+    ) -> Result<Pipeline, StageError>
+    where
+        D: Detect + 'static,
+        C: Cover + 'static,
+        V: VirtualCamera + 'static,
+    {
+        if limits.capture_timeout >= limits.output_limit {
+            return Err(START_FAILED);
+        }
+        let [first, second, third] =
+            [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
+        let shared = Arc::new(Shared::new(settings, Slot::new([second, third])));
+        let mut pipeline = Pipeline {
+            shared: Arc::clone(&shared),
+            output: None,
+            inference: None,
+            capture_timeout: limits.capture_timeout,
+        };
+        let context = Context {
+            shared,
+            size,
+            limits,
+            policy,
+            clock,
+        };
+        let for_output = context.clone();
+        pipeline.output = Some(spawn("garim-output", move || {
+            let _done = OutputDone(&for_output.shared);
+            output::run(&for_output, make_camera, make_cover);
+        })?);
+        pipeline.inference = Some(spawn("garim-inference", move || {
+            let _done = InferenceDone(&context.shared);
+            inference::run(&context, receiver, make_detector, first);
+        })?);
+        Ok(pipeline)
+    }
+
+    /// Replaces the settings; each thread reads them on its next frame.
+    pub fn set_settings(&self, settings: Settings) {
+        *lock(&self.shared.settings) = settings;
+    }
+
+    /// A copy of the current status.
+    pub fn status(&self) -> Status {
+        lock(&self.shared.status).0
+    }
+
+    /// Blocks until `until` holds for the status, and returns the status
+    /// it held for. Returns `None` when `guard` passes with no status
+    /// change, or after `changes` status changes with `until` still
+    /// false: a count rather than a total time, since this module reads no
+    /// clock, so a predicate that never holds gives up in bounded time even
+    /// while frames keep changing the status. For a caller that must react
+    /// to a change rather than poll for it (the tests; a window waiting on
+    /// a state). `until` runs on a copy, outside the lock, so the loop never
+    /// waits behind it and it may call [`Pipeline::status`].
+    pub fn wait_for_status(
+        &self,
+        mut until: impl FnMut(&Status) -> bool,
+        guard: Duration,
+        changes: u64,
+    ) -> Option<Status> {
+        let mut current = lock(&self.shared.status);
+        for _ in 0..=changes {
+            let (status, version) = *current;
+            drop(current);
+            if until(&status) {
+                return Some(status);
+            }
+            let (next, wait) = self
+                .shared
+                .status_changed
+                .wait_timeout_while(lock(&self.shared.status), guard, |(_, now)| *now == version)
+                .unwrap_or_else(PoisonError::into_inner);
+            if wait.timed_out() {
+                return None;
+            }
+            current = next;
+        }
+        None
+    }
+
+    /// Stops the loop. Joins the output thread, which owns the camera, so
+    /// nothing is sent after this returns. Then waits up to twice the
+    /// capture timeout for the inference thread; one still inside a hung
+    /// `detect` is left detached (logged) and exits when the run returns,
+    /// without handing anything over.
+    pub fn stop(mut self) {
+        self.shut_down();
+    }
+
+    fn shut_down(&mut self) {
+        let shared = &self.shared;
+        shared.request_stop();
+        if let Some(output) = self.output.take()
+            && output.join().is_err()
+        {
+            tracing::error!("output thread ended by a panic");
+        }
+        let Some(inference) = self.inference.take() else {
+            return;
+        };
+        let halt = lock(&shared.halt);
+        let (halt, _) = shared
+            .halt_changed
+            .wait_timeout_while(halt, self.capture_timeout.saturating_mul(2), |halt| {
+                !halt.inference_done
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if halt.inference_done {
+            drop(halt);
+            if inference.join().is_err() {
+                tracing::error!("inference thread ended by a panic");
+            }
+        } else {
+            tracing::warn!("inference thread left running inside a hung detection");
+        }
+    }
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+impl std::fmt::Debug for Pipeline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pipeline").finish_non_exhaustive()
+    }
+}
+
+fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, StageError> {
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(body)
+        .map_err(|_| START_FAILED)
+}
+
+/// What both threads read.
+#[derive(Clone)]
+struct Context {
+    shared: Arc<Shared>,
+    size: FrameSize,
+    limits: Limits,
+    policy: PolicyConfig,
+    clock: Clock,
+}
+
+/// State shared by the handle and the two threads. Each lock is held only
+/// to move or copy a small value, never across a detection, a cover or a
+/// send, and nothing that can panic runs under it, so a poisoned lock is
+/// recovered as it is.
+struct Shared {
+    stop: AtomicBool,
+    halt: Mutex<Halt>,
+    halt_changed: Condvar,
+    settings: Mutex<Settings>,
+    /// The status and a count of its changes, which lets a waiter that
+    /// looked at a copy know whether it missed one.
+    status: Mutex<(Status, u64)>,
+    status_changed: Condvar,
+    slot: Slot,
+}
+
+struct Halt {
+    inference_done: bool,
+}
+
+impl Shared {
+    fn new(settings: Settings, slot: Slot) -> Shared {
+        let shared = Shared {
+            stop: AtomicBool::new(false),
+            halt: Mutex::new(Halt {
+                inference_done: false,
+            }),
+            halt_changed: Condvar::new(),
+            settings: Mutex::new(settings),
+            status: Mutex::new((Status::STARTING, 0)),
+            status_changed: Condvar::new(),
+            slot,
+        };
+        // On Apple systems std's `Mutex` and `Condvar` box their pthread
+        // primitive on first use; using each once here keeps that
+        // allocation out of the frame path (as `garim-capture` does).
+        drop(lock(&shared.settings));
+        drop(lock(&shared.halt));
+        shared.halt_changed.notify_all();
+        drop(lock(&shared.status));
+        shared.status_changed.notify_all();
+        shared
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Sets the stop flag and wakes every wait the loop's own code owns.
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        drop(lock(&self.halt));
+        self.halt_changed.notify_all();
+        self.slot.wake();
+    }
+
+    /// Waits up to `timeout` or until stop is requested.
+    fn pause(&self, timeout: Duration) {
+        let halt = lock(&self.halt);
+        let _ = self
+            .halt_changed
+            .wait_timeout_while(halt, timeout, |_| !self.stopping());
+    }
+
+    fn settings(&self) -> Settings {
+        *lock(&self.settings)
+    }
+
+    /// Applies `change` to the status, logs a change of what was published
+    /// or of inference's state, and wakes [`Pipeline::wait_for_status`].
+    fn update_status(&self, change: impl FnOnce(&mut Status)) {
+        let mut status = lock(&self.status);
+        let before = status.0;
+        change(&mut status.0);
+        status.1 = status.1.wrapping_add(1);
+        let after = status.0;
+        drop(status);
+        status::log_change(&before, &after);
+        self.status_changed.notify_all();
+    }
+}
+
+/// Marks the output thread ended when it drops, however it ends (a panic
+/// outside the frame's `catch` included): the status says the loop no
+/// longer runs, and the inference thread is told to stop.
+struct OutputDone<'a>(&'a Shared);
+
+impl Drop for OutputDone<'_> {
+    fn drop(&mut self) {
+        // Stop first: whoever sees `running == false` must find the stop
+        // flag set, or the inference thread can take one more frame, find
+        // no stop, and wait a whole capture timeout in `next_frame`.
+        self.0.request_stop();
+        self.0.update_status(|status| status.running = false);
+    }
+}
+
+/// Marks the inference thread ended when it drops, however the thread ends.
+struct InferenceDone<'a>(&'a Shared);
+
+impl Drop for InferenceDone<'_> {
+    fn drop(&mut self) {
+        self.0
+            .update_status(|status| status.inference = InferenceState::Stopped);
+        lock(&self.0.halt).inference_done = true;
+        self.0.halt_changed.notify_all();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `body`, turning a panic into `None`. The panic's message is the
+/// default hook's to print; nothing here logs the payload, which could
+/// hold anything.
+fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(body)).ok()
+}
