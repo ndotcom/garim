@@ -1006,3 +1006,23 @@ Added to later tasks by the work so far:
   up to its capacity of old samples is leaked and only the extension's
   freshness gate keeps them from being shown late. Next: A5.3, the
   usage monitor.
+- **A1b, the policy's named scenarios** (2026-11-30).
+  `crates/garim-core/tests/policy_sequences.rs` runs thirteen scripted
+  scenarios (fifteen sequences) through the real `CoverPolicy` and
+  `compose` under all four face-lost settings and three margins. A
+  ledger keyed by ground-truth identity, restated from ADR-0004 and the
+  maintainer's decisions and importing nothing from the policy, judges
+  the state and the pixels of every output frame. The real policy passes
+  every frame; eighteen deliberately wrong policies are each rejected by
+  a named scenario, among them one that forgets a remembered face after
+  2 s and one that does not enlarge a held region. What it does not
+  prove: anything about a real cover (the cover is a stand-in that marks
+  the plan's regions); the margin setting's reach (the policy's unit
+  tests do); faces under 16 px or never detected (decision 7, issue
+  #38: counted as residuals, and every scenario but the declared
+  neighbour case asserts none). For A3's design: the renderer needs its
+  own oracle for blur strength and smoothing. For phase 2: the same
+  sequences use only the public API, so they can drive the whole
+  pipeline. Owed in the serial documentation task: `Cover::cover`'s doc
+  should say that under `Covered` and `Holding` pixels outside every
+  region may be the camera's.
