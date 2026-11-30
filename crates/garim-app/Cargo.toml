@@ -28,3 +28,5 @@ tracing-subscriber.workspace = true
 # enable these test-only features (garim-core's convention test checks).
 garim-capture = { workspace = true, features = ["fake"] }
 garim-vcam = { workspace = true, features = ["fake"] }
+# The run hook that lets the real-detector test count model runs.
+garim-vision = { workspace = true, features = ["test-hooks"] }
