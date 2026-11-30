@@ -45,6 +45,10 @@ and the Windows filter are small, well-trodden native components we can
 start from existing code, while everything with privacy semantics lives in
 Rust. The IPC contract (frame ring + control events) is defined once in a
 C header generated from Rust (`cbindgen`) and consumed by both drivers.
+Amended 2026-11-30 by ADR-0011: on macOS there is no ring and no generated
+header; the host feeds the extension's sink stream through Core Media I/O.
+The ring and the header remain the starting point for Windows and Linux,
+whose transport ADRs decide them.
 
 ### Consequences
 
@@ -64,7 +68,8 @@ C header generated from Rust (`cbindgen`) and consumed by both drivers.
 
 `platform/macos` and `platform/windows` build in CI on their OS; an
 integration test feeds frames through the IPC ring to a test consumer and
-asserts the driver emits a placeholder frame after the freshness timeout.
+asserts the driver emits a placeholder frame after the freshness timeout
+(on macOS: through the sink stream, with the tests ADR-0011 names).
 
 ## Pros and Cons of the Options
 
