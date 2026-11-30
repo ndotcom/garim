@@ -105,12 +105,15 @@ this on 2026-11-30.
 
 **Allocation inside a run** (approved by the maintainer on 2026-11-30).
 `ort::Session::run` allocates on the Rust heap even with pre-allocated
-outputs: four times per call for YuNet's twelve outputs, because `ort`
-rc.15 keeps at most four outputs on the stack (`src/util/stack.rs` L15;
-the two `SmallVec`s of `resolve_outputs` in `session/run_options.rs`
-L130-140, `session/run.rs` L241-247 and L270-282). Track A2 counted this
-in `ort`'s source; its allocation test pins exactly four per run, so an
-`ort` bump that changes the number fails it and is reviewed. ONNX
+outputs. Measured by track A2's allocation test with a counting
+allocator, the run call apart from the code around it: four allocations
+and two reallocations per call for YuNet's twelve outputs, and none in
+Garim's code around the run. (Counted beforehand in `ort`'s source as
+four: rc.15 keeps at most four outputs on the stack, `src/util/stack.rs`
+L15, `session/run_options.rs` L130-140, `session/run.rs` L241-247 and
+L270-282; the two reallocations are its buffers growing once each.) The
+test pins both numbers, so an `ort` bump that changes them fails it and
+is reviewed. ONNX
 Runtime's own C++ allocations inside the run are invisible to a Rust
 counting allocator. The hot-path rule (`CLAUDE.md`, `rust.md`) excepts
 these, the runtime's own allocations only: Garim's code around the run

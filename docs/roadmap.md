@@ -916,3 +916,24 @@ Added to later tasks by the work so far:
   Still owed by a serial documentation task: the comments in `cover.rs`
   and `signal.rs` that call the margins and the grace period provisional
   (issue #33 closes with it).
+- **A2, the detector and the tracker** (2026-11-30). `garim-vision` has
+  `YunetDetector` (frames of 1280x720, 1920x1080, 640x480 and 640x360
+  only, reduced by whole-number block averaging; the provisional rule of
+  issue #38; NMS at 0.3; more than 750 boxes is an error) and
+  `FaceTracker` (greedy association by box overlap at 0.3; a missed face
+  held for 1 s as `Predicted`; ids never reused in a generation; more
+  than 32 faces is an error). Measured: no allocation in Garim's code per
+  `detect` or `update`; four allocations and two reallocations inside
+  `ort`'s run (ADR-0007's note corrected from the source count of four).
+  Medians on an Apple M1 under load: pre-processing 0.85 ms at 720p and
+  1.8 ms at 1080p, decoding and NMS 0.08 to 0.23 ms, tracking 0.05 ms,
+  one whole `detect` at 720p 17.3 ms; `BUDGETS.md` takes its rows with
+  A1c. Fifteen mutations of the code were caught by the first test suite
+  and four gaps were closed after review (the NMS threshold was pinned by
+  no fixed input; the broken-detector path; two property tests that a
+  stub passed). Handed to phase 2's design: a run that is slow or never
+  returns needs the pipeline's own time limit and a test there; after a
+  detect error the tracker's `update` is skipped and the frame is
+  neutral, with a test; `NoPerson` must keep coming from the person
+  signal, never from an empty detection list, because the rule drops
+  small faces.

@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One criterion group per stage of detection and tracking: pre-processing,
+//! decoding with NMS, the tracker, and a full detect with the real model
+//! (which needs `GARIM_ONNXRUNTIME_TEST_LIBRARY`). Synthetic inputs only.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark setup; a failed setup ends the run"
+)]
+
+use std::hint::black_box;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use garim_core::test_support::fixed_generation;
+use garim_core::{
+    CaptureTime, CoverPolicy, FaceLandmarks, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat,
+    PixelRect,
+};
+use garim_vision::hooks::Stages;
+use garim_vision::runtime::onnx_runtime;
+use garim_vision::{Detection, DetectionRule, FaceTracker, YunetDetector};
+
+/// A frame of `width` by `height` filled with a gradient, so no block is
+/// uniform.
+fn gradient(width: u32, height: u32) -> FrameBuffer {
+    let size = FrameSize::new(width, height).unwrap();
+    let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut view = buffer.frame_mut();
+    for (i, byte) in view.plane_mut().0.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    buffer
+}
+
+fn at(millis: u64) -> CaptureTime {
+    CaptureTime::from_duration(Duration::from_millis(millis))
+}
+
+fn preprocess(c: &mut Criterion) {
+    let mut group = c.benchmark_group("preprocess");
+    for (name, (width, height)) in [("720p", (1280, 720)), ("1080p", (1920, 1080))] {
+        let buffer = gradient(width, height);
+        let frame = buffer.frame(fixed_generation(1), 0, at(0));
+        let mut stages = Stages::new();
+        group.bench_function(name, |b| b.iter(|| black_box(stages.preprocess(&frame))));
+    }
+    group.finish();
+}
+
+fn decode_nms(c: &mut Criterion) {
+    let mut group = c.benchmark_group("decode_nms");
+    let size = FrameSize::new(1280, 720).unwrap();
+    let mut blank = Stages::new();
+    group.bench_function("blank", |b| {
+        b.iter(|| black_box(blank.decode(size).map(<[_]>::len)))
+    });
+    // Every prior above the threshold with boxes that all overlap: the
+    // whole buffer is decoded and sorted, and NMS keeps one.
+    let mut crowded = Stages::new();
+    for (head, cols) in [(0, 80), (1, 40), (2, 20)] {
+        for prior in 0..cols * cols {
+            crowded.set_prior(
+                (head, prior % cols, prior / cols),
+                0.9,
+                [0.0, 0.0, 6.0, 6.0],
+            );
+        }
+    }
+    group.bench_function("8400_overlapping", |b| {
+        b.iter(|| black_box(crowded.decode(size).map(<[_]>::len)))
+    });
+    group.finish();
+}
+
+fn faces(count: usize, shift: i32) -> Vec<Detection> {
+    let point = LandmarkPoint { x: 0, y: 0 };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    (0..count)
+        .map(|i| {
+            let (column, row) = ((i % 8) as i32, (i / 8) as i32);
+            let rect = PixelRect {
+                x: 150 * column + shift,
+                y: 150 * row,
+                width: 100,
+                height: 100,
+            };
+            Detection::new(rect, 0.9, landmarks).unwrap()
+        })
+        .collect()
+}
+
+fn track_update(c: &mut Criterion) {
+    let buffer = gradient(16, 16);
+    let frames = [
+        faces(CoverPolicy::MAX_FACES, 0),
+        faces(CoverPolicy::MAX_FACES, 5),
+    ];
+    let mut tracker = FaceTracker::new();
+    let mut millis = 0;
+    c.bench_function("track_update/max_faces", |b| {
+        b.iter(|| {
+            millis += 33;
+            let stamp = buffer
+                .frame(fixed_generation(1), millis, at(millis))
+                .stamp();
+            let detections = &frames[(millis / 33 % 2) as usize];
+            black_box(tracker.update(stamp, detections).map(<[_]>::len))
+        })
+    });
+}
+
+fn library() -> PathBuf {
+    match std::env::var_os("GARIM_ONNXRUNTIME_TEST_LIBRARY") {
+        Some(path) => PathBuf::from(path),
+        None => panic!(
+            "GARIM_ONNXRUNTIME_TEST_LIBRARY is not set: run `python3 scripts/fetch_onnxruntime.py`"
+        ),
+    }
+}
+
+fn detect_720p(c: &mut Criterion) {
+    let runtime = onnx_runtime(&library()).unwrap();
+    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/yunet/face_detection_yunet_2023mar.onnx");
+    let mut detector = YunetDetector::new(runtime, &model, DetectionRule::default()).unwrap();
+    let buffer = gradient(1280, 720);
+    let frame = buffer.frame(fixed_generation(1), 0, at(0));
+    c.bench_function("detect_720p", |b| {
+        b.iter(|| black_box(detector.detect(&frame).map(<[_]>::len)))
+    });
+}
+
+criterion_group!(benches, preprocess, decode_nms, track_update, detect_720p);
+criterion_main!(benches);
