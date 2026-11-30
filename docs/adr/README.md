@@ -17,4 +17,4 @@ the `/adr` skill.
 | [0009](0009-windows-filter-binaries-and-macos-architecture.md) | Windows filter for x86, x64 and Arm64X; Apple Silicon only on macOS | accepted |
 | [0010](0010-no-ip-networking-local-ipc-allowed.md) | "No network" means no IP networking; local IPC is allowed in named forms | accepted |
 | [0011](0011-macos-transport-cmio-sink-stream.md) | macOS transport: the host feeds the camera extension through its Core Media I/O sink stream | accepted |
-| [0012](0012-virtual-camera-lifecycle-behaviour.md) | How Garim Camera behaves around the host's life: listed always, host resident, camera released at once | proposed |
+| [0012](0012-virtual-camera-lifecycle-behaviour.md) | Garim Camera is always listed; the host starts when the camera is read and quits when it is not | proposed |

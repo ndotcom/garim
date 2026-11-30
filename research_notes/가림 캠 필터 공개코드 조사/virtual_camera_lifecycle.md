@@ -135,3 +135,53 @@ none: from those only behaviour and numbers are taken.
   identifier; anarlog reads the signing identity through a private call.
 - Rust bindings: moq-dev/studio uses `objc2-core-media-io` 0.3; proteus,
   camera-center and picoo-camera write `extern "C"` blocks by hand.
+
+## 7. Starting the host on demand, with nothing resident (2026-11-30)
+
+- macOS, launchd. `man xpc_events`: `com.apple.iokit.matching` and
+  `com.apple.notifyd.matching` are the only supported event streams, and a
+  job with `LaunchEvents` is launched when a notification of the given
+  name is posted with `notify_post(3)`. `man 3 notify`: names live in a
+  namespace shared by all clients; only `com.apple.system.*` and
+  `user.uid.<uid>.*` are protected. Apple DTS: "If you want truly global
+  notifications, use Darwin notifications", with a warning that several
+  users can be logged in at once
+  (<https://developer.apple.com/forums/thread/750543>). The camera
+  extension's sandbox profile (`/System/Library/Sandbox/Profiles/cmioextension.sb`,
+  through `system.sb`) allows the lookup of the notification centre and
+  names no rule against posting; whether a post from the extension reaches
+  a per-user agent was not tested, and no project doing it was found
+  (searched the forums for "notify_post system extension LaunchAgent
+  notifyd.matching").
+- macOS, a resident helper. Apple DTS recommends "a lightweight agent that
+  runs all time in every GUI login context", which starts the main program
+  with `NSWorkspace`; a daemon launching an application is "actively
+  unsupported" (<https://developer.apple.com/forums/thread/727396>).
+  Nothing in macOS launches the containing application when a camera
+  extension gets a client.
+- Windows, DirectShow. akvirtualcamera's bridge, loaded inside the reader,
+  starts its service with a detached `CreateProcessA` when it is not
+  running (`webcamoid/akvirtualcamera@9cf77ae`, `ipcbridge.cpp` L829-848,
+  `utils.cpp` L1656-1663). OBS, softcam and Unity Capture launch nothing.
+  Chromium runs video capture in a utility process without a sandbox
+  (`content_features.cc` L1171, `video_capture_service.mojom` L30 at
+  `85705760`), so a launch from the filter is not blocked there; whether
+  the child stays in the browser's job object was not tested.
+- Windows, Media Foundation virtual camera. The source runs in the Frame
+  Server service; Microsoft's sample talks to a resident tray process,
+  which starts the application
+  (<https://github.com/microsoft/Windows-Camera/tree/master/Samples/VirtualCamera>).
+  A service needs LocalSystem and a privilege to start a process in the
+  user's session (`WTSQueryUserToken`).
+- Linux. v4l2-relayd is a resident system service that reacts to
+  v4l2loopback's client-usage event (`gitlab.com/vicamo/v4l2-relayd` at
+  `d6ec36a`, `v4l2-relayd.c` L312-319); that event goes only to a process
+  that holds the device open (`v4l2loopback.c` L2165-2178), and systemd
+  path or device units cannot see a reader opening a device. PipeWire was
+  not researched.
+- Quitting when idle. systemd's bus-activated services exit after 30 s
+  (`DEFAULT_EXIT_USEC`, `src/basic/constants.h` L26); GApplication has
+  `inactivity-timeout`; a COM local server shuts down when
+  `CoReleaseServerProcess` returns 0. A job started by `LaunchEvents`
+  receives the event, a manual start does not, which tells the two apart.
+  No virtual camera was found that quits by itself.
