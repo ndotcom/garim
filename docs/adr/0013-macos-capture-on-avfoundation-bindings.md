@@ -1,0 +1,119 @@
+---
+status: "accepted"
+date: 2026-11-30
+decision-makers: [project owner]
+consulted: [spike S3 (#25), roadmap section 9, ADR-0007, ADR-0008, ADR-0011, rust.md, engineering.md]
+informed: [contributors]
+---
+
+# macOS capture is Garim's own code on the AVFoundation bindings, not nokhwa
+
+## Context and Problem Statement
+
+ADR-0008 chose `nokhwa` behind a `garim-capture` trait on condition that
+spike S3 showed it working, and said a system where nokhwa causes a
+failure "moves to option 3 by a new ADR". S3 measured that on macOS nokhwa
+0.10.11 panics when a common USB webcam is asked for 1280x720 at 30 fps or
+for its highest frame rate, and opened it only at 160x90; its code pairs a
+format with another format's frame-rate range. This is that ADR, for
+macOS only.
+
+## Decision Drivers
+
+- A camera the user plugs in must open at a useful size without a crash.
+- No allocation per frame; a timeout is an error that becomes the neutral
+  frame (ADR-0008, invariant 1). crates.io only, no git dependencies.
+
+## Considered Options
+
+1. Capture code of our own on `objc2-av-foundation`.
+2. A fixed fork of `nokhwa`.
+3. Another crate: `cameras`, `ccap-rs` or `shiguredo_video_device`.
+4. Keep nokhwa and work around it.
+
+## Decision Outcome
+
+Chosen option: 1, for macOS; Windows and Linux stay on ADR-0008 until S3's
+guest measurements. OBS and Cap both write their own AVFoundation capture
+(`obsproject/obs-studio` `plugins/mac-avcapture`; `CapSoftware/Cap`
+`crates/camera-avfoundation`).
+
+- **Where it lives.** A module of `garim-capture` compiled only on macOS.
+  Accepting this ADR therefore amends the rules that kept platform code
+  out of that crate: `engineering.md` and `CLAUDE.md` (`cfg(target_os)`
+  is allowed in `garim-vcam` and in `garim-capture`'s backends), `rust.md`
+  (`unsafe` FFI glue is allowed there too), ADR-0008 and the crate's own
+  invariant line; the hot-path exception for the backend's allocation
+  (ADR-0008, `CLAUDE.md`, `rust.md`) no longer applies on macOS.
+- **The trait** hands out a borrowed view of the newest frame: planes,
+  strides, size and the pixel format, valid for the call. The backend keeps
+  the retained system buffer and its lock to itself; no platform type and
+  no `unsafe` appears after the trait. Conversion runs on the capture
+  thread, inside the call, into a buffer from a fixed pool reused across
+  frames: the only copy, no allocation per frame, its cost in `BUDGETS.md`.
+  That buffer crosses to the inference thread; the camera's own buffer
+  never leaves the capture thread or reaches the driver.
+- **The backend must**: choose size, pixel format and frame rate from one
+  device format; catch the Objective-C exception around configuration and
+  return an error; list formats without configuring the device; report the
+  native four-character code as it is; keep one slot, newest wins, with no
+  copy before conversion; return an error when no frame arrives within the
+  trait's timeout; release the device so a second process sees it free
+  within a second; never unwrap on drop; never block forever on the
+  permission request, and report "no permission yet" as an error, which is
+  the neutral frame.
+- **Left to A6's design, with precedent**: which native pixel formats are
+  accepted and the error for a device offering none; the timeout values;
+  how long the slot may hold a buffer before the capture pool starves.
+- **Dependencies** (all `Zlib OR Apache-2.0 OR MIT` or MIT, on the allow
+  list): `objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`,
+  `objc2-core-foundation`, `objc2-io-surface`, `objc2-foundation` at 0.3;
+  `objc2` 0.6 with its `exception` feature, which adds
+  `objc2-exception-helper` (a small Objective-C shim built with `cc`);
+  `block2`; `dispatch2`. Features are limited to the classes used.
+
+### Consequences
+
+- Good, because format selection, copies, queueing and timeouts follow
+  Garim's rules.
+- Bad, because Garim owns device quirks on macOS with two cameras to test
+  on, a second capture implementation exists beside nokhwa, and
+  `garim-capture` now holds `unsafe` FFI and platform modules.
+- License consequence: as listed; `cameras` (MIT OR Apache-2.0) is a
+  reference for the calls; copied code keeps its header (`THIRD_PARTY.md`).
+
+### Confirmation
+
+A6's tests through the trait ("camera returns nothing", "camera errors or
+times out", "no permission" end in the neutral frame); S3's runner on both
+cameras against every criterion of ADR-0008, where the size and rate must
+match what the system's own tool delivers on that device (S3 read 10 fps
+at 1280x720 on the webcam for one of its formats); unplugging, sleep and
+wake; `cargo deny check`.
+
+## Pros and Cons of the Options
+
+- **A fork of nokhwa.** Bad: no git dependencies; the defects are in the
+  backend's design (configuration on creation, a wrong format label, an
+  unbounded queue, a receive that blocks forever), and its unreleased
+  0.11 line has the same format bug.
+- **`cameras`** pairs format and rate correctly and catches the exception,
+  on the same bindings. Bad: it forces BGRA output and labels unknown
+  formats BGRA, so the native format is lost, and its queue drops the
+  newest frame. These are visible in its source, so no spike was run; A6
+  measures our backend with S3's runner instead.
+- **`ccap-rs`** pairs correctly, is zero-copy and has a timeout. Bad: a
+  vendored C++ library in the build and no dependents.
+  **`shiguredo_video_device`** chooses by size only and can block on the
+  permission request.
+- **Keep nokhwa.** Bad: on the webcam it cannot open 1280x720 at 30 fps,
+  by measurement and by its code; other rates at that size were not tried.
+
+## More Information
+
+- S3: `docs/roadmap.md` section 9 and pull request #25. The crates, with
+  versions, licences and source lines:
+  `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
+- Not verified: nokhwa's Windows and Linux backends (S3's guests); that
+  the webcam delivers 30 fps at 1280x720 through AVFoundation. Amends
+  ADR-0008 for macOS; relates to ADR-0007 and ADR-0011.
