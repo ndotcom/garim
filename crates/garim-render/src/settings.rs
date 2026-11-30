@@ -15,6 +15,42 @@ pub struct RenderSettings {
     pub colour: Bgr,
     /// The block size of [`CoverStyle::Mosaic`].
     pub mosaic: MosaicSize,
+    /// The picture of [`CoverStyle::Emoji`].
+    pub emoji: EmojiChoice,
+}
+
+/// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:
+/// Noto Emoji's `emoji_u1f600`, `1f602`, `1f60e`, `1f431`, `1f436` and
+/// `1f43c` (ADR-0015).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EmojiChoice {
+    /// 😀, U+1F600; the default.
+    #[default]
+    Grinning,
+    /// 😂, U+1F602.
+    Joy,
+    /// 😎, U+1F60E.
+    Sunglasses,
+    /// 🐱, U+1F431.
+    Cat,
+    /// 🐶, U+1F436.
+    Dog,
+    /// 🐼, U+1F43C.
+    Panda,
+}
+
+impl EmojiChoice {
+    /// The index of this emoji in [`crate::CoverArtwork::emoji`].
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            EmojiChoice::Grinning => 0,
+            EmojiChoice::Joy => 1,
+            EmojiChoice::Sunglasses => 2,
+            EmojiChoice::Cat => 3,
+            EmojiChoice::Dog => 4,
+            EmojiChoice::Panda => 5,
+        }
+    }
 }
 
 /// An opaque colour in the output's byte order (ADR-0017: BGRA, alpha 0xFF).

@@ -10,15 +10,18 @@
 )]
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
-    CaptureTime, CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, FrameSize, PixelFormat,
-    PixelRect, PolicyOutput,
+    CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
+    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, TrackId,
 };
-use garim_render::{Bgr, FrameCover, MosaicSize, RenderSettings};
+use garim_render::{
+    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+};
 
 fn size() -> FrameSize {
     FrameSize::new(1280, 720).unwrap()
@@ -49,6 +52,12 @@ fn one_face() -> Vec<CoverRegion> {
     vec![region(490, 180, 300, 360)]
 }
 
+/// One close face of 1100x700, nearly the whole frame: the realistic
+/// worst case of the artwork styles.
+fn one_face_full_frame() -> Vec<CoverRegion> {
+    vec![region(90, 10, 1100, 700)]
+}
+
 /// Eight faces of 150x180 in a 4x2 grid.
 fn eight_faces() -> Vec<CoverRegion> {
     (0..8)
@@ -69,6 +78,49 @@ fn sixty_four_overlapping() -> Vec<CoverRegion> {
 fn sixty_four_full_frame(size: FrameSize) -> Vec<CoverRegion> {
     let (width, height) = (size.width() - 2, size.height() - 2);
     (0..64).map(|_| region(1, 1, width, height)).collect()
+}
+
+/// A 512x512 synthetic picture, the size of the bundled ones: a gradient
+/// with a transparent quarter, as mask and every emoji.
+fn artwork() -> CoverArtwork {
+    let rgba = (0..512_u32 * 512)
+        .flat_map(|i| {
+            let (x, y) = (i % 512, i / 512);
+            let alpha = if x < 128 && y < 128 { 0 } else { 0xFF };
+            [(x / 2) as u8, (y / 2) as u8, 0x80, alpha]
+        })
+        .collect();
+    let picture = Arc::new(Artwork::new(512, rgba).unwrap());
+    CoverArtwork {
+        mask: Arc::clone(&picture),
+        emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+    }
+}
+
+/// `regions` again, each with a track and eyes tilted by about 20 degrees
+/// (the eye vector (100, 36)), so the artwork is drawn rotated and the
+/// filter slots are looked up.
+fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
+    regions
+        .iter()
+        .zip(0..)
+        .map(|(region, id)| {
+            let rect = region.rect();
+            let (cx, cy) = (
+                rect.x + rect.width as i32 / 2,
+                rect.y + rect.height as i32 / 2,
+            );
+            let point = |x, y| LandmarkPoint { x, y };
+            let landmarks = FaceLandmarks {
+                right_eye: point(cx - 50, cy - 18),
+                left_eye: point(cx + 50, cy + 18),
+                nose_tip: point(cx, cy),
+                mouth_right: point(cx - 30, cy + 40),
+                mouth_left: point(cx + 30, cy + 40),
+            };
+            CoverRegion::new(rect, Some(TrackId(id)), Some(landmarks)).unwrap()
+        })
+        .collect()
 }
 
 /// `bench_in` at 720p with 보통.
@@ -107,8 +159,9 @@ fn bench_in(
             red: 0x65,
         },
         mosaic,
+        emoji: EmojiChoice::default(),
     };
-    let mut cover = FrameCover::new(size, settings).unwrap();
+    let mut cover = FrameCover::new(size, settings, artwork()).unwrap();
     c.benchmark_group("cover").bench_function(name, |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
     });
@@ -146,6 +199,21 @@ fn covers(c: &mut Criterion) {
         let regions = sixty_four_full_frame(size);
         let setup = (size, MosaicSize::Fine);
         bench_in(c, name, setup, Mosaic, PolicyOutput::Holding, &regions);
+    }
+    // The artwork styles: one face, eight, one close face filling the
+    // frame, and the worst case of 64 full-frame regions, each drawn
+    // rotated.
+    let full_frame = sixty_four_full_frame(size());
+    for (style, label) in [(CoverStyle::Mask, "mask"), (CoverStyle::Emoji, "emoji")] {
+        for (count, regions) in [
+            ("1_face", tilted(&one_face())),
+            ("8_faces", tilted(&eight_faces())),
+            ("1_face_full_frame", tilted(&one_face_full_frame())),
+            ("64_full_frame", tilted(&full_frame)),
+        ] {
+            let name = format!("720p_{label}_{count}");
+            bench_one(c, &name, style, Covered, &regions);
+        }
     }
 }
 
