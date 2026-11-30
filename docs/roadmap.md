@@ -520,8 +520,11 @@ Found on the way, to be used by later tasks:
   (`andrew-craig/lensbar@11df387`, `LensBar/LensBarCamera/CameraDevice.swift`
   L39, L318-322); OBS polls on a timer three times per frame interval
   (`obsproject/obs-studio@6b658101`, `OBSCameraDeviceSource.swift`
-  L278-288). Garim takes the doubling range from the first and the rest
-  from OBS. The staleness timeout is ten frame intervals (333 ms), after
+  L278-288). What was open: how long to wait after an empty answer. A
+  doubling wait keeps a silent or dead feeder from keeping the extension
+  busy, which a fixed 5 ms does not, and it still reacts within a few
+  milliseconds when frames return; so Garim takes the doubling range from
+  the first and the rest after a frame from OBS. The staleness timeout is ten frame intervals (333 ms), after
   OBS's Windows camera (`shared-memory-queue.c` L194-217); Unity Capture
   uses 1 s and v4l2loopback a configurable value, off by default. FastBG
   and lensbar have no licence: only numbers and behaviour were taken from

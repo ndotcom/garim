@@ -109,6 +109,58 @@ final class SinkOwnershipTests: XCTestCase {
         XCTAssertEqual(ownership.disconnected("a", stillStreaming: ["c"])?.owner, "c")
     }
 
+    func test_the_owner_disconnecting_while_only_it_is_listed_leaves_nothing() throws {
+        var (ownership, _) = try running()
+        XCTAssertNil(ownership.disconnected("a", stillStreaming: ["a"]))
+        XCTAssertNil(ownership.session)
+        XCTAssertNil(ownership.authorized)
+    }
+
+    func test_the_authorised_client_leaving_while_listed_first_hands_over_to_the_second() {
+        var ownership = SinkOwnership<String>()
+        _ = ownership.authorize("a")
+        XCTAssertEqual(ownership.disconnected("a", stillStreaming: ["a", "c"])?.owner, "c")
+        XCTAssertEqual(ownership.authorized, "c")
+    }
+
+    func test_a_takeover_by_a_client_that_never_starts_hands_back_on_an_empty_answer() throws {
+        var (ownership, _) = try running()
+        let taken = try XCTUnwrap(ownership.authorize("b"))
+        // "b" never starts its stream; only "a" streams into the sink.
+        let resumed = ownership.emptyAnswer(for: taken, stillStreaming: ["a"])
+        XCTAssertEqual(resumed?.owner, "a")
+        XCTAssertEqual(ownership.authorized, "a")
+        XCTAssertFalse(ownership.isCurrent(taken))
+    }
+
+    func test_a_takeover_by_a_client_that_stops_its_stream_hands_back_on_an_empty_answer() throws {
+        var (ownership, _) = try running()
+        let taken = try XCTUnwrap(ownership.authorize("b"))
+        // "b" started and stopped its own stream; "a" still streams, so the
+        // sink itself was never stopped and no stop reached the extension.
+        XCTAssertNil(ownership.emptyAnswer(for: taken, stillStreaming: ["a", "b"]))
+        XCTAssertEqual(ownership.emptyAnswer(for: taken, stillStreaming: ["a"])?.owner, "a")
+    }
+
+    func test_an_owner_still_streaming_keeps_its_session_through_empty_answers() throws {
+        var (ownership, session) = try running()
+        XCTAssertNil(ownership.emptyAnswer(for: session, stillStreaming: ["c", "a"]))
+        XCTAssertTrue(ownership.isCurrent(session), "a feeder that pauses keeps its session")
+    }
+
+    func test_an_owner_gone_with_nobody_else_streaming_keeps_its_session() throws {
+        var (ownership, session) = try running()
+        XCTAssertNil(ownership.emptyAnswer(for: session, stillStreaming: []))
+        XCTAssertTrue(ownership.isCurrent(session))
+    }
+
+    func test_an_empty_answer_of_an_ended_session_changes_nothing() throws {
+        var (ownership, first) = try running()
+        let second = try XCTUnwrap(ownership.authorize("b"))
+        XCTAssertNil(ownership.emptyAnswer(for: first, stillStreaming: ["c"]))
+        XCTAssertTrue(ownership.isCurrent(second))
+    }
+
     func test_stop_ends_the_session() throws {
         var (ownership, session) = try running()
         ownership.stop()

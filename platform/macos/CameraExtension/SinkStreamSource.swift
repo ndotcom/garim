@@ -181,6 +181,10 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
         if let sample {
             take(sample, slept: slept)
             reportConsumed(sequenceNumber)
+        } else if let next = ownership.emptyAnswer(
+            for: session, stillStreaming: stream.streamingClients.map(SinkClient.init(client:)))
+        {
+            return begin(next, reason: "the owner no longer streams; another client does")
         }
         let delay = wait.next(delivered: sample != nil, moreWaiting: moreWaiting)
         guard delay > 0 else { return request(for: session) }

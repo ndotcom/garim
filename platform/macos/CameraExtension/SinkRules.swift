@@ -15,7 +15,7 @@ public struct SinkWait {
     public static let cap: UInt64 = 100_000_000
     /// A third of a 30 fps frame interval, the period of OBS's sink polling
     /// timer (obsproject/obs-studio@6b658101, plugins/mac-virtualcam/src/
-    /// camera-extension/OBSCameraDeviceSource.swift L280-283).
+    /// camera-extension/OBSCameraDeviceSource.swift L278-288).
     public static let rest: UInt64 = 11_111_111
 
     /// The wait after the last empty request; zero after a delivered sample.
@@ -95,12 +95,31 @@ public struct SinkOwnership<Client: Equatable> {
         guard session == nil,
             let next = authorized ?? stillStreaming.first(where: { $0 != client })
         else { return nil }
-        authorized = next
-        return begin(for: next)
+        return handOver(to: next)
+    }
+
+    /// A request of `candidate` completed with no sample. When the owner is
+    /// no longer streaming into the sink (it took over and never started,
+    /// or stopped its own stream while another client kept the sink
+    /// running, so no stop came) and another client is, the session is
+    /// handed to that client and returned. An owner still in the list keeps
+    /// its session: a feeder that pauses must not lose it.
+    public mutating func emptyAnswer(
+        for candidate: SinkSession<Client>, stillStreaming: [Client]
+    ) -> SinkSession<Client>? {
+        guard isCurrent(candidate), !stillStreaming.contains(candidate.owner),
+            let next = stillStreaming.first
+        else { return nil }
+        return handOver(to: next)
     }
 
     public func isCurrent(_ candidate: SinkSession<Client>) -> Bool {
         session == candidate
+    }
+
+    private mutating func handOver(to client: Client) -> SinkSession<Client> {
+        authorized = client
+        return begin(for: client)
     }
 
     private mutating func begin(for client: Client) -> SinkSession<Client> {
