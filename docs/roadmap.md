@@ -1190,11 +1190,12 @@ Added to later tasks by the work so far:
      main executable with a camera usage string;
      `privacy-invariants.md` allows reading the two files from the
      installation.
-  6. In the Linux guest an agent may run `sudo modprobe` and
-     `sudo rmmod` for test kernel modules, as `linux-vcam.md` says, and
-     nothing else under `sudo`; never on the Mac, never in the Windows
-     guest. Passwords stay the maintainer's: this works only where no
-     password is asked.
+  6. Inside the test guests (Linux and Windows) an agent may use
+     `sudo` and elevated commands for whatever the work needs (first
+     answered as `modprobe` and `rmmod` in the Linux guest only, then
+     widened the same day); never on the Mac. Passwords stay the
+     maintainer's: this works only where no password is asked. What
+     is changed in a guest is recorded.
   7. Track A4's open points, as recommended in its plan: M1 the app's
      own top bar; M3 option (b) for platform code; M4 the tray-icon
      `ksni` feature on Linux (its Unlicense needs a `deny.toml` change,
