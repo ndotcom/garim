@@ -58,9 +58,10 @@ maintainer chooses among (e), (f) and (g) when accepting.
   buffer keeps host time, as ADR-0011 says; this capture time is never
   written into it. Waking still starts a new capture generation.
 - **Framing.** The output size is fixed while a capture generation
-  lasts. The capture backend delivers frames already at that size: scaled
-  once, keeping the picture's proportions, cropped to fill and centred. A
-  4:3 camera in a 16:9 output so loses a quarter of its height. The W3C
+  lasts. The capture backend delivers frames already at that size, scaled
+  once. With (e) the proportions are kept and the picture is cropped to
+  fill, centred: a 4:3 camera in a 16:9 output loses a quarter of its
+  height. The W3C
   specification says a resized picture "MUST NOT be … stretched", and
   Chromium crops. A reader choosing another format (Windows) starts a new
   generation, which is the neutral frame. No driver changes its format
@@ -76,7 +77,7 @@ maintainer chooses among (e), (f) and (g) when accepting.
   track tests against one layout; a frame's age survives sleep.
 - Bad, because on Windows and Linux a YUV camera picture is converted to
   BGRA and back to YUV for the driver (3.7 MB a frame at 1280x720,
-  unmeasured), and a 4:3 camera's top and bottom are not sent.
+  unmeasured), and, with (e), a 4:3 camera's top and bottom are not sent.
 - License consequence: none; no code or dependency is taken here.
 
 ### Confirmation
