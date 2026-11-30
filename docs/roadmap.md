@@ -967,3 +967,22 @@ Added to later tasks by the work so far:
   exits. For phase 5's release check: the four new crates ship no
   licence file, so the generated licence bundle must be read for their
   texts.
+- **A1c, the policy's allocation tests and `BUDGETS.md`** (2026-11-30).
+  `CoverPolicy::update`, `reset` and `compose` allocate nothing after
+  construction: a script of 18 frames takes every branch of the policy's
+  rows, and an allocation planted in each of 23 branches of a copy of the
+  policy fails the test. `crates/garim-core/benches/BUDGETS.md` lists
+  every hot-path benchmark with its measured median and sets only the two
+  budgets that have a source (the 33.3 ms frame period; 11.1 ms for the
+  NV12 capture conversion). It says itself that this does not yet meet
+  the rule of a budget per function. Waiting for the maintainer: a split
+  of the frame period per stage, and a measurement on a 2018-class
+  laptop, which nobody has made. Open finding against the 720p30 target:
+  one whole detection has a median of 17.4 ms on an Apple M1 under load,
+  more than half of one frame period for one stage. Still owed: a
+  measurement on a quiet machine (under load the same code gave medians
+  up to three times apart between runs); one shared allocation harness
+  in place of the four local copies (a module in `test_support` needs
+  the maintainer, because it relaxes `forbid(unsafe_code)` under the
+  feature; a file shared across crates needs precedent); the `/bench`
+  skill names a fixtures directory that does not exist.
