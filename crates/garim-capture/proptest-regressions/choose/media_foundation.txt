@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b76730babd52d5ce31542c9c4520cd43075c18e3eb139fdb1bb52a816566b6a3 # shrinks to types = [NativeType { subtype: Nv12, size: FrameSize { width: 1280, height: 720 }, rate: (1, 1) }], fps = 1
+cc d8d95b6e348ce8848cef2c9717dbecc1e23133029fabfa76fcbca82ea21a0454 # shrinks to (types, shuffled) = ([NativeType { subtype: Yuy2, size: FrameSize { width: 1280, height: 1280 }, rate: (40, 2) }, NativeType { subtype: Yuy2, size: FrameSize { width: 1920, height: 720 }, rate: (66, 1001) }], [NativeType { subtype: Yuy2, size: FrameSize { width: 1920, height: 720 }, rate: (66, 1001) }, NativeType { subtype: Yuy2, size: FrameSize { width: 1280, height: 1280 }, rate: (40, 2) }]), fps = 72
