@@ -42,7 +42,11 @@ Chosen option: 1, because it is the only single-code-path option the rules
 allow, and the trait keeps the cost of being wrong to one crate.
 
 - `garim-capture` owns the capture trait, the nokhwa implementation, a
-  fake for tests, and pixel-format conversion, with no `cfg(target_os)`.
+  fake for tests, and pixel-format conversion, with no `cfg(target_os)`
+  (amended 2026-11-30 by ADR-0013: on macOS the backend is Garim's own
+  code on the AVFoundation bindings, in a module compiled only there,
+  after spike S3 found nokhwa unable to open a USB webcam at 1280x720 and
+  30 fps).
   Dependency: `nokhwa = "=0.10.11"`, `default-features = false`,
   `features = ["input-native"]`. The default feature `decoding` pulls
   `mozjpeg`, whose licence (IJG) is not on the allow list; the MJPEG
@@ -68,6 +72,12 @@ allow, and the trait keeps the cost of being wrong to one crate.
   A failure is investigated and recorded in the roadmap; if nokhwa is the
   cause and no setting avoids it, that system moves to option 3 by a new
   ADR. Callers see only the trait.
+  Deviation approved by the maintainer on 2026-11-30 for the Mac part of
+  S3, because no frame is looked at, shown or stored: the Mac's sharing of
+  crash reports with Apple stays on ("켜도 상관은 없음"), so error reports
+  are not switched off, and others may be in the cameras' view ("응
+  상관없음"). The runner records the setting and lists any new report; a
+  report is deleted only on the maintainer's word.
 - nokhwa's macOS backend queues frames in an unbounded channel, allocates
   and copies each frame, and blocks forever when frames stop. The trait
   therefore hands out the newest frame and reports a timeout as an error;

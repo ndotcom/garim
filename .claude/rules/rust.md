@@ -12,12 +12,14 @@ paths:
   `.context()` only in binaries. `unwrap()`/`expect()` are for tests. Use
   `#[expect(clippy::..., reason = "...")]` instead of `#[allow]`.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; ADR-0008 records the capture
-  backend's own allocation as the one exception): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
+  `garim-capture` from its trait onward; ADR-0008 records the nokhwa
+  backend's own allocation as the one exception, which the macOS backend
+  of ADR-0013 does not need): no per-frame allocation, no `clone()` of frame buffers, no locks held across inference.
   Pass `&mut` scratch buffers; add a criterion benchmark when you change it.
 - Concurrency: one capture thread, one inference thread, one output thread,
   connected by bounded channels; drop frames rather than queue them.
-- `unsafe` only in FFI/driver glue (`garim-vcam`, platform crates) with a
+- `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
+  backends per ADR-0013, platform crates) with a
   `// SAFETY:` comment naming the invariant. One exception, approved by the
   maintainer on 2026-11-30: `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
@@ -27,7 +29,8 @@ paths:
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
 - Platform gating with `#[cfg(target_os = "...")]` modules, never runtime
-  string checks. Keep platform code behind a trait in `garim-vcam`.
+  string checks. Keep platform code behind a trait in `garim-vcam`, or
+  behind the capture trait in `garim-capture`'s backends (ADR-0013).
 - Tests: unit tests in the module; integration tests in `tests/`; use
   `insta` for structured snapshots and image-diff tests with a tolerance.
   Run the narrowest test first (`cargo nextest run -p <crate> -E 'test(x)'`).

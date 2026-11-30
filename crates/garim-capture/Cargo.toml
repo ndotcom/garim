@@ -14,3 +14,9 @@ garim-core.workspace = true
 nokhwa.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+# Spike S3's measurement tool (ADR-0008); `test = true` runs its unit tests
+# with the crate's. Removed when the capture trait's first backend lands (A6).
+[[example]]
+name = "spike_s3"
+test = true
