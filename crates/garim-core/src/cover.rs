@@ -10,7 +10,12 @@ use crate::signal::PolicyOutput;
 use crate::track::{FaceLandmarks, TrackId};
 
 /// The user setting for how far the cover reaches beyond the face box
-/// (가리는 범위). The fractions each step stands for are chosen by track A1.
+/// (가리는 범위). A detected face's region is the box grown by 0.1, 0.3 or
+/// 0.5 of its size on each side for `Snug`, `Generous` and `VeryGenerous`.
+/// A held or remembered face's region uses at least `Generous` and is
+/// doubled about its centre, which for a still face reaches 1.1, 1.1 and
+/// 1.5 of the box on each side. The policy computes both
+/// (`cover_region_for` and `held_region_for` in `policy.rs`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CoverMargin {
     /// Close to the face box.

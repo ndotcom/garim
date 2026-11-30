@@ -110,13 +110,12 @@ impl fmt::Debug for OutputFrame<'_> {
 /// in. Made only by [`OutputFrame::publish`]; not `Clone`, `Copy` or
 /// `Default`. It holds the shared borrow of the slot's bytes, so nothing in
 /// safe code can write the slot while it lives, and the bytes are readable
-/// only through it: once the token is consumed, nothing frozen remains.
+/// only through it: once the token is dropped, nothing frozen remains.
 ///
 /// What stays a convention, for a test in `garim-vcam` and the privacy
-/// review to check: a transport's push function takes `Published` and sends
-/// exactly [`Published::bytes`]. The push consumes the token, and only then
-/// is the buffer unlocked (macOS) or the published index advanced (the
-/// shared-memory ring).
+/// review to check: a transport's `send_with` copies exactly
+/// [`Published::bytes`] from its staging buffer into driver memory while
+/// the proof lives, and nothing else of the staging buffer.
 ///
 /// ```compile_fail
 /// fn forge<'a>(bytes: &'a [u8], slot: garim_core::SlotId) -> garim_core::Published<'a> {

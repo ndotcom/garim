@@ -1054,3 +1054,10 @@ Added to later tasks by the work so far:
   the property lights no camera and raises no prompt. For phase 3:
   `FakeUsageMonitor` compares Garim Camera's UID exactly, the real
   monitor ignoring ASCII case.
+- **`garim-core`'s stale doc comments** (2026-11-30). The comments that
+  merged work had made untrue now say what the code does: the grace
+  period (500 ms, no longer provisional; issue #33 closed), the margin
+  fractions, the staging buffer in `OutputLoan::new` and `Published`,
+  and where a `Cover` may leave camera pixels. Waiting for the
+  maintainer: `PolicyConfig::max_plan_age` (500 ms) is still provisional
+  (issue #10); no track has chosen it.
