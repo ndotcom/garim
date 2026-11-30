@@ -450,7 +450,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23), see below. S3 needs a session in which the maintainer agrees to a real camera |
+| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3 partly done (#25): the Mac's hands-off cases are measured, and nokhwa fails on the USB webcam; unplug, sleep and wake and both guests remain, see below |
 
 Found on the way, to be used by later tasks:
 
@@ -575,9 +575,56 @@ Found on the way, to be used by later tasks:
     copy outside the app bundle, and Safari. The extension is left
     installed for lane B1.
 
+- **Spike S3, Mac part (#25), 2026-11-30.** nokhwa 0.10.11 on the Mac's
+  built-in camera and a USB UVC webcam; frames were counted and dropped,
+  none shown or stored. Run under two deviations from ADR-0008 that the
+  maintainer approved (recorded there): the Mac's sharing of crash reports
+  stayed on, and others could be in view.
+  - **Built-in camera: passes.** All three requests (closest to 1280x720
+    at 30 fps, highest frame rate, none) gave 1280x720 at 30 fps: 300
+    frames, median interval 33.3 ms, worst 36.7 to 52.7 ms; open 0.2 s,
+    first frame 0.09 s later, stop 0.1 s. The system's tool (`ffmpeg`,
+    300 frames) also read 30 fps. A second process saw the device in use
+    while streaming and free one second after `stop` and after exit. No
+    crash report or core file appeared.
+  - **USB webcam: fails.** Asking for 1280x720 at 30 fps, and asking for
+    the highest frame rate, both end in a panic inside nokhwa while the
+    camera object is created (`nokhwa-bindings-macos` 0.2.4, `set_all`,
+    `lib.rs` L1080: an uncaught Objective-C exception), before any stream
+    opens; the process exits 101 and wrote no crash report. Only "no
+    format" opens, at 160x90 (nokhwa takes the first format in device
+    order), 300 frames at a 33.0 ms median. From the code: `set_all`
+    matches formats by size only, keeps the last one of that size and the
+    frame-rate range of whichever matched the rate; this webcam offers
+    every size twice (two pixel formats with different rates), so the pair
+    it sets does not exist. This is the defect ADR-0008 names, and it now
+    covers the ordinary request, not only the highest resolution.
+  - What nokhwa reports is not what the camera sends: it labels several
+    native formats `YUYV` and asks the system for a converted output (the
+    built-in camera's native `420v` arrived as 2 bytes per pixel). A6 must
+    read the real format from the buffer, not from nokhwa's label. Creating
+    a camera object already configures the device, so formats cannot be
+    listed through nokhwa without touching it.
+  - The in-use probe: the Core Media I/O "running somewhere" property
+    showed use and release correctly; AVFoundation's "in use by another
+    application" never changed. Unique identifiers are the same in both
+    frameworks.
+  - The system's tool read the USB webcam at 1280x720 at 10 fps when asked
+    for 30 in `nv12`; whether 30 fps is reachable there (the device lists a
+    second format at that size up to 60 fps) is not settled.
+  - **Consequence.** ADR-0008 says that when nokhwa is the cause and no
+    setting avoids it, the system moves to option 3 (capture code per
+    system) by a new ADR. That is the case on macOS for this webcam.
+  - **Still open in S3:** unplugging the webcam mid-stream, sleep and wake,
+    and both guests. Phase 0's exit ("all spikes") is not met.
+
 Waiting for the maintainer:
 
-1. **Spike S3**: agreeing, in that session, to a check on a real camera.
+1. **Capture on macOS**: nokhwa cannot open the USB webcam at a useful
+   size (spike S3). ADR-0008 calls for a new ADR moving macOS to capture
+   code of our own; the maintainer decides whether to go that way.
+   **Spike S3's rest**: someone at the Mac to unplug the webcam and to
+   sleep and wake it; a camera attached to each guest.
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).
