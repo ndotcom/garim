@@ -72,6 +72,8 @@ All rules here and under `.claude/rules/` are binding as written.
   files unmodified with `OFL.txt`, see ADR-0005)
 - `assets/backgrounds/` default background images (own drawings, SVG source
   plus 1280×720 PNG)
+- `assets/covers/`      mask drawings (own) and six Noto Emoji files
+  (Apache-2.0, unmodified, with their licence; ADR-0015)
 - `design/`             design tokens and reference CSS (`docs/design/`)
 - `models/`             bundled weights, each in `models/<name>/` with
   `LICENSE`, `NOTICE` (if any) and `MODEL_CARD.md`; `models/MANIFEST.toml`
@@ -103,9 +105,9 @@ Platform drivers are built separately and only on their OS:
   over `#[allow]`. No `unwrap()`/`expect()` outside tests; errors are
   `thiserror` enums in libraries, `anyhow` at binary boundaries.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; the nokhwa backend's own
-  allocation is the exception ADR-0008 records, not needed on macOS,
-  ADR-0013) is allocation-free per
+  `garim-capture` from its trait onward; the one exception is the
+  Motion-JPEG decoder's own allocation inside the Linux backend,
+  ADR-0016) is allocation-free per
   frame: reuse buffers, no `clone()` of frames, measure with criterion
   before and after. Target: 720p30 on a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no

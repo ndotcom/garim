@@ -195,9 +195,10 @@ on synthetic frames.
   fake backends and the macOS transport first. The Windows and Linux
   codecs, their fuzz targets and the generated C header that B2 reads
   follow the transport ADRs written at the starts of B2 and B3.
-- **A6 `garim-capture`**: starts with an ADR on the MJPEG decoder and
-  pixel conversion, with precedent (ADR-0008). Then capture behind a
-  trait, with a timeout reported as an error, and pixel-format conversion.
+- **A6 `garim-capture`**: capture behind a trait, with a timeout reported
+  as an error, in Garim's own backend per system (macOS first, ADR-0013;
+  Windows and Linux, ADR-0016, which also settles the Motion-JPEG decoder
+  and pixel conversion), then nokhwa and the spike's example leave.
 
 ### Phase 1, lane B. Drivers (three tracks)
 
@@ -376,9 +377,9 @@ Decisions:
   they go in with its approval. ADR-0006 to ADR-0009 did so for
   `licensing.md`, `orchestration.md`, `.claude/agents/implementer.md` and
   `privacy-reviewer.md`, `CLAUDE.md`, `rust.md`, `engineering.md`,
-  `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. Still to come:
-  nightly features for the fuzz crate only (`CLAUDE.md` and `rust.md` say
-  stable only), with A5's ADR.
+  `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. The fuzz
+  crate runs on the stable toolchain (ADR-0014), so no rule changes for it;
+  its one `deny.toml` exception goes in with A5's first fuzz target.
 
 Later: the reference laptop, for 4C and the two untested rows of phase 3.
 

@@ -1,0 +1,119 @@
+---
+status: "accepted"
+date: 2026-11-30
+decision-makers: [project owner]
+consulted: [spike S3 (#25, #28, #31), roadmap track A6, ADR-0008, ADR-0013, rust.md, licensing.md]
+informed: [contributors]
+---
+
+# Capture on Windows and Linux is Garim's own code; Motion-JPEG is decoded by the system where it can be and by zune-jpeg on Linux
+
+## Context and Problem Statement
+
+ADR-0008 kept `nokhwa` on a system only if spike S3 showed it working
+there; ADR-0013 moved macOS to code of our own. S3 has now measured the
+rest. On Windows the process dies with an access violation whenever the
+camera is dropped. On Linux it passes, but a frame comes as the whole
+mapped buffer, so a Motion-JPEG frame's length is lost. On both, a wait
+for a frame has no timeout and the device is held after `stop`. Track A6
+also starts with an ADR on the Motion-JPEG decoder and pixel conversion:
+common webcams give 1280x720 at 30 fps only as Motion-JPEG.
+
+## Decision Drivers
+
+- No abort, a timeout that becomes the neutral frame, release within a
+  second (ADR-0008); no allocation per frame where that can be had;
+  allowed licences, crates.io only, no more C tooling than today.
+
+## Considered Options
+
+Capture: (1) own backends on both; (2) own on Windows, nokhwa on Linux;
+(3) a fork of nokhwa; (4) another capture crate. Decoder: (A) the system
+where it decodes, `zune-jpeg` elsewhere; (B) `zune-jpeg` everywhere;
+(C) libjpeg-turbo through `turbojpeg`.
+
+## Decision Outcome
+
+Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
+
+- **Windows.** A module of `garim-capture` on Microsoft's `windows` crate
+  (MIT OR Apache-2.0): a Media Foundation source reader. It takes an
+  uncompressed native type (NV12, YUY2) at the wanted size and rate when
+  there is one: in S3 the system offered this webcam's 1280x720 as NV12
+  at 30 and 60 fps (Chromium: such NV12 "is usually just an unpacked
+  MJPG"). Only for a size offered as Motion-JPEG alone does it leave the
+  reader's converters on and ask for a decoded type, as OpenCV's backend
+  does; nokhwa switches them off. Hardware transforms: A6 measures.
+- **Linux.** A module on the `linuxvideo` crate (0BSD): memory-mapped
+  streaming, each frame cut to the length the driver reports (as
+  Chromium, OBS and libwebrtc do), a wait with a timeout, no panic on
+  drop, no `bindgen` (the build stops needing libclang). `v4l`, under
+  nokhwa, panics on drop and on values it does not know. `linuxvideo`
+  (one author; no user of it was found) can panic on what a driver
+  returns, so the backend cuts frames from its raw buffer with its own
+  bounds check and makes the format and string queries itself on `uoctl`.
+  Direct V4L2 matches the driver side (B3); the portal can follow.
+- **Motion-JPEG on Linux** is decoded inside the backend, before the
+  trait, by `zune-jpeg` (MIT OR Apache-2.0 OR Zlib, pure Rust, pinned),
+  straight to BGRA, as measured (RGBA if the type freeze chooses it); its
+  YCbCr output is interleaved, which `yuv` does not take.
+  - Published `zune-jpeg` supplies missing Huffman tables only for frames
+    with an `AVI1` marker (the fix is merged, unreleased). Until then the
+    backend inserts the standard tables in a reused buffer (libjpeg-turbo
+    supplies them in its decoder); that code reads device bytes, so it
+    gets a fuzz target (ADR-0014).
+  - It allocates on every frame (17 allocations, 142 kB at 1280x720,
+    measured), as every candidate does. **The maintainer is asked to
+    approve this as the hot path's one exception**, on Linux, inside the
+    backend, replacing the one ADR-0008 recorded for nokhwa.
+- **Pixel conversion** of uncompressed frames everywhere: the `yuv` crate
+  (BSD-3-Clause OR Apache-2.0, pure Rust, writes into the caller's buffer).
+- **nokhwa leaves the workspace** with the macOS backend; S3's runners
+  then run an example on the trait. Until a system's backend lands,
+  opening a camera there is an error, which is the neutral frame.
+- **Accepting this ADR** approves the dependencies `windows` (only the
+  features used), `linuxvideo` with `uoctl`, `zune-jpeg` and `yuv`, and
+  amends ADR-0008 and ADR-0013 (nokhwa is the backend nowhere), the
+  roadmap's A6 text and the hot-path sentence in `CLAUDE.md` and `rust.md`.
+
+### Consequences
+
+- Good, because one set of rules holds on three systems, Windows needs no
+  decoder, and the Linux build loses libclang.
+- Bad, because Garim owns three backends with two cameras and two guests
+  to test on, and the Linux Motion-JPEG path allocates per frame.
+- License consequence: four crates, all on the allow list. `turbojpeg`
+  would bring IJG terms that its declared licence does not show.
+
+### Confirmation
+
+A6's tests through the trait ("camera returns nothing", "camera errors or
+times out" end in the neutral frame); frames without Huffman tables and
+with padding decode, from synthetic data, with the fuzz target; S3's
+runners on the new backends against ADR-0008's criteria, the drop on
+Windows included; the allocation harness; `cargo deny check`.
+
+## Pros and Cons of the Options
+
+- **(2)** Least work now, but two code paths, and Linux keeps the lost
+  length, the missing timeout and the device held after stop.
+- **(3)** No git dependencies; the faults are in each backend's design.
+- **(4)** `cameras`, `shiguredo_video_device` and `ccap-rs`, read for
+  both systems: none sets rate with format, keeps the native format and
+  has a timeout; two need a C or C++ build.
+- **(B)** Decodes on Windows what the system decodes already, and brings
+  the allocation exception to every system.
+- **(C)** Chromium on Linux and libwebrtc use libjpeg-turbo; it decodes
+  frames without tables and is faster (2.4 ms against 4.0 ms to BGRA at
+  1280x720 on an Apple M1). But IJG is not on the allow list, and the
+  build needs CMake and, on x86, NASM.
+
+## More Information
+
+- S3: `docs/roadmap.md` section 9. Sources with lines, in
+  `research_notes/가림 캠 필터 공개코드 조사/`:
+  `mjpeg_decoders_and_conversion.md`,
+  `capture_crates_on_windows_and_linux.md`.
+- Not verified: Media Foundation's decoding cost; Windows N without the
+  Media Feature Pack (opening should fail: neutral frame); whether webcams
+  send `AVI1`; x86 decode time. `zune-jpeg` 0.5.15: open issue 496.

@@ -19,3 +19,6 @@ the `/adr` skill.
 | [0011](0011-macos-transport-cmio-sink-stream.md) | macOS transport: the host feeds the camera extension through its Core Media I/O sink stream | accepted |
 | [0012](0012-virtual-camera-lifecycle-behaviour.md) | Garim Camera is always listed; the host starts when the camera is read and quits when it is not | accepted |
 | [0013](0013-macos-capture-on-avfoundation-bindings.md) | macOS capture is Garim's own code on the AVFoundation bindings, not nokhwa | accepted |
+| [0014](0014-fuzzing-on-the-stable-toolchain.md) | Fuzz targets live in their own workspace and run on the stable toolchain | accepted |
+| [0015](0015-cover-artwork-and-the-mask-before-the-mesh.md) | Garim draws its mask, takes its emoji from Noto, and places both from the face box until the mesh exists | accepted |
+| [0016](0016-own-capture-on-windows-and-linux-and-the-mjpeg-decoder.md) | Capture on Windows and Linux is Garim's own code; Motion-JPEG is decoded by the system where it can be and by zune-jpeg on Linux | accepted |

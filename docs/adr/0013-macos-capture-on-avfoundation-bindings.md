@@ -34,7 +34,8 @@ macOS only.
 ## Decision Outcome
 
 Chosen option: 1, for macOS; Windows and Linux stay on ADR-0008 until S3's
-guest measurements. OBS and Cap both write their own AVFoundation capture
+guest measurements (amended 2026-11-30 by ADR-0016: they move to code of
+our own too, and nokhwa leaves the workspace). OBS and Cap both write their own AVFoundation capture
 (`obsproject/obs-studio` `plugins/mac-avcapture`; `CapSoftware/Cap`
 `crates/camera-avfoundation`).
 
