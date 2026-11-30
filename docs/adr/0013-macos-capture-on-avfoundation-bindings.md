@@ -35,21 +35,25 @@ macOS only.
 ## Decision Outcome
 
 Chosen option: 1, for macOS; Windows and Linux stay on ADR-0008 until S3's
-guest measurements. OBS (`mac-avcapture`) and Cap (`camera-avfoundation`)
-both write their own AVFoundation capture, as ADR-0008 already noted.
+guest measurements. OBS and Cap both write their own AVFoundation capture
+(`obsproject/obs-studio` `plugins/mac-avcapture`; `CapSoftware/Cap`
+`crates/camera-avfoundation`).
 
 - **Where it lives.** A module of `garim-capture` compiled only on macOS.
   Accepting this ADR therefore amends the rules that kept platform code
   out of that crate: `engineering.md` and `CLAUDE.md` (`cfg(target_os)`
   is allowed in `garim-vcam` and in `garim-capture`'s backends), `rust.md`
   (`unsafe` FFI glue is allowed there too), ADR-0008 and the crate's own
-  invariant line, and ADR-0008's hot-path exception, which was for
-  nokhwa's copy and no longer applies on macOS.
+  invariant line; the hot-path exception for the backend's allocation
+  (ADR-0008, `CLAUDE.md`, `rust.md`) no longer applies on macOS.
 - **The trait** hands out a borrowed view of the newest frame: planes,
   strides, size and the pixel format, valid for the call. The backend keeps
   the retained system buffer and its lock to itself; no platform type and
-  no `unsafe` appears after the trait. Conversion and the cover work on
-  that view; the camera's own buffer never reaches the driver.
+  no `unsafe` appears after the trait. Conversion runs on the capture
+  thread, inside the call, into a buffer from a fixed pool reused across
+  frames: the only copy, no allocation per frame, its cost in `BUDGETS.md`.
+  That buffer crosses to the inference thread; the camera's own buffer
+  never leaves the capture thread or reaches the driver.
 - **The backend must**: choose size, pixel format and frame rate from one
   device format; catch the Objective-C exception around configuration and
   return an error; list formats without configuring the device; report the
@@ -66,14 +70,13 @@ both write their own AVFoundation capture, as ADR-0008 already noted.
   list): `objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`,
   `objc2-core-foundation`, `objc2-io-surface`, `objc2-foundation` at 0.3;
   `objc2` 0.6 with its `exception` feature, which adds
-  `objc2-exception-helper` (a small Objective-C shim built with `cc`,
-  already in the tree); `block2`; `dispatch2`. Features are limited to the
-  classes used.
+  `objc2-exception-helper` (a small Objective-C shim built with `cc`);
+  `block2`; `dispatch2`. Features are limited to the classes used.
 
 ### Consequences
 
 - Good, because format selection, copies, queueing and timeouts follow
-  Garim's rules instead of being worked around.
+  Garim's rules.
 - Bad, because Garim owns device quirks on macOS with two cameras to test
   on, a second capture implementation exists beside nokhwa, and
   `garim-capture` now holds `unsafe` FFI and platform modules.
@@ -114,5 +117,5 @@ wake; `cargo deny check`.
   versions, licences and source lines:
   `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
 - Not verified: nokhwa's Windows and Linux backends (S3's guests); that
-  the webcam delivers 30 fps at 1280x720 through AVFoundation.
-- Amends ADR-0008 for macOS; relates to ADR-0007 and ADR-0011.
+  the webcam delivers 30 fps at 1280x720 through AVFoundation. Amends
+  ADR-0008 for macOS; relates to ADR-0007 and ADR-0011.
