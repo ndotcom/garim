@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The parts of Garim's tray app that run without a window: the frame loop,
 //! generic over the camera, detector, cover and virtual camera so tests
-//! drive it with fakes, and the view model's pure logic.
+//! drive it with fakes, the view model's pure logic, and the start-up
+//! calls that switch off core dumps.
 
+#![deny(unsafe_code)]
+
+// Other systems get no calls, hence no `unsafe` to expect.
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos", windows),
+    expect(unsafe_code, reason = "the system calls of ADR-0018")
+)]
+pub mod harden;
 pub mod pipeline;
 pub mod view_model;
