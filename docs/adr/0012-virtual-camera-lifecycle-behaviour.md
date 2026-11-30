@@ -43,13 +43,13 @@ and both macOS shapes; the spike only picks between them.
    measures (roadmap); until then their tests take it as a parameter.
 2. **On demand.** The first reader starts the host without a window; the
    start request carries nothing. The host learns how it was started (the
-   launch event on macOS; an argument from the filter or agent elsewhere). Started this way it opens the camera only while the reader
-   count of ADR-0011 is above zero, and quits 30 s after the count returned
-   to zero, timers stopped meanwhile; a reader arriving in that time
-   cancels the quit, and one arriving during exit starts it again.
-   Started by the user, or once its window was opened, it stays. One
-   instance runs per user. The "start at login" row of ui-spec 7 becomes
-   "keep Garim in the tray", off by default.
+   launch event on macOS; an argument from the filter or agent elsewhere).
+   Started this way it opens the camera only while the reader count of
+   ADR-0011 is above zero and quits 30 s after it returned to zero, timers
+   stopped meanwhile; a reader arriving in that time cancels the quit, and
+   one arriving during exit starts it again. Started by the user, or once
+   its window was opened, it stays. One instance runs per user. The "start
+   at login" row of ui-spec 7 becomes "keep Garim in the tray", default off.
    - Windows (DirectShow): the filter starts the host as a detached
      process (akvirtualcamera starts its service this way). B2 measures
      job objects, elevated and sandboxed readers and antivirus first.
@@ -73,10 +73,9 @@ and both macOS shapes; the spike only picks between them.
 4. **Normal-camera monitor.** It runs only while the host runs, watches
    every video device but Garim Camera, and treats an unreadable state as
    "unknown" (no notice). A camera the host holds is "in use by Garim".
-   macOS reads again after the host releases its camera. So the notice of
-   ui-spec 6, which warns that a meeting is using the normal camera, no
-   longer appears by default (nothing of Garim runs then), only with the
-   tray setting on.
+   macOS reads again after the host releases its camera. So ui-spec 6's
+   notice that a meeting is using the normal camera no longer appears by
+   default (nothing of Garim runs then), only with the tray setting on.
 5. **Wake.** On sleep the host stops capture and inference; on wake it
    sends the neutral frame until the first frame processed after wake;
    each transport drops frames queued across sleep (ADR-0011).
@@ -106,10 +105,9 @@ and 10 and the drivers' host-absence rules.
 
 ## Pros and Cons of the Options
 
-- **(a)** Camo started its application when its camera was opened (2020,
-  a DAL plug-in). The 30 s is systemd's idle exit for activated services;
-  NVIDIA Broadcast sleeps after 30 s but stays. No camera program found
-  quits by itself, so the quit is Garim's own.
+- **(a)** Camo started its application when its camera was opened (2020).
+  The 30 s is systemd's idle exit; NVIDIA Broadcast sleeps after 30 s but
+  stays. No camera program found quits by itself: the quit is Garim's own.
 - **(b) Resident.** NVIDIA Broadcast; Microsoft's Media Foundation sample.
   Bad: a process from login for a tool used in calls. Kept as a setting.
   **(c) By hand.** OBS. Bad: the user meets "not running" inside a call.
