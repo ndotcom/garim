@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! One criterion group for the render stage: `FrameCover::cover` at 1280x720
+//! for each state and style that costs differently. Synthetic frames only
+//! (`tests/fixtures/SOURCES.md`); the cover is called through
+//! `test_support::run_cover`, without `compose`'s neutral pre-fill.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "benchmark setup; a failed setup ends the run"
+)]
+
+use std::hint::black_box;
+use std::time::Duration;
+
+use criterion::{Criterion, criterion_group, criterion_main};
+use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+use garim_core::{
+    CaptureTime, CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, FrameSize, PixelFormat,
+    PixelRect, PolicyOutput,
+};
+use garim_render::{Bgr, FrameCover, MosaicSize, RenderSettings};
+
+fn size() -> FrameSize {
+    FrameSize::new(1280, 720).unwrap()
+}
+
+/// A gradient xor an integer hash, as the tests' pattern.
+fn pattern(size: FrameSize) -> FrameBuffer {
+    let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    for (i, byte) in buffer.frame_mut().plane_mut().0.iter_mut().enumerate() {
+        let h = (i as u32).wrapping_mul(0x9E37_79B1);
+        *byte = (i as u8) ^ (h >> 24) as u8;
+    }
+    buffer
+}
+
+fn region(x: i32, y: i32, width: u32, height: u32) -> CoverRegion {
+    let rect = PixelRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    CoverRegion::new(rect, None, None).unwrap()
+}
+
+/// One face of 300x360, the size of a face with its margin at 720p.
+fn one_face() -> Vec<CoverRegion> {
+    vec![region(490, 180, 300, 360)]
+}
+
+/// Eight faces of 150x180 in a 4x2 grid.
+fn eight_faces() -> Vec<CoverRegion> {
+    (0..8)
+        .map(|i| region(40 + 300 * (i % 4), 100 + 300 * (i / 4), 150, 180))
+        .collect()
+}
+
+/// 64 regions of 600x600, overlapping, none touching a frame edge.
+fn sixty_four_overlapping() -> Vec<CoverRegion> {
+    (0..64)
+        .map(|i| region(10 + 10 * i, 10 + (i % 10) * 10, 600, 600))
+        .collect()
+}
+
+/// 64 regions of the whole frame less a 1 px border, so none touches a
+/// frame edge and every one is mosaicked: the most pixels a plan can make
+/// the mosaic average (<https://github.com/ndotcom/garim/issues/51>).
+fn sixty_four_full_frame(size: FrameSize) -> Vec<CoverRegion> {
+    let (width, height) = (size.width() - 2, size.height() - 2);
+    (0..64).map(|_| region(1, 1, width, height)).collect()
+}
+
+/// `bench_in` at 720p with 보통.
+fn bench_one(
+    c: &mut Criterion,
+    name: &str,
+    style: CoverStyle,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+) {
+    let setup = (size(), MosaicSize::Medium);
+    bench_in(c, name, setup, style, policy, regions);
+}
+
+fn bench_in(
+    c: &mut Criterion,
+    name: &str,
+    (size, mosaic): (FrameSize, MosaicSize),
+    style: CoverStyle,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+) {
+    let camera = pattern(size);
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let plan = fake_plan(frame.stamp(), policy, regions);
+    let settings = RenderSettings {
+        style,
+        colour: Bgr {
+            blue: 0x21,
+            green: 0x43,
+            red: 0x65,
+        },
+        mosaic,
+    };
+    let mut cover = FrameCover::new(size, settings).unwrap();
+    c.benchmark_group("cover").bench_function(name, |b| {
+        b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
+    });
+}
+
+fn covers(c: &mut Criterion) {
+    use CoverStyle::{Mosaic, WholeFace};
+    use PolicyOutput::{Covered, FaceNotFound, NoPerson};
+    let blur = FaceNotFound(FaceLostSetting::StrongBlur);
+    bench_one(c, "720p_whole_face_1_face", WholeFace, Covered, &one_face());
+    bench_one(
+        c,
+        "720p_whole_face_8_faces",
+        WholeFace,
+        Covered,
+        &eight_faces(),
+    );
+    bench_one(c, "720p_mosaic_1_face", Mosaic, Covered, &one_face());
+    bench_one(c, "720p_mosaic_8_faces", Mosaic, Covered, &eight_faces());
+    let overlapping = sixty_four_overlapping();
+    bench_one(
+        c,
+        "720p_mosaic_64_overlapping",
+        Mosaic,
+        Covered,
+        &overlapping,
+    );
+    bench_one(c, "720p_strong_blur", WholeFace, blur, &[]);
+    bench_one(c, "720p_pass_through", WholeFace, NoPerson, &[]);
+    let full_hd = FrameSize::new(1920, 1080).unwrap();
+    for (name, size) in [
+        ("720p_mosaic_64_full_frame", size()),
+        ("1080p_mosaic_64_full_frame", full_hd),
+    ] {
+        let regions = sixty_four_full_frame(size);
+        let setup = (size, MosaicSize::Fine);
+        bench_in(c, name, setup, Mosaic, PolicyOutput::Holding, &regions);
+    }
+}
+
+criterion_group!(benches, covers);
+criterion_main!(benches);

@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The two mandatory failure-mode tests (`testing.md`) and the model's
+//! other empty answers (after a face; with nobody there), through the real
+//! policy, `compose` and `FrameCover`; and `compose` with a cover that
+//! fails, at once or after drawing.
+
+use garim_core::{
+    CoverMargin, CoverPlan, CoverPolicy, CoverStyle, FaceLandmarks, FaceLostSetting, FaceTrack,
+    Fallback, FrameBuffer, LandmarkPoint, Observation, OutputFrame, OutputLoan, PersonSignal,
+    PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill,
+    compose,
+};
+
+use crate::common::*;
+
+const NEUTRAL: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+
+/// The real `CoverPolicy`, `compose` and a `FrameCover` (얼굴 전체): `run`
+/// feeds one frame of `camera` to the policy and composes it into a slot.
+struct Pipeline {
+    policy: CoverPolicy,
+    plan: CoverPlan,
+    cover: garim_render::FrameCover,
+    /// What segmentation reports for every frame; `Present` unless a test
+    /// sets it.
+    person: PersonSignal,
+}
+
+impl Pipeline {
+    fn new(camera: &FrameBuffer) -> Pipeline {
+        Pipeline {
+            policy: CoverPolicy::new(),
+            plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
+            cover: cover(camera.size(), settings(CoverStyle::WholeFace)),
+            person: PersonSignal::Present,
+        }
+    }
+
+    fn run<'a>(
+        &mut self,
+        camera: &FrameBuffer,
+        (sequence, millis): (u64, u64),
+        inference: Result<&[FaceTrack], StageError>,
+        face_lost: FaceLostSetting,
+        slot: &'a mut FrameBuffer,
+    ) -> OutputFrame<'a> {
+        let input = camera.frame(
+            garim_core::test_support::fixed_generation(1),
+            sequence,
+            at(millis),
+        );
+        let policy_input = PolicyInput {
+            stamp: input.stamp(),
+            inference,
+            person: self.person,
+            face_lost,
+            margin: CoverMargin::Generous,
+        };
+        let config = PolicyConfig::default();
+        self.policy.update(&policy_input, &config, &mut self.plan);
+        compose(
+            input,
+            &self.plan,
+            &config,
+            &mut self.cover,
+            OutputLoan::new(slot.frame_mut()),
+        )
+    }
+}
+
+/// The pixel at (x, y) of a composed output.
+fn output_pixel(output: &OutputFrame<'_>, x: usize, y: usize) -> [u8; 4] {
+    let (bytes, stride) = output.plane();
+    let start = y * stride + 4 * x;
+    bytes[start..start + 4].try_into().unwrap()
+}
+
+fn output_positions(output: &OutputFrame<'_>) -> impl Iterator<Item = (usize, usize)> {
+    let (width, height) = (output.size().width(), output.size().height());
+    (0..height as usize).flat_map(move |y| (0..width as usize).map(move |x| (x, y)))
+}
+
+#[test]
+fn frame_cover_follows_cover_policy_when_model_returns_nothing() {
+    let camera = pattern(size(64, 36));
+    let settings_under_test = [
+        FaceLostSetting::StrongBlur,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+        FaceLostSetting::ShowAsIs,
+    ];
+    for setting in settings_under_test {
+        let mut pipeline = Pipeline::new(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        // The start-up wait: nothing found within one grace period is neutral.
+        let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
+        assert!(first.is_neutral());
+        let output = pipeline.run(&camera, (1, 600), Ok(&[]), setting, &mut slot);
+        assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
+        assert_eq!(output.fallback(), None);
+        let expected = draw(
+            &mut cover(camera.size(), settings(CoverStyle::WholeFace)),
+            &camera,
+            PolicyOutput::FaceNotFound(setting),
+            &[],
+        );
+        let mut equal_to_camera = 0;
+        for (x, y) in output_positions(&output) {
+            let got = output_pixel(&output, x, y);
+            let camera_pixel = opaque(pixel(&camera, x as u32, y as u32));
+            equal_to_camera += usize::from(got == camera_pixel);
+            match setting {
+                FaceLostSetting::WholeFrameCover(_) => assert_eq!(got, COLOUR_PIXEL),
+                FaceLostSetting::ShowAsIs => assert_eq!(got, camera_pixel),
+                FaceLostSetting::StrongBlur => {
+                    assert_eq!(got, pixel(&expected, x as u32, y as u32));
+                }
+            }
+        }
+        if setting == FaceLostSetting::StrongBlur {
+            assert!(
+                equal_to_camera < 64 * 36 / 100,
+                "{equal_to_camera} unblurred"
+            );
+        }
+    }
+}
+
+fn detected_face() -> FaceTrack {
+    let point = LandmarkPoint { x: 20, y: 15 };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    let area = rect(16, 10, 10, 12);
+    FaceTrack::new(TrackId(1), area, 0.9, Observation::Detected(landmarks)).unwrap()
+}
+
+#[test]
+fn frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    let camera = pattern(size(64, 36));
+    let face = [detected_face()];
+    let errors = [
+        StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Retry,
+        },
+        // What an inference that ran out of time reports.
+        StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Restart,
+        },
+        StageError {
+            stage: Stage::Segment,
+            recovery: Recovery::Retry,
+        },
+    ];
+    for error in errors {
+        let mut pipeline = Pipeline::new(&camera);
+        let mut slot = uniform(camera.size(), [0; 4]);
+        let setting = FaceLostSetting::ShowAsIs;
+        let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+        assert_eq!(covered.policy(), PolicyOutput::Covered);
+        let output = pipeline.run(&camera, (1, 33), Err(error), setting, &mut slot);
+        assert!(output.is_neutral());
+        assert_eq!(output.fallback(), Some(Fallback::NeutralPolicy));
+        for (x, y) in output_positions(&output) {
+            assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+        }
+    }
+}
+
+/// Frame 0 has a detected face; frame 1, 33 ms later, the model finds
+/// nothing. The policy holds the cover, and no camera pixel of the face's
+/// box reaches the output.
+#[test]
+fn frame_cover_holds_the_cover_when_model_returns_nothing_after_a_face() {
+    let camera = pattern(size(64, 36));
+    let face = [detected_face()];
+    let mut pipeline = Pipeline::new(&camera);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let setting = FaceLostSetting::ShowAsIs;
+    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+    assert_eq!(covered.policy(), PolicyOutput::Covered);
+    let output = pipeline.run(&camera, (1, 33), Ok(&[]), setting, &mut slot);
+    assert_eq!(output.policy(), PolicyOutput::Holding);
+    for (x, y) in positions(face[0].rect()) {
+        let got = output_pixel(&output, x as usize, y as usize);
+        assert_eq!(got, COLOUR_PIXEL, "({x}, {y})");
+        assert_ne!(got, opaque(pixel(&camera, x, y)), "({x}, {y})");
+    }
+}
+
+/// As above, but frame 1 comes after the grace period and segmentation
+/// reports nobody: the scene passes through.
+#[test]
+fn frame_cover_passes_the_scene_through_when_model_returns_nothing_and_nobody_is_there() {
+    let camera = pattern(size(64, 36));
+    let face = [detected_face()];
+    let mut pipeline = Pipeline::new(&camera);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let setting = FaceLostSetting::StrongBlur;
+    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+    assert_eq!(covered.policy(), PolicyOutput::Covered);
+    pipeline.person = PersonSignal::Absent;
+    let output = pipeline.run(&camera, (1, 600), Ok(&[]), setting, &mut slot);
+    assert_eq!(output.policy(), PolicyOutput::NoPerson);
+    for (x, y) in output_positions(&output) {
+        let camera_pixel = opaque(pixel(&camera, x as u32, y as u32));
+        assert_eq!(output_pixel(&output, x, y), camera_pixel, "({x}, {y})");
+    }
+}
+
+/// A real `FrameCover` that draws all of a frame, then reports `Err` when
+/// `fails`, as a cover that fails after writing part of its output would.
+struct FailsAfterDrawing {
+    inner: garim_render::FrameCover,
+    fails: bool,
+}
+
+impl garim_core::Cover for FailsAfterDrawing {
+    fn cover(
+        &mut self,
+        input: &garim_core::CoverInput<'_>,
+        mut out: garim_core::FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        self.inner.cover(input, out.reborrow())?;
+        if self.fails {
+            return Err(StageError {
+                stage: Stage::Render,
+                recovery: Recovery::Retry,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn compose_sends_neutral_when_the_cover_fails_midway() {
+    let camera = pattern(size(32, 18));
+    let plan = plan(&camera, PolicyOutput::Covered, &[rect(2, 2, 8, 8)]);
+    let compose_with = |fails: bool, slot: &mut FrameBuffer| {
+        let inner = cover(camera.size(), settings(CoverStyle::WholeFace));
+        let mut failing = FailsAfterDrawing { inner, fails };
+        let output = compose(
+            frame(&camera),
+            &plan,
+            &PolicyConfig::default(),
+            &mut failing,
+            OutputLoan::new(slot.frame_mut()),
+        );
+        let pixels: Vec<[u8; 4]> = output_positions(&output)
+            .map(|(x, y)| output_pixel(&output, x, y))
+            .collect();
+        (output.fallback(), pixels)
+    };
+    let mut slot = uniform(camera.size(), [0; 4]);
+    // The wrapped cover writes the camera picture outside the region before
+    // it fails, so a neutral output below is compose's doing.
+    let (_, drawn) = compose_with(false, &mut slot);
+    assert_eq!(drawn[0], opaque(pixel(&camera, 0, 0)));
+    let (fallback, pixels) = compose_with(true, &mut slot);
+    let error = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Retry,
+    };
+    assert_eq!(fallback, Some(Fallback::CoverFailed(error)));
+    for (i, got) in pixels.iter().enumerate() {
+        assert_eq!(*got, NEUTRAL, "pixel {i}");
+    }
+}
+
+#[test]
+fn compose_sends_neutral_for_a_frame_of_another_size() {
+    let camera = pattern(size(32, 18));
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let plan = plan(&camera, PolicyOutput::Covered, &[rect(2, 2, 8, 8)]);
+    let mut other = cover(size(64, 36), settings(CoverStyle::WholeFace));
+    let output = compose(
+        frame(&camera),
+        &plan,
+        &PolicyConfig::default(),
+        &mut other,
+        OutputLoan::new(slot.frame_mut()),
+    );
+    let refused = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Restart,
+    };
+    assert_eq!(output.fallback(), Some(Fallback::CoverFailed(refused)));
+    assert!(output.is_neutral());
+    for (x, y) in output_positions(&output) {
+        assert_eq!(output_pixel(&output, x, y), NEUTRAL);
+    }
+}

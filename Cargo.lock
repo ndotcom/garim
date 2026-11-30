@@ -1576,8 +1576,10 @@ dependencies = [
 name = "garim-render"
 version = "0.0.0"
 dependencies = [
+ "criterion",
  "garim-core",
  "insta",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
 ]

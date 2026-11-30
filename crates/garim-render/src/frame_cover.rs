@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! [`FrameCover`]: the one [`Cover`], drawing by the plan's policy.
+//!
+//! Every drawing routine writes whole pixels with alpha 0xFF, and every
+//! byte of the plane that is not a pixel is zeroed afterwards, so the
+//! cover writes every byte in every state (`Cover`'s contract). The camera
+//! frame is the only source a region reads, never `out`, so overlapping
+//! regions never cover each other's output.
+
+use garim_core::{
+    Cover, CoverInput, CoverStyle, FaceLostSetting, Frame, FrameMut, FrameSize, PixelFormat,
+    PixelRect, PolicyOutput, Recovery, Stage, StageError,
+};
+
+use crate::blur::StrongBlur;
+use crate::mosaic;
+use crate::settings::RenderSettings;
+
+/// A layout or index that `CoverPlan` and the size guard rule out; this
+/// frame goes neutral and the next is tried.
+pub(crate) const RETRY: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Retry,
+};
+
+/// A frame of another size than the cover was built for: the caller
+/// rebuilds the cover.
+const RESTART: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Restart,
+};
+
+/// A frame size whose scratch sizes overflow.
+const FATAL: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Fatal,
+};
+
+/// The columns `x0..x1` and rows `y0..y1` of a rectangle inside the frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Span {
+    pub(crate) x0: usize,
+    pub(crate) x1: usize,
+    pub(crate) y0: usize,
+    pub(crate) y1: usize,
+}
+
+impl Span {
+    /// `rect` as indices, or `None` when any part of it lies outside `size`
+    /// (which `CoverPlan::push` prevents).
+    fn inside(rect: PixelRect, size: FrameSize) -> Option<Span> {
+        let x0 = usize::try_from(rect.x).ok()?;
+        let y0 = usize::try_from(rect.y).ok()?;
+        let x1 = x0.checked_add(usize::try_from(rect.width).ok()?)?;
+        let y1 = y0.checked_add(usize::try_from(rect.height).ok()?)?;
+        let fits = x1 <= usize::try_from(size.width()).ok()?
+            && y1 <= usize::try_from(size.height()).ok()?;
+        fits.then_some(Span { x0, x1, y0, y1 })
+    }
+
+    pub(crate) fn width(self) -> usize {
+        self.x1 - self.x0
+    }
+
+    pub(crate) fn height(self) -> usize {
+        self.y1 - self.y0
+    }
+}
+
+/// Draws the output of one frame: the camera picture with each region
+/// covered (`Covered`, `Holding`), the strong blur, the whole-frame cover,
+/// or the camera picture (`NoPerson`, `FaceNotFound(ShowAsIs)`).
+///
+/// Built for one frame size, with every scratch buffer allocated in
+/// [`FrameCover::new`]; drawing allocates nothing. A frame of another size
+/// is refused with `Err` (stage `Render`, `Restart`) on every frame, so the
+/// output stays neutral until the caller builds a new cover, which it does
+/// on every new capture generation.
+///
+/// [`CoverStyle::Mask`] and [`CoverStyle::Emoji`] draw the plain fill in the
+/// cover colour until their artwork lands (track A3.2). That is the option
+/// ADR-0015 rejected as a final answer: this state must not ship before
+/// A3.2 (<https://github.com/ndotcom/garim/issues/50>).
+/// [`garim_core::WholeFrameFill::Image`] draws the solid cover colour until
+/// then too, under the same issue.
+///
+/// A mosaic or a blur reduces detail; it is not described as hiding a face
+/// beyond that. Their strengths are provisional
+/// (<https://github.com/ndotcom/garim/issues/49>).
+pub struct FrameCover {
+    size: FrameSize,
+    /// Bytes of one row's pixels.
+    row_bytes: usize,
+    rows: usize,
+    settings: RenderSettings,
+    blur: StrongBlur,
+}
+
+impl FrameCover {
+    /// A cover for frames of `size`, drawing with `settings`. Allocates the
+    /// strong blur's scratch planes. Fails (stage `Render`, `Fatal`) only
+    /// when a scratch size for `size` overflows.
+    pub fn new(size: FrameSize, settings: RenderSettings) -> Result<FrameCover, StageError> {
+        let width = usize::try_from(size.width()).map_err(|_| FATAL)?;
+        let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
+        let row_bytes = width.checked_mul(4).ok_or(FATAL)?;
+        let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
+        tracing::debug!(
+            width = size.width(),
+            height = size.height(),
+            "frame cover built"
+        );
+        Ok(FrameCover {
+            size,
+            row_bytes,
+            rows,
+            settings,
+            blur,
+        })
+    }
+
+    /// Replaces the settings; the next frame drawn uses them.
+    pub fn set_settings(&mut self, settings: RenderSettings) {
+        self.settings = settings;
+    }
+
+    fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+        let frame = input.frame();
+        match input.policy() {
+            // Nothing to draw over the copy would pass the camera picture
+            // through; `compose` refuses this plan too (`NoRegions`).
+            PolicyOutput::Covered | PolicyOutput::Holding if input.regions().is_empty() => {
+                Err(RETRY)
+            }
+            PolicyOutput::Covered | PolicyOutput::Holding => {
+                copy_picture(&frame, out)?;
+                for region in input.regions() {
+                    let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
+                    self.draw_region(&frame, out, span)?;
+                }
+                Ok(())
+            }
+            PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => self.blur.draw(&frame, out),
+            // `Image` too until track A3.2: no camera pixel either way.
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(_)) => {
+                let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
+                fill(out, span, self.settings.colour.pixel())
+            }
+            PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs) | PolicyOutput::NoPerson => {
+                copy_picture(&frame, out)
+            }
+            // `compose` never calls a cover for it.
+            PolicyOutput::Neutral => Err(RETRY),
+        }
+    }
+
+    fn draw_region(
+        &self,
+        frame: &Frame<'_>,
+        out: &mut FrameMut<'_>,
+        span: Span,
+    ) -> Result<(), StageError> {
+        let colour = self.settings.colour.pixel();
+        match self.settings.style {
+            CoverStyle::WholeFace | CoverStyle::Mask | CoverStyle::Emoji => fill(out, span, colour),
+            CoverStyle::Mosaic => {
+                let blocks = self.settings.mosaic.blocks_across();
+                match mosaic::block_side(span, blocks) {
+                    Some(side) if !touches_a_corner(span, self.size) => {
+                        mosaic::draw(frame, out, span, side)
+                    }
+                    _ => fill(out, span, colour),
+                }
+            }
+        }
+    }
+
+    /// Zeroes every byte of the plane that is not a pixel: row padding where
+    /// a row has it, and any tail past the last row.
+    fn zero_non_pixel_bytes(&self, out: &mut FrameMut<'_>) {
+        let (bytes, stride) = out.plane_mut();
+        // A stride is at least one row of a nonzero width (`FrameMut::new`).
+        for (line, chunk) in bytes.chunks_mut(stride.max(1)).enumerate() {
+            let start = if line < self.rows { self.row_bytes } else { 0 };
+            if let Some(rest) = chunk.get_mut(start..) {
+                rest.fill(0);
+            }
+        }
+    }
+}
+
+impl Cover for FrameCover {
+    /// Refuses, before writing, an input or output of another size or
+    /// format than the cover was built for (`Restart`) and a `Neutral` plan
+    /// (`Retry`).
+    fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+        let frame = input.frame();
+        let fits = frame.size() == self.size
+            && out.size() == self.size
+            && frame.format() == PixelFormat::Bgra8
+            && out.format() == PixelFormat::Bgra8;
+        if !fits {
+            return Err(RESTART);
+        }
+        self.draw(input, &mut out)?;
+        self.zero_non_pixel_bytes(&mut out);
+        Ok(())
+    }
+}
+
+fn full(size: FrameSize) -> PixelRect {
+    PixelRect {
+        x: 0,
+        y: 0,
+        width: size.width(),
+        height: size.height(),
+    }
+}
+
+/// Whether the region touches two perpendicular frame edges. Clipped on
+/// both axes, its size no longer tells the face's scale and a mosaic would
+/// come out finer than intended, so it is filled instead. No precedent
+/// sizes blocks by the face; this falls back to the stronger cover
+/// (`docs/roadmap.md`, section 9, A3.1).
+fn touches_a_corner(span: Span, size: FrameSize) -> bool {
+    let (width, height) = (size.width() as usize, size.height() as usize);
+    let horizontal = span.x0 == 0 || span.x1 == width;
+    let vertical = span.y0 == 0 || span.y1 == height;
+    horizontal && vertical
+}
+
+/// Copies the camera picture's pixels, alpha set to 0xFF.
+fn copy_picture(frame: &Frame<'_>, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+    for y in 0..frame.size().height() {
+        let from = frame.row(y).ok_or(RETRY)?;
+        let to = out.row_mut(y).ok_or(RETRY)?;
+        if from.len() != to.len() {
+            return Err(RETRY);
+        }
+        to.copy_from_slice(from);
+        for px in to.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+    Ok(())
+}
+
+/// Writes `pixel` over every pixel of `span`.
+pub(crate) fn fill(out: &mut FrameMut<'_>, span: Span, pixel: [u8; 4]) -> Result<(), StageError> {
+    for y in span.y0..span.y1 {
+        let row = out
+            .row_mut(u32::try_from(y).map_err(|_| RETRY)?)
+            .ok_or(RETRY)?;
+        let pixels = row.get_mut(4 * span.x0..4 * span.x1).ok_or(RETRY)?;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&pixel);
+        }
+    }
+    Ok(())
+}

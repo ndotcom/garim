@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Face covers (shaded mask, blur) and full-frame substitutes.
+//! Face covers and whole-frame substitutes: the [`garim_core::Cover`] that
+//! draws what the cover policy decided.
 //!
-//! Invariants: allocation-free per frame; a render error yields the neutral
-//! frame, never the raw frame (ADR-0004).
+//! Invariants: allocation-free per frame (every scratch buffer is made by
+//! [`FrameCover::new`]); a render error is returned as `Err`, which
+//! `garim_core::compose` turns into the neutral frame, never the raw frame
+//! (ADR-0004). Integer arithmetic only, so the output is the same on every
+//! platform. A mosaic or a blur reduces detail; Garim covers faces with
+//! them and makes no further claim about what they hide.
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
-use garim_core as _;
 use thiserror as _;
-use tracing as _;
+
+mod blur;
+mod frame_cover;
+mod mosaic;
+mod settings;
+
+pub use frame_cover::FrameCover;
+pub use settings::{Bgr, MosaicSize, RenderSettings};

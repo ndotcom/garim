@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `FrameCover` through its public API and `garim_core::test_support`, on
+//! synthetic frames only (`tests/fixtures/SOURCES.md`).
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "test setup and assertions; a failed setup fails the test"
+)]
+
+mod common;
+mod failure_modes;
+mod fills;
+mod goldens;
+mod mosaic;
+mod strong_blur;
