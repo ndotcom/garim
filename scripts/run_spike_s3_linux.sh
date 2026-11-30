@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Runner of spike S3, Linux part (ADR-0008): runs one capture case of
-# `crates/garim-capture/examples/spike_s3.rs` on nokhwa's Video4Linux
-# backend, or `v4l2-ctl`'s reading of the same device, with the in-use probe
-# `scripts/camera_in_use_linux.sh` beside it, under the guards below. Run
-# inside the Linux guest; bash 5, no root.
+# `crates/garim-capture/examples/spike_s3.rs`, or `v4l2-ctl`'s reading of
+# the same device, with the in-use probe `scripts/camera_in_use_linux.sh`
+# beside it, under the guards below. Run inside the Linux guest; bash 5, no
+# root. The example was on nokhwa's Video4Linux backend when this runner
+# measured it; it is now on the capture trait, which has no Linux backend
+# until ADR-0016's lands, so it exits 7 and the runner records `exit=7`.
 #
 #   run_spike_s3_linux.sh [--crash-report-deviation-approved] <scratch dir> list
 #   run_spike_s3_linux.sh [--crash-report-deviation-approved] <scratch dir> case <n> closest <width>x<height> <YUYV|MJPEG> | highest-rate | none

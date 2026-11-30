@@ -1,0 +1,519 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The frame path, on AVFoundation's serial capture queue: the sample
+//! buffer's pixel buffer is locked read-only, its planes are bounded and
+//! described, the matrix attachment read, and the picture published into
+//! the pool. Nothing here allocates; no pixel buffer, plane or byte
+//! outlives the callback or leaves the queue: only the converted pool slot
+//! does (ADR-0013).
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
+use objc2_av_foundation::{
+    AVCaptureConnection, AVCaptureOutput, AVCaptureVideoDataOutputSampleBufferDelegate,
+};
+use objc2_core_foundation::CFString;
+use objc2_core_media::CMSampleBuffer;
+use objc2_core_video::{
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetDataSize,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey, kCVReturnSuccess,
+};
+
+use super::choose::layout_for_code;
+use crate::convert::{ColourRange, Layout, Matrix, Plane, SourcePicture, SourcePlanes};
+use crate::handoff::Publisher;
+
+fn other() -> StageError {
+    StageError::capture(CaptureErrorKind::Other)
+}
+
+/// What the capture queue, the notification blocks, the timeout hook and
+/// the camera share. Every counter is `Relaxed`: each is read for
+/// diagnostics only, never to order other memory.
+pub(crate) struct Shared {
+    /// `None` once the camera has closed; later callbacks publish nothing.
+    publisher: Mutex<Option<Publisher>>,
+    /// Frames AVFoundation dropped because the queue was busy.
+    pub(crate) late: AtomicU64,
+    /// Buffers whose pixel-format code has no layout.
+    pub(crate) unknown_code: AtomicU64,
+    /// Buffers of a known code refused: a plane outside the buffer's data,
+    /// a plane count unlike the layout's, or a buffer that would not lock.
+    pub(crate) out_of_bounds: AtomicU64,
+    /// The last buffer's code, big-endian; 0 before the first.
+    pub(crate) last_code: AtomicU32,
+    /// The last buffer's matrix attachment: 0 none, 1 BT.601, 2 BT.709.
+    pub(crate) last_matrix: AtomicU8,
+    /// Set by the disconnect notification or the timeout hook's query;
+    /// shared with the hook, which exists before the publisher does.
+    pub(crate) disconnected: Arc<AtomicBool>,
+}
+
+impl Shared {
+    pub(crate) fn new(publisher: Publisher, disconnected: Arc<AtomicBool>) -> Shared {
+        Shared {
+            publisher: Mutex::new(Some(publisher)),
+            late: AtomicU64::new(0),
+            unknown_code: AtomicU64::new(0),
+            out_of_bounds: AtomicU64::new(0),
+            last_code: AtomicU32::new(0),
+            last_matrix: AtomicU8::new(0),
+            disconnected,
+        }
+    }
+
+    /// The publisher's lock. Every write under it is one statement or a
+    /// `Publisher` call that leaves the mailboxes consistent, so a poisoned
+    /// lock is safe to recover. Never held across an AVFoundation call.
+    pub(crate) fn publisher(&self) -> MutexGuard<'_, Option<Publisher>> {
+        self.publisher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Puts `error` in every mailbox, unless the camera has closed.
+    pub(crate) fn fail(&self, error: StageError) {
+        if let Some(publisher) = self.publisher().as_mut() {
+            publisher.fail(error);
+        }
+    }
+}
+
+/// Runs `work`, turning a panic into `capture(Other)` for every receiver.
+/// The delegate's methods and the notification blocks are called from
+/// Objective-C frames, which an unwind must never cross.
+pub(crate) fn guarded(shared: &Shared, work: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(work)).is_err() {
+        shared.fail(other());
+    }
+}
+
+#[repr(C)]
+struct TimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+// Declared here: `libc` 0.2.191 lacks `mach_continuous_time`. Both are in
+// libSystem, which every macOS binary links.
+// SAFETY: the signatures are `<mach/mach_time.h>`'s; `mach_continuous_time`
+// takes nothing and reads a clock, so it is declared safe.
+unsafe extern "C" {
+    safe fn mach_continuous_time() -> u64;
+    fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
+}
+
+/// Now, on the sleep-counting clock that every frame's capture time uses
+/// (ADR-0017): `mach_continuous_time` in nanoseconds.
+pub(crate) fn capture_now() -> CaptureTime {
+    let ticks = u128::from(mach_continuous_time());
+    let mut info = TimebaseInfo { numer: 1, denom: 1 };
+    // SAFETY: `info` is a valid, writable local of the layout the function
+    // fills; it has no other precondition.
+    let status = unsafe { mach_timebase_info(&mut info) };
+    let nanos = if status == 0 && info.denom != 0 {
+        ticks * u128::from(info.numer) / u128::from(info.denom)
+    } else {
+        ticks
+    };
+    CaptureTime::from_duration(Duration::from_nanos(
+        u64::try_from(nanos).unwrap_or(u64::MAX),
+    ))
+}
+
+/// A pixel buffer locked read-only; unlocked when this drops, on every
+/// path. Not `Clone`: every [`Plane`] borrows the guard, so no slice can
+/// outlive the unlock.
+pub(crate) struct LockedPixelBuffer<'b> {
+    buffer: &'b CVPixelBuffer,
+}
+
+impl<'b> LockedPixelBuffer<'b> {
+    /// Locks `buffer` for reading. Fails with `capture(Other)` when
+    /// CoreVideo refuses the lock.
+    pub(crate) fn read_only(buffer: &'b CVPixelBuffer) -> Result<Self, StageError> {
+        // SAFETY: `buffer` is a live pixel buffer borrowed for `'b`; a
+        // successful read-only lock is paired with exactly one read-only
+        // unlock in `Drop`.
+        let status =
+            unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+        if status == kCVReturnSuccess {
+            #[cfg(test)]
+            test_seams::LOCKS.with(|locks| locks.set(locks.get() + 1));
+            Ok(LockedPixelBuffer { buffer })
+        } else {
+            Err(other())
+        }
+    }
+
+    /// Plane `index` (0 for a packed buffer), never longer than the
+    /// buffer's data. Fails with `capture(Other)` when the bound fails.
+    pub(crate) fn plane(&self, index: usize) -> Result<Plane<'_>, StageError> {
+        let extent = extent(self.buffer, index)?;
+        // SAFETY: `extent` checked that `base` is non-null and that
+        // `[base, base + len)` lies inside the buffer's data
+        // (`CVPixelBufferGetDataSize` from its start), which stays mapped
+        // and unwritten while the read-only lock this guard holds lasts;
+        // the slice borrows the guard, so it cannot outlive the lock.
+        let bytes = unsafe { std::slice::from_raw_parts(extent.base, extent.len) };
+        Ok(Plane {
+            bytes,
+            stride: extent.stride,
+        })
+    }
+}
+
+impl Drop for LockedPixelBuffer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the buffer was locked read-only by `read_only`, once.
+        unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, CVPixelBufferLockFlags::ReadOnly) };
+        #[cfg(test)]
+        test_seams::LOCKS.with(|locks| locks.set(locks.get() - 1));
+    }
+}
+
+/// What tests reach into the frame path with. Thread-local, so tests on
+/// other threads of `cargo test` do not see each other.
+#[cfg(test)]
+pub(crate) mod test_seams {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Read-only locks taken minus locks released on this thread.
+        pub(crate) static LOCKS: Cell<i64> = const { Cell::new(0) };
+        /// Makes the next frame callback on this thread panic.
+        pub(crate) static PANIC: Cell<bool> = const { Cell::new(false) };
+    }
+}
+
+/// Where a plane starts, its stride, and how many bytes it may be read.
+struct Extent {
+    base: *const u8,
+    len: usize,
+    stride: usize,
+}
+
+/// One plane's geometry as the buffer reports it, and the start of the
+/// buffer's data.
+struct Geometry {
+    base: *const u8,
+    start: *const u8,
+    stride: usize,
+    width: usize,
+    rows: usize,
+}
+
+fn geometry(buffer: &CVPixelBuffer, index: usize) -> Result<Geometry, StageError> {
+    let whole = CVPixelBufferGetBaseAddress(buffer)
+        .cast::<u8>()
+        .cast_const();
+    if CVPixelBufferGetPlaneCount(buffer) == 0 {
+        if index != 0 {
+            return Err(other());
+        }
+        return Ok(Geometry {
+            base: whole,
+            start: whole,
+            stride: CVPixelBufferGetBytesPerRow(buffer),
+            width: CVPixelBufferGetWidth(buffer),
+            rows: CVPixelBufferGetHeight(buffer),
+        });
+    }
+    if index >= CVPixelBufferGetPlaneCount(buffer) {
+        return Err(other());
+    }
+    let plane = |i| {
+        CVPixelBufferGetBaseAddressOfPlane(buffer, i)
+            .cast::<u8>()
+            .cast_const()
+    };
+    let first = plane(0);
+    // A planar buffer's base address may be a descriptor before plane 0
+    // (`CVPixelBuffer.h`, `CVPlanarPixelBufferInfo_YCbCrBiPlanar`): the
+    // earlier of the two can only shorten the region the bound allows.
+    let start = if whole.is_null() {
+        first
+    } else {
+        whole.min(first)
+    };
+    Ok(Geometry {
+        base: plane(index),
+        start,
+        stride: CVPixelBufferGetBytesPerRowOfPlane(buffer, index),
+        width: CVPixelBufferGetWidthOfPlane(buffer, index),
+        rows: CVPixelBufferGetHeightOfPlane(buffer, index),
+    })
+}
+
+/// Bytes per sample of plane `index`: luma 1 and U, V pairs 2 for NV12,
+/// 2 for packed 4:2:2, 4 for BGRA.
+fn sample_bytes(layout: Layout, index: usize) -> usize {
+    match (layout, index) {
+        (Layout::Nv12, 0) => 1,
+        (Layout::Nv12 | Layout::Uyvy | Layout::Yuy2, _) => 2,
+        (Layout::Bgra, _) => 4,
+    }
+}
+
+/// The bound on plane `index`, as Chromium takes it
+/// (`video_capture_device_avfoundation_mac.mm`): the buffer's data is
+/// `CVPixelBufferGetDataSize` bytes from its start, which must be non-zero,
+/// and the plane's `stride * (rows - 1) + row` bytes must lie inside it.
+/// The last row's padding may lie outside the memory, so it is not counted.
+fn extent(buffer: &CVPixelBuffer, index: usize) -> Result<Extent, StageError> {
+    let code = CVPixelBufferGetPixelFormatType(buffer).to_be_bytes();
+    let (layout, _) = layout_for_code(code).ok_or_else(other)?;
+    let size = CVPixelBufferGetDataSize(buffer);
+    let found = geometry(buffer, index)?;
+    // `size == 0` would also fail the bound below; it is refused by name
+    // because CoreVideo returns 0 for non-contiguous planes, which Chromium
+    // refuses explicitly (`CHECK(frameSize)`).
+    if size == 0 || found.base.is_null() || found.start.is_null() {
+        return Err(other());
+    }
+    let row = found
+        .width
+        .checked_mul(sample_bytes(layout, index))
+        .ok_or_else(other)?;
+    if found.stride < row {
+        return Err(other());
+    }
+    let len = found
+        .stride
+        .checked_mul(found.rows.checked_sub(1).ok_or_else(other)?)
+        .and_then(|before_last| before_last.checked_add(row))
+        .ok_or_else(other)?;
+    let offset = found
+        .base
+        .addr()
+        .checked_sub(found.start.addr())
+        .ok_or_else(other)?;
+    let end = offset.checked_add(len).ok_or_else(other)?;
+    if end > size {
+        return Err(other());
+    }
+    Ok(Extent {
+        base: found.base,
+        len,
+        stride: found.stride,
+    })
+}
+
+/// The picture `locked` holds, described for the publisher; its matrix is
+/// left `None` for the caller to fill.
+fn picture_of<'a>(
+    locked: &'a LockedPixelBuffer<'_>,
+    layout: Layout,
+    range: ColourRange,
+) -> Result<SourcePicture<'a>, StageError> {
+    let buffer = locked.buffer;
+    let to_u32 = |side: usize| u32::try_from(side).map_err(|_| other());
+    let size = FrameSize::new(
+        to_u32(CVPixelBufferGetWidth(buffer))?,
+        to_u32(CVPixelBufferGetHeight(buffer))?,
+    )
+    .map_err(|_| other())?;
+    let planar = layout == Layout::Nv12;
+    if CVPixelBufferGetPlaneCount(buffer) != if planar { 2 } else { 0 } {
+        return Err(other());
+    }
+    let planes = match layout {
+        Layout::Nv12 => SourcePlanes::Nv12 {
+            y: locked.plane(0)?,
+            uv: locked.plane(1)?,
+        },
+        Layout::Uyvy => SourcePlanes::Uyvy(locked.plane(0)?),
+        Layout::Yuy2 => SourcePlanes::Yuy2(locked.plane(0)?),
+        Layout::Bgra => SourcePlanes::Bgra(locked.plane(0)?),
+    };
+    Ok(SourcePicture {
+        size,
+        planes,
+        range,
+        matrix: None,
+    })
+}
+
+/// The buffer's `kCVImageBufferYCbCrMatrixKey` attachment as Chromium
+/// reads it: BT.709 or BT.601, else `None` (task 1's height rule). A
+/// dictionary lookup and a CoreFoundation retain, no Rust allocation.
+pub(crate) fn matrix_of(buffer: &CVPixelBuffer) -> Option<Matrix> {
+    // SAFETY: the keys are CoreVideo's constant strings, initialised when
+    // the framework loads.
+    let (key, bt709, bt601) = unsafe {
+        (
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+        )
+    };
+    // SAFETY: a null attachment mode is allowed ("May be NULL",
+    // `CVBuffer.h`); the result is a +1 object released when it drops.
+    let value = unsafe { buffer.attachment(key, ptr::null_mut()) }?;
+    let is = |known: &CFString| *value == **known;
+    if is(bt709) {
+        Some(Matrix::Bt709)
+    } else if is(bt601) {
+        Some(Matrix::Bt601)
+    } else {
+        None
+    }
+}
+
+fn matrix_tag(matrix: Option<Matrix>) -> u8 {
+    match matrix {
+        None => 0,
+        Some(Matrix::Bt601) => 1,
+        Some(Matrix::Bt709) => 2,
+    }
+}
+
+/// Records the buffer's code; a change to a code without a layout is
+/// logged once, not once per frame.
+fn note_code(shared: &Shared, code: u32) -> Option<(Layout, ColourRange)> {
+    let previous = shared.last_code.swap(code, Relaxed);
+    let found = layout_for_code(code.to_be_bytes());
+    if found.is_none() {
+        shared.unknown_code.fetch_add(1, Relaxed);
+        if previous != code {
+            tracing::warn!(code = %String::from_utf8_lossy(&code.to_be_bytes()), "camera buffer in a pixel format the backend cannot read");
+        }
+    }
+    found
+}
+
+/// Publishes the picture in `buffer`, which arrived at `time`, or fails
+/// every receiver with `capture(Other)` when its code has no layout or a
+/// plane fails the bound. The publisher's lock is taken only for the
+/// publish itself.
+pub(crate) fn on_pixel_buffer(shared: &Shared, buffer: &CVPixelBuffer, time: CaptureTime) {
+    let Some((layout, range)) = note_code(shared, CVPixelBufferGetPixelFormatType(buffer)) else {
+        shared.fail(other());
+        return;
+    };
+    let matrix = matrix_of(buffer);
+    shared.last_matrix.store(matrix_tag(matrix), Relaxed);
+    let locked = LockedPixelBuffer::read_only(buffer);
+    let picture = locked
+        .as_ref()
+        .map_err(|e| *e)
+        .and_then(|l| picture_of(l, layout, range));
+    match picture {
+        Ok(picture) => {
+            if let Some(publisher) = shared.publisher().as_mut() {
+                publisher.publish(&SourcePicture { matrix, ..picture }, time);
+            }
+        }
+        Err(error) => {
+            shared.out_of_bounds.fetch_add(1, Relaxed);
+            shared.fail(error);
+        }
+    }
+}
+
+/// The frame callback's body: stamps arrival, then publishes the sample's
+/// pixel buffer. A sample without one fails every receiver with
+/// `capture(Other)`.
+pub(crate) fn on_sample(shared: &Shared, sample: &CMSampleBuffer) {
+    #[cfg(test)]
+    if test_seams::PANIC.with(|panic| panic.replace(false)) {
+        panic!("planted in the frame callback");
+    }
+    let time = capture_now();
+    // SAFETY: `sample` is kept alive by AVFoundation for the callback; the
+    // pixel buffer is retained by the binding and released at the end of
+    // this function, before the callback returns.
+    let Some(buffer) = (unsafe { sample.image_buffer() }) else {
+        shared.fail(other());
+        return;
+    };
+    on_pixel_buffer(shared, &buffer, time);
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements; the class adds
+    // no `Drop` and no ivar other than a thread-safe `Arc<Shared>`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = AllocAnyThread]
+    #[name = "GarimCaptureSampleDelegate"]
+    #[ivars = Arc<Shared>]
+    pub(crate) struct SampleDelegate;
+
+    // SAFETY: `NSObjectProtocol` has no requirements beyond `NSObject`'s.
+    unsafe impl NSObjectProtocol for SampleDelegate {}
+
+    // SAFETY: both methods have the signatures of
+    // `AVCaptureVideoDataOutput.h`'s protocol: (output, sample buffer,
+    // connection) and no return value. The connection, which is never
+    // read, is taken as `Option` (the same object encoding), so a nil one
+    // is not undefined behaviour.
+    unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for SampleDelegate {
+        #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
+        fn did_output(
+            &self,
+            _output: &AVCaptureOutput,
+            sample: &CMSampleBuffer,
+            _connection: Option<&AVCaptureConnection>,
+        ) {
+            let shared = self.ivars();
+            guarded(shared, || on_sample(shared, sample));
+        }
+
+        #[unsafe(method(captureOutput:didDropSampleBuffer:fromConnection:))]
+        fn did_drop(
+            &self,
+            _output: &AVCaptureOutput,
+            _sample: &CMSampleBuffer,
+            _connection: Option<&AVCaptureConnection>,
+        ) {
+            self.ivars().late.fetch_add(1, Relaxed);
+        }
+    }
+);
+
+impl SampleDelegate {
+    pub(crate) fn new(shared: Arc<Shared>) -> Retained<SampleDelegate> {
+        let allocated = SampleDelegate::alloc().set_ivars(shared);
+        // SAFETY: the ivars are set before `NSObject`'s designated
+        // initialiser runs, which `define_class!` requires.
+        unsafe { msg_send![super(allocated), init] }
+    }
+}
+
+/// Reads the counters for `Diagnostics`.
+pub(crate) fn last_code(shared: &Shared) -> Option<[u8; 4]> {
+    match shared.last_code.load(Relaxed) {
+        0 => None,
+        code => Some(code.to_be_bytes()),
+    }
+}
+
+/// The last buffer's matrix attachment.
+pub(crate) fn last_matrix(shared: &Shared) -> Option<Matrix> {
+    match shared.last_matrix.load(Relaxed) {
+        1 => Some(Matrix::Bt601),
+        2 => Some(Matrix::Bt709),
+        _ => None,
+    }
+}
+
+/// Pictures the pool dropped; 0 once closed.
+pub(crate) fn pool_drops(shared: &Shared) -> u64 {
+    shared
+        .publisher()
+        .as_ref()
+        .map_or(0, Publisher::dropped_frames)
+}

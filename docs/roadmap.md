@@ -937,3 +937,33 @@ Added to later tasks by the work so far:
   neutral, with a test; `NoPerson` must keep coming from the person
   signal, never from an empty detection list, because the rule drops
   small faces.
+- **A6, task 2: the macOS capture backend** (2026-11-30).
+  `garim-capture` has `AvFoundation` on the objc2 bindings of ADR-0013
+  (`objc2-av-foundation`, `objc2-core-media`, `objc2-core-video` 0.3;
+  `objc2-io-surface`, which the ADR also names, is not used and not
+  added). nokhwa and the 46 packages only it pulled in are gone, and CI
+  no longer installs `libclang-dev`. What the code does: one device format
+  gives size, code and rate (exact size first, a crop only when one side
+  matches; Chromium's rate tolerance 0.001); the device's own YUV code is
+  asked of the system, `420v` for Motion-JPEG; every plane is bounded by
+  `CVPixelBufferGetDataSize` as Chromium does, and a buffer that fails
+  is refused; unplug, runtime errors and interruptions reach every
+  receiver, and a silence is checked against the device at most once a
+  second; one tear-down serves a failed open and `Drop`, and drains the
+  capture queue before the delegate is released (no precedent drains;
+  Apple's header is silent). No real camera was opened by any worker,
+  reviewer or test. External webcams are found through
+  `AVCaptureDeviceTypeExternalUnknown` on every macOS version, because
+  the binding links `External` strongly and the binary would not load on
+  macOS 13; both symbols are linked strongly, so if Apple removes the
+  deprecated one the app will not start: watch the SDK's release notes.
+  The example `spike_s3` runs on the trait (`list`, `open`, `watch`).
+  Still to be shown with the maintainer at the Mac, in this order: both
+  cameras deliver buffers with a non-zero data size (else every frame is
+  refused and only the neutral frame goes out); the format and pixel
+  code actually delivered; unplug and replug; sleep and wake; the camera
+  light off after close; whether `deviceWithUniqueID` keeps returning
+  the same instance; a permission prompt left open by a process that
+  exits. For phase 5's release check: the four new crates ship no
+  licence file, so the generated licence bundle must be read for their
+  texts.

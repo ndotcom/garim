@@ -1,152 +1,122 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Measurement tool for spike S3 (ADR-0008): opens one camera through nokhwa
-//! and prints, one `key=value` line per fact, the format it was granted, how
-//! long each call took and how evenly 300 frames arrived. Removed when the
-//! capture trait's first backend lands (track A6).
+//! Measurement tool for spike S3 on the capture trait (ADR-0013): opens one
+//! camera through `SystemCapture` and prints, one `key=value` line per fact,
+//! how long each call took, how evenly 300 frames arrived and what the
+//! backend saw. `scripts/run_spike_s3.sh` runs it under its guards.
 //!
 //! ```text
 //! spike_s3 list
-//! spike_s3 open [--exclude <unique id>] <unique id> <case>
-//! spike_s3 open --index <n> <case>
-//!   case: closest <width>x<height> <frame format> | highest-rate | none
+//! spike_s3 open [--exclude <id>] <id> <width>x<height> <fps|max>
+//! spike_s3 watch <id> <width>x<height> <fps>
 //! ```
 //!
-//! A device is chosen by unique identifier (macOS), or by `--index <n>`,
-//! which is `/dev/video<n>` and is refused unless nokhwa's native backend is
-//! Video4Linux: there nokhwa's identifiers are empty (nokhwa-bindings-linux
-//! 0.1.4 `src/lib.rs` L106-112), so `--exclude` cannot apply, and
-//! `scripts/run_spike_s3_linux.sh` refuses to run while `v4l2loopback`, which
-//! Garim Camera would use, is loaded. `list` prints each device's own
-//! `index=`, then `unique_id=`, `description=` (on Video4Linux it names the
-//! device path) and the name last.
+//! `list` prints each device as `index=`, `unique_id=`, `description=`
+//! (empty) and the name last; it reads no frame and asks no permission.
+//! `open` opens at that output size and rate (`max`: the highest rate a
+//! format of that size lists), reads 300 frames and closes. `watch` keeps
+//! the camera open and reads `close`, `open` and `quit` on stdin; on an
+//! error it prints the kind, closes, polls the device list every 250 ms,
+//! reopens, and prints the time from the device's return to the first
+//! frame, and every generation change.
 //!
-//! On Video4Linux every frame's length is the size of the mapped buffer, not
-//! the bytes the driver filled (v4l 0.14.0 `src/io/mmap/stream.rs` L190-209),
-//! so `first_len=`, `len_min=` and `len_max=` say nothing about a frame there.
+//! Privacy: frames are converted by the backend into its pool; this tool
+//! keeps only each frame's stamp. Nothing is shown, stored or logged.
 //!
-//! Privacy: a frame is never decoded, shown, stored, logged or `Debug`-printed.
-//! Per frame only its length and arrival time are kept; the buffer is dropped
-//! at once. `scripts/run_spike_s3.sh` (macOS) and
-//! `scripts/run_spike_s3_linux.sh` run this under their guards.
-//!
-//! Exit status: 0 done; 1 output failed; 2 usage; 3 no camera permission;
-//! 5 nokhwa returned an error (`error_step=` names the step); 6 excluded or
-//! unknown device. 101 is a panic: when a step fails after the stream
-//! opened, the camera is dropped and nokhwa's `Drop` unwraps a second
-//! `stop_stream`, so a failing stop panics without an `error_step=` line.
-//! 134 is an abort (nokhwa issue 247). After 101 or 134 the last
-//! `start=`/`done=` pair names the step.
+//! Exit status: 0 done; 1 output failed; 2 usage; 3 no camera permission
+//! after 30 s of retries; 5 a capture error (`error_step=` names the step,
+//! `error=` the kind and recovery); 6 excluded or unknown device; 7 this
+//! system has no capture backend.
 
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
+use std::num::{NonZeroU8, NonZeroU32};
 use std::process::ExitCode;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nokhwa::utils::{
-    ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
-    Resolution, frame_formats,
+use garim_capture::{
+    Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture,
+    camera_diagnostics, serve_main_thread_until,
 };
-use nokhwa::{Camera, NokhwaError};
+use garim_core::{CaptureErrorKind, CaptureGeneration, FrameSize, Recovery, StageError};
 
 /// Frames read after the first one; spike S1 part 2 used the same sample.
 const FRAMES: usize = 300;
-/// How long to wait for the answer to the camera prompt.
+/// How long `open` is retried while the answer to the camera prompt is
+/// pending.
 const PERMISSION_WAIT: Duration = Duration::from_secs(30);
+/// Between retries of `open`, and between polls of the device list.
+const POLL: Duration = Duration::from_millis(250);
+/// The longest wait for one frame.
+const FRAME_WAIT: Duration = Duration::from_secs(2);
 
 const USAGE: &str = "usage: spike_s3 list
-       spike_s3 open [--exclude <unique id>] <unique id> <case>
-       spike_s3 open --index <n> <case>
-  case: closest <width>x<height> <MJPEG|YUYV|NV12|GRAY|RAWRGB|RAWBGR> | highest-rate | none";
+       spike_s3 open [--exclude <id>] <id> <width>x<height> <fps|max>
+       spike_s3 watch <id> <width>x<height> <fps>";
+
+/// The rate an `open` asks for.
+#[derive(Debug, PartialEq)]
+enum Rate {
+    Fps(NonZeroU32),
+    /// The highest rate a format of the requested size lists.
+    Max,
+}
 
 /// What one run of the tool does.
 #[derive(Debug, PartialEq)]
 enum Command {
     List,
     Open {
-        device: Device,
         exclude: Option<String>,
-        case: Case,
+        id: String,
+        size: FrameSize,
+        rate: Rate,
     },
-}
-
-/// How the camera is chosen.
-#[derive(Debug, PartialEq)]
-enum Device {
-    /// nokhwa's unique identifier (`CameraInfo::misc`), checked against a query.
-    UniqueId(String),
-    /// `CameraIndex::Index`: on Video4Linux the `<n>` of `/dev/video<n>`.
-    Index(u32),
-}
-
-/// The format request of an `open` run, in nokhwa's `RequestedFormatType` terms.
-#[derive(Debug, PartialEq)]
-enum Case {
-    /// `Closest` to this size at 30 fps in this frame format.
-    Closest {
-        size: Resolution,
-        format: FrameFormat,
+    Watch {
+        id: String,
+        size: FrameSize,
+        fps: NonZeroU32,
     },
-    /// `AbsoluteHighestFrameRate`.
-    HighestRate,
-    /// `None`: nokhwa takes the first format in device order.
-    None,
-}
-
-impl Case {
-    fn label(&self) -> &'static str {
-        match self {
-            Case::Closest { .. } => "closest",
-            Case::HighestRate => "highest-rate",
-            Case::None => "none",
-        }
-    }
-
-    fn request_type(&self) -> RequestedFormatType {
-        match self {
-            Case::Closest { size, format } => {
-                RequestedFormatType::Closest(CameraFormat::new(*size, *format, 30))
-            }
-            Case::HighestRate => RequestedFormatType::AbsoluteHighestFrameRate,
-            Case::None => RequestedFormatType::None,
-        }
-    }
 }
 
 /// Parses the arguments after the program name; the error is the reason,
-/// printed before the usage text. Frame format names are nokhwa's own
-/// (`FrameFormat::from_str`, upper case).
+/// printed before the usage text.
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["list"] => Ok(Command::List),
-        ["open", "--index", index, rest @ ..] => Ok(Command::Open {
-            device: Device::Index(parse_index(index)?),
-            exclude: None,
-            case: parse_case(rest)?,
-        }),
         ["open", "--exclude", exclude, rest @ ..] => parse_open(rest, Some((*exclude).to_owned())),
         ["open", rest @ ..] => parse_open(rest, None),
+        ["watch", id, size, fps] => Ok(Command::Watch {
+            id: parse_id(id)?,
+            size: parse_size(size)?,
+            fps: parse_fps(fps)?,
+        }),
         _ => Err("unknown or missing command".to_owned()),
     }
 }
 
 fn parse_open(words: &[&str], exclude: Option<String>) -> Result<Command, String> {
-    let [unique_id, rest @ ..] = words else {
-        return Err("open needs a unique id and one case".to_owned());
+    let [id, size, rate] = words else {
+        return Err("open needs an id, a size and a rate".to_owned());
     };
-    // Also rejects `--index` after `--exclude`, which could not be honoured.
-    if unique_id.starts_with("--") {
-        return Err(format!("unexpected option {unique_id:?}"));
-    }
+    let rate = match *rate {
+        "max" => Rate::Max,
+        fps => Rate::Fps(parse_fps(fps)?),
+    };
     Ok(Command::Open {
-        device: Device::UniqueId((*unique_id).to_owned()),
         exclude,
-        case: parse_case(rest)?,
+        id: parse_id(id)?,
+        size: parse_size(size)?,
+        rate,
     })
 }
 
-fn parse_index(word: &str) -> Result<u32, String> {
-    parse_digits(word).ok_or_else(|| format!("the index must be a number, not {word:?}"))
+/// Refuses an option where the id belongs.
+fn parse_id(word: &str) -> Result<String, String> {
+    if word.starts_with("--") {
+        return Err(format!("unexpected option {word:?}"));
+    }
+    Ok(word.to_owned())
 }
 
 /// Digits only: `u32::from_str` would also take a leading `+`.
@@ -157,41 +127,19 @@ fn parse_digits(word: &str) -> Option<u32> {
     word.parse().ok()
 }
 
-fn parse_case(words: &[&str]) -> Result<Case, String> {
-    match words {
-        ["closest", size, format] => Ok(Case::Closest {
-            size: parse_size(size)?,
-            format: format
-                .parse::<FrameFormat>()
-                .map_err(|_| format!("unknown frame format {format:?}"))?,
-        }),
-        ["highest-rate"] => Ok(Case::HighestRate),
-        ["none"] => Ok(Case::None),
-        _ => Err("open needs one case".to_owned()),
-    }
+fn parse_fps(word: &str) -> Result<NonZeroU32, String> {
+    parse_digits(word)
+        .and_then(NonZeroU32::new)
+        .ok_or_else(|| format!("the rate must be a positive number or max, not {word:?}"))
 }
 
 /// `<width>x<height>`, both positive.
-fn parse_size(word: &str) -> Result<Resolution, String> {
+fn parse_size(word: &str) -> Result<FrameSize, String> {
     let invalid = || format!("the size must be <width>x<height>, not {word:?}");
     let (width, height) = word.split_once('x').ok_or_else(invalid)?;
     match (parse_digits(width), parse_digits(height)) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => {
-            Ok(Resolution::new(width, height))
-        }
+        (Some(width), Some(height)) => FrameSize::new(width, height).map_err(|_| invalid()),
         _ => Err(invalid()),
-    }
-}
-
-/// `--index` bypasses the identifier check and the exclusion of Garim Camera,
-/// so it is honoured only where identifiers are empty.
-fn index_allowed_on(backend: ApiBackend) -> Result<(), Failure> {
-    if backend == ApiBackend::Video4Linux {
-        Ok(())
-    } else {
-        Err(Failure::Usage(format!(
-            "--index is for Video4Linux only; this system's backend is {backend}"
-        )))
     }
 }
 
@@ -218,12 +166,13 @@ fn summarise(arrivals: &[Duration]) -> Option<(Duration, Duration)> {
 enum Failure {
     Output(io::Error),
     Usage(String),
-    Permission(&'static str),
-    Nokhwa {
+    Permission,
+    Capture {
         step: &'static str,
-        error: NokhwaError,
+        error: StageError,
     },
     Device(String),
+    NoBackend,
 }
 
 impl From<io::Error> for Failure {
@@ -237,9 +186,10 @@ impl Failure {
         match self {
             Failure::Output(_) => 1,
             Failure::Usage(_) => 2,
-            Failure::Permission(_) => 3,
-            Failure::Nokhwa { .. } => 5,
+            Failure::Permission => 3,
+            Failure::Capture { .. } => 5,
             Failure::Device(_) => 6,
+            Failure::NoBackend => 7,
         }
     }
 
@@ -247,10 +197,23 @@ impl Failure {
         match self {
             Failure::Output(error) => writeln!(err, "spike_s3: cannot write output: {error}"),
             Failure::Usage(reason) => writeln!(err, "spike_s3: {reason}\n{USAGE}"),
-            Failure::Permission(reason) => writeln!(err, "spike_s3: {reason}"),
-            Failure::Nokhwa { step, error } => writeln!(err, "error_step={step}\nerror={error}"),
+            Failure::Permission => writeln!(err, "spike_s3: no camera permission"),
+            Failure::Capture { step, error } => {
+                writeln!(err, "error_step={step}\n{}", error_line(*error))
+            }
             Failure::Device(reason) => writeln!(err, "spike_s3: {reason}"),
+            Failure::NoBackend => writeln!(err, "spike_s3: this system has no capture backend"),
         }
+    }
+}
+
+/// `error=<kind> recovery=<recovery>`.
+fn error_line(error: StageError) -> String {
+    match error.stage {
+        garim_core::Stage::Capture(kind) => {
+            format!("error={kind:?} recovery={:?}", error.recovery)
+        }
+        stage => format!("error={stage:?} recovery={:?}", error.recovery),
     }
 }
 
@@ -260,12 +223,12 @@ fn wall_ms() -> u128 {
         .map_or(0, |since| since.as_millis())
 }
 
-/// Runs one blocking nokhwa call between a `start=` and a `done=` line, both
+/// Runs one blocking call between a `start=` and a `done=` line, both
 /// flushed, so that the runner can name a call that never returns.
 fn step<T>(
     out: &mut impl Write,
     name: &'static str,
-    call: impl FnOnce() -> Result<T, NokhwaError>,
+    call: impl FnOnce() -> Result<T, StageError>,
 ) -> Result<T, Failure> {
     writeln!(out, "start={name} wall_ms={}", wall_ms())?;
     out.flush()?;
@@ -274,177 +237,380 @@ fn step<T>(
     let micros = began.elapsed().as_micros();
     writeln!(out, "done={name} micros={micros} wall_ms={}", wall_ms())?;
     out.flush()?;
-    result.map_err(|error| Failure::Nokhwa { step: name, error })
+    result.map_err(|error| Failure::Capture { step: name, error })
 }
 
-fn backend() -> Result<ApiBackend, Failure> {
-    nokhwa::native_api_backend()
-        .ok_or_else(|| Failure::Device("no native capture backend on this system".to_owned()))
-}
-
-/// Lists devices only: creating a `Camera` to read its formats would already
-/// configure the device (nokhwa-bindings-macos `set_all`), which is where
-/// issue 247 aborts. Formats come from `scripts/camera_in_use.swift --formats`.
 fn list(out: &mut impl Write) -> Result<(), Failure> {
-    // Read, not requested: listing must never raise the camera prompt.
-    writeln!(out, "authorized={}", u8::from(nokhwa::nokhwa_check()))?;
-    let backend = backend()?;
-    let devices = step(out, "query", || nokhwa::query(backend))?;
-    for device in &devices {
-        // The name goes last: it may hold spaces, tabs or `=`. Tabs and line
-        // breaks in the description would shift the name's field.
+    let devices = step(out, "devices", || SystemCapture.devices())?;
+    for (index, device) in devices.iter().enumerate() {
+        // The name goes last: it may hold spaces, tabs or `=`.
         writeln!(
             out,
-            "index={}\tunique_id={}\tdescription={}\tname={}",
-            device.index(),
-            device.misc(),
-            device.description().replace(['\t', '\n'], " "),
-            device.human_name()
+            "index={index}\tunique_id={}\tdescription=\tname={}",
+            device.id.0, device.name
         )?;
     }
     Ok(())
 }
 
-/// Asks for camera access and waits for the answer. A prompt, if one shows,
-/// is charged to the application hosting the shell and answered by a person.
-fn wait_for_permission() -> Result<(), Failure> {
-    let (sender, receiver) = mpsc::channel();
-    nokhwa::nokhwa_initialize(move |granted| {
-        // After a timeout the receiver is gone and nobody is left to tell.
-        let _ = sender.send(granted);
-    });
-    match receiver.recv_timeout(PERMISSION_WAIT) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Failure::Permission("camera access was refused")),
-        Err(_) => Err(Failure::Permission("no answer to the camera prompt")),
+/// A listed device that is not excluded.
+fn checked_id(id: &str, exclude: Option<&str>) -> Result<DeviceId, Failure> {
+    if exclude == Some(id) {
+        return Err(Failure::Device(format!("{id} is excluded")));
     }
-}
-
-/// A unique identifier must name a queried device and not the excluded one;
-/// an index (Video4Linux only, `index_allowed_on`) is passed on unchecked.
-fn camera_index(
-    out: &mut impl Write,
-    device: &Device,
-    exclude: Option<&str>,
-    backend: ApiBackend,
-) -> Result<CameraIndex, Failure> {
-    let unique_id = match device {
-        Device::Index(index) => return Ok(CameraIndex::Index(*index)),
-        Device::UniqueId(unique_id) => unique_id,
-    };
-    if exclude == Some(unique_id.as_str()) {
-        return Err(Failure::Device(format!("{unique_id} is excluded")));
-    }
-    let devices = step(out, "query", || nokhwa::query(backend))?;
-    if devices.iter().any(|device| device.misc() == *unique_id) {
-        Ok(CameraIndex::String(unique_id.clone()))
+    let devices = SystemCapture.devices().map_err(|error| Failure::Capture {
+        step: "devices",
+        error,
+    })?;
+    if devices.iter().any(|device| device.id.0 == id) {
+        Ok(DeviceId(id.to_owned()))
     } else {
-        Err(Failure::Device(format!(
-            "no device with unique id {unique_id}"
-        )))
+        Err(Failure::Device(format!("no device with unique id {id}")))
     }
 }
 
-fn print_format(out: &mut impl Write, key: &str, format: CameraFormat) -> io::Result<()> {
-    writeln!(
-        out,
-        "{key} width={} height={} format={} fps={}",
-        format.width(),
-        format.height(),
-        format.format(),
-        format.frame_rate()
-    )
+/// The highest whole rate a format of `size` lists, for `max`.
+fn highest_rate(id: &DeviceId, size: FrameSize) -> Result<NonZeroU32, Failure> {
+    let formats = SystemCapture
+        .formats(id)
+        .map_err(|error| Failure::Capture {
+            step: "formats",
+            error,
+        })?;
+    let highest = formats
+        .iter()
+        .filter(|format| format.size == size)
+        .flat_map(|format| format.rates.iter().map(|range| range.max_fps))
+        .fold(0.0_f64, f64::max);
+    // A device lists 30 as 30.000030518; within the backend's tolerance.
+    NonZeroU32::new((highest + 0.001).floor() as u32)
+        .ok_or_else(|| Failure::Device(format!("no format of {}x{}", size.width(), size.height())))
 }
 
-/// Length of the next frame; the buffer is dropped before this returns.
-/// `frame_raw`, not `frame`: `frame` re-reads the active format and drains
-/// the queue on every call.
-fn next_frame_len(camera: &mut Camera) -> Result<usize, NokhwaError> {
-    camera.frame_raw().map(|frame| frame.len())
+/// A camera system and how to read its cameras' diagnostics. Everything
+/// that holds an open camera is generic over it: where the system has no
+/// backend its camera type is uninhabited (`Infallible`), and lints such as
+/// `unreachable_code` judge generic code without that instantiation, so the
+/// same source compiles warning-free on every system.
+struct Tool<S: Capture> {
+    capture: S,
+    diagnostics: fn(&S::Camera) -> Option<Diagnostics>,
 }
 
-/// Reads `FRAMES` frames, keeping only each one's length and arrival offset.
-fn read_frames(camera: &mut Camera) -> Result<(Vec<usize>, Vec<Duration>), NokhwaError> {
-    let mut lengths = Vec::with_capacity(FRAMES);
+type Opened<C> = (C, Vec<FrameReceiver>);
+
+/// Opens, retrying every 250 ms for up to 30 s while the answer to the
+/// camera prompt is pending.
+fn open_camera<S: Capture>(
+    out: &mut impl Write,
+    tool: &Tool<S>,
+    id: &DeviceId,
+    request: CaptureRequest,
+) -> Result<Opened<S::Camera>, Failure> {
+    let began = Instant::now();
+    loop {
+        match step(out, "open", || tool.capture.open(id, request)) {
+            Err(Failure::Capture { error, .. })
+                if error == StageError::capture(CaptureErrorKind::Permission) =>
+            {
+                if began.elapsed() >= PERMISSION_WAIT {
+                    return Err(Failure::Permission);
+                }
+                std::thread::sleep(POLL);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn request(size: FrameSize, fps: NonZeroU32) -> CaptureRequest {
+    CaptureRequest {
+        output_size: size,
+        fps,
+        consumers: NonZeroU8::MIN,
+    }
+}
+
+/// Reads `FRAMES` frames, keeping only each one's capture time offset and
+/// counting generation changes.
+fn read_frames(receiver: &mut FrameReceiver) -> Result<(Vec<Duration>, usize), StageError> {
     let mut arrivals = Vec::with_capacity(FRAMES);
-    let start = Instant::now();
+    let mut changes = 0;
+    let mut current: Option<(CaptureGeneration, Duration)> = None;
     for _ in 0..FRAMES {
-        lengths.push(next_frame_len(camera)?);
-        arrivals.push(start.elapsed());
+        let stamp = receiver.next_frame(FRAME_WAIT)?.stamp();
+        let time = stamp.time().as_duration();
+        let start = match current {
+            Some((generation, start)) if generation == stamp.generation() => start,
+            Some(_) | None => {
+                changes += usize::from(current.is_some());
+                current = Some((stamp.generation(), time));
+                time
+            }
+        };
+        arrivals.push(time.saturating_sub(start));
     }
-    Ok((lengths, arrivals))
+    Ok((arrivals, changes))
 }
 
-fn print_frames(out: &mut impl Write, lengths: &[usize], arrivals: &[Duration]) -> io::Result<()> {
-    writeln!(out, "frames={}", lengths.len())?;
-    if let Some((median, worst)) = summarise(arrivals) {
+fn open<S: Capture>(
+    out: &mut impl Write,
+    tool: &Tool<S>,
+    exclude: Option<&str>,
+    id: &str,
+    size: FrameSize,
+    rate: &Rate,
+) -> Result<(), Failure> {
+    let id = checked_id(id, exclude)?;
+    let fps = match rate {
+        Rate::Fps(fps) => *fps,
+        Rate::Max => highest_rate(&id, size)?,
+    };
+    writeln!(out, "case={}x{} fps={fps}", size.width(), size.height())?;
+    let (camera, mut receivers) = open_camera(out, tool, &id, request(size, fps))?;
+    let receiver = &mut receivers[0];
+    step(out, "first_frame", || {
+        receiver.next_frame(FRAME_WAIT).map(drop)
+    })?;
+    let (arrivals, changes) = step(out, "frames", || read_frames(receiver))?;
+    writeln!(out, "frames={}", arrivals.len())?;
+    if let Some((median, worst)) = summarise(&arrivals) {
         writeln!(out, "interval_median_us={}", median.as_micros())?;
         writeln!(out, "interval_worst_us={}", worst.as_micros())?;
     }
-    let min = lengths.iter().min().copied().unwrap_or(0);
-    let max = lengths.iter().max().copied().unwrap_or(0);
-    writeln!(out, "len_min={min}\nlen_max={max}")
-}
-
-fn open(
-    out: &mut impl Write,
-    device: &Device,
-    exclude: Option<&str>,
-    case: &Case,
-) -> Result<(), Failure> {
-    let backend = backend()?;
-    // Before the permission request, so that a refused run raises no prompt.
-    if let Device::Index(_) = device {
-        index_allowed_on(backend)?;
-    }
-    writeln!(out, "case={}", case.label())?;
-    wait_for_permission()?;
-    let index = camera_index(out, device, exclude, backend)?;
-    // Every frame format, so that no decoder filters out what the device offers.
-    let request = RequestedFormat::with_formats(case.request_type(), frame_formats());
-    let mut camera = step(out, "create", || {
-        Camera::with_backend(index, request, backend)
-    })?;
-    print_format(out, "nokhwa_format", camera.camera_format())?;
-    step(out, "open_stream", || camera.open_stream())?;
-    let active = step(out, "refresh_format", || camera.refresh_camera_format())?;
-    print_format(out, "active_format", active)?;
-    let first = step(out, "first_frame", || next_frame_len(&mut camera))?;
-    writeln!(out, "first_len={first}")?;
-    let (lengths, arrivals) = step(out, "frames", || read_frames(&mut camera))?;
-    step(out, "stop_stream", || camera.stop_stream())?;
-    print_frames(out, &lengths, &arrivals)?;
-    // nokhwa's `Drop` stops the stream again (and unwraps that result) and
-    // unlocks the device, so it is timed as a step of its own.
-    step(out, "drop", || {
+    writeln!(out, "generation_changes={changes}")?;
+    print_diagnostics(out, &camera, tool.diagnostics)?;
+    step(out, "close", move || {
         drop(camera);
         Ok(())
     })
 }
 
+/// What the backend saw, when the system's camera can tell.
+fn print_diagnostics<C>(
+    out: &mut impl Write,
+    camera: &C,
+    diagnostics: fn(&C) -> Option<Diagnostics>,
+) -> io::Result<()> {
+    let Some(seen) = diagnostics(camera) else {
+        return Ok(());
+    };
+    let fourcc = |code: [u8; 4]| String::from_utf8_lossy(&code).into_owned();
+    let active = seen.active;
+    writeln!(
+        out,
+        "active_format width={} height={} fourcc={} fps_min={} fps_max={}",
+        active.size.width(),
+        active.size.height(),
+        fourcc(active.code),
+        active.min_fps,
+        active.max_fps
+    )?;
+    writeln!(out, "requested_fourcc={}", fourcc(seen.requested_code))?;
+    writeln!(
+        out,
+        "buffer_fourcc={}",
+        seen.last_buffer_code.map_or("none".into(), fourcc)
+    )?;
+    writeln!(out, "matrix={:?}", seen.last_matrix)?;
+    writeln!(
+        out,
+        "pool_drops={}\nlate_drops={}",
+        seen.pool_drops, seen.late_drops
+    )?;
+    writeln!(
+        out,
+        "refused_unknown_code={}\nrefused_out_of_bounds={}",
+        seen.unknown_code, seen.out_of_bounds
+    )
+}
+
+/// Lines from stdin, read on a thread of their own.
+fn stdin_lines() -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            if sender.send(line.trim().to_owned()).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// Polls the device list every 250 ms until `id` is listed again.
+fn wait_for_device(out: &mut impl Write, id: &DeviceId) -> Result<(), Failure> {
+    loop {
+        if SystemCapture
+            .devices()
+            .is_ok_and(|devices| devices.iter().any(|d| d.id == *id))
+        {
+            writeln!(out, "device_listed wall_ms={}", wall_ms())?;
+            return Ok(());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// What `watch` holds: the open camera, its receiver, the last generation,
+/// and when the device came back (until the first frame after it).
+struct Watching<S: Capture> {
+    opened: Option<Opened<S::Camera>>,
+    generation: Option<CaptureGeneration>,
+    returned: Option<Instant>,
+}
+
+impl<S: Capture> Watching<S> {
+    fn reopen(
+        &mut self,
+        out: &mut impl Write,
+        tool: &Tool<S>,
+        id: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(), Failure> {
+        self.opened = Some(open_camera(out, tool, id, request)?);
+        Ok(())
+    }
+
+    /// One wait for a frame; on an error, close, wait for the device and
+    /// reopen.
+    fn tick(
+        &mut self,
+        out: &mut impl Write,
+        tool: &Tool<S>,
+        id: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(), Failure> {
+        let Some((_, receivers)) = self.opened.as_mut() else {
+            std::thread::sleep(POLL);
+            return Ok(());
+        };
+        match receivers[0].next_frame(POLL) {
+            Ok(frame) => self.frame_seen(out, tool, frame.stamp().generation()),
+            Err(error) if error.stage == garim_core::Stage::Capture(CaptureErrorKind::Timeout) => {
+                Ok(())
+            }
+            Err(error) => {
+                writeln!(out, "{} wall_ms={}", error_line(error), wall_ms())?;
+                self.opened = None;
+                writeln!(out, "closed wall_ms={}", wall_ms())?;
+                if error.recovery == Recovery::Fatal {
+                    return Err(Failure::NoBackend);
+                }
+                wait_for_device(out, id)?;
+                self.returned = Some(Instant::now());
+                self.reopen(out, tool, id, request)
+            }
+        }
+    }
+
+    fn frame_seen(
+        &mut self,
+        out: &mut impl Write,
+        tool: &Tool<S>,
+        generation: CaptureGeneration,
+    ) -> Result<(), Failure> {
+        if let Some(returned) = self.returned.take() {
+            writeln!(
+                out,
+                "return_to_first_frame_ms={}",
+                returned.elapsed().as_millis()
+            )?;
+        }
+        if self.generation != Some(generation) {
+            self.generation = Some(generation);
+            writeln!(out, "generation_change wall_ms={}", wall_ms())?;
+            if let Some((camera, _)) = &self.opened {
+                print_diagnostics(out, camera, tool.diagnostics)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn watch<S: Capture>(
+    out: &mut impl Write,
+    tool: &Tool<S>,
+    id: &str,
+    size: FrameSize,
+    fps: NonZeroU32,
+) -> Result<(), Failure> {
+    let id = checked_id(id, None)?;
+    let request = request(size, fps);
+    let commands = stdin_lines();
+    let mut watching = Watching::<S> {
+        opened: None,
+        generation: None,
+        returned: None,
+    };
+    watching.reopen(out, tool, &id, request)?;
+    loop {
+        match commands.try_recv().as_deref() {
+            Ok("quit") => return Ok(()),
+            Ok("close") => {
+                step(out, "close", || {
+                    watching.opened = None;
+                    Ok(())
+                })?;
+            }
+            Ok("open") if watching.opened.is_none() => {
+                watching.returned = Some(Instant::now());
+                watching.reopen(out, tool, &id, request)?;
+            }
+            Ok(other) => writeln!(out, "ignored_command={other}")?,
+            Err(_) => {}
+        }
+        watching.tick(out, tool, &id, request)?;
+    }
+}
+
 fn run(out: &mut impl Write) -> Result<(), Failure> {
+    if let Err(error) = SystemCapture.devices()
+        && error.recovery == Recovery::Fatal
+    {
+        return Err(Failure::NoBackend);
+    }
+    let tool = Tool {
+        capture: SystemCapture,
+        diagnostics: camera_diagnostics,
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse_args(&args).map_err(Failure::Usage)? {
         Command::List => list(out),
         Command::Open {
-            device,
             exclude,
-            case,
-        } => open(out, &device, exclude.as_deref(), &case),
+            id,
+            size,
+            rate,
+        } => open(out, &tool, exclude.as_deref(), &id, size, &rate),
+        Command::Watch { id, size, fps } => watch(out, &tool, &id, size, fps),
     }
 }
 
-fn main() -> ExitCode {
+/// Runs the tool and returns its exit status. Every camera has been
+/// dropped, so closed, by the time this returns.
+fn run_to_status() -> u8 {
     let mut out = io::stdout().lock();
-    match run(&mut out) {
-        Ok(()) => ExitCode::SUCCESS,
+    let status = match run(&mut out) {
+        Ok(()) => 0,
         Err(failure) => {
             // Nothing is left to report a failure to write these.
             let _ = out.flush();
             let _ = failure.report(&mut io::stderr().lock());
-            ExitCode::from(failure.exit_status())
+            failure.exit_status()
         }
-    }
+    };
+    let _ = out.flush();
+    status
+}
+
+/// The tool runs on another thread; the main thread serves what the
+/// system's capture needs of it until the tool is done.
+fn main() -> ExitCode {
+    let tool = std::thread::spawn(run_to_status);
+    serve_main_thread_until(|| tool.is_finished());
+    // A panic in the tool is status 101, as a panic in `main` would be.
+    ExitCode::from(tool.join().unwrap_or(101))
 }
 
 #[cfg(test)]
@@ -494,68 +660,41 @@ mod tests {
         );
     }
 
+    fn size(width: u32, height: u32) -> FrameSize {
+        FrameSize::new(width, height).unwrap()
+    }
+
+    fn fps(value: u32) -> NonZeroU32 {
+        NonZeroU32::new(value).unwrap()
+    }
+
     #[test]
-    fn parses_list() {
+    fn parses_each_command() {
         assert_eq!(parse_args(&args("list")), Ok(Command::List));
-    }
-
-    fn closest(width: u32, height: u32, format: FrameFormat) -> Case {
-        Case::Closest {
-            size: Resolution::new(width, height),
-            format,
-        }
-    }
-
-    #[test]
-    fn parses_each_open_case() {
-        let open = |case| Command::Open {
-            device: Device::UniqueId("ID".into()),
-            exclude: None,
-            case,
+        let open = |exclude: Option<&str>, rate| Command::Open {
+            exclude: exclude.map(String::from),
+            id: "ID".into(),
+            size: size(1280, 720),
+            rate,
         };
         assert_eq!(
-            parse_args(&args("open ID highest-rate")),
-            Ok(open(Case::HighestRate))
-        );
-        assert_eq!(parse_args(&args("open ID none")), Ok(open(Case::None)));
-        assert_eq!(
-            parse_args(&args("open ID closest 640x480 YUYV")),
-            Ok(open(closest(640, 480, FrameFormat::YUYV)))
+            parse_args(&args("open ID 1280x720 30")),
+            Ok(open(None, Rate::Fps(fps(30))))
         );
         assert_eq!(
-            parse_args(&args("open ID closest 1280x720 MJPEG")),
-            Ok(open(closest(1280, 720, FrameFormat::MJPEG)))
-        );
-    }
-
-    #[test]
-    fn parses_exclusion_before_the_device() {
-        assert_eq!(
-            parse_args(&args("open --exclude GARIM ID none")),
-            Ok(Command::Open {
-                device: Device::UniqueId("ID".into()),
-                exclude: Some("GARIM".into()),
-                case: Case::None,
-            })
-        );
-    }
-
-    #[test]
-    fn parses_selection_by_index() {
-        assert_eq!(
-            parse_args(&args("open --index 0 none")),
-            Ok(Command::Open {
-                device: Device::Index(0),
-                exclude: None,
-                case: Case::None,
-            })
+            parse_args(&args("open ID 1280x720 max")),
+            Ok(open(None, Rate::Max))
         );
         assert_eq!(
-            parse_args(&args("open --index 2 closest 1280x720 MJPEG")),
-            Ok(Command::Open {
-                device: Device::Index(2),
-                exclude: None,
-                case: closest(1280, 720, FrameFormat::MJPEG),
+            parse_args(&args("open --exclude GARIM ID 1280x720 30")),
+            Ok(open(Some("GARIM"), Rate::Fps(fps(30))))
+        );
+        assert_eq!(
+            parse_args(&args("watch ID 640x480 15")),
+            Ok(Command::Watch {
+                id: "ID".into(),
+                size: size(640, 480),
+                fps: fps(15),
             })
         );
     }
@@ -567,17 +706,17 @@ mod tests {
             "list extra",
             "open",
             "open ID",
-            "open ID closest",
-            "open ID closest YUYV",
-            "open ID closest 1280x720",
-            "open ID closest 1280x720 YUYV extra",
-            "open ID none extra",
-            "open ID highest-rate extra",
+            "open ID 1280x720",
+            "open ID 1280x720 30 extra",
+            "open ID 1280x720 0",
+            "open ID 1280x720 fastest",
             "open --exclude",
-            "open --exclude GARIM",
-            "open --exclude GARIM ID",
-            "open ID fastest",
-            "open ID closest 1280x720 yuyv",
+            "open --exclude GARIM ID 1280x720",
+            "open --exclude GARIM --exclude ID 1280x720 30",
+            "watch ID 1280x720",
+            "watch ID 1280x720 max",
+            "watch --exclude GARIM ID 1280x720 30",
+            "open ID closest 1280x720 MJPEG",
             "frobnicate",
         ] {
             assert!(parse_args(&args(line)).is_err(), "accepted {line:?}");
@@ -601,37 +740,14 @@ mod tests {
             "1280X720",
             "1280x 720",
         ] {
-            let line = ["open", "ID", "closest", size, "MJPEG"].map(String::from);
+            let line = ["open", "ID", size, "30"].map(String::from);
             assert!(parse_args(&line).is_err(), "accepted size {size:?}");
         }
     }
 
     #[test]
-    fn malformed_index_selections_are_usage_errors() {
-        for line in [
-            "open --index",
-            "open --index none",
-            "open --index 0",
-            "open --index -1 none",
-            "open --index +1 none",
-            "open --index 4294967296 none",
-            "open --index x none",
-            "open --index 0x1 none",
-            "open --index 0 ID none",
-            "open --index 0 --exclude GARIM none",
-            "open --exclude GARIM --index 0 none",
-            "open ID --index 0 none",
-            "open --index 0 none extra",
-        ] {
-            assert!(parse_args(&args(line)).is_err(), "accepted {line:?}");
-        }
-    }
-
-    #[test]
-    fn selection_by_index_is_for_video4linux_only() {
-        assert!(index_allowed_on(ApiBackend::Video4Linux).is_ok());
-        for backend in [ApiBackend::AVFoundation, ApiBackend::MediaFoundation] {
-            assert!(index_allowed_on(backend).is_err(), "allowed on {backend}");
-        }
+    fn error_lines_name_the_kind_and_the_recovery() {
+        let error = StageError::capture(CaptureErrorKind::NotFound);
+        assert_eq!(error_line(error), "error=NotFound recovery=WaitForDevice");
     }
 }

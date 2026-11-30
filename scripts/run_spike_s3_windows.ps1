@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Runner of spike S3, Windows part (ADR-0008): runs one capture case of
-# `crates/garim-capture/examples/spike_s3.rs` on nokhwa's Media Foundation
-# backend, or OpenCV's reading of the same camera
+# `crates/garim-capture/examples/spike_s3.rs`, which was on nokhwa's Media
+# Foundation backend when this runner measured it and is now on the capture
+# trait, with no Windows backend until ADR-0016's lands (it exits 7, which
+# the runner records as `exit=7`), or OpenCV's reading of the same camera
 # (`scripts/camera_rate_windows.py`), with the in-use probe
 # `scripts/camera_in_use_windows.py` beside it, under the guards below.
 # Run inside the Windows guest with Windows PowerShell 5.1, 64-bit, on

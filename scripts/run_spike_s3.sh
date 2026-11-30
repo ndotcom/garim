@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Runner of spike S3, Mac part (ADR-0008): runs one capture case of
-# `crates/garim-capture/examples/spike_s3.rs`, or ffmpeg's reading of the
-# same device, with the in-use probe `scripts/camera_in_use.swift` beside
-# it, under the guards below. macOS only; bash 3.2.
+# Runner of spike S3, Mac part (ADR-0008, ADR-0013): runs one capture case
+# of `crates/garim-capture/examples/spike_s3.rs` (the capture trait's macOS
+# backend), or ffmpeg's reading of the same device, with the in-use probe
+# `scripts/camera_in_use.swift` beside it, under the guards below. macOS
+# only; bash 3.2.
 #
 #   run_spike_s3.sh [--analytics-deviation-approved] <scratch dir> list
-#   run_spike_s3.sh [--analytics-deviation-approved] <scratch dir> case <unique id> closest|highest-rate|none
+#   run_spike_s3.sh [--analytics-deviation-approved] <scratch dir> case <unique id> closest|highest-rate
 #   run_spike_s3.sh [--analytics-deviation-approved] <scratch dir> system-rate <unique id> <width>x<height> <fps> <pixel format>
+#   run_spike_s3.sh [--analytics-deviation-approved] <scratch dir> watch <unique id>
+#
+# `closest` opens at 1280x720 and 30 fps, `highest-rate` at 1280x720 and
+# the highest rate a format of that size lists. `watch` keeps 1280x720 at
+# 30 fps open with the probe beside it; type `close`, `open` or `quit`.
 #
 # Build the example first:
 #   cargo build --release -p garim-capture --example spike_s3
@@ -16,7 +22,7 @@
 # The scratch directory lies outside the repository; logs go there (they
 # hold timings, sizes and counts, never a pixel). Nothing is deleted.
 #
-# Guards before `case` and `system-rate`, which open a camera: `ulimit -c`
+# Guards before `case`, `system-rate` and `watch`, which open a camera: `ulimit -c`
 # must be 0 (macOS shells start there, core(5)); the analytics setting
 # ("Share Mac Analytics", AutoSubmit) must not be 1 or unreadable unless
 # --analytics-deviation-approved is given, which only the maintainer's own
@@ -26,9 +32,8 @@
 # A run still alive after the limit is ended with `kill -9`; that is a
 # failure ("a call that does not return", ADR-0008), the last `start=` line
 # names the call, and the probe's release reading is labelled after_kill.
-# Exit 101 from the example is a panic (nokhwa's `Drop` unwraps a second
-# `stop_stream` when a step fails after the stream opened) and 134 an
-# abort; in both the last `start=`/`done=` pair names the step.
+# Exit 101 from the example is a panic and 134 an abort; in both the last
+# `start=`/`done=` pair names the step.
 #
 # The probe must be reading before the example starts. A reading that is
 # missing or unreadable is `unknown`, and the release readings (stop + 1 s,
@@ -58,7 +63,7 @@ example=${SPIKE_S3_EXAMPLE:-$root/target/release/examples/spike_s3}
 ffmpeg=${SPIKE_S3_FFMPEG:-ffmpeg}
 
 usage() {
-  sed -n '9,11p' "$0" | sed 's/^#   /usage: /' >&2
+  sed -n '10,13p' "$0" | sed 's/^#   /usage: /' >&2
   exit 2
 }
 
@@ -235,47 +240,6 @@ run_limited() {
   fi
 }
 
-# --- nokhwa's format table ------------------------------------------------
-
-# nokhwa's label for an AVFoundation four-character code, reproduced from
-# `raw_fcc_to_frameformat` in nokhwa-bindings-macos 0.2.4, src/lib.rs
-# L394-407, with the constants of core-media-sys 0.1.2
-# src/format_description.rs L60, L66-67, L73, L77, L80-81 and
-# core-video-sys 0.1.4 src/pixel_buffer.rs L65-66, L87. An unknown code
-# makes nokhwa fail to read the device's formats at all (L832-840).
-nokhwa_label() {
-  case "$1" in
-    2vuy | yuvs) echo YUYV ;;
-    jpeg | dmb1) echo MJPEG ;;
-    0x00000028) echo GRAY ;;
-    x420 | 420f | 420v) echo YUYV ;;
-    0x00000018) echo RAWRGB ;;
-    *) echo unknown ;;
-  esac
-}
-
-# The `closest` case's frame format: nokhwa's label of the device's
-# 1280x720 formats in <scratch>/formats.txt, which must agree. Prints the label; otherwise prints
-# `not_applicable=<reason>` on stderr and fails.
-closest_format() {
-  local codes code label labels=""
-  codes=$(awk -F '\t' '$2 == "width=1280" && $3 == "height=720" { sub("fourcc=", "", $4); print $4 }' "$scratch/formats.txt")
-  for code in $codes; do
-    echo "format_1280x720_fourcc=$code" >&2
-    label=$(nokhwa_label "$code")
-    if [ "$label" = "unknown" ]; then
-      echo "not_applicable=fourcc $code is unknown to nokhwa" >&2
-      return 1
-    fi
-    case " $labels " in *" $label "*) ;; *) labels="${labels:+$labels }$label" ;; esac
-  done
-  case "$labels" in
-    "") echo "not_applicable=no 1280x720 format" >&2; return 1 ;;
-    *" "*) echo "not_applicable=1280x720 formats map to several labels: $labels" >&2; return 1 ;;
-  esac
-  echo "$labels"
-}
-
 # --- modes ----------------------------------------------------------------
 
 mode_list() {
@@ -294,10 +258,10 @@ mode_list() {
 print_readings() {
   local log=$1 out=$2 opened streaming stopping stopped busy seen never
   local stop_reading exit_reading
-  opened=$(wall_of "$out" start=create)
-  streaming=$(wall_of "$out" done=open_stream)
-  stopping=$(wall_of "$out" start=stop_stream)
-  stopped=$(wall_of "$out" done=stop_stream)
+  opened=$(wall_of "$out" start=open)
+  streaming=$(wall_of "$out" done=open)
+  stopping=$(wall_of "$out" start=close)
+  stopped=$(wall_of "$out" done=close)
   echo "probe_before_open=$(reading "$log" before "${opened:-$exit_ms}")"
   if [ -n "$streaming" ]; then
     busy=$(busy_between "$log" "$streaming" "${stopping:-$exit_ms}")
@@ -327,34 +291,34 @@ print_readings() {
   fi
 }
 
-mode_case() {
-  local id probe format
-  [ $# -eq 2 ] || usage
-  id=$1
-  [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
-  case "$2" in closest | highest-rate | none) ;; *) usage ;; esac
-  [ -x "$example" ] || refuse "build the example first: $example"
-  guard_capture
+# `start_probe <id>`: the probe reading <id> every 100 ms, checked to be
+# reading before anything opens the camera.
+start_probe() {
+  local probe
   probe=$(probe_bin)
-  local args=("$2")
-  if [ "$2" = "closest" ]; then
-    "$probe" --formats "$id" >"$scratch/formats.txt" 2>"$scratch/formats.err" ||
-      refuse "the format listing failed (exit $?): $(cat "$scratch/formats.err")"
-    if ! format=$(closest_format); then
-      echo "case=closest"
-      return 0
-    fi
-    echo "closest_format=$format"
-    args=(closest 1280x720 "$format")
-  fi
-  list_reports >"$scratch/reports.before"
-  "$probe" "$id" --poll 100 >"$scratch/probe.log" 2>"$scratch/probe.err" &
+  "$probe" "$1" --poll 100 >"$scratch/probe.log" 2>"$scratch/probe.err" &
   probe_pid=$!
   sleep 1
   if ! kill -0 "$probe_pid" 2>/dev/null || [ ! -s "$scratch/probe.log" ]; then
     refuse "the probe is not reading, so the example is not started: $(cat "$scratch/probe.err")"
   fi
-  run_limited example "$example" open --exclude "$garim_camera" "$id" "${args[@]}"
+}
+
+mode_case() {
+  local id rate
+  [ $# -eq 2 ] || usage
+  id=$1
+  [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
+  case "$2" in
+    closest) rate=30 ;;
+    highest-rate) rate=max ;;
+    *) usage ;;
+  esac
+  [ -x "$example" ] || refuse "build the example first: $example"
+  guard_capture
+  list_reports >"$scratch/reports.before"
+  start_probe "$id"
+  run_limited example "$example" open --exclude "$garim_camera" "$id" 1280x720 "$rate"
   case "$status" in
     101) echo "exit_meaning=panic; the last start=/done= pair names the step" ;;
     134) echo "exit_meaning=abort; the last start=/done= pair names the step" ;;
@@ -413,9 +377,33 @@ mode_system_rate() {
   scan_reports "$scratch/reports.before"
 }
 
+# Interactive and without a limit: stdin stays the terminal's, so the
+# person at the Mac types `close`, `open` or `quit`. The relay of sleep and
+# wake events comes with the host (track A6, task 3).
+mode_watch() {
+  local id
+  [ $# -eq 1 ] || usage
+  id=$1
+  [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
+  [ -x "$example" ] || refuse "build the example first: $example"
+  guard_capture
+  list_reports >"$scratch/reports.before"
+  start_probe "$id"
+  status=0
+  "$example" watch "$id" 1280x720 30 2>"$scratch/watch.err" | tee "$scratch/watch.out" || status=$?
+  echo "exit=$status"
+  sleep 3
+  stop_probe
+  echo "--- example stderr"
+  cat "$scratch/watch.err"
+  echo "--- crash reports"
+  scan_reports "$scratch/reports.before"
+}
+
 case "$mode" in
   list) mode_list "$@" ;;
   case) mode_case "$@" ;;
   system-rate) mode_system_rate "$@" ;;
+  watch) mode_watch "$@" ;;
   *) usage ;;
 esac
