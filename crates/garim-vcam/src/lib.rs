@@ -36,7 +36,7 @@ mod usage;
 
 pub use camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
 #[cfg(target_os = "macos")]
-pub use macos::SinkCamera;
+pub use macos::{SinkCamera, SystemUsage};
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.

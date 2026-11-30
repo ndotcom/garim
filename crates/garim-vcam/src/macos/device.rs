@@ -67,7 +67,7 @@ fn address(selector: u32) -> CMIOObjectPropertyAddress {
 }
 
 /// The object ids a list property holds, or its status on failure.
-fn read_ids(object: CMIOObjectID, selector: u32) -> Result<Vec<CMIOObjectID>, i32> {
+pub(super) fn read_ids(object: CMIOObjectID, selector: u32) -> Result<Vec<CMIOObjectID>, i32> {
     let address = address(selector);
     let mut size = 0_u32;
     // SAFETY: `address` is a live local, no qualifier is passed (size 0,
@@ -102,7 +102,7 @@ fn read_ids(object: CMIOObjectID, selector: u32) -> Result<Vec<CMIOObjectID>, i3
 }
 
 /// A 4-byte property, only when exactly 4 bytes were read.
-fn read_u32(object: CMIOObjectID, selector: u32) -> Option<u32> {
+pub(super) fn read_u32(object: CMIOObjectID, selector: u32) -> Option<u32> {
     let address = address(selector);
     let (mut value, mut used) = (0_u32, 0_u32);
     let size = size_of::<u32>() as u32;
@@ -221,6 +221,34 @@ fn has_uid(device: CMIODeviceID, uid: &str) -> bool {
     };
     let mut buffer = [0_u8; UID_CAPACITY];
     utf8_into(&string, &mut buffer).is_some_and(|bytes| bytes.eq_ignore_ascii_case(uid.as_bytes()))
+}
+
+/// The device's UID, as [`uid_from`] gives it.
+pub(super) fn read_uid(device: CMIODeviceID) -> Option<String> {
+    uid_from(read_object(device, kCMIODevicePropertyDeviceUID))
+}
+
+/// The most UTF-16 units a UID of another device may have. Any camera
+/// extension sets its own UID, so its length sizes an allocation only up to
+/// this bound; real UIDs are far shorter (Garim Camera's has 36).
+const MAX_UID_UNITS: usize = 1024;
+
+/// The UID a `kCMIODevicePropertyDeviceUID` value gives, whole: `None`
+/// unless it is a string of at most [`MAX_UID_UNITS`] UTF-16 units that is
+/// valid Unicode (a lone surrogate gives `None`).
+pub(super) fn uid_from(value: Option<CFRetained<CFType>>) -> Option<String> {
+    let Some(Ok(string)) = value.map(CFRetained::downcast::<CFString>) else {
+        return None;
+    };
+    let units = usize::try_from(string.length()).ok()?;
+    if units > MAX_UID_UNITS {
+        return None;
+    }
+    // At most 3 UTF-8 bytes per UTF-16 unit.
+    let mut buffer = vec![0_u8; units * 3];
+    let used = utf8_into(&string, &mut buffer)?.len();
+    buffer.truncate(used);
+    String::from_utf8(buffer).ok()
 }
 
 /// The listed device whose UID is `uid`, ignoring ASCII case. `Restart`

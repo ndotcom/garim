@@ -19,6 +19,7 @@ mod device;
 mod sink;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use std::sync::Arc;
 
@@ -34,6 +35,8 @@ use crate::camera::{SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::copy::copy_rows;
 use crate::sealed::Sealed;
 use crate::taken::Taken;
+
+pub use self::usage::SystemUsage;
 
 /// Garim Camera's fixed device UID, as the extension publishes it.
 const GARIM_CAMERA_UID: &str = "E07B98A7-01D7-4DD2-9B3D-FA5FB5F04A76";

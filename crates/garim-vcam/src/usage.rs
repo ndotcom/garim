@@ -13,8 +13,8 @@ use crate::sealed::Sealed;
 /// Watches whether the system's video devices, other than Garim Camera
 /// itself, are in use.
 ///
-/// Owned and polled by the app's control thread; between polls a platform
-/// monitor's listeners refresh its cache. No `Send` bound, for the reason
+/// Owned and polled by the app's control thread; a platform monitor may
+/// cache between polls. No `Send` bound, for the reason
 /// [`crate::VirtualCamera`] gives. Sealed.
 pub trait CameraUsageMonitor: Sealed {
     /// Every video device except Garim Camera, with its state. The device
@@ -39,8 +39,17 @@ pub trait CameraUsageMonitor: Sealed {
 /// A video device's unique identifier: the same string as the capture
 /// side's device id (on macOS the AVFoundation unique id, which equals the
 /// Core Media I/O one), which the host converts into this type.
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+///
+/// `Debug` prints `DeviceUid(..)` and no part of the id, so a `?value` in a
+/// log line never writes a device UID.
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct DeviceUid(pub String);
+
+impl std::fmt::Debug for DeviceUid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("DeviceUid(..)")
+    }
+}
 
 /// One device and its state in a [`CameraUsageMonitor::snapshot`].
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -62,4 +71,20 @@ pub enum CameraUse {
     InUseByGarim,
     /// Its state could not be read; no notice is given.
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_uid_debug_prints_no_part_of_the_id() {
+        let uses = DeviceUse {
+            id: DeviceUid("uid-sentinel".to_owned()),
+            state: CameraUse::InUse,
+        };
+        let printed = format!("{uses:?}");
+        assert!(!printed.contains("sentinel"), "the id was printed");
+        assert!(printed.contains("InUse"), "the state was not printed");
+    }
 }
