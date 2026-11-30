@@ -12,6 +12,14 @@
 //! Privacy: a frame is never decoded, shown, stored, logged or `Debug`-printed.
 //! Per frame only its length and arrival time are kept; the buffer is dropped
 //! at once. `scripts/run_spike_s3.sh` runs this under its guards.
+//!
+//! Exit status: 0 done; 1 output failed; 2 usage; 3 no camera permission;
+//! 5 nokhwa returned an error (`error_step=` names the step); 6 excluded or
+//! unknown device. 101 is a panic: when a step fails after the stream
+//! opened, the camera is dropped and nokhwa's `Drop` unwraps a second
+//! `stop_stream`, so a failing stop panics without an `error_step=` line.
+//! 134 is an abort (nokhwa issue 247). After 101 or 134 the last
+//! `start=`/`done=` pair names the step.
 
 use std::io::{self, Write};
 use std::process::ExitCode;

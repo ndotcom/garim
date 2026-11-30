@@ -26,6 +26,14 @@
 # A run still alive after the limit is ended with `kill -9`; that is a
 # failure ("a call that does not return", ADR-0008), the last `start=` line
 # names the call, and the probe's release reading is labelled after_kill.
+# Exit 101 from the example is a panic (nokhwa's `Drop` unwraps a second
+# `stop_stream` when a step fails after the stream opened) and 134 an
+# abort; in both the last `start=`/`done=` pair names the step.
+#
+# The probe must be reading before the example starts. A reading that is
+# missing or unreadable is `unknown`, and the release readings (stop + 1 s,
+# exit + 1 s) are `unknown` unless the probe read 1 while the stream ran;
+# `probe_busy_seen_by` names the property that did.
 #
 # Environment, for showing the guards without a camera only:
 #   SPIKE_S3_LIMIT_SECONDS  outside limit per run (default 60; 300 frames
@@ -65,13 +73,18 @@ if [ "${1-}" = "--analytics-deviation-approved" ]; then
   shift
 fi
 [ $# -ge 2 ] || usage
+# Asked of git, not compared as strings: the file system ignores case, and a
+# worktree lies inside the main checkout. Checked before anything is made.
+# Success inside `.git` (which prints false) is refused too.
+parent=$1
+while [ ! -e "$parent" ]; do parent=$(dirname "$parent"); done
+if git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  refuse "the scratch directory must lie outside any git repository: $1"
+fi
 mkdir -p "$1"
 scratch=$(cd "$1" && pwd -P)
 mode=$2
 shift 2
-case "$scratch/" in
-  "$root"/*) refuse "the scratch directory must lie outside the repository" ;;
-esac
 
 now_ms() {
   /usr/bin/perl -MTime::HiRes=time -e 'printf("%d\n", time() * 1000)'
@@ -142,27 +155,45 @@ stop_probe() {
 trap stop_probe EXIT
 
 # `reading <log> before|after <wall ms>`: the last probe line before, or
-# the first at or after, that time, without its identifiers.
+# the first at or after, that time, without its identifiers; `unknown`
+# when there is none (ADR-0008: a probe that cannot answer is unknown).
 reading() {
   awk -F '\t' -v mode="$2" -v t="$3" '
     { split($1, a, "="); ms = a[2] + 0 }
     mode == "before" && ms < t { line = $2 " " $3 }
     mode == "after" && ms >= t { print $2 " " $3; found = 1; exit }
     END {
-      if (mode == "before") print (line != "" ? line : "none")
-      else if (!found) print "none"
+      if (mode == "before") print (line != "" ? line : "unknown")
+      else if (!found) print "unknown"
     }
   ' "$1"
 }
 
-# `busy_between <log> <from ms> <to ms>`: 1 if any reading in that span
-# says in use, else 0.
+# `busy_between <log> <from ms> <to ms>`: per property, 1 if any reading in
+# that span says in use, else 0 if any says not, else `unknown` (no
+# readings, or only unreadable ones).
 busy_between() {
   awk -F '\t' -v from="$2" -v to="$3" '
+    function fold(state, field) {
+      sub(/^[a-z_]+=/, "", field)
+      if (field == "1") return "1"
+      if (field == "0" && state != "1") return "0"
+      return state
+    }
+    BEGIN { s = "unknown"; o = "unknown" }
     { split($1, a, "="); ms = a[2] + 0 }
-    ms >= from && ms <= to && ($2 == "somewhere=1" || $3 == "other_app=1") { busy = 1 }
-    END { print busy + 0 }
+    ms >= from && ms <= to { s = fold(s, $2); o = fold(o, $3) }
+    END { print "somewhere=" s " other_app=" o }
   ' "$1"
+}
+
+# `seen_busy <busy_between output>`: the properties that read 1, comma
+# separated, or nothing.
+seen_busy() {
+  local seen=""
+  case "$1" in *somewhere=1*) seen=somewhere ;; esac
+  case "$1" in *other_app=1*) seen="${seen:+$seen,}other_app" ;; esac
+  echo "$seen"
 }
 
 # `wall_of <output> <key>`: wall_ms of the first `<key> ... wall_ms=` line.
@@ -174,11 +205,12 @@ wall_of() {
 
 # `run_limited <name> <command...>`: runs it in the background with stdout
 # and stderr in <scratch>/<name>.out and .err; ends it with `kill -9` after
-# $limit s. Sets `status`, `killed` and `exit_ms`.
+# $limit s. Sets `status`, `killed`, `start_ms` and `exit_ms`.
 run_limited() {
   local name=$1 pid timer
   shift
   rm -f "$scratch/$name.killed"
+  start_ms=$(now_ms)
   "$@" >"$scratch/$name.out" 2>"$scratch/$name.err" &
   pid=$!
   # Its output goes nowhere: the `sleep` it leaves behind when the timer is
@@ -223,11 +255,10 @@ nokhwa_label() {
 }
 
 # The `closest` case's frame format: nokhwa's label of the device's
-# 1280x720 formats, which must agree. Prints the label; otherwise prints
+# 1280x720 formats in <scratch>/formats.txt, which must agree. Prints the label; otherwise prints
 # `not_applicable=<reason>` on stderr and fails.
 closest_format() {
-  local probe=$1 id=$2 codes code label labels=""
-  "$probe" --formats "$id" >"$scratch/formats.txt"
+  local codes code label labels=""
   codes=$(awk -F '\t' '$2 == "width=1280" && $3 == "height=720" { sub("fourcc=", "", $4); print $4 }' "$scratch/formats.txt")
   for code in $codes; do
     echo "format_1280x720_fourcc=$code" >&2
@@ -261,26 +292,38 @@ mode_list() {
 }
 
 print_readings() {
-  local log=$1 out=$2 opened streaming stopping stopped
+  local log=$1 out=$2 opened streaming stopping stopped busy seen never
+  local stop_reading exit_reading
   opened=$(wall_of "$out" start=create)
   streaming=$(wall_of "$out" done=open_stream)
   stopping=$(wall_of "$out" start=stop_stream)
   stopped=$(wall_of "$out" done=stop_stream)
   echo "probe_before_open=$(reading "$log" before "${opened:-$exit_ms}")"
   if [ -n "$streaming" ]; then
-    echo "probe_busy_while_streaming=$(busy_between "$log" "$streaming" "${stopping:-$exit_ms}")"
+    busy=$(busy_between "$log" "$streaming" "${stopping:-$exit_ms}")
   else
-    echo "probe_busy_while_streaming=not reached"
+    busy="not reached"
   fi
-  if [ -n "$stopped" ]; then
-    echo "probe_stop_plus_1s=$(reading "$log" after $((stopped + 1000)))"
+  echo "probe_busy_while_streaming=$busy"
+  # A release reading of 0 means something only from a probe that was seen
+  # to read 1 for this device while it streamed.
+  seen=$(seen_busy "$busy")
+  never="unknown (the probe never saw the device busy)"
+  echo "probe_busy_seen_by=${seen:-none}"
+  if [ -z "$seen" ]; then
+    stop_reading=$never
+  elif [ -n "$stopped" ]; then
+    stop_reading=$(reading "$log" after $((stopped + 1000)))
   else
-    echo "probe_stop_plus_1s=not reached"
+    stop_reading="not reached"
   fi
+  exit_reading=$never
+  [ -z "$seen" ] || exit_reading=$(reading "$log" after $((exit_ms + 1000)))
+  echo "probe_stop_plus_1s=$stop_reading"
   if [ "$killed" = "1" ]; then
-    echo "probe_after_kill_plus_1s=$(reading "$log" after $((exit_ms + 1000)))"
+    echo "probe_after_kill_plus_1s=$exit_reading"
   else
-    echo "probe_exit_plus_1s=$(reading "$log" after $((exit_ms + 1000)))"
+    echo "probe_exit_plus_1s=$exit_reading"
   fi
 }
 
@@ -295,7 +338,9 @@ mode_case() {
   probe=$(probe_bin)
   local args=("$2")
   if [ "$2" = "closest" ]; then
-    if ! format=$(closest_format "$probe" "$id"); then
+    "$probe" --formats "$id" >"$scratch/formats.txt" 2>"$scratch/formats.err" ||
+      refuse "the format listing failed (exit $?): $(cat "$scratch/formats.err")"
+    if ! format=$(closest_format); then
       echo "case=closest"
       return 0
     fi
@@ -306,7 +351,14 @@ mode_case() {
   "$probe" "$id" --poll 100 >"$scratch/probe.log" 2>"$scratch/probe.err" &
   probe_pid=$!
   sleep 1
+  if ! kill -0 "$probe_pid" 2>/dev/null || [ ! -s "$scratch/probe.log" ]; then
+    refuse "the probe is not reading, so the example is not started: $(cat "$scratch/probe.err")"
+  fi
   run_limited example "$example" open --exclude "$garim_camera" "$id" "${args[@]}"
+  case "$status" in
+    101) echo "exit_meaning=panic; the last start=/done= pair names the step" ;;
+    134) echo "exit_meaning=abort; the last start=/done= pair names the step" ;;
+  esac
   sleep 3
   stop_probe
   echo "--- example stdout"
@@ -334,7 +386,7 @@ ffmpeg_name_is_unique() {
 }
 
 mode_system_rate() {
-  local id size fps pixel_format name
+  local id size fps pixel_format name last
   [ $# -eq 4 ] || usage
   id=$1 size=$2 fps=$3 pixel_format=$4
   [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
@@ -349,7 +401,13 @@ mode_system_rate() {
   run_limited ffmpeg "$ffmpeg" -hide_banner -nostdin -f avfoundation -framerate "$fps" \
     -video_size "$size" -pixel_format "$pixel_format" -i "$name:none" \
     -frames:v 300 -f null -
-  echo "ffmpeg_last_status=$(tr '\r' '\n' <"$scratch/ffmpeg.err" | grep 'frame=' | tail -n 1 || true)"
+  last=$(tr '\r' '\n' <"$scratch/ffmpeg.err" | grep 'frame=' | tail -n 1 || true)
+  echo "ffmpeg_last_status=$last"
+  echo "ffmpeg_fps=$(printf '%s\n' "$last" | sed -n 's/.*fps= *\([0-9.]*\).*/\1/p')"
+  echo "ffmpeg_elapsed=$(printf '%s\n' "$last" | sed -n 's/.*elapsed=\([0-9:.]*\).*/\1/p')"
+  echo "run_elapsed_ms=$((exit_ms - start_ms))"
+  # avfoundation substitutes another pixel format and only says so here.
+  grep -i 'not supported\|overriding' "$scratch/ffmpeg.err" | sed 's/^/ffmpeg_pixel_format_warning=/' || true
   echo "--- crash reports"
   scan_reports "$scratch/reports.before"
 }
