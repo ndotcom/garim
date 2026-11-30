@@ -891,3 +891,28 @@ Added to later tasks by the work so far:
   MSI) and left only the updater, cause not found; an x64 consumer
   reading the Arm64X DLL is covered by the x64 test program. Zoom still
   waits for someone logged on at the guest's desktop.
+- **A1a, the cover policy** (2026-11-30). `garim-core` has `CoverPolicy`
+  (`policy.rs`): rows checked in the order inference error, time going
+  backwards, new generation, more than `MAX_FACES` (32) tracks or a
+  repeated id, no free record, then the outputs. Margins reach 0.1, 0.3
+  and 0.5 of the box per side; a held or remembered region 1.1, 1.1 and
+  1.5. The policy's grace period (500 ms) decides when a lost face stops
+  being held, not the tracker's longer buffer. Found by the red team
+  running its own sequences against the implementation, and fixed in the
+  design first: after time went backwards a face detected one frame
+  earlier lost its grace and could go out bare under "show as is" (now
+  that row changes no record); a face seen only on a refused frame was
+  not held (now a neutral window of one grace period follows the last
+  refused frame); a person returning under a new id while the old id was
+  still predicted was refused on alternate frames (a stale prediction
+  under a detection adds no record). Eight mutations of the code are each
+  caught by a test; the property tests check detected and held faces
+  against a ledger the test keeps itself, and a third of their cases
+  reach a full table. Costs of the decided rules, as accepted: a
+  remembered patch stays where someone left; with the 64 records full a
+  new face keeps the frame neutral while it stays in the picture. For
+  A2: at most one track per id per frame, or the frame is neutral. For
+  A3: a region's track may be `None` for a held or remembered face.
+  Still owed by a serial documentation task: the comments in `cover.rs`
+  and `signal.rs` that call the margins and the grace period provisional
+  (issue #33 closes with it).

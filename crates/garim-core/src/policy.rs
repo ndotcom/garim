@@ -1,0 +1,701 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The cover-policy state machine (ADR-0004): from one frame's face tracks,
+//! person signal and user settings to that frame's [`CoverPlan`].
+//!
+//! Invariants:
+//! - Every face detected in a frame is covered in that frame's plan, or the
+//!   plan is `Neutral`. A face lost within the grace period is held, enlarged.
+//! - A face lost past the grace period is remembered at its last position
+//!   with no time limit. While another face is detected or held, its region
+//!   stays covered under every face-lost setting; once no face is detected
+//!   or held, the setting decides the whole frame.
+//! - Camera pixels pass through (`NoPerson`, `FaceNotFound(ShowAsIs)`) only
+//!   while no face is detected or held.
+//! - Every error, every input that breaks the tracker's contract and every
+//!   frame the table cannot hold gives `Neutral`, never the raw frame.
+//! - Time comes only from the frames' stamps (ADR-0017); nothing here reads a
+//!   clock. After construction an update allocates nothing: the records are a
+//!   fixed array, and the caller sizes the plan with
+//!   [`CoverPolicy::MAX_REGIONS`].
+//! - No landmark is stored between frames, and nothing here logs.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use crate::cover::{CoverMargin, CoverPlan, CoverRegion};
+use crate::error::StageError;
+use crate::frame::{CaptureGeneration, CaptureTime, FrameStamp};
+use crate::geometry::PixelRect;
+use crate::signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
+use crate::track::{FaceTrack, Observation, TrackId};
+
+/// Face records: tracks of this frame plus faces remembered past the grace
+/// period, which outlive their tracks.
+const RECORDS: usize = 2 * CoverPolicy::MAX_FACES;
+
+const FIVE: NonZeroU32 = match NonZeroU32::new(5) {
+    Some(five) => five,
+    None => NonZeroU32::MIN,
+};
+
+/// One frame's input to the policy. Everything here is per frame: the policy
+/// stores no setting, so a changed setting applies from the next frame on.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyInput<'a> {
+    /// The frame the tracks were computed from. The plan is stamped with it,
+    /// and its capture time is the only time the policy sees.
+    pub stamp: FrameStamp,
+    /// The tracker's tracks for this frame (at most one per id), or the error
+    /// of any inference stage (detect, track, segment, pose). An empty slice
+    /// means "the model found nothing".
+    pub inference: Result<&'a [FaceTrack], StageError>,
+    /// Whether a person is in the picture. Read only when `inference` is
+    /// `Ok`. `Absent` may come only from a person-presence result for this
+    /// frame; without one the caller passes `Unknown`, which the policy
+    /// treats as "maybe present" and never turns into `NoPerson`.
+    pub person: PersonSignal,
+    /// What to send once no face is detected or held.
+    pub face_lost: FaceLostSetting,
+    /// How far the cover reaches beyond each face box.
+    pub margin: CoverMargin,
+}
+
+/// The cover-policy state machine. One lives on the inference thread and is
+/// fed every processed frame in capture order.
+///
+/// Rows, checked in this order for every frame (ADR-0004 and the A1a design):
+/// an inference error (E1), capture time going backwards within a generation
+/// (T1), a new generation (G1), more than [`CoverPolicy::MAX_FACES`] tracks
+/// or a repeated track id (C1), a new track with no free record (C2), the
+/// neutral window of one grace period after a C1 or C2 frame, then the
+/// outputs for detected, held and remembered faces (R1 to R10).
+#[derive(Clone, Debug)]
+pub struct CoverPolicy {
+    /// `None` at start-up: before the first frame, or after a reset.
+    run: Option<Run>,
+    faces: [Option<Face>; RECORDS],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    generation: CaptureGeneration,
+    /// The first frame of the generation, which opens the start-up window.
+    started: CaptureTime,
+    /// The latest capture time accepted; never moved back.
+    last: CaptureTime,
+    /// Frames up to this time are `Neutral`: one grace period after the
+    /// last frame refused for its tracks (C1, C2), whose faces no record
+    /// holds. `CaptureTime` of `Duration::MAX` when the sum overflowed, so
+    /// the window lasts until a new generation or a reset.
+    neutral_until: Option<CaptureTime>,
+}
+
+/// One face the policy keeps covering. Holds a box and times, never a
+/// landmark.
+#[derive(Clone, Copy, Debug)]
+struct Face {
+    /// `None` once another box took over the id (a reused id), so that id
+    /// can never match this record again.
+    track: Option<TrackId>,
+    /// The face box when last detected (the predicted box if never), kept
+    /// unclipped so a face half outside the frame grows from its true centre.
+    last_box: PixelRect,
+    /// When the face was last detected (for a face first seen as a
+    /// prediction, when the tracker says it was lost). Never later than the
+    /// run's `last`, since earlier frames are refused (T1).
+    last_detected: CaptureTime,
+    /// What the tracker said about this face in the current frame.
+    this_frame: Report,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Report {
+    Unreported,
+    Detected,
+    Predicted(PixelRect),
+}
+
+/// How a record stands in the current frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    /// Its track is detected in this frame.
+    Detected,
+    /// Lost, within the grace period.
+    Held,
+    /// Lost past the grace period.
+    Remembered,
+}
+
+/// Where a track of the current frame goes in the records.
+#[derive(Clone, Copy, Debug)]
+enum Placement {
+    /// It continues the record in this slot.
+    Kept(usize),
+    /// A prediction a detection of this frame stands for: it continues a
+    /// remembered record that detection ends, or it has no record, was lost
+    /// past the grace period and lies under that detection. It adds no
+    /// record and no region; the detection's region covers the face there.
+    Absorbed,
+    /// It needs a free slot.
+    New,
+}
+
+impl Face {
+    /// The record a track starts. A face first seen as a prediction counts
+    /// as lost since the tracker's `lost_for`.
+    fn first_seen(track: &FaceTrack, now: CaptureTime) -> Face {
+        let (last_detected, this_frame) = match track.observation() {
+            Observation::Detected(_) => (now, Report::Detected),
+            Observation::Predicted { lost_for } => {
+                let since = now.as_duration().saturating_sub(lost_for);
+                (
+                    CaptureTime::from_duration(since),
+                    Report::Predicted(track.rect()),
+                )
+            }
+        };
+        Face {
+            track: Some(track.id()),
+            last_box: track.rect(),
+            last_detected,
+            this_frame,
+        }
+    }
+
+    /// Takes in this frame's track of the same face. A prediction changes
+    /// nothing kept: the policy measures the loss from its own last
+    /// detection, not from the tracker's `lost_for`.
+    fn update(&mut self, track: &FaceTrack, now: CaptureTime) {
+        if !is_detected(track) {
+            return;
+        }
+        // A box under 2x2 is no position to grow a held region from; the
+        // detector's minimum size keeps real faces far above it.
+        let rect = track.rect();
+        if rect.width >= 2 && rect.height >= 2 {
+            self.last_box = rect;
+        }
+        self.last_detected = now;
+        self.this_frame = Report::Detected;
+    }
+
+    /// The region covered while the face is held or remembered.
+    fn region(&self, margin: CoverMargin) -> PixelRect {
+        let predicted = match self.this_frame {
+            Report::Predicted(rect) => Some(rect),
+            Report::Unreported | Report::Detected => None,
+        };
+        held_region_for(self.last_box, predicted, margin)
+    }
+
+    /// Held for the policy's grace period counted from the last detection,
+    /// then remembered, whether or not the tracker still predicts the face:
+    /// the policy's grace period decides, not the tracker's buffer, which
+    /// serves only the continuity of ids.
+    fn class(&self, now: CaptureTime, grace: Duration) -> Class {
+        if matches!(self.this_frame, Report::Detected) {
+            return Class::Detected;
+        }
+        // Row T1 keeps `last_detected <= now` within a generation; if it
+        // ever failed, holding still covers the face.
+        match now.checked_duration_since(self.last_detected) {
+            Some(elapsed) if elapsed > grace => Class::Remembered,
+            Some(_) | None => Class::Held,
+        }
+    }
+
+    /// Whether `track` is this face again. The tracker's id decides, except
+    /// that a detected box away from the face's region is a new face under a
+    /// reused id.
+    fn continues(&self, track: &FaceTrack, margin: CoverMargin) -> bool {
+        self.track == Some(track.id())
+            && match track.observation() {
+                Observation::Predicted { .. } => true,
+                Observation::Detected(_) => {
+                    self.region(margin).intersection(track.rect()).is_some()
+                }
+            }
+    }
+
+    /// The track a held or remembered region carries, so a cover never
+    /// joins two faces under one id: the record's id while it still owns it
+    /// (`None` once a new box elsewhere took the id over), and for a
+    /// remembered face only while the tracker still reports it. A detected
+    /// face's region carries its track's id.
+    fn region_track(&self, class: Class) -> Option<TrackId> {
+        match (class, self.this_frame) {
+            (Class::Remembered, Report::Unreported) => None,
+            _ => self.track,
+        }
+    }
+}
+
+impl CoverPolicy {
+    /// Tracks accepted in one frame. The tracker sends every track it has;
+    /// above this number the frame is `Neutral`, never truncated, so no
+    /// face is dropped.
+    pub const MAX_FACES: usize = 32;
+
+    /// The most regions one update pushes: one per record, and the records
+    /// are the frame's tracks plus remembered faces. Build the plan with
+    /// `CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS)` so an update
+    /// never grows it.
+    pub const MAX_REGIONS: usize = RECORDS;
+
+    /// The start-up state: no record and no run. Allocates nothing.
+    pub const fn new() -> CoverPolicy {
+        CoverPolicy {
+            run: None,
+            faces: [None; RECORDS],
+        }
+    }
+
+    /// Decides the plan for `input`'s frame, writes it into `plan` (begun
+    /// with `input.stamp`) and returns its policy, which equals
+    /// `plan.policy()`.
+    ///
+    /// Gives `Neutral`, changing no record, for an inference error and for a
+    /// capture time earlier than the last accepted one in the same
+    /// generation (until the time catches up). Gives `Neutral`, changing no
+    /// record, for more than [`CoverPolicy::MAX_FACES`] tracks, a repeated
+    /// track id, or a new track that finds every record taken, and then for
+    /// one grace period after the last such frame, while the detections of
+    /// those frames that fit are recorded. A new generation forgets every
+    /// face, ends that window and opens a start-up window of one grace
+    /// period, during which a frame with no face detected or held is
+    /// `Neutral`. A `Covered` or `Holding` plan whose regions all fall
+    /// outside the frame becomes `Neutral`. Never panics and, with a plan of
+    /// `MAX_REGIONS` capacity, never allocates.
+    pub fn update(
+        &mut self,
+        input: &PolicyInput<'_>,
+        config: &PolicyConfig,
+        plan: &mut CoverPlan,
+    ) -> PolicyOutput {
+        let grace = config.grace_period();
+        let Some(tracks) = self.guard(input, grace) else {
+            return neutral(input.stamp, plan);
+        };
+        if !self.record(tracks, input, grace) {
+            self.open_neutral_window(input.stamp.time(), grace);
+            return neutral(input.stamp, plan);
+        }
+        if self.in_neutral_window(input.stamp.time()) {
+            return neutral(input.stamp, plan);
+        }
+        let output = self.decide(tracks, input, grace);
+        self.fill(tracks, input, grace, output, plan)
+    }
+
+    /// Back to the start-up state, for a capture error that brings no frame.
+    /// It forgets every record, remembered faces included, by ending the
+    /// run, so the next frame starts as a new generation does. If `plan` was
+    /// begun, it is begun again as `Neutral` with its own stamp, so a frame
+    /// that arrives before the next update cannot be composed with the plan
+    /// from before the error; a plan never begun is neutral already.
+    pub fn reset(&mut self, plan: &mut CoverPlan) {
+        *self = CoverPolicy::new();
+        if let Some(stamp) = plan.stamp() {
+            plan.begin(stamp, PolicyOutput::Neutral);
+        }
+    }
+
+    /// Rows E1, T1, G1 and C1, in that order. Returns the tracks when the
+    /// frame goes on to the records, `None` when it is `Neutral`.
+    fn guard<'a>(&mut self, input: &PolicyInput<'a>, grace: Duration) -> Option<&'a [FaceTrack]> {
+        // E1: no record or time changes; positions and times stay valid.
+        let tracks = input.inference.ok()?;
+        let (generation, now) = (input.stamp.generation(), input.stamp.time());
+        match &mut self.run {
+            Some(run) if run.generation == generation => {
+                if now < run.last {
+                    // T1: a backend fault (the capture clock counts sleep and
+                    // never goes back, ADR-0017). Every stored time is at or
+                    // before `last`, which stays, so the records stay valid
+                    // and frames are neutral until time catches up.
+                    return None;
+                }
+                run.last = now;
+            }
+            // G1: a new generation (or the first frame) forgets every face.
+            _ => {
+                self.faces = [None; RECORDS];
+                self.run = Some(Run {
+                    generation,
+                    started: now,
+                    last: now,
+                    neutral_until: None,
+                });
+            }
+        }
+        // C1: never truncate, so no face is dropped; a repeated id breaks the
+        // tracker's contract and could merge two faces into one record.
+        let fits = tracks.len() <= CoverPolicy::MAX_FACES && !has_repeated_id(tracks);
+        if !fits {
+            self.open_neutral_window(now, grace);
+        }
+        fits.then_some(tracks)
+    }
+
+    /// Starts or extends the neutral window after a refused frame at `now`:
+    /// its faces are in no record, so nothing could hold them.
+    fn open_neutral_window(&mut self, now: CaptureTime, grace: Duration) {
+        if let Some(run) = &mut self.run {
+            let end = now
+                .as_duration()
+                .checked_add(grace)
+                .unwrap_or(Duration::MAX);
+            run.neutral_until = Some(CaptureTime::from_duration(end));
+        }
+    }
+
+    fn in_neutral_window(&self, now: CaptureTime) -> bool {
+        let until = self.run.and_then(|run| run.neutral_until);
+        until.is_some_and(|until| now <= until)
+    }
+
+    /// Brings the records up to this frame. First every remembered face a
+    /// detected box intersects is ended, then the tracks take their records
+    /// or free slots. Returns `false` when a new track finds no free slot
+    /// (row C2); then no record's track, box or time has changed, only the
+    /// per-frame reports, which every frame rewrites before reading them.
+    fn record(&mut self, tracks: &[FaceTrack], input: &PolicyInput<'_>, grace: Duration) -> bool {
+        let (now, margin) = (input.stamp.time(), input.margin);
+        self.mark_predictions(tracks);
+        let ended = self.remembered_hit_by(tracks, now, grace, margin);
+        let mut placements = [Placement::New; CoverPolicy::MAX_FACES];
+        for (track, placement) in tracks.iter().zip(placements.iter_mut()) {
+            *placement = self.placement(track, tracks, &ended, input, grace);
+        }
+        let placements = placements.get(..tracks.len()).unwrap_or_default();
+        let needed = placements
+            .iter()
+            .filter(|p| matches!(p, Placement::New))
+            .count();
+        let free = self
+            .faces
+            .iter()
+            .zip(ended)
+            .filter(|(face, ended)| face.is_none() || *ended)
+            .count();
+        if needed > free {
+            return false;
+        }
+        self.apply(tracks, placements, &ended, now)
+    }
+
+    /// Sets each record's report for this frame from the tracker's
+    /// predictions; detections are set when the records are updated.
+    fn mark_predictions(&mut self, tracks: &[FaceTrack]) {
+        for face in self.faces.iter_mut().flatten() {
+            face.this_frame = Report::Unreported;
+        }
+        for track in tracks {
+            if matches!(track.observation(), Observation::Predicted { .. }) {
+                let mut faces = self.faces.iter_mut().flatten();
+                if let Some(face) = faces.find(|f| f.track == Some(track.id())) {
+                    face.this_frame = Report::Predicted(track.rect());
+                }
+            }
+        }
+    }
+
+    /// The slots of remembered faces whose region a detected box of this
+    /// frame intersects: a face is found at that position again.
+    // A plain scan of at most 32 tracks against at most 64 records, about
+    // 2000 rectangle tests a frame: cheap at this size, so no index.
+    fn remembered_hit_by(
+        &self,
+        tracks: &[FaceTrack],
+        now: CaptureTime,
+        grace: Duration,
+        margin: CoverMargin,
+    ) -> [bool; RECORDS] {
+        let mut ended = [false; RECORDS];
+        for (slot, ended) in self.faces.iter().zip(ended.iter_mut()) {
+            let Some(face) = slot else { continue };
+            if face.class(now, grace) != Class::Remembered {
+                continue;
+            }
+            let region = face.region(margin);
+            *ended = tracks
+                .iter()
+                .filter(|t| is_detected(t))
+                .any(|t| region.intersection(t.rect()).is_some());
+        }
+        ended
+    }
+
+    fn placement(
+        &self,
+        track: &FaceTrack,
+        tracks: &[FaceTrack],
+        ended: &[bool; RECORDS],
+        input: &PolicyInput<'_>,
+        grace: Duration,
+    ) -> Placement {
+        let margin = input.margin;
+        let mut slots = self.faces.iter().zip(ended).enumerate();
+        let found = slots.find_map(|(at, (face, ended))| {
+            face.filter(|f| f.continues(track, margin))
+                .map(|_| (at, *ended))
+        });
+        match found {
+            Some((at, false)) => Placement::Kept(at),
+            Some((_, true)) if !is_detected(track) => Placement::Absorbed,
+            None if is_stale_and_under_a_detection(track, tracks, grace, margin) => {
+                Placement::Absorbed
+            }
+            Some((_, true)) | None => Placement::New,
+        }
+    }
+
+    /// Updates the kept records, frees the ended ones and gives the new
+    /// tracks free slots. Returns `false` if a slot was missing after all,
+    /// which the count in `record` rules out.
+    fn apply(
+        &mut self,
+        tracks: &[FaceTrack],
+        placements: &[Placement],
+        ended: &[bool; RECORDS],
+        now: CaptureTime,
+    ) -> bool {
+        for (track, placement) in tracks.iter().zip(placements) {
+            match placement {
+                Placement::Kept(at) => {
+                    if let Some(Some(face)) = self.faces.get_mut(*at) {
+                        face.update(track, now);
+                    }
+                }
+                Placement::Absorbed => {}
+                Placement::New => self.release_id(track),
+            }
+        }
+        for (slot, ended) in self.faces.iter_mut().zip(ended) {
+            if *ended {
+                *slot = None;
+            }
+        }
+        let new = tracks.iter().zip(placements);
+        for (track, _) in new.filter(|(_, p)| matches!(p, Placement::New)) {
+            let Some(slot) = self.faces.iter_mut().find(|slot| slot.is_none()) else {
+                return false;
+            };
+            *slot = Some(Face::first_seen(track, now));
+        }
+        true
+    }
+
+    /// A detected box away from the record that holds its id is a new face
+    /// under a reused id: that record keeps covering its own place but can
+    /// never match the id again.
+    fn release_id(&mut self, track: &FaceTrack) {
+        if !is_detected(track) {
+            return;
+        }
+        for face in self.faces.iter_mut().flatten() {
+            if face.track == Some(track.id()) {
+                face.track = None;
+            }
+        }
+    }
+
+    /// Rows R1 to R9. Any detected or held face keeps the frame `Covered` or
+    /// `Holding` (R1, R2, R6); the face-lost setting applies only once none
+    /// is left (R3, R4, R8, R9), and not inside the start-up window, which
+    /// stays `Neutral` even with a face remembered (R7).
+    fn decide(
+        &self,
+        tracks: &[FaceTrack],
+        input: &PolicyInput<'_>,
+        grace: Duration,
+    ) -> PolicyOutput {
+        let now = input.stamp.time();
+        let mut classes = self.faces.iter().flatten().map(|f| f.class(now, grace));
+        let held = classes.any(|c| c == Class::Held);
+        if held {
+            return PolicyOutput::Holding;
+        }
+        if tracks.iter().any(is_detected) {
+            return PolicyOutput::Covered;
+        }
+        if self.in_start_up(now, grace) {
+            return PolicyOutput::Neutral;
+        }
+        // `Unknown` counts as "maybe present": only `Absent` passes through.
+        match input.person {
+            PersonSignal::Absent => PolicyOutput::NoPerson,
+            PersonSignal::Present | PersonSignal::Unknown => {
+                PolicyOutput::FaceNotFound(input.face_lost)
+            }
+        }
+    }
+
+    /// Whether `now` lies within one grace period of the generation's first
+    /// frame; one detection is enough to end the wait.
+    fn in_start_up(&self, now: CaptureTime, grace: Duration) -> bool {
+        let Some(run) = self.run else {
+            return true;
+        };
+        now.checked_duration_since(run.started)
+            .is_none_or(|elapsed| elapsed <= grace)
+    }
+
+    /// Begins `plan` under `output` and pushes every face's region: detected
+    /// faces with their landmarks, held and remembered ones enlarged and
+    /// without. A `Covered` or `Holding` plan left with no region (all of
+    /// them outside the frame) is begun again as `Neutral` (R10).
+    fn fill(
+        &self,
+        tracks: &[FaceTrack],
+        input: &PolicyInput<'_>,
+        grace: Duration,
+        output: PolicyOutput,
+        plan: &mut CoverPlan,
+    ) -> PolicyOutput {
+        plan.begin(input.stamp, output);
+        if !matches!(output, PolicyOutput::Covered | PolicyOutput::Holding) {
+            return output;
+        }
+        let (now, margin) = (input.stamp.time(), input.margin);
+        for track in tracks {
+            if let Observation::Detected(landmarks) = track.observation() {
+                let rect = cover_region_for(track.rect(), margin);
+                push(
+                    plan,
+                    CoverRegion::new(rect, Some(track.id()), Some(landmarks)),
+                );
+            }
+        }
+        for face in self.faces.iter().flatten() {
+            let class = face.class(now, grace);
+            if class != Class::Detected {
+                let region = CoverRegion::new(face.region(margin), face.region_track(class), None);
+                push(plan, region);
+            }
+        }
+        if plan.regions().is_empty() {
+            return neutral(input.stamp, plan);
+        }
+        output
+    }
+}
+
+impl Default for CoverPolicy {
+    /// Written by hand: the derive does not cover the record array's length.
+    fn default() -> CoverPolicy {
+        CoverPolicy::new()
+    }
+}
+
+/// The region covering a detected face: the box grown by 0.1, 0.3 or 0.5 of
+/// its size on each side for `Snug`, `Generous` and `VeryGenerous`, edges
+/// rounded outward. Unclipped; `CoverPlan::push` clips.
+pub(crate) fn cover_region_for(face_box: PixelRect, margin: CoverMargin) -> PixelRect {
+    let fifths = match margin {
+        CoverMargin::Snug => 6,
+        CoverMargin::Generous => 8,
+        CoverMargin::VeryGenerous => 10,
+    };
+    face_box.scaled_about_centre(fifths, FIVE)
+}
+
+/// The region covering a face that is held or remembered. The margin is at
+/// least `Generous`; the region is the union of the margin regions of the
+/// last box and of the tracker's predicted box when there is one, doubled
+/// about its centre. For a still face that is 1.1, 1.1 and 1.5 of the box on
+/// each side for `Snug`, `Generous` and `VeryGenerous`. It contains
+/// `cover_region_for(last_box, margin)`.
+pub(crate) fn held_region_for(
+    last_box: PixelRect,
+    predicted: Option<PixelRect>,
+    margin: CoverMargin,
+) -> PixelRect {
+    let margin = match margin {
+        CoverMargin::Snug | CoverMargin::Generous => CoverMargin::Generous,
+        CoverMargin::VeryGenerous => CoverMargin::VeryGenerous,
+    };
+    let base = cover_region_for(last_box, margin);
+    let base = match predicted {
+        Some(predicted) => bounding_union(base, cover_region_for(predicted, margin)),
+        None => base,
+    };
+    base.scaled_about_centre(2, NonZeroU32::MIN)
+}
+
+/// The smallest rectangle holding both; an empty one adds nothing. Computed
+/// in `i64`; the size saturates at `u32::MAX`, which no frame reaches.
+fn bounding_union(a: PixelRect, b: PixelRect) -> PixelRect {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let span = |a_start: i32, a_len: u32, b_start: i32, b_len: u32| {
+        let start = a_start.min(b_start);
+        let end =
+            (i64::from(a_start) + i64::from(a_len)).max(i64::from(b_start) + i64::from(b_len));
+        let len = u32::try_from(end - i64::from(start)).unwrap_or(u32::MAX);
+        (start, len)
+    };
+    let (x, width) = span(a.x, a.width, b.x, b.width);
+    let (y, height) = span(a.y, a.height, b.y, b.height);
+    PixelRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Begins `plan` as `Neutral` for `stamp`'s frame.
+fn neutral(stamp: FrameStamp, plan: &mut CoverPlan) -> PolicyOutput {
+    plan.begin(stamp, PolicyOutput::Neutral);
+    PolicyOutput::Neutral
+}
+
+/// Pushes `region` if it covers anything. An empty region or one wholly
+/// outside the frame is skipped; `fill` turns a plan left empty to `Neutral`.
+fn push(plan: &mut CoverPlan, region: Option<CoverRegion>) {
+    if let Some(region) = region {
+        plan.push(region);
+    }
+}
+
+/// Whether `track` is a prediction lost past the grace period whose held
+/// region a detected box of this frame intersects. A prediction within the
+/// grace is a held face and keeps its record.
+fn is_stale_and_under_a_detection(
+    track: &FaceTrack,
+    tracks: &[FaceTrack],
+    grace: Duration,
+    margin: CoverMargin,
+) -> bool {
+    let Observation::Predicted { lost_for } = track.observation() else {
+        return false;
+    };
+    let region = held_region_for(track.rect(), None, margin);
+    lost_for > grace
+        && tracks
+            .iter()
+            .filter(|t| is_detected(t))
+            .any(|t| region.intersection(t.rect()).is_some())
+}
+
+fn is_detected(track: &FaceTrack) -> bool {
+    matches!(track.observation(), Observation::Detected(_))
+}
+
+/// Whether two tracks share an id, which the tracker promises never happens.
+// A plain pairwise scan of at most 32 tracks, about 500 comparisons a
+// frame: cheap at this size, and it needs no buffer.
+fn has_repeated_id(tracks: &[FaceTrack]) -> bool {
+    tracks
+        .iter()
+        .enumerate()
+        .any(|(at, a)| tracks.iter().skip(at + 1).any(|b| b.id() == a.id()))
+}
+
+#[cfg(test)]
+mod tests;
