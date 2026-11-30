@@ -49,7 +49,7 @@ Chosen: 1 and A, on ADR-0013's trait; macOS is built first and fixes it.
   Chromium, OBS and libwebrtc do), a wait with a timeout, no panic on
   drop, no `bindgen` (the build stops needing libclang). `v4l`, under
   nokhwa, panics on drop and on values it does not know. `linuxvideo`
-  (one author; no project using it was found) can panic on what a driver
+  (one author; no user of it was found) can panic on what a driver
   returns, so the backend cuts frames from its raw buffer with its own
   bounds check and makes the format and string queries itself on `uoctl`.
   Direct V4L2 matches the driver side (B3); the portal can follow.
@@ -114,7 +114,6 @@ Windows included; the allocation harness; `cargo deny check`.
   `research_notes/가림 캠 필터 공개코드 조사/`:
   `mjpeg_decoders_and_conversion.md`,
   `capture_crates_on_windows_and_linux.md`.
-- Not verified: Media Foundation's decoding cost, and Windows N without
-  the Media Feature Pack (opening is expected to fail: neutral frame);
-  whether webcams send `AVI1`; decode time on a 2018-class x86 laptop.
-  `zune-jpeg` 0.5.15 has an open colour bug on small flat images (496).
+- Not verified: Media Foundation's decoding cost; Windows N without the
+  Media Feature Pack (opening should fail: neutral frame); whether webcams
+  send `AVI1`; x86 decode time. `zune-jpeg` 0.5.15: open issue 496.
