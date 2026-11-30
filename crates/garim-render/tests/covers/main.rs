@@ -7,6 +7,7 @@
     reason = "test setup and assertions; a failed setup fails the test"
 )]
 
+mod artwork;
 mod common;
 mod failure_modes;
 mod fills;

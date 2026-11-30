@@ -27,7 +27,9 @@ use garim_core::{
     CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting, Frame,
     FrameMut, FrameSize, LandmarkPoint, PixelRect, PolicyConfig, Recovery, Stage, StageError,
 };
-use garim_render::{Bgr, FrameCover, MosaicSize, RenderSettings};
+use garim_render::{
+    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+};
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
 use garim_vision::Detection;
 
@@ -98,6 +100,17 @@ pub fn render(colour: Bgr) -> RenderSettings {
         style: CoverStyle::WholeFace,
         colour,
         mosaic: MosaicSize::Medium,
+        emoji: EmojiChoice::default(),
+    }
+}
+
+/// A 1x1 opaque picture as mask and every emoji: these tests draw 얼굴
+/// 전체, so the artwork is never drawn.
+pub fn artwork() -> CoverArtwork {
+    let picture = Arc::new(Artwork::new(1, vec![0x80, 0x80, 0x80, 0xFF]).unwrap());
+    CoverArtwork {
+        mask: Arc::clone(&picture),
+        emoji: std::array::from_fn(|_| Arc::clone(&picture)),
     }
 }
 
@@ -586,7 +599,7 @@ fn cover_factory(
         }
         probe.change(|state| state.alive += 1);
         Ok(ScriptedCover {
-            inner: FrameCover::new(size, render)?,
+            inner: FrameCover::new(size, render, artwork())?,
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
         })
