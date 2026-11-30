@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The harness the pipeline tests share: a fake capture camera, a scripted
+//! detector, a scripted cover over the real `FrameCover`, and the fake
+//! virtual camera with its observer.
+//!
+//! Frames are synthetic: a one-pixel checkerboard of two marker colours,
+//! with the frame number in the top-left pixel. A face box is "bare" where
+//! an output pixel equals the camera pixel at that position: a fill, a
+//! blur of the checkerboard and the neutral frame never do. The scripts
+//! read the frame number from the frame itself, so a frame skipped by the
+//! newest-wins hand-offs cannot shift the script.
+//!
+//! Pacing (no sleep, no clock): deliver one frame, wait on the observer
+//! until one more frame was sent, assert, deliver the next. The guard of
+//! every wait only fails a test that would otherwise hang.
+
+use std::num::NonZeroU8;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use garim_app::pipeline::{Clock, Detect, Limits, Pipeline, Settings, Status};
+use garim_capture::fake::{
+    FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout, open_fake,
+};
+use garim_core::{
+    CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting, Frame,
+    FrameMut, FrameSize, LandmarkPoint, PixelRect, PolicyConfig, Recovery, Stage, StageError,
+};
+use garim_render::{Bgr, FrameCover, MosaicSize, RenderSettings};
+use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
+use garim_vision::Detection;
+
+/// Bounds every wait; reaching it fails the test.
+pub const GUARD: Duration = Duration::from_secs(5);
+
+pub const WIDTH: u32 = 128;
+pub const HEIGHT: u32 = 72;
+
+/// The two checkerboard colours of the camera picture.
+pub const MARKER: [u8; 4] = [0x11, 0x22, 0x33, 0xFF];
+pub const MARKER_TWO: [u8; 4] = [0x66, 0x44, 0x22, 0xFF];
+/// Second byte of the top-left pixel, which says the pixel holds a frame
+/// number.
+const TAG: u8 = 0xA7;
+pub const NEUTRAL: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+pub const COLOUR: Bgr = Bgr {
+    blue: 0xE0,
+    green: 0x10,
+    red: 0xC0,
+};
+pub const OTHER_COLOUR: Bgr = Bgr {
+    blue: 0x20,
+    green: 0xD0,
+    red: 0x40,
+};
+
+/// Non-watchdog tests: no watchdog frame can come within the guard.
+pub const PACED: Limits = Limits {
+    capture_timeout: Duration::from_secs(30),
+    output_limit: Duration::from_secs(60),
+};
+
+/// Watchdog tests: neutral frames come by themselves.
+pub const WATCHDOG: Limits = Limits {
+    capture_timeout: Duration::from_millis(50),
+    output_limit: Duration::from_millis(100),
+};
+
+pub fn size() -> FrameSize {
+    FrameSize::new(WIDTH, HEIGHT).unwrap()
+}
+
+pub fn at(millis: u64) -> CaptureTime {
+    CaptureTime::from_duration(Duration::from_millis(millis))
+}
+
+pub fn rect(x: i32, y: i32, side: u32) -> PixelRect {
+    PixelRect {
+        x,
+        y,
+        width: side,
+        height: side,
+    }
+}
+
+/// The face most tests use, away from the tagged corner even when held.
+pub fn face_a() -> PixelRect {
+    rect(56, 30, 12)
+}
+
+pub fn face_b() -> PixelRect {
+    rect(96, 30, 12)
+}
+
+pub fn render(colour: Bgr) -> RenderSettings {
+    RenderSettings {
+        style: CoverStyle::WholeFace,
+        colour,
+        mosaic: MosaicSize::Medium,
+    }
+}
+
+pub fn settings(face_lost: FaceLostSetting) -> Settings {
+    Settings {
+        face_lost,
+        margin: CoverMargin::Generous,
+        render: render(COLOUR),
+    }
+}
+
+/// The camera pixel at (`x`, `y`) of frame `n`.
+pub fn camera_pixel(n: u32, x: u32, y: u32) -> [u8; 4] {
+    if (x, y) == (0, 0) {
+        let [low, high, ..] = n.to_le_bytes();
+        return [low, TAG, high, 0xFF];
+    }
+    if (x + y).is_multiple_of(2) {
+        MARKER
+    } else {
+        MARKER_TWO
+    }
+}
+
+/// Frame `n` as the camera delivers it, of `source` size: the output-size
+/// picture centred in it, as the capture crops it.
+pub fn picture(n: u32, source: FrameSize) -> FakePicture {
+    let top = (source.height().saturating_sub(HEIGHT) / 2) & !1;
+    FakePicture::from_fn(Layout::Bgra, source, move |_, row, column| {
+        let (x, channel) = (column as u32 / 4, column % 4);
+        let y = (row as u32).wrapping_sub(top);
+        if y >= HEIGHT || x >= WIDTH {
+            return MARKER[channel];
+        }
+        camera_pixel(n, x, y)[channel]
+    })
+}
+
+/// The frame number of a BGRA plane whose first pixel carries one.
+pub fn frame_number(bytes: &[u8]) -> Option<u32> {
+    match bytes.get(..4)? {
+        [low, TAG, high, 0xFF] => Some(u32::from_le_bytes([*low, *high, 0, 0])),
+        _ => None,
+    }
+}
+
+fn pixel(sent: &Sent, x: u32, y: u32) -> [u8; 4] {
+    let at = 4 * (y * WIDTH + x) as usize;
+    let mut out = [0; 4];
+    out.copy_from_slice(&sent.bytes[at..at + 4]);
+    out
+}
+
+/// Pixels of `area` in `sent` equal to frame `n`'s camera pixel there.
+pub fn bare_pixels(sent: &Sent, n: u32, area: PixelRect) -> usize {
+    let mut bare = 0;
+    for y in area.y as u32..area.y as u32 + area.height {
+        for x in area.x as u32..area.x as u32 + area.width {
+            bare += usize::from(pixel(sent, x, y) == camera_pixel(n, x, y));
+        }
+    }
+    bare
+}
+
+/// Whether every pixel of `area` is `colour`.
+pub fn filled(sent: &Sent, area: PixelRect, colour: Bgr) -> bool {
+    let want = [colour.blue, colour.green, colour.red, 0xFF];
+    (area.y as u32..area.y as u32 + area.height)
+        .all(|y| (area.x as u32..area.x as u32 + area.width).all(|x| pixel(sent, x, y) == want))
+}
+
+/// Whether `sent` is the neutral frame, every pixel of it.
+pub fn is_neutral(sent: &Sent) -> bool {
+    sent.policy == garim_core::PolicyOutput::Neutral
+        && sent.bytes.as_chunks::<4>().0.iter().all(|p| *p == NEUTRAL)
+}
+
+/// A detector step for one frame.
+#[derive(Clone, Copy, Debug)]
+pub enum Step {
+    /// Return these faces.
+    Faces([Option<PixelRect>; 2]),
+    /// Wait until released, then return these faces.
+    Hold([Option<PixelRect>; 2]),
+    Fail(StageError),
+    Panic,
+}
+
+pub const NOTHING: Step = Step::Faces([None, None]);
+
+pub fn one(face: PixelRect) -> Step {
+    Step::Faces([Some(face), None])
+}
+
+/// A cover step for one frame.
+#[derive(Clone, Copy, Debug)]
+pub enum CoverStep {
+    Draw,
+    /// Wait until released, then draw.
+    Hold,
+    Panic,
+}
+
+pub type Script<T> = Arc<dyn Fn(u32) -> T + Send + Sync>;
+
+pub fn script<T>(step: impl Fn(u32) -> T + Send + Sync + 'static) -> Script<T> {
+    Arc::new(step)
+}
+
+/// What a scripted stage did, shared with the test.
+pub struct Probe {
+    state: Mutex<ProbeState>,
+    changed: Condvar,
+    /// The stage thread's allocation count at each frame number's call.
+    readings: [AtomicU64; 64],
+    counter: Option<fn() -> u64>,
+}
+
+#[derive(Default)]
+struct ProbeState {
+    calls: u64,
+    /// Bit `n` set once frame `n` (below 64) reached the stage.
+    seen: u64,
+    builds: u64,
+    alive: u64,
+    holds: u64,
+    releases: u64,
+}
+
+impl Probe {
+    fn new(counter: Option<fn() -> u64>) -> Arc<Probe> {
+        Arc::new(Probe {
+            state: Mutex::new(ProbeState::default()),
+            changed: Condvar::new(),
+            readings: std::array::from_fn(|_| AtomicU64::new(0)),
+            counter,
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ProbeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn change(&self, change: impl FnOnce(&mut ProbeState)) {
+        change(&mut self.lock());
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, until: impl Fn(&ProbeState) -> bool) {
+        let state = self.lock();
+        let (guard, wait) = self
+            .changed
+            .wait_timeout_while(state, GUARD, |state| !until(state))
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        assert!(!wait.timed_out(), "a scripted stage did not get there");
+    }
+
+    /// Called on the stage's thread at every call; allocates nothing.
+    fn enter(&self, n: u32) {
+        if let (Some(counter), Some(reading)) = (self.counter, self.readings.get(n as usize)) {
+            reading.store(counter(), Ordering::SeqCst);
+        }
+        self.change(|state| {
+            state.calls += 1;
+            state.seen |= 1u64.checked_shl(n).unwrap_or(0);
+        });
+    }
+
+    /// Blocks until the test releases this hold.
+    fn hold(&self) {
+        let mut state = self.lock();
+        let index = state.holds;
+        state.holds += 1;
+        self.changed.notify_all();
+        let (guard, wait) = self
+            .changed
+            .wait_timeout_while(state, GUARD, |state| state.releases <= index)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        assert!(!wait.timed_out(), "a held stage was never released");
+    }
+
+    /// Lets the oldest unreleased hold go on.
+    pub fn release(&self) {
+        self.change(|state| state.releases += 1);
+    }
+
+    fn release_all(&self) {
+        self.change(|state| state.releases = u64::MAX);
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.lock().calls
+    }
+
+    pub fn builds(&self) -> u64 {
+        self.lock().builds
+    }
+
+    pub fn alive(&self) -> u64 {
+        self.lock().alive
+    }
+
+    pub fn reading(&self, n: u32) -> u64 {
+        self.readings[n as usize].load(Ordering::SeqCst)
+    }
+
+    pub fn wait_frame(&self, n: u32) {
+        self.wait(|state| state.seen & (1 << n) != 0);
+    }
+
+    /// Waits until `holds` holds were entered.
+    pub fn wait_held(&self, holds: u64) {
+        self.wait(|state| state.holds >= holds);
+    }
+}
+
+pub struct ScriptedDetector {
+    script: Script<Step>,
+    probe: Arc<Probe>,
+    out: Vec<Detection>,
+}
+
+fn detection(face: PixelRect) -> Detection {
+    let centre = LandmarkPoint {
+        x: face.x + face.width as i32 / 2,
+        y: face.y + face.height as i32 / 2,
+    };
+    let landmarks = FaceLandmarks {
+        right_eye: centre,
+        left_eye: centre,
+        nose_tip: centre,
+        mouth_right: centre,
+        mouth_left: centre,
+    };
+    Detection::new(face, 0.9, landmarks).unwrap()
+}
+
+impl Detect for ScriptedDetector {
+    fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        let n = frame.row(0).and_then(frame_number).unwrap_or(0);
+        self.probe.enter(n);
+        let faces = match (self.script)(n) {
+            Step::Faces(faces) => faces,
+            Step::Hold(faces) => {
+                self.probe.hold();
+                faces
+            }
+            Step::Fail(error) => return Err(error),
+            Step::Panic => panic!("scripted detector panic"),
+        };
+        self.out.clear();
+        self.out.extend(faces.into_iter().flatten().map(detection));
+        Ok(&self.out)
+    }
+}
+
+impl Drop for ScriptedDetector {
+    fn drop(&mut self) {
+        self.probe.change(|state| state.alive -= 1);
+    }
+}
+
+pub struct ScriptedCover {
+    inner: FrameCover,
+    script: Script<CoverStep>,
+    probe: Arc<Probe>,
+}
+
+impl Cover for ScriptedCover {
+    fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+        let n = input.frame().row(0).and_then(frame_number).unwrap_or(0);
+        self.probe.enter(n);
+        match (self.script)(n) {
+            CoverStep::Draw => {}
+            CoverStep::Hold => self.probe.hold(),
+            CoverStep::Panic => panic!("scripted cover panic"),
+        }
+        self.inner.cover(input, out)
+    }
+}
+
+impl Drop for ScriptedCover {
+    fn drop(&mut self) {
+        self.probe.change(|state| state.alive -= 1);
+    }
+}
+
+pub const DETECT_RESTART: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Restart,
+};
+
+pub const DETECT_RETRY: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Retry,
+};
+
+pub const RENDER_RESTART: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Restart,
+};
+
+pub const OUTPUT_FATAL: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Fatal,
+};
+
+pub const OUTPUT_RETRY: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Retry,
+};
+
+/// How to start a harness; `Setup::default()` is a working pipeline.
+pub struct Setup {
+    pub detect: Script<Step>,
+    pub cover: Script<CoverStep>,
+    /// Build `k` (from 0) of the detector fails with this, if any.
+    pub detector_builds: Script<Option<StageError>>,
+    pub cover_builds: Script<Option<StageError>>,
+    pub camera_fails: Option<StageError>,
+    /// Scripts the virtual camera before it goes to the output thread.
+    pub camera: Box<dyn FnOnce(&mut VirtualCamera) + Send>,
+    pub settings: Settings,
+    pub limits: Limits,
+    /// The size the capture is opened at; the pipeline's is `size()`.
+    pub capture_size: FrameSize,
+    /// Reads the calling thread's allocation count (the allocation test).
+    pub counter: Option<fn() -> u64>,
+    /// The clock panics when it reads this time or later.
+    pub clock_panics_at: Option<u64>,
+}
+
+impl Default for Setup {
+    fn default() -> Setup {
+        Setup {
+            detect: script(|_| one(face_a())),
+            cover: script(|_| CoverStep::Draw),
+            detector_builds: script(|_| None),
+            cover_builds: script(|_| None),
+            camera_fails: None,
+            camera: Box::new(|_| {}),
+            settings: settings(FaceLostSetting::StrongBlur),
+            limits: PACED,
+            capture_size: size(),
+            counter: None,
+            clock_panics_at: None,
+        }
+    }
+}
+
+pub struct Harness {
+    pub capture: Option<CaptureCamera>,
+    pub pipeline: Option<Pipeline>,
+    pub observer: SentObserver,
+    pub detector: Arc<Probe>,
+    pub cover: Arc<Probe>,
+    clock: Arc<AtomicU64>,
+    /// Records read so far.
+    cursor: u64,
+}
+
+impl Setup {
+    pub fn start(self) -> Harness {
+        let capture = FakeCapture::new();
+        let (camera, mut receivers) =
+            open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
+        let mut virtual_camera = VirtualCamera::new(size()).unwrap().with_ring(64);
+        (self.camera)(&mut virtual_camera);
+        let observer = virtual_camera.observer();
+        let clock = Arc::new(AtomicU64::new(0));
+        let reading = Arc::clone(&clock);
+        let poison = self.clock_panics_at.unwrap_or(u64::MAX);
+        let read_clock: Clock = Arc::new(move || {
+            let now = reading.load(Ordering::SeqCst);
+            assert!(now < poison, "scripted clock panic");
+            at(now)
+        });
+        let detector = Probe::new(self.counter);
+        let cover = Probe::new(self.counter);
+        let pipeline = Pipeline::start(
+            receivers.remove(0),
+            size(),
+            camera_factory(self.camera_fails, virtual_camera),
+            detector_factory(&detector, self.detect, self.detector_builds),
+            cover_factory(&cover, self.cover, self.cover_builds),
+            self.settings,
+            self.limits,
+            PolicyConfig::default(),
+            read_clock,
+        )
+        .unwrap();
+        Harness {
+            capture: Some(camera),
+            pipeline: Some(pipeline),
+            observer,
+            detector,
+            cover,
+            clock,
+            cursor: 0,
+        }
+    }
+}
+
+fn camera_factory(
+    fails: Option<StageError>,
+    camera: VirtualCamera,
+) -> impl FnOnce() -> Result<VirtualCamera, StageError> + Send + 'static {
+    move || match fails {
+        Some(error) => Err(error),
+        None => Ok(camera),
+    }
+}
+
+fn detector_factory(
+    probe: &Arc<Probe>,
+    script: Script<Step>,
+    builds: Script<Option<StageError>>,
+) -> impl FnMut() -> Result<ScriptedDetector, StageError> + Send + 'static {
+    let probe = Arc::clone(probe);
+    move || {
+        let mut build = 0;
+        probe.change(|state| {
+            build = state.builds;
+            state.builds += 1;
+        });
+        if let Some(error) = builds(u32::try_from(build).unwrap()) {
+            return Err(error);
+        }
+        probe.change(|state| state.alive += 1);
+        Ok(ScriptedDetector {
+            script: Arc::clone(&script),
+            probe: Arc::clone(&probe),
+            out: Vec::with_capacity(4),
+        })
+    }
+}
+
+fn cover_factory(
+    probe: &Arc<Probe>,
+    script: Script<CoverStep>,
+    builds: Script<Option<StageError>>,
+) -> impl FnMut(RenderSettings) -> Result<ScriptedCover, StageError> + Send + 'static {
+    let probe = Arc::clone(probe);
+    move |render| {
+        let mut build = 0;
+        probe.change(|state| {
+            build = state.builds;
+            state.builds += 1;
+        });
+        if let Some(error) = builds(u32::try_from(build).unwrap()) {
+            return Err(error);
+        }
+        probe.change(|state| state.alive += 1);
+        Ok(ScriptedCover {
+            inner: FrameCover::new(size(), render)?,
+            script: Arc::clone(&script),
+            probe: Arc::clone(&probe),
+        })
+    }
+}
+
+impl Harness {
+    pub fn pipeline(&self) -> &Pipeline {
+        self.pipeline.as_ref().unwrap()
+    }
+
+    pub fn status_now(&self) -> Status {
+        self.pipeline().status()
+    }
+
+    pub fn wait_status(&self, until: impl FnMut(&Status) -> bool) -> Status {
+        self.pipeline()
+            .wait_for_status(until, GUARD, 400)
+            .expect("the status never got there")
+    }
+
+    pub fn set_clock(&self, millis: u64) {
+        self.clock.fetch_max(millis, Ordering::SeqCst);
+    }
+
+    /// Delivers frame `n`, captured at `millis`, at the pipeline's size.
+    pub fn deliver(&mut self, n: u32, millis: u64) {
+        self.deliver_from(n, millis, size());
+    }
+
+    /// Delivers frame `n` from a picture of `source` size (another size
+    /// starts a new capture generation).
+    pub fn deliver_from(&mut self, n: u32, millis: u64, source: FrameSize) {
+        self.set_clock(millis);
+        self.deliver_ahead_of_clock(n, millis, source);
+    }
+
+    /// Delivers frame `n` captured at `millis` without moving the clock,
+    /// which may then read earlier than the capture.
+    pub fn deliver_ahead_of_clock(&mut self, n: u32, millis: u64, source: FrameSize) {
+        let picture = picture(n, source);
+        self.capture
+            .as_mut()
+            .unwrap()
+            .deliver(&picture.picture(), at(millis));
+    }
+
+    pub fn fail(&mut self, error: StageError) {
+        self.capture.as_mut().unwrap().fail(error);
+    }
+
+    /// The next sent frame, waiting for it.
+    pub fn next(&mut self) -> Sent {
+        self.observer.wait_for(self.cursor + 1, GUARD).unwrap();
+        let sent = self.observer.record(self.cursor).unwrap();
+        self.cursor += 1;
+        sent
+    }
+
+    /// Delivers frame `n` and returns the next sent frame.
+    pub fn send(&mut self, n: u32, millis: u64) -> Sent {
+        self.deliver(n, millis);
+        self.next()
+    }
+
+    /// The first sent frame from here on that satisfies `wanted`, skipping
+    /// at most 40 others (watchdog and capture-timeout frames).
+    pub fn next_matching(&mut self, wanted: impl Fn(&Sent) -> bool) -> Sent {
+        for _ in 0..40 {
+            let sent = self.next();
+            if wanted(&sent) {
+                return sent;
+            }
+        }
+        panic!("no sent frame matched");
+    }
+
+    /// Skips every frame sent so far.
+    pub fn skip_sent(&mut self) {
+        self.cursor = self.observer.sent();
+    }
+
+    /// Closes the capture, then stops the pipeline. Releases every hold
+    /// first, so a failed test cannot leave a thread blocked.
+    pub fn finish(&mut self) {
+        self.detector.release_all();
+        self.cover.release_all();
+        drop(self.capture.take());
+        if let Some(pipeline) = self.pipeline.take() {
+            pipeline.stop();
+        }
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The one-slot, newest-wins mailbox of frame-and-plan pairs from the
+//! inference thread to the output thread, and the shelf the plans return on.
+//!
+//! Three plans exist, made at start. The inference thread always holds one;
+//! [`Slot::put`] hands it over with its frame and returns another: the
+//! displaced pair's, else one from the shelf. The output thread holds at
+//! most one pair and shelves its plan before it takes the next, so when the
+//! slot was empty the shelf holds at least one plan. Nothing allocates
+//! after [`Slot::new`].
+
+use std::sync::atomic::AtomicBool;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+use garim_capture::PooledFrame;
+use garim_core::{CaptureTime, CoverPlan, StageError};
+
+use super::lock;
+
+/// A frame, or the capture error that came instead, with the plan made for
+/// it.
+pub(super) struct Pair {
+    pub(super) frame: Result<PooledFrame, StageError>,
+    pub(super) plan: CoverPlan,
+    /// The frame's capture time; for an error, the clock when it arrived.
+    pub(super) captured: CaptureTime,
+}
+
+/// What [`Slot::put`] gives back.
+pub(super) struct Returned {
+    pub(super) plan: CoverPlan,
+    /// Whether a pair was dropped instead of sent: the waiting one it
+    /// replaced, or this one when no plan was spare.
+    pub(super) displaced: bool,
+}
+
+pub(super) struct Slot {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+struct State {
+    pair: Option<Pair>,
+    shelf: [Option<CoverPlan>; 3],
+}
+
+impl Slot {
+    /// A slot holding no pair, with `spare` on the shelf.
+    pub(super) fn new(spare: [CoverPlan; 2]) -> Slot {
+        let [first, second] = spare;
+        let slot = Slot {
+            state: Mutex::new(State {
+                pair: None,
+                shelf: [Some(first), Some(second), None],
+            }),
+            ready: Condvar::new(),
+        };
+        // Boxes the pthread primitives on Apple systems now, not per frame.
+        drop(lock(&slot.state));
+        slot.ready.notify_all();
+        slot
+    }
+
+    /// Puts `pair` in the slot, replacing a waiting one, and returns a plan
+    /// for the inference thread: the displaced pair's, else a spare. With
+    /// neither (which the count of plans rules out) the pair is not put and
+    /// its own plan comes back, so the output stays neutral by its watchdog
+    /// rather than the loop allocating or stopping. Frames are released
+    /// after the lock.
+    pub(super) fn put(&self, pair: Pair) -> Returned {
+        let mut state = lock(&self.state);
+        if let Some(old) = state.pair.take() {
+            state.pair = Some(pair);
+            drop(state);
+            self.ready.notify_all();
+            return Returned {
+                plan: old.plan,
+                displaced: true,
+            };
+        }
+        let Some(spare) = state.shelf.iter_mut().find_map(Option::take) else {
+            drop(state);
+            tracing::error!("no spare cover plan; the frame is not handed over");
+            return Returned {
+                plan: pair.plan,
+                displaced: true,
+            };
+        };
+        state.pair = Some(pair);
+        drop(state);
+        self.ready.notify_all();
+        Returned {
+            plan: spare,
+            displaced: false,
+        }
+    }
+
+    /// The waiting pair, waiting up to `timeout` for one; `None` when none
+    /// came in time or `stop` was set.
+    pub(super) fn take(&self, timeout: Duration, stop: &AtomicBool) -> Option<Pair> {
+        let state = lock(&self.state);
+        let stopping = || stop.load(std::sync::atomic::Ordering::Acquire);
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, timeout, |state| state.pair.is_none() && !stopping())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.pair.take()
+    }
+
+    /// Returns a used plan to the shelf.
+    pub(super) fn shelve(&self, plan: CoverPlan) {
+        let mut state = lock(&self.state);
+        if let Some(empty) = state.shelf.iter_mut().find(|place| place.is_none()) {
+            *empty = Some(plan);
+        }
+    }
+
+    /// Wakes a waiting `take` so it sees the stop flag.
+    pub(super) fn wake(&self) {
+        drop(lock(&self.state));
+        self.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use garim_core::{CaptureErrorKind, CaptureTime, CoverPlan, StageError};
+
+    use super::{Pair, Slot, lock};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        /// The inference thread hands over the plan it holds.
+        Put,
+        /// The output thread takes a pair, if it holds no plan.
+        Take,
+        /// The output thread shelves the plan it holds.
+        Shelve,
+    }
+
+    fn plans_in(slot: &Slot) -> usize {
+        let state = lock(&slot.state);
+        usize::from(state.pair.is_some()) + state.shelf.iter().flatten().count()
+    }
+
+    /// Every sequence of up to eight steps, run as the two threads run
+    /// them: the three plans made at start stay accounted for, with the
+    /// inference thread, the output thread, in the slot or on the shelf.
+    #[test]
+    fn every_sequence_of_puts_takes_and_shelves_keeps_three_plans() {
+        let steps = [Step::Put, Step::Take, Step::Shelve];
+        for length in 1..=8u32 {
+            for code in 0..3usize.pow(length) {
+                let sequence: Vec<Step> = (0..length)
+                    .map(|i| steps[code / 3usize.pow(i) % 3])
+                    .collect();
+                run(&sequence);
+            }
+        }
+    }
+
+    fn run(sequence: &[Step]) {
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let stop = AtomicBool::new(false);
+        let mut inference = CoverPlan::new();
+        let mut output: Option<CoverPlan> = None;
+        for step in sequence {
+            match step {
+                Step::Put => {
+                    let pair = Pair {
+                        frame: Err(StageError::capture(CaptureErrorKind::Timeout)),
+                        plan: inference,
+                        captured: CaptureTime::from_duration(Duration::ZERO),
+                    };
+                    inference = slot.put(pair).plan;
+                }
+                Step::Take if output.is_none() => {
+                    output = slot.take(Duration::ZERO, &stop).map(|pair| pair.plan);
+                }
+                Step::Take => {}
+                Step::Shelve => {
+                    if let Some(plan) = output.take() {
+                        slot.shelve(plan);
+                    }
+                }
+            }
+            let held = 1 + usize::from(output.is_some());
+            assert_eq!(held + plans_in(&slot), 3, "after {sequence:?}");
+        }
+    }
+}

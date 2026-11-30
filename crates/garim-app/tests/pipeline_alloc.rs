@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! After warm-up the loop allocates nothing per frame on either thread, on
+//! the covered path and on the error paths. A counting allocator local to
+//! this test binary (the test-only exception in `rust.md`) counts each
+//! thread's allocations; the scripted detector and cover read their own
+//! thread's count at every call, so the difference between two calls is
+//! what the loop allocated on that thread for the frames in between.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "harness helpers outside #[test] functions; a failed setup fails the test"
+)]
+
+#[path = "pipeline/support.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the harness")]
+mod support;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use garim_core::CaptureErrorKind;
+use garim_core::StageError;
+use support::*;
+
+thread_local! {
+    // `const` initialisation with no destructor: touching it never
+    // allocates and works during thread teardown.
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts every allocation and reallocation, per thread.
+struct Counting;
+
+fn count() {
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+}
+
+/// This thread's allocations so far.
+fn thread_allocations() -> u64 {
+    ALLOCATIONS.with(Cell::get)
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged, so `System`'s contract is this allocator's; the counting
+// touches only a const thread-local, which neither allocates nor frees.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Frames 1 to `WARM` warm up; the count is compared from frame `WARM` to
+/// frame `LAST`.
+const WARM: u32 = 5;
+const LAST: u32 = 16;
+
+fn assert_no_allocation_between_readings(harness: &Harness) {
+    let inference = harness.detector.reading(LAST) - harness.detector.reading(WARM);
+    let output = harness.cover.reading(LAST) - harness.cover.reading(WARM);
+    assert_eq!(
+        (inference, output),
+        (0, 0),
+        "allocations (inference, output)"
+    );
+}
+
+#[test]
+fn the_loop_allocates_nothing_per_frame() {
+    let mut harness = Setup {
+        detect: script(|n| one(rect(30 + 4 * n as i32, 30, 12))),
+        counter: Some(thread_allocations),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    assert_no_allocation_between_readings(&harness);
+}
+
+#[test]
+fn the_loop_allocates_nothing_per_frame_on_the_error_paths() {
+    // Every third frame fails to detect, and a capture timeout follows
+    // every even frame.
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n.is_multiple_of(3) {
+                Step::Fail(DETECT_RETRY)
+            } else {
+                one(face_a())
+            }
+        }),
+        counter: Some(thread_allocations),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    let timeout = StageError::capture(CaptureErrorKind::Timeout);
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+        if n.is_multiple_of(2) {
+            harness.fail(timeout);
+            harness.next();
+        }
+    }
+    assert_no_allocation_between_readings(&harness);
+}
