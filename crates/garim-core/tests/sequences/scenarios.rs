@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The named scenarios. Each is built for one face-lost setting and one
+//! margin; the tests run each under all four settings and all three margins.
+//!
+//! Frames are 240x135 at 30 a second, faces 20x20 (jitter 1 px, footprint
+//! 39 px). The still face sits at (110, 57). Placements keep every other
+//! identity's detection out of a lost face's footprint, except where a
+//! scenario declares the neighbour on purpose; the builder checks it.
+
+use garim_core::{
+    CoverMargin, FaceLostSetting, FrameSize, PersonSignal, PixelRect, Recovery, Stage, StageError,
+    WholeFrameFill,
+};
+
+use super::{FRAME_MS, Face, Script, Sequence};
+
+/// The four face-lost settings.
+pub const SETTINGS: [FaceLostSetting; 4] = [
+    FaceLostSetting::StrongBlur,
+    FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+    FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+    FaceLostSetting::ShowAsIs,
+];
+
+/// The three margins.
+pub const MARGINS: [CoverMargin; 3] = [
+    CoverMargin::Snug,
+    CoverMargin::Generous,
+    CoverMargin::VeryGenerous,
+];
+
+/// A 20x20 face at (`x`, `y`).
+pub fn face(x: i32, y: i32) -> PixelRect {
+    PixelRect {
+        x,
+        y,
+        width: 20,
+        height: 20,
+    }
+}
+
+/// The still face in the middle of the frame.
+pub fn still() -> PixelRect {
+    face(110, 57)
+}
+
+/// The time of frame `k`.
+pub fn ms(k: u64) -> u64 {
+    k * FRAME_MS
+}
+
+/// The four corners false detections appear in, 86 px or more from the
+/// still face's box sideways.
+const CORNERS: [(i32, i32); 4] = [(4, 4), (216, 4), (4, 111), (216, 111)];
+
+fn next_setting(setting: FaceLostSetting) -> FaceLostSetting {
+    let at = SETTINGS.iter().position(|s| *s == setting).unwrap_or(0);
+    SETTINGS[(at + 1) % SETTINGS.len()]
+}
+
+fn next_margin(margin: CoverMargin) -> CoverMargin {
+    let at = MARGINS.iter().position(|m| *m == margin).unwrap_or(0);
+    MARGINS[(at + 1) % MARGINS.len()]
+}
+
+/// One face detected for 3 s.
+pub fn sitting_still(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("sitting_still", s, m);
+    for k in 0..90 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+    }
+    script.build().unwrap()
+}
+
+/// Detected for 1 s, predicted for about 400 ms while the head is turned,
+/// detected again.
+pub fn turning_away_within_the_grace(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("turning_away_within_the_grace", s, m);
+    for k in 0..75 {
+        let report = if (30..42).contains(&k) {
+            Face::lost(1, 1, Some(still()))
+        } else {
+            Face::detected(1, 1, still())
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// Detected for 1 s, then lost for 1.5 s (predicted for 1 s, then dropped)
+/// with the setting and the margin changed once the grace is over, then
+/// detected again under a new track.
+pub fn turning_away_past_the_grace(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("turning_away_past_the_grace", s, m);
+    for k in 0..90 {
+        if k == 50 {
+            script.set(next_setting(s), next_margin(m));
+        }
+        let report = match k {
+            0..30 => Face::detected(1, 1, still()),
+            30..75 => Face::lost(1, 1, Some(still())),
+            _ => Face::detected(1, 2, still()),
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// The face walks out of the right edge, is gone for 2 s with the person
+/// signal `while_gone`, and walks back in from the left as a new track.
+pub fn leaving_and_returning(
+    s: FaceLostSetting,
+    m: CoverMargin,
+    while_gone: PersonSignal,
+) -> Sequence {
+    let mut script = Script::new("leaving_and_returning", s, m);
+    for k in 0..37 {
+        let x = 110 + 5 * (k.max(10) - 10) as i32;
+        let report = if x <= 230 {
+            Face::detected(1, 1, face(x, 57))
+        } else {
+            Face::lost(1, 1, (x < 240).then(|| face(x, 57)))
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.person(while_gone);
+    for k in 37..97 {
+        script.frame(ms(k), &[Face::lost(1, 1, None)]);
+    }
+    script.person(PersonSignal::Unknown);
+    for k in 97..130 {
+        let x = (-10 + 5 * (k - 97) as i32).min(100);
+        script.frame(ms(k), &[Face::detected(1, 2, face(x, 57))]);
+    }
+    script.build().unwrap()
+}
+
+/// A stays at the left; B walks out of the right edge after 1 s and stays
+/// gone.
+pub fn two_people_one_leaves(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("two_people_one_leaves", s, m);
+    for k in 0..100 {
+        let a = Face::detected(1, 1, face(20, 57));
+        let x = 110 + 5 * (k.max(20) - 20) as i32;
+        let b = if x <= 230 {
+            Face::detected(2, 2, face(x, 57))
+        } else {
+            Face::lost(2, 2, (x < 240).then(|| face(x, 57)))
+        };
+        script.frame(ms(k), &[a, b]);
+    }
+    // A minute later B is still gone: a remembered region has no time limit.
+    script.frame(ms(99) + 60_000, &[Face::detected(1, 1, face(20, 57))]);
+    script.build().unwrap()
+}
+
+/// Detected for 1 s; then, while the head turns away within the grace, the
+/// face drifts right by 1 px a frame (15 px, less than the held reach of
+/// 1.1 face sizes); then detected again where it stopped.
+pub fn drifting_while_held(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("drifting_while_held", s, m);
+    for k in 0..75 {
+        let report = match k {
+            0..30 => Face::detected(1, 1, still()),
+            30..45 => Face::lost(1, 1, Some(face(110 + (k - 29) as i32, 57))),
+            _ => Face::detected(1, 1, face(125, 57)),
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// A hand covers the face for about 800 ms: the tracker reports nothing.
+pub fn hand_over_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("hand_over_face", s, m);
+    for k in 0..80 {
+        let report = match k {
+            0..30 => Face::detected(1, 1, still()),
+            30..54 => Face::unreported(1, still()),
+            _ => Face::detected(1, 2, still()),
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// The real face, and a false detection for one frame in every ten, in the
+/// next corner each time, under a new track id. A false detection that
+/// comes back to a corner keeps that corner's identity.
+pub fn flickering_false_detection(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("flickering_false_detection", s, m);
+    for k in 0..90u64 {
+        let real = Face::detected(1, 1, still());
+        if k % 10 == 5 {
+            let corner = (k / 10) as usize % CORNERS.len();
+            let (x, y) = CORNERS[corner];
+            let phantom = Face::detected(100 + corner as u32, 10 + (k / 10) as u32, face(x, y));
+            script.frame(ms(k), &[real, phantom]);
+        } else {
+            script.frame(ms(k), &[real]);
+        }
+    }
+    script.build().unwrap()
+}
+
+/// The 16x16 boxes of a crowd, on a grid that leaves the still face clear.
+fn crowd_box(i: usize) -> PixelRect {
+    const COLUMNS: [i32; 9] = [0, 20, 40, 60, 80, 150, 170, 190, 210];
+    PixelRect {
+        x: COLUMNS[i % COLUMNS.len()],
+        y: 20 * (i / COLUMNS.len()) as i32,
+        width: 16,
+        height: 16,
+    }
+}
+
+/// One face; then 32 more for 1 s (33 tracks); then one of them stays.
+pub fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("crowd_above_the_limit", s, m);
+    for k in 0..75 {
+        let mut faces = vec![Face::detected(1, 1, still())];
+        let others = match k {
+            0..15 => 0,
+            15..45 => 32,
+            _ => 1,
+        };
+        for i in 0..others {
+            faces.push(Face::detected(200 + i as u32, 100 + i as u32, crowd_box(i)));
+        }
+        script.frame(ms(k), &faces);
+    }
+    script.build().unwrap()
+}
+
+/// A face for 1 s; a device switch to 160x90 with nobody in view, then a
+/// face; a capture error, nobody, then the face again.
+pub fn device_change(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("device_change", s, m);
+    for k in 0..30 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+    }
+    script.new_generation(FrameSize::new(160, 90).unwrap());
+    for k in 30..95 {
+        if k == 70 {
+            script.capture_error();
+        }
+        if (55..70).contains(&k) || k >= 80 {
+            script.frame(ms(k), &[Face::detected(1, 1, face(70, 35))]);
+        } else {
+            script.frame(ms(k), &[]);
+        }
+    }
+    script.build().unwrap()
+}
+
+fn error(stage: Stage, recovery: Recovery) -> StageError {
+    StageError { stage, recovery }
+}
+
+/// A face detected for 1 s, then hidden (no report) while inference fails
+/// on several frames, a timeout among them, then detected again.
+pub fn inference_errors(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("inference_errors", s, m);
+    // A timeout reaches the policy as a detect error it may retry.
+    let errors = [
+        (32, error(Stage::Detect, Recovery::Retry)),
+        (33, error(Stage::Track, Recovery::Retry)),
+        (35, error(Stage::Detect, Recovery::Retry)),
+        (36, error(Stage::Segment, Recovery::Restart)),
+        (38, error(Stage::Pose, Recovery::Fatal)),
+        (47, error(Stage::Detect, Recovery::Retry)),
+    ];
+    for k in 0..60 {
+        let face = if (30..50).contains(&k) {
+            Face::unreported(1, still())
+        } else {
+            Face::detected(1, 1 + u32::from(k >= 50), still())
+        };
+        match errors.iter().find(|(at, _)| *at == k) {
+            Some((_, e)) => script.error(ms(k), *e, &[face]),
+            None => script.frame(ms(k), &[face]),
+        }
+    }
+    script.build().unwrap()
+}
+
+/// Repeated stamps, a step back of 100 ms that time then catches up with,
+/// and a gap of 2 s with the face hidden.
+pub fn time_stalls(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("time_stalls", s, m);
+    let mut times: Vec<u64> = (0..10).map(ms).collect();
+    times.extend([ms(9), ms(9)]);
+    times.extend((10..19).map(ms));
+    times.extend([ms(18) - 100, ms(18) - 67, ms(18) - 34, ms(18) - 1, ms(18)]);
+    times.extend((19..31).map(ms));
+    for at in times {
+        script.frame(at, &[Face::detected(1, 1, still())]);
+    }
+    script.frame(ms(30) + 2000, &[Face::lost(1, 1, Some(still()))]);
+    for k in 1..20 {
+        script.frame(ms(30) + 2000 + ms(k), &[Face::detected(1, 2, still())]);
+    }
+    script.build().unwrap()
+}
+
+/// When the neighbour arrives in the twelfth scenario.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrival {
+    /// After the lost face's grace is over: its remembered region ends.
+    PastTheGrace,
+    /// Within the grace, leaving again before it ends: the held face is
+    /// not ended and stays covered.
+    WithinTheGrace,
+}
+
+/// A stays at the left; B turns away (no report) after 1 s and stays where
+/// it was; A walks over B's place, at `arrival`. B is declared ended by a
+/// neighbour's detection.
+pub fn a_neighbour_over_a_lost_face(
+    s: FaceLostSetting,
+    m: CoverMargin,
+    arrival: Arrival,
+) -> Sequence {
+    let mut script = Script::new("a_neighbour_over_a_lost_face", s, m);
+    script.excuse(2);
+    for k in 0..80u64 {
+        let frame = k as i32;
+        let x = match arrival {
+            // B is last detected on frame 29 and remembered from frame 45;
+            // A reaches B's region by frame 63 under every margin.
+            Arrival::PastTheGrace => 20 + 4 * (frame.clamp(50, 65) - 50),
+            // Over B's held region from frame 35 to 39, back at 20 by 44.
+            Arrival::WithinTheGrace => 20 + 10 * (7 - (frame.clamp(30, 44) - 37).abs()),
+        };
+        let a = Face::detected(1, 1, face(x, 57));
+        let b = if k < 30 {
+            Face::detected(2, 2, still())
+        } else {
+            Face::unreported(2, still())
+        };
+        script.frame(ms(k), &[a, b]);
+    }
+    script.build().unwrap()
+}
+
+/// Every scenario under `s` and `m`, both variants included.
+pub fn all(s: FaceLostSetting, m: CoverMargin) -> Vec<Sequence> {
+    vec![
+        sitting_still(s, m),
+        turning_away_within_the_grace(s, m),
+        turning_away_past_the_grace(s, m),
+        drifting_while_held(s, m),
+        leaving_and_returning(s, m, PersonSignal::Unknown),
+        leaving_and_returning(s, m, PersonSignal::Absent),
+        two_people_one_leaves(s, m),
+        hand_over_face(s, m),
+        flickering_false_detection(s, m),
+        crowd_above_the_limit(s, m),
+        device_change(s, m),
+        inference_errors(s, m),
+        time_stalls(s, m),
+        a_neighbour_over_a_lost_face(s, m, Arrival::PastTheGrace),
+        a_neighbour_over_a_lost_face(s, m, Arrival::WithinTheGrace),
+    ]
+}

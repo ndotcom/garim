@@ -1,0 +1,487 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Building a sequence from a script, and refusing a script the ledger
+//! cannot judge.
+//!
+//! The builder fills in what a tracker would report. A detected box is the
+//! face's true box moved by a fixed, cycling jitter (ByteTrack's measurement
+//! noise of h/20, made deterministic so no random numbers are involved). A
+//! lost face is predicted at its last reported box for the tracker's one
+//! second buffer, then dropped.
+//!
+//! It refuses, at construction, a script that breaks a limit of the ledger:
+//! a face under 16 px; a detected face wholly outside the frame (a plan with
+//! no region left is neutral, which the ledger does not model); a prediction
+//! of an identity before its first accepted detection in the run; two tracks
+//! with one id in a frame; more than [`MAX_FACES`] distinct track ids on
+//! accepted frames of one run (so the policy's records never fill); and a
+//! detected box of another identity inside a lost face's footprint, unless
+//! the script declared that face "ended by a neighbour's detection". The
+//! footprint covers the largest region the policy may keep for the face, so
+//! outside the declared case the policy never ends a remembered region the
+//! ledger still requires.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use garim_core::{
+    CoverMargin, FaceLandmarks, FaceLostSetting, FaceTrack, FrameSize, LandmarkPoint, Observation,
+    PersonSignal, PixelRect, StageError, TrackId,
+};
+
+use super::{CLOCK_START_MS, FaceAt, FrameStep, MAX_FACES, Sequence, Step};
+
+/// The smallest face a script may place: the jitter of `floor(h / 20)` px
+/// stays inside the `Snug` region from this size on.
+const MIN_FACE: u32 = 16;
+/// How long the tracker predicts a lost face before dropping it.
+const TRACKER_BUFFER_MS: u64 = 1000;
+
+/// One face on one scripted frame, by ground-truth identity.
+#[derive(Clone, Copy, Debug)]
+pub struct Face {
+    who: u32,
+    truth: Option<PixelRect>,
+    report: Report,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Report {
+    Detected(u32),
+    Lost(u32),
+    Unreported,
+}
+
+impl Face {
+    /// `who` at `truth`, found by the detector and tracked as `track`.
+    pub fn detected(who: u32, track: u32, truth: PixelRect) -> Face {
+        Face {
+            who,
+            truth: Some(truth),
+            report: Report::Detected(track),
+        }
+    }
+
+    /// `who`, missed by the detector: the tracker predicts `track` at the
+    /// last reported box for one second after the last detection, then
+    /// drops it. `truth` is where the face is, `None` outside the picture.
+    pub fn lost(who: u32, track: u32, truth: Option<PixelRect>) -> Face {
+        Face {
+            who,
+            truth,
+            report: Report::Lost(track),
+        }
+    }
+
+    /// `who` at `truth` with no report at all: a hand over the face, or a
+    /// track the tracker dropped.
+    pub fn unreported(who: u32, truth: PixelRect) -> Face {
+        Face {
+            who,
+            truth: Some(truth),
+            report: Report::Unreported,
+        }
+    }
+}
+
+/// Why a script was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// A face box with a side under 16 px.
+    FaceTooSmall { who: u32, at_ms: u64 },
+    /// A detected face with no pixel in the frame.
+    DetectedOutsideTheFrame { who: u32, at_ms: u64 },
+    /// A lost face reported before its identity was detected in the run.
+    PredictedBeforeDetected { who: u32, at_ms: u64 },
+    /// Two tracks with one id on one frame.
+    RepeatedTrackId { track: u32, at_ms: u64 },
+    /// More than `MAX_FACES` track ids on accepted frames of one run.
+    TooManyTrackIds { at_ms: u64 },
+    /// A detected box of `by` inside the footprint of the lost face `lost`.
+    NeighbourInFootprint { lost: u32, by: u32, at_ms: u64 },
+}
+
+/// A scenario being written: frames in capture order, with the setting,
+/// margin and person signal in force when each is added.
+pub struct Script {
+    name: &'static str,
+    size: FrameSize,
+    face_lost: FaceLostSetting,
+    margin: CoverMargin,
+    person: PersonSignal,
+    excused: Vec<u32>,
+    entries: Vec<Entry>,
+}
+
+enum Entry {
+    Frame(RawFrame),
+    NewGeneration(FrameSize),
+    CaptureError,
+}
+
+struct RawFrame {
+    at_ms: u64,
+    faces: Vec<Face>,
+    error: Option<StageError>,
+    person: PersonSignal,
+    face_lost: FaceLostSetting,
+    margin: CoverMargin,
+}
+
+impl Script {
+    /// An empty script for a 240x135 camera under `face_lost` and `margin`,
+    /// with the person signal `Unknown`, as it is until segmentation exists.
+    pub fn new(name: &'static str, face_lost: FaceLostSetting, margin: CoverMargin) -> Script {
+        Script::sized(name, FrameSize::new(240, 135).unwrap(), face_lost, margin)
+    }
+
+    /// As [`Script::new`] for a camera of `size`.
+    pub fn sized(
+        name: &'static str,
+        size: FrameSize,
+        face_lost: FaceLostSetting,
+        margin: CoverMargin,
+    ) -> Script {
+        Script {
+            name,
+            size,
+            face_lost,
+            margin,
+            person: PersonSignal::Unknown,
+            excused: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// The setting and margin for the frames added from now on.
+    pub fn set(&mut self, face_lost: FaceLostSetting, margin: CoverMargin) {
+        (self.face_lost, self.margin) = (face_lost, margin);
+    }
+
+    /// The person signal for the frames added from now on.
+    pub fn person(&mut self, person: PersonSignal) {
+        self.person = person;
+    }
+
+    /// Declares `who` "ended by a neighbour's detection": a neighbour may be
+    /// detected inside its footprint, and from the first frame that happens
+    /// while it is remembered the ledger no longer requires its last box.
+    pub fn excuse(&mut self, who: u32) {
+        self.excused.push(who);
+    }
+
+    /// A frame `at_ms` after the sequence's start, with `faces`.
+    pub fn frame(&mut self, at_ms: u64, faces: &[Face]) {
+        self.push_frame(at_ms, faces, None);
+    }
+
+    /// A frame whose inference failed with `error`.
+    pub fn error(&mut self, at_ms: u64, error: StageError, faces: &[Face]) {
+        self.push_frame(at_ms, faces, Some(error));
+    }
+
+    fn push_frame(&mut self, at_ms: u64, faces: &[Face], error: Option<StageError>) {
+        self.entries.push(Entry::Frame(RawFrame {
+            at_ms,
+            faces: faces.to_vec(),
+            error,
+            person: self.person,
+            face_lost: self.face_lost,
+            margin: self.margin,
+        }));
+    }
+
+    /// A device switch or size change to a camera of `size`.
+    pub fn new_generation(&mut self, size: FrameSize) {
+        self.entries.push(Entry::NewGeneration(size));
+    }
+
+    /// A capture error that brings no frame.
+    pub fn capture_error(&mut self) {
+        self.entries.push(Entry::CaptureError);
+    }
+
+    /// The sequence, or the first rule the script breaks.
+    pub fn build(self) -> Result<Sequence, Refusal> {
+        let mut checker = Checker::new(self.size, &self.excused);
+        let mut steps = Vec::new();
+        for entry in self.entries {
+            steps.push(match entry {
+                Entry::Frame(raw) => Step::Frame(checker.frame(raw)?),
+                Entry::NewGeneration(size) => {
+                    checker.forget();
+                    checker.size = size;
+                    Step::NewGeneration(size)
+                }
+                Entry::CaptureError => {
+                    checker.forget();
+                    Step::CaptureError
+                }
+            });
+        }
+        Ok(Sequence {
+            name: self.name,
+            size: self.size,
+            steps,
+        })
+    }
+}
+
+/// The jitter for a face whose larger side is `h`: `floor(h / 20)` px.
+pub fn jitter(face: PixelRect) -> u32 {
+    face.width.max(face.height) / 20
+}
+
+/// The box the detector reports for `truth` on a frame of jitter `phase`
+/// (0, 1 or 2). Over the three phases the centre moves by `-j`, `0` and `+j`
+/// on each axis and the size changes by `-j`, `0` and `+j`, arranged so that
+/// the half pixel an odd size change adds never moves the centre further
+/// than `j` on either axis.
+pub fn jittered(truth: PixelRect, phase: usize) -> PixelRect {
+    let j = jitter(truth) as i32;
+    let (dx, dy, dsize) = [(j, 0, -j), (0, -j, j), (-j, j, 0)][phase % 3];
+    PixelRect {
+        x: truth.x + dx - dsize / 2,
+        y: truth.y + dy - dsize / 2,
+        width: truth.width.saturating_add_signed(dsize),
+        height: truth.height.saturating_add_signed(dsize),
+    }
+}
+
+/// How far a lost face's footprint reaches beyond its boxes:
+/// `ceil(1.5 (h + 2j)) + 3j + 3` px for a face whose larger side is `h`.
+/// 1.5 face heights is the widest held region (`VeryGenerous`); `h + 2j`
+/// allows for the reported box being larger than the true one, `3j` for the
+/// neighbour's own jitter and the reported box's offset, and 3 px for
+/// outward rounding. 39 px for a 20 px face.
+fn reach(truth: PixelRect) -> u32 {
+    let (h, j) = (truth.width.max(truth.height), jitter(truth));
+    (3 * (h + 2 * j)).div_ceil(2) + 3 * j + 3
+}
+
+fn grown(rect: PixelRect, by: u32) -> PixelRect {
+    PixelRect {
+        x: rect.x - by as i32,
+        y: rect.y - by as i32,
+        width: rect.width + 2 * by,
+        height: rect.height + 2 * by,
+    }
+}
+
+fn union(a: PixelRect, b: PixelRect) -> PixelRect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let right = (a.x + a.width as i32).max(b.x + b.width as i32);
+    let bottom = (a.y + a.height as i32).max(b.y + b.height as i32);
+    PixelRect {
+        x,
+        y,
+        width: (right - x) as u32,
+        height: (bottom - y) as u32,
+    }
+}
+
+/// Five landmarks at the box's centre: the policy only carries them.
+fn landmarks(rect: PixelRect) -> FaceLandmarks {
+    let centre = LandmarkPoint {
+        x: rect.x + rect.width as i32 / 2,
+        y: rect.y + rect.height as i32 / 2,
+    };
+    FaceLandmarks {
+        right_eye: centre,
+        left_eye: centre,
+        nose_tip: centre,
+        mouth_right: centre,
+        mouth_left: centre,
+    }
+}
+
+/// A face detected on an accepted frame of the run: its last true box and
+/// the union of that box and the boxes predicted for it since.
+struct Known {
+    truth: PixelRect,
+    area: PixelRect,
+}
+
+/// The builder's view of a run, to fill in reports and check the rules.
+struct Checker<'a> {
+    size: FrameSize,
+    excused: &'a [u32],
+    frames: usize,
+    latest_ms: Option<u64>,
+    /// When and where the tracker last saw each identity detected.
+    reported: BTreeMap<u32, (u64, PixelRect)>,
+    known: BTreeMap<u32, Known>,
+    ids: BTreeSet<u32>,
+}
+
+impl<'a> Checker<'a> {
+    fn new(size: FrameSize, excused: &'a [u32]) -> Checker<'a> {
+        Checker {
+            size,
+            excused,
+            frames: 0,
+            latest_ms: None,
+            reported: BTreeMap::new(),
+            known: BTreeMap::new(),
+            ids: BTreeSet::new(),
+        }
+    }
+
+    /// A new generation or a capture error ends the run.
+    fn forget(&mut self) {
+        self.latest_ms = None;
+        self.reported.clear();
+        self.known.clear();
+        self.ids.clear();
+    }
+
+    fn frame(&mut self, raw: RawFrame) -> Result<FrameStep, Refusal> {
+        let at_ms = CLOCK_START_MS + raw.at_ms;
+        let phase = self.frames;
+        self.frames += 1;
+        let mut faces = Vec::new();
+        let mut tracks = Vec::new();
+        let mut predicted = Vec::new();
+        for face in &raw.faces {
+            let (at, track) = self.report(face, at_ms, phase, raw.error.is_none())?;
+            faces.push(at);
+            if let Some(track) = track {
+                if let Observation::Predicted { .. } = track.observation() {
+                    predicted.push((face.who, track.rect()));
+                }
+                tracks.push(track);
+            }
+        }
+        let ids: Vec<u32> = tracks.iter().map(|t| t.id().0).collect();
+        if let Some(track) = ids
+            .iter()
+            .enumerate()
+            .find_map(|(at, id)| ids[at + 1..].contains(id).then_some(*id))
+        {
+            return Err(Refusal::RepeatedTrackId { track, at_ms });
+        }
+        let neighbour_hits = if self.accepts(at_ms, raw.error.is_none(), tracks.len()) {
+            self.ids.extend(ids);
+            if self.ids.len() > MAX_FACES {
+                return Err(Refusal::TooManyTrackIds { at_ms });
+            }
+            self.record(&faces, &predicted, at_ms)?
+        } else {
+            Vec::new()
+        };
+        Ok(FrameStep {
+            at_ms,
+            faces,
+            tracks,
+            error: raw.error,
+            person: raw.person,
+            face_lost: raw.face_lost,
+            margin: raw.margin,
+            neighbour_hits,
+        })
+    }
+
+    /// The face on this frame and the track the tracker reports for it.
+    fn report(
+        &mut self,
+        face: &Face,
+        at_ms: u64,
+        phase: usize,
+        inferred: bool,
+    ) -> Result<(FaceAt, Option<FaceTrack>), Refusal> {
+        let who = face.who;
+        if face.truth.is_some_and(|t| t.width.min(t.height) < MIN_FACE) {
+            return Err(Refusal::FaceTooSmall { who, at_ms });
+        }
+        let mut at = FaceAt {
+            who,
+            truth: face.truth,
+            detected: None,
+        };
+        let track = match face.report {
+            Report::Detected(track) => {
+                let truth = face.truth.unwrap();
+                if truth.clamped_to(self.size).is_none() {
+                    return Err(Refusal::DetectedOutsideTheFrame { who, at_ms });
+                }
+                let rect = jittered(truth, phase);
+                if inferred {
+                    self.reported.insert(who, (at_ms, rect));
+                }
+                at.detected = Some(rect);
+                let observation = Observation::Detected(landmarks(rect));
+                FaceTrack::new(TrackId(track), rect, 0.9, observation)
+            }
+            Report::Lost(track) => {
+                let (Some(&(since, rect)), true) =
+                    (self.reported.get(&who), self.known.contains_key(&who))
+                else {
+                    return Err(Refusal::PredictedBeforeDetected { who, at_ms });
+                };
+                let lost_ms = at_ms.saturating_sub(since);
+                let lost_for = Duration::from_millis(lost_ms);
+                let observation = Observation::Predicted { lost_for };
+                (lost_ms <= TRACKER_BUFFER_MS)
+                    .then(|| FaceTrack::new(TrackId(track), rect, 0.9, observation))
+                    .flatten()
+            }
+            Report::Unreported => None,
+        };
+        Ok((at, track))
+    }
+
+    /// Whether the policy records this frame's tracks: inference succeeded,
+    /// time did not go back, and the frame is not a crowd. Moves the latest
+    /// time as the policy does, crowd frames included.
+    fn accepts(&mut self, at_ms: u64, inferred: bool, tracks: usize) -> bool {
+        let back = self.latest_ms.is_some_and(|latest| at_ms < latest);
+        if !inferred || back {
+            return false;
+        }
+        self.latest_ms = Some(at_ms);
+        tracks <= MAX_FACES
+    }
+
+    /// Takes in an accepted frame and checks every lost face's footprint
+    /// against the other identities' detected boxes. Returns the declared
+    /// faces a neighbour met.
+    fn record(
+        &mut self,
+        faces: &[FaceAt],
+        predicted: &[(u32, PixelRect)],
+        at_ms: u64,
+    ) -> Result<Vec<u32>, Refusal> {
+        for (who, rect) in predicted {
+            if let Some(known) = self.known.get_mut(who) {
+                known.area = union(known.area, *rect);
+            }
+        }
+        let mut hits = Vec::new();
+        for (lost, known) in &self.known {
+            if faces.iter().any(|f| f.who == *lost && f.detected.is_some()) {
+                continue;
+            }
+            let footprint = grown(known.area, reach(known.truth));
+            let inside = |f: &&FaceAt| {
+                f.who != *lost
+                    && f.detected
+                        .is_some_and(|d| footprint.intersection(d).is_some())
+            };
+            if let Some(by) = faces.iter().find(inside) {
+                if !self.excused.contains(lost) {
+                    return Err(Refusal::NeighbourInFootprint {
+                        lost: *lost,
+                        by: by.who,
+                        at_ms,
+                    });
+                }
+                hits.push(*lost);
+            }
+        }
+        for face in faces {
+            if let (Some(truth), Some(_)) = (face.truth, face.detected) {
+                self.known.insert(face.who, Known { truth, area: truth });
+            }
+        }
+        Ok(hits)
+    }
+}
