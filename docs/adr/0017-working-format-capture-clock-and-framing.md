@@ -21,7 +21,7 @@ pixel format"; the spikes and ADR-0016 since showed what the systems give.
 ## Decision Drivers
 
 - A type the tracks share must not carry what only one of them needs.
-- A frame's age must mean the same in every crate (ADR-0011).
+- A frame's age must mean the same in every crate of the host.
 - Nothing is decided by a default nobody chose.
 
 ## Considered Options
@@ -34,7 +34,8 @@ Camera shape against output shape: (e) crop to fill, centred; (f) bars;
 
 ## Decision Outcome
 
-Chosen: (a), (c) and (e).
+Chosen: (a) and (c). For the framing the recommendation is (e); the
+maintainer chooses among (e), (f) and (g) when accepting.
 
 - **Format.** After the capture trait a frame is 8-bit BGRA in one plane
   with a stride, full-range sRGB, no colour attachments, alpha `0xFF` on
@@ -52,8 +53,10 @@ Chosen: (a), (c) and (e).
   Windows. Any crate that needs "now" reads that clock itself, in its
   platform code; `garim-core` only subtracts. `std::time::Instant` stops
   during sleep on macOS and Linux (Rust 1.100.1's sources), which would
-  let a frame from before a sleep look fresh. Waking still starts a new
-  capture generation; the clock is the second line.
+  let a frame from before a sleep look fresh. A frame is stamped when it
+  arrives, not with the device's own timestamp. On macOS the sample
+  buffer keeps host time, as ADR-0011 says; this capture time is never
+  written into it. Waking still starts a new capture generation.
 - **Framing.** The output size is fixed while a capture generation
   lasts. The capture backend delivers frames already at that size: scaled
   once, keeping the picture's proportions, cropped to fill and centred. A
@@ -61,7 +64,8 @@ Chosen: (a), (c) and (e).
   specification says a resized picture "MUST NOT be … stretched", and
   Chromium crops. A reader choosing another format (Windows) starts a new
   generation, which is the neutral frame. No driver changes its format
-  under a reader (the Core Media I/O header; v4l2loopback).
+  under a reader (the Core Media I/O header; v4l2loopback). Detection
+  runs on the delivered picture: what is cropped away is not sent.
 - **Left to A6**: how the scaling is done on each system and what it
   costs, with a number in `BUDGETS.md`; whether a new dependency is
   needed for it is asked then.
