@@ -453,7 +453,7 @@ has agreed.
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
 | 0.5 Shared types, draft | Merged (#9); see the departures below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
-| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3 partly done (#25, #28): the Mac's hands-off cases are measured, and nokhwa fails on the USB webcam there; in the Linux guest it passes; unplug, sleep and wake and the Windows guest remain, see below |
+| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3's hands-off parts are done (#25, #28, and the Windows part): nokhwa fails on the Mac's USB webcam and dies at drop on Windows; in the Linux guest it passes; unplug, sleep and wake remain for the session with the maintainer, see below |
 
 Found on the way, to be used by later tasks:
 
@@ -619,14 +619,17 @@ Found on the way, to be used by later tasks:
     setting avoids it, the system moves to option 3 (capture code per
     system) by a new ADR. That is the case on macOS for this webcam.
   - **Still open in S3:** unplugging the webcam mid-stream, sleep and wake,
-    and the Windows guest. Phase 0's exit ("all spikes") is not met.
+    for the session with the maintainer. Phase 0's exit ("all spikes") is
+    not met.
 - **Spike S3, Linux guest part (#28), 2026-11-30.** nokhwa 0.10.11 on
   Video4Linux, Ubuntu 26.04 aarch64 guest, the same USB webcam through USB
   passthrough, run by `scripts/run_spike_s3_linux.sh`. A guest shows that
   the code works, not how fast: the figures are compared with `v4l2-ctl`
   in the same guest and are not a native machine's.
-  - **Passes every hands-off criterion.** No abort, no call that did not
-    return, the format asked for was the format granted, and the device
+  - **Passes every hands-off criterion as measured** (the example drops
+    the camera right after the stop, so "after a stop" and "after the
+    drop" are one reading; from the source the device is held until the
+    drop). No abort, no call that did not return, the format asked for was the format granted, and the device
     was free at the reading 1.1 s after drop and after exit, in all four
     cases (the probe saw the example hold it while streaming each time).
 
@@ -654,6 +657,54 @@ Found on the way, to be used by later tasks:
     camera was suspended, `v4l2loopback` was not loaded.
   - **Not measured on Linux:** unplugging, sleep and wake, a native
     machine's rates, PipeWire's camera portal.
+- **Spike S3, Windows guest part, 2026-11-30.** nokhwa 0.10.11 on Media
+  Foundation, Windows 11 on ARM guest (build 26300.9974), the same USB
+  webcam through USB passthrough, run over OpenSSH (session 0) by
+  `scripts/run_spike_s3_windows.ps1`; the comparison is OpenCV 5.1.0
+  through the same Media Foundation path.
+  - **Fails: the process dies when the camera is dropped.** In all five
+    runs (two `none`, `closest 640x480 YUYV`, `closest 1280x720 MJPEG`,
+    `highest-rate`) the example read its 300 frames, returned from
+    `stop_stream`, printed `start=drop` and ended with an access violation
+    (`0xC0000005`). The backend's `Drop` shuts Media Foundation and COM
+    down before it releases the source reader (nokhwa-bindings-windows
+    0.4.6 `lib.rs` L1231-1251). By ADR-0008 an abort is a failure and no
+    setting avoids a drop.
+  - **Up to the drop it works.** Capture from an SSH session is possible.
+
+    | Case | Granted | nokhwa, 300 frames | OpenCV, 300 frames |
+    | --- | --- | --- | --- |
+    | closest 640x480 YUYV | 640x480 YUYV | 10.0 s (30.0 fps) | YUY2: 30.2 fps |
+    | closest 1280x720 MJPEG | 1280x720 MJPEG | 10.0 s (30.0 fps) | granted NV12: 30.0 fps |
+    | highest-rate | 1280x720 MJPEG | 6.0 s (49.7 fps) | granted NV12 at 60: 49.8 fps |
+    | none | 640x480 YUYV | 10.0 s (30.0 fps) | as the first row |
+
+    OpenCV cannot be made to keep Motion-JPEG (it chooses the native type
+    by size and rate), so the two 1280x720 rows compare nokhwa's
+    undecoded frames with frames the system decoded; they are not a
+    like-for-like comparison and are given as read.
+  - **Not readable here.** The granted rate: the backend reports the
+    rate's denominator, so every run printed `fps=1` (`lib.rs` L952-953).
+    Release: the sensor activity report listed the example while it
+    streamed, also without streaming, but sent no report after the
+    process ended, so "free one second later" stayed unknown in every run.
+  - **Findings for the trait (A6).** `frame_raw` returns the real payload
+    length (155 to 156 kB per Motion-JPEG frame at 1280x720) but copies
+    and waits without a timeout; `stop_stream` keeps the device; the
+    backend runs a type at its default rate when asked for its minimum or
+    maximum, and drops 29.97 fps types (source lines in the research).
+  - **Guards as run.** Error reporting was switched off for the whole
+    guest and its service disabled, kernel dumps off (ADR-0008's
+    deviation record). With the setting alone, each deliberate abort
+    still made Windows create and delete entries in the machine's report
+    queue, archive and temp folders, seen only by a file watcher; with
+    the service disabled nothing was written, and the five access
+    violations above left no file, no report and no event. One OpenCV run
+    that ended normally saw two files created and deleted in the
+    machine's `WER\Temp` eight seconds after it finished; no report
+    followed and the cause is not known.
+  - **Not measured on Windows:** unplugging, sleep and wake, a native
+    machine, the DirectShow path.
 
 Waiting for the maintainer:
 
@@ -661,7 +712,13 @@ Waiting for the maintainer:
    size (spike S3). ADR-0008 calls for a new ADR moving macOS to capture
    code of our own; the maintainer decides whether to go that way.
    **Spike S3's rest**: someone at the Mac to unplug the webcam and to
-   sleep and wake it; the Windows guest.
+   sleep and wake it, in the one session planned in
+   `research_notes/…/exceptional_situations_session.md`, after A6's macOS
+   backend exists.
+   **Capture on Windows and Linux**: nokhwa dies at drop on Windows, and
+   on both systems it keeps the device until the camera is dropped, not
+   until the stop ADR-0008 words its criterion with; an ADR on capture
+   code of our own for both follows the Windows result.
 2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
    no dependency uses it today.
 3. **#10** (how old a plan may be) and **#11** (the neutral shade).

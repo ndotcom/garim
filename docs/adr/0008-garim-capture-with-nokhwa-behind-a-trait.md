@@ -84,6 +84,12 @@ allow, and the trait keeps the cost of being wrong to one crate.
   and the runner requires instead that the binary it runs is in the user's
   apport ignore list, that automatic reporting and the upload service are
   off, and that the core limit is 0 (`scripts/run_spike_s3_linux.sh`).
+  For the Windows guest part, under the same words, error reports are
+  switched off as this ADR asks, and more: Windows Error Reporting is
+  disabled for the whole guest, its service is disabled (the setting alone
+  still let it write and delete files at every abort), and kernel dumps
+  are off (`scripts/run_spike_s3_windows.ps1`). Not covered on any
+  system: memory paged to disk.
 - nokhwa's macOS backend queues frames in an unbounded channel, allocates
   and copies each frame, and blocks forever when frames stop. The trait
   therefore hands out the newest frame and reports a timeout as an error;
