@@ -67,8 +67,9 @@ guess, or by picking the first thing that works.
   -> `garim-core`.
   `garim-core` depends on no platform or ML crate.
 - Platform differences live behind traits in `garim-vcam`
-  (`VirtualCamera`, `CameraUsageMonitor`); the rest of the code never sees
-  `cfg(target_os)`.
+  (`VirtualCamera`, `CameraUsageMonitor`) and behind the capture trait in
+  `garim-capture`, whose backends are per system (ADR-0013); the rest of
+  the code never sees `cfg(target_os)`.
 - Frame data flows through explicit types (`Frame`, `Mask`, `FacePose`,
   `CoverRegion`), never through tuples or `Vec<f32>` with implied layout.
   Pixel formats and strides are fields, not conventions.
@@ -170,7 +171,7 @@ guess, or by picking the first thing that works.
 4. Any new `pub`, dependency, model or IPC change? Then an ADR exists or is
    proposed.
 5. Any `unwrap`, `clone` of a frame, allocation in the hot path, or
-   `cfg(target_os)` outside `garim-vcam`?
+   `cfg(target_os)` outside `garim-vcam` and `garim-capture`'s backends?
 6. Would a reader at HEAD understand this without the conversation?
 7. Was any hard call made along the way? Then the precedents are cited
    where the decision is recorded ("Precedent before judgement").

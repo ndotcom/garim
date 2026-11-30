@@ -103,8 +103,9 @@ Platform drivers are built separately and only on their OS:
   over `#[allow]`. No `unwrap()`/`expect()` outside tests; errors are
   `thiserror` enums in libraries, `anyhow` at binary boundaries.
 - Hot path (`garim-core`, `garim-vision`, `garim-render`, and
-  `garim-capture` from its trait onward; the capture backend's own
-  allocation is the exception ADR-0008 records) is allocation-free per
+  `garim-capture` from its trait onward; the nokhwa backend's own
+  allocation is the exception ADR-0008 records, not needed on macOS,
+  ADR-0013) is allocation-free per
   frame: reuse buffers, no `clone()` of frames, measure with criterion
   before and after. Target: 720p30 on a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no

@@ -42,7 +42,11 @@ Chosen option: 1, because it is the only single-code-path option the rules
 allow, and the trait keeps the cost of being wrong to one crate.
 
 - `garim-capture` owns the capture trait, the nokhwa implementation, a
-  fake for tests, and pixel-format conversion, with no `cfg(target_os)`.
+  fake for tests, and pixel-format conversion, with no `cfg(target_os)`
+  (amended 2026-11-30 by ADR-0013: on macOS the backend is Garim's own
+  code on the AVFoundation bindings, in a module compiled only there,
+  after spike S3 found nokhwa unable to open a USB webcam at 1280x720 and
+  30 fps).
   Dependency: `nokhwa = "=0.10.11"`, `default-features = false`,
   `features = ["input-native"]`. The default feature `decoding` pulls
   `mozjpeg`, whose licence (IJG) is not on the allow list; the MJPEG
