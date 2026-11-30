@@ -30,8 +30,8 @@ Who starts the host: (a) on demand, when an application reads the camera;
 
 ## Decision Outcome
 
-Chosen option: (a), which is ui-spec 10.2 as written. Decided now: (a),
-the rules below, and both macOS shapes; the spike only picks between them.
+Chosen option: (a), as ui-spec 10.2 says. Decided now: the rules below
+and both macOS shapes; the spike only picks between them.
 
 1. **Always listed** (macOS, Windows; Linux: B3). The driver shows two
    pictures of its own: the neutral frame while a start is under way, and
@@ -78,20 +78,19 @@ the rules below, and both macOS shapes; the spike only picks between them.
    longer appears by default (nothing of Garim runs then), only with the
    tray setting on.
 5. **Wake.** On sleep the host stops capture and inference; on wake it
-   sends the neutral frame until the first frame processed after wake.
-   Each transport drops frames queued across sleep (ADR-0011 on macOS).
+   sends the neutral frame until the first frame processed after wake;
+   each transport drops frames queued across sleep (ADR-0011).
 6. **Registration.** What starts the host, and the tray setting's login
-   item, are registered only after the driver install succeeded and are
-   removed with it (ui-spec 10.8; lanes A4 and B1 to B3).
+   item, are registered only once the driver is installed, and removed
+   with it (ui-spec 10.8; lanes A4, B1 to B3).
 
 ### Consequences
 
 - Good, because nothing of Garim runs between calls (macOS: first shape)
   and an application never finds the camera missing.
 - Bad, because each call starts with the neutral frame while the host
-  starts, and the normal-camera notice is lost in its main case.
-- Bad, because security software may distrust a driver that starts a
-  program inside the reader (Windows).
+  starts, the normal-camera notice is lost in its main case, and security
+  software may distrust a driver that starts a program (Windows).
 - License consequence: none; no code or dependency is taken here.
 
 ### Confirmation
@@ -101,9 +100,9 @@ Lane tests: `the_host_quits_after_the_last_reader_unless_user_started`,
 `a_spurious_trigger_does_not_open_the_camera`,
 `the_camera_is_closed_when_the_last_reader_leaves`,
 `wake_sends_neutral_until_the_first_new_frame`,
-`an_unreadable_camera_state_is_unknown`; B1's spike; phase 3 measures
-start-up, release and the renegotiation gap. Accepting this ADR edits
-ui-spec 6, 7, 9 and 10 and the drivers' host-absence rules.
+`an_unreadable_camera_state_is_unknown`; B1's spike; phase 3's
+measurements. The accepting change also edits ADR-0010, ui-spec 6, 7, 9
+and 10 and the drivers' host-absence rules.
 
 ## Pros and Cons of the Options
 
