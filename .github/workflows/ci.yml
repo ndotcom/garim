@@ -55,15 +55,21 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: test-support stays out of normal builds
+      - name: test-only features stay out of normal builds
         if: matrix.os == 'ubuntu-24.04'
+        # The same list as TEST_ONLY_FEATURES in crates/garim-core/tests/repo_conventions.rs.
         run: |
-          tree="$(cargo tree --locked --target all -e normal,build -i garim-core -f '{p} {f}')"
-          printf '%s\n' "$tree"
-          if grep -q 'test-support' <<<"$tree"; then
-            echo "::error::a normal or build dependency enables garim-core's test-support feature"
-            exit 1
-          fi
+          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-vision:test-hooks; do
+            crate="${spec%%:*}"
+            feature="${spec#*:}"
+            tree="$(cargo tree --locked --target all -e normal,build -i "$crate" -f '{p} {f}')"
+            printf '%s\n' "$tree"
+            # `{f}` ends each line with the comma-separated enabled features.
+            if grep -qE "[ ,]${feature}(,|\$)" <<<"$tree"; then
+              echo "::error::a normal or build dependency enables ${crate}'s ${feature} feature"
+              exit 1
+            fi
+          done
 
   test:
     # The name uses matrix.os only: `nextest (<os>)` are required checks.

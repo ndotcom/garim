@@ -494,11 +494,29 @@ fn the_neutral_module_hands_out_no_writable_view() -> Result<(), Box<dyn std::er
     Ok(())
 }
 
-/// Lines of `manifest` that enable garim-core's `test-support` outside a
+/// Test-only features, by the crate that defines them. CI's tree check in
+/// `.github/workflows/ci.yml` loops over the same list.
+const TEST_ONLY_FEATURES: [(&str, &str); 4] = [
+    ("garim-core", "test-support"),
+    ("garim-vcam", "fake"),
+    ("garim-capture", "fake"),
+    ("garim-vision", "test-hooks"),
+];
+
+/// Whether `line` names `feature` as a TOML string, alone (`"fake"`) or
+/// forwarded (`"garim-vcam/fake"`, `"garim-vcam?/fake"`). A crate's own
+/// definition, `fake = []`, names it as a key, so it is not an enablement.
+fn names_feature(line: &str, feature: &str) -> bool {
+    ['"', '\''].iter().any(|quote| {
+        line.contains(&format!("{quote}{feature}{quote}"))
+            || line.contains(&format!("/{feature}{quote}"))
+    })
+}
+
+/// Lines of `manifest` that enable one of [`TEST_ONLY_FEATURES`] outside a
 /// dev-dependency section: in `[features]` or a normal, build or target
-/// dependency table. garim-core's own definition, `test-support = []`, is
-/// not an enablement.
-fn test_support_enablements(manifest: &str) -> Vec<String> {
+/// dependency table.
+fn test_only_feature_enablements(manifest: &str) -> Vec<String> {
     let mut checked = false;
     let mut found = Vec::new();
     for line in manifest.lines() {
@@ -510,8 +528,9 @@ fn test_support_enablements(manifest: &str) -> Vec<String> {
             checked = dependencies || header == "features";
         } else if checked
             && !trimmed.starts_with('#')
-            && trimmed.contains("test-support")
-            && !trimmed.replace(' ', "").starts_with("test-support=[]")
+            && TEST_ONLY_FEATURES
+                .iter()
+                .any(|(_, feature)| names_feature(trimmed, feature))
         {
             found.push(trimmed.to_owned());
         }
@@ -520,15 +539,39 @@ fn test_support_enablements(manifest: &str) -> Vec<String> {
 }
 
 #[test]
-fn test_support_is_not_enabled_by_a_normal_dependency() -> Result<(), Box<dyn std::error::Error>> {
+fn test_only_features_are_not_enabled_by_a_normal_dependency()
+-> Result<(), Box<dyn std::error::Error>> {
     // The scanner must see each way in, and leave dev-dependencies alone.
     let sample = "[dependencies]\ngarim-core = { workspace = true, features = [\"test-support\"] }\n\
                   [target.'cfg(unix)'.build-dependencies.garim-core]\nfeatures = [\"test-support\"]\n\
                   [features]\ntest-support = []\ntesting = [\"garim-core/test-support\"]\n\
                   [dev-dependencies]\ngarim-core = { path = \".\", features = [\"test-support\"] }\n";
-    assert_eq!(test_support_enablements(sample).len(), 3);
+    assert_eq!(test_only_feature_enablements(sample).len(), 3);
+    // Every listed test-only feature, each way in; definitions and
+    // dev-dependencies stay allowed.
+    let sample = "[dependencies]\ngarim-vcam = { workspace = true, features = [\"fake\"] }\n\
+                  garim-vision = { workspace = true, features = ['test-hooks'] }\n\
+                  [build-dependencies.garim-capture]\nfeatures = [\"fake\"]\n\
+                  [features]\nfake = []\ntest-hooks = []\ndefault = [\"fake\"]\n\
+                  testing = [\"garim-vcam/fake\", \"garim-capture?/fake\"]\n\
+                  [dev-dependencies]\ngarim-vcam = { path = \".\", features = [\"fake\"] }\n\
+                  garim-vision = { workspace = true, features = [\"test-hooks\"] }\n";
+    assert_eq!(
+        test_only_feature_enablements(sample),
+        [
+            "garim-vcam = { workspace = true, features = [\"fake\"] }",
+            "garim-vision = { workspace = true, features = ['test-hooks'] }",
+            "features = [\"fake\"]",
+            "default = [\"fake\"]",
+            "testing = [\"garim-vcam/fake\", \"garim-capture?/fake\"]",
+        ]
+    );
+    // A name that merely contains a listed feature is not one.
+    assert!(test_only_feature_enablements("[dependencies]\nfakeit = \"1\"\n").is_empty());
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The root and `crates/*` only: a manifest added outside `crates/` must be
+    // added here, the first expected one being ADR-0014's `fuzz/` (its own workspace).
     let mut manifests = vec![root.join("Cargo.toml")];
     for entry in std::fs::read_dir(root.join("crates"))? {
         let manifest = entry?.path().join("Cargo.toml");
@@ -542,10 +585,10 @@ fn test_support_is_not_enabled_by_a_normal_dependency() -> Result<(), Box<dyn st
             .any(|m| m.ends_with("crates/garim-core/Cargo.toml"))
     );
     for manifest in manifests {
-        let found = test_support_enablements(&std::fs::read_to_string(&manifest)?);
+        let found = test_only_feature_enablements(&std::fs::read_to_string(&manifest)?);
         assert!(
             found.is_empty(),
-            "{} enables test-support: {found:?}",
+            "{} enables a test-only feature: {found:?}",
             manifest.display()
         );
     }

@@ -770,6 +770,25 @@ Added to later tasks by the work so far:
   the privacy review: a transport sends exactly the bytes of the proof,
   and lends the whole region its driver reads.
 
+- **A5.1, the virtual camera's traits** (2026-11-30). `garim-vcam` has
+  `VirtualCamera` and `CameraUsageMonitor`, both sealed, with fakes behind
+  the `fake` feature. A transport composes into a private staging buffer
+  and hands the driver a copy of the proof's bytes, so the second
+  convention above moves to the hand-off: the copy writes every byte of
+  the picture, and bytes of a driver buffer beyond the picture are only
+  ever written by Garim. The doc comments of `OutputLoan::new` and
+  `Published` in `garim-core` still describe composing straight into
+  driver memory; a serial documentation task corrects them. What the
+  types enforce: a proof cannot leave `send_with`, a proof from other
+  memory is refused, and the staging bytes are readable only as a
+  proof's. What stays a convention until the first real transport
+  (A5.2, which must add `the_enqueued_image_buffer_comes_from_the_pool`
+  and `the_enqueued_buffer_lies_outside_the_staging_range`): the
+  hand-off copies exactly the proof's bytes. An unknown reader count is
+  neither zero nor above zero, and the host does not open the physical
+  camera on it. The convention test and CI's tree check now cover four
+  test-only features (`garim-core` `test-support`, `garim-vcam` `fake`,
+  `garim-capture` `fake`, `garim-vision` `test-hooks`).
 - **A4, task T1a: the state table as a pure function** (2026-11-30).
   `garim-app` has a library with `view_model`: `state_row` and
   `state_view` turn the pipeline's status into the row of ui-spec 4
