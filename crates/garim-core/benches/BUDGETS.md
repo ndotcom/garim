@@ -36,6 +36,9 @@ a quiet machine, or repeat the run before calling a slowdown.
   4 efficiency), 16 GB, macOS 26.6.2 (build 25G83), on AC power.
 - Measured on 2026-11-30 at commit `b640cb6`; the `garim-core` rows with the
   benchmark this file was added with.
+- The `cover/*` rows (`garim-render`): measured on 2026-12-01 on base
+  commit `3ae1197` with track A3.1's uncommitted changes, under the load
+  given per row.
 - Under load: the machine was in use, with other builds, a backup and a
   remote-desktop session running. The load averages (1, 5 and 15 minutes)
   from `uptime` just before and just after each run are given per row. A
@@ -68,6 +71,15 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `policy_update/faces_32` | Same, 32 faces | not set | 1.36 µs | same run | not measured |
 | `policy_update/full_table` | 64 records full, a newcomer refused every frame | not set | 4.38 µs | same run | not measured |
 | `compose/720p_fake_cover` | `compose` with a `Covered` plan made by the policy and `FakeCover::marker`, 1280x720 BGRA | not set | 4.63 ms | same run | not measured |
+| `cover/720p_whole_face_1_face` | `FrameCover::cover` through `run_cover`, pattern 1280x720, `Covered`, one 300x360 fill | not set | 0.286 ms | 9.12 4.98 4.47 / 5.76 4.80 4.44 | not measured |
+| `cover/720p_whole_face_8_faces` | Same, eight 150x180 fills | not set | 0.288 ms | same run | not measured |
+| `cover/720p_mosaic_1_face` | Same, one 300x360 mosaic at 보통 | not set | 0.379 ms | same run | not measured |
+| `cover/720p_mosaic_8_faces` | Same, eight 150x180 mosaics | not set | 0.510 ms | same run | not measured |
+| `cover/720p_mosaic_64_overlapping` | Same, 64 overlapping 600x600 mosaics | not set | 12.5 ms | same run | not measured |
+| `cover/720p_strong_blur` | `FaceNotFound(StrongBlur)` | not set | 3.55 ms | same run | not measured |
+| `cover/720p_pass_through` | `NoPerson`, the camera picture copied | not set | 0.270 ms | same run | not measured |
+| `cover/720p_mosaic_64_full_frame` | Worst case: `Holding`, 잘게, 64 regions of the whole frame less a 1 px border (none touches a corner) | not set | 29.0 ms | 2.93 3.87 4.38 / 3.84 4.01 4.42 | not measured |
+| `cover/1080p_mosaic_64_full_frame` | Same at 1920x1080 | not set | 64.6 ms | same run | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
@@ -88,6 +100,13 @@ is made.
 cover, which writes every byte one at a time; it is the frame of reference
 for `compose`'s own cost, not an estimate of a real cover's.
 
+`cover/*_mosaic_64_full_frame` are the mosaic's worst case
+(<https://github.com/ndotcom/garim/issues/51>): the cost is the sum of the
+mosaicked regions' areas, so 64 full-frame regions cost about 64 frames'
+worth. The red team measured 28.9 ms and 67.6 ms for these in a release
+build: the 1080p case is about twice the 33.3 ms frame period, and the
+720p case nearly fills it.
+
 Earlier figures from the same machine under load (`docs/roadmap.md`,
 section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 0.33 to 0.62 ms at `c81ee28`; pre-processing 0.85 ms (720p) and 1.8 ms
@@ -101,6 +120,7 @@ section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 | `capture/*` | `cargo bench -p garim-capture --bench publish` |
 | `preprocess/*`, `decode_nms/*`, `track_update/*`, `detect_720p` | `GARIM_ONNXRUNTIME_TEST_LIBRARY=<path to libonnxruntime> ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1 cargo bench -p garim-vision --bench vision` (`python3 scripts/fetch_onnxruntime.py` fetches the library) |
 | `policy_update/*`, `compose/*` | `cargo bench -p garim-core --bench policy` |
+| `cover/*` | `cargo bench -p garim-render --bench cover` |
 
 Then read every median, in nanoseconds:
 

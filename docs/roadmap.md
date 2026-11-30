@@ -1061,3 +1061,46 @@ Added to later tasks by the work so far:
   and where a `Cover` may leave camera pixels. Waiting for the
   maintainer: `PolicyConfig::max_plan_age` (500 ms) is still provisional
   (issue #10); no track has chosen it.
+- **A3.1, the covers that need no artwork** (2026-12-01). `garim-render`
+  has `FrameCover`, the first real `Cover`, with `RenderSettings` (style,
+  cover colour as BGR from the caller, mosaic size). Under `Covered` and
+  `Holding`: the camera picture with every region filled (얼굴 전체) or
+  mosaicked (모자이크). Under the face-lost settings: a strong blur of
+  the whole frame, a solid whole-frame cover, or the camera picture.
+  CPU, integer arithmetic, own code, no run-time dependency, no
+  allocation per frame. Decided in the design, with precedent, and
+  provisional (issue #49, for the maintainer to confirm):
+  - Mosaic: blocks across the region's longer side, 잘게 12, 보통 8
+    (the inference of `cover_artwork_and_2d_mask.md` Q3), 크게 5 (no
+    exact precedent; below the 6x7 blocks per face McPherson et al.
+    2016 still identified). Area-averaged, grid anchored to the frame.
+    Filled instead of mosaicked: a region whose block would be under
+    2 px, a strip under 2 px thin, and a region touching two
+    perpendicular frame edges (clipped on both axes its size no longer
+    tells the face's scale; no precedent, falls back to the stronger
+    cover).
+  - Strong blur: the frame reduced to about 80 px on its long side,
+    four box blurs of radius 2, bilinear back up: a standard deviation
+    of about 3.5 % of the long side at every size, matched to Signal's
+    whole-image blur. Borders clamp, as Signal's blur (RenderScript),
+    Pillow and `obs-composite-blur` do; OpenCV and Chromium's backdrop
+    blur mirror; Skia and the W3C default treat the outside as
+    transparent, which would darken an opaque frame's borders. Limit:
+    across a frame edge the effective strength is about 0.6 of the
+    interior's (any border rule folds the kernel there).
+  Neither is called safe anywhere: a network trained on mosaics
+  identifies faces through all three sizes. Interim, not to ship (issue
+  #50): 마스크 and 이모지 draw the plain fill and a whole-frame image
+  draws the solid colour until A3.2. Measured on an M1 at 720p
+  (medians): pass-through, fills and mosaics of one to eight faces 0.27
+  to 0.51 ms; strong blur 3.55 ms. Finding (issue #51): the mosaic costs
+  the sum of its regions' areas, and 64 near-full-frame regions took
+  29 ms at 720p and 65 ms at 1080p, at or past a frame period; late
+  frames, not exposure; phase 2's design decides (a cap on the area,
+  merging regions, or the pipeline's time limit). Twenty-nine wrong
+  implementations are each caught by a test. Waiting for the maintainer
+  before A3.2: the PNG decoder (with A4's design, ADR-0007), who draws
+  the mask artwork, the six emoji, and phase 1's minimum set of styles.
+  For phase 2: `CoverRegion` carries the clipped rect only, so a face
+  clipped at one edge gets blocks up to its aspect ratio finer; the
+  caller rebuilds `FrameCover` on every new capture generation.

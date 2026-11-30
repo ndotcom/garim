@@ -1,2 +1,4 @@
 # Model weights are binary: never diffed, never line-ending converted.
 *.onnx binary
+# Golden images are exact bytes; a plain-colour one would pass git's text heuristic.
+*.pam binary

@@ -15,4 +15,13 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# `test-support` for `run_cover`, `fake_plan` and the byte check; only a
+# dev-dependency may enable it (ADR-0007).
+garim-core = { workspace = true, features = ["test-support"] }
 insta.workspace = true
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "cover"
+harness = false
