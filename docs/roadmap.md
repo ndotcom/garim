@@ -1140,8 +1140,10 @@ Added to later tasks by the work so far:
   camera unplugged, a capture timeout, a device switch, a frame of
   another size, inference errors, a hung detector, a late pair, a pair
   from before a sleep, panics in inference and in the cover, stages and
-  a camera that cannot be built, a failed send, and stop. Forty-two
-  wrong implementations are each caught by a test; the loop allocates
+  a camera that cannot be built, a failed send, and stop. Twenty-five
+  wrong implementations tried by the implementer are each caught by a
+  test, and so were the red team's, except one in the plan hand-off that
+  a unit test of the mailbox now catches; the loop allocates
   nothing per frame. `garim-vcam`'s fake gained an observer for these
   tests (task 1). Not done here, for P2.2 and partly with the
   maintainer: `main` with the two ONNX Runtime switches and ADR-0007's
