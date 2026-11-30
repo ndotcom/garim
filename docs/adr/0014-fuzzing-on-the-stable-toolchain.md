@@ -39,36 +39,45 @@ Chosen option: A.
 
 - **Layout.** A `fuzz/` directory with its own `Cargo.toml`, `[workspace]`
   table and `Cargo.lock`, excluded from the product workspace, one target
-  per parser, a seed corpus in the repository. The targets call the
-  parsers through the crates' public API; no `cfg(fuzzing)` in product
-  code unless a target cannot be written otherwise.
+  per parser. The seed corpus holds made-up headers and manifests only,
+  never a frame or a pixel payload (invariant 4), and is listed in
+  `tests/fixtures/SOURCES.md`.
 - **Toolchain.** The repository's stable toolchain, with
   `cargo fuzz run --sanitizer none`. Every flag `cargo-fuzz` then passes
-  is a stable `-C` or `--cfg` option (`rust-fuzz/cargo-fuzz@bf2fc66`
-  `src/project.rs` L177-297); it was run on stable 1.100.1 on macOS arm64
-  and found a planted crash. No rule changes: the roadmap's note that
-  this ADR would bring nightly into `CLAUDE.md` and `rust.md` is dropped.
-- **Where and how long.** One CI job on the Linux x64 runner, every pull
-  request, each target for 30 s (`-max_total_time=30`), failing on a
-  crash; the crashing input is uploaded as an artifact and then added to
-  the corpus with its fix. rustls runs 10 s per target. Windows is left
-  out: the `cargo-fuzz` README says it does not work there. The parsers
-  are portable Rust, so one system finds their bugs.
-- **What this does not find.** Memory errors that do not crash. Garim's
-  parsers are safe Rust (`unsafe` is allowed only in FFI and driver
-  glue), so a panic, an overflow in a debug build, a hang and memory
-  exhaustion are what a fuzzer can find there, and all are found without
-  a sanitizer. If a parser ever needs `unsafe`, option B is taken up by
-  amending this ADR.
-- **Dependencies.** `libfuzzer-sys` and `arbitrary`, in `fuzz/` only.
-  `libfuzzer-sys` is `(MIT OR Apache-2.0) AND NCSA`; NCSA is not on the
-  product's allow list. `fuzz/` gets its own `deny.toml` that adds NCSA
-  and is checked by `cargo deny --manifest-path fuzz/Cargo.toml`; the
-  product's `deny.toml` is not changed. Nothing in `fuzz/` is shipped.
+  is a stable `-C` or `--cfg` option, debug assertions included
+  (`rust-fuzz/cargo-fuzz@bf2fc66` `src/project.rs` L177-297). It was run
+  that way on stable 1.100.1 on macOS arm64, built from that commit, and
+  found a planted crash; Linux x64 with a released version is first shown
+  by the Confirmation below. No rule changes: the roadmap's line "Still
+  to come: nightly features for the fuzz crate only" is removed with this
+  ADR's approval.
+- **Where and how long.** One CI job on the Linux x64 runner on every pull
+  request, each target for 10 s (`-max_total_time=10`, as rustls does),
+  with `-timeout=5` and a memory limit so a hanging input fails the job
+  instead of holding it (libFuzzer's default is 1200 s). A crash fails the
+  job; its input is uploaded and joins the corpus with the fix. Windows
+  is left out: the `cargo-fuzz` README says it does not work there and
+  the rust-fuzz book says it does (cargo-fuzz issue 450).
+- **`unsafe`.** Without a sanitizer a fuzzer finds panics, overflow,
+  hangs and memory exhaustion, not memory errors that do not crash. So
+  the codecs fuzzed under this ADR (the transports' frame headers, the
+  update manifest, `MANIFEST.toml`) are written without `unsafe`; the
+  `unsafe` that `rust.md` allows in `garim-vcam` stays in the glue that
+  maps memory, outside the decoding. A parser that cannot be written so
+  brings option B back by amending this ADR.
+- **First target.** The macOS transport's codec from A5; the job is added
+  with it, not before.
+- **Dependencies, and what the maintainer is asked.** `libfuzzer-sys`
+  and `arbitrary`, in `fuzz/` only, never shipped. `libfuzzer-sys` is
+  `(MIT OR Apache-2.0) AND NCSA`, and NCSA is not on the allow list.
+  Accepting this ADR approves one change to `deny.toml`: an exception
+  that allows NCSA for `libfuzzer-sys` alone (`[[licenses.exceptions]]`),
+  and `cargo deny` then also checks `fuzz/Cargo.toml`. No second deny
+  file. `cargo-fuzz` (MIT OR Apache-2.0) is a tool installed in CI at a
+  pinned version, as the other tools in `ci.yml` are.
 - **Risk.** Stable use is not documented upstream (cargo-fuzz PR 440 is
-  open). If a release of `cargo-fuzz` stops working on stable, the job
-  fails, and the choice between pinning its version and option B comes
-  back to the maintainer.
+  open). If a release stops working on stable the job fails, and the
+  choice between pinning and option B comes back to the maintainer.
 
 ### Consequences
 
@@ -76,14 +85,15 @@ Chosen option: A.
   job and no second toolchain.
 - Bad, because there is no AddressSanitizer, fuzzing runs on one system,
   and it rests on behaviour upstream does not promise.
-- License consequence: NCSA (a permissive licence, FSF-listed as
-  GPL-compatible) is allowed for the fuzz crate only; nothing is bundled.
+- License consequence: NCSA is allowed for one fuzz-only crate. The FSF
+  lists it as "a lax, permissive non-copyleft free software license,
+  compatible with the GNU GPL" (gnu.org/licenses/license-list.html#NCSA).
 
 ### Confirmation
 
-A5's first change adds `fuzz/` with one target and a planted bug the job
-must find (then removed); the CI job; `cargo deny` over `fuzz/`.
-`cargo-fuzz` is installed in CI at a pinned version.
+A5's change that adds the first codec also adds `fuzz/` with its target, a
+planted bug the job must find on Linux x64 (then removed), the CI job and
+`cargo deny` over `fuzz/`.
 
 ## Pros and Cons of the Options
 
@@ -93,9 +103,8 @@ must find (then removed); the CI job; `cargo deny` over `fuzz/`.
   discourages" `RUSTC_BOOTSTRAP`.
 - **D.** image-png runs 120 s of OSS-Fuzz per pull request. Bad: Docker
   on Linux only, most CI minutes, a toolchain Garim does not choose.
-- **E.** Good: corpus replay as ordinary tests on every runner. Bad: its
-  guided runs use libFuzzer too, so it adds a dependency without removing
-  the question.
+- **E.** Good: corpus replay as ordinary tests on every runner. Bad: one
+  more dependency and a second way to run the same engine.
 - **F.** Bad: not coverage-guided; `engineering.md` asks for fuzz targets.
 
 ## More Information
