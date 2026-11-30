@@ -863,3 +863,31 @@ Added to later tasks by the work so far:
       macOS transport (ADR-0011).
   13. A new face that finds no free record gets the neutral frame; no
       record is dropped (ADR-0004).
+- **A6, task 1: the capture trait, the pool and conversion** (2026-11-30).
+  `garim-capture` has the `Capture` trait, a pool of `consumers + 2` BGRA
+  slots written only while nobody else holds them, a one-slot newest-wins
+  mailbox per consumer, and the one conversion of NV12, UYVY, YUY2 and
+  BGRA pictures into the working format, cropped to fill and centred
+  (`yuv` 0.8.21, ADR-0016, required as an ordinary version, not an exact
+  pin). Every error and timeout ends in a `StageError` and the neutral
+  frame; a `Debug` of a picture prints lengths, never pixels. Found in
+  review and fixed: `yuv` skips a row pair that is short of a whole
+  chunk without an error, so a cropped or minimally long NV12 picture
+  left its last two rows unwritten and an earlier frame's pixels went out
+  under the new stamp; every output row is now tested for every layout.
+  An allocation test with a counting allocator local to that test file
+  shows no allocation per frame after open. Medians on an Apple M1 under
+  load, 1280x720: NV12 about 0.25 ms, UYVY and YUY2 0.33 to 0.62 ms, far
+  under the 11.1 ms budget; `BUDGETS.md` takes its rows with A1c. Left
+  for task 2: the macOS backend, the removal of nokhwa and of the
+  `expect(dead_code)` marks on the publisher, `NoBackend` only where no
+  backend exists.
+- **Lane B2's spike, part 1, the rows added later** (2026-11-30, after the
+  maintainer allowed installing Chrome and Firefox in the guest). Firefox
+  160 (ARM64, headless) lists "Garim Camera", opens it at 1280x720 and 30
+  frames per second and reads the moving picture; opened, read and closed
+  twenty times: twenty passes, no process left, no crash file. Chrome
+  x64 is not installed: `winget` reported success twice (the enterprise
+  MSI) and left only the updater, cause not found; an x64 consumer
+  reading the Arm64X DLL is covered by the x64 test program. Zoom still
+  waits for someone logged on at the guest's desktop.
