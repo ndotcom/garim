@@ -12,7 +12,7 @@ use std::num::NonZeroU8;
 use std::time::Duration;
 
 use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
-use garim_capture::{Capture, CaptureRequest, FrameReceiver, NoBackend, PooledFrame, output_for};
+use garim_capture::{FrameReceiver, PooledFrame, output_for};
 use garim_core::test_support::{FakeCover, fake_plan};
 use garim_core::{
     CaptureErrorKind, CaptureTime, CoverPlan, CoverRegion, Fallback, FrameBuffer, FrameSize,
@@ -121,12 +121,13 @@ fn capture_sends_neutral_frame_when_camera_errors_or_times_out() {
         camera.fail(StageError::capture(kind));
         assert_neutral(&receiver.next_frame(Duration::ZERO), &stale_plan());
     }
-    let request = CaptureRequest {
-        output_size: output_size(),
-        fps: std::num::NonZeroU32::MIN,
-        consumers: NonZeroU8::MIN,
+    // What a system without a backend returns.
+    let no_backend = StageError {
+        stage: garim_core::Stage::Capture(Other),
+        recovery: Recovery::Fatal,
     };
-    let fatal = NoBackend.open(&FakeCapture::device(), request).map(|_| ());
+    let capture = FakeCapture::failing_open(no_backend);
+    let fatal = open_fake(&capture, output_size(), NonZeroU8::MIN).map(|_| ());
     let fatal = fatal.unwrap_err();
     assert_eq!(fatal.recovery, Recovery::Fatal);
     assert_neutral(&Err(fatal), &stale_plan());

@@ -8,7 +8,7 @@ use std::convert::Infallible;
 
 use garim_core::{CaptureErrorKind, Recovery, Stage, StageError};
 
-use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId};
+use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
 use crate::handoff::FrameReceiver;
 
 /// What every [`NoBackend`] call returns: a capture failure nothing but a
@@ -42,6 +42,20 @@ impl Capture for NoBackend {
         _: CaptureRequest,
     ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
         Err(NO_BACKEND)
+    }
+}
+
+/// What a camera has seen: always `None`, since no camera is ever made.
+pub fn camera_diagnostics(camera: &Infallible) -> Option<Diagnostics> {
+    match *camera {}
+}
+
+/// Sleeps in slices of 250 ms until `done` returns `true` between two
+/// slices: this system's backend needs no run loop on the main thread.
+/// Never fails.
+pub fn serve_main_thread_until(mut done: impl FnMut() -> bool) {
+    while !done() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }
 

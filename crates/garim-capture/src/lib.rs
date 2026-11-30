@@ -15,18 +15,50 @@
 //! The fake backend is behind the test-only feature `fake`; the crate's own
 //! integration tests enable it through a dev-dependency on itself.
 
+#![deny(unsafe_code)]
+
 mod capture;
 mod convert;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod handoff;
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "FFI glue to AVFoundation and CoreVideo, ADR-0013"
+)]
+mod macos;
+#[cfg(not(target_os = "macos"))]
 mod no_backend;
 
-pub use capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange};
+pub use capture::{
+    ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
+};
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
-pub use no_backend::NoBackend;
+// Each system exports the same names: `SystemCapture`, `camera_diagnostics`
+// and `serve_main_thread_until`, so no caller needs `cfg(target_os)`.
+#[cfg(target_os = "macos")]
+pub use macos::{
+    AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
+    serve_main_thread_until,
+};
+#[cfg(not(target_os = "macos"))]
+pub use no_backend::{
+    NoBackend, NoBackend as SystemCapture, camera_diagnostics, serve_main_thread_until,
+};
 
-// Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
-use nokhwa as _;
+// Linked now so every CI system builds the dependency tree ADR-0007 approved; the line goes when the crate first uses the dependency.
 use thiserror as _;
+
+#[cfg(test)]
+mod tests {
+    /// The backends catch panics in callbacks from the system and
+    /// `objc2::exception::catch` turns exceptions into errors; under
+    /// `panic = "abort"` both would end the process instead.
+    #[test]
+    fn workspace_does_not_abort_on_panic() {
+        let manifest = include_str!("../../../Cargo.toml").replace(' ', "");
+        assert!(!manifest.contains("panic=\"abort\""));
+    }
+}

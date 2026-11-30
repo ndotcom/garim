@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The backend against the real frameworks, with no camera: pixel buffers
+//! and sample buffers built over test-owned memory, sessions with no
+//! device, and notifications posted by the test. No test opens a device or
+//! asks for permission.
+
+use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
+use std::cell::Cell;
+use std::ffi::c_void;
+use std::num::{NonZeroU8, NonZeroU32};
+use std::ops::Range;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use garim_core::test_support::{FakeCover, fake_plan, fixed_generation};
+use garim_core::{
+    CaptureErrorKind, CaptureTime, CoverPlan, CoverRegion, FrameBuffer, FrameSize, OutputLoan,
+    PixelFormat, PixelRect, PolicyConfig, PolicyOutput, StageError, TrackId,
+};
+use objc2::msg_send;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject};
+use objc2_av_foundation::{
+    AVCaptureConnection, AVCaptureDeviceWasDisconnectedNotification, AVCaptureOutput,
+    AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification,
+    AVCaptureSessionWasInterruptedNotification, AVCaptureVideoDataOutput, AVFoundationErrorDomain,
+};
+use objc2_core_foundation::CFRetained;
+use objc2_core_media::{
+    CMSampleBuffer, CMSampleTimingInfo, CMVideoFormatDescription,
+    CMVideoFormatDescriptionCreateForImageBuffer, kCMTimeInvalid,
+};
+use objc2_core_video::{
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreateWithBytes,
+    CVPixelBufferCreateWithPlanarBytes, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
+    kCVImageBufferYCbCrMatrixKey, kCVReturnSuccess,
+};
+use objc2_foundation::{NSDictionary, NSError, NSNotificationCenter, NSNotificationName, NSString};
+
+use super::AvFoundation;
+use super::choose::kind_for_code;
+use super::delegate::{
+    LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
+};
+use super::session::{OpenGuard, SessionParts, observe, set_delegate, timeout_hook};
+use crate::capture::{Capture, CaptureRequest, DeviceId};
+use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
+use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
+use crate::handoff::{FrameReceiver, PooledFrame, hand_off, output_for};
+
+// --- the counting allocator: `rust.md`'s `unsafe` rule allows test code a
+// counting `GlobalAlloc` (approved by the maintainer on 2026-11-30) ------
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // `const` initialisation with no destructor: reading it never allocates.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Counting;
+
+fn count() {
+    if ARMED.with(Cell::get) {
+        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged, so `System`'s contract is this allocator's; the counting
+// touches only an atomic and a const thread-local, neither of which
+// allocates or frees.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: AllocLayout) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
+        count();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: AllocLayout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Allocations made by `work` on this thread.
+fn allocations_in(work: impl FnOnce()) -> usize {
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    ARMED.with(|armed| armed.set(true));
+    work();
+    ARMED.with(|armed| armed.set(false));
+    ALLOCATIONS.load(Ordering::Relaxed) - before
+}
+
+// --- helpers ---------------------------------------------------------------
+
+/// Tests that take the process-wide one-camera flag run one at a time
+/// under `cargo test`, which runs tests on threads of one process.
+static OPEN_FLAG: Mutex<()> = Mutex::new(());
+
+fn open_flag() -> MutexGuard<'static, ()> {
+    OPEN_FLAG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+const NO_SUCH_DEVICE: &str = "garim-test-no-such-device";
+
+fn size(width: u32, height: u32) -> FrameSize {
+    FrameSize::new(width, height).unwrap()
+}
+
+fn at(millis: u64) -> CaptureTime {
+    CaptureTime::from_duration(Duration::from_millis(millis))
+}
+
+fn other() -> StageError {
+    StageError::capture(CaptureErrorKind::Other)
+}
+
+fn request(output: FrameSize) -> CaptureRequest {
+    CaptureRequest {
+        output_size: output,
+        fps: NonZeroU32::new(30).unwrap(),
+        consumers: NonZeroU8::MIN,
+    }
+}
+
+/// A `Shared` with `consumers` receivers of `output`-sized frames.
+fn new_shared(output: FrameSize, consumers: u8) -> (Arc<Shared>, Vec<FrameReceiver>) {
+    let (publisher, receivers) =
+        hand_off(output, NonZeroU8::new(consumers).unwrap(), None).unwrap();
+    let shared = Shared::new(publisher, Arc::new(AtomicBool::new(false)));
+    (Arc::new(shared), receivers)
+}
+
+/// A pixel buffer over test-owned memory, with no release callback. The
+/// buffer is declared first, so it is released before its memory.
+struct TestBuffer {
+    buffer: CFRetained<CVPixelBuffer>,
+    backing: Vec<u8>,
+}
+
+impl TestBuffer {
+    fn memory(&self) -> Range<usize> {
+        let start = self.backing.as_ptr().addr();
+        start..start + self.backing.len()
+    }
+}
+
+/// Every plane of `picture`, each with its last row's padding filled in.
+fn planes_of(picture: &SourcePicture<'_>) -> Vec<(Vec<u8>, usize)> {
+    let full = |plane: Plane<'_>, rows: u32| {
+        let mut bytes = plane.bytes.to_vec();
+        bytes.resize(plane.stride * rows as usize, 0xA5);
+        (bytes, plane.stride)
+    };
+    let height = picture.size.height();
+    match picture.planes {
+        SourcePlanes::Nv12 { y, uv } => vec![full(y, height), full(uv, height / 2)],
+        SourcePlanes::Uyvy(plane) | SourcePlanes::Yuy2(plane) | SourcePlanes::Bgra(plane) => {
+            vec![full(plane, height)]
+        }
+    }
+}
+
+fn adopt(status: i32, out: *mut CVPixelBuffer) -> CFRetained<CVPixelBuffer> {
+    assert_eq!(
+        status, kCVReturnSuccess,
+        "CoreVideo refused the test buffer"
+    );
+    // SAFETY: on success the create function returned a +1 buffer.
+    unsafe { CFRetained::from_raw(NonNull::new(out).unwrap()) }
+}
+
+/// A packed pixel buffer of `code` over a copy of `picture`'s plane.
+fn packed_buffer(picture: &SourcePicture<'_>, code: [u8; 4]) -> TestBuffer {
+    let (mut backing, stride) = planes_of(picture).remove(0);
+    let mut out = ptr::null_mut();
+    // SAFETY: `backing` holds `stride * height` bytes and outlives the
+    // buffer (see `TestBuffer`); no release callback is given.
+    let status = unsafe {
+        CVPixelBufferCreateWithBytes(
+            None,
+            picture.size.width() as usize,
+            picture.size.height() as usize,
+            u32::from_be_bytes(code),
+            NonNull::new(backing.as_mut_ptr().cast::<c_void>()).unwrap(),
+            stride,
+            None,
+            ptr::null_mut(),
+            None,
+            NonNull::from(&mut out),
+        )
+    };
+    let buffer = adopt(status, out);
+    TestBuffer { buffer, backing }
+}
+
+/// A two-plane pixel buffer of `code` over one copy of `picture`'s planes,
+/// plane 1 right after plane 0, with `data_size` (the whole copy when
+/// `None`) and no `dataPtr`.
+fn planar_buffer(
+    picture: &SourcePicture<'_>,
+    code: [u8; 4],
+    data_size: Option<usize>,
+) -> TestBuffer {
+    let planes = planes_of(picture);
+    let (width, height) = (
+        picture.size.width() as usize,
+        picture.size.height() as usize,
+    );
+    let mut backing = [planes[0].0.as_slice(), planes[1].0.as_slice()].concat();
+    let base = backing.as_mut_ptr();
+    let mut bases = [
+        base.cast::<c_void>(),
+        base.wrapping_add(planes[0].0.len()).cast(),
+    ];
+    let mut widths = [width, width / 2];
+    let mut heights = [height, height / 2];
+    let mut strides = [planes[0].1, planes[1].1];
+    let mut out = ptr::null_mut();
+    // SAFETY: every array has two entries; both planes lie in `backing`,
+    // which outlives the buffer (see `TestBuffer`); no release callback.
+    let status = unsafe {
+        CVPixelBufferCreateWithPlanarBytes(
+            None,
+            width,
+            height,
+            u32::from_be_bytes(code),
+            ptr::null_mut(),
+            data_size.unwrap_or(backing.len()),
+            2,
+            NonNull::from(&mut bases).cast(),
+            NonNull::from(&mut widths).cast(),
+            NonNull::from(&mut heights).cast(),
+            NonNull::from(&mut strides).cast(),
+            None,
+            ptr::null_mut(),
+            None,
+            NonNull::from(&mut out),
+        )
+    };
+    let buffer = adopt(status, out);
+    TestBuffer { buffer, backing }
+}
+
+/// A bar picture of `layout` at `source`, padded by 24 bytes a row.
+fn bars(layout: Layout, source: FrameSize, range: ColourRange) -> FakePicture {
+    let mut picture = FakePicture::from_fn(layout, source, |plane, row, column| {
+        (column * 7 + row * 13 + plane * 29) as u8
+    })
+    .padded(24);
+    picture.range = range;
+    picture
+}
+
+/// The five codes the backend reads, each with its layout and range.
+const CODES: [([u8; 4], Layout, ColourRange); 5] = [
+    (*b"420v", Layout::Nv12, ColourRange::Limited),
+    (*b"420f", Layout::Nv12, ColourRange::Full),
+    (*b"2vuy", Layout::Uyvy, ColourRange::Limited),
+    (*b"yuvs", Layout::Yuy2, ColourRange::Limited),
+    (*b"BGRA", Layout::Bgra, ColourRange::Full),
+];
+
+fn buffer_for(picture: &SourcePicture<'_>, code: [u8; 4], layout: Layout) -> TestBuffer {
+    match layout {
+        Layout::Nv12 => planar_buffer(picture, code, None),
+        _ => packed_buffer(picture, code),
+    }
+}
+
+fn rows_of(frame: &PooledFrame) -> Vec<Vec<u8>> {
+    let view = frame.frame();
+    (0..view.size().height())
+        .map(|y| view.row(y).unwrap().to_vec())
+        .collect()
+}
+
+/// Every receiver's next item.
+fn take_all(receivers: &mut [FrameReceiver]) -> Vec<Result<PooledFrame, StageError>> {
+    receivers
+        .iter_mut()
+        .map(|receiver| receiver.next_frame(Duration::ZERO))
+        .collect()
+}
+
+// --- open, the hook -------------------------------------------------------
+
+#[test]
+fn opening_an_unknown_device_is_not_found() {
+    let _flag = open_flag();
+    let not_found = StageError::capture(CaptureErrorKind::NotFound);
+    let id = DeviceId(String::from(NO_SUCH_DEVICE));
+    assert_eq!(AvFoundation.formats(&id), Err(not_found));
+    let opened = AvFoundation.open(&id, request(size(64, 32)));
+    assert_eq!(opened.err(), Some(not_found));
+    // The flag was released on the way out: a second try is not `Busy`.
+    let opened = AvFoundation.open(&id, request(size(64, 32)));
+    assert_eq!(opened.err(), Some(not_found));
+}
+
+#[test]
+fn second_open_while_one_is_open_is_busy() {
+    let _flag = open_flag();
+    let id = DeviceId(String::from(NO_SUCH_DEVICE));
+    let held = OpenGuard::acquire().unwrap();
+    let opened = AvFoundation.open(&id, request(size(64, 32)));
+    assert_eq!(
+        opened.err(),
+        Some(StageError::capture(CaptureErrorKind::Busy))
+    );
+    drop(held);
+    let opened = AvFoundation.open(&id, request(size(64, 32)));
+    assert_eq!(
+        opened.err(),
+        Some(StageError::capture(CaptureErrorKind::NotFound))
+    );
+}
+
+#[test]
+fn timeout_hook_reports_not_found_for_a_missing_device() {
+    let not_found = Some(StageError::capture(CaptureErrorKind::NotFound));
+    let flag = Arc::new(AtomicBool::new(false));
+    let hook = timeout_hook(String::from(NO_SUCH_DEVICE), 0, Arc::clone(&flag));
+    assert_eq!(hook(), not_found);
+    // The finding sticks, so a timeout within the query limit says so too.
+    assert!(flag.load(Ordering::Relaxed));
+    assert_eq!(hook(), not_found);
+
+    let flag = Arc::new(AtomicBool::new(true));
+    let hook = timeout_hook(String::from(NO_SUCH_DEVICE), 0, flag);
+    assert_eq!(hook(), not_found);
+}
+
+// --- the frame path ---------------------------------------------------------
+
+#[test]
+fn each_pixel_format_reads_padded_rows_like_task_1() {
+    let output = size(64, 32);
+    for (code, layout, range) in CODES {
+        let picture = bars(layout, size(64, 36), range);
+        let test = buffer_for(&picture.picture(), code, layout);
+        let (shared, mut receivers) = new_shared(output, 1);
+        on_pixel_buffer(&shared, &test.buffer, at(1));
+        let ours = receivers[0].next_frame(Duration::ZERO).unwrap();
+
+        let capture = FakeCapture::new();
+        let (mut camera, mut oracle) = open_fake(&capture, output, NonZeroU8::MIN).unwrap();
+        camera.deliver(&picture.picture(), at(1));
+        let expected = oracle[0].next_frame(Duration::ZERO).unwrap();
+        assert_eq!(rows_of(&ours), rows_of(&expected), "{code:?}");
+    }
+}
+
+#[test]
+fn plane_slices_never_exceed_the_pixel_buffer() {
+    for (code, layout, range) in CODES {
+        let picture = bars(layout, size(64, 36), range);
+        let test = buffer_for(&picture.picture(), code, layout);
+        let memory = test.memory();
+        let locked = LockedPixelBuffer::read_only(&test.buffer).unwrap();
+        let planes = if layout == Layout::Nv12 { 2 } else { 1 };
+        for index in 0..planes {
+            let plane = locked.plane(index).unwrap();
+            let start = plane.bytes.as_ptr().addr();
+            assert!(memory.contains(&start), "{code:?} plane {index}");
+            assert!(
+                start + plane.bytes.len() <= memory.end,
+                "{code:?} plane {index}"
+            );
+        }
+        assert_eq!(locked.plane(planes).err(), Some(other()));
+    }
+}
+
+#[test]
+fn planar_buffer_smaller_than_stride_times_rows_is_other() {
+    let picture = bars(Layout::Nv12, size(64, 32), ColourRange::Limited);
+    let planes = planes_of(&picture.picture());
+    // The data ends inside plane 1's last row.
+    let short = planes[0].0.len() + planes[1].0.len() - planes[1].1 + 8;
+    let test = planar_buffer(&picture.picture(), *b"420v", Some(short));
+    {
+        let locked = LockedPixelBuffer::read_only(&test.buffer).unwrap();
+        assert!(locked.plane(0).is_ok());
+        assert_eq!(locked.plane(1).err(), Some(other()));
+    }
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    on_pixel_buffer(&shared, &test.buffer, at(1));
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(other()));
+    }
+    assert_eq!(shared.out_of_bounds.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn zero_data_size_is_other() {
+    let picture = bars(Layout::Nv12, size(64, 32), ColourRange::Limited);
+    let test = planar_buffer(&picture.picture(), *b"420v", Some(0));
+    let locked = LockedPixelBuffer::read_only(&test.buffer).unwrap();
+    assert_eq!(locked.plane(0).err(), Some(other()));
+    assert_eq!(locked.plane(1).err(), Some(other()));
+}
+
+#[test]
+fn matrix_attachment_maps_601_709_else_none() {
+    let picture = bars(Layout::Nv12, size(64, 32), ColourRange::Limited);
+    let test = planar_buffer(&picture.picture(), *b"420v", None);
+    assert_eq!(matrix_of(&test.buffer), None);
+    // SAFETY: CoreVideo's constant strings.
+    let (key, cases) = unsafe {
+        (
+            kCVImageBufferYCbCrMatrixKey,
+            [
+                (kCVImageBufferYCbCrMatrix_ITU_R_709_2, Some(Matrix::Bt709)),
+                (kCVImageBufferYCbCrMatrix_ITU_R_601_4, Some(Matrix::Bt601)),
+                (kCVImageBufferYCbCrMatrix_SMPTE_240M_1995, None),
+            ],
+        )
+    };
+    for (value, expected) in cases {
+        // SAFETY: a live buffer, a CoreVideo key and a CFString value.
+        unsafe {
+            test.buffer
+                .set_attachment(key, value, CVAttachmentMode::ShouldPropagate)
+        };
+        assert_eq!(matrix_of(&test.buffer), expected);
+    }
+}
+
+/// A ready sample buffer around `buffer`, with no timing.
+fn sample_of(buffer: &CVPixelBuffer) -> CFRetained<CMSampleBuffer> {
+    let mut description: *const CMVideoFormatDescription = ptr::null();
+    // SAFETY: a live image buffer and a valid out-pointer.
+    let status = unsafe {
+        CMVideoFormatDescriptionCreateForImageBuffer(None, buffer, NonNull::from(&mut description))
+    };
+    assert_eq!(status, 0);
+    // SAFETY: on success the function returned a +1 description.
+    let description =
+        unsafe { CFRetained::from_raw(NonNull::new(description.cast_mut()).unwrap()) };
+    // SAFETY: CoreMedia's constant.
+    let invalid = unsafe { kCMTimeInvalid };
+    let timing = CMSampleTimingInfo {
+        duration: invalid,
+        presentationTimeStamp: invalid,
+        decodeTimeStamp: invalid,
+    };
+    let mut sample = ptr::null_mut();
+    // SAFETY: the description was made from this buffer; the timing and
+    // the out-pointer are valid locals.
+    let status = unsafe {
+        CMSampleBuffer::create_ready_with_image_buffer(
+            None,
+            buffer,
+            &description,
+            NonNull::from(&timing),
+            NonNull::from(&mut sample),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: on success the function returned a +1 sample buffer.
+    unsafe { CFRetained::from_raw(NonNull::new(sample).unwrap()) }
+}
+
+#[test]
+fn delegate_publishes_a_synthetic_sample_buffer() {
+    let picture = bars(Layout::Nv12, size(64, 32), ColourRange::Limited);
+    let test = planar_buffer(&picture.picture(), *b"420v", None);
+    let sample = sample_of(&test.buffer);
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    on_sample(&shared, &sample);
+    let frames: Vec<_> = take_all(&mut receivers)
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(frames[0].stamp(), frames[1].stamp());
+    assert_eq!(frames[0].stamp().sequence(), 0);
+    assert_eq!(super::delegate::last_code(&shared), Some(*b"420v"));
+}
+
+#[test]
+fn closed_shared_publishes_nothing() {
+    let picture = bars(Layout::Bgra, size(64, 32), ColourRange::Full);
+    let test = packed_buffer(&picture.picture(), *b"BGRA");
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    let publisher = shared.publisher().take();
+    drop(publisher);
+    on_pixel_buffer(&shared, &test.buffer, at(1));
+    shared.fail(StageError::capture(CaptureErrorKind::NotFound));
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(other()));
+    }
+}
+
+#[test]
+fn panic_in_the_frame_path_becomes_other() {
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    guarded(&shared, || panic!("planted"));
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(other()));
+    }
+}
+
+// --- notifications and tear-down -------------------------------------------
+
+/// Posts a session runtime error with `code`, as AVFoundation does.
+fn post_runtime_error(session: &AVCaptureSession, code: isize) {
+    // SAFETY: AVFoundation's constant strings.
+    let (domain, key, name) = unsafe {
+        (
+            AVFoundationErrorDomain.unwrap(),
+            AVCaptureSessionErrorKey,
+            AVCaptureSessionRuntimeErrorNotification,
+        )
+    };
+    // SAFETY: a class method with a live domain and no user info.
+    let error = unsafe { NSError::errorWithDomain_code_userInfo(domain, code, None) };
+    let value: &AnyObject = &error;
+    let info = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[value]);
+    // SAFETY: an `NSDictionary`'s generic types are not checked at run
+    // time; the centre reads it as a plain dictionary.
+    let info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(info) };
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: a live name, object and dictionary.
+    unsafe { center.postNotificationName_object_userInfo(name, Some(session), Some(&info)) };
+}
+
+fn new_session() -> Retained<AVCaptureSession> {
+    // SAFETY: a plain constructor.
+    unsafe { AVCaptureSession::new() }
+}
+
+#[test]
+fn runtime_error_notification_reaches_every_receiver_as_not_found() {
+    let session = new_session();
+    let (shared, mut receivers) = new_shared(size(64, 32), 3);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    post_runtime_error(&session, -11808);
+    for next in take_all(&mut receivers) {
+        assert_eq!(
+            next.err(),
+            Some(StageError::capture(CaptureErrorKind::NotFound))
+        );
+    }
+    parts.tear_down();
+}
+
+#[test]
+fn notification_error_reaches_every_receiver_and_next_frame_is_a_new_generation() {
+    let session = new_session();
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    let picture = bars(Layout::Bgra, size(64, 32), ColourRange::Full);
+    let test = packed_buffer(&picture.picture(), *b"BGRA");
+    on_pixel_buffer(&shared, &test.buffer, at(1));
+    let before = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    post_runtime_error(&session, -11815);
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(busy));
+    }
+    on_pixel_buffer(&shared, &test.buffer, at(2));
+    let after = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_ne!(after.generation(), before.generation());
+    assert_eq!(after.sequence(), 0);
+    parts.tear_down();
+}
+
+#[test]
+fn notification_after_teardown_reports_only_the_closed_error() {
+    let session = new_session();
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    parts.tear_down();
+    post_runtime_error(&session, -11808);
+    for next in take_all(&mut receivers) {
+        assert_eq!(next.err(), Some(other()));
+    }
+    assert_eq!(parts.caught, 0);
+}
+
+#[test]
+fn open_failure_mid_configuration_tears_down_without_throw() {
+    let session = new_session();
+    let (shared, _receivers) = new_shared(size(64, 32), 1);
+    // SAFETY: methods on a live session with no device; a plain output.
+    let output = unsafe {
+        session.beginConfiguration();
+        let output = AVCaptureVideoDataOutput::new();
+        assert!(session.canAddOutput(&output));
+        session.addOutput(&output);
+        output
+    };
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.configuring = true;
+    parts.output = Some(output);
+    parts.tear_down();
+    assert_eq!(parts.caught, 0);
+    // SAFETY: getters on a live session.
+    unsafe {
+        assert!(!session.isRunning());
+        assert_eq!(session.outputs().count(), 0);
+    }
+
+    // Running, then inside a configuration: `stopRunning` would throw
+    // there, so the commit must come first.
+    let session = new_session();
+    let (shared, _receivers) = new_shared(size(64, 32), 1);
+    // SAFETY: methods on a live session with no input; no device is used.
+    unsafe {
+        session.startRunning();
+        session.beginConfiguration();
+    }
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.configuring = true;
+    parts.running = true;
+    parts.tear_down();
+    assert_eq!(parts.caught, 0);
+    // SAFETY: a getter on a live session.
+    assert!(!unsafe { session.isRunning() });
+}
+
+// --- the two mandatory failure modes, through the output -------------------
+
+/// A `Covered` plan for a frame that was never delivered.
+fn stale_plan() -> CoverPlan {
+    let buffer = FrameBuffer::new(PixelFormat::Bgra8, size(64, 32)).unwrap();
+    let stamp = buffer.frame(fixed_generation(1), 0, at(0)).stamp();
+    let rect = PixelRect {
+        x: 2,
+        y: 2,
+        width: 4,
+        height: 4,
+    };
+    let region = CoverRegion::new(rect, Some(TrackId(1)), None).unwrap();
+    fake_plan(stamp, PolicyOutput::Covered, &[region])
+}
+
+/// Whether the output for `next` is the neutral frame, every pixel of it.
+fn is_neutral(next: &Result<PooledFrame, StageError>) -> bool {
+    let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size(64, 32)).unwrap();
+    let mut cover = FakeCover::marker();
+    let config = PolicyConfig::default();
+    let frame = output_for(
+        next,
+        &stale_plan(),
+        &config,
+        &mut cover,
+        OutputLoan::new(buffer.frame_mut()),
+    );
+    let neutral = frame
+        .plane()
+        .0
+        .iter()
+        .enumerate()
+        .all(|(at, byte)| *byte == if at % 4 == 3 { 0xFF } else { 0x80 });
+    frame.is_neutral() && neutral
+}
+
+#[test]
+fn avfoundation_camera_that_delivers_nothing_times_out_to_neutral() {
+    let (_shared, mut receivers) = new_shared(size(64, 32), 1);
+    let next = receivers[0].next_frame(Duration::ZERO);
+    assert_eq!(
+        next.as_ref().err(),
+        Some(&StageError::capture(CaptureErrorKind::Timeout))
+    );
+    assert!(is_neutral(&next));
+}
+
+#[test]
+fn avfoundation_runtime_error_or_unreadable_buffer_is_neutral() {
+    let session = new_session();
+    let (shared, mut receivers) = new_shared(size(64, 32), 1);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    let marker = FakePicture::marker(Layout::Bgra, size(64, 32));
+    let good = packed_buffer(&marker.picture(), *b"BGRA");
+    for code in [-11808, -11814, -11804, -11815, -11836, -11852, -11800] {
+        on_pixel_buffer(&shared, &good.buffer, at(1));
+        post_runtime_error(&session, code);
+        let next = receivers[0].next_frame(Duration::ZERO);
+        assert_eq!(
+            next.as_ref().err(),
+            Some(&StageError::capture(kind_for_code(code)))
+        );
+        assert!(is_neutral(&next), "code {code}");
+    }
+    let unreadable = packed_buffer(&marker.picture(), 0x18_u32.to_be_bytes());
+    on_pixel_buffer(&shared, &good.buffer, at(2));
+    on_pixel_buffer(&shared, &unreadable.buffer, at(3));
+    let next = receivers[0].next_frame(Duration::ZERO);
+    assert_eq!(next.as_ref().err(), Some(&other()));
+    assert!(is_neutral(&next));
+    assert_eq!(shared.unknown_code.load(Ordering::Relaxed), 1);
+    parts.tear_down();
+}
+
+// --- allocation --------------------------------------------------------------
+
+/// Rust allocations only: what CoreVideo, CoreMedia and the Objective-C
+/// runtime allocate inside their own calls goes through `malloc` directly
+/// and is not counted here.
+#[test]
+fn frame_path_does_not_allocate() {
+    let output = size(640, 360);
+    for (code, layout, range) in CODES {
+        let picture = bars(layout, size(640, 480), range);
+        let test = buffer_for(&picture.picture(), code, layout);
+        let sample = sample_of(&test.buffer);
+        let (shared, mut receivers) = new_shared(output, 2);
+        let mut frame = || {
+            on_sample(&shared, &sample);
+            // One receiver at a time: collecting them would allocate here.
+            for receiver in &mut receivers {
+                assert!(receiver.next_frame(Duration::ZERO).is_ok());
+            }
+        };
+        frame();
+        let counted = allocations_in(|| (0..50).for_each(|_| frame()));
+        assert_eq!(counted, 0, "{code:?}");
+    }
+}
+
+mod teardown;

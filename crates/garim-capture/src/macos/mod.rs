@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The macOS capture backend on AVFoundation (ADR-0013), for macOS 13.0
+//! and later.
+//!
+//! `open` chooses size, pixel format and rate from one device format, asks
+//! the system for the device's own YUV code (`420v` for Motion-JPEG, which
+//! the system then decodes), and converts each buffer once, on the private
+//! serial capture queue, into the pool. Errors after open arrive through
+//! notifications and the receivers' timeout hook and reach every receiver.
+//!
+//! Invariants: `unsafe` stays in this module; no AVFoundation call is made
+//! while the publisher's lock is held; no camera buffer, plane or pixel
+//! leaves the capture queue or is logged; the frame path allocates nothing.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+mod choose;
+mod delegate;
+mod session;
+#[cfg(test)]
+mod tests;
+
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use block2::RcBlock;
+
+use garim_core::{CaptureErrorKind, FrameSize, StageError};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, Bool};
+use objc2_av_foundation::{
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat, AVCaptureDeviceInput,
+    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSession,
+    AVCaptureVideoDataOutput, AVMediaTypeVideo,
+};
+use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
+use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+
+use self::choose::{choose_format, permission_for_status, requested_code};
+use self::delegate::Shared;
+use self::session::{OpenGuard, SessionParts, find_device, observe, set_delegate, timeout_hook};
+use crate::capture::{
+    ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
+};
+use crate::handoff::{FrameReceiver, hand_off};
+use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
+
+fn capture(kind: CaptureErrorKind) -> StageError {
+    StageError::capture(kind)
+}
+
+/// The macOS camera system, through AVFoundation.
+///
+/// The host's main thread must run its run loop: AVFoundation's device
+/// notifications are not documented to arrive without one. Correctness
+/// does not depend on them, since the receivers' timeout check finds an
+/// unplugged device on its own.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AvFoundation;
+
+impl Capture for AvFoundation {
+    type Camera = AvFoundationCamera;
+
+    /// Built-in and external cameras, without Garim Camera. Reads no
+    /// frame and asks no permission; never fails.
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        Ok(autoreleasepool(|_| list_devices()))
+    }
+
+    /// Every format the device lists, its code as the device states it
+    /// (`dmb1` included). Configures nothing. `NotFound` for an unknown id
+    /// or Garim Camera.
+    fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+        autoreleasepool(|_| {
+            let found = find_device(&device.0).ok_or(capture(CaptureErrorKind::NotFound))?;
+            Ok(formats_of(&found)
+                .into_iter()
+                .map(|(_, format)| format)
+                .collect())
+        })
+    }
+
+    /// Opens `device`. Fails, before anything is started, with `Busy` while
+    /// another camera of this process is open or AVFoundation refuses the
+    /// input; `NotFound` for an unknown id or Garim Camera (checked before
+    /// permission, so no prompt); `Permission` unless access is granted
+    /// (when undecided, the system's prompt is started and not waited
+    /// for); `FormatNotOffered` when no format crops to the output size;
+    /// `Other` for an exception or a session that does not start.
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
+        autoreleasepool(|_| open(device, request))
+    }
+}
+
+fn list_devices() -> Vec<Device> {
+    // `External` exists from macOS 14 only and would be linked strongly;
+    // its "deprecated synonym" `ExternalUnknown` (`AVCaptureDevice.h`)
+    // names the same cameras on 13 and later.
+    #[expect(deprecated, reason = "the one external-camera type macOS 13 has")]
+    // SAFETY: AVFoundation's constant strings.
+    let (built_in, external) = unsafe {
+        (
+            AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown,
+        )
+    };
+    let types = NSArray::from_slice(&[built_in, external]);
+    // SAFETY: class methods with live arguments; the media type constant is
+    // AVFoundation's.
+    let found = unsafe {
+        AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
+            &types,
+            AVMediaTypeVideo,
+            AVCaptureDevicePosition::Unspecified,
+        )
+        .devices()
+    };
+    found
+        .iter()
+        .filter_map(|device| {
+            // SAFETY: property getters on a live device.
+            let (id, name) = unsafe { (device.uniqueID(), device.localizedName()) };
+            let id = id.to_string();
+            (!choose::is_garim_camera(&id)).then(|| Device {
+                id: DeviceId(id),
+                name: name.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `duration` as frames per second, 0 for an invalid or zero duration.
+fn fps_of(duration: CMTime) -> f64 {
+    if duration.value <= 0 || duration.timescale <= 0 {
+        return 0.0;
+    }
+    f64::from(duration.timescale) / duration.value as f64
+}
+
+/// The device's formats with their description; a format whose size is
+/// not a frame size is left out.
+fn formats_of(device: &AVCaptureDevice) -> Vec<(Retained<AVCaptureDeviceFormat>, DeviceFormat)> {
+    // SAFETY: a property getter on a live device.
+    let formats = unsafe { device.formats() };
+    formats
+        .iter()
+        .filter_map(|format| {
+            let description = describe(&format)?;
+            Some((format, description))
+        })
+        .collect()
+}
+
+fn describe(format: &AVCaptureDeviceFormat) -> Option<DeviceFormat> {
+    // SAFETY: property getters on a live format; its description is a
+    // video format description.
+    let (description, ranges) = unsafe {
+        (
+            format.formatDescription(),
+            format.videoSupportedFrameRateRanges(),
+        )
+    };
+    // SAFETY: `description` is a live video format description.
+    let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
+    let size = FrameSize::new(
+        u32::try_from(dimensions.width).ok()?,
+        u32::try_from(dimensions.height).ok()?,
+    )
+    .ok()?;
+    // SAFETY: a getter on a live format description.
+    let code = unsafe { description.media_sub_type() }.to_be_bytes();
+    let rates = ranges
+        .iter()
+        // SAFETY: getters on a live frame-rate range.
+        .map(|range| unsafe {
+            RateRange {
+                min_fps: range.minFrameRate(),
+                max_fps: range.maxFrameRate(),
+            }
+        })
+        .collect();
+    Some(DeviceFormat { size, code, rates })
+}
+
+/// `Ok` when camera access is granted. When undecided, starts the
+/// system's request with a handler that does nothing and returns
+/// `Permission` at once: the host reopens after the user acts
+/// (`WaitForUser`); this backend never waits for the answer.
+fn check_permission() -> Result<(), StageError> {
+    // SAFETY: AVFoundation's constant string.
+    let video = unsafe { AVMediaTypeVideo }.ok_or(capture(CaptureErrorKind::Other))?;
+    // SAFETY: a class method with a live media type.
+    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) };
+    if status == objc2_av_foundation::AVAuthorizationStatus::NotDetermined {
+        let ignore = RcBlock::new(|_granted: Bool| {});
+        // SAFETY: a class method with a live media type and a block that
+        // captures nothing and may run on any thread.
+        unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &ignore) };
+    }
+    permission_for_status(status)
+}
+
+fn open(
+    id: &DeviceId,
+    request: CaptureRequest,
+) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
+    let guard = OpenGuard::acquire()?;
+    let device = find_device(&id.0).ok_or(capture(CaptureErrorKind::NotFound))?;
+    check_permission()?;
+    let formats = formats_of(&device);
+    let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
+    let choice = choose_format(&described, request.output_size, request.fps)?;
+    let (format, chosen) = formats
+        .get(choice.format)
+        .ok_or(capture(CaptureErrorKind::Other))?;
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let opened = Retained::as_ptr(&device).addr();
+    let hook = timeout_hook(id.0.clone(), opened, Arc::clone(&disconnected));
+    let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
+    let shared = Arc::new(Shared::new(publisher, disconnected));
+    // SAFETY: a plain constructor.
+    let session = unsafe { AVCaptureSession::new() };
+    // From here on, every exit, a panic included, drops `parts`, which
+    // tears down whatever was started.
+    let mut parts = SessionParts::new(session, Arc::clone(&shared), Some(guard));
+    let (requested, active) = start(&mut parts, &device, (format, chosen), choice.rate, &shared)?;
+    let camera = AvFoundationCamera {
+        parts,
+        _device: device,
+        requested_code: requested,
+        active: active.unwrap_or(active_of(chosen, choice.rate)),
+    };
+    Ok((camera, receivers))
+}
+
+/// Configures the session inside one exception catch, then installs the
+/// observers before `startRunning` so that a start failure that is posted
+/// reaches the receivers. `startRunning` runs after the device lock is
+/// released and the configuration committed, as Apple and Chromium do.
+/// Returns the code asked of the system and the format read back.
+fn start(
+    parts: &mut SessionParts,
+    device: &Retained<AVCaptureDevice>,
+    (format, chosen): (&AVCaptureDeviceFormat, &DeviceFormat),
+    rate: usize,
+    shared: &Arc<Shared>,
+) -> Result<([u8; 4], Option<ActiveFormat>), StageError> {
+    let configured = objc2::exception::catch(AssertUnwindSafe(|| {
+        configure(parts, device, (format, chosen.code), rate, shared)
+    }));
+    let requested = configured.map_err(|_| {
+        tracing::warn!("exception while configuring the camera");
+        capture(CaptureErrorKind::Other)
+    })??;
+    let device_object: &AnyObject = device;
+    parts.observers = observe(&parts.session, Some(device_object), shared);
+    parts.running = true;
+    let session = parts.session.clone();
+    // SAFETY: the session is live, configured and not inside a
+    // configuration; a throw is caught.
+    let started = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+        session.startRunning();
+        session.isRunning()
+    }));
+    if !matches!(started, Ok(true)) {
+        return Err(capture(CaptureErrorKind::Other));
+    }
+    Ok((requested, read_back(device, chosen)))
+}
+
+/// The session's configuration; every step is recorded in `parts` right
+/// after it succeeds.
+fn configure(
+    parts: &mut SessionParts,
+    device: &Retained<AVCaptureDevice>,
+    (format, native): (&AVCaptureDeviceFormat, [u8; 4]),
+    rate: usize,
+    shared: &Arc<Shared>,
+) -> Result<[u8; 4], StageError> {
+    let session = parts.session.clone();
+    // SAFETY: the session is live and not running.
+    unsafe { session.beginConfiguration() };
+    parts.configuring = true;
+    add_input(parts, &session, device)?;
+    let output = add_output(parts, &session, shared)?;
+    // SAFETY: a method on a live device, inside the configuration.
+    unsafe { device.lockForConfiguration() }
+        .map_err(|error| capture(choose::kind_for_code(error.code())))?;
+    parts.locked_device = Some(device.clone());
+    set_format(device, format, rate)?;
+    let requested = requested_code(native, &available_codes(&output));
+    // SAFETY: a setter on a live output with a dictionary of the one key
+    // the header allows on macOS.
+    unsafe { output.setVideoSettings(Some(&video_settings(requested))) };
+    // SAFETY: the device is locked by this function.
+    unsafe { device.unlockForConfiguration() };
+    parts.locked_device = None;
+    // SAFETY: the session is inside the configuration begun above.
+    unsafe { session.commitConfiguration() };
+    parts.configuring = false;
+    Ok(requested)
+}
+
+fn add_input(
+    parts: &mut SessionParts,
+    session: &AVCaptureSession,
+    device: &AVCaptureDevice,
+) -> Result<(), StageError> {
+    // SAFETY: a constructor taking a live device.
+    let input = unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(device) }
+        .map_err(|error| capture(choose::kind_for_code(error.code())))?;
+    // SAFETY: methods on a live session inside a configuration.
+    unsafe {
+        if !session.canAddInput(&input) {
+            return Err(capture(CaptureErrorKind::Busy));
+        }
+        session.addInput(&input);
+    }
+    parts.input = Some(input);
+    Ok(())
+}
+
+/// The video data output with the delegate on a private serial queue (the
+/// header requires a serial queue for frames in order). Late frames are
+/// discarded, as Chromium sets explicitly.
+fn add_output(
+    parts: &mut SessionParts,
+    session: &AVCaptureSession,
+    shared: &Arc<Shared>,
+) -> Result<Retained<AVCaptureVideoDataOutput>, StageError> {
+    // SAFETY: a plain constructor.
+    let output = unsafe { AVCaptureVideoDataOutput::new() };
+    // SAFETY: a setter on a live output.
+    unsafe { output.setAlwaysDiscardsLateVideoFrames(true) };
+    parts.delegate = Some(set_delegate(&output, shared));
+    // SAFETY: methods on a live session inside a configuration.
+    unsafe {
+        if !session.canAddOutput(&output) {
+            return Err(capture(CaptureErrorKind::Other));
+        }
+        session.addOutput(&output);
+    }
+    parts.output = Some(output.clone());
+    Ok(output)
+}
+
+/// Sets the chosen format and the minimum frame duration of its chosen
+/// range: that range's own `CMTime`, which the header's range check
+/// accepts as is.
+fn set_format(
+    device: &AVCaptureDevice,
+    format: &AVCaptureDeviceFormat,
+    rate: usize,
+) -> Result<(), StageError> {
+    // SAFETY: a getter on a live format.
+    let range = unsafe { format.videoSupportedFrameRateRanges() }
+        .iter()
+        .nth(rate)
+        .ok_or(capture(CaptureErrorKind::Other))?;
+    // SAFETY: setters on a device locked for configuration, with one of its
+    // own formats and that format's own range.
+    unsafe {
+        device.setActiveFormat(format);
+        device.setActiveVideoMinFrameDuration(range.minFrameDuration());
+    }
+    Ok(())
+}
+
+fn available_codes(output: &AVCaptureVideoDataOutput) -> Vec<[u8; 4]> {
+    // SAFETY: a getter on a live output.
+    let codes = unsafe { output.availableVideoCVPixelFormatTypes() };
+    codes
+        .iter()
+        .map(|code| code.unsignedIntValue().to_be_bytes())
+        .collect()
+}
+
+fn video_settings(code: [u8; 4]) -> Retained<NSDictionary<NSString, AnyObject>> {
+    // SAFETY: CoreVideo's constant string.
+    let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+    let value = NSNumber::numberWithUnsignedInt(u32::from_be_bytes(code));
+    let value: &AnyObject = &value;
+    NSDictionary::from_slices(&[key], &[value])
+}
+
+/// The device's active format and rate after start; a format other than
+/// the chosen one is logged (the system may change it).
+fn read_back(device: &AVCaptureDevice, chosen: &DeviceFormat) -> Option<ActiveFormat> {
+    // SAFETY: getters on a live, running device.
+    let (format, fastest, slowest) = unsafe {
+        (
+            device.activeFormat(),
+            device.activeVideoMinFrameDuration(),
+            device.activeVideoMaxFrameDuration(),
+        )
+    };
+    let described = describe(&format)?;
+    if (described.size, described.code) != (chosen.size, chosen.code) {
+        tracing::warn!(
+            chosen_code = ?chosen.code,
+            active_code = ?described.code,
+            chosen_size = ?chosen.size,
+            active_size = ?described.size,
+            "the camera started in another format than the one chosen"
+        );
+    }
+    Some(ActiveFormat {
+        size: described.size,
+        code: described.code,
+        min_fps: fps_of(slowest),
+        max_fps: fps_of(fastest),
+    })
+}
+
+/// The chosen format and rate, when the device's own cannot be read.
+fn active_of(chosen: &DeviceFormat, rate: usize) -> ActiveFormat {
+    let range = chosen.rates.get(rate).copied().unwrap_or(RateRange {
+        min_fps: 0.0,
+        max_fps: 0.0,
+    });
+    ActiveFormat {
+        size: chosen.size,
+        code: chosen.code,
+        min_fps: range.min_fps,
+        max_fps: range.max_fps,
+    }
+}
+
+/// An open AVFoundation camera. Dropping it closes it as
+/// [`Capture::Camera`] describes. When the drop returns: the session has
+/// stopped (`stopRunning` is synchronous); the observers are removed; the
+/// output's delegate is cleared and its capture queue drained, so no frame
+/// callback is running or will run; every receiver has been woken and is
+/// closed; the input and output are removed; and another camera may be
+/// opened.
+pub struct AvFoundationCamera {
+    /// Dropped first, which tears the session down.
+    parts: SessionParts,
+    /// Kept so the timeout hook's stored address names this instance.
+    _device: Retained<AVCaptureDevice>,
+    requested_code: [u8; 4],
+    active: ActiveFormat,
+}
+
+impl std::fmt::Debug for AvFoundationCamera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AvFoundationCamera")
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the session, input, output, delegate and device are reached only
+// through the camera's owner, one call at a time (`open`,
+// `camera_diagnostics`, `Drop`); the capture queue and the notification
+// blocks reach only the `Arc<Shared>`, which is `Send + Sync`. The camera
+// is not `Sync`.
+unsafe impl Send for AvFoundationCamera {}
+
+/// What `camera` has seen so far: always `Some` on macOS. Takes the
+/// publisher's lock briefly; never fails.
+pub fn camera_diagnostics(camera: &AvFoundationCamera) -> Option<Diagnostics> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let shared = &camera.parts.shared;
+    Some(Diagnostics {
+        active: camera.active,
+        requested_code: camera.requested_code,
+        last_buffer_code: delegate::last_code(shared),
+        last_matrix: delegate::last_matrix(shared),
+        pool_drops: delegate::pool_drops(shared),
+        late_drops: shared.late.load(Relaxed),
+        unknown_code: shared.unknown_code.load(Relaxed),
+        out_of_bounds: shared.out_of_bounds.load(Relaxed),
+    })
+}
+
+/// How long one slice of the main run loop lasts.
+const RUN_LOOP_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Serves the calling thread's run loop, in its default mode, in slices of
+/// at most 250 ms, until `done` returns `true` between two slices. Call it
+/// on the main thread of a program that has no run loop of its own (a
+/// command-line tool): AVFoundation's device notifications are not
+/// documented to arrive without one. A slice with no source to serve
+/// returns at once and sleeps out its time instead, so the thread never
+/// spins. Never fails.
+pub fn serve_main_thread_until(mut done: impl FnMut() -> bool) {
+    // SAFETY: CoreFoundation's constant string, set when it loads.
+    let mode = unsafe { kCFRunLoopDefaultMode };
+    while !done() {
+        let result = CFRunLoop::run_in_mode(mode, RUN_LOOP_SLICE.as_secs_f64(), false);
+        if result == CFRunLoopRunResult::Finished {
+            std::thread::sleep(RUN_LOOP_SLICE);
+        }
+    }
+}

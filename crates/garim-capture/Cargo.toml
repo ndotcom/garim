@@ -17,10 +17,19 @@ fake = []
 
 [dependencies]
 garim-core.workspace = true
-nokhwa.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 yuv.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-core-video.workspace = true
+objc2-core-media.workspace = true
+objc2-av-foundation.workspace = true
+block2.workspace = true
+dispatch2.workspace = true
 
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
@@ -30,8 +39,8 @@ garim-capture = { workspace = true, features = ["fake"] }
 proptest.workspace = true
 criterion.workspace = true
 
-# Spike S3's measurement tool (ADR-0008); `test = true` runs its unit tests
-# with the crate's. Removed when the capture trait's first backend lands (A6).
+# Spike S3's measurement tool, on the capture trait (ADR-0013); `test = true`
+# runs its unit tests with the crate's.
 [[example]]
 name = "spike_s3"
 test = true

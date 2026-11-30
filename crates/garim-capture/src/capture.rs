@@ -12,6 +12,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 
 use garim_core::{FrameSize, StageError};
 
+use crate::convert::Matrix;
 use crate::handoff::FrameReceiver;
 
 /// A camera system: lists devices and formats, and opens one device.
@@ -22,7 +23,7 @@ use crate::handoff::FrameReceiver;
 /// (including by a second `open` here), `FormatNotOffered` when no size
 /// has one side equal to the output's (or the output size has an odd side),
 /// and `Other` for the rest, each with the kind's own recovery. A system
-/// without a backend returns `Fatal` ([`crate::NoBackend`]).
+/// without a backend returns `Fatal` (`NoBackend`, off macOS).
 ///
 /// Every method runs on the host's control thread.
 pub trait Capture {
@@ -95,4 +96,40 @@ pub struct CaptureRequest {
     pub fps: NonZeroU32,
     /// How many consumer threads receive frames (inference, output).
     pub consumers: NonZeroU8,
+}
+
+/// A device format, as the device runs it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ActiveFormat {
+    /// The picture size.
+    pub size: FrameSize,
+    /// The device's own four-character code.
+    pub code: [u8; 4],
+    /// The lowest frame rate set.
+    pub min_fps: f64,
+    /// The highest frame rate set.
+    pub max_fps: f64,
+}
+
+/// What an open camera has seen, for a person checking a backend
+/// (`camera_diagnostics`). Holds no pixel and no buffer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Diagnostics {
+    /// The device's format and rate, read back after start.
+    pub active: ActiveFormat,
+    /// The pixel format asked of the system.
+    pub requested_code: [u8; 4],
+    /// The pixel format of the last buffer that arrived, if any.
+    pub last_buffer_code: Option<[u8; 4]>,
+    /// The last buffer's matrix attachment, if it had a known one.
+    pub last_matrix: Option<Matrix>,
+    /// Pictures dropped because every pool slot was held.
+    pub pool_drops: u64,
+    /// Frames the system dropped because the capture thread was busy.
+    pub late_drops: u64,
+    /// Buffers refused because their pixel format has no layout.
+    pub unknown_code: u64,
+    /// Buffers of a known code refused: a plane outside the buffer's data,
+    /// a plane count unlike the layout's, or a buffer that would not lock.
+    pub out_of_bounds: u64,
 }

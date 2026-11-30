@@ -82,7 +82,7 @@ impl Mailbox {
     }
 
     #[cfg_attr(
-        not(any(test, feature = "fake")),
+        not(any(test, feature = "fake", target_os = "macos")),
         expect(dead_code, reason = "called by the publisher's drop; see `Publisher`")
     )]
     fn close(&self) {
@@ -199,7 +199,7 @@ struct Current {
 /// The capture thread's end of the hand-off: owns the pool and puts frames
 /// and errors in every mailbox. Dropping it closes every mailbox.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
 )]
 pub(crate) struct Publisher {
@@ -219,7 +219,7 @@ pub(crate) struct Publisher {
 /// odd (4:2:0 and 4:2:2 pictures cannot be cropped to it), and with
 /// `capture(Other)` when a slot cannot be allocated.
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
 )]
 pub(crate) fn hand_off(
@@ -275,7 +275,7 @@ fn empty_slot(size: FrameSize) -> Result<Arc<CapturedFrame>, StageError> {
 }
 
 #[cfg_attr(
-    not(any(test, feature = "fake")),
+    not(any(test, feature = "fake", target_os = "macos")),
     expect(dead_code, reason = "the first system backend (A6 task 2) calls it")
 )]
 impl Publisher {
