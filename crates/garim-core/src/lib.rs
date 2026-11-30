@@ -14,6 +14,7 @@ mod error;
 mod frame;
 mod geometry;
 mod output;
+mod policy;
 mod signal;
 mod track;
 
@@ -30,6 +31,7 @@ pub use geometry::{PixelPoint, PixelRect};
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
 };
+pub use policy::{CoverPolicy, PolicyInput};
 pub use signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill};
 pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
 

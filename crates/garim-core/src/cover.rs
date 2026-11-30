@@ -169,13 +169,6 @@ impl CoverPlan {
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
     /// full-size frame.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "track A1's cover-policy state machine is the caller"
-        )
-    )]
     pub(crate) fn begin(&mut self, stamp: FrameStamp, policy: PolicyOutput) {
         self.regions.clear();
         self.stamp = Some(stamp);
@@ -186,13 +179,6 @@ impl CoverPlan {
     /// nothing, when the plan was never begun or no part of the region lies
     /// inside the frame. Never drops a region for lack of room: past the
     /// capacity it grows, which allocates.
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            dead_code,
-            reason = "track A1's cover-policy state machine is the caller"
-        )
-    )]
     pub(crate) fn push(&mut self, region: CoverRegion) -> bool {
         let Some(stamp) = self.stamp else {
             return false;
