@@ -37,38 +37,45 @@ emoji; placement (b).
 
 - **Mask artwork** is drawn for Garim, as the drawn backgrounds are
   (`assets/backgrounds/README.md`): an SVG source per shape under
-  `assets/covers/mask/`, part of the project under its licence, with the
-  six colours of ui-spec 4 applied when drawing, not six files.
+  `assets/covers/mask/` and a PNG rendered from it, both committed, part
+  of the project under its licence. The six colours of ui-spec 4 are
+  applied when drawing, not kept as six files.
 - **Emoji artwork** is six files from Noto Emoji's `2D/svg/` (Apache-2.0
   by that folder's own `LICENSE`), unmodified, under
   `assets/covers/emoji/` with that licence text and a `SOURCES.md` giving
-  the commit and each file's hash, rendered to pixels at build time.
-  Noto's PNG and 3D sets are not used: its README and its root licence
-  file disagree about them. The six are chosen in A3's design with A4.
-  Accepting this ADR approves bundling these files; `license-auditor`
-  reviews the change that adds them.
+  the commit and each file's hash, plus a PNG rendered from each once and
+  committed (a rendering is the licence's "Object form"; the SVG stays
+  as it is). No build step renders them and no dependency is added; the
+  offline tool is named in `SOURCES.md`. Noto's PNG and 3D sets are not
+  used: its README and its root licence file disagree about them. The six
+  are chosen in A3's design with A4, leaving out the face with a medical
+  mask. Accepting this ADR approves bundling these files and adds
+  `assets/covers/` to the layout in `CLAUDE.md`; `license-auditor` reviews
+  the change that adds them.
 - **The cover is the shape, not the picture.** Every cover first fills an
-  opaque region that contains the face box grown by the safety margin
-  (the cover region of `garim-core`); mask or emoji artwork is drawn on
-  top of that fill, in the mask's colour or a neutral one. Transparent or
-  missing artwork therefore shows the fill, never the face. This is what
-  the two mandatory tests check for 마스크 and 이모지.
-- **Placement (b).** The artwork's rectangle is the cover region; its
-  roll is the angle of the line between the two eye points; size and
-  position come from the box alone. MediaPipe's face region is built this
-  way (roll from the eyes, scale from the box, times 1.5). When the eye
-  points are closer together than a set fraction of the box width (a
-  turned head) the roll is held at its last value, then eased to upright:
-  no source was found that handles a turned head from five points.
-- **Steadiness.** Position, size and roll pass through a One Euro filter
-  (Casiez, Roussel and Vogel, CHI 2012), written in `garim-render` from
-  the paper, with speed measured relative to the box size as MediaPipe
-  does. Its parameters are set in A3's design, with the time passed in.
+  opaque region that contains the cover region of `garim-core` (the face
+  box grown by the safety margin), taken unsmoothed on every frame, also
+  the held and enlarged region while `Holding`. Mask or emoji artwork is
+  drawn on top of that fill and never replaces it, so transparent,
+  lagging or missing artwork shows the fill, never the face.
+- **Placement (b).** The artwork's rectangle follows the cover region;
+  its roll is the angle of the line between the two eye points; size and
+  position come from the region alone. MediaPipe builds its face region
+  this way (roll from the eyes, scale from the box, times 1.5). Without
+  usable eye points (`Holding`, or a turned head) the artwork keeps the
+  region and stands upright; when eye points count as usable is set in
+  A3's design, with precedent or the searches tried.
+- **Steadiness.** Only the artwork's position, size and roll pass through
+  a One Euro filter (Casiez, Roussel and Vogel, CHI 2012), one state per
+  track, reset for a new track. It is written in `garim-render` after
+  MediaPipe's (`mediapipe/util/filtering/one_euro_filter.cc` L95-123,
+  Apache-2.0: the formulas, with time passed in, and speed divided by the
+  object's size); the authors' BSD-3-Clause crate would be a dependency
+  for about thirty lines. Parameters are set in A3's design.
 - **Left to A1's design**, with the research already collected: how
-  strong blur and mosaic must be to count as covered. The research found
-  no stated safe threshold; tools fix strength in pixels, which weakens
-  as a face nears the camera, so strength relative to the face box is
-  what the note suggests.
+  strong blur and mosaic must be to count as covered. No source states a
+  safe threshold; tools fix strength in pixels, which weakens as a face
+  nears the camera, so the note suggests strength relative to the box.
 
 ### Consequences
 
@@ -83,10 +90,11 @@ emoji; placement (b).
 ### Confirmation
 
 A3's tests: for 마스크 and 이모지, "model returns nothing" and "model
-errors" (ADR-0004); a property test that the opaque fill contains the
-detection box for any five points, including eyes that coincide; golden
-images on synthetic faces at three roll angles; the filter's step
-response with time passed in. `license-auditor` on the asset change.
+errors or times out" (ADR-0004); a property test that the fill contains
+the grown box for any five points, eyes that coincide included;
+`fill_contains_box_on_the_frame_of_a_large_jump`; a new track starts with
+a fresh filter; golden images on synthetic faces at three roll angles and
+while `Holding`. `license-auditor` on the asset change.
 
 ## Pros and Cons of the Options
 
@@ -96,11 +104,12 @@ response with time passed in. `license-auditor` on the asset change.
   GPLv3 only, not "or later". **(6)** Webcamoid ships openclipart masks
   as CC0; each picture's status would have to be checked one by one.
 - **(a)** OpenCV, InsightFace and dlib fit a similarity transform to five
-  points, to align a crop for recognition. Bad here: one hidden eye moves
-  the whole fit, and the cover would follow it.
+  points, to align a crop. Bad here (our inference): it takes scale from
+  the eye distance, which shrinks when the head turns, while the box does
+  not.
 - **(c)** Webcamoid. Bad: ignores a tilted head.
-- **(d)** deface and blurcam offer a solid cover. Bad: the default mode
-  would silently show another cover than its name says.
+- **(d)** deface and blurcam offer a solid cover. Bad: 마스크 would be
+  the same picture as 얼굴 전체 until 4B.
 
 ## More Information
 
