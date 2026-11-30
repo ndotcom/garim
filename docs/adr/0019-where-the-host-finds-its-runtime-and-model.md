@@ -83,9 +83,8 @@ Places, resolved from `std::env::current_exe()` (canonicalised):
 
 - Good, because the absolute path the loader needs has one source.
 - Good, because a replaced model is refused before it is run.
-- Bad, because a development run needs two arguments.
-- Bad, because the Linux layout fixes the tarball and package shape
-  before phase 5 chooses the formats.
+- Bad, because a development run needs two arguments, and the Linux
+  layout fixes the package shape before phase 5 chooses the formats.
 - License consequence: none. A SHA-256 implementation is needed in
   `garim-app`; which crate (for example `sha2`, MIT OR Apache-2.0) is
   named when this ADR is accepted, with `license-auditor`.
