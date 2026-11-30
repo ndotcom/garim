@@ -31,9 +31,13 @@ emulated x64 consumers in one image, ADR-0009).
 
 ## Build and test
 
-Needs Visual Studio 2022 with the C++ tools for x64, x86, ARM64 and ARM64EC
-(17.11 or later for the Arm64X link) and the CMake that ships with it; the
-Windows SDK and the C++ standard library are the only dependencies. The CRT is
+Needs Visual Studio 2022 17.11 or later, or a later Visual Studio (linker
+14.41 or later, for the Arm64X link), with the C++ tools for x64, x86, ARM64
+and ARM64EC, and the CMake that ships with it. `build.ps1` takes the newest
+installed Visual Studio, the generator its CMake lists for that major
+version, and prints both. The guest builds with 17.14; the CI runners have
+Visual Studio 18. The Windows SDK and the C++ standard library are the only
+dependencies. The CRT is
 linked statically (`/MT`), so the DLLs need no runtime installed into the
 consumer's process. Flags: C++17, `/W4 /WX /permissive- /guard:cf`, and
 `/CETCOMPAT` on x64 only (Microsoft: "only applicable to the x64
