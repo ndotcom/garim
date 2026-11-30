@@ -188,9 +188,16 @@ final class Feeder {
         report("starting the sink stream (CMIODeviceStartStream)")
         let status = CMIODeviceStartStream(device, sink)
         guard status == noErr else { failCall("CMIODeviceStartStream", status) }
+        if let queue {
+            report("feeding; the sink's queue holds \(CMSimpleQueueGetCapacity(queue))")
+        }
         startTimer()
         for signalNumber in [SIGINT, SIGTERM] { handle(signalNumber) }
-        dispatchMain()
+        // Held until exit, so the system does not throttle the 30 Hz feed
+        // and skew the measured delays.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical], reason: "feeding Garim Camera")
+        withExtendedLifetime(activity) { dispatchMain() }
     }
 
     private func makePool(_ kind: BufferKind) -> CVPixelBufferPool {

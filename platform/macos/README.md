@@ -95,7 +95,8 @@ Garim --read-counters
   milliseconds as two 64-block codes. A full queue drops the new frame.
   `--frames N` stops after N ticks, `--stall-after N` stops enqueueing after
   N ticks and stays alive, `--wrong-buffer` sends only buffers the extension
-  must drop (640x480 BGRA, 1280x720 `420v`). On exit (also Ctrl-C) it
+  must drop (640x480 BGRA, 1280x720 `420v`). Once the sink has started it
+  prints the queue's capacity. On exit (also Ctrl-C) it
   prints ticks, frames sent, frames dropped because the queue was full,
   failed enqueues, frames still in the queue and the queue's capacity. It announces each Core Media
   I/O call before making it.

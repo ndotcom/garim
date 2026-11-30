@@ -99,17 +99,27 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     }
 
     func startStream() throws {
+        // Read here, on the framework's thread; the list is atomic and copied.
+        let fallback = stream.streamingClients.first.map(SinkClient.init(client:))
         source.queue.async { [weak self] in
-            guard let self, let session = self.ownership.start() else { return }
+            guard let self else { return }
+            guard self.ownership.authorized != nil || fallback != nil else {
+                self.logger.error("the sink started with no feeder to pull from")
+                return
+            }
+            guard let session = self.ownership.start(fallback: fallback) else { return }
             self.begin(session, reason: "the sink started")
         }
     }
 
     func stopStream() throws {
         source.queue.async { [weak self] in
-            guard let self, let session = self.ownership.session else { return }
+            guard let self else { return }
+            let ended = self.ownership.session
             self.ownership.stop()
-            self.logger.notice("sink session of pid \(session.owner.client.pid) ended: stopped")
+            if let ended {
+                self.logger.notice("sink session of pid \(ended.owner.client.pid) ended: stopped")
+            }
         }
     }
 
@@ -139,28 +149,46 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
     private func request(for session: SinkSession<SinkClient>) {
         guard ownership.isCurrent(session) else { return }
         stream.consumeSampleBuffer(from: session.owner.client) {
-            [weak self] sample, _, _, moreWaiting, _ in
+            [weak self] sample, sequenceNumber, _, moreWaiting, _ in
             guard let self else { return }
             self.source.queue.async { [weak self] in
-                self?.completed(session, sample: sample, moreWaiting: moreWaiting)
+                self?.completed(
+                    session, sample: sample, sequenceNumber: sequenceNumber,
+                    moreWaiting: moreWaiting)
             }
         }
     }
 
     /// On `source.queue`.
     private func completed(
-        _ session: SinkSession<SinkClient>, sample: CMSampleBuffer?, moreWaiting: Bool
+        _ session: SinkSession<SinkClient>, sample: CMSampleBuffer?, sequenceNumber: UInt64,
+        moreWaiting: Bool
     ) {
         guard ownership.isCurrent(session) else { return }
         let offset = Self.sleepOffsetNow()
         let slept = SleepCheck.slept(from: sleepOffset, to: offset, frameInterval: frameInterval)
         sleepOffset = offset
-        if let sample { take(sample, slept: slept) }
+        if let sample {
+            take(sample, slept: slept)
+            reportConsumed(sequenceNumber)
+        }
         let delay = wait.next(delivered: sample != nil, moreWaiting: moreWaiting)
         guard delay > 0 else { return request(for: session) }
         source.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(clamping: delay))) {
             [weak self] in self?.request(for: session)
         }
+    }
+
+    /// Tells the feeder its buffer was taken, with the host time now, as
+    /// OBS's extension does after each consumed sample
+    /// (obsproject/obs-studio@6b658101, plugins/mac-virtualcam/src/
+    /// camera-extension/OBSCameraDeviceSource.swift L249-268). Every
+    /// delivered sample is reported, also one that was dropped.
+    private func reportConsumed(_ sequenceNumber: UInt64) {
+        let now = HostTime.nanoseconds(CMClockGetTime(CMClockGetHostTimeClock())) ?? 0
+        stream.notifyScheduledOutputChanged(
+            CMIOExtensionScheduledOutput(sequenceNumber: sequenceNumber, hostTimeInNanoseconds: now)
+        )
     }
 
     /// On `source.queue`. Reads only the buffer's attributes, never pixels.

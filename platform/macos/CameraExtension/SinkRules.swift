@@ -60,14 +60,21 @@ public struct SinkOwnership<Client: Equatable> {
     }
 
     /// The sink stream started: a session for the newest authorised client,
-    /// unless that client's session is already running.
-    public mutating func start() -> SinkSession<Client>? {
+    /// unless that client's session is already running. With no authorised
+    /// client, `fallback` (the sink's first streaming client) becomes the
+    /// feeder: the header does not promise an authorisation before every
+    /// start, and a stop forgets the feeder.
+    public mutating func start(fallback: Client? = nil) -> SinkSession<Client>? {
+        if authorized == nil { authorized = fallback }
         guard let authorized, session?.owner != authorized else { return nil }
         return begin(for: authorized)
     }
 
+    /// The sink stream stopped: the session ends and the feeder is
+    /// forgotten, so a later start never pulls from a client that is gone.
     public mutating func stop() {
         session = nil
+        authorized = nil
     }
 
     /// A client left the provider (a killed feeder sends no stop). Only the

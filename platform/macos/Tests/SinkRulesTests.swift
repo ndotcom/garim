@@ -77,6 +77,28 @@ final class SinkOwnershipTests: XCTestCase {
         XCTAssertFalse(ownership.isCurrent(session))
     }
 
+    func test_stop_forgets_the_feeder() {
+        var ownership = SinkOwnership<String>()
+        _ = ownership.authorize("a")
+        _ = ownership.start()
+        ownership.stop()
+        XCTAssertNil(ownership.authorized)
+        XCTAssertNil(ownership.start(), "a start after stop needs a feeder again")
+    }
+
+    func test_start_without_an_authorised_feeder_takes_the_streams_first_client() {
+        var ownership = SinkOwnership<String>()
+        XCTAssertNil(ownership.start(fallback: nil))
+        let session = ownership.start(fallback: "c")
+        XCTAssertEqual(session?.owner, "c")
+        XCTAssertEqual(ownership.authorized, "c")
+        _ = ownership.authorize("d")
+        XCTAssertEqual(
+            ownership.start(fallback: "c")?.owner, nil,
+            "d took over at authorisation; the fallback is not used while a feeder is known")
+        XCTAssertEqual(ownership.session?.owner, "d")
+    }
+
     func test_a_handler_of_an_ended_session_does_not_continue_after_a_quick_restart() {
         var ownership = SinkOwnership<String>()
         _ = ownership.authorize("a")
