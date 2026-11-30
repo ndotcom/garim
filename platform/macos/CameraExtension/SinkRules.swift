@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/// How long the sink waits before it asks the framework for the next sample
+/// buffer. A request can complete at once with nothing (an empty queue, or a
+/// feeder that died), so asking again at once would spin: an empty request
+/// waits, and the wait doubles while requests stay empty, up to `cap`. After
+/// a delivered sample the next request comes at once when more are waiting,
+/// else after `rest`, which is shorter than a frame interval so a 30 Hz
+/// feeder's next frame is not held a whole interval. Times in nanoseconds.
+public struct SinkWait {
+    public static let firstEmptyWait: UInt64 = 2_000_000
+    public static let cap: UInt64 = 100_000_000
+    /// A third of a 30 fps frame interval, the period of OBS's sink polling
+    /// timer (obsproject/obs-studio@6b658101, plugins/mac-virtualcam/src/
+    /// camera-extension/OBSCameraDeviceSource.swift L280-283).
+    public static let rest: UInt64 = 11_111_111
+
+    /// The wait after the last empty request; zero after a delivered sample.
+    private var emptyWait: UInt64 = 0
+
+    public init() {}
+
+    /// The wait before the next request, given how the last one completed.
+    /// `moreWaiting` counts only with a delivered sample: an empty request
+    /// never leads to an immediate one.
+    public mutating func next(delivered: Bool, moreWaiting: Bool) -> UInt64 {
+        if delivered {
+            emptyWait = 0
+            return moreWaiting ? 0 : Self.rest
+        }
+        emptyWait = emptyWait == 0 ? Self.firstEmptyWait : min(emptyWait * 2, Self.cap)
+        return emptyWait
+    }
+}
+
+/// One feeding session: `owner`'s requests for sample buffers. `number`
+/// tells sessions of the same owner apart, so a completion handler of an
+/// ended session is recognised even after a quick stop and start.
+public struct SinkSession<Client: Equatable>: Equatable {
+    public let owner: Client
+    let number: UInt64
+}
+
+/// Who takes frames from the sink: the newest client authorised for it, one
+/// session at a time. `authorize` and `start` return a session when one
+/// begins; the caller then starts requesting for it, and every completion
+/// handler asks `isCurrent` before doing anything.
+public struct SinkOwnership<Client: Equatable> {
+    public private(set) var authorized: Client?
+    public private(set) var session: SinkSession<Client>?
+    private var sessions: UInt64 = 0
+
+    public init() {}
+
+    /// Records the newest authorised client. When another session is
+    /// feeding, the new client takes it over at once.
+    public mutating func authorize(_ client: Client) -> SinkSession<Client>? {
+        authorized = client
+        return session == nil ? nil : begin(for: client)
+    }
+
+    /// The sink stream started: a session for the newest authorised client,
+    /// unless that client's session is already running.
+    public mutating func start() -> SinkSession<Client>? {
+        guard let authorized, session?.owner != authorized else { return nil }
+        return begin(for: authorized)
+    }
+
+    public mutating func stop() {
+        session = nil
+    }
+
+    /// A client left the provider (a killed feeder sends no stop). Only the
+    /// owner's or the authorised client's departure changes anything.
+    public mutating func disconnected(_ client: Client) {
+        if session?.owner == client { session = nil }
+        if authorized == client { authorized = nil }
+    }
+
+    public func isCurrent(_ candidate: SinkSession<Client>) -> Bool {
+        session == candidate
+    }
+
+    private mutating func begin(for client: Client) -> SinkSession<Client> {
+        sessions &+= 1
+        let started = SinkSession(owner: client, number: sessions)
+        session = started
+        return started
+    }
+}

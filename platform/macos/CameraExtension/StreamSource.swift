@@ -83,7 +83,15 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             formatDescription: description, maxFrameDuration: Self.frameDuration,
             minFrameDuration: Self.frameDuration, validFrameDurations: nil)
         super.init()
+        // The header says `streamingClients` is key-value observable; the
+        // observer may fire on any thread, so it only hops onto `queue`.
+        clientsObservation = stream.observe(\.streamingClients) { [weak self] _, _ in
+            self?.queue.async { self?.recount() }
+        }
     }
+
+    /// Kept for the life of the source; ends the observation when released.
+    private var clientsObservation: NSKeyValueObservation?
 
     private static let bufferAttributes =
         [
@@ -158,6 +166,45 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     func stopStream() throws {
         logger.notice("stream stopped")
         queue.async { [weak self] in self?.recount() }
+    }
+
+    /// Takes the number of readers from the framework's list of streaming
+    /// clients, never from counting starts and stops, so a reader killed
+    /// without a stop is gone from the count once the list drops it. Pushes
+    /// a changed count as `gclc` and runs the timer exactly while there is
+    /// at least one reader. Called on `queue`.
+    func recount() {
+        let count = stream.streamingClients.count
+        let text = String(count)
+        let changed = published.withLock { state -> Bool in
+            guard state.clientCount != text else { return false }
+            state.clientCount = text
+            return true
+        }
+        if changed {
+            logger.notice("clients reading the stream: \(count)")
+            device?.notifyPropertiesChanged([
+                DeviceSource.clientCountProperty: DeviceSource.readOnly(text)
+            ])
+        }
+        if count == 0 {
+            timer?.cancel()
+            timer = nil
+        } else if timer == nil {
+            startTimer()
+        }
+    }
+
+    /// On `queue`: ticks every frame interval from now.
+    private func startTimer() {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        let interval = HostTime.nanoseconds(Self.frameDuration) ?? 33_333_333
+        timer.schedule(
+            deadline: .now(), repeating: .nanoseconds(Int(clamping: interval)),
+            leeway: .nanoseconds(0))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        self.timer = timer
+        timer.resume()
     }
 
     /// Copies the counters for the `gsta` getter; called on `queue`.
