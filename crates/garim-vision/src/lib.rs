@@ -1,14 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Face detection, landmarks, tracking and segmentation.
 //!
-//! Invariants: detects where a face is, never who it is (no embeddings or
-//! templates); ONNX Runtime, the only inference runtime, is initialised in one
-//! function with telemetry off (ADR-0007).
+//! [`YunetDetector`] finds faces in a frame and [`FaceTracker`] links them
+//! across frames into the tracks the cover policy takes.
+//!
+//! Invariants:
+//! - Detects where a face is, never who it is: a detection is a box, a score
+//!   and five landmarks for one frame; nothing is compared, stored or sent,
+//!   and no embedding or template is computed.
+//! - ONNX Runtime, the only inference runtime, is initialised in one
+//!   function ([`runtime::onnx_runtime`]) with telemetry off (ADR-0007).
+//! - A failure is an error, never a shorter list of faces, so the caller
+//!   sends the neutral frame rather than an uncovered face.
 
-// Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
-use garim_core as _;
-use ort as _;
-use thiserror as _;
-use tracing as _;
-
+mod decode;
+#[cfg(feature = "test-hooks")]
+pub mod hooks;
 pub mod runtime;
+mod track;
+mod yunet;
+
+pub use decode::{Detection, DetectionRule};
+pub use track::{FaceTracker, LOST_TRACK_BUFFER};
+pub use yunet::{DetectorLoadError, YunetDetector};

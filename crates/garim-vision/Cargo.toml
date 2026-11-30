@@ -9,8 +9,27 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Hooks into the detector for this crate's tests and benchmarks
+# (`YunetDetector::terminate_next_run`, `garim_vision::hooks`). Only
+# `[dev-dependencies]` may enable it; CI and a convention test in garim-core
+# check.
+test-hooks = []
+
 [dependencies]
 garim-core.workspace = true
 ort.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+garim-core = { workspace = true, features = ["test-support"] }
+# The crate itself with `test-hooks`, so the run-error test, the allocation
+# test and the benchmarks run in a plain `cargo nextest run`.
+garim-vision = { workspace = true, features = ["test-hooks"] }
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "vision"
+harness = false

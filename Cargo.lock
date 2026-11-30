@@ -1778,8 +1778,11 @@ dependencies = [
 name = "garim-vision"
 version = "0.0.0"
 dependencies = [
+ "criterion",
  "garim-core",
+ "garim-vision",
  "ort",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
 ]
