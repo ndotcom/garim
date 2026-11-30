@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `CoverPolicy::update` and `reset` allocate nothing once the policy and a
+//! plan of `CoverPolicy::MAX_REGIONS` capacity exist, from the first frame
+//! on, over a script that takes every branch of `update`'s rows: E1, T1, G1
+//! with no run and with a run, C1 for too many tracks and for a repeated id,
+//! C2, a fitting frame inside the neutral window, each output of `decide`
+//! (`FaceNotFound` under each face-lost setting), `fill` with detected,
+//! held and remembered regions and its empty-plan fallback, and `reset` of
+//! a begun and of a never-begun plan. `compose` allocates nothing for a
+//! `Covered` plan it applies or a `Neutral` plan it refuses.
+//!
+//! A small counting allocator local to this test binary (the test-only
+//! exception in `rust.md`) counts the allocations and reallocations made on
+//! this thread while it is armed. Every input is built before counting
+//! starts, so only the code under test is counted.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "setup helpers outside #[test] functions; a failed setup fails the test"
+)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use garim_core::test_support::{FakeCover, fixed_generation};
+use garim_core::{
+    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack,
+    Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, Observation, OutputLoan,
+    PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage,
+    StageError, TrackId, WholeFrameFill, compose,
+};
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+static REALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // `const` initialisation with no destructor: reading it never allocates.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Counts every allocation and reallocation made on an armed thread.
+struct Counting;
+
+fn count(counter: &AtomicUsize) {
+    if ARMED.with(Cell::get) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every method forwards to `System` with the caller's arguments
+// unchanged, so `System`'s contract is this allocator's; the counting
+// touches only atomics and a const thread-local, none of which allocates or
+// frees.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(&ALLOCATIONS);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(&ALLOCATIONS);
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(&REALLOCATIONS);
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// (allocations, reallocations) made by `work` on this thread.
+fn allocations_in(work: impl FnOnce()) -> (usize, usize) {
+    let before = (
+        ALLOCATIONS.load(Ordering::Relaxed),
+        REALLOCATIONS.load(Ordering::Relaxed),
+    );
+    ARMED.with(|armed| armed.set(true));
+    work();
+    ARMED.with(|armed| armed.set(false));
+    (
+        ALLOCATIONS.load(Ordering::Relaxed) - before.0,
+        REALLOCATIONS.load(Ordering::Relaxed) - before.1,
+    )
+}
+
+fn at(millis: u64) -> CaptureTime {
+    CaptureTime::from_duration(Duration::from_millis(millis))
+}
+
+fn frame_720p() -> FrameBuffer {
+    let size = FrameSize::new(1280, 720).unwrap();
+    FrameBuffer::new(PixelFormat::Bgra8, size).unwrap()
+}
+
+fn detected(id: u32, x: i32, y: i32) -> FaceTrack {
+    let point = LandmarkPoint { x, y };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    let rect = PixelRect {
+        x,
+        y,
+        width: 20,
+        height: 20,
+    };
+    FaceTrack::new(TrackId(id), rect, 0.9, Observation::Detected(landmarks)).unwrap()
+}
+
+/// 32 detected 20x20 faces with ids from `first_id`, on an 8x4 grid of
+/// 80 px pitch starting at row `top`. A face's held region reaches at most
+/// 22 px beyond its box under `Generous`, so no face of one grid touches the
+/// region of another face, and grids 360 px apart never touch.
+fn grid(first_id: u32, top: i32) -> Vec<FaceTrack> {
+    (0..32u32)
+        .map(|i| {
+            let (column, row) = ((i % 8) as i32, (i / 8) as i32);
+            detected(first_id + i, 30 + 80 * column, top + 80 * row)
+        })
+        .collect()
+}
+
+const DETECT_ERROR: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Retry,
+};
+
+/// One scripted frame and what the policy must give for it: the output and
+/// the number of regions in the plan. Several rows give `Neutral` with no
+/// region, so these alone do not show which row a step took; the comment on
+/// each step in the script names the row and why the steps before it lead
+/// there.
+struct Step<'a> {
+    stamp: FrameStamp,
+    inference: Result<&'a [FaceTrack], StageError>,
+    person: PersonSignal,
+    face_lost: FaceLostSetting,
+    expect: (PolicyOutput, usize),
+}
+
+fn step<'a>(
+    stamp: FrameStamp,
+    inference: Result<&'a [FaceTrack], StageError>,
+    expect: (PolicyOutput, usize),
+) -> Step<'a> {
+    Step {
+        stamp,
+        inference,
+        person: PersonSignal::Unknown,
+        face_lost: FaceLostSetting::StrongBlur,
+        expect,
+    }
+}
+
+#[test]
+fn the_counter_sees_an_allocation() {
+    let counted = allocations_in(|| drop(black_box(Box::new(7_u64))));
+    assert_eq!(counted, (1, 0));
+}
+
+#[test]
+fn policy_update_and_reset_allocate_nothing_after_construction() {
+    use FaceLostSetting::{ShowAsIs, StrongBlur, WholeFrameCover};
+    use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral, NoPerson};
+    const SOLID: FaceLostSetting = WholeFrameCover(WholeFrameFill::Solid);
+
+    let buffer = frame_720p();
+    let stamp = |generation: u64, millis: u64| {
+        let generation = fixed_generation(generation);
+        buffer.frame(generation, millis, at(millis)).stamp()
+    };
+    let one = [detected(1, 30, 30)];
+    let grid_a = grid(1, 30);
+    let grid_b = grid(101, 390);
+    // Grid B with its last face replaced by a newcomer far from every
+    // region.
+    let mut newcomer = grid_b.clone();
+    newcomer[31] = detected(200, 1000, 600);
+    let mut thirty_three = grid_b.clone();
+    thirty_three.push(detected(200, 1000, 600));
+    let repeated = [grid_b[0], grid_b[0]];
+    let outside = [detected(300, 5000, 5000)];
+    // Rows as `CoverPolicy`'s documentation names them, with the default
+    // grace period of 500 ms; times in ms.
+    let steps = [
+        // Generation 1's first frame (G1 with no run yet), nothing detected:
+        // inside its start-up window, so `decide` gives `Neutral`.
+        step(stamp(1, 0), Ok(&[]), (Neutral, 0)),
+        // Same generation, time accepted; one detection takes a new record.
+        step(stamp(1, 33), Ok(&one), (Covered, 1)),
+        // 32 detected: id 1 keeps its record, 31 take new ones.
+        step(stamp(1, 66), Ok(&grid_a), (Covered, 32)),
+        // Nothing detected 34 ms after the last detection: all 32 held.
+        step(stamp(1, 100), Ok(&[]), (Holding, 32)),
+        // 634 ms after it all 32 are remembered, none is detected or held,
+        // and start-up (until 500) is over, so the face-lost setting
+        // decides: once per setting, then `Absent` gives `NoPerson`.
+        step(stamp(1, 700), Ok(&[]), (FaceNotFound(StrongBlur), 0)),
+        Step {
+            face_lost: SOLID,
+            ..step(stamp(1, 733), Ok(&[]), (FaceNotFound(SOLID), 0))
+        },
+        Step {
+            face_lost: ShowAsIs,
+            ..step(stamp(1, 766), Ok(&[]), (FaceNotFound(ShowAsIs), 0))
+        },
+        Step {
+            person: PersonSignal::Absent,
+            ..step(stamp(1, 800), Ok(&[]), (NoPerson, 0))
+        },
+        // Grid B, clear of grid A's remembered regions: 32 detected regions
+        // beside 32 remembered ones, and all 64 records are taken.
+        step(stamp(1, 833), Ok(&grid_b), (Covered, 64)),
+        // The newcomer finds no free record (C2): refused, and the neutral
+        // window runs until 1366.
+        step(stamp(1, 866), Ok(&newcomer), (Neutral, 0)),
+        // Grid B again fits (every track keeps its record), but lies in the
+        // window.
+        step(stamp(1, 900), Ok(&grid_b), (Neutral, 0)),
+        // 33 tracks (C1), then a repeated id (C1).
+        step(stamp(1, 933), Ok(&thirty_three), (Neutral, 0)),
+        step(stamp(1, 966), Ok(&repeated), (Neutral, 0)),
+        // An inference error (E1).
+        step(stamp(1, 1000), Err(DETECT_ERROR), (Neutral, 0)),
+        // Earlier than the last accepted time, 966, in the same generation
+        // (T1); the error frame moved no time.
+        step(stamp(1, 10), Ok(&one), (Neutral, 0)),
+        // Generation 2 (G1 from a run) forgets every record and ends the
+        // window; its first frame, with nothing detected, is in start-up.
+        step(stamp(2, 2000), Ok(&[]), (Neutral, 0)),
+        // A detection ends the start-up wait.
+        step(stamp(2, 2033), Ok(&one), (Covered, 1)),
+        // Generation 3: a face detected wholly outside the frame. `decide`
+        // gives `Covered`, the region is clipped away, and `fill` turns the
+        // empty plan to `Neutral` (R10).
+        step(stamp(3, 3000), Ok(&outside), (Neutral, 0)),
+    ];
+    let config = PolicyConfig::default();
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut never_begun = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(Neutral, 0); 18];
+
+    let counted = allocations_in(|| {
+        for (step, result) in steps.iter().zip(results.iter_mut()) {
+            let input = PolicyInput {
+                stamp: step.stamp,
+                inference: step.inference,
+                person: step.person,
+                face_lost: step.face_lost,
+                margin: CoverMargin::Generous,
+            };
+            let output = policy.update(&input, &config, &mut plan);
+            *result = (output, plan.regions().len());
+        }
+        // A begun plan is begun again as `Neutral`; one never begun stays.
+        policy.reset(&mut plan);
+        policy.reset(&mut never_begun);
+    });
+
+    let expected: Vec<_> = steps.iter().map(|step| step.expect).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
+    assert_eq!(plan.policy(), Neutral, "after reset");
+    assert_eq!(plan.stamp(), Some(stamp(3, 3000)), "after reset");
+    assert_eq!(never_begun.stamp(), None, "after reset");
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+#[test]
+fn compose_with_fake_cover_allocates_nothing() {
+    let input = frame_720p();
+    let mut output = frame_720p();
+    let frame = input.frame(fixed_generation(1), 0, at(0));
+    let config = PolicyConfig::default();
+    let mut policy = CoverPolicy::new();
+    let tracks = [detected(1, 600, 300)];
+    let face = PolicyInput {
+        stamp: frame.stamp(),
+        inference: Ok(&tracks),
+        person: PersonSignal::Unknown,
+        face_lost: FaceLostSetting::StrongBlur,
+        margin: CoverMargin::Generous,
+    };
+    let mut covered = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    assert_eq!(
+        policy.update(&face, &config, &mut covered),
+        PolicyOutput::Covered
+    );
+    let error = PolicyInput {
+        inference: Err(DETECT_ERROR),
+        ..face
+    };
+    let mut refused = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    assert_eq!(
+        policy.update(&error, &config, &mut refused),
+        PolicyOutput::Neutral
+    );
+    // Its constructor allocates the fake's scratch buffer.
+    let mut cover = FakeCover::marker();
+    let mut results = [(PolicyOutput::Neutral, None); 2];
+
+    let counted = allocations_in(|| {
+        for (plan, result) in [&covered, &refused].into_iter().zip(results.iter_mut()) {
+            let loan = OutputLoan::new(output.frame_mut());
+            let composed = compose(frame, plan, &config, &mut cover, loan);
+            *result = (composed.policy(), composed.fallback());
+        }
+    });
+
+    assert_eq!(
+        results,
+        [
+            (PolicyOutput::Covered, None),
+            (PolicyOutput::Neutral, Some(Fallback::NeutralPolicy)),
+        ]
+    );
+    assert_eq!(cover.calls(), 1);
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
