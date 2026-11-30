@@ -1764,6 +1764,8 @@ name = "garim-vcam"
 version = "0.0.0"
 dependencies = [
  "garim-core",
+ "garim-vcam",
+ "proptest",
  "thiserror 2.0.21",
  "tracing",
 ]
