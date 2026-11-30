@@ -110,7 +110,7 @@ and 10 and the drivers' host-absence rules.
   stays. No camera program found quits by itself: the quit is Garim's own.
 - **(b) Resident.** NVIDIA Broadcast; Microsoft's Media Foundation sample.
   Bad: a process from login for a tool used in calls. Kept as a setting.
-  **(c) By hand.** OBS. Bad: the user meets "not running" inside a call.
+- **(c) By hand.** OBS. Bad: the user meets "not running" inside a call.
 
 ## More Information
 
