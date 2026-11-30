@@ -20,14 +20,17 @@ mod track;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use cover::{CoverMargin, CoverPlan, CoverRegion};
-pub use error::{Recovery, Stage, StageError};
+pub use cover::{CoverMargin, CoverPlan, CoverRegion, CoverStyle};
+pub use error::{CaptureErrorKind, Recovery, Stage, StageError};
 pub use frame::{
-    CaptureGeneration, Frame, FrameBuffer, FrameError, FrameMut, FrameSize, FrameStamp, PixelFormat,
+    CaptureGeneration, CaptureTime, CapturedFrame, Frame, FrameBuffer, FrameError, FrameMut,
+    FrameSize, FrameStamp, PixelFormat,
 };
 pub use geometry::{PixelPoint, PixelRect};
-pub use output::{Cover, CoverInput, Fallback, MAX_PLAN_AGE, OutputFrame, compose};
-pub use signal::{FaceLostSetting, PersonSignal, PolicyOutput, WholeFrameFill};
+pub use output::{
+    Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
+};
+pub use signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill};
 pub use track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.

@@ -2,11 +2,50 @@
 //! Pipeline stage errors: which stage failed and what the caller does next.
 //! Every one of them sends the neutral frame for the frame it hit.
 
+/// Why reading frames from the camera failed, in the W3C Media Capture
+/// vocabulary that browsers report to every meeting app. Platform error codes
+/// stay in the capture backend's `tracing` events; the app picks the
+/// message to show by kind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CaptureErrorKind {
+    /// The system or the user refused camera access (`NotAllowedError`).
+    Permission,
+    /// No camera, or the camera was unplugged (`NotFoundError`, `ended`).
+    NotFound,
+    /// Another program holds the camera (`NotReadableError`).
+    Busy,
+    /// The camera offers no format the backend can read, which can last a
+    /// moment after a wake (`OverconstrainedError`).
+    FormatNotOffered,
+    /// No frame arrived in time; also what a camera that returns nothing
+    /// reports (`mute`).
+    Timeout,
+    /// Any other failure (`AbortError`).
+    Other,
+}
+
+impl CaptureErrorKind {
+    /// What the pipeline does next: retry a timeout, wait for the user or
+    /// for a device, and reopen otherwise. Whatever the kind, no input frame
+    /// exists, so the output is the neutral frame until a frame of a new
+    /// generation is processed.
+    pub const fn recovery(self) -> Recovery {
+        match self {
+            CaptureErrorKind::Permission => Recovery::WaitForUser,
+            CaptureErrorKind::NotFound => Recovery::WaitForDevice,
+            CaptureErrorKind::Busy
+            | CaptureErrorKind::FormatNotOffered
+            | CaptureErrorKind::Other => Recovery::Restart,
+            CaptureErrorKind::Timeout => Recovery::Retry,
+        }
+    }
+}
+
 /// A stage of the frame pipeline.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stage {
-    /// Reading frames from the camera.
-    Capture,
+    /// Reading frames from the camera, and why it failed.
+    Capture(CaptureErrorKind),
     /// Face detection.
     Detect,
     /// Track association and prediction.
@@ -26,8 +65,12 @@ pub enum Stage {
 pub enum Recovery {
     /// Try the next frame.
     Retry,
-    /// Rebuild the stage.
+    /// Rebuild the stage (for capture: reopen the device, with backoff).
     Restart,
+    /// Stay neutral until the user acts (for capture: grants access).
+    WaitForUser,
+    /// Stay neutral until a device appears.
+    WaitForDevice,
     /// Stay neutral and tell the user.
     Fatal,
 }
@@ -40,4 +83,47 @@ pub struct StageError {
     pub stage: Stage,
     /// What to do next.
     pub recovery: Recovery,
+}
+
+impl StageError {
+    /// A capture error of `kind`, with the recovery the kind calls for. The
+    /// caller may build a `StageError` directly to escalate, for example a
+    /// repeated `Timeout` to `Restart`.
+    pub const fn capture(kind: CaptureErrorKind) -> StageError {
+        StageError {
+            stage: Stage::Capture(kind),
+            recovery: kind.recovery(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_error_kinds_map_to_their_recovery() {
+        use CaptureErrorKind::*;
+        let table = [
+            (Permission, Recovery::WaitForUser),
+            (NotFound, Recovery::WaitForDevice),
+            (Busy, Recovery::Restart),
+            (FormatNotOffered, Recovery::Restart),
+            (Timeout, Recovery::Retry),
+            (Other, Recovery::Restart),
+        ];
+        for (kind, recovery) in table {
+            // Exhaustive, so a new kind does not compile until it is listed
+            // in the table above.
+            match kind {
+                Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+            }
+            assert_eq!(kind.recovery(), recovery, "{kind:?}");
+            let error = StageError::capture(kind);
+            assert_eq!(
+                (error.stage, error.recovery),
+                (Stage::Capture(kind), recovery)
+            );
+        }
+    }
 }

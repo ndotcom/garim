@@ -356,15 +356,24 @@ fn holder(functions: &[Function], at: usize) -> String {
         .map_or("no function".to_owned(), |f| f.name.clone())
 }
 
-/// Ways `output/sealed.rs` could grow a second door into `OutputFrame`: the
-/// shared ones, a function other than `neutral` and `from_filled` that
-/// returns one, or a `&mut self` method.
+/// Ways `output/sealed.rs` could grow a second door into `OutputFrame` or
+/// `Published`: the shared ones, a function other than `neutral` and
+/// `from_filled` that returns an `OutputFrame`, one other than `publish`
+/// that returns a `Published`, a derive or impl that copies or defaults a
+/// `Published`, or a `&mut self` method.
 fn sealed_module_violations(code: &str) -> Vec<String> {
     let mut found = sealed_file_violations(code, "OutputFrame");
+    found.extend(forbidden_traits(code, "Published"));
     let constructors = makers(code, "OutputFrame", &["neutral"]);
     if constructors != ["from_filled"] {
         found.push(format!(
             "constructors other than from_filled: {constructors:?}"
+        ));
+    }
+    let proofs = makers(code, "Published", &[]);
+    if proofs != ["publish"] {
+        found.push(format!(
+            "makers of Published other than publish: {proofs:?}"
         ));
     }
     if code.contains("&mut self") {
@@ -425,11 +434,22 @@ fn the_sealed_output_module_has_one_constructor() -> Result<(), Box<dyn std::err
                   OutputFrame::<'a> { frame: out }\n    }\n    fn poke(&mut self) {}\n}\n\
                   type Out<'a> = OutputFrame<'a>;\nmacro_rules! make { ($t:ty) => {} }\n\
                   fn forge() -> Option<OutputFrame<'static>> { unsafe { None } }\n\
-                  impl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n";
+                  impl<'a> From<FrameMut<'a>>\n    for OutputFrame<'a>\n{\n}\n\
+                  pub struct Published<'a> {}\nfn publish(self) -> Result<Published<'a>, WrongSlot> {}\n";
     let found = sealed_module_violations(sample);
-    assert_eq!(found.len(), 6, "{found:?}");
-    let derive = "#[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n";
+    // `wrap` returns `Self`, which the scanner cannot tie to one impl, so it
+    // counts as a maker of both types.
+    assert_eq!(found.len(), 7, "{found:?}");
+    let derive = "#[derive(\n    Clone,\n)]\npub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n\
+                  pub struct Published<'a> {}\nfn publish(self) -> Result<Published<'a>, WrongSlot> {}\n";
     assert_eq!(sealed_module_violations(derive).len(), 1);
+    // And each way into `Published` other than `publish`.
+    let proof = "pub struct OutputFrame<'a> {}\nfn from_filled() -> OutputFrame {}\n\
+                 #[derive(Clone)]\npub struct Published<'a> {}\n\
+                 fn publish(self) -> Result<Published<'a>, WrongSlot> {}\n\
+                 fn forge() -> Published<'static> {}\nimpl Default for Published<'_> {}\n";
+    let found = sealed_module_violations(proof);
+    assert_eq!(found.len(), 3, "{found:?}");
 
     let found = sealed_module_violations(&source("output/sealed.rs")?);
     assert!(found.is_empty(), "output/sealed.rs: {found:?}");

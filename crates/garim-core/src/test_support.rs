@@ -2,15 +2,18 @@
 //! Fakes and checks for tests of covers and of code that calls
 //! [`crate::compose`]. Built for this crate's own tests and behind the
 //! `test-support` feature for others; a normal build never enables it. It
-//! offers no way to make an `OutputFrame`.
+//! offers no way to make an `OutputFrame` or a `Published`.
 
-use crate::cover::CoverPlan;
+use std::time::Duration;
+
+use crate::cover::{CoverPlan, CoverRegion};
 use crate::error::StageError;
 use crate::frame::{
-    CaptureGeneration, Frame, FrameBuffer, FrameMut, GENERATION_TEST_BIT, PixelFormat,
+    CaptureGeneration, Frame, FrameBuffer, FrameMut, FrameStamp, GENERATION_TEST_BIT, PixelFormat,
     plane_geometry,
 };
 use crate::output::{Cover, CoverInput};
+use crate::signal::{PolicyConfig, PolicyOutput};
 
 /// The byte [`FakeCover::marker`] writes. Not the neutral fill and not a
 /// byte the test pictures use, so its presence proves the cover's output was
@@ -44,8 +47,8 @@ impl FakeCover {
         }
     }
 
-    /// Writes [`MARKER`] (0x5A) over every byte of every plane, padding
-    /// included, and succeeds. Not a copy of the input.
+    /// Writes the pixel `[0x5A, 0x5A, 0x5A, 0xFF]` over every pixel and 0x5A
+    /// over the stride padding, and succeeds. Not a copy of the input.
     pub fn marker() -> FakeCover {
         FakeCover::with_mode(Mode::Marker)
     }
@@ -55,8 +58,8 @@ impl FakeCover {
         FakeCover::with_mode(Mode::Failing(error))
     }
 
-    /// Writes the first half of every plane, padding included, with a copy
-    /// of the input's bytes at the same offsets where the input has them (the
+    /// Writes the first half of the plane, padding included, with a copy of
+    /// the input's bytes at the same offsets where the input has them (the
     /// marker byte elsewhere), then returns `error`.
     pub fn partial_then_failing(error: StageError) -> FakeCover {
         FakeCover::with_mode(Mode::PartialThenFailing(error))
@@ -79,29 +82,33 @@ impl FakeCover {
     }
 }
 
+/// Writes [`MARKER`] pixels with an opaque alpha, and [`MARKER`] in padding.
+fn write_marker(out: &mut FrameMut<'_>) {
+    let row = plane_geometry(out.format(), out.size()).map_or(0, |(row, _)| row);
+    let (bytes, stride) = out.plane_mut();
+    for line in bytes.chunks_mut(stride.max(1)) {
+        for (column, byte) in line.iter_mut().enumerate() {
+            let alpha = column < row && column % 4 == 3;
+            *byte = if alpha { 0xFF } else { MARKER };
+        }
+    }
+}
+
 impl Cover for FakeCover {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
         self.calls += 1;
         match self.mode {
             Mode::Marker => {
-                for plane in 0..out.format().plane_count() {
-                    if let Some((bytes, _)) = out.plane_mut(plane) {
-                        bytes.fill(MARKER);
-                    }
-                }
+                write_marker(&mut out);
                 Ok(())
             }
             Mode::Failing(error) => Err(error),
             Mode::PartialThenFailing(error) => {
-                let source = input.frame();
-                for plane in 0..out.format().plane_count() {
-                    let from = source.plane(plane).map_or(&[][..], |(bytes, _)| bytes);
-                    if let Some((bytes, _)) = out.plane_mut(plane) {
-                        let half = bytes.len() / 2;
-                        for (offset, byte) in bytes[..half].iter_mut().enumerate() {
-                            *byte = from.get(offset).copied().unwrap_or(MARKER);
-                        }
-                    }
+                let (from, _) = input.frame().plane();
+                let (bytes, _) = out.plane_mut();
+                let half = bytes.len() / 2;
+                for (offset, byte) in bytes[..half].iter_mut().enumerate() {
+                    *byte = from.get(offset).copied().unwrap_or(MARKER);
                 }
                 Err(error)
             }
@@ -130,15 +137,17 @@ pub fn run_cover(
 const SENTINEL_PADDING: usize = 8;
 
 /// Checks the [`Cover`] contract that every byte of `out`, stride padding
-/// included, is written. Runs `cover` twice into its own buffer of
-/// `output_format` and the input's size, with strides larger than the row,
-/// pre-filled with 0x00 and then 0xFF, so a converting cover is checked in
-/// the format it writes.
+/// included, is written, and that every pixel's alpha byte is 0xFF. Runs
+/// `cover` twice into its own buffer of `output_format` and the input's
+/// size, with a stride larger than the row, pre-filled with 0x00 and then
+/// 0xFF.
 ///
 /// # Panics
 ///
-/// When the cover errs, or when a byte holds 0x00 after the first run and
-/// 0xFF after the second, naming the first such plane and byte offset.
+/// When the cover errs, when a byte holds 0x00 after the first run and 0xFF
+/// after the second ("left unwritten"), or when a pixel's alpha byte is not
+/// 0xFF after the first run ("left alpha below 0xFF"), naming the first such
+/// byte offset.
 pub fn assert_cover_writes_every_byte(
     cover: &mut dyn Cover,
     input: Frame<'_>,
@@ -146,40 +155,38 @@ pub fn assert_cover_writes_every_byte(
     output_format: PixelFormat,
 ) {
     let (format, size) = (output_format, input.size());
-    let stride = |plane| match plane_geometry(format, size, plane) {
-        Ok((row, _)) => row + SENTINEL_PADDING,
+    let row = match plane_geometry(format, size) {
+        Ok((row, _)) => row,
         Err(error) => panic!("the output format has no layout for the input size: {error}"),
     };
-    let second = (format.plane_count() == 2).then(|| stride(1));
-    let mut buffer = match FrameBuffer::with_strides(format, size, stride(0), second) {
+    let stride = row + SENTINEL_PADDING;
+    let mut buffer = match FrameBuffer::with_strides(format, size, stride) {
         Ok(buffer) => buffer,
         Err(error) => panic!("cannot allocate the sentinel buffer: {error}"),
     };
     let mut runs = Vec::new();
     for sentinel in [0x00, 0xFF] {
         let mut view = buffer.frame_mut();
-        for plane in 0..format.plane_count() {
-            if let Some((bytes, _)) = view.plane_mut(plane) {
-                bytes.fill(sentinel);
-            }
-        }
+        view.plane_mut().0.fill(sentinel);
         if let Err(error) = run_cover(cover, input, plan, view) {
             panic!("cover failed during the sentinel check: {error}");
         }
-        let frame = buffer.frame(input.generation(), input.sequence());
-        let planes: Vec<Vec<u8>> = (0..format.plane_count())
-            .filter_map(|plane| frame.plane(plane).map(|(bytes, _)| bytes.to_vec()))
-            .collect();
-        runs.push(planes);
+        let frame = buffer.frame(input.generation(), input.sequence(), input.time());
+        runs.push(frame.plane().0.to_vec());
     }
-    for (plane, (first, second)) in runs[0].iter().zip(&runs[1]).enumerate() {
-        let unwritten = first
-            .iter()
-            .zip(second)
-            .position(|(a, b)| *a == 0x00 && *b == 0xFF);
-        if let Some(offset) = unwritten {
-            panic!("cover left unwritten plane {plane} byte {offset}");
-        }
+    let unwritten = runs[0]
+        .iter()
+        .zip(&runs[1])
+        .position(|(a, b)| *a == 0x00 && *b == 0xFF);
+    if let Some(offset) = unwritten {
+        panic!("cover left unwritten byte {offset}");
+    }
+    let transparent = runs[0].iter().enumerate().position(|(offset, byte)| {
+        let column = offset % stride;
+        column < row && column % 4 == 3 && *byte != 0xFF
+    });
+    if let Some(offset) = transparent {
+        panic!("cover left alpha below 0xFF at byte {offset}");
     }
 }
 
@@ -189,44 +196,100 @@ pub fn fixed_generation(value: u64) -> CaptureGeneration {
     CaptureGeneration(value | GENERATION_TEST_BIT)
 }
 
+/// A plan for the frame `stamp` came from, under `policy`, holding `regions`
+/// clipped to the frame as the policy's own plans are; a region wholly
+/// outside the frame is left out. Any policy, pass-through included, which
+/// outside `garim-core` only this function can make. Allocates.
+pub fn fake_plan(stamp: FrameStamp, policy: PolicyOutput, regions: &[CoverRegion]) -> CoverPlan {
+    let mut plan = CoverPlan::with_capacity(regions.len());
+    plan.begin(stamp, policy);
+    for region in regions {
+        plan.push(*region);
+    }
+    plan
+}
+
+/// A policy configuration with other limits than [`PolicyConfig::default`].
+pub fn policy_config(max_plan_age: Duration, grace_period: Duration) -> PolicyConfig {
+    PolicyConfig {
+        max_plan_age,
+        grace_period,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cover::{CoverPlan, CoverRegion};
-    use crate::frame::{FrameBuffer, FrameSize};
+    use crate::frame::{CaptureTime, FrameSize};
     use crate::geometry::PixelRect;
-    use crate::signal::PolicyOutput;
+    use crate::track::TrackId;
 
-    /// Runs the check for an NV12 input written as BGRA, as a converting
-    /// cover does.
-    fn check(mut cover: FakeCover) {
-        let buffer = FrameBuffer::new(PixelFormat::Nv12, FrameSize::new(6, 4).unwrap()).unwrap();
-        let frame = buffer.frame(fixed_generation(1), 0);
-        let mut plan = CoverPlan::new();
-        plan.begin(frame.stamp(), PolicyOutput::Covered);
-        plan.push(
-            CoverRegion::new(
-                PixelRect {
-                    x: 1,
-                    y: 1,
-                    width: 2,
-                    height: 2,
-                },
-                None,
-            )
-            .unwrap(),
+    fn frame_buffer() -> FrameBuffer {
+        FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(6, 4).unwrap()).unwrap()
+    }
+
+    fn region(x: i32, track: u32) -> CoverRegion {
+        let rect = PixelRect {
+            x,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
+        CoverRegion::new(rect, Some(TrackId(track)), None).unwrap()
+    }
+
+    /// Runs the check for a BGRA input written as BGRA.
+    fn check(cover: &mut dyn Cover) {
+        let buffer = frame_buffer();
+        let frame = buffer.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
         );
-        assert_cover_writes_every_byte(&mut cover, frame, &plan, PixelFormat::Bgra8);
+        let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region(1, 1)]);
+        assert_cover_writes_every_byte(cover, frame, &plan, PixelFormat::Bgra8);
     }
 
     #[test]
     #[should_panic(expected = "left unwritten")]
     fn sentinel_check_fails_a_cover_that_leaves_bytes_unwritten() {
-        check(FakeCover::writes_nothing());
+        check(&mut FakeCover::writes_nothing());
     }
 
     #[test]
     fn sentinel_check_passes_a_cover_that_writes_everything() {
-        check(FakeCover::marker());
+        check(&mut FakeCover::marker());
+    }
+
+    /// Writes 0x5A over every byte, alpha included.
+    struct Translucent;
+
+    impl Cover for Translucent {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            out.plane_mut().0.fill(MARKER);
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "left alpha below 0xFF at byte 3")]
+    fn sentinel_check_fails_a_cover_that_leaves_alpha_below_opaque() {
+        check(&mut Translucent);
+    }
+
+    #[test]
+    fn fake_plan_builds_the_plan_it_was_given() {
+        let buffer = frame_buffer();
+        let time = CaptureTime::from_duration(Duration::from_millis(9));
+        let stamp = buffer.frame(fixed_generation(3), 4, time).stamp();
+        let policy = PolicyOutput::NoPerson;
+        let plan = fake_plan(stamp, policy, &[region(1, 1), region(100, 2), region(5, 3)]);
+        assert_eq!((plan.stamp(), plan.policy()), (Some(stamp), policy));
+        let kept: Vec<_> = plan
+            .regions()
+            .iter()
+            .map(|r| (r.rect().x, r.rect().width, r.track()))
+            .collect();
+        assert_eq!(kept, [(1, 2, Some(TrackId(1))), (5, 1, Some(TrackId(3)))]);
     }
 }

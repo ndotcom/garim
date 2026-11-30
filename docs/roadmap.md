@@ -452,7 +452,7 @@ has agreed.
 | 0.2 Apple signing | Developer ID Application certificate, notarisation profile `garim-notary`, App IDs `me.netwalk.garim` and `me.netwalk.garim.camera-extension`, and a Developer ID profile for each. Left: approving the extension in System Settings (spike S1) |
 | 0.3 First ADRs | ADR-0006 to ADR-0009, accepted |
 | 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
-| 0.5 Shared types, draft | Merged (#9); see the departures below |
+| 0.5 Shared types, draft | Merged (#9); frozen after 0.8, see "The shared types are frozen" below |
 | 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
 | 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3's hands-off parts are done (#25, #28, and the Windows part): nokhwa fails on the Mac's USB webcam and dies at drop on Windows; in the Linux guest it passes; unplug, sleep and wake remain for the session with the maintainer, see below |
 
@@ -727,7 +727,7 @@ Waiting for the maintainer:
 Added to later tasks by the work so far:
 
 - **A2**: a test `lost_track_buffer_outlives_the_cover_grace_period`,
-  reading the grace constant from `garim-core`; track ids start afresh on
+  reading `PolicyConfig::default().grace_period()` from `garim-core`; track ids start afresh on
   each capture generation; a test that ONNX Runtime is initialised in one
   place with telemetry off.
 - **A3**: each cover is run through `assert_cover_writes_every_byte`, and
@@ -751,7 +751,22 @@ Added to later tasks by the work so far:
   changes; the preview is derived from the output frame.
 - **Phase 5**: the release workflow runs the model licence checker; a
   Linux package that bundles GTK carries its licence texts.
-- **The freeze after 0.8** also settles: colour range and matrix on a
-  frame, a capture timestamp, whether landmarks carry a presence value,
-  and whether nokhwa's "YUYV" on macOS is YUYV or UYVY.
+- **The shared types are frozen** (2026-11-30, after ADR-0017). From here
+  a type in `garim-core`'s public surface changes only through a serial
+  task. What the freeze settled: one working format after capture (BGRA,
+  full-range sRGB, alpha `0xFF` on output; no colour field); a
+  `CaptureTime` on every frame, on the system's sleep-counting clock,
+  never read inside core; the plan-age limit as a duration in
+  `PolicyConfig` (500 ms, provisional, issue #10) with the grace period
+  (500 ms, provisional, issue #33), neither settable outside core;
+  capture error kinds, each ending in the neutral frame, and the two new
+  recoveries (wait for the user, wait for the device); `CoverRegion` with
+  its track and `CoverStyle` as variants only; an output written only
+  into a lent slot and handed on only as a `Published` proof that borrows
+  the slot's bytes; cover plans built only inside core. Left to their
+  first users: the frame pool and the hand-off between threads (A6),
+  whether landmarks carry a presence value (4A), settings (A4). Two
+  conventions the compiler cannot check go to `garim-vcam`'s tests and
+  the privacy review: a transport sends exactly the bytes of the proof,
+  and lends the whole region its driver reads.
 

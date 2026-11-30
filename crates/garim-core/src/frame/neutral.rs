@@ -8,14 +8,13 @@
 //! file holds nothing but the fill, the type and its methods; a convention
 //! test keeps it so.
 
+use std::ops::Range;
+
 use super::{FrameMut, FrameSize, PixelFormat};
 
-/// Neutral fill: mid-grey, opaque. Provisional until the shared types are
-/// frozen (<https://github.com/ndotcom/garim/issues/11>); until then tests
-/// pin these exact bytes.
-const NEUTRAL_YUV: u8 = 0x80;
-/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. Provisional, as
-/// [`NEUTRAL_YUV`] is (<https://github.com/ndotcom/garim/issues/11>).
+/// Neutral fill for BGRA: B, G, R mid-grey and A opaque. The grey shade is
+/// provisional (<https://github.com/ndotcom/garim/issues/11>); tests pin
+/// these exact bytes so a change to it shows up in review.
 const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 
 /// A view whose every byte, padding included, held the neutral fill when it
@@ -25,28 +24,22 @@ const NEUTRAL_BGRA: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 /// inner view itself is never handed out or swapped for another.
 pub(crate) struct NeutralFilled<'a>(FrameMut<'a>);
 
-/// Fills every byte of every plane of `out`, padding included, then wraps it.
+/// Fills every byte of `out`, padding included, then wraps it.
 pub(super) fn fill(mut out: FrameMut<'_>) -> NeutralFilled<'_> {
     write_neutral(&mut out);
     NeutralFilled(out)
 }
 
-/// Writes the neutral fill over every byte of every plane, padding included,
+/// Writes the neutral fill over every byte of the plane, padding included,
 /// so nothing that was in the memory before survives.
 fn write_neutral(view: &mut FrameMut<'_>) {
     match view.format {
-        PixelFormat::Nv12 | PixelFormat::Yuyv422 => {
-            view.first.0.fill(NEUTRAL_YUV);
-            if let Some((bytes, _)) = view.second.as_mut() {
-                bytes.fill(NEUTRAL_YUV);
-            }
-        }
         PixelFormat::Bgra8 => {
             // The pattern restarts at each row start, padding and any bytes
             // past the last row included. The stride is at least one row
             // (validated), so `max(1)` never changes it.
-            let stride = view.first.1.max(1);
-            for row in view.first.0.chunks_mut(stride) {
+            let stride = view.plane.1.max(1);
+            for row in view.plane.0.chunks_mut(stride) {
                 for (byte, value) in row.iter_mut().zip(NEUTRAL_BGRA.iter().cycle()) {
                     *byte = *value;
                 }
@@ -55,7 +48,7 @@ fn write_neutral(view: &mut FrameMut<'_>) {
     }
 }
 
-impl NeutralFilled<'_> {
+impl<'a> NeutralFilled<'a> {
     /// Hands a reborrowed view to `write`, the cover. If `write` returns
     /// `Err`, every byte is filled again before the error is returned, so a
     /// cover that wrote part of the frame and then failed leaves nothing of
@@ -81,8 +74,18 @@ impl NeutralFilled<'_> {
         self.0.size
     }
 
-    /// Bytes and stride of plane `index`, or `None` past the last plane.
-    pub(crate) fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
-        self.0.plane(index)
+    /// Bytes and stride of the plane.
+    pub(crate) fn plane(&self) -> (&[u8], usize) {
+        self.0.plane()
+    }
+
+    /// The addresses the plane occupies.
+    pub(crate) fn byte_range(&self) -> Range<usize> {
+        self.0.byte_range()
+    }
+
+    /// The filled bytes, read-only, for as long as the memory was lent.
+    pub(crate) fn into_bytes(self) -> &'a [u8] {
+        self.0.into_plane()
     }
 }

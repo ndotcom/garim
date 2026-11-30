@@ -1,34 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The output frame type and its one constructor.
+//! The output frame type, the proof of publication, and their one maker each.
 //!
-//! `OutputFrame`'s fields are private to this module, so outside it the
-//! compiler rejects every way of building one (literal, alias, turbofish,
-//! macro); `#![forbid(unsafe_code)]` rejects a transmute. The one constructor,
-//! [`from_filled`], takes a [`NeutralFilled`] view, which exists only after
-//! every byte was filled. A frame made with the wrong label is therefore
-//! still neutral bytes, never raw or stale ones. This file holds nothing but
-//! the type, its read accessors, its `Debug` and that constructor; a
-//! convention test keeps it so.
+//! `OutputFrame`'s and `Published`'s fields are private to this module, so
+//! outside it the compiler rejects every way of building one (literal, alias,
+//! turbofish, macro); `#![forbid(unsafe_code)]` rejects a transmute. The one
+//! constructor of `OutputFrame`, [`from_filled`], takes a [`NeutralFilled`]
+//! view, which exists only after every byte was filled. A frame made with the
+//! wrong label is therefore still neutral bytes, never raw or stale ones. The
+//! one maker of `Published` is [`OutputFrame::publish`], which consumes the
+//! frame. This file holds nothing but the two types, their read accessors,
+//! their `Debug`, `neutral`, `publish` and `from_filled`; a convention test
+//! keeps it so.
 
 use std::fmt;
 
-use super::Fallback;
-use crate::frame::{FrameMut, FrameSize, NeutralFilled, PixelFormat};
+use super::{Fallback, OutputLoan, SlotId, WrongSlot};
+use crate::frame::{FrameSize, NeutralFilled, PixelFormat};
 use crate::signal::PolicyOutput;
 
-/// A finished output frame, ready for the transport and the preview.
+/// A finished output frame, ready for the preview and, through
+/// [`OutputFrame::publish`], the transport.
 ///
 /// ```compile_fail
-/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, PixelFormat};
+/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, OutputLoan, PixelFormat};
 /// let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let output = OutputFrame::neutral(buffer.frame_mut());
+/// let output = OutputFrame::neutral(OutputLoan::new(buffer.frame_mut()));
 /// let _ = output.frame;
 /// ```
 ///
 /// ```
-/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, PixelFormat};
+/// use garim_core::{FrameBuffer, FrameSize, OutputFrame, OutputLoan, PixelFormat};
 /// let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(2, 2).unwrap()).unwrap();
-/// let output = OutputFrame::neutral(buffer.frame_mut());
+/// let output = OutputFrame::neutral(OutputLoan::new(buffer.frame_mut()));
 /// let _ = output.policy();
 /// ```
 pub struct OutputFrame<'a> {
@@ -38,10 +41,10 @@ pub struct OutputFrame<'a> {
 }
 
 impl<'a> OutputFrame<'a> {
-    /// The neutral frame in `out`: overwrites every byte of every plane,
-    /// padding included. `policy()` is `Neutral` and `fallback()` is `None`.
-    pub fn neutral(out: FrameMut<'a>) -> OutputFrame<'a> {
-        from_filled(out.into_neutral(), PolicyOutput::Neutral, None)
+    /// The neutral frame in `out`: overwrites every byte, padding included.
+    /// `policy()` is `Neutral` and `fallback()` is `None`.
+    pub fn neutral(out: OutputLoan<'a>) -> OutputFrame<'a> {
+        from_filled(out.frame.into_neutral(), PolicyOutput::Neutral, None)
     }
 
     /// Pixel format.
@@ -54,9 +57,9 @@ impl<'a> OutputFrame<'a> {
         self.frame.size()
     }
 
-    /// Bytes and stride of plane `index`, or `None` past the last plane.
-    pub fn plane(&self, index: usize) -> Option<(&[u8], usize)> {
-        self.frame.plane(index)
+    /// Bytes and stride of the plane, for the preview.
+    pub fn plane(&self) -> (&[u8], usize) {
+        self.frame.plane()
     }
 
     /// The decision the frame was made under, not a statement about its
@@ -74,6 +77,22 @@ impl<'a> OutputFrame<'a> {
     pub fn is_neutral(&self) -> bool {
         self.policy == PolicyOutput::Neutral
     }
+
+    /// Consumes the frame and returns the proof that it may be sent from the
+    /// slot `lent`. Fails with [`WrongSlot`], publishing nothing, unless
+    /// `lent` is the [`OutputLoan::id`] of the loan the frame was written in.
+    pub fn publish(self, lent: SlotId) -> Result<Published<'a>, WrongSlot> {
+        let slot = SlotId::of(self.frame.byte_range());
+        if slot != lent {
+            return Err(WrongSlot);
+        }
+        Ok(Published {
+            bytes: self.frame.into_bytes(),
+            slot,
+            policy: self.policy,
+            fallback: self.fallback,
+        })
+    }
 }
 
 impl fmt::Debug for OutputFrame<'_> {
@@ -81,6 +100,68 @@ impl fmt::Debug for OutputFrame<'_> {
         f.debug_struct("OutputFrame")
             .field("format", &self.frame.format())
             .field("size", &self.frame.size())
+            .field("policy", &self.policy)
+            .field("fallback", &self.fallback)
+            .finish()
+    }
+}
+
+/// Proof that a composed frame left `garim-core` for the slot it was written
+/// in. Made only by [`OutputFrame::publish`]; not `Clone`, `Copy` or
+/// `Default`. It holds the shared borrow of the slot's bytes, so nothing in
+/// safe code can write the slot while it lives, and the bytes are readable
+/// only through it: once the token is consumed, nothing frozen remains.
+///
+/// What stays a convention, for a test in `garim-vcam` and the privacy
+/// review to check: a transport's push function takes `Published` and sends
+/// exactly [`Published::bytes`]. The push consumes the token, and only then
+/// is the buffer unlocked (macOS) or the published index advanced (the
+/// shared-memory ring).
+///
+/// ```compile_fail
+/// fn forge<'a>(bytes: &'a [u8], slot: garim_core::SlotId) -> garim_core::Published<'a> {
+///     garim_core::Published { bytes, slot, policy: garim_core::PolicyOutput::NoPerson, fallback: None }
+/// }
+/// ```
+///
+/// ```
+/// fn _takes(_: garim_core::Published<'_>) {}
+/// ```
+pub struct Published<'a> {
+    bytes: &'a [u8],
+    slot: SlotId,
+    policy: PolicyOutput,
+    fallback: Option<Fallback>,
+}
+
+impl<'a> Published<'a> {
+    /// The whole slot, stride padding included: what the transport sends.
+    /// Borrowed from the token, so the bytes are readable through it only.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    /// The slot the frame was written in.
+    pub fn slot(&self) -> SlotId {
+        self.slot
+    }
+
+    /// The decision the frame was made under, as [`OutputFrame::policy`].
+    pub fn policy(&self) -> PolicyOutput {
+        self.policy
+    }
+
+    /// Why the frame is neutral, if it is, as [`OutputFrame::fallback`].
+    pub fn fallback(&self) -> Option<Fallback> {
+        self.fallback
+    }
+}
+
+/// Prints the length, never the bytes, and not the slot's addresses.
+impl fmt::Debug for Published<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Published")
+            .field("len", &self.bytes.len())
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
             .finish()
