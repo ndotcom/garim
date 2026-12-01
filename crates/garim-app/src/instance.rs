@@ -274,9 +274,9 @@ pub(crate) mod tests {
         let file = scratch.dir().join(FILE_NAME);
         std::fs::create_dir_all(scratch.dir()).unwrap();
         std::fs::write(&file, b"x").unwrap();
-        let lock = counted(&scratch.dir(), 1).0.unwrap();
+        drop(counted(&scratch.dir(), 1).0.unwrap());
+        // Read after the drop: on Windows the lock is mandatory for other handles.
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
-        drop(lock);
     }
 
     #[test]
