@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Windows transport of ADR-0021: the host creates a section of three
-//! BGRA frame slots (`Local\GarimCamera.1.Frames`) that every DirectShow
-//! filter maps read-only and polls on its own clock, a table of 32 reader
-//! records (`...Readers`) in which each streaming filter keeps a heartbeat,
-//! and an event (`...Wake`) a filter sets after it claims a record. A slot
-//! is read under a sequence check; a frame is shown only while its stamp is
-//! younger than the freshness limit.
+//! The Windows transport and reader watch of ADR-0021 (with its amendment
+//! of 2026-12-02): the transport creates a section of three BGRA frame
+//! slots (`Local\GarimCamera.2.Frames`) that every DirectShow filter maps
+//! read-only and polls on its own clock; the process's reader watch creates
+//! a table of 32 reader records (`...Readers`), in which each streaming
+//! filter keeps a heartbeat and the watch keeps its beat, and an event
+//! (`...Wake`) a filter sets after it claims a record. A slot is read under
+//! a sequence check; a frame is shown only while its stamp is younger than
+//! the freshness limit.
 //!
 //! [`layout`] holds the byte layout, which the filter's header is generated
 //! from with `cbindgen`, and the pure rules over it: writing and checking a
@@ -19,14 +21,17 @@
 //! array and stored into the mapping word by word, the magic last: the
 //! name is visible to other processes from its creation on.
 //!
-//! [`tries`] is the cadence of the host's real tries, pure as `layout`.
-//! The rest is the glue, under `cfg(windows)`: `sys` is its only FFI,
-//! `objects` the three objects and their descriptors, `writer` the frame
-//! writes, `readers` the reader count, `camera` the [`SectionCamera`].
+//! [`tries`] is the cadence of the host's real tries and `watch_plan` the
+//! watch's schedule, both pure as `layout`. The rest is the glue, under
+//! `cfg(windows)`: `sys` is its only FFI, `objects` the three objects and
+//! their descriptors, `writer` the frame writes, `readers` the table's
+//! scan and beat, `watch` the reader watch, `camera` the [`SectionCamera`].
 
 pub(crate) mod layout;
 #[cfg(any(windows, test))]
 mod tries;
+#[cfg(any(windows, test))]
+mod watch_plan;
 
 #[cfg(windows)]
 mod camera;
@@ -44,7 +49,13 @@ mod sys;
 #[cfg(windows)]
 mod tests;
 #[cfg(windows)]
+mod watch;
+#[cfg(windows)]
 mod writer;
 
 #[cfg(windows)]
 pub use camera::{SectionCamera, system_camera};
+#[cfg(windows)]
+pub(crate) use watch::Watch;
+#[cfg(windows)]
+pub use watch::system_reader_watch;

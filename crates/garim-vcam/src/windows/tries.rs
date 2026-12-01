@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The cadence of the Windows transport's real tries at creating its
-//! objects, and what a run of refusals means for the session.
+//! The cadence of the Windows host's real tries at creating its objects
+//! (the transport's `Frames`, the reader watch's `Readers` and `Wake`), and
+//! what a run of refusals means: for the transport's session, and for the
+//! watch's "held".
 //!
 //! The caller calls `start` on every pass while the transport is not
 //! feeding (ADR-0023), about thirty times a second; a real try is made at
@@ -44,6 +46,15 @@ impl Tries {
     pub(crate) fn due(&self, now: Duration) -> bool {
         self.last_real
             .is_none_or(|last| now.saturating_sub(last) >= millis(TRY_INTERVAL_MS))
+    }
+
+    /// How long until a real try is due: zero when one is due now. The
+    /// reader watch's worker waits this long, so a wait the system's tick
+    /// ends early is followed by a short one, not by a second's delay.
+    pub(crate) fn until_due(&self, now: Duration) -> Duration {
+        self.last_real.map_or(Duration::ZERO, |last| {
+            (last + millis(TRY_INTERVAL_MS)).saturating_sub(now.max(last))
+        })
     }
 
     /// Notes a real try, whatever its result. A failed system call ends no
@@ -108,6 +119,20 @@ mod tests {
         assert!(!tries.due(at(500)));
         assert!(!tries.due(at(1499)));
         assert!(tries.due(at(1500)));
+    }
+
+    #[test]
+    fn a_refused_create_is_retried_once_a_second() {
+        let mut tries = Tries::default();
+        assert_eq!(tries.until_due(at(0)), at(0));
+        tries.tried(at(500));
+        tries.refused(at(500));
+        assert_eq!(tries.until_due(at(500)), at(1000));
+        assert_eq!(tries.until_due(at(1485)), at(15));
+        assert_eq!(tries.until_due(at(1500)), at(0));
+        assert_eq!(tries.until_due(at(9000)), at(0));
+        // A clock that went back: a whole interval from the last try.
+        assert_eq!(tries.until_due(at(10)), at(1000));
     }
 
     #[test]

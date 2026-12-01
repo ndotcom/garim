@@ -22,8 +22,8 @@
 //! cadence counts it longer: after back-to-back gaps until its second scan,
 //! and with gaps alternating with short intervals without a bound (see
 //! `scan_readers`). Either costs camera time only. A process of the user that
-//! damages the readers header makes the count unknown until the host
-//! creates the objects again (ADR-0021's accepted residual).
+//! damages the readers header makes the count unknown for the scan that
+//! finds it; the host's reader watch then writes the identity words again.
 
 use std::mem::{offset_of, size_of};
 use std::time::Duration;
@@ -34,7 +34,7 @@ use std::time::Duration;
     not(any(test, fuzzing, windows)),
     expect(dead_code, reason = "used by the Windows transport")
 )]
-pub const LAYOUT_VERSION: u32 = 1_u32;
+pub const LAYOUT_VERSION: u32 = 2_u32;
 
 /// `FramesHeader::magic`: the bytes "GRMF".
 #[cfg_attr(
@@ -132,6 +132,25 @@ pub const HOST_RETRY_MS: u32 = 2000_u32;
     expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const SCAN_GAP_MS: u32 = 2000_u32;
+/// While any record is claimed the host's reader watch beats at least this
+/// often (milliseconds); at every wake-up of its worker in any case. Nothing
+/// depends on the rate: a reader compares the beat for change only
+/// (ADR-0021, amendment of 2026-12-02).
+#[cfg_attr(
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows reader watch")
+)]
+pub const HOST_BEAT_PERIOD_MS: u32 = 250_u32;
+/// A reader that saw no change of the host's beat for more than this, on its
+/// own clock, lets go of `Readers` and `Wake` (milliseconds).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "read only by the filter, through the generated header"
+    )
+)]
+pub const HOST_BEAT_TIMEOUT_MS: u32 = 1000_u32;
 
 /// Offset of `FramesHeader::magic`.
 pub const FRAMES_OFFSET_MAGIC: u32 = 0_u32;
@@ -177,8 +196,10 @@ pub const READERS_OFFSET_HEADER_SIZE: u32 = 8_u32;
 pub const READERS_OFFSET_RECORD_COUNT: u32 = 12_u32;
 /// Offset of `ReadersHeader::record_size`.
 pub const READERS_OFFSET_RECORD_SIZE: u32 = 16_u32;
+/// Offset of `ReadersHeader::host_beat`.
+pub const READERS_OFFSET_HOST_BEAT: u32 = 20_u32;
 /// Offset of `ReadersHeader::reserved`.
-pub const READERS_OFFSET_RESERVED: u32 = 20_u32;
+pub const READERS_OFFSET_RESERVED: u32 = 24_u32;
 /// Offset of `ReaderRecord::token` in a record.
 pub const RECORD_OFFSET_TOKEN: u32 = 0_u32;
 /// Offset of `ReaderRecord::heartbeat` in a record.
@@ -190,19 +211,19 @@ pub const RECORD_OFFSET_HEARTBEAT: u32 = 4_u32;
     not(any(test, windows)),
     expect(dead_code, reason = "used by the Windows transport")
 )]
-pub(crate) const FRAMES_NAME: &str = "Local\\GarimCamera.1.Frames";
+pub(crate) const FRAMES_NAME: &str = "Local\\GarimCamera.2.Frames";
 /// The readers table's name.
 #[cfg_attr(
     not(any(test, windows)),
     expect(dead_code, reason = "used by the Windows transport")
 )]
-pub(crate) const READERS_NAME: &str = "Local\\GarimCamera.1.Readers";
+pub(crate) const READERS_NAME: &str = "Local\\GarimCamera.2.Readers";
 /// The wake event's name.
 #[cfg_attr(
     not(any(test, windows)),
     expect(dead_code, reason = "used by the Windows transport")
 )]
-pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.1.Wake";
+pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.2.Wake";
 
 /// The header at offset 0 of `Frames`. `host_state` and `published` are
 /// shared while they change and are accessed atomically; the struct itself
@@ -265,8 +286,13 @@ pub struct ReadersHeader {
     pub record_count: u32,
     /// `RECORD_SIZE`.
     pub record_size: u32,
+    /// The host's beat: counted up, wrapping, at every wake-up of the
+    /// host's reader watch while it lives, zero at creation. A reader
+    /// compares it for change only, on its own clock; it is not an
+    /// identity field and no check looks at its value.
+    pub host_beat: u32,
     /// Zero.
-    pub reserved: [u32; 3],
+    pub reserved: [u32; 2],
 }
 
 /// One reader's record; record i starts at `READERS_HEADER_SIZE + i *
@@ -307,6 +333,7 @@ const _: () = {
     assert!(offset_of!(ReadersHeader, header_size) == READERS_OFFSET_HEADER_SIZE as usize);
     assert!(offset_of!(ReadersHeader, record_count) == READERS_OFFSET_RECORD_COUNT as usize);
     assert!(offset_of!(ReadersHeader, record_size) == READERS_OFFSET_RECORD_SIZE as usize);
+    assert!(offset_of!(ReadersHeader, host_beat) == READERS_OFFSET_HOST_BEAT as usize);
     assert!(offset_of!(ReadersHeader, reserved) == READERS_OFFSET_RESERVED as usize);
     assert!(size_of::<ReaderRecord>() == RECORD_SIZE as usize);
     assert!(offset_of!(ReaderRecord, token) == RECORD_OFFSET_TOKEN as usize);
@@ -539,7 +566,7 @@ pub fn write_frames_header(out: &mut [u8]) -> Result<(), HeaderFault> {
 }
 
 /// Writes a readers header into the first `READERS_HEADER_SIZE` bytes of
-/// `out`, its reserved bytes zero. Bytes past the header (the records) are
+/// `out`, its beat and reserved bytes zero. Bytes past the header (the records) are
 /// left alone.
 ///
 /// # Errors
@@ -892,7 +919,8 @@ mod tests {
             ),
             ("record_count", offset_of!(ReadersHeader, record_count), 12),
             ("record_size", offset_of!(ReadersHeader, record_size), 16),
-            ("readers reserved", offset_of!(ReadersHeader, reserved), 20),
+            ("host_beat", offset_of!(ReadersHeader, host_beat), 20),
+            ("readers reserved", offset_of!(ReadersHeader, reserved), 24),
             ("ReaderRecord", size_of::<ReaderRecord>(), 8),
             ("token", offset_of!(ReaderRecord, token), 0),
             ("heartbeat", offset_of!(ReaderRecord, heartbeat), 4),
@@ -917,7 +945,7 @@ mod tests {
     fn a_written_frames_header_has_these_bytes() {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"GRMF");
-        for word in [1_u32, 64, 3, 3_686_464, 64, 1280, 720, 5120, 1, 1, 0] {
+        for word in [2_u32, 64, 3, 3_686_464, 64, 1280, 720, 5120, 1, 1, 0] {
             expected.extend_from_slice(&word.to_le_bytes());
         }
         expected.extend_from_slice(&[0; 16]);
@@ -928,13 +956,57 @@ mod tests {
     fn a_written_readers_header_has_these_bytes() {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"GRMR");
-        for word in [1_u32, 32, 32, 8] {
+        for word in [2_u32, 32, 32, 8] {
             expected.extend_from_slice(&word.to_le_bytes());
         }
         expected.extend_from_slice(&[0; 12]);
         let mut header = [0xAA; 32];
         write_readers_header(&mut header).unwrap();
         assert_eq!(header.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn the_beat_sits_in_the_first_reserved_word() {
+        assert_eq!(READERS_OFFSET_HOST_BEAT, 20);
+        assert_eq!(READERS_OFFSET_RESERVED, READERS_OFFSET_HOST_BEAT + 4);
+        assert_eq!(
+            READERS_OFFSET_RESERVED as usize + size_of::<[u32; 2]>(),
+            READERS_HEADER_SIZE as usize
+        );
+    }
+
+    #[test]
+    fn write_readers_header_leaves_the_beat_zero() {
+        let mut header = [0xAA; 32];
+        write_readers_header(&mut header).unwrap();
+        assert_eq!(read_u32(&header, READERS_OFFSET_HOST_BEAT), 0);
+    }
+
+    #[test]
+    fn a_table_with_a_nonzero_beat_still_counts() {
+        let records = [(0, 5, 1), (31, 6, 1)];
+        let mut memory = ReaderMemory::default();
+        let plain = scan(&table(&records), 0, &mut memory);
+        let mut beating = table(&records);
+        let mut beaten = ReaderMemory::default();
+        for beat in [1, 0x8000_0000, u32::MAX] {
+            write_u32(&mut beating, READERS_OFFSET_HOST_BEAT, beat);
+            assert_eq!(scan(&beating, 0, &mut beaten), plain, "{beat:#x}");
+        }
+    }
+
+    /// A reader whose handles were let go on a still beat keeps its record
+    /// and its token (ADR-0021's amendment of 2026-12-02); when it reopens
+    /// and counts on before the next scan, that scan sees the heartbeat
+    /// moved and counts it. Recorded as the host sees it: scans a second
+    /// apart, the reader gone from 1050 to 1700 ms, counting again after.
+    #[test]
+    fn a_reader_that_let_go_and_reopened_within_a_scan_is_not_freed() {
+        let mut memory = ReaderMemory::default();
+        for (ms, heartbeat) in [(0, 1), (1000, 30), (2000, 40), (3000, 70)] {
+            let result = scan(&table(&[(4, 0xBEEF, heartbeat)]), ms, &mut memory);
+            assert_eq!((result.counted, result.free), (bit(4), 0), "{ms}");
+        }
     }
 
     #[test]
@@ -1007,7 +1079,7 @@ mod tests {
         header[40..].fill(0xFF);
         assert_eq!(check_frames_header(&header, FRAMES_SECTION_SIZE), Ok(()));
         let mut table = table(&[]);
-        table[20..32].fill(0xFF);
+        table[READERS_OFFSET_HOST_BEAT as usize..32].fill(0xFF);
         assert!(scan_readers(&table, at(0), &mut ReaderMemory::default()).is_ok());
     }
 
@@ -1269,7 +1341,7 @@ mod tests {
     }
 
     /// Every `pub` constant of this file, which is what the header exports.
-    const EXPORTED: [(&str, u64); 48] = [
+    const EXPORTED: [(&str, u64); 51] = [
         ("LAYOUT_VERSION", LAYOUT_VERSION as u64),
         ("FRAMES_MAGIC", FRAMES_MAGIC as u64),
         ("FRAMES_HEADER_SIZE", FRAMES_HEADER_SIZE as u64),
@@ -1293,6 +1365,8 @@ mod tests {
         ("READER_TIMEOUT_MS", READER_TIMEOUT_MS as u64),
         ("HOST_RETRY_MS", HOST_RETRY_MS as u64),
         ("SCAN_GAP_MS", SCAN_GAP_MS as u64),
+        ("HOST_BEAT_PERIOD_MS", HOST_BEAT_PERIOD_MS as u64),
+        ("HOST_BEAT_TIMEOUT_MS", HOST_BEAT_TIMEOUT_MS as u64),
         ("FRAMES_OFFSET_MAGIC", FRAMES_OFFSET_MAGIC as u64),
         (
             "FRAMES_OFFSET_LAYOUT_VERSION",
@@ -1339,6 +1413,7 @@ mod tests {
             "READERS_OFFSET_RECORD_SIZE",
             READERS_OFFSET_RECORD_SIZE as u64,
         ),
+        ("READERS_OFFSET_HOST_BEAT", READERS_OFFSET_HOST_BEAT as u64),
         ("READERS_OFFSET_RESERVED", READERS_OFFSET_RESERVED as u64),
         ("RECORD_OFFSET_TOKEN", RECORD_OFFSET_TOKEN as u64),
         ("RECORD_OFFSET_HEARTBEAT", RECORD_OFFSET_HEARTBEAT as u64),
@@ -1538,6 +1613,8 @@ mod tests {
         let free = [(0, 0, 0); 32];
         let full: Vec<(u32, u32, u32)> = (0..32).map(|i| (i, 0x100 + i, 1)).collect();
         let remembered = std::array::from_fn(|i| (0x100 + i as u32, 1, 0));
+        let mut beating = table(&full);
+        write_u32(&mut beating, READERS_OFFSET_HOST_BEAT, 0x8000_0001);
         let mut bad_magic = table(&[]);
         bad_magic[0] ^= 1;
         let seeds = [
@@ -1581,6 +1658,10 @@ mod tests {
                 readers_seed(100, (5000, false), remembered, &table(&full)),
             ),
             ("bad_magic", readers_seed(0, (0, false), free, &bad_magic)),
+            (
+                "nonzero_beat",
+                readers_seed(1500, (1000, false), remembered, &beating),
+            ),
             (
                 "short_table",
                 readers_seed(0, (0, false), free, &table(&[])[..287]),

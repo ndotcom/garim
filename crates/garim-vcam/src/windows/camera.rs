@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! [`SectionCamera`]: the [`VirtualCamera`] of Windows over the three named
-//! objects of ADR-0021.
+//! [`SectionCamera`]: the [`VirtualCamera`] of Windows over `Frames`, the
+//! one named object of ADR-0021 the transport owns (`Readers` and `Wake`
+//! are the reader watch's, ADR-0021's amendment of 2026-12-02).
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use garim_core::{FrameSize, OutputLoan, Published, Recovery, Stage, StageError};
 
 use super::layout::{HEIGHT, HOST_RUNNING, HOST_STOPPING, WIDTH};
-use super::objects::{CreateError, Descriptors, Names, Objects};
-use super::readers::{self, Hook, Shared, SpawnWorker, Worker};
-use super::sys::{self, FramesView, Handle, MEDIUM_RID, SysError, TableView};
-use super::tries::{Held, TRY_INTERVAL_MS, Tries};
+use super::objects::{CreateError, Descriptors, FramesObject, Names};
+use super::sys::{self, FramesView, Handle, MEDIUM_RID, SysError};
+use super::tries::{Held, Tries};
 use super::writer::FramesWriter;
-use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
+use crate::camera::{SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::sealed::Sealed;
 
 const FATAL: StageError = StageError {
@@ -31,10 +30,12 @@ const WAIT_FOR_DEVICE: StageError = StageError {
     recovery: Recovery::WaitForDevice,
 };
 
-/// The [`VirtualCamera`] of Windows: creates `Local\GarimCamera.1.Frames`,
-/// `...Readers` and `...Wake` (ADR-0021) when it starts and writes each
-/// frame into the slot after the newest; a worker thread of its own turns
-/// the readers table into the reader count.
+/// The [`VirtualCamera`] of Windows: creates `Local\GarimCamera.2.Frames`
+/// (ADR-0021) when it starts and writes each frame into the slot after the
+/// newest. It reports no reader count of its own: its signals' readers stay
+/// `Unknown`, and the count comes from the process's reader watch
+/// (`system_reader_watch`), the one source of it (ADR-0012 and ADR-0021,
+/// amendments of 2026-12-02).
 ///
 /// Built and owned by the output thread, like every transport; not
 /// `Send`. [`VirtualCamera::start`] creates the objects at most once a
@@ -48,8 +49,7 @@ const WAIT_FOR_DEVICE: StageError = StageError {
 /// leaves `NotFeeding`, and the first frame sent makes it `Unknown`
 /// (feeding, not judged). A send never
 /// gives `Dropped`: three overwriting slots always have room. A send
-/// allocates nothing, except when it replaces a worker thread that ended
-/// (at most once a second; a thread and its name). A host in an
+/// allocates nothing. A host in an
 /// AppContainer or with a restricted token (not supported, ADR-0021)
 /// would read the namespace's access-denied as a held name. No frame
 /// byte, address, SID or table content is logged; events carry the stage,
@@ -69,12 +69,13 @@ pub struct SectionCamera {
     /// What a `start` that is not due returns: the last real try's error.
     last_error: StageError,
     feeding: Option<Feeding>,
-    hook: Hook,
-    /// Starts a worker: `Worker::spawn`, or a failing one in tests.
-    spawn: SpawnWorker,
     /// Real tries made: the tests' count of the create seam.
     #[cfg(test)]
     creates: usize,
+    /// A failure every real try returns instead of creating: the tests'
+    /// way to a failed call on a free name.
+    #[cfg(test)]
+    fail_open: Option<SysError>,
 }
 
 impl SectionCamera {
@@ -123,10 +124,10 @@ impl SectionCamera {
             tries: Tries::default(),
             last_error: RESTART,
             feeding: None,
-            hook: Arc::new(|| {}),
-            spawn: Worker::spawn,
             #[cfg(test)]
             creates: 0,
+            #[cfg(test)]
+            fail_open: None,
         })
     }
 
@@ -148,14 +149,16 @@ impl SectionCamera {
         self.signals.set_session(session);
     }
 
-    /// One real try: the objects, both headers and the worker.
+    /// One real try: `Frames` and its header.
     fn open(&mut self) -> Result<Feeding, CreateError> {
         #[cfg(test)]
         {
             self.creates += 1;
+            if let Some(error) = self.fail_open {
+                return Err(CreateError::System(error));
+            }
         }
-        let objects = Objects::create(&self.names, &self.descriptors)?;
-        Feeding::begin(objects, &self.signals, &self.hook, self.spawn, self.now())
+        Feeding::begin(FramesObject::create(&self.names, &self.descriptors)?)
     }
 }
 
@@ -178,25 +181,17 @@ fn system_failure(call: &'static str, error: SysError) -> StageError {
 impl Sealed for SectionCamera {}
 
 impl VirtualCamera for SectionCamera {
-    /// As the trait says, never `Dropped`. While feeding, a worker thread
-    /// that has ended is replaced at most once a second, and the frame is
-    /// sent all the same; the readers read `Unknown` until the new worker's
-    /// first scan. Only that replacement allocates (a thread and its name);
-    /// every other send allocates nothing.
+    /// As the trait says, never `Dropped`. Allocates nothing.
     fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
     {
-        // Read before `make`, which borrows the staging buffer until the
-        // proof is written; nothing a driver can see happens here.
-        let now = self.now();
         let Some(proof) = self.staging.lend_and_check(make)? else {
             return Ok(SendOutcome::NothingToSend);
         };
         let Some(feeding) = &mut self.feeding else {
             return Ok(SendOutcome::NotFeeding);
         };
-        feeding.replace_ended_worker(&self.signals, &self.hook, self.spawn, now);
         if !feeding
             .writer
             .write(&mut feeding.view, proof.bytes(), sys::counter)
@@ -213,16 +208,15 @@ impl VirtualCamera for SectionCamera {
         Ok(SendOutcome::Sent)
     }
 
-    /// Creates the three objects with the descriptors of ADR-0021, writes
-    /// both headers (state starting) and starts the worker, which scans at
-    /// once. A no-op while feeding. A real try is made at most once a
-    /// second; between real tries `start` touches nothing in the system
-    /// and returns the last real try's error. `WaitForDevice` when a name
-    /// is held (whatever was created is closed); `Restart` when a system
-    /// call fails, with its code logged. A real try writes the session
-    /// `NotFeeding` first and leaves it there on a success or a failed
-    /// call; a held name reads as [`SectionCamera`] says. The readers read
-    /// `Unknown` after any failure.
+    /// Creates `Frames` with the descriptor of ADR-0021 and writes its
+    /// header (state starting). A no-op while feeding. A real try is made
+    /// at most once a second; between real tries `start` touches nothing
+    /// in the system and returns the last real try's error.
+    /// `WaitForDevice` when the name is held; `Restart` when a system call
+    /// fails, with its code logged.
+    /// A real try writes the session `NotFeeding` first and leaves it there
+    /// on a success or a failed call; a held name reads as
+    /// [`SectionCamera`] says.
     fn start(&mut self) -> Result<(), StageError> {
         if self.feeding.is_some() {
             return Ok(());
@@ -249,20 +243,17 @@ impl VirtualCamera for SectionCamera {
             }
             Err(CreateError::System(error)) => system_failure("create", error),
         };
-        self.signals.set_readers(ReaderCount::Unknown);
         self.last_error = error;
         Err(error)
     }
 
-    /// Writes the state stopping, sets the worker's stop event and joins
-    /// it, then unmaps and closes everything; the session reads
-    /// `NotFeeding` and the readers `Unknown` (an application may still
-    /// read the filter). The next `start` tries at once.
+    /// Writes the state stopping, then unmaps and closes `Frames`; the
+    /// session reads `NotFeeding`. `Readers` and `Wake`, the reader
+    /// watch's, are not touched. The next `start` tries at once.
     fn stop(&mut self) {
         self.feeding = None;
         self.tries.forget();
         self.signals.set_session(SessionState::NotFeeding);
-        self.signals.set_readers(ReaderCount::Unknown);
     }
 
     fn signals(&self) -> Signals {
@@ -277,131 +268,38 @@ impl Drop for SectionCamera {
 }
 
 /// One feeding session: the `Frames` handle and view, owned by the output
-/// thread, and what it shares with the worker.
+/// thread.
 #[derive(Debug)]
 struct Feeding {
     view: FramesView,
     writer: FramesWriter,
     /// Kept open while feeding; the view alone would keep the section.
     _frames: Handle,
-    shared: Arc<Shared>,
-    /// `None` only inside `drop`.
-    worker: Option<Worker>,
-    /// When the worker was last started, on the transport's clock.
-    spawned_at: Duration,
     /// Whether `HOST_RUNNING` has been written.
     running: bool,
-    /// Workers started: the tests' count.
-    #[cfg(test)]
-    spawns: usize,
 }
 
 impl Feeding {
-    /// The headers, the shared part and the worker. When anything after the
-    /// frames header fails, the header says stopping before the objects
-    /// close, so a filter that opened them in that window does not wait on
-    /// "starting" until its own allowance ends.
-    fn begin(
-        objects: Objects,
-        signals: &Signals,
-        hook: &Hook,
-        spawn: SpawnWorker,
-        now: Duration,
-    ) -> Result<Feeding, CreateError> {
-        let Objects {
-            frames,
-            frames_view,
-            readers,
-            table,
-            wake,
-        } = objects;
+    /// The frames header, written with the magic last.
+    fn begin(frames: FramesObject) -> Result<Feeding, CreateError> {
+        let FramesObject { frames, view } = frames;
         // Not reached with views of the layout's size; code 0 says "no
         // system error" in the log.
-        let writer = FramesWriter::init(&frames_view).ok_or(CreateError::System(SysError(0)))?;
-        let started = Feeding::share(table, readers, wake, signals, hook, spawn);
-        let (shared, worker) = started.inspect_err(|_| {
-            FramesWriter::set_state(&frames_view, HOST_STOPPING);
-        })?;
+        let writer = FramesWriter::init(&view).ok_or(CreateError::System(SysError(0)))?;
         Ok(Feeding {
-            view: frames_view,
+            view,
             writer,
             _frames: frames,
-            shared,
-            worker: Some(worker),
-            spawned_at: now,
             running: false,
-            #[cfg(test)]
-            spawns: 1,
         })
-    }
-
-    /// The readers header, the stop event and the worker.
-    fn share(
-        table: TableView,
-        readers: Handle,
-        wake: Handle,
-        signals: &Signals,
-        hook: &Hook,
-        spawn: SpawnWorker,
-    ) -> Result<(Arc<Shared>, Worker), CreateError> {
-        readers::init_table(&table).ok_or(CreateError::System(SysError(0)))?;
-        let shared = Arc::new(Shared {
-            table,
-            _readers: readers,
-            wake,
-            stop: sys::private_event()?,
-        });
-        let worker = spawn(Arc::clone(&shared), signals.clone(), Arc::clone(hook))?;
-        Ok((shared, worker))
-    }
-
-    /// Starts a new worker when the last one has ended, at most once a
-    /// `TRY_INTERVAL_MS`. A failed start is logged and tried again later.
-    fn replace_ended_worker(
-        &mut self,
-        signals: &Signals,
-        hook: &Hook,
-        spawn: SpawnWorker,
-        now: Duration,
-    ) {
-        if !self.worker.as_ref().is_some_and(Worker::is_finished) {
-            return;
-        }
-        if now.saturating_sub(self.spawned_at) < Duration::from_millis(u64::from(TRY_INTERVAL_MS)) {
-            return;
-        }
-        self.spawned_at = now;
-        signals.set_readers(ReaderCount::Unknown);
-        match spawn(Arc::clone(&self.shared), signals.clone(), Arc::clone(hook)) {
-            Ok(worker) => {
-                #[cfg(test)]
-                {
-                    self.spawns += 1;
-                }
-                if let Some(ended) = self.worker.replace(worker) {
-                    ended.reap();
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    stage = "output",
-                    code = error.0,
-                    "the readers worker did not start"
-                );
-            }
-        }
     }
 }
 
 impl Drop for Feeding {
-    /// Stopping first, then the worker stopped and joined, and only then
-    /// (as the fields drop) the views unmapped and the handles closed: a
-    /// handle is never closed while the worker waits on it.
+    /// Stopping first, and only then (as the fields drop) the view unmapped
+    /// and the handle closed.
     fn drop(&mut self) {
         FramesWriter::set_state(&self.view, HOST_STOPPING);
-        if let Some(worker) = self.worker.take() {
-            worker.stop_and_join(&self.shared);
-        }
     }
 }
 
@@ -416,12 +314,8 @@ impl SectionCamera {
         SectionCamera::build(size, names)
     }
 
-    pub(super) fn set_spawn(&mut self, spawn: SpawnWorker) {
-        self.spawn = spawn;
-    }
-
-    pub(super) fn set_hook(&mut self, hook: Hook) {
-        self.hook = hook;
+    pub(super) fn fail_open(&mut self, error: Option<SysError>) {
+        self.fail_open = error;
     }
 
     pub(super) fn creates(&self) -> usize {
@@ -430,20 +324,5 @@ impl SectionCamera {
 
     pub(super) fn names(&self) -> &Names {
         &self.names
-    }
-
-    pub(super) fn spawns(&self) -> Option<usize> {
-        self.feeding.as_ref().map(|feeding| feeding.spawns)
-    }
-
-    pub(super) fn shared(&self) -> Option<std::sync::Weak<Shared>> {
-        self.feeding
-            .as_ref()
-            .map(|feeding| Arc::downgrade(&feeding.shared))
-    }
-
-    pub(super) fn worker_finished(&self) -> Option<bool> {
-        let feeding = self.feeding.as_ref()?;
-        Some(feeding.worker.as_ref().is_none_or(Worker::is_finished))
     }
 }

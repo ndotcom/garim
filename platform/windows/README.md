@@ -109,7 +109,7 @@ again in all cases. On the Windows 11 on ARM guest the native `regsvr32`
 What the filter does on each tick (`frame_source.*`, `frame_reader.*`; the
 rules are ADR-0021's and ADR-0012 rule 1's):
 
-- It opens `Local\GarimCamera.1.Frames` read only (`FILE_MAP_READ |
+- It opens `Local\GarimCamera.2.Frames` read only (`FILE_MAP_READ |
   READ_CONTROL`), never creates it, and trusts it only when its owner is the
   user the filter runs as (compared by value) and its label is medium or
   higher and explicit: set on the object itself, not inherited and not

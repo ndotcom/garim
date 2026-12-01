@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Windows transport against the real system: the objects and their
-//! access, the frame writer stepped by a reader in the test, the trait's
-//! outcomes, and the worker. Every test uses names with a tag unique to
-//! the process and the test, so tests run in parallel and beside a host.
-//! No test sleeps: waits on the worker go through a channel or a bounded
-//! loop of yields.
+//! The Windows transport and reader watch against the real system: the
+//! objects and their access, the frame writer stepped by a reader in the
+//! test, the transport's outcomes, and the watch's worker. Every test uses
+//! names with a tag unique to the process and the test, so tests run in
+//! parallel and beside a host. No test sleeps: the watch's worker is held
+//! after each turn by a hook that waits for the test (a `Gate`), its clock
+//! is fixed by the test, and other waits go through a channel or a bounded
+//! loop of yields. A test that needs one of the worker's own timeouts (one
+//! second) waits for it through the gate.
 //!
 //! The access tests run checks on a thread that impersonates the process's
 //! token at a lowered integrity level, and fail when that cannot be set up.
 //! Set `GARIM_TEST_LEVELS=optional` only where a level cannot be made (a
 //! process already below the level asked for); they then print "not shown"
-//! instead. On the Windows test machines and on CI it stays unset.
+//! instead. On the Windows test machines and on CI it stays unset. A
+//! process (not a thread) below medium integrity is not made by these
+//! tests: what the watch does there is `admit`'s pure rule, tested in
+//! `watch_plan`, and is not shown on the system.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use garim_core::test_support::{fake_plan, fixed_generation};
@@ -26,22 +33,26 @@ use garim_core::{
 use super::camera::SectionCamera;
 use super::layout::{
     FRAMES_HEADER_SIZE, FRAMES_MAGIC, FRAMES_OFFSET_HOST_STATE, FRAMES_OFFSET_MAGIC,
-    FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_RUNNING, HOST_STARTING, HOST_STOPPING,
-    READERS_HEADER_SIZE, RECORD_SIZE, ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE,
-    SLOT_OFFSET_STAMP, SLOT_SIZE, check_frames_header,
+    FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_BEAT_PERIOD_MS, HOST_RUNNING, HOST_STARTING,
+    HOST_STOPPING, READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT, RECORD_SIZE,
+    ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE,
+    check_frames_header,
 };
 use super::objects::{
-    CreateError, Descriptors, Names, Objects, frames_sddl, readers_sddl, wake_sddl,
+    CreateError, Descriptors, FramesObject, Names, TableObjects, frames_sddl, readers_sddl,
+    wake_sddl,
 };
-use super::readers::{self, Hook, Worker};
+use super::readers;
 use super::sys::testing::{
     ReadView, create_mutex, impersonate_at, map_read, normalised, open_event, open_section,
     owner_of, security_of,
 };
 use super::sys::{self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, SysError, TableView, Waited};
+use super::watch::{self, Hook, PROCESS_WATCH, Seams, Watch};
+use super::watch_plan::{Turn, WAKE_TIMEOUT_MS, Woke};
 use super::writer::FramesWriter;
 use crate::VirtualCamera;
-use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals};
+use crate::camera::{ReaderCount, SendOutcome, SessionState, Written};
 
 const LOW_RID: u32 = 0x1000;
 const FILE_MAP_READ: u32 = 4;
@@ -116,26 +127,18 @@ fn print_level() {
     println!("the test process runs at {level} integrity");
 }
 
-/// A reader opening the objects by name as the filter will: `Frames`
-/// read-only, `Readers` for writing, `Wake` to set.
-struct TestReader {
+/// A reader opening `Frames` by name read-only, as the filter will.
+struct FramesReader {
     _frames: Handle,
     frames: ReadView,
-    _readers: Handle,
-    table: TableView,
-    wake: Handle,
 }
 
-impl TestReader {
-    fn open(names: &Names) -> TestReader {
+impl FramesReader {
+    fn open(names: &Names) -> FramesReader {
         let frames = open_section(names.frames(), FILE_MAP_READ).unwrap();
-        let readers = open_section(names.readers(), FILE_MAP_WRITE).unwrap();
-        TestReader {
+        FramesReader {
             frames: map_read(&frames, FRAMES_SECTION_SIZE).unwrap(),
             _frames: frames,
-            table: sys::map_table(&readers).unwrap(),
-            _readers: readers,
-            wake: open_event(names.wake(), EVENT_MODIFY_STATE).unwrap(),
         }
     }
 
@@ -163,12 +166,43 @@ impl TestReader {
         );
         out
     }
+}
+
+/// A reader opening `Readers` for writing and `Wake` to set, as the filter
+/// will.
+struct TableReader {
+    _readers: Handle,
+    table: TableView,
+    wake: Handle,
+}
+
+impl TableReader {
+    fn open(names: &Names) -> TableReader {
+        let readers = open_section(names.readers(), FILE_MAP_WRITE).unwrap();
+        TableReader {
+            table: sys::map_table(&readers).unwrap(),
+            _readers: readers,
+            wake: open_event(names.wake(), EVENT_MODIFY_STATE).unwrap(),
+        }
+    }
 
     /// Claims record `record` with `token`, as a streaming filter does.
     fn claim(&self, record: u32, token: u32) {
         token_word(&self.table, record)
             .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
             .unwrap();
+    }
+
+    fn set_wake(&self) {
+        sys::set(&self.wake).unwrap();
+    }
+
+    fn beat(&self) -> u32 {
+        self.word(READERS_OFFSET_HOST_BEAT).load(Ordering::SeqCst)
+    }
+
+    fn word(&self, offset: u32) -> &AtomicU32 {
+        self.table.word(offset as usize / 4).unwrap()
     }
 }
 
@@ -225,21 +259,119 @@ fn send_neutral(camera: &mut SectionCamera) -> Result<SendOutcome, StageError> {
     })
 }
 
-fn objects(names: &Names) -> Objects {
-    Objects::create(names, &descriptors()).unwrap()
+fn frames_object(names: &Names) -> FramesObject {
+    FramesObject::create(names, &descriptors()).unwrap()
 }
 
-/// A hook that reports each scan on a channel.
-fn scan_channel() -> (Hook, std::sync::mpsc::Receiver<()>) {
-    let (sender, scans) = sync_channel(64);
-    let sender = Mutex::new(sender);
-    let hook: Hook = Arc::new(move || {
-        let _ = sender
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .try_send(());
+/// `Readers` and `Wake`, the table's header written.
+fn table_objects(names: &Names) -> TableObjects {
+    let made = TableObjects::create(names, &descriptors()).unwrap();
+    readers::init_table(&made.table).unwrap();
+    made
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The test's side of a gated hook: the worker reports each turn and the
+/// wait it will make next, then waits for `step` before it makes it.
+/// Dropping the gate lets the worker run free.
+struct Gate {
+    turns: Receiver<(Woke, Turn, u32)>,
+    go: Sender<()>,
+    /// The next wait the last turn reported, in milliseconds.
+    wait: Cell<u32>,
+}
+
+impl Gate {
+    /// The next turn; the worker is held after it.
+    fn next(&self) -> (Woke, Turn) {
+        let (woke, turn, wait) = self.turns.recv_timeout(BOUND).unwrap();
+        self.wait.set(wait);
+        (woke, turn)
+    }
+
+    /// The wait the worker makes after the turn `next` returned.
+    fn wait(&self) -> u32 {
+        self.wait.get()
+    }
+
+    /// Lets the held worker wait, and returns its next turn.
+    fn step(&self) -> (Woke, Turn) {
+        self.go.send(()).unwrap();
+        self.next()
+    }
+}
+
+fn gated() -> (Hook, Gate) {
+    let (report, turns) = channel();
+    let (go, wait) = channel::<()>();
+    let (report, wait) = (Mutex::new(report), Mutex::new(wait));
+    let hook: Hook = Arc::new(move |woke, turn, next_wait| {
+        let _ = lock(&report).send((woke, turn, next_wait));
+        let _ = lock(&wait).recv();
     });
-    (hook, scans)
+    let gate = Gate {
+        turns,
+        go,
+        wait: Cell::new(0),
+    };
+    (hook, gate)
+}
+
+/// A watch on fresh tagged names with a gated hook and its clock fixed at
+/// 0. Fields drop in order: the gate first, so the held worker runs free
+/// before the watch's drop joins it.
+struct Watched {
+    gate: Gate,
+    watch: Watch,
+    names: Names,
+}
+
+fn watched() -> Watched {
+    watched_on(&tag(), Seams::default())
+}
+
+fn watched_on(tag: &str, seams: Seams) -> Watched {
+    let (hook, gate) = gated();
+    let inner = seams.hook;
+    let hook: Hook = Arc::new(move |woke, turn, next_wait| {
+        inner(woke, turn, next_wait);
+        hook(woke, turn, next_wait);
+    });
+    let seams = Seams {
+        hook,
+        now: Some(at(0)),
+        ..seams
+    };
+    Watched {
+        gate,
+        watch: Watch::build(Names::tagged(tag), seams).unwrap(),
+        names: Names::tagged(tag),
+    }
+}
+
+/// Seams with the clock fixed at 0 and the worker's waits cut short, for
+/// a watch whose worker the test drives by moving the clock.
+fn quick() -> Seams {
+    Seams {
+        now: Some(at(0)),
+        quick_waits: true,
+        ..Seams::default()
+    }
+}
+
+/// A watch on a tag whose `Readers` name a mutex holds, with no gate (it
+/// never turns while held): `quick`'s seams, so each try is made as soon
+/// as the test's clock makes it due.
+fn watch_on_a_held_name() -> (Watch, Handle, Names) {
+    let tag = tag();
+    let names = Names::tagged(&tag);
+    let mutex = create_mutex(names.readers()).unwrap();
+    let seams = quick();
+    let watch = Watch::build(Names::tagged(&tag), seams).unwrap();
+    (watch, mutex, names)
 }
 
 // Objects.
@@ -248,12 +380,13 @@ fn scan_channel() -> (Hook, std::sync::mpsc::Receiver<()>) {
 fn the_descriptors_read_back_as_written() {
     print_level();
     let names = Names::tagged(&tag());
-    let made = objects(&names);
+    let frames = frames_object(&names);
+    let table = table_objects(&names);
     let user = sys::user_sid().unwrap();
     let cases = [
-        (&made.frames, frames_sddl(&user)),
-        (&made.readers, readers_sddl(&user)),
-        (&made.wake, wake_sddl(&user)),
+        (&frames.frames, frames_sddl(&user)),
+        (&table.readers, readers_sddl(&user)),
+        (&table.wake, wake_sddl(&user)),
     ];
     for (handle, sddl) in cases {
         let read = security_of(handle).unwrap();
@@ -293,7 +426,8 @@ fn assert_owned_by_the_user(handle: &Handle) {
 #[test]
 fn a_reader_reads_the_owner_and_the_label() {
     let names = Names::tagged(&tag());
-    let _made = objects(&names);
+    let _frames = frames_object(&names);
+    let _table = table_objects(&names);
     let opened = [
         open_section(names.frames(), READ_CONTROL | FILE_MAP_READ).unwrap(),
         open_section(names.readers(), READ_CONTROL | FILE_MAP_WRITE).unwrap(),
@@ -309,25 +443,44 @@ fn a_reader_reads_the_owner_and_the_label() {
 #[test]
 fn a_second_create_is_taken_and_leaves_the_first_untouched() {
     let names = Names::tagged(&tag());
-    let mut first = objects(&names);
-    let mut writer = FramesWriter::init(&first.frames_view).unwrap();
-    assert!(writer.write(&mut first.frames_view, &picture(7), || 99));
+    let mut first = frames_object(&names);
+    let mut writer = FramesWriter::init(&first.view).unwrap();
+    assert!(writer.write(&mut first.view, &picture(7), || 99));
     assert_eq!(
-        Objects::create(&names, &descriptors()).unwrap_err(),
+        FramesObject::create(&names, &descriptors()).unwrap_err(),
         CreateError::Taken
     );
-    let reader = TestReader::open(&names);
+    let reader = FramesReader::open(&names);
     assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 2);
     assert_eq!((reader.sequence(1), reader.stamp(1)), (2, 99));
     assert_eq!(reader.pixels(1), picture(7));
 }
 
 #[test]
+fn a_second_table_create_is_taken_and_leaves_the_first_untouched() {
+    let names = Names::tagged(&tag());
+    let first = table_objects(&names);
+    token_word(&first.table, 3).store(7, Ordering::SeqCst);
+    assert_eq!(
+        TableObjects::create(&names, &descriptors()).unwrap_err(),
+        CreateError::Taken
+    );
+    let reader = TableReader::open(&names);
+    assert_eq!(reader.word(0).load(Ordering::SeqCst), READERS_MAGIC);
+    assert_eq!(token_word(&reader.table, 3).load(Ordering::SeqCst), 7);
+}
+
+#[test]
 fn a_name_held_by_another_object_type_is_taken() {
     let names = Names::tagged(&tag());
-    let _mutex = create_mutex(names.frames()).unwrap();
+    let _frames = create_mutex(names.frames()).unwrap();
+    let _readers = create_mutex(names.readers()).unwrap();
     assert_eq!(
-        Objects::create(&names, &descriptors()).unwrap_err(),
+        FramesObject::create(&names, &descriptors()).unwrap_err(),
+        CreateError::Taken
+    );
+    assert_eq!(
+        TableObjects::create(&names, &descriptors()).unwrap_err(),
         CreateError::Taken
     );
 }
@@ -344,42 +497,28 @@ fn a_name_held_with_an_open_descriptor_is_taken() {
         Ok(Created::Exists)
     ));
     assert_eq!(
-        Objects::create(&names, &descriptors()).unwrap_err(),
+        FramesObject::create(&names, &descriptors()).unwrap_err(),
         CreateError::Taken
     );
 }
 
 #[test]
-fn a_taken_wake_name_closes_both_sections_just_made() {
+fn a_taken_wake_name_closes_the_readers_just_made() {
     let names = Names::tagged(&tag());
     let mutex = create_mutex(names.wake()).unwrap();
     assert_eq!(
-        Objects::create(&names, &descriptors()).unwrap_err(),
+        TableObjects::create(&names, &descriptors()).unwrap_err(),
         CreateError::Taken
     );
-    assert!(open_section(names.frames(), FILE_MAP_READ).is_err());
     assert!(open_section(names.readers(), FILE_MAP_READ).is_err());
     drop(mutex);
-    assert!(Objects::create(&names, &descriptors()).is_ok());
-}
-
-#[test]
-fn a_taken_readers_name_closes_the_frames_just_made() {
-    let names = Names::tagged(&tag());
-    let mutex = create_mutex(names.readers()).unwrap();
-    assert_eq!(
-        Objects::create(&names, &descriptors()).unwrap_err(),
-        CreateError::Taken
-    );
-    assert!(open_section(names.frames(), FILE_MAP_READ).is_err());
-    drop(mutex);
-    assert!(Objects::create(&names, &descriptors()).is_ok());
+    assert!(TableObjects::create(&names, &descriptors()).is_ok());
 }
 
 #[test]
 fn the_frames_section_cannot_be_opened_for_writing() {
     let names = Names::tagged(&tag());
-    let _made = objects(&names);
+    let _made = frames_object(&names);
     assert_eq!(
         open_section(names.frames(), FILE_MAP_WRITE).unwrap_err(),
         SysError(ERROR_ACCESS_DENIED)
@@ -391,12 +530,11 @@ fn the_frames_section_cannot_be_opened_for_writing() {
 #[test]
 fn the_reader_can_claim_and_set_wake() {
     let names = Names::tagged(&tag());
-    let made = objects(&names);
-    readers::init_table(&made.table).unwrap();
-    let reader = TestReader::open(&names);
+    let made = table_objects(&names);
+    let reader = TableReader::open(&names);
     reader.claim(5, 0xABCD);
     assert_eq!(token_word(&made.table, 5).load(Ordering::SeqCst), 0xABCD);
-    sys::set(&reader.wake).unwrap();
+    reader.set_wake();
     let stop = sys::private_event().unwrap();
     assert_eq!(sys::wait_two(&stop, &made.wake, 0), Waited::Second);
 }
@@ -404,8 +542,8 @@ fn the_reader_can_claim_and_set_wake() {
 #[test]
 fn the_frames_section_has_the_layouts_size() {
     let names = Names::tagged(&tag());
-    let _made = objects(&names);
-    let reader = TestReader::open(&names);
+    let _made = frames_object(&names);
+    let reader = FramesReader::open(&names);
     let region = reader.frames.region_size();
     assert!(region as u64 >= FRAMES_SECTION_SIZE, "{region}");
     assert!((region as u64) < FRAMES_SECTION_SIZE + 4096, "{region}");
@@ -450,9 +588,9 @@ fn shown(name: &str, shown: bool) {
 fn a_medium_reader_reads_frames_and_cannot_write_them() {
     print_level();
     let names = Names::tagged(&tag());
-    let mut made = objects(&names);
-    let mut writer = FramesWriter::init(&made.frames_view).unwrap();
-    assert!(writer.write(&mut made.frames_view, &picture(3), || 1));
+    let mut made = frames_object(&names);
+    let mut writer = FramesWriter::init(&made.view).unwrap();
+    assert!(writer.write(&mut made.view, &picture(3), || 1));
     let ran = at_level(MEDIUM_RID, || {
         assert_eq!(sys::integrity_rid().unwrap(), MEDIUM_RID);
         let reader = open_section(names.frames(), FILE_MAP_READ).unwrap();
@@ -474,12 +612,11 @@ fn a_medium_reader_reads_frames_and_cannot_write_them() {
 fn a_medium_reader_claims_a_record_and_sets_wake() {
     print_level();
     let names = Names::tagged(&tag());
-    let made = objects(&names);
-    readers::init_table(&made.table).unwrap();
+    let made = table_objects(&names);
     let ran = at_level(MEDIUM_RID, || {
-        let reader = TestReader::open(&names);
+        let reader = TableReader::open(&names);
         reader.claim(0, 42);
-        sys::set(&reader.wake).unwrap();
+        reader.set_wake();
     });
     shown("a_medium_reader_claims_a_record_and_sets_wake", ran);
     if ran {
@@ -493,7 +630,8 @@ fn a_medium_reader_claims_a_record_and_sets_wake() {
 fn a_low_reader_reads_frames_and_writes_nothing() {
     print_level();
     let names = Names::tagged(&tag());
-    let _made = objects(&names);
+    let _frames = frames_object(&names);
+    let _table = table_objects(&names);
     let ran = at_level(LOW_RID, || {
         assert_eq!(sys::integrity_rid().unwrap(), LOW_RID);
         let reader = open_section(names.frames(), FILE_MAP_READ).unwrap();
@@ -511,6 +649,27 @@ fn a_low_integrity_process_gets_no_transport() {
         assert_eq!(SectionCamera::with_tag(size(), &tag()).err(), Some(FATAL));
     });
     shown("a_low_integrity_process_gets_no_transport", ran);
+}
+
+/// A thread that impersonates gets no watch, at whatever level, and the
+/// process's one watch is not used up by the refusal. What the low thread
+/// shows is the impersonation rule; a low-integrity process is `admit`'s
+/// pure test only (see the module's note).
+#[test]
+fn an_impersonating_thread_gets_no_watch() {
+    let own = sys::integrity_rid().unwrap();
+    for rid in [own, MEDIUM_RID, LOW_RID] {
+        let ran = at_level(rid, || {
+            assert!(sys::impersonating().unwrap());
+            assert!(watch::system_reader_watch().is_none());
+        });
+        shown(
+            &format!("an_impersonating_thread_gets_no_watch at {rid:#x}"),
+            ran,
+        );
+    }
+    assert!(!sys::impersonating().unwrap());
+    assert!(!PROCESS_WATCH.load(Ordering::SeqCst));
 }
 
 /// `WRITE_DAC` and `WRITE_OWNER` are refused on all three objects.
@@ -535,7 +694,8 @@ fn refuses_descriptor_changes(names: &Names) {
 fn the_user_cannot_change_a_descriptor() {
     print_level();
     let names = Names::tagged(&tag());
-    let _made = objects(&names);
+    let _frames = frames_object(&names);
+    let _table = table_objects(&names);
     let own = sys::integrity_rid().unwrap();
     let ran = at_level(own, || refuses_descriptor_changes(&names));
     shown(
@@ -546,28 +706,31 @@ fn the_user_cannot_change_a_descriptor() {
     shown("the_user_cannot_change_a_descriptor at medium", ran);
 }
 
-/// The product's normal case: a host at medium creates the objects, and a
-/// reader at medium opens and claims.
+/// The product's normal case: a host at medium creates the objects, a
+/// reader at medium opens and claims, and a transport and a watch made at
+/// medium run.
 #[test]
 fn a_medium_host_creates_the_objects() {
     print_level();
     let names = Names::tagged(&tag());
     let ran = at_level(MEDIUM_RID, || {
-        let made = objects(&names);
-        readers::init_table(&made.table).unwrap();
-        for handle in [&made.frames, &made.readers, &made.wake] {
+        let frames = frames_object(&names);
+        let table = table_objects(&names);
+        for handle in [&frames.frames, &table.readers, &table.wake] {
             let read = security_of(handle).unwrap();
             assert_owned_by_the_user(handle);
             assert!(read.contains("D:P("), "read {read}");
             assert!(read.ends_with("(ML;;NW;;;ME)"), "read {read}");
         }
-        let reader = TestReader::open(&names);
+        let reader = TableReader::open(&names);
         reader.claim(1, 9);
-        sys::set(&reader.wake).unwrap();
-        assert_eq!(token_word(&made.table, 1).load(Ordering::SeqCst), 9);
+        reader.set_wake();
+        assert_eq!(token_word(&table.table, 1).load(Ordering::SeqCst), 9);
         let mut camera = camera();
         camera.start().unwrap();
         assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+        let watch = Watch::build(Names::tagged(&tag()), Seams::default()).unwrap();
+        assert!(wait_until(|| watch.readers() == ReaderCount::Known(0)));
     });
     shown("a_medium_host_creates_the_objects", ran);
 }
@@ -577,10 +740,10 @@ fn a_medium_host_creates_the_objects() {
 #[test]
 fn the_magic_is_stored_last() {
     let names = Names::tagged(&tag());
-    let made = objects(&names);
-    let reader = TestReader::open(&names);
+    let made = frames_object(&names);
+    let reader = FramesReader::open(&names);
     let mut before = None;
-    let writer = FramesWriter::init_with(&made.frames_view, || {
+    let writer = FramesWriter::init_with(&made.view, || {
         before = Some((
             reader.header(FRAMES_OFFSET_MAGIC),
             reader.header(FRAMES_OFFSET_HOST_STATE),
@@ -596,11 +759,11 @@ fn the_magic_is_stored_last() {
 #[test]
 fn a_frame_is_read_back_whole() {
     let names = Names::tagged(&tag());
-    let mut made = objects(&names);
-    let mut writer = FramesWriter::init(&made.frames_view).unwrap();
+    let mut made = frames_object(&names);
+    let mut writer = FramesWriter::init(&made.view).unwrap();
     let frame: Vec<u8> = (0..PIXEL_BYTES).map(|i| (i % 251) as u8).collect();
-    assert!(writer.write(&mut made.frames_view, &frame, || 0x1234_5678_9ABC));
-    let reader = TestReader::open(&names);
+    assert!(writer.write(&mut made.view, &frame, || 0x1234_5678_9ABC));
+    let reader = FramesReader::open(&names);
     let published = reader.header(FRAMES_OFFSET_PUBLISHED);
     assert_eq!(published, 2);
     assert_eq!(reader.sequence(1), published);
@@ -611,12 +774,12 @@ fn a_frame_is_read_back_whole() {
 #[test]
 fn a_reader_between_the_two_sequence_stores_sees_a_mismatch() {
     let names = Names::tagged(&tag());
-    let mut made = objects(&names);
-    let mut writer = FramesWriter::init(&made.frames_view).unwrap();
-    let reader = TestReader::open(&names);
+    let mut made = frames_object(&names);
+    let mut writer = FramesWriter::init(&made.view).unwrap();
+    let reader = FramesReader::open(&names);
     let mut seen = None;
     let written = writer.write_with(
-        &mut made.frames_view,
+        &mut made.view,
         &picture(9),
         || 5,
         || {
@@ -637,11 +800,11 @@ fn a_reader_between_the_two_sequence_stores_sees_a_mismatch() {
 #[test]
 fn three_frames_use_slots_one_two_zero() {
     let names = Names::tagged(&tag());
-    let mut made = objects(&names);
-    let mut writer = FramesWriter::init(&made.frames_view).unwrap();
-    let reader = TestReader::open(&names);
+    let mut made = frames_object(&names);
+    let mut writer = FramesWriter::init(&made.view).unwrap();
+    let reader = FramesReader::open(&names);
     for (value, slot, published) in [(1, 1, 2), (2, 2, 4), (3, 0, 6)] {
-        assert!(writer.write(&mut made.frames_view, &picture(value), || 1));
+        assert!(writer.write(&mut made.view, &picture(value), || 1));
         assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
         assert_eq!(reader.sequence(slot), published);
         assert_eq!(reader.pixels(slot), picture(value));
@@ -651,17 +814,17 @@ fn three_frames_use_slots_one_two_zero() {
 #[test]
 fn a_frame_of_the_wrong_length_stores_no_word() {
     let names = Names::tagged(&tag());
-    let mut made = objects(&names);
-    let mut writer = FramesWriter::init(&made.frames_view).unwrap();
-    let reader = TestReader::open(&names);
+    let mut made = frames_object(&names);
+    let mut writer = FramesWriter::init(&made.view).unwrap();
+    let reader = FramesReader::open(&names);
     for len in [0, PIXEL_BYTES - 1, PIXEL_BYTES + 1] {
-        assert!(!writer.write(&mut made.frames_view, &vec![1; len], || 1));
+        assert!(!writer.write(&mut made.view, &vec![1; len], || 1));
     }
     assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 0);
     for slot in 0..3 {
         assert_eq!((reader.sequence(slot), reader.stamp(slot)), (0, 0));
     }
-    assert!(writer.write(&mut made.frames_view, &picture(1), || 1));
+    assert!(writer.write(&mut made.view, &picture(1), || 1));
     assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 2);
 }
 
@@ -684,7 +847,7 @@ fn make_runs_once_while_stopped_and_nothing_is_sent() {
 fn nothing_to_send_writes_nothing() {
     let mut camera = camera();
     camera.start().unwrap();
-    let reader = TestReader::open(camera.names());
+    let reader = FramesReader::open(camera.names());
     assert_eq!(camera.send_with(|_| None), Ok(SendOutcome::NothingToSend));
     assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 0);
     assert_eq!(reader.sequence(1), 0);
@@ -695,7 +858,7 @@ fn nothing_to_send_writes_nothing() {
 fn a_foreign_proof_is_fatal_and_the_section_is_unchanged() {
     let mut camera = camera();
     camera.start().unwrap();
-    let reader = TestReader::open(camera.names());
+    let reader = FramesReader::open(camera.names());
     let other: &'static mut FrameBuffer = Box::leak(Box::new(
         FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap(),
     ));
@@ -740,34 +903,6 @@ fn a_failed_create_is_restart_not_feeding_and_readers_unknown() {
     assert_eq!(camera.creates(), 1);
 }
 
-thread_local! {
-    /// The names `failing_spawn` opens, and the reader it keeps open.
-    static WATCHED: std::cell::RefCell<Option<Names>> = const { std::cell::RefCell::new(None) };
-    static KEPT: std::cell::RefCell<Option<TestReader>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A worker start that fails after the frames header is written; it opens
-/// the objects first, as a filter could in that window.
-fn failing_spawn(_: Arc<readers::Shared>, _: Signals, _: Hook) -> Result<Worker, SysError> {
-    WATCHED.with(|names| {
-        if let Some(names) = names.borrow().as_ref() {
-            KEPT.with(|kept| *kept.borrow_mut() = Some(TestReader::open(names)));
-        }
-    });
-    Err(SysError(8))
-}
-
-#[test]
-fn a_failed_begin_says_stopping() {
-    let tag = tag();
-    WATCHED.with(|names| *names.borrow_mut() = Some(Names::tagged(&tag)));
-    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
-    camera.set_spawn(failing_spawn);
-    assert_eq!(camera.start(), Err(RESTART));
-    let reader = KEPT.with(|kept| kept.borrow_mut().take()).unwrap();
-    assert_eq!(reader.header(FRAMES_OFFSET_HOST_STATE), HOST_STOPPING);
-}
-
 #[test]
 fn start_twice_is_one_start() {
     let mut camera = camera();
@@ -793,7 +928,7 @@ fn dropping_the_transport_stops_it() {
     let tag = tag();
     let mut first = SectionCamera::with_tag(size(), &tag).unwrap();
     first.start().unwrap();
-    let reader = TestReader::open(first.names());
+    let reader = FramesReader::open(first.names());
     drop(first);
     assert_eq!(reader.header(FRAMES_OFFSET_HOST_STATE), HOST_STOPPING);
     drop(reader);
@@ -804,11 +939,8 @@ fn dropping_the_transport_stops_it() {
 #[test]
 fn after_stop_the_session_is_not_feeding_and_the_readers_unknown() {
     let mut camera = camera();
-    let (hook, scans) = scan_channel();
-    camera.set_hook(hook);
     camera.start().unwrap();
-    scans.recv_timeout(BOUND).unwrap();
-    assert_eq!(camera.signals().readers(), ReaderCount::Known(0));
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     camera.stop();
     let signals = camera.signals();
     assert_eq!(signals.readers(), ReaderCount::Unknown);
@@ -820,7 +952,7 @@ fn a_held_name_gives_wait_for_device_and_starts_once_released() {
     let mut camera = camera();
     camera.set_now(at(0));
     camera.start().unwrap();
-    let reader = TestReader::open(camera.names());
+    let reader = FramesReader::open(camera.names());
     camera.stop();
     let signals = camera.signals();
     for (ms, session) in [
@@ -892,8 +1024,8 @@ fn a_failed_call_after_not_owner_reads_not_feeding_until_the_next_try() {
     }
     assert_eq!(signals.session(), SessionState::NotOwner);
     holder.stop();
-    // The names are free now; the worker's start fails, a system error.
-    camera.set_spawn(failing_spawn);
+    // The name is free now; the next real try fails with a system error.
+    camera.fail_open(Some(SysError(8)));
     camera.set_now(at(3000));
     assert_eq!(camera.start(), Err(RESTART));
     assert_eq!(signals.session(), SessionState::NotFeeding);
@@ -908,7 +1040,7 @@ fn a_failed_call_after_not_owner_reads_not_feeding_until_the_next_try() {
 fn running_is_written_only_after_the_first_frame_is_published() {
     let mut camera = camera();
     camera.start().unwrap();
-    let reader = TestReader::open(camera.names());
+    let reader = FramesReader::open(camera.names());
     let mut during = None;
     let outcome = camera.send_with(|loan| {
         during = Some(reader.header(FRAMES_OFFSET_HOST_STATE));
@@ -925,7 +1057,7 @@ fn running_is_written_only_after_the_first_frame_is_published() {
 fn a_frame_sent_is_the_proofs_bytes() {
     let mut camera = camera();
     camera.start().unwrap();
-    let reader = TestReader::open(camera.names());
+    let reader = FramesReader::open(camera.names());
     let (outcome, sent) = send_fill(&mut camera, 0x5A);
     assert_eq!(outcome, Ok(SendOutcome::Sent));
     assert!(reader.pixels(1) == sent);
@@ -943,132 +1075,87 @@ fn a_second_transport_with_another_tag_runs_beside_the_first() {
     assert_eq!(send_neutral(&mut second), Ok(SendOutcome::Sent));
 }
 
+/// The transport's signals carry its session and never a count: the
+/// readers read `Unknown` through start, send, stop and a held name.
 #[test]
-fn the_signals_follow_the_table() {
+fn the_transports_signals_follow_its_session_and_never_count() {
     let tag = tag();
     let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
     let signals = camera.signals();
     let both = || (signals.session(), signals.readers());
-    let not_feeding = (SessionState::NotFeeding, ReaderCount::Unknown);
-    assert_eq!(both(), (SessionState::NotStarted, ReaderCount::Unknown));
-    let (hook, scans) = scan_channel();
-    camera.set_hook(hook);
+    let unknown = ReaderCount::Unknown;
+    assert_eq!(both(), (SessionState::NotStarted, unknown));
     camera.set_now(at(0));
     camera.start().unwrap();
-    scans.recv_timeout(BOUND).unwrap();
-    assert_eq!(both(), (SessionState::NotFeeding, ReaderCount::Known(0)));
+    assert_eq!(both(), (SessionState::NotFeeding, unknown));
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(both(), (SessionState::Unknown, ReaderCount::Known(0)));
+    assert_eq!(both(), (SessionState::Unknown, unknown));
     camera.stop();
-    assert_eq!(both(), not_feeding);
+    assert_eq!(both(), (SessionState::NotFeeding, unknown));
     let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
     holder.start().unwrap();
     camera.set_now(at(5000));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
-    assert_eq!(both(), not_feeding);
     camera.set_now(at(7000));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
-    assert_eq!(both(), (SessionState::NotOwner, ReaderCount::Unknown));
+    assert_eq!(both(), (SessionState::NotOwner, unknown));
+    assert!(
+        signals
+            .take_written()
+            .iter()
+            .all(|written| matches!(written, Written::Session(_)))
+    );
 }
 
-// The worker.
-
-/// The worker is told to stop before it starts: one that scans before its
-/// first wait scans exactly once; one that waited first would see the stop
-/// and never scan.
 #[test]
-fn the_first_scan_runs_at_once() {
-    let shared = shared_for(&Names::tagged(&tag()));
-    sys::set(&shared.stop).unwrap();
-    let scans = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&scans);
-    let hook: Hook = Arc::new(move || {
-        counted.fetch_add(1, Ordering::SeqCst);
-    });
-    let signals = Signals::new();
-    let worker = Worker::spawn(Arc::clone(&shared), signals.clone(), hook).unwrap();
-    worker.stop_and_join(&shared);
-    assert_eq!(scans.load(Ordering::SeqCst), 1);
-    assert_eq!(signals.readers(), ReaderCount::Known(0));
+fn the_transport_creates_frames_only() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let names = camera.names();
+    assert!(open_section(names.frames(), FILE_MAP_READ).is_ok());
+    assert!(open_section(names.readers(), FILE_MAP_READ).is_err());
+    assert!(open_event(names.wake(), EVENT_MODIFY_STATE).is_err());
 }
 
-/// What a worker shares, made from fresh objects with the table's header.
-fn shared_for(names: &Names) -> Arc<readers::Shared> {
-    let made = objects(names);
-    readers::init_table(&made.table).unwrap();
-    Arc::new(readers::Shared {
-        table: made.table,
-        _readers: made.readers,
-        wake: made.wake,
-        stop: sys::private_event().unwrap(),
-    })
-}
+// The readers table on the host's side.
 
 #[test]
 fn a_claimed_record_is_counted_and_freed_after_the_timeout() {
     let names = Names::tagged(&tag());
-    let made = objects(&names);
-    readers::init_table(&made.table).unwrap();
-    let reader = TestReader::open(&names);
+    let made = table_objects(&names);
+    let reader = TableReader::open(&names);
     reader.claim(3, 77);
-    let signals = Signals::new();
     let mut memory = ReaderMemory::default();
-    readers::step(&made.table, &mut memory, &signals, at(0));
-    assert_eq!(signals.readers(), ReaderCount::Known(1));
-    readers::step(&made.table, &mut memory, &signals, at(999));
-    assert_eq!(signals.readers(), ReaderCount::Known(1));
-    readers::step(&made.table, &mut memory, &signals, at(1000));
-    assert_eq!(signals.readers(), ReaderCount::Known(0));
+    let mut count = |ms| readers::scan(&made.table, &mut memory, at(ms)).unwrap();
+    assert_eq!((count(0).count, count(999).count), (1, 1));
+    let freed = count(1000);
+    assert_eq!((freed.count, freed.freed, freed.any_claimed), (0, 1, false));
     assert_eq!(token_word(&made.table, 3).load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn a_record_claimed_anew_is_not_freed() {
     let names = Names::tagged(&tag());
-    let made = objects(&names);
-    readers::init_table(&made.table).unwrap();
+    let made = table_objects(&names);
     token_word(&made.table, 2).store(8, Ordering::SeqCst);
-    readers::free(&made.table, 2, 7);
+    assert!(!readers::free(&made.table, 2, 7));
     assert_eq!(token_word(&made.table, 2).load(Ordering::SeqCst), 8);
-    readers::free(&made.table, 2, 8);
+    assert!(readers::free(&made.table, 2, 8));
     assert_eq!(token_word(&made.table, 2).load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn a_damaged_table_header_gives_unknown() {
+fn rewriting_the_header_leaves_the_beat() {
     let names = Names::tagged(&tag());
-    let made = objects(&names);
+    let made = table_objects(&names);
+    let reader = TableReader::open(&names);
+    reader
+        .word(READERS_OFFSET_HOST_BEAT)
+        .store(41, Ordering::SeqCst);
+    reader.word(0).store(0, Ordering::SeqCst);
     readers::init_table(&made.table).unwrap();
-    let signals = Signals::new();
-    let mut memory = ReaderMemory::default();
-    readers::step(&made.table, &mut memory, &signals, at(0));
-    assert_eq!(signals.readers(), ReaderCount::Known(0));
-    made.table.word(0).unwrap().store(0, Ordering::SeqCst);
-    readers::step(&made.table, &mut memory, &signals, at(100));
-    assert_eq!(signals.readers(), ReaderCount::Unknown);
-}
-
-#[test]
-fn a_panicking_step_gives_unknown() {
-    let mut camera = camera();
-    camera.set_hook(Arc::new(|| panic!("a scan failed")));
-    camera.start().unwrap();
-    assert!(wait_until(|| camera.worker_finished() == Some(true)));
-    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
-}
-
-#[test]
-fn stop_joins_a_waiting_worker() {
-    let mut camera = camera();
-    let (hook, scans) = scan_channel();
-    camera.set_hook(hook);
-    camera.start().unwrap();
-    scans.recv_timeout(BOUND).unwrap();
-    let shared = camera.shared().unwrap();
-    // The worker now waits on its stop event and `Wake`.
-    camera.stop();
-    // Joined before `stop` returned: nothing holds the handles any more.
-    assert!(shared.upgrade().is_none());
+    assert_eq!(reader.word(0).load(Ordering::SeqCst), READERS_MAGIC);
+    assert_eq!(reader.beat(), 41);
 }
 
 #[test]
@@ -1080,57 +1167,414 @@ fn stop_wins_over_a_set_wake() {
     assert_eq!(sys::wait_two(&stop, &wake, 0), Waited::First);
 }
 
+// The reader watch.
+
 #[test]
-fn a_worker_stopped_by_its_event_ends() {
-    let names = Names::tagged(&tag());
-    let made = objects(&names);
-    readers::init_table(&made.table).unwrap();
-    let shared = Arc::new(readers::Shared {
-        table: made.table,
-        _readers: made.readers,
-        wake: made.wake,
-        stop: sys::private_event().unwrap(),
-    });
-    let (hook, scans) = scan_channel();
-    let worker = Worker::spawn(Arc::clone(&shared), Signals::new(), hook).unwrap();
-    scans.recv_timeout(BOUND).unwrap();
-    worker.stop_and_join(&shared);
-    assert_eq!(Arc::strong_count(&shared), 1);
+fn the_process_flag_admits_one_watch() {
+    let flag = AtomicBool::new(false);
+    assert!(watch::take_the_one(&flag));
+    assert!(!watch::take_the_one(&flag));
+    assert!(!watch::take_the_one(&flag));
 }
 
 #[test]
-fn a_dead_worker_is_replaced_and_frames_keep_going() {
-    let mut camera = camera();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&calls);
-    camera.set_hook(Arc::new(move || {
-        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-            panic!("the first worker dies");
-        }
-    }));
-    camera.set_now(at(0));
-    camera.start().unwrap();
-    assert!(wait_until(|| camera.worker_finished() == Some(true)));
-    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
-    camera.set_now(at(1000));
-    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(camera.spawns(), Some(2));
-    assert!(wait_until(|| calls.load(Ordering::SeqCst) >= 2));
-    assert!(wait_until(
-        || camera.signals().readers() == ReaderCount::Known(0)
-    ));
+fn the_watch_creates_readers_and_wake_and_no_frames() {
+    let watched = watched();
+    let names = &watched.names;
+    assert!(open_section(names.readers(), FILE_MAP_WRITE).is_ok());
+    assert!(open_event(names.wake(), EVENT_MODIFY_STATE).is_ok());
+    assert!(open_section(names.frames(), FILE_MAP_READ).is_err());
 }
 
 #[test]
-fn a_worker_that_keeps_dying_is_replaced_at_most_once_a_second() {
-    let mut camera = camera();
-    camera.set_hook(Arc::new(|| panic!("every worker dies")));
-    camera.set_now(at(0));
-    camera.start().unwrap();
-    for (ms, spawns) in [(500, 1), (999, 1), (1000, 2), (1500, 2), (2000, 3)] {
-        assert!(wait_until(|| camera.worker_finished() == Some(true)));
-        camera.set_now(at(ms));
-        assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent), "{ms}");
-        assert_eq!(camera.spawns(), Some(spawns), "{ms}");
+fn readers_and_wake_carry_the_descriptors() {
+    let watched = watched();
+    let names = &watched.names;
+    let user = sys::user_sid().unwrap();
+    let opened = [
+        (
+            open_section(names.readers(), READ_CONTROL | FILE_MAP_WRITE).unwrap(),
+            readers_sddl(&user),
+        ),
+        (
+            open_event(names.wake(), READ_CONTROL | EVENT_MODIFY_STATE).unwrap(),
+            wake_sddl(&user),
+        ),
+    ];
+    for (handle, sddl) in &opened {
+        let read = security_of(handle).unwrap();
+        let written = normalised(sddl).unwrap();
+        let (read_owner_dacl, _) = read.split_once("S:").unwrap();
+        let (written_owner_dacl, _) = written.split_once("S:").unwrap();
+        assert_eq!(read_owner_dacl, written_owner_dacl, "read {read}");
+        assert_owned_by_the_user(handle);
+        assert!(read.ends_with("(ML;;NW;;;ME)"), "read {read}");
     }
+}
+
+/// The worker is told to stop before it starts: one that scans before its
+/// first wait scans exactly once; one that waited first would see the stop
+/// and never scan.
+#[test]
+fn the_first_scan_runs_at_once() {
+    let (report, turns) = channel();
+    let report = Mutex::new(report);
+    let seams = Seams {
+        hook: Arc::new(move |woke, turn, _| {
+            let _ = lock(&report).send((woke, turn));
+        }),
+        now: Some(at(0)),
+        stopped: true,
+        quick_waits: false,
+    };
+    let watch = Watch::build(Names::tagged(&tag()), seams).unwrap();
+    let (woke, turn) = turns.recv_timeout(BOUND).unwrap();
+    assert_eq!((woke, turn.scan), (Woke::Start, true));
+    assert_eq!(watch.readers(), ReaderCount::Known(0));
+    drop(watch);
+    assert!(turns.try_recv().is_err());
+}
+
+/// The mandatory "nothing" case: no reader ever claims, and the count is a
+/// known zero after the first scan, never `Unknown`.
+#[test]
+fn a_watch_with_no_reader_counts_zero_after_its_first_scan() {
+    let watched = watched();
+    assert_eq!(watched.gate.next(), (Woke::Start, start_turn()));
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+    assert!(!watched.watch.held());
+}
+
+fn start_turn() -> Turn {
+    Turn {
+        beat: true,
+        scan: true,
+    }
+}
+
+#[test]
+fn the_watchs_count_follows_the_table() {
+    let watched = watched();
+    let (gate, watch) = (&watched.gate, &watched.watch);
+    gate.next();
+    assert_eq!(watch.readers(), ReaderCount::Known(0));
+    let reader = TableReader::open(&watched.names);
+    reader.claim(6, 0x77);
+    reader.set_wake();
+    assert_eq!(gate.step(), (Woke::Wake, start_turn()));
+    assert_eq!(watch.readers(), ReaderCount::Known(1));
+    // The reader never counts its heartbeat up: a second later it is freed.
+    watch.set_now(at(1000));
+    reader.set_wake();
+    assert_eq!(gate.step().0, Woke::Wake);
+    assert_eq!(watch.readers(), ReaderCount::Known(0));
+    assert_eq!(watch.frees(), 1);
+    assert_eq!(token_word(&reader.table, 6).load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_claimed_record_makes_the_next_wait_a_beat_period() {
+    let watched = watched();
+    watched.gate.next();
+    assert_eq!(watched.gate.wait(), WAKE_TIMEOUT_MS);
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 0x55);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.gate.wait(), HOST_BEAT_PERIOD_MS);
+}
+
+#[test]
+fn the_last_record_freed_returns_the_wait_to_a_second() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 0x55);
+    reader.set_wake();
+    watched.gate.step();
+    assert_eq!(watched.gate.wait(), HOST_BEAT_PERIOD_MS);
+    // The reader never counts its heartbeat up: a second later it is freed.
+    watched.watch.set_now(at(1000));
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(token_word(&reader.table, 4).load(Ordering::SeqCst), 0);
+    assert_eq!(watched.gate.wait(), WAKE_TIMEOUT_MS);
+}
+
+#[test]
+fn a_medium_reader_claims_and_is_counted_with_no_transport_started() {
+    print_level();
+    let watched = watched();
+    watched.gate.next();
+    let ran = at_level(MEDIUM_RID, || {
+        let reader = TableReader::open(&watched.names);
+        reader.claim(0, 42);
+        reader.set_wake();
+    });
+    shown(
+        "a_medium_reader_claims_and_is_counted_with_no_transport_started",
+        ran,
+    );
+    if ran {
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+        assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+        assert!(open_section(watched.names.frames(), FILE_MAP_READ).is_err());
+    }
+}
+
+#[test]
+fn the_beat_word_changes_between_two_looks_of_a_reader() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    let first = reader.beat();
+    reader.set_wake();
+    watched.gate.step();
+    assert_ne!(reader.beat(), first);
+}
+
+#[test]
+fn a_claim_and_wake_bring_a_beat_at_once() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    let before = reader.beat();
+    reader.claim(2, 5);
+    reader.set_wake();
+    let (woke, turn) = watched.gate.step();
+    assert_eq!((woke, turn.beat), (Woke::Wake, true));
+    assert_eq!(reader.beat(), before.wrapping_add(1));
+}
+
+/// A claim whose `Wake` was consumed by someone else (or never set) is
+/// found by the scan that ends the next wait, a timeout of a second (cut
+/// short by `quick`'s seams; the turn is still the timeout's).
+#[test]
+fn a_claim_whose_wake_is_lost_is_found_by_the_idle_scan() {
+    let watched = watched_on(&tag(), quick());
+    watched.gate.next();
+    TableReader::open(&watched.names).claim(9, 3);
+    watched.watch.set_now(at(1000));
+    let (woke, turn) = watched.gate.step();
+    assert_eq!((woke, turn.scan), (Woke::Timeout, true));
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+/// The scan that found no record left the next wait a second long; a
+/// claim and `Wake` made before that wait began (while the worker was
+/// held after the scan) end it at once.
+#[test]
+fn a_claim_during_the_scan_that_goes_idle_wakes_the_next_wait() {
+    let watched = watched();
+    let (_, turn) = watched.gate.next();
+    assert!(turn.scan);
+    let reader = TableReader::open(&watched.names);
+    reader.claim(1, 11);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+}
+
+#[test]
+fn the_count_is_unknown_before_the_first_scan() {
+    let (watch, mutex, names) = watch_on_a_held_name();
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    assert!(!watch.held());
+    drop(mutex);
+    watch.set_now(at(1000));
+    assert!(wait_until(|| watch.readers() == ReaderCount::Known(0)));
+    assert!(open_section(names.readers(), FILE_MAP_WRITE).is_ok());
+}
+
+#[test]
+fn the_count_is_unknown_when_the_last_scan_is_older_than_the_bound() {
+    let watched = watched();
+    watched.gate.next();
+    let watch = &watched.watch;
+    watch.set_now(at(2000));
+    assert_eq!(watch.readers(), ReaderCount::Known(0));
+    watch.set_now(at(2001));
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+/// The mandatory "errors" case for a step: the hook panics on the first
+/// turn; the count reads `Unknown`, the worker beats once more, backs off
+/// and scans again on its next turn.
+#[test]
+fn a_panicking_step_reads_unknown_and_the_worker_goes_on() {
+    let calls = AtomicUsize::new(0);
+    let seams = Seams {
+        hook: Arc::new(move |_, _, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("a step failed");
+            }
+        }),
+        ..quick()
+    };
+    let watched = watched_on(&tag(), seams);
+    let (woke, turn) = watched.gate.next();
+    assert_eq!((woke, turn.scan), (Woke::Timeout, true));
+    let written = watched.watch.signals().take_written();
+    let expected = [
+        Written::Readers(ReaderCount::Known(0)),
+        Written::Readers(ReaderCount::Unknown),
+        Written::Readers(ReaderCount::Known(0)),
+    ];
+    assert_eq!(written, expected);
+    // Start's beat, the recovery's, and this turn's.
+    assert_eq!(TableReader::open(&watched.names).beat(), 3);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+}
+
+/// Every wait fails, the back-off's too: the worker sleeps its back-off
+/// (cut to a millisecond) and still ends on drop, by the stopping flag.
+#[test]
+fn a_worker_whose_waits_fail_still_stops() {
+    let Watched { gate, watch, names } = watched_on(&tag(), quick());
+    gate.next();
+    watch.fail_waits(true);
+    drop(gate);
+    let (done, ended) = channel();
+    std::thread::spawn(move || {
+        drop(watch);
+        let _ = done.send(());
+    });
+    ended.recv_timeout(BOUND).unwrap();
+    assert!(open_section(names.readers(), FILE_MAP_READ).is_err());
+}
+
+/// Holds `Readers`; the clock is moved before each of the worker's tries
+/// and the test waits for the try to be made.
+fn held_watch() -> (Watch, Handle, Names) {
+    let (watch, mutex, names) = watch_on_a_held_name();
+    assert_eq!(watch.creates(), 1);
+    watch.set_now(at(1500));
+    assert!(wait_until(|| watch.creates() >= 2));
+    assert!(!watch.held());
+    watch.set_now(at(2500));
+    assert!(wait_until(|| watch.creates() >= 3));
+    (watch, mutex, names)
+}
+
+#[test]
+fn a_held_readers_name_reads_unknown_and_is_reported_held_after_two_seconds() {
+    let (watch, mutex, _names) = watch_on_a_held_name();
+    assert!(!watch.held());
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    watch.set_now(at(1500));
+    assert!(wait_until(|| watch.creates() >= 2));
+    assert!(!watch.held(), "held after 1.5 s of refusals");
+    // The next try is due a second after the last.
+    watch.set_now(at(2500));
+    assert!(wait_until(|| watch.creates() >= 3));
+    assert!(watch.held());
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    drop(mutex);
+}
+
+/// While held there are no objects and so no scan: this holds with or
+/// without the `held` check in `readers`, which stays as the rule's
+/// statement in code. No state has both a held name and a scan to show it.
+#[test]
+fn while_held_the_count_is_unknown() {
+    let (watch, _mutex, _names) = held_watch();
+    assert!(watch.held());
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_held_name_is_retried_and_taken_when_it_frees() {
+    let (watch, mutex, names) = held_watch();
+    assert!(watch.held());
+    drop(mutex);
+    watch.set_now(at(3500));
+    assert!(wait_until(|| watch.readers() == ReaderCount::Known(0)));
+    assert!(!watch.held());
+    assert!(open_event(names.wake(), EVENT_MODIFY_STATE).is_ok());
+}
+
+/// A create that fails for another reason than a held name (a name into
+/// an object directory that does not exist): `Unknown`, never held, tried
+/// again.
+#[test]
+fn a_create_that_fails_otherwise_reads_unknown_and_not_held() {
+    let watch = Watch::build(Names::tagged("no\\such\\directory"), quick()).unwrap();
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    watch.set_now(at(5000));
+    assert!(wait_until(|| watch.creates() >= 2));
+    assert!(!watch.held());
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_damaged_header_reads_unknown_once_and_is_rewritten() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.word(0).store(0, Ordering::SeqCst);
+    let beat = reader.beat();
+    reader.set_wake();
+    assert_eq!(watched.gate.step(), (Woke::Wake, start_turn()));
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(reader.word(0).load(Ordering::SeqCst), READERS_MAGIC);
+    assert_eq!(reader.beat(), beat.wrapping_add(1));
+    reader.set_wake();
+    watched.gate.step();
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+}
+
+#[test]
+fn the_watchs_count_is_not_touched_by_a_transport_start_or_stop() {
+    let tag = tag();
+    let watched = watched_on(&tag, Seams::default());
+    watched.gate.next();
+    let signals = watched.watch.signals();
+    signals.take_written();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    camera.stop();
+    drop(camera);
+    assert_eq!(signals.take_written(), []);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+}
+
+#[test]
+fn stop_of_the_transport_leaves_readers_and_wake() {
+    let tag = tag();
+    let watched = watched_on(&tag, Seams::default());
+    watched.gate.next();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.start().unwrap();
+    camera.stop();
+    let reader = TableReader::open(&watched.names);
+    assert_eq!(reader.word(0).load(Ordering::SeqCst), READERS_MAGIC);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+}
+
+/// Dropping the watch joins its worker, waiting on its stop event and
+/// `Wake`, and closes both objects: the names are free again.
+#[test]
+fn dropping_the_watch_closes_readers_and_wake() {
+    let Watched { gate, watch, names } = watched();
+    gate.next();
+    drop(gate);
+    drop(watch);
+    assert!(open_section(names.readers(), FILE_MAP_READ).is_err());
+    assert!(open_event(names.wake(), EVENT_MODIFY_STATE).is_err());
+    assert!(TableObjects::create(&names, &descriptors()).is_ok());
+}
+
+#[test]
+fn a_transport_and_a_watch_with_frames_held_by_another_program() {
+    let tag = tag();
+    let names = Names::tagged(&tag);
+    let _mutex = create_mutex(names.frames()).unwrap();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    let watched = watched_on(&tag, Seams::default());
+    watched.gate.next();
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
+    assert!(!watched.watch.held());
 }

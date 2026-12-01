@@ -14,16 +14,28 @@ use crate::camera::Signals;
 /// The reader count of Garim Camera for a host with no loop (ADR-0012
 /// rule 2). Made by [`system_reader_watch`] where this system has a watch,
 /// or by `fake::reader_watch` in tests; it exists on every system so the
-/// host can name it without `cfg`.
+/// host can name it without `cfg`. `Send` and `Sync`.
+///
+/// A second call of [`system_reader_watch`] in one process answers, on
+/// macOS, another watch; on Windows `None`, since the process's one watch
+/// owns the names it watches (ADR-0021, amendment of 2026-12-02);
+/// elsewhere `None`, as every call does.
 pub struct ReaderWatch {
     inner: Inner,
 }
+
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<ReaderWatch>();
+};
 
 /// Where the count comes from. With neither variant compiled (a system
 /// with no watch, outside tests) no `ReaderWatch` can be made.
 enum Inner {
     #[cfg(target_os = "macos")]
     System(crate::macos::Supervisor),
+    #[cfg(windows)]
+    Windows(crate::windows::Watch),
     #[cfg(any(test, feature = "fake"))]
     Fixed(Signals),
 }
@@ -33,6 +45,13 @@ impl ReaderWatch {
     pub(crate) fn system(supervisor: crate::macos::Supervisor) -> ReaderWatch {
         ReaderWatch {
             inner: Inner::System(supervisor),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn windows(watch: crate::windows::Watch) -> ReaderWatch {
+        ReaderWatch {
+            inner: Inner::Windows(watch),
         }
     }
 
@@ -46,30 +65,70 @@ impl ReaderWatch {
     /// `Known(n)` as the driver last published it; `Unknown` while Garim
     /// Camera is absent, not alive, or its count could not be read, and
     /// until the watch's first look has run. A count is never older than
-    /// 10 s: 5 s between looks, and unknown once two looks were missed.
-    /// The 10 s count the time the computer is awake: the count from before
-    /// a sleep stands until the first look after wake. A look that takes
-    /// longer than 5 s makes the count `Unknown` for that gap, so the camera
-    /// is not opened on it. Any thread; never blocks.
+    /// 10 s. Any thread; never blocks.
+    ///
+    /// On macOS: 5 s between looks, and unknown once two looks were
+    /// missed. The 10 s count the time the computer is awake: the count
+    /// from before a sleep stands until the first look after wake. A look
+    /// that takes longer than 5 s makes the count `Unknown` for that gap,
+    /// so the camera is not opened on it.
+    ///
+    /// On Windows: the watch scans the readers table at once, whenever a
+    /// reader sets `Wake`, and about once a second; the count is `Unknown`
+    /// once no scan has completed for two seconds, and while another
+    /// program holds the table's names ([`ReaderWatch::held`]). The clock
+    /// counts time asleep while the watch's wait does not, so on resume
+    /// the count is `Unknown` until the first scan, at most a second later
+    /// (ADR-0021, amendment of 2026-12-02). The clock is `Instant`, which
+    /// Rust's standard library takes from `QueryPerformanceCounter` on
+    /// Windows (`std::time::Instant`, "Platform-specific behavior"; it
+    /// says the call may change), and that counter includes "the time when
+    /// the machine was in a sleep state such as standby, hibernate, or
+    /// connected standby" (Microsoft, "Acquiring high-resolution time
+    /// stamps"). Of the wait, Microsoft says (`WaitForSingleObject`, for
+    /// Windows 8 and newer): "The *dwMilliseconds* value does not include
+    /// time spent in low-power states. For example, the timeout does not
+    /// keep counting down while the computer is asleep."
     pub fn readers(&self) -> ReaderCount {
         match self.inner {
             #[cfg(target_os = "macos")]
             Inner::System(ref supervisor) => supervisor.readers(),
+            #[cfg(windows)]
+            Inner::Windows(ref watch) => watch.readers(),
             #[cfg(any(test, feature = "fake"))]
             Inner::Fixed(ref signals) => signals.readers(),
+        }
+    }
+
+    /// Whether another program holds what the watch needs: on Windows the
+    /// names of the readers table or the wake event, refused for two
+    /// seconds (ADR-0021); the watch goes on trying once a second and this
+    /// turns false once it has them. False on macOS and for the fake. True
+    /// implies [`ReaderWatch::readers`] is `Unknown`. A notice built on it
+    /// may clear itself: a host restarted right after a crash can be
+    /// refused until the dead host's readers have let go (about two
+    /// seconds at worst). Any thread; never blocks.
+    pub fn held(&self) -> bool {
+        match self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::System(_) => false,
+            #[cfg(windows)]
+            Inner::Windows(ref watch) => watch.held(),
+            #[cfg(any(test, feature = "fake"))]
+            Inner::Fixed(_) => false,
         }
     }
 }
 
 /// This system's reader watch: `None` here, since this system has no
-/// watch yet (Windows and Linux get theirs with their host-start tasks,
-/// ADR-0012); the host then behaves as it did without one.
-#[cfg(not(target_os = "macos"))]
+/// watch yet (Linux gets its own with its host-start task, ADR-0012); the
+/// host then behaves as it did without one.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn system_reader_watch() -> Option<ReaderWatch> {
     None
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(test, not(any(target_os = "macos", windows))))]
 mod tests {
     use super::*;
 

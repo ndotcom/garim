@@ -51,8 +51,8 @@ and needs no write access to the picture, and every part but two (named
 below as Garim's own) has a precedent.
 
 - **Objects.** Per logon session, in the session namespace:
-  `Local\GarimCamera.1.Frames` and `Local\GarimCamera.1.Readers`
-  (pagefile-backed sections) and `Local\GarimCamera.1.Wake` (an auto-reset
+  `Local\GarimCamera.2.Frames` and `Local\GarimCamera.2.Readers`
+  (pagefile-backed sections) and `Local\GarimCamera.2.Wake` (an auto-reset
   event). The host creates all three; the filter only opens them by name
   and creates none. The digit is the layout version: a new layout takes
   new names.
@@ -413,3 +413,85 @@ virtual camera row (the three named objects and what each carries).
   AppContainer or in another session; Zoom and Teams; the conversion's
   cost in the reader. Amends ADR-0002 and `windows-dshow.md`; relates to
   ADR-0009, 0010, 0011, 0012, 0016, 0017.
+
+## Amendment, 2026-12-02: the reader watch, the host's beat, layout version 2
+
+Accepted by the maintainer on 2026-12-02. ADR-0012's amendment of the same
+day gives every host process one reader watch, which keeps the reader
+count with no loop and no feed. On Windows that changes who owns the
+objects and adds one field; the layout version becomes 2 and the names
+carry that digit (a development machine can hold a filter and a host of
+different ages, and this ADR's own rule is that a new layout takes new
+names; LGMP raises its protocol version on every change,
+`lgmp/include/lgmp/lgmp.h` L25 at e38c140c).
+
+- **Who owns what.** `Readers` and `Wake` belong to the host process's
+  reader watch, created once at start-up on the calling thread and kept
+  until the process exits. `Frames` belongs to the loop's transport, which
+  creates it at each start and creates nothing else. Where the Decision
+  Outcome says "the host creates all three" and "the host then creates the
+  objects", read: the watch its two, the transport its one, each with the
+  descriptor given above. Each judges a taken name for itself: the watch
+  for `Readers` and `Wake` (the count is then unknown, and after two
+  seconds of refusals the watch reports that another program holds what it
+  needs; it goes on trying once a second), the transport for `Frames` as
+  before. The watch is not made in a process below medium integrity, nor on
+  a thread that impersonates (the objects' owner and every later retry
+  come from the process's token).
+- **One source of the count.** The watch scans the table and is the one
+  source of the reader count for the host's decisions (ADR-0012); the
+  transport reports no count of its own.
+- **The host's beat.** The readers header's first reserved word becomes
+  `host_beat`: a 32-bit counter the watch increments, wrapping, at every
+  wake-up of its worker. A reader compares it for change only, on its own
+  clock; nothing depends on its rate. With it a reader can tell a host
+  that is alive and publishes nothing (it has no reader yet, or its loop
+  rests) from one that died.
+- **The watch's wait.** As above, the host waits on `Wake` with a
+  one-second timeout, in every state; in addition, while any record is
+  claimed, it wakes every 250 ms (`HOST_BEAT_PERIOD_MS`) to beat. It scans
+  at once when it starts, on `Wake`, on every timeout while no record is
+  claimed, and about once a second while one is, so the late-scan rule
+  above keeps its premise. A reader calls the host dead when the beat has
+  not changed for more than 1000 ms (`HOST_BEAT_TIMEOUT_MS`); it judges
+  the beat only while a record is claimed, which a reader brings about
+  itself: it claims and sets `Wake` as it opens the table, and that puts
+  the host into the faster beat (while no record is claimed the beat comes
+  only once a second, which a reader must not measure against a
+  one-second limit). The two
+  numbers are LGMP's (its host writes its timestamp at most every 250 ms,
+  `lgmp/src/host.c` L322-325, and its client's `LGMP_HEARTBEAT_TIMEOUT` is
+  1000 ms on the client's own clock, `lgmp/src/client.c` L31, L402-441);
+  softcam beats every 20 ms and gives up after 0.5 s
+  (`src/softcamcore/FrameBuffer.h` L45-47 at fa38d892). Neither is a
+  process that rests in the tray: LGMP's host runs every 10 ms, softcam's
+  beat thread lives with its camera object; beating fast only while a
+  record is claimed is Garim's own. A wait of five seconds while no record
+  is claimed was considered and withdrawn: it broke the late-scan rule's
+  premise and added a second bound for a saving nobody measured.
+- **The two liveness rules are independent.** `Frames` follows only its
+  freshness rule (above); `Readers` and `Wake` follow the beat. The
+  sentence "Whenever it closes `Frames` it closes `Readers` and `Wake`
+  too" is withdrawn: against a host that publishes only once it has
+  counted a reader, it would have had every reader let go of the table on
+  every tick, and the host could never have been woken. A dead host stops
+  both signals, so all three objects are still released (the filter's
+  side of the beat rule, and its bounds, are written with the filter's
+  change).
+- **Stated bound** (ADR-0012's, for Windows): a reader that stops counting
+  is no longer counted after its record's heartbeat stood still for a
+  second, judged at a scan; with scans about a second apart and the
+  late-scan rule's further second, the camera can stay open with no reader
+  for about three seconds at worst. On resume from sleep the count is
+  unknown until the watch's first scan, at most a second later (the wait's
+  timeout does not count time asleep).
+- **What a process of the user can now do.** The Decision Outcome accepts
+  that any process of the user can claim a record and so keep the camera
+  running. With the watch the table exists while the host rests in the
+  tray, so such a process can also make a resting host start its loop and
+  open the camera, not only keep a running one. It could as well open
+  Garim Camera as a real reader, with the same effect, and nothing is
+  shown to anyone; the residual is the same one, said in full.
+- **Crate features.** No change to the list above: the watch uses the same
+  calls the transport used.
+
