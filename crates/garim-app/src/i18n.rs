@@ -671,6 +671,11 @@ mod tests {
             korean.label("state-strip-face-lost-image"),
             "얼굴을 못 찾아서 고른 이미지를 보내고 있어요"
         );
+        assert_eq!(korean.label("state-badge-not-connected"), "연결 안 됨");
+        assert_eq!(
+            korean.label("state-strip-not-feeding"),
+            "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요"
+        );
         // ui-spec section 5's menu items.
         assert_eq!(korean.label("tray-open"), "가림 열기");
         assert_eq!(korean.label("tray-quit"), "가림 종료");
@@ -769,6 +774,16 @@ mod tests {
             assert!(marked_draft(EN_CONTROLS, id), "en {id}");
             let draft_in_korean = id.starts_with("controls-emoji-");
             assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
+        }
+    }
+
+    /// ui-spec section 4's row "Garim Camera cannot be fed": the Korean is
+    /// the accepted text, the English a draft.
+    #[test]
+    fn the_not_connected_strings_are_marked_as_the_spec_has_them() {
+        for id in ["state-badge-not-connected", "state-strip-not-feeding"] {
+            assert!(marked_draft(EN_STATE, id), "{id}");
+            assert!(!marked_draft(KO_STATE, id), "{id}");
         }
     }
 

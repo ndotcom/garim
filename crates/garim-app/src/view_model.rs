@@ -46,6 +46,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-badge-no-person-with-app",
     "state-badge-cannot-cover",
     "state-badge-other-feeder",
+    "state-badge-not-connected",
     "state-strip-normal-camera",
     "state-strip-face-lost-blurred",
     "state-strip-face-lost-solid",
@@ -56,6 +57,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-stopped",
     "state-strip-cannot-cover",
     "state-strip-other-feeder",
+    "state-strip-not-feeding",
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -116,6 +118,11 @@ pub struct Facts {
     /// live loop of that start; the rules still let it override a live
     /// loop, on the safe side.
     pub start_failed: bool,
+    /// The transport's last start failed and none has succeeded since
+    /// (`Status::transport_start.is_some()`); `false` with no status. It
+    /// tells a start in flight (session `NotFeeding`, `false` here) from a
+    /// Garim Camera that cannot be fed (`NotFeeding`, `true`; ADR-0023).
+    pub transport_start_failed: bool,
     /// A meeting app reads a camera other than the Garim Camera.
     pub normal_camera_in_use: bool,
     /// The app reading the Garim Camera, when known.
@@ -146,6 +153,10 @@ pub enum Row {
     Starting,
     /// The Garim Camera is not installed, approved or alive.
     GarimCameraMissing,
+    /// The Garim Camera is listed, but the transport's start failed, so no
+    /// frame reaches it (ui-spec section 4, "Garim Camera cannot be fed";
+    /// ADR-0023). The live picture is still shown here.
+    NotFeeding,
     /// Another program's frames are what the Garim Camera's readers see
     /// (ADR-0011).
     OtherFeeder,
@@ -309,15 +320,17 @@ impl StateView {
 /// 3. A meeting app uses the normal camera.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win.
-/// 5. The loop is stopped, the last start failed, or the transport is not
-///    feeding the driver (`SessionState::NotFeeding`; an interim row with
-///    no picture, ADR-0023).
-/// 6. No loop has started, or its transport's start has not returned.
+/// 5. The loop is stopped, or the last start failed.
+/// 6. No loop has started, its transport's start has not returned, or a
+///    start of the transport is in flight (`SessionState::NotFeeding` with
+///    no failed transport start).
 /// 7. The Garim Camera is missing.
-/// 8. Another program feeds the Garim Camera while it has a reader.
-/// 9. Face covering could not start.
-/// 10. No reader: resting.
-/// 11. Otherwise by the policy of the picture on screen, or of the last
+/// 8. The Garim Camera cannot be fed: `SessionState::NotFeeding` after the
+///    transport's start failed, whatever the reader count.
+/// 9. Another program feeds the Garim Camera while it has a reader.
+/// 10. Face covering could not start.
+/// 11. No reader: resting.
+/// 12. Otherwise by the policy of the picture on screen, or of the last
 ///     composed frame when none is. `Holding` reads as covered (ui-spec
 ///     sections 3 and 9); `Neutral` and nothing composed yet are
 ///     [`Row::Preparing`].
@@ -337,9 +350,29 @@ impl StateView {
 /// - Rules 5 and 6 come before the session rules because without a running
 ///   loop the session is unknown, and a stopped loop never shows a
 ///   policy's badge.
-/// - Rule 8: another program's picture is what the reader sees
+/// - Rule 8 sits below stopped and starting, and above every row that says
+///   something is sent or covered: "inference unavailable"'s strip says an
+///   empty picture is being sent, untrue while nothing is fed (ADR-0023).
+///   Its place leaves these accepted oddities:
+///   - a start in flight reads "준비 중" by rule 6, not this row;
+///   - if a start succeeded but no send is ever judged (a fault), the row
+///     stays "준비 중";
+///   - while a loop ends on its own, its camera's drop writes `NotFeeding`,
+///     and the row is "준비 중" until `running` goes false;
+///   - while the Garim Camera is missing on macOS each pass writes
+///     `NotFeeding` then `DriverAbsent`, so a window pass between them can
+///     draw "연결 안 됨" for one frame (or "준비 중" before the first failed
+///     start);
+///   - a Garim Camera that went away and is back before the next try opens
+///     without any failed start, so the window reads "준비 중" without a
+///     picture for the length of that open (ADR-0023's measured open)
+///     before the picture returns;
+///   - after a start that succeeds, the first frame handed over is the
+///     neutral one, and for one window pass the strip may still say nothing
+///     is going out while that frame is.
+/// - Rule 9: another program's picture is what the reader sees
 ///   (ADR-0011), so the row is never "face covered".
-/// - Rule 11 reads the picture's own policy first, because the state shown
+/// - Rule 12 reads the picture's own policy first, because the state shown
 ///   must be the state of the frame on screen.
 pub fn window_row(facts: &Facts) -> Row {
     let reader_may_hold = facts.readers != Readers::NoReader;
@@ -355,17 +388,17 @@ pub fn window_row(facts: &Facts) -> Row {
         Row::NormalCameraInUse
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
         Row::CameraPermissionOff
-    } else if facts.liveness == Liveness::Stopped
-        || facts.start_failed
-        // TODO(#145): "Garim Camera cannot be fed" gets its own row, with
-        // the live picture; until then nothing sent reads as stopped.
-        || facts.session == SessionState::NotFeeding
-    {
+    } else if facts.liveness == Liveness::Stopped || facts.start_failed {
         Row::Stopped
-    } else if facts.liveness == Liveness::NotStarted || facts.session == SessionState::NotStarted {
+    } else if facts.liveness == Liveness::NotStarted
+        || facts.session == SessionState::NotStarted
+        || (facts.session == SessionState::NotFeeding && !facts.transport_start_failed)
+    {
         Row::Starting
     } else if facts.session == SessionState::DriverAbsent {
         Row::GarimCameraMissing
+    } else if facts.session == SessionState::NotFeeding {
+        Row::NotFeeding
     } else if facts.session == SessionState::NotOwner && reader_may_hold {
         Row::OtherFeeder
     } else if facts.inference_failed {
@@ -455,6 +488,8 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
         }
         Row::Stopped | Row::BareFaceLastSent => Message::plain("state-badge-stopped"),
         Row::OtherFeeder => Message::plain("state-badge-other-feeder"),
+        // Nothing is connected, so no app is named.
+        Row::NotFeeding => Message::plain("state-badge-not-connected"),
         Row::InferenceUnavailable => Message::plain("state-badge-cannot-cover"),
         Row::Resting => Message::plain("state-badge-resting"),
     }
@@ -473,6 +508,7 @@ fn tone_for(row: Row) -> Tone {
         | Row::CameraPermissionOff
         | Row::Stopped
         | Row::GarimCameraMissing
+        | Row::NotFeeding
         | Row::OtherFeeder
         | Row::InferenceUnavailable => Tone::Warning,
         Row::Resting
@@ -529,6 +565,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::BareFaceSent => plain("state-strip-face-lost-as-is"),
         Row::BareFaceShownHere => plain("state-strip-as-is-not-sent"),
         Row::OtherFeeder => plain("state-strip-other-feeder"),
+        Row::NotFeeding => plain("state-strip-not-feeding"),
         Row::InferenceUnavailable => plain("state-strip-cannot-cover"),
         Row::FaceCovered
         | Row::Resting
@@ -710,6 +747,7 @@ mod tests {
             capture_error: None,
             inference_failed: false,
             start_failed: false,
+            transport_start_failed: false,
             normal_camera_in_use: false,
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
@@ -796,6 +834,11 @@ mod tests {
                 },
                 Facts {
                     session: SessionState::DriverAbsent,
+                    ..base.clone()
+                },
+                Facts {
+                    session: SessionState::NotFeeding,
+                    transport_start_failed: true,
                     ..base.clone()
                 },
                 Facts {
@@ -1315,8 +1358,9 @@ mod tests {
 
     /// Every session value a start of the transport writes before a frame
     /// is handed to the driver, with a covered picture on screen, every
-    /// reader count, and the status with and without the failed start's
-    /// error: never green, never a policy's row (ADR-0023).
+    /// reader count, the status with and without the failed start's error,
+    /// and with and without the transport's failed start: never green,
+    /// never a policy's row (ADR-0023).
     #[test]
     fn not_started_not_feeding_and_driver_absent_are_never_green() {
         use crate::pipeline::InferenceState;
@@ -1347,6 +1391,7 @@ mod tests {
                 late: 0,
                 composed: COVERED,
                 composed_frames: 3,
+                transport_start: None,
             };
             let live = liveness(Some(&status), Duration::ZERO);
             assert_eq!(live, Liveness::Live);
@@ -1355,21 +1400,178 @@ mod tests {
                 SessionState::NotFeeding,
                 SessionState::DriverAbsent,
             ] {
-                for readers in READERS {
+                for (readers, transport_start_failed) in
+                    READERS.into_iter().flat_map(|r| [(r, false), (r, true)])
+                {
                     let input = Facts {
                         liveness: live,
                         published: None,
                         readers,
                         session,
+                        transport_start_failed,
                         ..facts()
                     };
                     let shown = view(&input);
-                    let case = format!("{session:?} {readers:?} {output:?}");
+                    let case =
+                        format!("{session:?} {readers:?} {output:?} {transport_start_failed}");
                     assert_ne!(shown.tone, Tone::Positive, "{case}");
                     assert!(!policy_rows.contains(&shown.row), "{case}: {:?}", shown.row);
                 }
             }
         }
+    }
+
+    /// A live loop whose transport session is `NotFeeding`, with
+    /// `transport_start_failed` as given and nothing else going on.
+    fn not_feeding(transport_start_failed: bool) -> Facts {
+        Facts {
+            session: SessionState::NotFeeding,
+            transport_start_failed,
+            ..facts()
+        }
+    }
+
+    /// A start in flight: the transport has not failed, it just has not
+    /// judged a send yet (ADR-0023).
+    #[test]
+    fn a_not_feeding_session_without_a_failed_start_reads_starting() {
+        let busy = Some(CaptureErrorKind::Busy);
+        let cases = [
+            Facts {
+                picture: None,
+                composed: None,
+                published: None,
+                ..not_feeding(false)
+            },
+            Facts {
+                picture: None,
+                ..showing(PolicyOutput::Neutral)
+            },
+            Facts {
+                capture_error: busy,
+                ..not_feeding(false)
+            },
+            Facts {
+                readers: Readers::Reading,
+                ..showing(PolicyOutput::Covered)
+            },
+        ];
+        for input in cases {
+            let input = Facts {
+                session: SessionState::NotFeeding,
+                ..input
+            };
+            let expected = plain_view(
+                Row::Starting,
+                "state-badge-preparing",
+                Tone::Neutral,
+                nothing(None),
+            );
+            assert_eq!(view(&input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_not_feeding_session_after_a_failed_start_is_not_connected() {
+        let mut cases = Vec::new();
+        for readers in READERS {
+            cases.push(Facts {
+                readers,
+                ..not_feeding(true)
+            });
+        }
+        cases.extend([
+            Facts {
+                picture: None,
+                composed: None,
+                published: None,
+                ..not_feeding(true)
+            },
+            Facts {
+                session: SessionState::NotFeeding,
+                transport_start_failed: true,
+                ..showing(PolicyOutput::Neutral)
+            },
+            Facts {
+                inference_failed: true,
+                ..not_feeding(true)
+            },
+            Facts {
+                capture_error: Some(CaptureErrorKind::Busy),
+                ..not_feeding(true)
+            },
+        ]);
+        let expected = plain_view(
+            Row::NotFeeding,
+            "state-badge-not-connected",
+            Tone::Warning,
+            preview(Some("state-strip-not-feeding")),
+        );
+        for input in cases {
+            assert_eq!(view(&input), expected, "{input:?}");
+        }
+        assert!(!strip_can_close(Row::NotFeeding));
+    }
+
+    #[test]
+    fn not_feeding_ranks_below_stopped_and_starting_and_above_what_claims_to_send() {
+        let failed_start = Facts {
+            start_failed: true,
+            ..not_feeding(true)
+        };
+        assert_eq!(window_row(&failed_start), Row::Stopped);
+        let not_started = Facts {
+            liveness: Liveness::NotStarted,
+            ..not_feeding(true)
+        };
+        assert_eq!(window_row(&not_started), Row::Starting);
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..not_feeding(true)
+        };
+        assert_eq!(window_row(&stopped), Row::Stopped);
+        let no_inference = Facts {
+            inference_failed: true,
+            ..not_feeding(true)
+        };
+        assert_eq!(window_row(&no_inference), Row::NotFeeding);
+    }
+
+    /// Rule 1 is not changed by the transport: a frame a reader may hold
+    /// was published as is, so it is said first.
+    #[test]
+    fn a_published_bare_face_outranks_not_connected() {
+        for transport_start_failed in [false, true] {
+            for readers in [Readers::Reading, Readers::Unknown] {
+                let input = Facts {
+                    published: Some(AS_IS),
+                    readers,
+                    ..not_feeding(transport_start_failed)
+                };
+                let shown = view(&input);
+                let case = format!("{transport_start_failed} {readers:?}");
+                assert_eq!(shown.row, Row::BareFaceSent, "{case}");
+                assert_eq!(shown.picture, preview(Some("state-strip-face-lost-as-is")));
+                assert!(shown.bare_output_warning().is_some(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_as_is_picture_while_not_feeding_is_the_shown_here_row() {
+        let input = Facts {
+            published: None,
+            session: SessionState::NotFeeding,
+            transport_start_failed: true,
+            ..showing(AS_IS)
+        };
+        let expected = plain_view(
+            Row::BareFaceShownHere,
+            "state-badge-looking-for-face",
+            Tone::Warning,
+            preview(Some("state-strip-as-is-not-sent")),
+        );
+        assert_eq!(view(&input), expected);
     }
 
     #[test]
@@ -1668,8 +1870,9 @@ mod tests {
 
     /// The inputs of the exhaustive test: 3 liveness x 33 (picture,
     /// composed) pairs x 3 published x 3 readers x 6 sessions x 3 capture
-    /// errors (none, permission, busy) x 2 inference x 2 start x 2 normal
-    /// camera x 2 name pairs.
+    /// errors (none, permission, busy) x 2 inference x 2 start x 2 transport
+    /// start x 2 normal camera x 2 name pairs. The transport's failed start
+    /// doubles the count.
     /// The names vary together (none, or two different ones) rather than
     /// apart, which still tells the two apps apart and keeps the run short.
     fn every_facts() -> impl Iterator<Item = Facts> {
@@ -1690,7 +1893,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2;
+        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -1704,6 +1907,7 @@ mod tests {
                 capture_error: pick(&errors, &mut i),
                 inference_failed: pick(&[false, true], &mut i),
                 start_failed: pick(&[false, true], &mut i),
+                transport_start_failed: pick(&[false, true], &mut i),
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app,
                 normal_camera_app,
@@ -1725,6 +1929,7 @@ mod tests {
             permission_off,
             f.start_failed,
             f.session,
+            f.transport_start_failed,
             reader,
             f.inference_failed,
         ) {
@@ -1733,12 +1938,13 @@ mod tests {
             (_, Liveness::Live, true, ..) => Row::BareFaceShownHere,
             (_, _, _, true, ..) => Row::NormalCameraInUse,
             (_, _, _, _, true, ..) => Row::CameraPermissionOff,
-            (_, Liveness::Stopped, ..)
-            | (_, _, _, _, _, true, ..)
-            | (.., SessionState::NotFeeding, _, _) => Row::Stopped,
-            (_, Liveness::NotStarted, ..) | (.., SessionState::NotStarted, _, _) => Row::Starting,
-            (.., SessionState::DriverAbsent, _, _) => Row::GarimCameraMissing,
-            (.., SessionState::NotOwner, true, _) => Row::OtherFeeder,
+            (_, Liveness::Stopped, ..) | (_, _, _, _, _, true, ..) => Row::Stopped,
+            (_, Liveness::NotStarted, ..)
+            | (.., SessionState::NotStarted, _, _, _)
+            | (.., SessionState::NotFeeding, false, _, _) => Row::Starting,
+            (.., SessionState::DriverAbsent, _, _, _) => Row::GarimCameraMissing,
+            (.., SessionState::NotFeeding, true, _, _) => Row::NotFeeding,
+            (.., SessionState::NotOwner, _, true, _) => Row::OtherFeeder,
             (.., true) => Row::InferenceUnavailable,
             (.., false, _) => Row::Resting,
             _ => expected_policy_row(f.picture.or(f.composed)),
@@ -1783,6 +1989,7 @@ mod tests {
             Row::Preparing => ("state-badge-preparing", garim_app),
             Row::NoPerson => ("state-badge-no-person", garim_app),
             Row::OtherFeeder => ("state-badge-other-feeder", None),
+            Row::NotFeeding => ("state-badge-not-connected", None),
             Row::InferenceUnavailable => ("state-badge-cannot-cover", None),
         };
         (base, app)
@@ -1834,10 +2041,10 @@ mod tests {
     /// A bare face is on screen or may be held by a reader.
     fn bare_face(input: &Facts, row: Row) -> bool {
         let reader = input.readers != Readers::NoReader;
-        let rule_11_reached = expected_policy_row(input.composed) == row;
+        let rule_12_reached = expected_policy_row(input.composed) == row;
         (input.published == Some(AS_IS) && reader)
             || (input.picture == Some(AS_IS) && input.liveness == Liveness::Live)
-            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_11_reached)
+            || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_12_reached)
     }
 
     /// The view's picture and action, from facts outside the row table: a
@@ -1856,6 +2063,10 @@ mod tests {
         assert_eq!(nothing, expect_nothing, "{input:?}");
         if matches!(shown.picture, Picture::Preview { .. }) {
             assert!(live, "{input:?}");
+        }
+        if row == Row::NotFeeding {
+            let strip = Message::plain("state-strip-not-feeding");
+            assert_eq!(shown.strip(), Some(&strip), "{input:?}");
         }
     }
 
@@ -1906,7 +2117,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 256_608);
+        assert_eq!(count, 2 * 256_608);
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
         // once.
@@ -1938,6 +2149,7 @@ mod tests {
             late: 0,
             composed,
             composed_frames: 0,
+            transport_start: None,
         }
     }
 

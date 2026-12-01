@@ -369,9 +369,18 @@ virtual camera row (the three named objects and what each carries).
   label gets 1314; a medium reader reads `Frames`, cannot map it for
   writing, claims a record and sets `Wake`; a low reader reads `Frames`
   and can write nothing.
-- Not verified: the explicit descriptors from a medium host; whether a
-  low-integrity process can create a name in the session namespace
-  under its own label; a
+- Also measured there since: a thread at medium integrity creates the
+  three objects (owner and label read back; a medium reader opens them,
+  claims a record and sets `Wake`; a whole transport starts and sends);
+  a low-integrity process can create a name in the session namespace
+  under its own label, so a low-integrity squatter on the names is
+  possible, and it is the filter's check (the owner is the user, compared
+  by value, and the label is medium or higher) that refuses its section.
+  That the user cannot change a descriptor (`WRITE_DAC` and
+  `WRITE_OWNER` refused on all three objects, at high and at medium) is
+  shown for a token without the take-ownership, restore, backup and
+  security privileges, which the tests drop.
+- Not verified: a
   reader on a logged-on desktop, at low
   integrity with the filter loaded, with a restricted token, in an
   AppContainer or in another session; Zoom and Teams; the conversion's

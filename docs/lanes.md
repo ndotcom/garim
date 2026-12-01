@@ -51,3 +51,7 @@ in a guest from a worktree; a session never reads `~/.garim-vm`.
 The ONNX Runtime library for tests is `~/.garim-notes/ort/osx-arm64/
 libonnxruntime.dylib` (`GARIM_ONNXRUNTIME_TEST_LIBRARY`, with
 `ORT_DISABLE_TELEMETRY=1` and `ORT_RUNNING_UNIT_TESTS=1`).
+
+A pull request that changes `garim-vcam`'s dependencies regenerates
+`fuzz/Cargo.lock` too: `fuzz/` is its own workspace and CI builds it with
+`--locked`.

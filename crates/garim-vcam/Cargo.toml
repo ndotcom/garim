@@ -30,6 +30,11 @@ objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumbe
 block2.workspace = true
 dispatch2.workspace = true
 
+# The Windows transport (ADR-0021): the named sections and event, their
+# security descriptors, and the performance counter for the stamps.
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
 # The crate itself with `fake`, so the convention tests in `tests/` run in a

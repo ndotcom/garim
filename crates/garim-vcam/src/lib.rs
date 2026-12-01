@@ -32,7 +32,7 @@ pub mod fuzzing;
     reason = "FFI glue to Core Media I/O, Core Media and Core Video, ADR-0011"
 )]
 mod macos;
-#[cfg(any(test, not(target_os = "macos")))]
+#[cfg(any(test, not(any(target_os = "macos", windows))))]
 mod no_driver;
 mod reader_count;
 mod taken;
@@ -40,20 +40,29 @@ mod usage;
 mod windows;
 
 pub use camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
-/// This system's transport, made by [`system_camera`]: on macOS
-/// [`SinkCamera`], elsewhere a transport with no driver that composes and
-/// hands nothing on, until the system's own transport is built (ADR-0023).
+/// This system's transport, made by [`system_camera`] (ADR-0023): the sink
+/// transport of ADR-0011, [`SinkCamera`].
 #[cfg(target_os = "macos")]
 pub use macos::SinkCamera as SystemCamera;
 #[cfg(target_os = "macos")]
 pub use macos::system_camera;
 #[cfg(target_os = "macos")]
 pub use macos::{SinkCamera, SystemUsage};
-#[cfg(not(target_os = "macos"))]
+/// This system's transport, made by [`system_camera`] (ADR-0023): one with
+/// no driver, which composes and hands nothing on.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use no_driver::NoDriver as SystemCamera;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use no_driver::system_camera;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
+#[cfg(windows)]
+pub use windows::SectionCamera;
+/// This system's transport, made by [`system_camera`] (ADR-0023): the
+/// section transport of ADR-0021, [`SectionCamera`].
+#[cfg(windows)]
+pub use windows::SectionCamera as SystemCamera;
+#[cfg(windows)]
+pub use windows::system_camera;
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use thiserror as _;

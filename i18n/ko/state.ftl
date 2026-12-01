@@ -19,6 +19,7 @@ state-badge-no-person = 사람 없음
 state-badge-no-person-with-app = 사람 없음 · { $app }
 state-badge-cannot-cover = 가리기 안 됨
 state-badge-other-feeder = 다른 프로그램 화면
+state-badge-not-connected = 연결 안 됨
 
 ## Strips
 
@@ -32,6 +33,7 @@ state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 �
 state-strip-stopped = 화면을 보내지 못하고 있어요
 state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요
 state-strip-other-feeder = 다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요
+state-strip-not-feeding = Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요
 state-strip-close = 닫기
 
 ## Camera permission panel

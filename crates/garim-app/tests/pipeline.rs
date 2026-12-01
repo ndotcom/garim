@@ -28,6 +28,7 @@ use garim_core::{
     Stage, StageError, WholeFrameFill,
 };
 use garim_vcam::fake::{FakeDriver, Sent};
+use garim_vcam::{SessionState, VirtualCamera as _};
 use support::*;
 
 fn covered(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
@@ -799,6 +800,119 @@ fn a_neutral_composed_while_not_feeding_does_not_satisfy_the_neutral_after_start
     assert!(is_neutral(&sent), "{sent:?}");
     assert_eq!(frame_number(&sent.bytes), None);
     assert!(covered(&harness.send(4, 400), 4, face_a()));
+}
+
+// --- the transport's start in the status (ADR-0023, decision 3) ------------
+
+const ABSENT: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::WaitForDevice,
+};
+
+#[test]
+fn the_transport_start_is_none_before_any_start_failed() {
+    let (mut harness, _driver) = start_driven(true, Setup::default());
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 1);
+    assert_eq!(status.transport_start, None);
+}
+
+/// The moment between the start that succeeds and its send's judgement
+/// (session still `NotFeeding`, field already `None`) is not observed: the
+/// status holds no session and the fake's signals belong to the pipeline's
+/// camera. What is pinned: `Some` while starts fail, `None` once the pass
+/// whose start succeeded has handed its neutral frame over.
+#[test]
+fn the_status_names_a_failed_transport_start_until_one_succeeds() {
+    let (mut harness, driver) = start_driven(false, Setup::default());
+    let status = harness.wait_status(|status| status.composed_frames == 1);
+    assert_eq!(status.transport_start, Some(ABSENT));
+    let status = compose(&mut harness, 1, 2);
+    assert_eq!(
+        status.transport_start,
+        Some(ABSENT),
+        "a later try forgot it"
+    );
+    driver.set_present(true);
+    harness.deliver(2, 200);
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 1);
+    assert_eq!(status.transport_start, None);
+}
+
+/// The state the field exists for: the session reads `NotFeeding` and no
+/// start failed. The fake's sends are scripted to judge `NotFeeding`, so
+/// the session still reads it after the pass whose start succeeded.
+#[test]
+fn a_start_in_flight_reads_not_feeding_with_no_failed_start() {
+    let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+    let filled = std::sync::Arc::clone(&slot);
+    let mut harness = Setup {
+        camera: Box::new(move |camera| {
+            camera.set_session(SessionState::NotFeeding);
+            let driver = camera.driver();
+            driver.set_present(false);
+            let _ = filled.set((driver, camera.signals()));
+        }),
+        ..Setup::default()
+    }
+    .start();
+    let (driver, signals) = slot.get().expect("the camera was scripted").clone();
+    let status = harness.wait_status(|status| status.composed_frames == 1);
+    assert_eq!(status.transport_start, Some(ABSENT));
+    driver.set_present(true);
+    harness.deliver(1, 100);
+    let status = harness.wait_status(|status| status.composed_frames == 2);
+    assert_eq!(
+        (status.transport_start, signals.session()),
+        (None, SessionState::NotFeeding)
+    );
+}
+
+#[test]
+fn a_send_or_cover_error_does_not_set_the_transport_start() {
+    let harness = Setup {
+        camera: Box::new(|camera| camera.fail_next_send(OUTPUT_RETRY)),
+        ..Setup::default()
+    }
+    .start();
+    let status = harness.wait_status(|status| status.output == Some(OUTPUT_RETRY));
+    assert_eq!(status.transport_start, None, "a send's error");
+    let mut harness = Setup {
+        cover_builds: script(|build| (build == 0).then_some(RENDER_RESTART)),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 0);
+    let status = harness.wait_status(|status| status.output == Some(RENDER_RESTART));
+    assert_eq!(status.transport_start, None, "a cover's error");
+}
+
+/// A send error cannot follow a failed start before a start succeeds (no
+/// send reaches the driver while not feeding), so the send error comes in
+/// the pass whose start succeeds: the start's error goes, the send's stays.
+#[test]
+fn a_send_error_stays_in_output_when_the_start_succeeds() {
+    let mut harness = Setup {
+        camera: Box::new(|camera| {
+            camera.fail_next_start(ABSENT);
+            camera.fail_next_send(OUTPUT_RETRY);
+        }),
+        ..Setup::default()
+    }
+    .start();
+    let status = harness.wait_status(|status| status.composed_frames == 1);
+    assert_eq!(
+        (status.transport_start, status.output),
+        (Some(ABSENT), Some(ABSENT))
+    );
+    harness.deliver(1, 0);
+    let status = harness.wait_status(|status| status.composed_frames == 2);
+    assert_eq!(
+        (status.transport_start, status.output),
+        (None, Some(OUTPUT_RETRY))
+    );
 }
 
 #[test]

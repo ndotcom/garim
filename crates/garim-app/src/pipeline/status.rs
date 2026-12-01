@@ -70,6 +70,14 @@ pub struct Status {
     /// that stands still means the output thread gets no frame out
     /// (`crate::view_model::liveness`).
     pub composed_frames: u64,
+    /// The error of the transport's last failed start (the virtual
+    /// camera's start tried on each pass, not the pipeline's own start,
+    /// which `LoopView::start_error` names): `None` before any start has
+    /// failed and from the moment a start succeeds. It tells a start being
+    /// tried (session `NotFeeding`, `None` here) from one that failed
+    /// (`NotFeeding`, `Some`): ADR-0023, decision 3. Unlike `output`, no
+    /// send's or cover's error is written here.
+    pub transport_start: Option<StageError>,
 }
 
 impl Status {
@@ -87,6 +95,7 @@ impl Status {
         late: 0,
         composed: None,
         composed_frames: 0,
+        transport_start: None,
     };
 }
 

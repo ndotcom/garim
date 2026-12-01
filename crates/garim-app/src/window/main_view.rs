@@ -328,6 +328,7 @@ mod tests {
             capture_error: None,
             inference_failed: false,
             start_failed: false,
+            transport_start_failed: false,
             normal_camera_in_use: false,
             garim_camera_app: None,
             normal_camera_app: None,

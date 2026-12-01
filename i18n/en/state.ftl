@@ -32,6 +32,8 @@ state-badge-no-person-with-app = No one in view · { $app }
 state-badge-cannot-cover = Can't cover
 # draft (M6): not yet confirmed by the maintainer
 state-badge-other-feeder = Another program's picture
+# draft (M6): not yet confirmed by the maintainer
+state-badge-not-connected = Not connected
 
 ## Strips
 
@@ -55,6 +57,8 @@ state-strip-stopped = Garim isn't sending video
 state-strip-cannot-cover = Couldn't start face covering, so a blank frame is being sent
 # draft (M6): not yet confirmed by the maintainer
 state-strip-other-feeder = Another program is feeding Garim Camera. This is not Garim's picture
+# draft (M6): not yet confirmed by the maintainer
+state-strip-not-feeding = Garim can't send the picture to Garim Camera. Nothing is going out to meeting apps
 # draft (M6): not yet confirmed by the maintainer
 state-strip-close = Close
 
