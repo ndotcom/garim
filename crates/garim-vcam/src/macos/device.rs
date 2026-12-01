@@ -39,7 +39,7 @@ const READER_COUNT: u32 = u32::from_be_bytes(*b"gclc");
 
 /// How often the reader count and presence are read even without a
 /// notification, in case one is lost (ADR-0011).
-const BACKSTOP: Duration = Duration::from_secs(5);
+pub(super) const BACKSTOP: Duration = Duration::from_secs(5);
 
 /// The most UTF-16 units a UID may have to be compared; Garim Camera's has
 /// 36.
@@ -62,7 +62,7 @@ pub(super) struct Failed {
     pub(super) status: i32,
 }
 
-fn address(selector: u32) -> CMIOObjectPropertyAddress {
+pub(super) fn address(selector: u32) -> CMIOObjectPropertyAddress {
     CMIOObjectPropertyAddress {
         mSelector: selector,
         mScope: kCMIOObjectPropertyScopeGlobal,
@@ -213,6 +213,16 @@ pub(super) fn readers_from(value: Option<CFRetained<CFType>>) -> ReaderCount {
     utf8_into(&string, &mut buffer).map_or(ReaderCount::Unknown, decode_reader_count)
 }
 
+/// `Unknown` for a device that is not listed or not alive, without
+/// reading it: a gone device's last count must not keep a camera open.
+pub(super) fn readers_for(present: bool, read: impl FnOnce() -> ReaderCount) -> ReaderCount {
+    if present {
+        read()
+    } else {
+        ReaderCount::Unknown
+    }
+}
+
 fn read_readers(device: CMIODeviceID) -> ReaderCount {
     readers_from(read_object(device, READER_COUNT))
 }
@@ -272,7 +282,7 @@ pub(super) fn is_alive(device: CMIODeviceID) -> bool {
     read_u32(device, kCMIODevicePropertyDeviceIsAlive) == Some(1)
 }
 
-fn is_listed(device: CMIODeviceID) -> bool {
+pub(super) fn is_listed(device: CMIODeviceID) -> bool {
     read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)
         .is_ok_and(|devices| devices.contains(&device))
 }
@@ -377,9 +387,10 @@ impl Watch {
                 return;
             }
             let Some(device) = self.device else { return };
-            self.signals.set_readers(read_readers(device));
             let present = is_listed(device) && is_alive(device);
             self.present.store(present, Ordering::Release);
+            self.signals
+                .set_readers(readers_for(present, || read_readers(device)));
         }));
         if read.is_err() {
             self.signals.set_readers(ReaderCount::Unknown);
@@ -387,7 +398,7 @@ impl Watch {
     }
 }
 
-type ListenerBlock = RcBlock<dyn Fn(u32, *mut CMIOObjectPropertyAddress)>;
+pub(super) type ListenerBlock = RcBlock<dyn Fn(u32, *mut CMIOObjectPropertyAddress)>;
 
 /// One listener block on the reader count, the device's liveness and the
 /// device list, delivered to a private serial queue, and the 5 s backstop

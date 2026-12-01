@@ -16,6 +16,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod device;
+mod reader_watch;
 mod sink;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,8 @@ use crate::copy::copy_rows;
 use crate::sealed::Sealed;
 use crate::taken::Taken;
 
+pub(crate) use self::reader_watch::Supervisor;
+pub use self::reader_watch::system_reader_watch;
 pub use self::usage::SystemUsage;
 
 /// Garim Camera's fixed device UID, as the extension publishes it.
