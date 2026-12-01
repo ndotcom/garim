@@ -13,7 +13,9 @@ behaviour are in section 10 and need ADRs.
 - Garim is an appearance tool: people use it so they do not have to show
   their bare face. It is not an anonymity or security tool (ADR-0004).
 - Daily use needs zero interaction: Garim wakes when a meeting app reads
-  "Garim Camera" and rests when it stops.
+  "Garim Camera" and rests when it stops. It also runs the camera while
+  its own window is shown, for the preview, and only then (maintainer,
+  2026-12-02).
 - One window, three controls. Anything a user does not need every week
   lives in Settings or Help, or is not shown at all.
 - One sentence and one action at a time. Help for a failure appears only
@@ -68,7 +70,10 @@ resizable in height only. From top to bottom:
 - **Preview** (16:9, full content width), with the state badge at its top
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
-  if the user opened the window, and the camera light is on while it runs.
+  if the user opened the window, and the camera light is on while it runs;
+  it stops when the window is closed, hidden to the tray or minimised.
+  The picture is shown as it is sent, not mirrored (maintainer,
+  2026-12-02).
 - **Three controls** directly under the preview, on the same surface with no
   divider between them:
   - 가리는 방식: 마스크 / 얼굴 전체 / 모자이크 / 이모지

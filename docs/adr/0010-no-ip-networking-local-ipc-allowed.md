@@ -71,7 +71,7 @@ starts, Garim settles the addresses it will let its libraries see:
 - **X11**, whenever `DISPLAY` is set (the toolkit can fall back to X11
   from Wayland): it must name a local display, `:N` or `unix:N` with an optional
   screen (`.S`), and the socket `/tmp/.X11-unix/XN` must exist. Garim
-  then passes on the `unix:N` form, because some X libraries try TCP on localhost when given
+  then passes on the `unix/:N` form (amended 2026-12-02, below), because some X libraries try TCP on localhost when given
   `:N` and no socket. Any other value is withheld from the toolkit; with
   no Wayland display either, Garim exits with a message.
 - **Buses**: every `;`-separated entry of `DBUS_SESSION_BUS_ADDRESS`,
@@ -178,4 +178,29 @@ entitlement (spike S1).
   empty host adds a TCP attempt on localhost after the socket.
 - Not verified: that GTK and libayatana-appindicator use only the session
   bus; whether libxcb has the same localhost fallback.
+- **Amendment, 2026-12-02 (maintainer): the display is passed on as
+  `unix/:N[.S]`, not `unix:N`.** libxcb 1.16 and later read a value
+  starting `unix:` as a socket path (libxcb commit 09525553, "DISPLAY
+  starting with / or unix: is always a socket path"; xcb issue 73,
+  <https://gitlab.freedesktop.org/xorg/lib/libxcb/-/work_items/73>), so
+  `unix:0` makes it look for a file named `0`. Measured in the Linux
+  test guest (libxcb 1.17.0, `Xvfb :99 -nolisten tcp`, `strace -e
+  trace=connect xdpyinfo`): `unix:99` does not open; `:99`, `unix/:99`
+  and `unix/:99.0` open over the Unix socket only; `:98` (no socket)
+  tries the socket and then TCP on 127.0.0.1:6098; `unix/:98` tries the
+  socket only. The second "not verified" above is thereby settled:
+  libxcb has the localhost fallback (`src/xcb_util.c`, `_xcb_open`:
+  taken when no protocol is given and the host is empty).
+  `x11rb-protocol` 0.13.2 parses `unix/:N` as protocol `unix` with an
+  empty host, which gives the socket only (read, not run). `unix:N` is
+  still accepted as an input. Not verified: how Xauthority entries
+  match the `unix/:N` form; the task that applies the decision tests a
+  display that needs a cookie.
+- Also read for that task, from source: libdbus treats a set but empty
+  session address as unset and looks one up (`dbus/dbus-bus.c`
+  L131-133 at 484f24ba), while GLib and `zbus` fail it, so an empty
+  value is never passed on; `accesskit_unix` 0.24.1 connects to the
+  session bus before it reads `AT_SPI_BUS_ADDRESS` (`context.rs` L58,
+  `atspi/bus.rs` L43-45), so with no permitted session bus the
+  accessibility bridge cannot be used at all.
 - Relates to ADR-0002, ADR-0007, ADR-0008. Amends invariant 3.
