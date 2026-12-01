@@ -29,6 +29,7 @@ pub use crate::copy::copy_rows;
 pub use crate::yuyv::convert;
 
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
+use crate::reader_watch::ReaderWatch;
 use crate::sealed::Sealed;
 use crate::usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 
@@ -522,6 +523,27 @@ struct Slot {
     policy: PolicyOutput,
     fallback: Option<Fallback>,
     bytes: Vec<u8>,
+}
+
+/// A [`ReaderWatch`] whose count the test sets through the
+/// [`FakeReaders`] returned with it; it reads `Unknown` until the first
+/// [`FakeReaders::set`], as a real watch does before its first look.
+pub fn reader_watch() -> (ReaderWatch, FakeReaders) {
+    let signals = Signals::new();
+    (ReaderWatch::fixed(signals.clone()), FakeReaders { signals })
+}
+
+/// The handle that sets what a fake [`ReaderWatch`] reports; usable from
+/// any thread.
+pub struct FakeReaders {
+    signals: Signals,
+}
+
+impl FakeReaders {
+    /// What the watch's [`ReaderWatch::readers`] answers from now on.
+    pub fn set(&self, readers: ReaderCount) {
+        self.signals.set_readers(readers);
+    }
 }
 
 /// A device's state as the fake "system" reports it.
@@ -1191,5 +1213,25 @@ mod tests {
         assert_send::<FakeUsageMonitor>();
         assert_shared::<Signals>();
         assert_shared::<FakeReader>();
+    }
+
+    #[test]
+    fn the_reader_watch_is_send_and_sync() {
+        fn assert<T: Send + Sync>() {}
+        assert::<ReaderWatch>();
+    }
+
+    #[test]
+    fn the_fake_watch_reports_what_it_is_set_to() {
+        let (watch, readers) = reader_watch();
+        assert_eq!(watch.readers(), ReaderCount::Unknown);
+        for count in [
+            ReaderCount::Known(0),
+            ReaderCount::Known(3),
+            ReaderCount::Unknown,
+        ] {
+            readers.set(count);
+            assert_eq!(watch.readers(), count);
+        }
     }
 }

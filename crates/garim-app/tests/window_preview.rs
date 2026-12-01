@@ -721,3 +721,119 @@ fn the_row_goes_when_a_start_succeeds() {
     );
     assert_eq!(shown.policy, Some(PolicyOutput::Covered));
 }
+
+/// Over `a_failed_transport_start_shows_not_connected_with_the_picture`,
+/// which sees the row only with the start-up frame: the row stands, with
+/// each delivered frame's covered picture, while every start keeps failing.
+/// Over `the_row_goes_when_a_start_succeeds`: the row goes when a failure
+/// that stood over several starts clears. The camera script sets the
+/// failure on the output thread before its first start, so no start can
+/// succeed first; the file's `start` and `send` wait for the driver to take
+/// a frame, which never happens while every start fails, so they are not
+/// used until the failure clears.
+#[test]
+fn the_not_connected_row_stands_over_delivered_frames() {
+    let (hand, drivers) = mpsc::channel();
+    let hand = std::sync::Mutex::new(Some(hand));
+    let mut window = window_of(
+        move |_| {
+            let hand = hand.lock().unwrap().take();
+            Setup {
+                camera: Box::new(move |camera| {
+                    let driver = camera.driver();
+                    driver.set_present(true);
+                    driver.set_start_fails(Some(OUTPUT_RETRY));
+                    if let Some(hand) = hand {
+                        hand.send(driver).unwrap();
+                    }
+                }),
+                ..Setup::default()
+            }
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.pass();
+    window.wait(|view| view.phase == Phase::Running && view.generation == 1);
+    window.pass();
+    assert_eq!(window.preview.reader_generation(), Some(1));
+    let feed = window
+        .feeds
+        .recv_timeout(GUARD)
+        .expect("no loop was started");
+    window.taken.push(feed);
+    let driver = drivers.recv_timeout(GUARD).expect("no driver was handed");
+
+    for (n, millis) in [(1, 0), (2, 100), (3, 200)] {
+        let noted = window
+            .keeper()
+            .view()
+            .status
+            .map_or(0, |s| s.composed_frames);
+        window.feed().deliver(n, millis);
+        window.wait(|view| {
+            view.status.is_some_and(|status| {
+                status.composed_frames > noted
+                    && status.composed == Some(PolicyOutput::Covered)
+                    && status.transport_start == Some(OUTPUT_RETRY)
+            })
+        });
+        let shown = window.pass();
+        let view = &shown.output.view;
+        assert_eq!(view.row, Row::NotFeeding, "frame {n}: {:?}", shown.output);
+        assert_eq!(view.tone, Tone::Warning, "frame {n}");
+        assert!(matches!(view.picture, Picture::Preview { .. }), "frame {n}");
+        assert_eq!(
+            view.strip().map(|message| message.id()),
+            Some("state-strip-not-feeding"),
+            "frame {n}"
+        );
+        assert!(shown.output.strip_shown, "frame {n}");
+        let pixels = shown
+            .uploaded
+            .unwrap_or_else(|| panic!("frame {n}: no picture was uploaded"));
+        assert!(!is_neutral(&pixels), "frame {n}: the neutral frame");
+        let bare = bare_in(&pixels, n);
+        assert!(bare > 0, "frame {n}: not this frame's picture");
+        assert!(
+            bare < (WIDTH * HEIGHT) as usize,
+            "frame {n}: nothing covered"
+        );
+        assert_eq!(
+            window.feed().observer().sent(),
+            0,
+            "frame {n}: a frame was handed over"
+        );
+        // The start-up pass tried once; each delivered frame's pass tries
+        // again.
+        assert_eq!(
+            driver.start_tries(),
+            1 + u64::from(n),
+            "frame {n}: starts tried"
+        );
+    }
+
+    // Two sends: the next pass's start succeeds and a covered frame is
+    // published after it (the order, neutral first, is pinned by
+    // `the_row_goes_when_a_start_succeeds`).
+    driver.set_start_fails(None);
+    window.send(4, 300);
+    window.send(5, 400);
+    window.wait(|view| {
+        view.status.is_some_and(|status| {
+            status.transport_start.is_none() && status.published == Some(PolicyOutput::Covered)
+        })
+    });
+    let shown = window.pass();
+    assert_eq!(
+        shown.output.view.row,
+        Row::FaceCovered,
+        "{:?}",
+        shown.output
+    );
+    assert_eq!(shown.policy, Some(PolicyOutput::Covered));
+    let pixels = shown.uploaded.expect("no picture was uploaded");
+    assert!(!is_neutral(&pixels), "the neutral frame");
+    let bare = bare_in(&pixels, 5);
+    assert!(bare > 0, "not frame 5's picture");
+    assert!(bare < (WIDTH * HEIGHT) as usize, "nothing covered");
+}

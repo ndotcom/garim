@@ -24,7 +24,8 @@ use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_core::test_support::{FakeCover, fake_plan, fixed_generation};
@@ -35,10 +36,13 @@ use garim_core::{
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 
+use dispatch2::DispatchQueue;
 use objc2_core_media::{
     CMClock, CMSampleBuffer, CMSimpleQueue, CMVideoFormatDescriptionMatchesImageBuffer,
 };
-use objc2_core_media_io::{kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject};
+use objc2_core_media_io::{
+    CMIOObjectPropertyAddress, kCMIOHardwarePropertyDevices, kCMIOObjectSystemObject,
+};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -50,7 +54,8 @@ use objc2_core_video::{
 };
 
 use self::seams::AfterLookup;
-use super::device::{Listening, Watch, readers_from, take_object};
+use super::device::{BACKSTOP, Listening, Watch, readers_for, readers_from, take_object};
+use super::reader_watch::{Follow, Following, Shared, Supervisor, follow_garim_camera};
 use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
 use super::{Feed, SinkCamera};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera, Written};
@@ -1092,4 +1097,404 @@ fn the_device_is_found_again_after_the_list_changes() {
         found = back(&mut camera);
     }
     assert!(found);
+}
+
+// --- the reader watch (ADR-0012, amendment of 2026-12-02) ---------------
+
+#[test]
+fn readers_of_a_device_that_is_gone_are_unknown_and_not_read() {
+    let read = Cell::new(false);
+    let readers = readers_for(false, || {
+        read.set(true);
+        ReaderCount::Known(3)
+    });
+    assert_eq!(readers, ReaderCount::Unknown);
+    assert!(!read.get());
+}
+
+#[test]
+fn readers_of_a_present_device_are_what_was_read() {
+    for read in [
+        ReaderCount::Known(0),
+        ReaderCount::Known(3),
+        ReaderCount::Unknown,
+    ] {
+        assert_eq!(readers_for(true, || read), read);
+    }
+}
+
+/// A `Following` as the tests make it: a real registration on the device
+/// list (no device needed), a `Watch` with no device, so nothing ever
+/// writes the count but this helper, and liveness read from `alive`.
+fn following(signals: &Signals, readers: ReaderCount, alive: &Arc<AtomicBool>) -> Following {
+    signals.set_readers(readers);
+    let watch = Arc::new(Watch::new(signals.clone(), None));
+    let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+    let listening = Listening::over(&watch, &devices).unwrap();
+    let alive = Arc::clone(alive);
+    Following::new(Box::new(move || alive.load(Ordering::Acquire)), listening)
+}
+
+/// What a scripted `follow` answers on one call.
+#[derive(Clone)]
+enum Answer {
+    Nothing,
+    Device(ReaderCount, Arc<AtomicBool>),
+    Panic,
+}
+
+/// The answers a scripted `follow` gives in order, the last one again on
+/// every later call, and how often it was called. Repeating the last answer
+/// keeps a test right when a look it did not ask for runs (a camera plugged
+/// in during the run, a tick): such a look is legitimate, so the tests
+/// assert `calls() >= n`, never `== n`.
+struct Script {
+    answers: Mutex<Vec<Answer>>,
+    calls: AtomicUsize,
+}
+
+impl Script {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+fn scripted(answers: Vec<Answer>) -> (Follow, Arc<Script>) {
+    let script = Arc::new(Script {
+        answers: Mutex::new(answers.into_iter().rev().collect()),
+        calls: AtomicUsize::new(0),
+    });
+    let for_follow = Arc::clone(&script);
+    let follow: Follow = Arc::new(move |signals: &Signals| {
+        for_follow.calls.fetch_add(1, Ordering::AcqRel);
+        let answer = {
+            let mut answers = for_follow.answers.lock().unwrap();
+            if answers.len() > 1 {
+                answers.pop()
+            } else {
+                answers.last().cloned()
+            }
+        };
+        match answer.unwrap_or(Answer::Nothing) {
+            Answer::Nothing => Ok(None),
+            Answer::Device(readers, alive) => Ok(Some(following(signals, readers, &alive))),
+            Answer::Panic => panic!("a scripted follow panicked"),
+        }
+    });
+    (follow, script)
+}
+
+fn alive(alive: bool) -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(alive))
+}
+
+/// Waits until every block already queued on the watch's work queue,
+/// such as the first look, has run.
+fn drain(watch: &Supervisor) {
+    watch.shared.work.exec_sync(|| {});
+}
+
+/// One look on the work queue, as a tick or a notification runs it.
+fn look(watch: &Supervisor) {
+    let shared = &watch.shared;
+    shared.work.exec_sync(|| shared.look());
+}
+
+fn started(answers: Vec<Answer>) -> (Supervisor, Arc<Script>) {
+    let (follow, script) = scripted(answers);
+    let watch = Supervisor::start(follow);
+    drain(&watch);
+    (watch, script)
+}
+
+#[test]
+fn the_watch_is_unknown_when_nothing_is_found() {
+    let (watch, script) = started(vec![Answer::Nothing]);
+    assert!(script.calls() >= 1);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn the_watch_reports_the_followed_count() {
+    let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    assert_eq!(watch.readers(), ReaderCount::Known(2));
+}
+
+#[test]
+fn the_watch_finds_a_device_that_appears_after_start() {
+    // Gated rather than scripted, so a look the test did not ask for cannot
+    // make the device appear early.
+    let appeared = Arc::new(AtomicBool::new(false));
+    let for_follow = Arc::clone(&appeared);
+    let follow: Follow = Arc::new(move |signals: &Signals| {
+        Ok(for_follow
+            .load(Ordering::Acquire)
+            .then(|| following(signals, ReaderCount::Known(1), &alive(true))))
+    });
+    let watch = Supervisor::start(follow);
+    drain(&watch);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    appeared.store(true, Ordering::Release);
+    look(&watch);
+    assert_eq!(watch.readers(), ReaderCount::Known(1));
+}
+
+#[test]
+fn the_watch_follows_a_replaced_device() {
+    let old = alive(true);
+    let at_second_call = Arc::new(Mutex::new(None));
+    let calls = AtomicUsize::new(0);
+    let (for_follow, seen) = (Arc::clone(&old), Arc::clone(&at_second_call));
+    let follow: Follow = Arc::new(move |signals: &Signals| {
+        if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            return Ok(Some(following(signals, ReaderCount::Known(1), &for_follow)));
+        }
+        // The test, this closure and, unless it was dropped first, the old
+        // `Following`'s liveness check hold `old`.
+        *seen.lock().unwrap() = Some((signals.readers(), Arc::strong_count(&for_follow)));
+        Ok(Some(following(
+            signals,
+            ReaderCount::Known(3),
+            &alive(true),
+        )))
+    });
+    let watch = Supervisor::start(follow);
+    drain(&watch);
+    assert_eq!(watch.readers(), ReaderCount::Known(1));
+    look(&watch);
+    assert_eq!(
+        *at_second_call.lock().unwrap(),
+        None,
+        "an alive device is kept"
+    );
+    old.store(false, Ordering::Release);
+    look(&watch);
+    assert_eq!(
+        *at_second_call.lock().unwrap(),
+        Some((ReaderCount::Unknown, 2)),
+        "the old device is dropped and the count unknown before the new one is followed"
+    );
+    assert_eq!(watch.readers(), ReaderCount::Known(3));
+}
+
+#[test]
+fn a_device_found_but_not_alive_is_not_followed() {
+    let dead = alive(false);
+    let (watch, script) = started(vec![Answer::Device(
+        ReaderCount::Known(2),
+        Arc::clone(&dead),
+    )]);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    assert_eq!(
+        Arc::strong_count(&dead),
+        2,
+        "only the test and the script hold it: its Following was dropped"
+    );
+    let before = script.calls();
+    look(&watch);
+    assert!(
+        script.calls() > before,
+        "nothing is followed, so the next look looks up again"
+    );
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+/// The label of the queue the caller runs on.
+fn current_queue_label() -> String {
+    let label = DispatchQueue::label(DispatchQueue::CURRENT_QUEUE_LABEL);
+    // SAFETY: libdispatch returns a NUL-terminated label that lives as long
+    // as the current queue, which outlives this call.
+    unsafe { std::ffi::CStr::from_ptr(label.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn a_notification_runs_the_look_on_the_work_queue() {
+    let (sender, labels) = mpsc::channel();
+    let sender = Mutex::new(sender);
+    let follow: Follow = Arc::new(move |_: &Signals| {
+        sender.lock().unwrap().send(current_queue_label()).unwrap();
+        Ok(None)
+    });
+    let watch = Supervisor::start(follow);
+    let guard = Duration::from_secs(5);
+    let work = "me.netwalk.garim.vcam.reader-watch";
+    assert_eq!(labels.recv_timeout(guard).unwrap(), work, "the first look");
+    let block = watch
+        .shared
+        .devices
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .block
+        .clone();
+    let mut address = CMIOObjectPropertyAddress {
+        mSelector: kCMIOHardwarePropertyDevices,
+        mScope: 0,
+        mElement: 0,
+    };
+    block.call((1, &raw mut address));
+    assert_eq!(
+        labels.recv_timeout(guard).unwrap(),
+        work,
+        "the notified look"
+    );
+}
+
+#[test]
+fn a_look_after_close_does_nothing() {
+    let (follow, script) = scripted(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    let shared = Arc::new(Shared::new(follow));
+    shared.closed.store(true, Ordering::Release);
+    shared.look();
+    assert_eq!(script.calls(), 0);
+    assert!(
+        shared.devices.lock().unwrap().is_none(),
+        "no listener registered"
+    );
+}
+
+#[test]
+fn dropping_the_watch_releases_its_state() {
+    let device = alive(true);
+    let (watch, script) = started(vec![Answer::Device(
+        ReaderCount::Known(2),
+        Arc::clone(&device),
+    )]);
+    drop(script);
+    assert!(watch.shared.devices.lock().unwrap().is_some());
+    let shared = Arc::downgrade(&watch.shared);
+    let work = watch.shared.work.clone();
+    drop(watch);
+    work.exec_sync(|| {});
+    assert_eq!(shared.strong_count(), 0);
+    assert_eq!(Arc::strong_count(&device), 1, "the Following was dropped");
+}
+
+#[test]
+fn a_panicking_follow_leaves_unknown_and_the_next_look_recovers() {
+    let first = alive(true);
+    let (watch, _) = started(vec![
+        Answer::Device(ReaderCount::Known(2), Arc::clone(&first)),
+        Answer::Panic,
+        Answer::Device(ReaderCount::Known(4), alive(true)),
+    ]);
+    assert_eq!(watch.readers(), ReaderCount::Known(2));
+    first.store(false, Ordering::Release);
+    look(&watch);
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+    assert!(
+        watch
+            .shared
+            .current
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+    );
+    look(&watch);
+    assert_eq!(watch.readers(), ReaderCount::Known(4));
+}
+
+#[test]
+#[ignore = "needs the installed Garim Camera extension; opens no stream and no camera"]
+fn the_watch_reads_garim_cameras_count_with_no_feed() {
+    let watch = Supervisor::start(Arc::new(follow_garim_camera));
+    drain(&watch);
+    let readers = watch.readers();
+    eprintln!("Garim Camera's reader count with no feed: {readers:?}");
+    assert!(matches!(readers, ReaderCount::Known(_)), "{readers:?}");
+}
+
+#[test]
+fn dropping_the_watch_right_after_start_is_clean() {
+    let device = alive(true);
+    let (follow, script) = scripted(vec![Answer::Device(
+        ReaderCount::Known(2),
+        Arc::clone(&device),
+    )]);
+    let watch = Supervisor::start(follow);
+    let shared = Arc::downgrade(&watch.shared);
+    let work = watch.shared.work.clone();
+    drop(watch);
+    work.exec_sync(|| {});
+    assert!(script.calls() <= 1);
+    drop(script);
+    assert_eq!(shared.strong_count(), 0);
+    assert_eq!(Arc::strong_count(&device), 1, "the Following was dropped");
+}
+
+/// When the watch's last look completed.
+fn last_look(watch: &Supervisor) -> Instant {
+    watch.shared.last_look().unwrap()
+}
+
+#[test]
+fn a_count_older_than_two_backstops_reads_unknown() {
+    let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    let looked = last_look(&watch);
+    assert_eq!(watch.readers_at(looked + BACKSTOP), ReaderCount::Known(2));
+    assert_eq!(
+        watch.readers_at(looked + 2 * BACKSTOP),
+        ReaderCount::Known(2)
+    );
+    let stale = looked + 2 * BACKSTOP + Duration::from_millis(1);
+    assert_eq!(watch.readers_at(stale), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_fresh_look_makes_the_count_known_again() {
+    let (watch, _) = started(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    let first = last_look(&watch);
+    let stale = first + 2 * BACKSTOP + Duration::from_nanos(1);
+    assert_eq!(watch.readers_at(stale), ReaderCount::Unknown);
+    look(&watch);
+    assert!(last_look(&watch) > first);
+    assert_eq!(watch.readers_at(stale), ReaderCount::Known(2));
+}
+
+#[test]
+fn the_count_is_unknown_before_the_first_look_completes() {
+    let (follow, _) = scripted(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
+    // Built without `start`, so no look is queued; followed and counted by
+    // hand, so only the missing look can make the answer `Unknown`.
+    let watch = Supervisor {
+        shared: Arc::new(Shared::new(follow)),
+    };
+    watch.shared.present.store(true, Ordering::Release);
+    watch.shared.signals.set_readers(ReaderCount::Known(2));
+    assert!(watch.shared.last_look().is_none());
+    assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_look_refreshes_the_followed_count() {
+    // The product's `alive` re-reads the count through its watch; this
+    // `Following`'s `alive` stands in for it by writing a count, which
+    // shows each look's liveness check reaches the watch's signals.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let for_follow = Arc::clone(&reads);
+    let follow: Follow = Arc::new(move |signals: &Signals| {
+        let watch = Arc::new(Watch::new(signals.clone(), None));
+        let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+        let listening = Listening::over(&watch, &devices).unwrap();
+        let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
+        let alive = move || {
+            let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
+            signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
+            true
+        };
+        Ok(Some(Following::new(Box::new(alive), listening)))
+    });
+    let watch = Supervisor::start(follow);
+    drain(&watch);
+    let after_start = reads.load(Ordering::Acquire);
+    look(&watch);
+    let after_look = reads.load(Ordering::Acquire);
+    assert!(after_look > after_start);
+    assert_eq!(
+        watch.readers(),
+        ReaderCount::Known(u32::try_from(after_look).unwrap())
+    );
 }

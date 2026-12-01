@@ -41,6 +41,7 @@ mod macos;
 #[cfg(any(test, not(any(target_os = "macos", target_os = "linux", windows))))]
 mod no_driver;
 mod reader_count;
+mod reader_watch;
 mod taken;
 mod usage;
 mod windows;
@@ -66,6 +67,8 @@ pub use macos::SinkCamera as SystemCamera;
 #[cfg(target_os = "macos")]
 pub use macos::system_camera;
 #[cfg(target_os = "macos")]
+pub use macos::system_reader_watch;
+#[cfg(target_os = "macos")]
 pub use macos::{SinkCamera, SystemUsage};
 /// This system's transport, made by [`system_camera`] (ADR-0023): one with
 /// no driver, which composes and hands nothing on.
@@ -73,6 +76,9 @@ pub use macos::{SinkCamera, SystemUsage};
 pub use no_driver::NoDriver as SystemCamera;
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_driver::system_camera;
+pub use reader_watch::ReaderWatch;
+#[cfg(not(target_os = "macos"))]
+pub use reader_watch::system_reader_watch;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
 pub use windows::SectionCamera;
