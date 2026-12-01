@@ -146,6 +146,16 @@ guess, or by picking the first thing that works.
   - the capture lives in a scratch directory outside the repository and is
     deleted when the check ends. It never goes into the repository,
     fixtures, snapshots, logs, an issue or a pull request.
+- Development tools that open a camera (the `spike_s3` example and the
+  spike scripts' camera modes) do so only when the variable
+  `GARIM_OPEN_REAL_CAMERA` holds its exact value; without it they refuse
+  before any device call. An agent sets the variable only while the
+  maintainer has allowed real cameras. The maintainer allowed them on
+  2026-12-02, for agents in every lane, until withdrawn: runs that
+  record counts, timings and error kinds need nothing more. Looking at
+  a picture from a real camera still needs the conditions above.
+  Approving a system permission prompt, and installing or approving the
+  camera extension, stay with the maintainer.
 - This is about development only. The product still never stores or sends
   a frame (`privacy-invariants.md`).
 
