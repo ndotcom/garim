@@ -95,10 +95,12 @@ pub(super) trait Nodes {
 }
 
 /// The text of the module's `version` attribute: at most 64 bytes, less
-/// one trailing newline, unfiltered. Only the bytes read count: equality
-/// ignores what the buffer held past them. [`fmt::Display`] escapes every
-/// byte that is not printable ASCII, so nothing unprintable reaches a log.
-#[derive(Clone, Copy, Debug)]
+/// one trailing newline, unfiltered; a longer file is cut at 64 bytes.
+/// Only the bytes read count: equality ignores what the buffer held past
+/// them, and [`fmt::Debug`] prints what [`fmt::Display`] does, which
+/// escapes every byte that is not printable ASCII, so nothing unprintable
+/// reaches a log.
+#[derive(Clone, Copy)]
 pub(super) struct ModuleVersion {
     bytes: [u8; 64],
     len: usize,
@@ -131,6 +133,12 @@ impl Eq for ModuleVersion {}
 impl fmt::Display for ModuleVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.text().escape_ascii())
+    }
+}
+
+impl fmt::Debug for ModuleVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
     }
 }
 

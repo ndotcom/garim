@@ -110,6 +110,7 @@ mod log_count {
     use std::cell::Cell;
     use std::sync::OnceLock;
 
+    use tracing::field::{Field, Visit};
     use tracing::level_filters::LevelFilter;
     use tracing::{Event, Level, Metadata, Subscriber, span};
 
@@ -117,6 +118,7 @@ mod log_count {
         static COUNTING: Cell<bool> = const { Cell::new(false) };
         static WARNINGS: Cell<usize> = const { Cell::new(0) };
         static INFOS: Cell<usize> = const { Cell::new(0) };
+        static VERSIONED: Cell<usize> = const { Cell::new(0) };
     }
 
     static INSTALLED: OnceLock<bool> = OnceLock::new();
@@ -126,6 +128,8 @@ mod log_count {
     pub(super) struct Logged {
         pub(super) warnings: usize,
         pub(super) infos: usize,
+        /// Of those, the ones that carried `version` or `version_errno`.
+        pub(super) versioned: usize,
     }
 
     /// Runs `body` and returns its result with the WARN events logged on
@@ -147,14 +151,28 @@ mod log_count {
         tracing::callsite::rebuild_interest_cache();
         WARNINGS.with(|warnings| warnings.set(0));
         INFOS.with(|infos| infos.set(0));
+        VERSIONED.with(|versioned| versioned.set(0));
         COUNTING.with(|counting| counting.set(true));
         let result = body();
         COUNTING.with(|counting| counting.set(false));
         let logged = Logged {
             warnings: WARNINGS.with(Cell::get),
             infos: INFOS.with(Cell::get),
+            versioned: VERSIONED.with(Cell::get),
         };
         (result, logged)
+    }
+
+    /// Whether an event carries the module's version or its read's `errno`;
+    /// a field that is `None` is not recorded, so it is not seen.
+    struct VersionField(bool);
+
+    impl Visit for VersionField {
+        fn record_debug(&mut self, field: &Field, _: &dyn std::fmt::Debug) {
+            if matches!(field.name(), "version" | "version_errno") {
+                self.0 = true;
+            }
+        }
     }
 
     /// Interested in INFO and above on every thread (an answer that
@@ -183,6 +201,11 @@ mod log_count {
                 _ => return,
             };
             let _ = counter.try_with(|count| count.set(count.get() + 1));
+            let mut fields = VersionField(false);
+            event.record(&mut fields);
+            if fields.0 {
+                let _ = VERSIONED.try_with(|count| count.set(count.get() + 1));
+            }
         }
         fn enter(&self, _: &span::Id) {}
         fn exit(&self, _: &span::Id) {}
@@ -2065,7 +2088,7 @@ fn a_repeated_queue_error_is_warned_once() {
 #[test]
 fn the_held_state_is_logged_when_it_begins_and_ends() {
     let script = device().open_then(held()).open_then(held());
-    let (mut camera, _shared) = camera(script);
+    let (mut camera, shared) = camera(script);
     let ((), logged) = count_logs(|| {
         for _ in 0..2 {
             assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
@@ -2073,9 +2096,13 @@ fn the_held_state_is_logged_when_it_begins_and_ends() {
         assert_eq!(camera.start(), Ok(()));
         assert_eq!(camera.start(), Ok(()));
     });
-    // The third is the take's line, which carries the module's version.
-    assert_eq!(logged.infos, 3, "once when it begins, once when it ends");
+    assert_eq!(logged.infos, 3, "held begins, held ends, the take");
     assert_eq!(logged.warnings, 0);
+    assert_eq!(
+        shared.version_reads.get(),
+        1,
+        "read on the take only: not while held, not when already feeding"
+    );
 }
 
 // --- the module's version ------------------------------------------------------
@@ -2099,6 +2126,19 @@ fn the_version_ignores_what_the_buffer_held_past_it() {
     assert_eq!(version_in([0xAA; 64], b"0.15.3\n"), version("0.15.3\n"));
     let full = ModuleVersion::new([b'9'; 64], 64);
     assert_eq!(full.to_string().len(), 64);
+}
+
+/// A file longer than the buffer is cut at 64 bytes.
+#[test]
+fn a_length_past_the_buffer_is_cut_at_64() {
+    assert_eq!(
+        ModuleVersion::new([b'9'; 64], 65),
+        ModuleVersion::new([b'9'; 64], 64)
+    );
+    assert_eq!(
+        ModuleVersion::new([b'9'; 64], usize::MAX).to_string().len(),
+        64
+    );
 }
 
 #[test]
@@ -2133,6 +2173,7 @@ fn a_take_logs_the_version_at_info_only_when_it_changes() {
             camera.stop();
         });
         assert_eq!(logged.warnings, 0);
+        assert_eq!(logged.versioned, logged.infos, "every take line names it");
         infos.push(infos.last().copied().unwrap_or(0) + logged.infos);
     }
     assert_eq!(infos, [1, 1, 2, 3, 4, 5]);
@@ -2147,8 +2188,7 @@ fn stop_then_start_on_the_same_version_logs_at_debug() {
     assert_eq!((first.infos, second.infos), (1, 0));
 }
 
-/// `count_logs` sees no fields: the warning is counted, and the version
-/// was read in the call that refused.
+/// The warning carries the version, read once in the call that refused.
 #[test]
 fn a_refused_take_logs_its_version() {
     let answers = Answers::default()
@@ -2157,6 +2197,7 @@ fn a_refused_take_logs_its_version() {
     let (mut camera, shared) = camera(device().open_then(Ok(answers)));
     let ((), logged) = count_logs(|| assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE)));
     assert_eq!((logged.warnings, logged.infos), (1, 0));
+    assert_eq!(logged.versioned, 1);
     assert_eq!(shared.version_reads.get(), 1);
 }
 
@@ -2165,7 +2206,11 @@ fn an_unreadable_version_does_not_stop_the_take() {
     let script = device().version_then(Err(Errno(libc::ENOENT)));
     let (mut camera, _shared) = camera(script);
     let ((), logged) = count_logs(|| assert_eq!(camera.start(), Ok(())));
-    assert_eq!(logged.infos, 1);
+    assert_eq!(
+        (logged.infos, logged.versioned),
+        (1, 1),
+        "the errno is shown"
+    );
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
 }
 

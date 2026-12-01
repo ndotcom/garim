@@ -19,7 +19,7 @@
 //! every failed fill or queue closes the device (its maps first); no frame
 //! byte, buffer address or path is logged, only call names, `errno`
 //! values, counts, the node's number, a take's cause and recovery, and the
-//! module's version (escaped, at most 64 bytes); a send allocates nothing
+//! module's version (at most 64 bytes read, shown escaped); a send allocates nothing
 //! in any state.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -288,7 +288,6 @@ impl<N: Nodes> Camera<N> {
         }
         self.signals.set_session(SessionState::NotFeeding);
         let outcome = take(&mut self.nodes, &self.placeholder);
-        let version = self.nodes.module_version();
         self.note_held(match outcome {
             Ok(TakeOutcome::Held(hold)) => Some(hold),
             _ => None,
@@ -299,6 +298,7 @@ impl<N: Nodes> Camera<N> {
                 number,
                 buffers,
             }) => {
+                let version = self.nodes.module_version();
                 self.log_taken(number, buffers, version);
                 self.state = State::Feeding {
                     node,
@@ -315,6 +315,7 @@ impl<N: Nodes> Camera<N> {
                 Err(WAIT_FOR_DEVICE)
             }
             Err(refused) => {
+                let version = self.nodes.module_version();
                 self.log_refusal(refused, version);
                 if refused.session == SessionState::DriverAbsent {
                     self.signals.set_session(SessionState::DriverAbsent);
