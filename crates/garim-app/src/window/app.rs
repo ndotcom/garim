@@ -48,6 +48,9 @@ pub struct Parts {
     pub source: Box<dyn LoopSource>,
     /// The settings the first loop starts with.
     pub settings: pipeline::Settings,
+    /// The theme used only when the system reports none; where it reports
+    /// one (macOS and Windows, through winit), the system's theme wins.
+    pub fallback_theme: egui::Theme,
 }
 
 /// Opens the window and runs it until it is closed. Takes the settled
@@ -67,11 +70,17 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
         chrome::APP_ID,
         options,
         Box::new(move |cc| {
-            theme::apply(&cc.egui_ctx);
+            install_theme(&cc.egui_ctx, &parts);
             let keeper = Keeper::spawn(parts.source, parts.settings)?;
             Ok(Box::new(App::new(keeper, parts.strings, platform::SYSTEM)))
         }),
     )
+}
+
+/// Installs Garim's theme into the window's context, with the fallback
+/// theme `parts` carries.
+fn install_theme(ctx: &egui::Context, parts: &Parts) {
+    theme::apply(ctx, parts.fallback_theme);
 }
 
 /// eframe's options for the window on `system`.
@@ -213,6 +222,21 @@ mod tests {
         let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
         let strings = Strings::for_system(Locale::En, system);
         (App::new(keeper, strings, system), starts)
+    }
+
+    #[test]
+    fn the_window_installs_the_theme_its_parts_carry() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let parts = Parts {
+                strings: Strings::for_system(Locale::En, System::Linux),
+                source: Box::new(NoCamera(Arc::new(AtomicU64::new(0)))),
+                settings: crate::settings::UserSettings::default().pipeline(),
+                fallback_theme: theme,
+            };
+            let ctx = egui::Context::default();
+            install_theme(&ctx, &parts);
+            assert_eq!(ctx.options(|o| o.fallback_theme), theme);
+        }
     }
 
     fn now() -> (Instant, SystemTime) {
