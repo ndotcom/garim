@@ -37,7 +37,6 @@
 
 #include "enums.h"
 #include "identity.h"
-#include "test_picture.h"
 
 #include <ks.h>
 #include <ksmedia.h>
@@ -108,8 +107,8 @@ HRESULT negotiate_allocator(IPin *receive, long size,
 // ---------------------------------------------------------------------------
 // Filter: lifetime and identity
 
-Filter *Filter::create() noexcept {
-  Filter *filter = new (std::nothrow) Filter();
+Filter *Filter::create(const wchar_t *frames_name) noexcept {
+  Filter *filter = new (std::nothrow) Filter(frames_name);
   if (filter != nullptr && (!filter->stop_event_ || !filter->run_event_)) {
     filter->Release();
     return nullptr;
@@ -117,9 +116,10 @@ Filter *Filter::create() noexcept {
   return filter;
 }
 
-Filter::Filter() noexcept
+Filter::Filter(const wchar_t *frames_name) noexcept
     : stop_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      run_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+      run_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      source_(frames_name) {}
 
 Filter::~Filter() { stop_streaming(); }
 
@@ -179,7 +179,10 @@ STDMETHODIMP Filter::Stop() noexcept {
 
 // Under the lock: Stopped -> Paused commits the allocator; Running -> Paused
 // only clears the run event, and the thread parks before its next GetBuffer.
+// Either way the frames source lets go of the section now, whatever the
+// thread is blocked in.
 HRESULT Filter::pause_locked() noexcept {
+  source_.suspend();
   if (state_ == State_Stopped && allocator_) {
     const HRESULT hr = allocator_->Commit();
     if (FAILED(hr)) {
@@ -205,11 +208,13 @@ STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
       return hr;
     }
   }
+  // After pause_locked, which suspends the source on the way from Stopped.
+  source_.resume();
   start_time_ = start;
   state_ = State_Running;
   SetEvent(run_event_.get());
-  // A stream that ended by itself (a failed draw or Receive) left its thread
-  // handle behind; that thread has exited, so it is closed and a new one
+  // A stream that ended by itself (a short sample or a failed Receive) left its
+  // thread handle behind; that thread has exited, so it is closed and a new one
   // started.
   if (thread_ && WaitForSingleObject(thread_.get(), 0) == WAIT_OBJECT_0) {
     thread_.reset();
@@ -253,6 +258,8 @@ bool Filter::stop_streaming() noexcept {
     thread_id_ = 0;
     allocator = allocator_;
   }
+  // Before the join, which may wait for a Receive that blocks.
+  source_.suspend();
   SetEvent(stop_event_.get());
   if (allocator) {
     allocator->Decommit();
@@ -448,7 +455,9 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // S_OK when delivered or when the sink is flushing (S_FALSE from Receive:
 // keep delivering, as akvirtualcamera does, rather than stop for good as the
 // base classes do, which would freeze the picture). S_FALSE: no buffer this
-// tick, skip it. A failure ends the stream.
+// tick, or no frame for it (the source read nothing consistent while its
+// last frame is still fresh), so the tick is skipped. A failure ends the
+// stream.
 HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
   ComPtr<IMediaSample> sample;
   HRESULT hr = s.allocator->GetBuffer(&sample, nullptr, nullptr, 0);
@@ -458,9 +467,14 @@ HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
   BYTE *data = nullptr;
   // A sample smaller than the picture ends the stream before anything is
   // written: the buffer belongs to another component of the consumer.
-  if (FAILED(sample->GetPointer(&data)) || sample->GetSize() < s.size ||
-      !picture::draw(s.format, data, static_cast<size_t>(s.size), index)) {
+  if (FAILED(sample->GetPointer(&data)) || data == nullptr ||
+      sample->GetSize() < s.size) {
     return E_UNEXPECTED;
+  }
+  // Bytes past the picture in a larger buffer are not part of the sample's
+  // data and are left as they are.
+  if (source_.fill(s.format, data, s.reader) == Delivered::Nothing) {
+    return S_FALSE;
   }
   sample->SetActualDataLength(s.size);
   sample->SetSyncPoint(TRUE);
@@ -531,6 +545,10 @@ void Filter::stream() noexcept {
       break;
     }
   }
+  // Whatever ended the loop, this run lets go of the section. If a newer
+  // run streams already (this thread was stopped from inside Receive), its
+  // next tick opens the section again.
+  source_.close();
   debug_log(L"stream stop: %llu ticks skipped",
             static_cast<unsigned long long>(skipped));
 }

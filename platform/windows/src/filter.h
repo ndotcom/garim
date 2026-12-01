@@ -20,11 +20,19 @@
 //   Receive), Stop does not join: that thread ends after the Receive
 //   returns, and holds a reference to the filter and to the DLL until it
 //   has left their code.
+// - Frames come from the host's section through a FrameSource (ADR-0021).
+//   Pause and Stop suspend it (it lets go of the section and opens nothing
+//   until Run), so a paused or stopped filter holds nothing of the host's
+//   even while its thread is blocked in GetBuffer or in the renderer's
+//   Receive; a streaming run that ends closes it.
 // - Every method is noexcept; nothing inside can throw (allocation is
 //   new (std::nothrow), no STL containers on COM paths).
 #pragma once
 
 #include "com_util.h"
+#include "frame_reader.h"
+#include "frame_source.h"
+#include "garim_transport.h"
 #include "media_types.h"
 #include "module.h"
 
@@ -36,8 +44,10 @@ namespace garim {
 class Filter final : public IBaseFilter, public IAMFilterMiscFlags {
 public:
   // A new filter with one reference, which the caller owns; null when out of
-  // memory or when its events cannot be created.
-  static Filter *create() noexcept;
+  // memory or when its events cannot be created. It reads the frames
+  // section named `frames_name` (tests pass their own).
+  static Filter *
+  create(const wchar_t *frames_name = GARIM_FRAMES_NAME) noexcept;
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;
@@ -127,7 +137,7 @@ private:
   // How the streaming thread leaves the paused state.
   enum class Resume { Running, AfterPause, Stop };
 
-  Filter() noexcept;
+  explicit Filter(const wchar_t *frames_name) noexcept;
   ~Filter();
   Filter(const Filter &) = delete;
   Filter &operator=(const Filter &) = delete;
@@ -147,6 +157,7 @@ private:
     ComPtr<IMemAllocator> allocator;
     bool first = true;
     REFERENCE_TIME last_start = -1;
+    ReaderState reader; // what this run's reads remember
   };
   void stream() noexcept;
   Resume wait_while_paused(uint64_t generation) noexcept;
@@ -190,6 +201,9 @@ private:
   // The frame index; advances on every tick, delivered or skipped, and is
   // never reset, so a restarted stream keeps moving.
   uint64_t next_index_ = 0;
+
+  // The host's frames; locked on its own, after lock_ when both are held.
+  FrameSource source_;
 
   Pin pin_{*this};
 };

@@ -42,12 +42,15 @@ set(GARIM_SYSTEM_LIBS strmiids ole32 oleaut32 advapi32 uuid)
 # The filter's code, compiled once per tree and linked into the DLL and the
 # tests. An object library, so the Arm64X link sees plain .obj files.
 add_library(garim_camera_core OBJECT
+  src/convert.cpp
   src/enums.cpp
   src/filter.cpp
+  src/frame_reader.cpp
+  src/frame_source.cpp
   src/media_types.cpp
   src/module.cpp
   src/registration.cpp
-  src/test_picture.cpp
+  src/section_check.cpp
 )
 target_include_directories(garim_camera_core PUBLIC src)
 garim_flags(garim_camera_core)
@@ -70,6 +73,12 @@ if(GARIM_ARCH STREQUAL "ARM64EC")
   return() # the ARM64EC tree exists only for the Arm64X DLL
 endif()
 
+# The spike's synthetic picture, no longer part of the filter: only its own
+# test uses it.
+add_library(garim_test_picture STATIC src/test_picture.cpp)
+target_include_directories(garim_test_picture PUBLIC src)
+garim_flags(garim_test_picture)
+
 add_library(garim_probe_sink OBJECT probe/sink.cpp)
 target_link_libraries(garim_probe_sink PUBLIC garim_camera_core)
 target_include_directories(garim_probe_sink PUBLIC probe)
@@ -84,10 +93,18 @@ target_include_directories(load_dll PRIVATE src)
 target_link_libraries(load_dll PRIVATE ${GARIM_SYSTEM_LIBS})
 garim_flags(load_dll)
 
+# The seed corpus of garim-vcam's header check (ADR-0014), replayed by
+# section_check_test so both sides give each seed the same verdict.
+set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH
+    "fuzz/seeds of the repository")
+
 enable_testing()
-foreach(name media_types pin test_picture connect registration transport_layout)
+foreach(name media_types pin test_picture connect registration transport_layout
+        section_check convert frame_reader frame_source filter_source)
   add_executable(${name}_test tests/${name}_test.cpp)
-  target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core ${GARIM_SYSTEM_LIBS})
+  target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core garim_test_picture ${GARIM_SYSTEM_LIBS})
   garim_flags(${name}_test)
   add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+set_tests_properties(section_check PROPERTIES
+  ENVIRONMENT "GARIM_SEEDS_DIR=${GARIM_SEEDS_DIR}")

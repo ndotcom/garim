@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// garim-camera-probe [--frames N] [--list]: finds "Garim Camera" among the
-// video input devices as a consumer does, and pulls frames through
-// DirectShow graphs into the probe's own sink, one pass per behaviour. It
-// prints one line per pass with counters and timings only; no frame is kept.
-// This is where the real-time checks live (they need a clock and a
-// registered filter, so they are not unit tests).
+// garim-camera-probe [--placeholder | --host-frames N] [--frames N] [--list]:
+// finds "Garim Camera" among the video input devices as a consumer does, and
+// pulls frames through DirectShow graphs into the probe's own sink, one pass
+// per behaviour. It prints one line per pass with counters and timings only;
+// no frame is kept. This is where the real-time checks live (they need a
+// clock and a registered filter, so they are not unit tests).
+//
+// --placeholder (the default) runs every pass with no host: every sample
+// must be the neutral frame. --host-frames N runs while the test host
+// (`section_host --pattern`) writes: per format, at least N of its frames,
+// then a pause during which the host's exit must free the section's name.
 //
 // Exit: 0 every pass ok; 1 a pass failed its checks; 2 no Garim Camera
 // device; 3 a COM or graph call failed (the call and its HRESULT are
 // printed); 64 bad arguments.
 
 #include "com_util.h"
+#include "frame_source.h"
+#include "garim_transport.h"
 #include "identity.h"
 #include "media_types.h"
 #include "sink.h"
@@ -44,6 +51,9 @@ enum class Outcome { Ok, Failed, ComError };
 
 constexpr DWORD kTimeoutMs = 20000;
 uint64_t g_frames = 300;
+// 0: no host, every sample the neutral frame. Else the host frames wanted
+// per format.
+uint64_t g_host_frames = 0;
 
 const char *architecture() {
 #if defined(_M_ARM64)
@@ -277,9 +287,9 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
   if (s.frames < wanted) {
     why = "too few frames in time";
   } else if (s.repeated != 0) {
-    why = "repeated frames";
-  } else if (s.size_bad + s.decode_bad + s.chroma_bad != 0) {
-    why = "wrong size, picture or chroma";
+    why = "repeated ticks";
+  } else if (s.size_bad + s.picture_bad + s.host_frames != 0) {
+    why = "wrong size, or not the neutral frame";
   } else if (s.jumped > s.skipped_ticks) {
     why = "more jumps than skipped ticks";
   } else if (s.skipped_ticks > (s.frames + 99) / 100) {
@@ -302,7 +312,7 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
   }
   std::printf("pass %s: %llu frames, interval median %.1f ms (min %.1f, max "
               "%.1f), advanced %llu, repeated %llu, jumped %llu, skipped "
-              "ticks %llu, chroma bad %llu, ts lead max %.1f ms lag max %.1f "
+              "ticks %llu, picture bad %llu, ts lead max %.1f ms lag max %.1f "
               "ms: %s%s\n",
               name, static_cast<unsigned long long>(s.frames),
               s.interval_median_ms, s.interval_min_ms, s.interval_max_ms,
@@ -310,7 +320,7 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
               static_cast<unsigned long long>(s.repeated),
               static_cast<unsigned long long>(s.jumped),
               static_cast<unsigned long long>(s.skipped_ticks),
-              static_cast<unsigned long long>(s.chroma_bad),
+              static_cast<unsigned long long>(s.picture_bad),
               static_cast<double>(s.lead_max) / 10000.0,
               static_cast<double>(s.lag_max) / 10000.0, why ? "FAILED: " : "ok",
               why ? why : "");
@@ -770,17 +780,125 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   return ok ? Outcome::Ok : Outcome::Failed;
 }
 
+// Waits until the sink has `wanted` host frames, or the timeout.
+bool wait_host_frames(Sink *sink, uint64_t wanted) {
+  const ULONGLONG end = GetTickCount64() + kTimeoutMs;
+  while (sink->stats().host_frames < wanted) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 50);
+  }
+  return true;
+}
+
+// One format while the test host writes: at least g_host_frames of its
+// frames, at least two distinct indices, never an index going back, no
+// placeholder between two host frames (only before the first, while the
+// filter finds the section, and after the last, when the host has gone),
+// and nothing that is neither.
+Outcome host_pass(const char *name, IMoniker *moniker, int caps_index) {
+  Graph g;
+  if (FAILED(build_graph(moniker, {}, caps_index, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_host_frames(g.sink.Get(), g_host_frames);
+  const SinkStats s = g.sink->stats();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const char *why = nullptr;
+  if (s.host_frames < g_host_frames) {
+    why = "too few host frames in time";
+  } else if (s.host_indices < 2) {
+    why = "the host's index did not move";
+  } else if (s.host_back != 0) {
+    why = "the host's index went back";
+  } else if (s.placeholder_between != 0) {
+    why = "a placeholder between host frames";
+  } else if (s.size_bad + s.picture_bad + s.repeated != 0) {
+    why = "wrong size, an unknown picture, or a repeated tick";
+  }
+  std::printf("pass host %s: %llu frames, %llu host frames (%llu indices), "
+              "%llu placeholders, skipped ticks %llu, interval median %.1f "
+              "ms: %s%s\n",
+              name, static_cast<unsigned long long>(s.frames),
+              static_cast<unsigned long long>(s.host_frames),
+              static_cast<unsigned long long>(s.host_indices),
+              static_cast<unsigned long long>(s.placeholders),
+              static_cast<unsigned long long>(s.skipped_ticks),
+              s.interval_median_ms, why ? "FAILED: " : "ok", why ? why : "");
+  return why == nullptr ? Outcome::Ok : Outcome::Failed;
+}
+
+// Whether the frames section's name still names an object; the handle
+// opened to look is closed at once.
+bool frames_name_exists() {
+  UniqueHandle section(
+      OpenFileMappingW(kFramesAccess, FALSE, GARIM_FRAMES_NAME));
+  return static_cast<bool>(section) || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+// Run until host frames arrive, then Pause against a sink that blocks in
+// Receive while paused. The host exits on its own (its frame count); while
+// the graph is paused the filter holds nothing, so the name must vanish
+// with the host.
+Outcome pause_lets_go_pass(IMoniker *moniker) {
+  SinkOptions options;
+  options.block_while_paused = true;
+  Graph g;
+  if (FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool fed = wait_host_frames(g.sink.Get(), 10);
+  if (!call("Pause", g.control->Pause())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  bool gone = false;
+  const ULONGLONG end = GetTickCount64() + 28000;
+  while (!gone && GetTickCount64() < end) {
+    pump_until(nullptr, 100);
+    gone = !frames_name_exists();
+  }
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const bool ok = fed && gone;
+  std::printf("pass pause-lets-go: host frames before Pause %d, the name gone "
+              "while paused %d: %s\n",
+              fed, gone, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+bool parse_count(const wchar_t *text, uint64_t &out) {
+  wchar_t *end = nullptr;
+  const unsigned long long n = wcstoull(text, &end, 10);
+  if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
+    return false;
+  }
+  out = n;
+  return true;
+}
+
 bool parse(int argc, wchar_t **argv, bool &list) {
   for (int i = 1; i < argc; ++i) {
     if (wcscmp(argv[i], L"--list") == 0) {
       list = true;
     } else if (wcscmp(argv[i], L"--frames") == 0 && i + 1 < argc) {
-      wchar_t *end = nullptr;
-      const unsigned long long n = wcstoull(argv[++i], &end, 10);
-      if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
+      if (!parse_count(argv[++i], g_frames)) {
         return false;
       }
-      g_frames = n;
+    } else if (wcscmp(argv[i], L"--host-frames") == 0 && i + 1 < argc) {
+      if (!parse_count(argv[++i], g_host_frames)) {
+        return false;
+      }
+    } else if (wcscmp(argv[i], L"--placeholder") == 0) {
+      g_host_frames = 0;
     } else {
       return false;
     }
@@ -793,7 +911,8 @@ bool parse(int argc, wchar_t **argv, bool &list) {
 int wmain(int argc, wchar_t **argv) {
   bool list = false;
   if (!parse(argc, argv, list)) {
-    std::printf("usage: garim-camera-probe [--frames N] [--list]\n");
+    std::printf("usage: garim-camera-probe [--placeholder | --host-frames N] "
+                "[--frames N] [--list]\n");
     return 64;
   }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -815,6 +934,25 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   IMoniker *m = moniker.Get();
+  if (g_host_frames != 0) {
+    const Outcome host[] = {
+        host_pass("i420", m, 0),
+        host_pass("yuy2", m, 1),
+        host_pass("nv12", m, 2),
+        // Last: it waits for the host to exit.
+        pause_lets_go_pass(m),
+    };
+    int code = 0;
+    for (const Outcome outcome : host) {
+      if (outcome == Outcome::ComError) {
+        code = 3;
+      } else if (outcome == Outcome::Failed && code == 0) {
+        code = 1;
+      }
+    }
+    std::printf("garim-camera-probe: exit %d\n", code);
+    return code;
+  }
   SinkOptions own_allocator;
   own_allocator.refuse_allocator = true;
   const Outcome outcomes[] = {

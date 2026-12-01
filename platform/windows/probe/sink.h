@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // A minimal renderer for the probe and the unit tests: one input pin that
-// accepts the camera's three formats, decodes each sample's frame index, bar
-// position and chroma, and keeps only counters and arrival intervals. No
+// accepts the camera's three formats, tells each sample apart as the
+// neutral frame (either placeholder) or the test host's pattern (and then
+// reads its index), and keeps only counters and arrival intervals. No
 // frame is stored. Garim's own, because the SDK no longer ships qedit.h's
 // sample grabber; WebRTC and Chromium ship their own sinks for the same
 // reason.
@@ -10,14 +11,24 @@
 
 #include "com_util.h"
 #include "media_types.h"
-#include "test_picture.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 namespace garim::probe {
+
+// The test host's pattern (crates/garim-vcam/examples/section_host.rs,
+// `--pattern`): a field of kPatternBgra, whose Cb and Cr lie far apart, with
+// the frame's index (16 bits) as 16 blocks of kPatternBlock pixels square in
+// a row at the top left, bit 15 leftmost, black for 0 and white for 1. The
+// blocks' edges are even, so 4:2:0 and 4:2:2 keep them, and the index is
+// read from luma alone.
+inline constexpr uint8_t kPatternBgra[4] = {0xE0, 0x30, 0x20, 0xFF};
+inline constexpr int kPatternBlock = 64;
+inline constexpr int kPatternBits = 16;
 
 // A broken allocator the sink can hand out, to prove the source never writes
 // past a sample.
@@ -42,6 +53,10 @@ struct SinkOptions {
   uint64_t false_until = 0;
   // Receive answers E_FAIL once, for frame fail_at (0: never).
   uint64_t fail_at = 0;
+  // Every sample the sink's allocator hands out carries a new media type
+  // (YUY2 when the connection is not, else I420), which the source must
+  // ignore: it fills the negotiated format.
+  bool attach_media_type = false;
   // The first Receive calls Stop on this filter (not AddRef'd; the caller
   // keeps it alive).
   IBaseFilter *stop_in_receive = nullptr;
@@ -55,11 +70,19 @@ struct FaultReport {
 
 struct SinkStats {
   uint64_t frames = 0;
-  uint64_t size_bad = 0;   // GetActualDataLength differs from biSizeImage
-  uint64_t decode_bad = 0; // no bar found
-  uint64_t chroma_bad = 0;
+  uint64_t size_bad = 0; // GetActualDataLength differs from biSizeImage
+  // Neither the neutral frame nor the host's pattern.
+  uint64_t picture_bad = 0;
+  uint64_t placeholders = 0; // the neutral frame
+  uint64_t host_frames = 0;  // the host's pattern
+  uint64_t host_indices = 0; // distinct indices among them
+  uint64_t host_back = 0;    // an index lower than the one before
+  // Placeholders between two host frames (allowed only before the first and
+  // after the last).
+  uint64_t placeholder_between = 0;
+  // Media times (the filter's tick index) against the previous sample's end.
   uint64_t advanced = 0;
-  uint64_t repeated = 0;
+  uint64_t repeated = 0; // the same or an earlier tick
   uint64_t jumped = 0;
   uint64_t skipped_ticks = 0; // gaps in the media times the filter set
   uint64_t no_media_time = 0;
@@ -171,6 +194,7 @@ private:
   std::optional<Format> accepts(const AM_MEDIA_TYPE &type) const noexcept;
   // Counts one sample; returns the number of samples so far.
   uint64_t count(IMediaSample *sample) noexcept;
+  void count_picture(const uint8_t *data) noexcept;
   void wait_if_paused() noexcept;
 
   const SinkOptions options_;
@@ -190,7 +214,11 @@ private:
   // Counters, guarded by lock_.
   SinkStats stats_;
   bool have_previous_ = false;
-  picture::Decoded previous_;
+  bool have_host_ = false;
+  uint16_t last_host_index_ = 0;
+  bool placeholder_after_host_ = false;
+  // The neutral frame in the connected format (size of the largest format).
+  std::unique_ptr<uint8_t[]> neutral_;
   LONGLONG previous_media_end_ = 0;
   REFERENCE_TIME previous_start_ = 0;
   int64_t previous_arrival_ = 0;
