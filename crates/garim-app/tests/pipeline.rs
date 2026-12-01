@@ -17,9 +17,10 @@
 mod support;
 
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use garim_app::pipeline::{InferenceState, Limits, Pipeline};
+use garim_app::pipeline::{InferenceState, Limits, Pipeline, Preview};
+use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, Fallback, FrameSize, PolicyConfig, PolicyOutput, Recovery,
@@ -727,6 +728,7 @@ fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
         limits,
         PolicyConfig::default(),
         std::sync::Arc::new(|| at(0)),
+        Preview::Off,
     );
     assert_eq!(started.err(), Some(OUTPUT_FATAL));
 }
@@ -968,4 +970,223 @@ fn wait_for_status_gives_up_on_a_predicate_that_never_holds() {
     let gave_up = harness.pipeline().wait_for_status(|_| false, GUARD, 10);
     assert_eq!(gave_up, None);
     assert!(harness.observer.sent() >= 2, "frames were not flowing");
+}
+
+fn previewed() -> Setup {
+    Setup {
+        preview: Preview::On,
+        ..Setup::default()
+    }
+}
+
+/// The preview picture `take` returns now, as a record under `policy`.
+fn preview_of(harness: &mut Harness, policy: PolicyOutput) -> Sent {
+    let image = harness.take_preview().expect("no preview picture");
+    as_sent(image, policy)
+}
+
+#[test]
+fn the_preview_shows_the_covered_frame() {
+    let mut harness = previewed().start();
+    harness.next();
+    let sent = harness.send(1, 0);
+    assert!(covered(&sent, 1, face_a()), "{sent:?}");
+    let shown = preview_of(&mut harness, PolicyOutput::Covered);
+    assert_eq!(shown.bytes, sent.bytes);
+    assert!(covered(&shown, 1, face_a()));
+}
+
+#[test]
+fn the_preview_of_an_error_is_the_neutral_frame() {
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            2 => Step::Fail(DETECT_RETRY),
+            _ => one(face_a()),
+        }),
+        ..previewed()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    assert!(harness.take_preview().is_some());
+    let sent = harness.send(2, 100);
+    assert!(is_neutral(&sent));
+    let shown = preview_of(&mut harness, PolicyOutput::Neutral);
+    assert!(is_neutral(&shown));
+    assert_eq!(shown.bytes, sent.bytes);
+}
+
+#[test]
+fn the_preview_of_a_timeout_is_the_neutral_frame() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 2 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: WATCHDOG,
+        ..previewed()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.wait_status(|status| status.inference == InferenceState::Running);
+    harness.deliver(2, 100);
+    harness.detector.wait_held(1);
+    // Set only by the output thread's watchdog, after its neutral frame.
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    let shown = preview_of(&mut harness, PolicyOutput::Neutral);
+    assert!(is_neutral(&shown));
+    assert_eq!(frame_number(&shown.bytes), None);
+}
+
+#[test]
+fn the_preview_of_nothing_detected_follows_the_cover_policy() {
+    let mut harness = Setup {
+        detect: script(|_| NOTHING),
+        ..previewed()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    let sent = harness.send(2, 600);
+    let blurred = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(sent.policy, blurred);
+    let shown = preview_of(&mut harness, blurred);
+    assert_eq!(shown.bytes, sent.bytes);
+    assert_eq!(bare_pixels(&shown, 2, whole_frame()), 0);
+}
+
+#[test]
+fn a_loop_without_a_preview_sends_the_same_frames() {
+    let run = |preview| {
+        let mut harness = Setup {
+            detect: script(|n| match n {
+                3 => Step::Fail(DETECT_RETRY),
+                4 => NOTHING,
+                _ => one(moving(n)),
+            }),
+            preview,
+            ..Setup::default()
+        }
+        .start();
+        assert_eq!(harness.preview.is_some(), preview == Preview::On);
+        harness.next();
+        (1..=6)
+            .map(|n| {
+                let sent = harness.send(n, 100 * u64::from(n));
+                (sent.policy, sent.bytes)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(Preview::On), run(Preview::Off));
+}
+
+#[test]
+fn composed_follows_a_frame_the_driver_did_not_take() {
+    let mut harness = Setup {
+        camera: Box::new(|camera| camera.set_room(false)),
+        ..Setup::default()
+    }
+    .start();
+    harness.wait_status(|status| status.not_sent == 1);
+    harness.deliver(1, 0);
+    let status = harness.wait_status(|status| status.not_sent == 2);
+    assert_eq!(status.composed, Some(PolicyOutput::Covered));
+    assert_eq!(status.published, None);
+    assert_eq!(status.composed_frames, 2);
+}
+
+#[test]
+fn composed_is_neutral_for_a_fallback() {
+    let mut harness = Setup {
+        detect: script(|n| match n {
+            2 => Step::Fail(DETECT_RETRY),
+            _ => one(face_a()),
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    let status = harness.wait_status(|status| status.composed_frames == 2);
+    assert_eq!(status.composed, Some(PolicyOutput::Covered));
+    harness.send(2, 100);
+    let status = harness.wait_status(|status| status.composed_frames == 3);
+    assert_eq!(status.composed, Some(PolicyOutput::Neutral));
+    assert_eq!(status.fallback, Some(Fallback::NeutralPolicy));
+}
+
+/// Liveness after `composed_frames` stood still from one poll to another a
+/// little more than `STALE_AFTER` later.
+fn liveness_after_standing_still(status: &garim_app::pipeline::Status) -> Liveness {
+    let start = Instant::now();
+    let mut clock = StatusClock::default();
+    clock.seen(status.composed_frames, start);
+    let still_for = clock.seen(status.composed_frames, start + STALE_AFTER * 2);
+    liveness(Some(status), still_for)
+}
+
+#[test]
+fn a_stuck_output_with_inference_running_is_stopped() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 2 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    let before = harness.wait_status(|status| status.composed_frames == 2);
+    harness.deliver(2, 100);
+    harness.cover.wait_held(1);
+    // Inference keeps writing the status while the output thread is stuck.
+    for n in 3..=6 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.detector.wait_frame(n);
+        if n >= 4 {
+            let displaced = u64::from(n) - 3;
+            harness.wait_status(|status| status.dropped_pairs == displaced);
+        }
+    }
+    let stuck = harness.status_now();
+    assert_ne!(stuck, before, "the status did not move");
+    assert_eq!(stuck.composed_frames, 2);
+    assert_eq!(stuck.composed, Some(PolicyOutput::Covered));
+    assert_eq!(liveness_after_standing_still(&stuck), Liveness::Stopped);
+}
+
+#[test]
+fn a_cover_that_panics_on_every_frame_is_stopped() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Draw
+            } else {
+                CoverStep::Panic
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    harness.wait_status(|status| status.composed_frames == 2);
+    for n in 2..=4 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.cover.wait_frame(n);
+    }
+    // Frame 4's cover was entered, so frames 2 and 3 are wholly handled.
+    let status = harness.status_now();
+    assert_eq!(status.composed_frames, 2);
+    assert_eq!(status.composed, Some(PolicyOutput::Covered));
+    assert!(status.running);
+    assert_eq!(liveness_after_standing_still(&status), Liveness::Stopped);
 }

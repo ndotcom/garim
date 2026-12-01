@@ -19,6 +19,7 @@ mod support;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use garim_app::pipeline::Preview;
 use garim_core::CaptureErrorKind;
 use garim_core::StageError;
 use support::*;
@@ -126,6 +127,24 @@ fn the_loop_allocates_nothing_per_frame_on_the_error_paths() {
             harness.fail(timeout);
             harness.next();
         }
+    }
+    assert_no_allocation_between_readings(&harness);
+}
+
+#[test]
+fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
+    let mut harness = Setup {
+        detect: script(|n| one(rect(30 + 4 * n as i32, 30, 12))),
+        counter: Some(thread_allocations),
+        preview: Preview::On,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+        // Taking returns a picture to the loop, so its buffers rotate.
+        assert!(harness.take_preview().is_some(), "frame {n} not copied");
     }
     assert_no_allocation_between_readings(&harness);
 }

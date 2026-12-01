@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use garim_app::pipeline::{Clock, Detect, Limits, Pipeline, Settings, Status};
+use garim_app::pipeline::{
+    Clock, Detect, Limits, Pipeline, Preview, PreviewImage, PreviewReader, Settings, Status,
+};
 use garim_capture::fake::{
     FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout, open_fake,
 };
@@ -186,6 +188,16 @@ pub fn filled(sent: &Sent, area: PixelRect, colour: Bgr) -> bool {
 pub fn is_neutral(sent: &Sent) -> bool {
     sent.policy == garim_core::PolicyOutput::Neutral
         && sent.bytes.as_chunks::<4>().0.iter().all(|p| *p == NEUTRAL)
+}
+
+/// A preview picture as a record of what was sent under `policy`, so the
+/// checks on sent frames apply to it.
+pub fn as_sent(image: &PreviewImage, policy: garim_core::PolicyOutput) -> Sent {
+    Sent {
+        policy,
+        fallback: None,
+        bytes: image.rows().flatten().copied().collect(),
+    }
 }
 
 /// A detector step for one frame.
@@ -447,6 +459,9 @@ pub struct Setup {
     pub counter: Option<fn() -> u64>,
     /// The clock panics when it reads this time or later.
     pub clock_panics_at: Option<u64>,
+    /// With `On`, the harness holds the reader and wants pictures from the
+    /// start.
+    pub preview: Preview,
 }
 
 impl Default for Setup {
@@ -465,6 +480,7 @@ impl Default for Setup {
             capture_size: size(),
             counter: None,
             clock_panics_at: None,
+            preview: Preview::Off,
         }
     }
 }
@@ -475,6 +491,8 @@ pub struct Harness {
     pub observer: SentObserver,
     pub detector: Arc<Probe>,
     pub cover: Arc<Probe>,
+    /// The preview's reader, wanting pictures, for `Preview::On`.
+    pub preview: Option<PreviewReader>,
     size: FrameSize,
     clock: Arc<AtomicU64>,
     /// Records read so far.
@@ -553,7 +571,7 @@ impl Setup {
             assert!(now < poison, "scripted clock panic");
             at(now)
         });
-        let pipeline = Pipeline::start(
+        let mut pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
             camera_factory(self.camera_fails, virtual_camera),
@@ -563,14 +581,20 @@ impl Setup {
             self.limits,
             PolicyConfig::default(),
             read_clock,
+            self.preview,
         )
         .unwrap();
+        let preview = pipeline.take_preview();
+        if let Some(reader) = &preview {
+            reader.want(true);
+        }
         Harness {
             capture: Some(camera),
             pipeline: Some(pipeline),
             observer,
             detector,
             cover,
+            preview,
             size: self.size,
             clock,
             cursor: 0,
@@ -712,6 +736,11 @@ impl Harness {
     /// Skips every frame sent so far.
     pub fn skip_sent(&mut self) {
         self.cursor = self.observer.sent();
+    }
+
+    /// The newest preview picture since the last call, if any.
+    pub fn take_preview(&mut self) -> Option<&PreviewImage> {
+        self.preview.as_mut().unwrap().take()
     }
 
     /// Closes the capture, then stops the pipeline. Releases every hold

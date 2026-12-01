@@ -20,6 +20,11 @@ pub enum InferenceState {
 }
 
 /// A copy of the loop's state, read with [`super::Pipeline::status`].
+///
+/// The fields are written by two threads (`capture` and `inference` by the
+/// inference thread, the rest by the output thread), and a copy may be one
+/// update apart between them; a reader that shows the status reads it again
+/// on every repaint tick rather than reacting to one field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Status {
     /// The policy of the last frame the driver took (`SendOutcome::Sent`),
@@ -54,6 +59,17 @@ pub struct Status {
     /// `CoverFailed` with stage `Output`; this count is what tells such a
     /// timing drop from a cover failure.
     pub late: u64,
+    /// The policy of the last frame the output thread composed, whether or
+    /// not the driver then took it: what the preview shows, so a window
+    /// showing the preview shows this state. `None` before the first; a
+    /// frame that fell back reads as `Neutral`.
+    pub composed: Option<PolicyOutput>,
+    /// Frames the output thread handed to the transport, whatever the
+    /// outcome (sent, not taken, or a send error); a frame whose cover
+    /// panicked is not counted. Written by that thread only, so a count
+    /// that stands still means the output thread gets no frame out
+    /// (`crate::view_model::liveness`).
+    pub composed_frames: u64,
 }
 
 impl Status {
@@ -69,6 +85,8 @@ impl Status {
         not_sent: 0,
         dropped_pairs: 0,
         late: 0,
+        composed: None,
+        composed_frames: 0,
     };
 }
 

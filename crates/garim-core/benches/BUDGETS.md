@@ -91,6 +91,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `cover/720p_emoji_8_faces` | As `720p_mask_8_faces`, 이모지 | 4 ms | 2.93 ms (C); 14.1 ms (B) | same | not measured |
 | `cover/720p_emoji_1_face_full_frame` | As `720p_mask_1_face_full_frame`, 이모지 | 10 ms | 8.80 ms (C); 28.3 ms (B) | same | not measured |
 | `cover/720p_emoji_64_full_frame` | As `720p_mask_64_full_frame`, 이모지 | not set | 589 ms (C, 10 samples); 1004 ms (B); 897 ms (A) | same | not measured |
+| `preview/offer_1280x720_wanted` (`garim-app`, `cargo bench -p garim-app --bench preview`) | `PreviewTap::offer` of a covered 1280x720 BGRA output frame, reader wanting pictures; runs inside `send_with`, so it adds to the time the transport's slot is lent. `preview/offer_1280x720_not_wanted`: 2.05 ns | not set (provisional) | 0.194 ms on the development Mac (Apple M1, above), under heavy load; provisional | 21.79 20.80 13.68 / 15.30 19.08 14.31, 2026-12-01 | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
