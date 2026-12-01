@@ -11,6 +11,8 @@ photograph, drawing or picture of a person is used.
 | Checkerboard, bars, stripes, step | `tests/covers/strong_blur.rs` | 0/255 checkerboards, vertical and horizontal bars, 1 px stripes and a half-frame step |
 | Ramps | `tests/covers/strong_blur.rs` | Linear ramps per channel |
 | Benchmark frame | `benches/cover.rs` | The same kind of gradient-xor-hash pattern at 1280x720 |
+| Synthetic artwork | `two_colour`, `grey_ramp`, `solid` and `picture` in `tests/covers/common.rs`; `artwork` in `tests/alloc.rs` and `benches/cover.rs` | Pictures made of a few flat colours, a diagonal split, grey ramps and gradients, some with a transparent corner or border; no drawing of a face |
 
 The golden images under `tests/snapshots/` (`*.snap.pam`, binary PAM,
-160x90) are the cover's output for the pattern; they hold no other input.
+160x90) are the cover's output for the pattern and the synthetic artwork;
+they hold no other input.

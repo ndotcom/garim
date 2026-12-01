@@ -1,6 +1,6 @@
 ---
 source: crates/garim-render/tests/covers/goldens.rs
-expression: pam(&out)
+expression: pam(out)
 extension: pam
 snapshot_kind: binary
 ---

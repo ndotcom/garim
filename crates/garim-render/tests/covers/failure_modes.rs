@@ -15,7 +15,7 @@ use crate::common::*;
 
 const NEUTRAL: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
 
-/// The real `CoverPolicy`, `compose` and a `FrameCover` (얼굴 전체): `run`
+/// The real `CoverPolicy`, `compose` and a `FrameCover` of one style: `run`
 /// feeds one frame of `camera` to the policy and composes it into a slot.
 struct Pipeline {
     policy: CoverPolicy,
@@ -28,10 +28,14 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(camera: &FrameBuffer) -> Pipeline {
+        Pipeline::with_style(camera, CoverStyle::WholeFace)
+    }
+
+    fn with_style(camera: &FrameBuffer, style: CoverStyle) -> Pipeline {
         Pipeline {
             policy: CoverPolicy::new(),
             plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
-            cover: cover(camera.size(), settings(CoverStyle::WholeFace)),
+            cover: cover(camera.size(), settings(style)),
             person: PersonSignal::Present,
         }
     }
@@ -82,6 +86,22 @@ fn output_positions(output: &OutputFrame<'_>) -> impl Iterator<Item = (usize, us
 
 #[test]
 fn frame_cover_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_when_model_returns_nothing(CoverStyle::WholeFace);
+}
+
+/// ADR-0015's "model returns nothing" for 마스크: no artwork is drawn and
+/// the face-lost setting decides the whole frame.
+#[test]
+fn mask_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_when_model_returns_nothing(CoverStyle::Mask);
+}
+
+#[test]
+fn emoji_follows_cover_policy_when_model_returns_nothing() {
+    follows_cover_policy_when_model_returns_nothing(CoverStyle::Emoji);
+}
+
+fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
     let camera = pattern(size(64, 36));
     let settings_under_test = [
         FaceLostSetting::StrongBlur,
@@ -90,7 +110,7 @@ fn frame_cover_follows_cover_policy_when_model_returns_nothing() {
         FaceLostSetting::ShowAsIs,
     ];
     for setting in settings_under_test {
-        let mut pipeline = Pipeline::new(&camera);
+        let mut pipeline = Pipeline::with_style(&camera, style);
         let mut slot = uniform(camera.size(), [0; 4]);
         // The start-up wait: nothing found within one grace period is neutral.
         let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
@@ -141,6 +161,22 @@ fn detected_face() -> FaceTrack {
 
 #[test]
 fn frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::WholeFace);
+}
+
+/// ADR-0015's "model errors or times out" for 마스크, after a frame that
+/// drew the artwork.
+#[test]
+fn mask_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::Mask);
+}
+
+#[test]
+fn emoji_sends_neutral_frame_when_model_errors_or_times_out() {
+    sends_neutral_frame_when_model_errors_or_times_out(CoverStyle::Emoji);
+}
+
+fn sends_neutral_frame_when_model_errors_or_times_out(style: CoverStyle) {
     let camera = pattern(size(64, 36));
     let face = [detected_face()];
     let errors = [
@@ -159,7 +195,7 @@ fn frame_cover_sends_neutral_frame_when_model_errors_or_times_out() {
         },
     ];
     for error in errors {
-        let mut pipeline = Pipeline::new(&camera);
+        let mut pipeline = Pipeline::with_style(&camera, style);
         let mut slot = uniform(camera.size(), [0; 4]);
         let setting = FaceLostSetting::ShowAsIs;
         let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);

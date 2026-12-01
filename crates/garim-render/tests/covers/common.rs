@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Frames, plans and pixel access shared by the cover tests.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
@@ -8,7 +9,9 @@ use garim_core::{
     CaptureTime, CoverPlan, CoverRegion, CoverStyle, Frame, FrameBuffer, FrameSize, PixelFormat,
     PixelRect, PolicyOutput, StageError,
 };
-use garim_render::{Bgr, FrameCover, MosaicSize, RenderSettings};
+use garim_render::{
+    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+};
 
 /// The cover colour of every test; no test picture uses it.
 pub const COLOUR: Bgr = Bgr {
@@ -36,6 +39,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
         style,
         colour: COLOUR,
         mosaic: MosaicSize::Medium,
+        emoji: EmojiChoice::default(),
     }
 }
 
@@ -47,7 +51,72 @@ pub fn mosaic(size: MosaicSize) -> RenderSettings {
 }
 
 pub fn cover(size: FrameSize, settings: RenderSettings) -> FrameCover {
-    FrameCover::new(size, settings).unwrap()
+    cover_with(size, settings, artwork())
+}
+
+pub fn cover_with(size: FrameSize, settings: RenderSettings, artwork: CoverArtwork) -> FrameCover {
+    FrameCover::new(size, settings, artwork).unwrap()
+}
+
+/// A picture `side` pixels a side, each pixel straight-alpha RGBA from
+/// `pixel(x, y)`.
+pub fn picture(side: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Arc<Artwork> {
+    let rgba = (0..side)
+        .flat_map(|y| (0..side).map(move |x| (x, y)))
+        .flat_map(|(x, y)| pixel(x, y))
+        .collect();
+    Arc::new(Artwork::new(side, rgba).unwrap())
+}
+
+/// One straight-alpha RGBA value over a whole picture of 8x8.
+pub fn solid(rgba: [u8; 4]) -> Arc<Artwork> {
+    picture(8, |_, _| rgba)
+}
+
+/// The synthetic emoji: 16x16, red below the diagonal and blue above it,
+/// with a transparent 4x4 top-left corner, so a mirrored, flipped or
+/// unrotated drawing differs.
+pub fn two_colour() -> Arc<Artwork> {
+    picture(16, |x, y| match (x, y) {
+        (0..4, 0..4) => [0, 0, 0, 0],
+        _ if x < y => [0xD0, 0x20, 0x20, 0xFF],
+        _ => [0x20, 0x40, 0xD0, 0xFF],
+    })
+}
+
+/// The synthetic mask: 16x16 greys from dark at the left to light at the
+/// right, darker toward the bottom, with a transparent 4x4 top-left corner.
+pub fn grey_ramp() -> Arc<Artwork> {
+    picture(16, |x, y| match (x, y) {
+        (0..4, 0..4) => [0, 0, 0, 0],
+        _ => {
+            let grey = (16 * x + 15).saturating_sub(4 * y) as u8;
+            [grey, grey, grey, 0xFF]
+        }
+    })
+}
+
+/// The synthetic artwork of every test: the grey ramp as the mask, the
+/// two-colour picture as every emoji.
+pub fn artwork() -> CoverArtwork {
+    let emoji = two_colour();
+    CoverArtwork {
+        mask: grey_ramp(),
+        emoji: std::array::from_fn(|_| Arc::clone(&emoji)),
+    }
+}
+
+/// Fully transparent artwork, so 마스크 and 이모지 show their fill alone.
+pub fn clear_artwork() -> CoverArtwork {
+    artwork_of(solid([0; 4]))
+}
+
+/// `picture` as the mask and as every emoji.
+pub fn artwork_of(picture: Arc<Artwork>) -> CoverArtwork {
+    CoverArtwork {
+        mask: Arc::clone(&picture),
+        emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+    }
 }
 
 pub fn rect(x: i32, y: i32, width: u32, height: u32) -> PixelRect {

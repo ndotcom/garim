@@ -36,7 +36,12 @@ that weakens one needs an ADR and explicit user approval.
 ## No recognition, no templates
 - Forbidden: identity embeddings, face matching, face search, age/gender/
   emotion inference, per-person profiles, "remember this face".
-- Landmarks live only in per-frame buffers; they are not serialized.
+- Landmarks live only in per-frame buffers; they are not serialized. The
+  one state kept across frames is the artwork filter's of ADR-0015: per
+  track, the smoothed centre, size and eye-line vector, in a table of
+  bounded size that is cleared on a new capture generation, freed when
+  the track leaves, and never logged or written (maintainer,
+  2026-12-01).
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,

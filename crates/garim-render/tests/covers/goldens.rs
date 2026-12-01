@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Golden images: one per style under `Covered`, one `Holding`, the strong
-//! blur and the whole-frame cover, at 160x90 on the generated pattern
+//! Golden images: one per style under `Covered`, 마스크 and 이모지 also
+//! turned by the eye line, `Holding` for the mosaic and the emoji, the
+//! strong blur and the whole-frame cover, at 160x90 on the generated
+//! pattern with the synthetic artwork of `common.rs`
 //! (`tests/fixtures/SOURCES.md`). Stored as binary PAM (`P7`, RGB_ALPHA)
 //! under `tests/snapshots/`, so standard image tools open them.
 //!
-//! No tolerance: the renderer uses integer arithmetic only, so its output is
+//! No tolerance: the renderer uses integer arithmetic, and in the artwork
+//! path IEEE basic operations and square root only, so its output is
 //! bit-identical on every platform and any changed byte is a changed look.
 
-use garim_core::{CoverStyle, FaceLostSetting, FrameBuffer, PolicyOutput, WholeFrameFill};
+use garim_core::test_support::fake_plan;
+use garim_core::{
+    CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, LandmarkPoint,
+    PolicyOutput, TrackId, WholeFrameFill,
+};
 
 use crate::common::*;
 
@@ -44,9 +51,58 @@ const FACES: [garim_core::PixelRect; 2] = [
 fn golden(name: &str, style: CoverStyle, policy: PolicyOutput) {
     let camera = pattern(size(160, 90));
     let out = draw_with(settings(style), &camera, policy, &FACES);
+    assert_golden(name, &out);
+}
+
+fn assert_golden(name: &str, out: &FrameBuffer) {
     insta::with_settings!({ snapshot_path => "../snapshots", prepend_module_to_snapshot => false }, {
-        insta::assert_binary_snapshot!(&format!("{name}.pam"), pam(&out));
+        insta::assert_binary_snapshot!(&format!("{name}.pam"), pam(out));
     });
+}
+
+/// `FACES` with tracks, and eyes at `eye_line` (left minus right) about
+/// each face's centre when it is given.
+fn faces(eye_line: Option<(i32, i32)>) -> Vec<CoverRegion> {
+    FACES
+        .iter()
+        .zip(1..)
+        .map(|(area, id)| {
+            let (cx, cy) = (
+                area.x + area.width as i32 / 2,
+                area.y + area.height as i32 / 2,
+            );
+            let landmarks = eye_line.map(|(dx, dy)| {
+                let point = |x, y| LandmarkPoint { x, y };
+                let right_eye = point(cx - dx / 2, cy - dy / 2);
+                let left_eye = point(right_eye.x + dx, right_eye.y + dy);
+                FaceLandmarks {
+                    right_eye,
+                    left_eye,
+                    nose_tip: point(cx, cy),
+                    mouth_right: point(cx - 6, cy + 10),
+                    mouth_left: point(cx + 6, cy + 10),
+                }
+            });
+            CoverRegion::new(*area, Some(TrackId(id)), landmarks).unwrap()
+        })
+        .collect()
+}
+
+/// A golden of 마스크 or 이모지 on the first frame of a new cover, so the
+/// placement is the regions' own.
+fn artwork_golden(
+    name: &str,
+    style: CoverStyle,
+    policy: PolicyOutput,
+    eye_line: Option<(i32, i32)>,
+) {
+    let camera = pattern(size(160, 90));
+    let plan = fake_plan(frame(&camera).stamp(), policy, &faces(eye_line));
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    let mut cover = cover(camera.size(), settings(style));
+    garim_core::test_support::run_cover(&mut cover, frame(&camera), &plan, out.frame_mut())
+        .unwrap();
+    assert_golden(name, &out);
 }
 
 #[test]
@@ -63,14 +119,59 @@ fn golden_mosaic() {
     golden("covered_mosaic", CoverStyle::Mosaic, PolicyOutput::Covered);
 }
 
+/// Eyes level: roll 0.
 #[test]
-fn golden_mask_before_its_artwork() {
-    golden("covered_mask", CoverStyle::Mask, PolicyOutput::Covered);
+fn golden_mask() {
+    artwork_golden(
+        "covered_mask",
+        CoverStyle::Mask,
+        PolicyOutput::Covered,
+        Some((25, 0)),
+    );
 }
 
 #[test]
-fn golden_emoji_before_its_artwork() {
-    golden("covered_emoji", CoverStyle::Emoji, PolicyOutput::Covered);
+fn golden_emoji() {
+    artwork_golden(
+        "covered_emoji",
+        CoverStyle::Emoji,
+        PolicyOutput::Covered,
+        Some((25, 0)),
+    );
+}
+
+/// The eye line (25, 9): about 20 degrees, the subject's left eye lower.
+#[test]
+fn golden_mask_turned_20_degrees() {
+    artwork_golden(
+        "covered_mask_roll_20",
+        CoverStyle::Mask,
+        PolicyOutput::Covered,
+        Some((25, 9)),
+    );
+}
+
+/// The eye line (20, -14): about -35 degrees, the subject's left eye higher.
+#[test]
+fn golden_emoji_turned_minus_35_degrees() {
+    let eyes = Some((20, -14));
+    artwork_golden(
+        "covered_emoji_roll_minus_35",
+        CoverStyle::Emoji,
+        PolicyOutput::Covered,
+        eyes,
+    );
+}
+
+/// Held faces have no landmarks: upright.
+#[test]
+fn golden_holding_emoji() {
+    artwork_golden(
+        "holding_emoji",
+        CoverStyle::Emoji,
+        PolicyOutput::Holding,
+        None,
+    );
 }
 
 #[test]

@@ -3,17 +3,20 @@
 //!
 //! Every drawing routine writes whole pixels with alpha 0xFF, and every
 //! byte of the plane that is not a pixel is zeroed afterwards, so the
-//! cover writes every byte in every state (`Cover`'s contract). The camera
-//! frame is the only source a region reads, never `out`, so overlapping
-//! regions never cover each other's output.
+//! cover writes every byte in every state (`Cover`'s contract). A region's
+//! fill or mosaic reads only the camera frame, never `out`, so overlapping
+//! regions never cover each other's output; the artwork of 마스크 and 이모지
+//! is then blended onto the fill already in `out`.
 
 use garim_core::{
-    Cover, CoverInput, CoverStyle, FaceLostSetting, Frame, FrameMut, FrameSize, PixelFormat,
-    PixelRect, PolicyOutput, Recovery, Stage, StageError,
+    CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
+    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, Stage, StageError,
 };
 
+use crate::artwork::{self, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
 use crate::mosaic;
+use crate::placement::Slots;
 use crate::settings::RenderSettings;
 
 /// A layout or index that `CoverPlan` and the size guard rule out; this
@@ -77,12 +80,16 @@ impl Span {
 /// output stays neutral until the caller builds a new cover, which it does
 /// on every new capture generation.
 ///
-/// [`CoverStyle::Mask`] and [`CoverStyle::Emoji`] draw the plain fill in the
-/// cover colour until their artwork lands (track A3.2). That is the option
-/// ADR-0015 rejected as a final answer: this state must not ship before
-/// A3.2 (<https://github.com/ndotcom/garim/issues/50>).
+/// [`CoverStyle::Mask`] and [`CoverStyle::Emoji`] first fill the region in
+/// the cover colour, exactly as 얼굴 전체, then draw their artwork over it
+/// (ADR-0015: the cover is the shape, not the picture). The artwork is
+/// placed by the region and the eye line and steadied per track; the fill
+/// never is, so lagging or transparent artwork shows the fill, never the
+/// face. Filter state lives in the cover: a rebuilt cover, or a new
+/// capture generation, starts every track afresh, whose first frame is
+/// placed unfiltered.
 /// [`garim_core::WholeFrameFill::Image`] draws the solid cover colour until
-/// then too, under the same issue.
+/// the user's own picture lands (<https://github.com/ndotcom/garim/issues/50>).
 ///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
@@ -94,17 +101,28 @@ pub struct FrameCover {
     rows: usize,
     settings: RenderSettings,
     blur: StrongBlur,
+    artwork: CoverArtwork,
+    /// The mask tinted with `settings.colour`, premultiplied BGRA.
+    tinted_mask: Box<[u8]>,
+    slots: Slots,
 }
 
 impl FrameCover {
-    /// A cover for frames of `size`, drawing with `settings`. Allocates the
-    /// strong blur's scratch planes. Fails (stage `Render`, `Fatal`) only
-    /// when a scratch size for `size` overflows.
-    pub fn new(size: FrameSize, settings: RenderSettings) -> Result<FrameCover, StageError> {
+    /// A cover for frames of `size`, drawing with `settings` and `artwork`.
+    /// Allocates the strong blur's scratch planes and the tinted mask.
+    /// Fails (stage `Render`, `Fatal`) only when a scratch size for `size`
+    /// overflows.
+    pub fn new(
+        size: FrameSize,
+        settings: RenderSettings,
+        artwork: CoverArtwork,
+    ) -> Result<FrameCover, StageError> {
         let width = usize::try_from(size.width()).map_err(|_| FATAL)?;
         let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
         let row_bytes = width.checked_mul(4).ok_or(FATAL)?;
         let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
+        let mut tinted_mask = vec![0; 4 * (artwork.mask.side() as usize).pow(2)].into_boxed_slice();
+        artwork::tint_into(&artwork.mask, settings.colour, &mut tinted_mask);
         tracing::debug!(
             width = size.width(),
             height = size.height(),
@@ -116,11 +134,18 @@ impl FrameCover {
             rows,
             settings,
             blur,
+            artwork,
+            tinted_mask,
+            slots: Slots::new(),
         })
     }
 
-    /// Replaces the settings; the next frame drawn uses them.
+    /// Replaces the settings; the next frame drawn uses them. A new colour
+    /// re-tints the mask in place, without allocating.
     pub fn set_settings(&mut self, settings: RenderSettings) {
+        if settings.colour != self.settings.colour {
+            artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
+        }
         self.settings = settings;
     }
 
@@ -137,11 +162,14 @@ impl FrameCover {
                 for region in input.regions() {
                     let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
                     self.draw_region(&frame, out, span)?;
+                    self.draw_artwork(region, frame.time(), out);
                 }
                 Ok(())
             }
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => self.blur.draw(&frame, out),
-            // `Image` too until track A3.2: no camera pixel either way.
+            // `Image` too until the user's own picture lands
+            // (<https://github.com/ndotcom/garim/issues/50>): no camera pixel
+            // either way.
             PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(_)) => {
                 let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
                 fill(out, span, self.settings.colour.pixel())
@@ -175,6 +203,18 @@ impl FrameCover {
         }
     }
 
+    /// Draws the artwork of 마스크 or 이모지 over `region`'s fill; nothing for
+    /// the other styles. Cannot fail: the fill is already drawn.
+    fn draw_artwork(&mut self, region: &CoverRegion, time: CaptureTime, out: &mut FrameMut<'_>) {
+        let picture = match self.settings.style {
+            CoverStyle::Mask => Picture::new(self.artwork.mask.side() as usize, &self.tinted_mask),
+            CoverStyle::Emoji => self.artwork.emoji[self.settings.emoji.index()].picture(),
+            CoverStyle::WholeFace | CoverStyle::Mosaic => return,
+        };
+        let at = self.slots.place(region, time);
+        artwork::draw(out, picture, at);
+    }
+
     /// Zeroes every byte of the plane that is not a pixel: row padding where
     /// a row has it, and any tail past the last row.
     fn zero_non_pixel_bytes(&self, out: &mut FrameMut<'_>) {
@@ -202,7 +242,10 @@ impl Cover for FrameCover {
         if !fits {
             return Err(RESTART);
         }
-        self.draw(input, &mut out)?;
+        self.slots.begin(frame.generation());
+        let drawn = self.draw(input, &mut out);
+        self.slots.end();
+        drawn?;
         self.zero_non_pixel_bytes(&mut out);
         Ok(())
     }

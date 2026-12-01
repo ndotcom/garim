@@ -1,7 +1,7 @@
 # Hot-path benchmark budgets
 
 `engineering.md` asks for a budget for every hot-path benchmark. This file
-does not meet that rule yet. Only two budgets have a source and are set
+does not meet that rule yet. Only the budgets in the first table have a source and are set
 below; every other row reads "not set". What is missing is a split of the
 frame period per stage. That split is for the maintainer to decide, and it
 needs a measurement on the target class of machine (a 2018-class laptop
@@ -17,6 +17,9 @@ M1. That is more than half of one
 | Budget | Applies to | Source |
 | --- | --- | --- |
 | 33.3 ms | Any stage that runs on one thread once per frame: a ceiling, not a share | The 720p30 target in `CLAUDE.md` (one frame period at 30 fps) |
+| 2 ms | `cover/720p_mask_1_face`, `cover/720p_emoji_1_face` | Track A3.2's measurement (rows below): the higher median after the row-span change (1.76 ms), rounded up. Provisional until the quiet-machine measurement |
+| 4 ms | `cover/720p_mask_8_faces`, `cover/720p_emoji_8_faces` | Same, 3.32 ms rounded up |
+| 10 ms | `cover/720p_mask_1_face_full_frame`, `cover/720p_emoji_1_face_full_frame` | Same, 9.17 ms rounded up; a close face is the realistic worst case of the artwork styles |
 | 11.1 ms | `capture/publish_nv12_1280x720` | `docs/roadmap.md`, section 9, the entry for A6 task 1 ("far under the 11.1 ms budget"). The criterion, a median under a third of a 30 fps frame period on the development Mac, was set in track A6's plan |
 
 ## What "regresses a budget" means
@@ -80,6 +83,14 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `cover/720p_pass_through` | `NoPerson`, the camera picture copied | not set | 0.270 ms | same run | not measured |
 | `cover/720p_mosaic_64_full_frame` | Worst case: `Holding`, 잘게, 64 regions of the whole frame less a 1 px border (none touches a corner) | not set | 29.0 ms | 2.93 3.87 4.38 / 3.84 4.01 4.42 | not measured |
 | `cover/1080p_mosaic_64_full_frame` | Same at 1920x1080 | not set | 64.6 ms | same run | not measured |
+| `cover/720p_mask_1_face` | `Covered`, 마스크, one 300x360 region with a track and eyes turned about 20 degrees, 512x512 synthetic artwork | 2 ms | 1.76 ms (C); 11.7 ms (B, earlier drawing loop); 0.286 ms with the plain fill | see the A3.2 runs below | not measured |
+| `cover/720p_mask_8_faces` | Same, eight 150x180 regions | 4 ms | 3.32 ms (C); 23.2 ms (B); 0.295 ms plain fill | same | not measured |
+| `cover/720p_mask_1_face_full_frame` | Same, one 1100x700 region | 10 ms | 9.17 ms (C); 62.8 ms (B) | same | not measured |
+| `cover/720p_mask_64_full_frame` | Worst case: 64 regions of the whole frame less a 1 px border, turned | not set | 601 ms (C, 10 samples); 1230 ms (B); 897 ms (A); 4.51 ms plain fill | same | not measured |
+| `cover/720p_emoji_1_face` | As `720p_mask_1_face`, 이모지 | 2 ms | 1.73 ms (C); 5.74 ms (B) | same | not measured |
+| `cover/720p_emoji_8_faces` | As `720p_mask_8_faces`, 이모지 | 4 ms | 2.93 ms (C); 14.1 ms (B) | same | not measured |
+| `cover/720p_emoji_1_face_full_frame` | As `720p_mask_1_face_full_frame`, 이모지 | 10 ms | 8.80 ms (C); 28.3 ms (B) | same | not measured |
+| `cover/720p_emoji_64_full_frame` | As `720p_mask_64_full_frame`, 이모지 | not set | 589 ms (C, 10 samples); 1004 ms (B); 897 ms (A) | same | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
@@ -99,6 +110,28 @@ is made.
 `compose/720p_fake_cover` measures the neutral pre-fill plus the fake
 cover, which writes every byte one at a time; it is the frame of reference
 for `compose`'s own cost, not an estimate of a real cover's.
+
+The `cover/720p_mask_*` and `cover/720p_emoji_*` rows (track A3.2) were
+measured on 2026-12-01 on base commit `6fabeee` (runs B and C) and
+`7985ad0` (run A), with A3.2's uncommitted changes. "Plain fill" is the
+same bench before A3.2, when both styles drew the fill only (load 9.97
+6.77 7.82 / 6.38 6.39 7.61). Run A: the first drawing loop, which visited
+the turned square's whole bounding box and recomputed the inverse mapping
+per pixel (load 45.89 37.00 23.81 / 6.31 19.78 19.41). Run B: the same
+loop, again, with the full-frame single face added (load 16.28 13.14
+15.76 / 27.27 28.43 24.07). Run C: the current loop, which clips each row
+to the span where the square can be, steps the picture coordinates by a
+constant increment along the row and copies opaque samples without
+blending (load 24.02 27.55 23.88 / 12.24 22.86 22.49). The machine was
+heavily loaded throughout (other agents' builds and containers), and
+loads differed between runs: run A's 64-region figure against run C's
+(both near the lighter end of the load range) is the fairer comparison,
+about a third less. These rows carry the factor-of-three caveat above.
+The cost is the sum of the drawn squares' areas, about 10 ns a pixel
+under this load for the bilinear sample and blend. The 64-region worst
+case is about 18 frame periods: it is recorded against
+<https://github.com/ndotcom/garim/issues/51> (a late frame becomes a
+neutral frame, never a bare face) and has no budget.
 
 `cover/*_mosaic_64_full_frame` are the mosaic's worst case
 (<https://github.com/ndotcom/garim/issues/51>): the cost is the sum of the
