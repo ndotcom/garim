@@ -114,7 +114,7 @@ impl Bounds {
 pub(crate) struct Shared {
     /// 0 while streaming, else the code of the kind the stream ended with.
     ended: AtomicU8,
-    /// A frame has been published.
+    /// A buffer the device was given has been dequeued.
     seen: AtomicBool,
     pool_drops: AtomicU64,
     /// Frames skipped for `bytesused` zero or beyond the mapping, or
@@ -822,11 +822,12 @@ impl<C: Calls> Stream<'_, C> {
             tracing::warn!("a capture device returned a buffer it was never given");
             return self.end(CaptureErrorKind::Other);
         };
+        // After the index check: a buffer the device was never given is no arrival.
+        self.shared.seen.store(true, Relaxed);
         let decoder = self.device.decoder.as_mut();
         match picture_or_refusal(mapping, &taken, &self.device.granted, decoder) {
             Ok(picture) => {
                 self.publisher.publish(&picture, self.device.calls.now());
-                self.shared.seen.store(true, Relaxed);
                 (self.shared.pool_drops).store(self.publisher.dropped_frames(), Relaxed);
             }
             Err(Refusal::Flagged) => _ = self.shared.flagged.fetch_add(1, Relaxed),

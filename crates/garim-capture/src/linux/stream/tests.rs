@@ -821,30 +821,45 @@ const FLAGGED: [u64; 3] = [1, 0, 0];
 const OUT_OF_BOUNDS: [u64; 3] = [0, 1, 0];
 const UNDECODED: [u64; 3] = [0, 0, 1];
 
+/// `last_buffer_code` and `last_matrix`.
+type LastBuffer = (Option<[u8; 4]>, Option<Matrix>);
+/// Whether the frame was published, the refusal counters, the last buffer.
+type OneFrame = (bool, [u64; 3], LastBuffer);
+
 /// Opens, plays one frame of buffer 0 with `bytesused` and `flags`, and
-/// returns whether it was published and the refusal counters.
-fn one_frame(script: &Script, bytesused: u32, flags: u32) -> (bool, [u64; 3]) {
+/// returns whether it was published, the refusal counters, and the last
+/// buffer's code and matrix.
+fn one_frame(script: &Script, bytesused: u32, flags: u32) -> OneFrame {
     let (calls, (running, mut receivers)) = open(script, |calls| {
         push_frame(calls, 0, bytesused, flags);
     });
     wait_requeued(&calls, 0, 2);
     let published = receivers[0].next_frame(Duration::ZERO).is_ok();
-    (published, refusals(&running))
+    let diagnostics = running.diagnostics();
+    let last = (diagnostics.last_buffer_code, diagnostics.last_matrix);
+    (published, refusals(&running), last)
 }
+
+/// What [`one_frame`] answers for one buffer of each format.
+const YUYV: LastBuffer = (Some(*b"YUYV"), Some(Matrix::Bt601));
+const MJPG: LastBuffer = (Some(*b"MJPG"), None);
 
 #[test]
 fn an_error_flagged_frame_is_skipped_and_requeued() {
     let _one = one_at_a_time();
     assert_eq!(
         one_frame(&Script::yuyv(), FRAME, BUF_FLAG_ERROR),
-        (false, FLAGGED)
+        (false, FLAGGED, YUYV)
     );
 }
 
 #[test]
 fn bytesused_of_zero_is_skipped() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), 0, 0), (false, OUT_OF_BOUNDS));
+    assert_eq!(
+        one_frame(&Script::yuyv(), 0, 0),
+        (false, OUT_OF_BOUNDS, YUYV)
+    );
 }
 
 #[test]
@@ -852,7 +867,7 @@ fn bytesused_beyond_the_mapping_is_skipped() {
     let _one = one_at_a_time();
     assert_eq!(
         one_frame(&Script::yuyv(), FRAME + 1, 0),
-        (false, OUT_OF_BOUNDS)
+        (false, OUT_OF_BOUNDS, YUYV)
     );
 }
 
@@ -861,14 +876,14 @@ fn a_short_yuyv_frame_is_skipped() {
     let _one = one_at_a_time();
     assert_eq!(
         one_frame(&Script::yuyv(), FRAME - 1, 0),
-        (false, OUT_OF_BOUNDS)
+        (false, OUT_OF_BOUNDS, YUYV)
     );
 }
 
 #[test]
 fn a_whole_frame_is_published() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), FRAME, 0), (true, NONE));
+    assert_eq!(one_frame(&Script::yuyv(), FRAME, 0), (true, NONE, YUYV));
 }
 
 #[test]
@@ -933,6 +948,23 @@ fn a_buffer_index_out_of_range_ends_the_stream() {
     assert_eq!(kinds, [other, other]);
     let requeued = |call: &Call| matches!(call, Call::QueueBuffer { index: 2, .. });
     assert!(!calls.log().iter().any(requeued));
+}
+
+#[test]
+fn a_buffer_never_given_or_none_dequeued_is_no_arrival() {
+    let _one = one_at_a_time();
+    let (calls, (running, mut receivers)) = open(&Script::yuyv(), |calls| {
+        calls.push(frame_ready());
+        calls.push(Answer::DequeueBuffer(Err(errno(libc::EAGAIN))));
+        calls.push(frame_ready());
+        calls.push(dequeued(2, FRAME, 0));
+    });
+    let ended = kind_of(&receivers[0].next_frame(WAIT));
+    assert_eq!(ended, Some(CaptureErrorKind::Other));
+    wait_parked(&calls);
+    let diagnostics = running.diagnostics();
+    assert_eq!(diagnostics.last_buffer_code, None);
+    assert_eq!(diagnostics.last_matrix, None);
 }
 
 #[test]
@@ -1421,8 +1453,8 @@ fn a_motion_jpeg_camera_publishes_decoded_frames() {
         )
     };
     assert!(calls.log().iter().any(asked));
-    // The diagnostics are written after the publish: read them once the
-    // buffer is back.
+    // `pool_drops` is written after the publish: read the diagnostics
+    // once the buffer is back.
     wait_requeued(&calls, 1, 2);
     let diagnostics = running.diagnostics();
     assert_eq!(diagnostics.active.code, *b"MJPG");
@@ -1436,7 +1468,7 @@ fn a_motion_jpeg_camera_publishes_decoded_frames() {
 fn a_motion_jpeg_frame_with_its_padding_is_published() {
     let _one = one_at_a_time();
     let whole = bands_len() + JPEG_PADDING;
-    assert_eq!(one_frame(&mjpeg_script(), whole, 0), (true, NONE));
+    assert_eq!(one_frame(&mjpeg_script(), whole, 0), (true, NONE, MJPG));
 }
 
 #[test]
@@ -1446,14 +1478,14 @@ fn a_truncated_motion_jpeg_frame_is_skipped_counted_and_requeued() {
     let jpeg = mjpeg_tests::without_tables(mjpeg_tests::BANDS_422_RESTART);
     let script = Script::mjpeg(&jpeg, mjpeg_tests::size(64, 16));
     let half = u32::try_from(jpeg.len() / 2).unwrap();
-    assert_eq!(one_frame(&script, half, 0), (false, UNDECODED));
+    assert_eq!(one_frame(&script, half, 0), (false, UNDECODED, MJPG));
 }
 
 #[test]
 fn an_error_flagged_motion_jpeg_frame_is_skipped() {
     let _one = one_at_a_time();
     let flagged = one_frame(&mjpeg_script(), bands_len(), BUF_FLAG_ERROR);
-    assert_eq!(flagged, (false, FLAGGED));
+    assert_eq!(flagged, (false, FLAGGED, MJPG));
 }
 
 #[test]
@@ -1461,7 +1493,7 @@ fn a_motion_jpeg_frame_of_another_size_is_skipped() {
     let _one = one_at_a_time();
     let other = mjpeg_tests::claiming(&bands(), 64, 8);
     let script = Script::mjpeg(&other, mjpeg_tests::size(64, 16));
-    assert_eq!(one_frame(&script, bands_len(), 0), (false, UNDECODED));
+    assert_eq!(one_frame(&script, bands_len(), 0), (false, UNDECODED, MJPG));
 }
 
 #[test]
@@ -1526,8 +1558,10 @@ fn motion_jpeg_capture_sends_neutral_frame_when_the_decoder_errors() {
     let next = receivers[0].next_frame(Duration::from_millis(20));
     assert_eq!(kind_of(&next), Some(CaptureErrorKind::Timeout));
     assert!(sent_as_neutral(&next));
+    // A refused buffer still arrived.
     let diagnostics = running.diagnostics();
-    assert_eq!(diagnostics.last_buffer_code, None);
+    assert_eq!(diagnostics.last_buffer_code, Some(*b"MJPG"));
+    assert_eq!(diagnostics.last_matrix, None);
     assert_eq!(refusals(&running), [0, 0, 3]);
 }
 
