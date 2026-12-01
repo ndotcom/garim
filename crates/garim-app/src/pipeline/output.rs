@@ -288,28 +288,40 @@ where
     /// whose proof cannot be made.
     fn start(&mut self, context: &Context) {
         match self.camera.start() {
-            Ok(()) if self.signals.session() == SessionState::NotFeeding => {
-                self.neutral_after_start = true;
+            Ok(()) => {
+                if self.signals.session() == SessionState::NotFeeding {
+                    self.neutral_after_start = true;
+                }
+                // Any `Ok` clears a recorded failure, not only the one
+                // above: a plain `Ok` after a failure is unreachable today
+                // (a failed start leaves the transport unfed, so the next
+                // call tries, and a try writes `NotFeeding` first), but the
+                // status must not rest on that.
                 if let Some(failed) = self.start_error.take() {
-                    // The cover's own failure, if it stands, is again what
-                    // makes the picture neutral.
-                    let render = context.shared.settings().render;
-                    let standing = self.covers.standing_error(render);
-                    context.shared.update_status(|status| {
-                        if status.output == Some(failed) {
-                            status.output = standing;
-                        }
-                    });
+                    self.clear_start_error(context, failed);
                 }
             }
-            Ok(()) => {}
             Err(error) => {
                 self.start_error = Some(error);
-                context
-                    .shared
-                    .update_status(|status| status.output = Some(error));
+                context.shared.update_status(|status| {
+                    status.output = Some(error);
+                    status.transport_start = Some(error);
+                });
             }
         }
+    }
+
+    /// The start's error goes from the status in one update. The cover's
+    /// own failure, if it stands, is again what makes the picture neutral.
+    fn clear_start_error(&self, context: &Context, failed: StageError) {
+        let render = context.shared.settings().render;
+        let standing = self.covers.standing_error(render);
+        context.shared.update_status(|status| {
+            status.transport_start = None;
+            if status.output == Some(failed) {
+                status.output = standing;
+            }
+        });
     }
 
     fn send_pair(&mut self, context: &Context, pair: &Pair) {
