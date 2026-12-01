@@ -257,7 +257,6 @@ fn self_check_exit(detector_built: bool, hardened: &Report) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::harden::{Outcome, Step};
@@ -596,27 +595,10 @@ mod tests {
         assert_eq!(self_check_exit(false, &failed), ExitCode::from(1));
     }
 
-    /// Everything logged while `body` runs, one formatted event per line.
+    /// Everything logged on this thread while `body` runs, one formatted
+    /// event per line.
     fn logged(body: impl FnOnce()) -> String {
-        #[derive(Clone)]
-        struct Shared(Arc<Mutex<Vec<u8>>>);
-        impl Write for Shared {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let shared = Shared(Arc::new(Mutex::new(Vec::new())));
-        let writer = shared.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, body);
-        String::from_utf8(shared.0.lock().unwrap().clone()).unwrap()
+        crate::test_log::captured(body)
     }
 
     #[test]
