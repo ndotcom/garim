@@ -370,7 +370,7 @@ unwritten buffer is stated under Consequences, not tested.
 ## What the maintainer decided (2026-12-02)
 
 Each was put as a question with its alternative; the maintainer
-accepted all six as recommended.
+accepted all as recommended.
 
 1. **One consumer at a time on Linux** is accepted and said in the
    user's documentation. Not taken: a second device per consumer.
@@ -389,6 +389,21 @@ accepted all six as recommended.
    runs the device tests. Not taken: the guest only.
 6. **Loading the module**: the command is shown, and `pkexec modprobe`
    is offered on the user's click. Not taken: the shown command only.
+
+Decided later the same day, on the added measurement of the uncleared
+frame buffers:
+
+7. **The residue is accepted for now.** Until the module clears its
+   frame buffers at allocation or Garim writes through mapped buffers,
+   a reader that starts streaming inside the window described under
+   Consequences can be handed memory Garim did not write, a raw camera
+   frame included; the writer primes every buffer at each take, the
+   helper keeps the device open so that the window comes once per life
+   of the helper, the fault is reported to the module's project, and
+   writing through mapped buffers is the lane's next step. This is a
+   stated weakening of the cover invariant (`privacy-invariants.md`
+   names it). Not taken: no Linux virtual camera until the window is
+   closed.
 
 ## Added measurement (2026-12-02): loading the timeout image with own calls
 

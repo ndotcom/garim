@@ -41,7 +41,18 @@ accepting, on 2026-11-30.
   with a stride, full-range sRGB, no colour attachments, alpha `0xFF` on
   output. A capture backend reads its device's range and matrix and
   converts once (ADR-0013, ADR-0016); a transport whose driver wants YUY2
-  or NV12 converts on the way out, in `garim-vcam`. This amends ADR-0013's
+  or NV12 converts on the way out, in `garim-vcam`. Every such output
+  conversion, on every system, is BT.601 limited range by one integer
+  rule: `Y = ((66R + 129G + 25B + 128) >> 8) + 16`,
+  `Cb = ((-38R - 74G + 112B + 128) >> 8) + 128`,
+  `Cr = ((112R - 94G - 18B + 128) >> 8) + 128`, with the chroma of a
+  block taken from the rounded average of its pixels' R, G and B
+  (Microsoft's published coefficients, which round to nearest; libyuv's C
+  row function has the same coefficients and truncates the chroma,
+  `source/row_common.cc` L562-566 at 871eb273; Garim rounds, so the same
+  picture leaves every system in the same colours). The Windows filter
+  converts in the consumer's process, in C++, by the same rule (ADR-0021)
+  (added 2026-12-02). This amends ADR-0013's
   sentence on the trait: the view has one plane and one format. The macOS
   sink takes BGRA, and OBS's camera extension sends BGRA with no
   attachments; OpenCV's wrapper feeds YuNet BGR. OBS, Chromium,
