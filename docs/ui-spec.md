@@ -55,6 +55,33 @@ tray shows the Camera glyph, never a mask: it already means "your face is
 going out". The tooltip and the menu's first line carry the bare-face
 warning first (maintainer, 2026-12-02).
 
+The tray decides in this order; the first match wins.
+
+| # | When | Glyph | Tooltip and the menu's first line |
+| --- | --- | --- | --- |
+| 1 | A bare face is sent, was the last thing sent, or is shown in the window ("show as is") | Camera | The bare-face warning first |
+| 2 | A meeting app reads the normal camera | Camera | That row's sentence |
+| 3 | Camera permission off, or Garim Camera missing | Mask with dot | That row's sentence |
+| 4 | No loop runs and nothing asks for one (window hidden, no reader known), whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
+| 5 | A loop is wanted and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
+| 6 | Starting, preparing, resting | Hollow mask | That row's sentence |
+| 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture | Solid mask | That row's sentence |
+
+Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
+until it quits or a new loop sends. Where the reader count is unknown
+(Windows and Linux today), a shown window with a covered picture gives the
+solid mask though no reader is known: the over-claim is "an app reads",
+never "covered". A transient that lasts (a permission prompt, a repeating
+neutral frame) stays hollow on purpose.
+
+Precedents: Mullvad VPN maps its tray icon by what the user is exposed to
+(row 1); Nextcloud and Syncthing Tray give failures their own icon, worst
+first, and Nextcloud gives "please sign in" its own (rows 3, 5); Tailscale
+and OBS keep a stopped state nobody waits on off the icon (row 4);
+Syncthing Tray carries "connecting" in the text on its idle icon (row 6);
+OBS, Tailscale and Nextcloud fold several good states onto one icon (row 7).
+(Maintainer, 2026-12-02.)
+
 In the main window the state is a badge at the top left of the preview, with
 the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so it
 reads on any video: green for face covered, yellow for setup needed and
@@ -260,7 +287,12 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 가림 종료.
 
 On Linux without a tray host, a one-time note says the app list opens
-Garim. Quit is refused while an app is connected, with the reason.
+Garim. Quit is refused while an app is connected, with the reason: the
+window comes to the front and says it in a dialog inside the window,
+with one button ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
+뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and
+any bare-face warning stay as they are. OBS and qBittorrent likewise show
+their window and then ask in a dialog (maintainer, 2026-12-02).
 
 ## 6. Notice of the normal camera
 
@@ -373,7 +405,11 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 - Built for many languages: Fluent plurals, layouts tolerant of 40% longer
   text, right-to-left kept possible, fonts loaded per script, a
   pseudo-locale in CI.
-- Tray tooltip and accessible name equal the state sentence. The preview
+- Tray tooltip and accessible name equal the state sentence. On macOS
+  the status item gets no separate accessibility label: the tooltip and
+  the menu's first line carry the sentence, as tray-icon, Qt, Electron
+  and Chromium do; a label would need AppKit calls in `unsafe` code
+  (a recorded gap; maintainer, 2026-12-02). The preview
   has a text equivalent: the badge's text and, when a strip is shown,
   the strip's sentence (one fixed sentence would be false while
   resting or while a bare face is shown).

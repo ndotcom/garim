@@ -24,8 +24,9 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Three exceptions, approved by
-  the maintainer (the first two on 2026-11-30, the third on 2026-12-01):
+  `// SAFETY:` comment naming the invariant. Four exceptions, approved by
+  the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
+  the fourth on 2026-12-02):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -34,7 +35,10 @@ paths:
   `// SAFETY:` comment, for the allocation-counting harness
   `engineering.md` names; and `garim-app`'s module `harden` may make the
   system calls that switch off core dumps and error-report memory at
-  start-up (ADR-0018).
+  start-up (ADR-0018); and `garim-app`'s module `platform` may read the
+  one registry value that says whether the Windows taskbar is light or
+  dark (`SystemUsesLightTheme`, one `RegGetValueW` call through
+  `windows-sys`), for the tray glyph's colour.
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
