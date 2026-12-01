@@ -11,6 +11,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -112,9 +113,39 @@ pub(super) trait Node {
     fn subscribe(&self, event: u32) -> Result<(), Errno>;
     /// `VIDIOC_DQEVENT`; `None` when nothing is pending (`ENOENT`).
     fn next_event(&self) -> Result<Option<Event>, Errno>;
-    /// One `write`; the count the kernel took.
-    fn write(&self, frame: &[u8]) -> Result<usize, Errno>;
+    /// `VIDIOC_REQBUFS` for [`OUTPUT_BUFFERS`] mmap buffers on the output
+    /// side, then `QUERYBUF` and `mmap` of each one granted; the count
+    /// granted (the module grants at most the device's own count). A grant
+    /// of 0 is `Err(EINVAL)`; `EBUSY` is the module's refusal while another
+    /// program has the frame memory mapped or another opener holds the
+    /// output stream's buffers (`vidioc_reqbufs`). The node keeps
+    /// the maps until it is dropped; on an error the maps made so far go
+    /// with it. Called once per node. Allocates (take only).
+    fn map_buffers(&mut self) -> Result<NonZeroU32, Errno>;
+    /// Copies `picture` to the start of buffer `index` and zeros the rest of
+    /// its mapped length. `Err(EINVAL)`, with nothing written, for an index
+    /// not mapped or a picture longer than the buffer.
+    fn fill(&self, index: u32, picture: &[u8]) -> Result<(), Errno>;
+    /// `VIDIOC_QBUF` of output buffer `index`: mmap memory, `bytesused` the
+    /// frame's length, timestamp zero (the module stamps it; a timestamp
+    /// set once makes the module copy every later one, `vidioc_qbuf`).
+    /// `Err(EINVAL)` for an index not mapped.
+    fn queue(&self, index: u32) -> Result<(), Errno>;
+    /// `VIDIOC_STREAMON` on the output side.
+    fn start_stream(&self) -> Result<(), Errno>;
 }
+
+/// How many output buffers the writer asks for: the module's
+/// `MAX_BUFFERS`. The module grants no more than the device was made with,
+/// and when another opener (a reader) already owns buffers it grants their
+/// count instead (`vidioc_reqbufs` L1736-1738 at v0.15.4), which can be
+/// below the device's own (a reader that asked for 4 on a device of 8);
+/// the buffers beyond the grant are then not written by Garim.
+pub(super) const OUTPUT_BUFFERS: u32 = 32;
+/// The bytes of one frame, which every queued buffer carries
+/// (`bytesused`). A smaller count makes the module log a warning per frame
+/// (`vidioc_qbuf`).
+const FRAME_BYTES: u32 = crate::yuyv::YUYV_LEN as u32;
 
 /// Where the kernel lists video nodes, one directory per node.
 const SYSFS_VIDEO4LINUX: &str = "/sys/class/video4linux";
@@ -257,12 +288,24 @@ impl Nodes for RealNodes {
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path.path())
         })?;
-        Ok(RealNode { file })
+        Ok(RealNode {
+            maps: Vec::new(),
+            file,
+        })
     }
 }
 
 /// An open `/dev/video<n>`.
 pub(super) struct RealNode {
+    /// The output buffers `map_buffers` mapped, by index. Declared before
+    /// `file` so that every map is unmapped before the descriptor closes,
+    /// on every path (stop, a lost device, a refused take, a panic
+    /// unwinding): a map holds the open file, the module's release, which
+    /// gives back the stream and frees the buffers, runs only after the
+    /// last unmap (`v4l2_loopback_close`, `vm_close`), and a map that
+    /// outlived the descriptor would leave the device streaming with no
+    /// writer and every later take held.
+    maps: Vec<Mapping>,
     file: File,
 }
 
@@ -297,28 +340,86 @@ impl RealNode {
         retrying(|| unsafe { request.ioctl(&self.file, arg) }).map(|_| ())
     }
 
-    /// The image buffer as `REQBUFS` and `QUERYBUF` describe it: one mmap
-    /// buffer on the output side, which on the image's descriptor is the
-    /// module's timeout buffer.
-    fn image_buffer(&self) -> Result<sys::Buffer, Errno> {
+    /// `REQBUFS` for `count` mmap buffers of `kind`; the count granted.
+    fn request_buffers(&self, kind: u32, count: u32) -> Result<u32, Errno> {
         let mut request = sys::RequestBuffers::ZERO;
-        request.count = 1;
-        request.type_ = sys::BUF_TYPE_VIDEO_OUTPUT;
+        request.count = count;
+        request.type_ = kind;
         request.memory = sys::MEMORY_MMAP;
         let arg = ptr::from_mut(&mut request);
         // SAFETY: as `format_call`, for a live, exclusive
         // `v4l2_requestbuffers`.
         retrying(|| unsafe { sys::VIDIOC_REQBUFS.ioctl(&self.file, arg) })?;
+        Ok(request.count)
+    }
+
+    /// Buffer `index` of `kind` as `QUERYBUF` describes it.
+    fn query_buffer(&self, kind: u32, index: u32) -> Result<sys::Buffer, Errno> {
         let mut buffer = sys::Buffer::ZERO;
-        buffer.type_ = sys::BUF_TYPE_VIDEO_OUTPUT;
+        buffer.index = index;
+        buffer.type_ = kind;
         buffer.memory = sys::MEMORY_MMAP;
         self.buffer_call(sys::VIDIOC_QUERYBUF, &mut buffer)?;
         Ok(buffer)
+    }
+
+    /// Buffer `index` of `kind` mapped at its whole (page-rounded) length.
+    fn map_buffer(&self, kind: u32, index: u32) -> Result<Mapping, Errno> {
+        let buffer = self.query_buffer(kind, index)?;
+        let len = usize::try_from(buffer.length).map_err(|_| Errno(libc::EINVAL))?;
+        Mapping::new(&self.file, len, buffer.m.offset)
+    }
+
+    /// The mapping of buffer `index`; `EINVAL` when there is none.
+    fn mapped(&self, index: u32) -> Result<&Mapping, Errno> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| self.maps.get(index))
+            .ok_or(Errno(libc::EINVAL))
+    }
+
+    /// `STREAMON` for `kind`.
+    fn stream_on(&self, kind: u32) -> Result<(), Errno> {
+        let kind = libc::c_int::try_from(kind).map_err(|_| Errno(libc::EINVAL))?;
+        let arg = ptr::from_ref(&kind);
+        // SAFETY: as `format_call`, for a live `int` the kernel only reads.
+        retrying(|| unsafe { sys::VIDIOC_STREAMON.ioctl(&self.file, arg) }).map(|_| ())
+    }
+
+    /// The image buffer as `REQBUFS` and `QUERYBUF` describe it: one mmap
+    /// buffer on the output side, which on the image's descriptor is the
+    /// module's timeout buffer.
+    fn image_buffer(&self) -> Result<sys::Buffer, Errno> {
+        self.request_buffers(sys::BUF_TYPE_VIDEO_OUTPUT, 1)?;
+        self.query_buffer(sys::BUF_TYPE_VIDEO_OUTPUT, 0)
     }
 }
 
 /// A shared mapping of a driver buffer, unmapped when dropped, so every
 /// return after the `mmap` unmaps it.
+///
+/// The module and other processes may write these pages at any time (the
+/// module copies its timeout image into a frame buffer, and any opener may
+/// map the frame memory), so no Rust reference to them is ever formed:
+/// they are written only through raw pointers, from Garim's own buffers.
+/// Between `map_buffers` and the fill the maps may hold memory the module
+/// did not clear, which Garim never reads (core dumps and error-report
+/// memory are switched off at start-up by `garim-app`'s `harden`, and
+/// nothing here logs a byte).
+/// rust-vmm's `vm-memory` states that rule for memory another party
+/// writes (`src/volatile_memory.rs` L9-27 at 48373008) and `memmap2`'s
+/// `MmapRaw` keeps to it for the same reason (`src/lib.rs` L1122-1130 at
+/// 9f87fbc7); the `v4l` and `v4l2r` crates hand out `&mut [u8]` instead.
+///
+/// No `MADV_DONTFORK`: the product never forks; its one process call on
+/// Linux is an `exec` at start-up, which drops every mapping, and the
+/// device is opened `O_CLOEXEC`. A later `Command::spawn` duplicates no
+/// mapping only while `std` takes its `posix_spawn` path (not with
+/// `pre_exec`, a uid, gid, groups, chroot, or a changed `PATH` with a
+/// program that is not a path: `library/std/src/sys/process/unix/unix.rs`
+/// at 1f67e1b8), so whoever adds one adds `MADV_DONTFORK` to these maps
+/// (as rdma-core does for memory a device uses, `libibverbs/memory.c`
+/// L719-733 at 4b7b208c).
 struct Mapping {
     start: NonNull<u8>,
     len: usize,
@@ -344,8 +445,8 @@ impl Mapping {
             return Err(errno_of(&io::Error::last_os_error()));
         }
         // Without `MAP_FIXED` and with a null hint the kernel does not
-        // place a mapping at address 0 unless `vm.mmap_min_addr` is 0; a
-        // slice cannot start there, so such a mapping is unmapped and
+        // place a mapping at address 0 unless `vm.mmap_min_addr` is 0;
+        // `NonNull` cannot hold it, so such a mapping is unmapped and
         // refused rather than leaked.
         let Some(start) = NonNull::new(start.cast::<u8>()) else {
             // SAFETY: unmaps exactly the mapping just made, of which no
@@ -356,20 +457,49 @@ impl Mapping {
         Ok(Mapping { start, len })
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `start` is the start of a live mapping of `len` readable
-        // and writable bytes. This value holds the only user-space
-        // reference to it until it is unmapped in `drop` (the kernel reads
-        // the same pages, which is the point of the mapping), and the
-        // returned slice borrows `self`, so it cannot outlive the mapping.
-        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.len) }
+    /// Copies `picture` to the start of the mapping and zeros the rest.
+    /// `false`, writing nothing, when `picture` is longer than the mapping.
+    fn write(&self, picture: &[u8]) -> bool {
+        let Some(rest) = self.len.checked_sub(picture.len()) else {
+            return false;
+        };
+        let start = self.start.as_ptr();
+        // SAFETY: `start` is a live mapping of `len` writable bytes for as
+        // long as this value lives, and `picture.len() + rest == len`, so
+        // both writes stay inside it. The source is Garim's own buffer,
+        // which cannot overlap a device mapping. The kernel module and other
+        // processes may read and write these pages meanwhile: no reference
+        // to them exists, and Garim never reads them back, so no Rust read
+        // can observe a value another party changed. The copy is plain, not
+        // volatile, as `vm-memory`'s own bulk copy into such memory is for
+        // anything larger than a word (`copy_slice`, `src/volatile_memory.rs`
+        // L1409-1427 at 48373008), though its rule at L9-27 asks for
+        // volatile access. A reader that copies while this writes gets a
+        // frame torn between two of Garim's pictures, never other bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(picture.as_ptr(), start, picture.len());
+            ptr::write_bytes(start.add(picture.len()), 0, rest);
+        }
+        true
+    }
+
+    /// Copies the start of the mapping into `out`; the count copied. Only
+    /// the ignored device tests read a mapping, as a reader would.
+    #[cfg(test)]
+    fn read_into(&self, out: &mut [u8]) -> usize {
+        let count = out.len().min(self.len);
+        // SAFETY: `count` bytes from the start of a live mapping of `len`
+        // readable bytes into the caller's own buffer, which cannot overlap
+        // it; no reference to the mapping is formed, as in `write`.
+        unsafe { ptr::copy_nonoverlapping(self.start.as_ptr(), out.as_mut_ptr(), count) };
+        count
     }
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: unmaps exactly the mapping `new` made; no slice of it
-        // outlives this value.
+        // SAFETY: unmaps exactly the mapping `new` made; no reference to it
+        // exists.
         let _ = unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
     }
 }
@@ -439,10 +569,10 @@ impl Node for RealNode {
             return Err(Errno(libc::EINVAL));
         }
         let len = usize::try_from(buffer.length).map_err(|_| Errno(libc::EINVAL))?;
-        let mut mapping = Mapping::new(&self.file, len, buffer.m.offset)?;
-        let (image, padding) = mapping.bytes_mut().split_at_mut(picture.len());
-        image.copy_from_slice(picture);
-        padding.fill(0);
+        let mapping = Mapping::new(&self.file, len, buffer.m.offset)?;
+        if !mapping.write(picture) {
+            return Err(Errno(libc::EINVAL));
+        }
         drop(mapping);
         buffer.bytesused = buffer.length;
         self.buffer_call(sys::VIDIOC_QBUF, &mut buffer)
@@ -484,7 +614,143 @@ impl Node for RealNode {
         }
     }
 
-    fn write(&self, frame: &[u8]) -> Result<usize, Errno> {
-        retrying(|| (&self.file).write(frame))
+    fn map_buffers(&mut self) -> Result<NonZeroU32, Errno> {
+        let granted = self.request_buffers(sys::BUF_TYPE_VIDEO_OUTPUT, OUTPUT_BUFFERS)?;
+        let granted = NonZeroU32::new(granted).ok_or(Errno(libc::EINVAL))?;
+        let count = usize::try_from(granted.get()).map_err(|_| Errno(libc::EINVAL))?;
+        self.maps
+            .try_reserve_exact(count)
+            .map_err(|_| Errno(libc::ENOMEM))?;
+        for index in 0..granted.get() {
+            let map = self.map_buffer(sys::BUF_TYPE_VIDEO_OUTPUT, index)?;
+            self.maps.push(map);
+        }
+        Ok(granted)
+    }
+
+    fn fill(&self, index: u32, picture: &[u8]) -> Result<(), Errno> {
+        let map = self.mapped(index)?;
+        if map.write(picture) {
+            Ok(())
+        } else {
+            Err(Errno(libc::EINVAL))
+        }
+    }
+
+    fn queue(&self, index: u32) -> Result<(), Errno> {
+        self.mapped(index)?;
+        let mut buffer = sys::Buffer::ZERO;
+        buffer.index = index;
+        buffer.type_ = sys::BUF_TYPE_VIDEO_OUTPUT;
+        buffer.memory = sys::MEMORY_MMAP;
+        buffer.bytesused = FRAME_BYTES;
+        self.buffer_call(sys::VIDIOC_QBUF, &mut buffer)
+    }
+
+    fn start_stream(&self) -> Result<(), Errno> {
+        self.stream_on(sys::BUF_TYPE_VIDEO_OUTPUT)
+    }
+}
+
+/// The capture side, as a camera client calls it, for the ignored device
+/// tests only (`device_tests`): they need a reader that maps, queues,
+/// streams and dequeues by raw calls to see what the module hands out.
+#[cfg(test)]
+impl RealNode {
+    /// `video<number>` opened without `O_NONBLOCK`, so `DQBUF` waits.
+    pub(super) fn open_blocking(number: u32) -> Result<RealNode, Errno> {
+        let path = StackPath::new(format_args!("/dev/video{number}"))?;
+        let file = retrying(|| OpenOptions::new().read(true).write(true).open(path.path()))?;
+        Ok(RealNode {
+            maps: Vec::new(),
+            file,
+        })
+    }
+
+    /// `REQBUFS` on the capture side for `count`, then each granted buffer
+    /// mapped; the count granted.
+    pub(super) fn map_capture_buffers(&mut self, count: u32) -> Result<u32, Errno> {
+        let granted = self.request_buffers(sys::BUF_TYPE_VIDEO_CAPTURE, count)?;
+        for index in 0..granted {
+            let map = self.map_buffer(sys::BUF_TYPE_VIDEO_CAPTURE, index)?;
+            self.maps.push(map);
+        }
+        Ok(granted)
+    }
+
+    /// `QBUF` of capture buffer `index`.
+    pub(super) fn queue_capture(&self, index: u32) -> Result<(), Errno> {
+        let mut buffer = sys::Buffer::ZERO;
+        buffer.index = index;
+        buffer.type_ = sys::BUF_TYPE_VIDEO_CAPTURE;
+        buffer.memory = sys::MEMORY_MMAP;
+        self.buffer_call(sys::VIDIOC_QBUF, &mut buffer)
+    }
+
+    /// `STREAMON` on the capture side.
+    pub(super) fn start_capture(&self) -> Result<(), Errno> {
+        self.stream_on(sys::BUF_TYPE_VIDEO_CAPTURE)
+    }
+
+    /// `DQBUF` on the capture side; the buffer's index, with the start of
+    /// the buffer copied into `out`.
+    pub(super) fn dequeue_capture(&self, out: &mut [u8]) -> Result<u32, Errno> {
+        let mut buffer = sys::Buffer::ZERO;
+        buffer.type_ = sys::BUF_TYPE_VIDEO_CAPTURE;
+        buffer.memory = sys::MEMORY_MMAP;
+        self.buffer_call(sys::VIDIOC_DQBUF, &mut buffer)?;
+        self.mapped(buffer.index)?.read_into(out);
+        Ok(buffer.index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    use super::Mapping;
+
+    /// An anonymous memory file of `len` bytes of 0xFF, standing in for a
+    /// driver buffer.
+    fn memory_file(len: usize) -> File {
+        // SAFETY: a C string literal and no flags; the call creates a new
+        // descriptor and touches no memory of ours.
+        let fd = unsafe { libc::memfd_create(c"garim-mapping-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create failed");
+        // SAFETY: `fd` was just returned by `memfd_create` and nothing else
+        // owns it.
+        let mut file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        file.write_all(&vec![0xFF; len]).unwrap();
+        file
+    }
+
+    fn contents(file: &mut File) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn the_picture_goes_to_the_start_and_the_tail_after_the_picture_is_zeroed() {
+        let mut file = memory_file(8192);
+        let mapping = Mapping::new(&file, 8192, 0).unwrap();
+        let picture: Vec<u8> = (0..5000).map(|byte| (byte % 251) as u8).collect();
+        assert!(mapping.write(&picture));
+        drop(mapping);
+        let bytes = contents(&mut file);
+        assert_eq!(bytes[..5000], picture[..]);
+        assert!(bytes[5000..].iter().all(|&byte| byte == 0), "the tail");
+    }
+
+    #[test]
+    fn a_picture_longer_than_the_mapping_writes_nothing() {
+        let mut file = memory_file(4096);
+        let mapping = Mapping::new(&file, 4096, 0).unwrap();
+        assert!(!mapping.write(&[1; 4097]));
+        drop(mapping);
+        assert!(contents(&mut file).iter().all(|&byte| byte == 0xFF));
     }
 }

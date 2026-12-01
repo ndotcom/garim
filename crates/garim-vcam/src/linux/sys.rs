@@ -23,8 +23,10 @@
 //!   `SUBSCRIBE_EVENT` and `DQEVENT`: the same kind of probe, recorded in
 //!   `examples/spike_b3.rs`.
 //! - `v4l2_control` (two 32-bit fields, 8 bytes), `VIDIOC_G_FMT`
-//!   (`_IOWR('V', 4, struct v4l2_format)`) and `VIDIOC_S_CTRL`
-//!   (`_IOWR('V', 28, struct v4l2_control)`): `include/uapi/linux/
+//!   (`_IOWR('V', 4, struct v4l2_format)`), `VIDIOC_S_CTRL`
+//!   (`_IOWR('V', 28, struct v4l2_control)`), and `VIDIOC_STREAMON` and
+//!   `VIDIOC_DQBUF` (`_IOW('V', 18, int)`, `_IOWR('V', 17, struct
+//!   v4l2_buffer)`): `include/uapi/linux/
 //!   videodev2.h` at Linux commit 19cc08c1a6a650f8e54c0461ff198be6448f425d,
 //!   their numbers worked out with the generic ioctl encoding (direction
 //!   bits 3 << 30, size << 16, type << 8, number), which x86_64 and aarch64
@@ -393,6 +395,10 @@ pub(super) const VIDIOC_S_FMT: Ioctl<*mut Format> = _IOWR(b'V', 5);
 pub(super) const VIDIOC_REQBUFS: Ioctl<*mut RequestBuffers> = _IOWR(b'V', 8);
 pub(super) const VIDIOC_QUERYBUF: Ioctl<*mut Buffer> = _IOWR(b'V', 9);
 pub(super) const VIDIOC_QBUF: Ioctl<*mut Buffer> = _IOWR(b'V', 15);
+/// Only the ignored device tests dequeue, as a reader.
+#[cfg(test)]
+pub(super) const VIDIOC_DQBUF: Ioctl<*mut Buffer> = _IOWR(b'V', 17);
+pub(super) const VIDIOC_STREAMON: Ioctl<*const libc::c_int> = _IOW(b'V', 18);
 pub(super) const VIDIOC_S_PARM: Ioctl<*mut StreamParm> = _IOWR(b'V', 22);
 pub(super) const VIDIOC_S_CTRL: Ioctl<*mut Control> = _IOWR(b'V', 28);
 pub(super) const VIDIOC_DQEVENT: Ioctl<*mut Event> = _IOR(b'V', 89);
@@ -458,10 +464,14 @@ const _: () = {
     assert!(VIDIOC_REQBUFS.request() == 0xc014_5608);
     assert!(VIDIOC_QUERYBUF.request() == 0xc058_5609);
     assert!(VIDIOC_QBUF.request() == 0xc058_560f);
+    assert!(VIDIOC_STREAMON.request() == 0x4004_5612);
+    assert!(size_of::<libc::c_int>() == 4);
     assert!(VIDIOC_S_PARM.request() == 0xc0cc_5616);
     assert!(VIDIOC_S_CTRL.request() == 0xc008_561c);
     assert!(VIDIOC_DQEVENT.request() == 0x8088_5659);
     assert!(VIDIOC_SUBSCRIBE_EVENT.request() == 0x4020_565a);
+    #[cfg(test)]
+    assert!(VIDIOC_DQBUF.request() == 0xc058_5611);
 
     assert!(PIX_FMT_YUYV == 0x5659_5559);
     assert!(USAGE_UPSTREAM == 0x10E0_0001);
