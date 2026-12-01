@@ -26,5 +26,6 @@ pub mod pass;
 pub mod picture;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub(crate) mod tray;
 
 pub use app::{Parts, run};

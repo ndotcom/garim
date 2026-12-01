@@ -1,44 +1,76 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The eframe app: the window's frame and top bar ([`super::chrome`]) around
-//! the preview block ([`super::main_view`]), fed by the keeper thread, and
-//! [`run`], which opens the window.
+//! the preview block ([`super::main_view`]), fed by the keeper thread, the
+//! tray ([`super::tray`]) that keeps Garim reachable while the window is
+//! closed, and [`run`], which opens the window.
 //!
 //! Invariants:
-//! - [`Preview::pass`] runs only on a full pass (`eframe::App::ui`), never
-//!   from `eframe::App::logic`, which eframe also calls while the window is
-//!   hidden: the keeper's lease ([`crate::keeper::PASS_LEASE`]) must lapse
-//!   when full passes stop, so a hidden window releases the camera
-//!   (ADR-0012 rule 3).
+//! - [`Preview::pass`] runs only on a full pass (`eframe::App::ui`) of a
+//!   window that is not hidden, never from `eframe::App::logic`, which
+//!   eframe also calls while the window is hidden: the keeper's lease
+//!   ([`crate::keeper::PASS_LEASE`]) must lapse when full passes stop, so a
+//!   hidden window releases the camera (ADR-0012 rule 3).
 //! - The window is painted from that very pass's [`PassOutput`]: [`paint`]
 //!   gets the output and neither the keeper nor the preview, so it cannot
 //!   run a pass of its own, and the state shown is the state of the
-//!   picture drawn.
-//! - Closing the window quits: until the tray exists nothing can bring a
-//!   hidden window back (`docs/ui-spec.md` 4.3), so a close request is
-//!   never cancelled. Nothing the app owns joins a thread on drop.
+//!   picture drawn. The tray is told the same pass's facts.
+//! - Closing the window hides it only when a tray was built to bring it
+//!   back ([`close_action`]); otherwise it quits, so the window is never
+//!   left unreachable (`docs/ui-spec.md` 4.3). Hiding tells the keeper in
+//!   the same pass, so the camera's demand ends at once. A quit the tray
+//!   allowed is never turned into hiding. Nothing the app owns joins a
+//!   thread on drop.
+//! - `logic` asks for the next pass every time, so the tray follows the
+//!   keeper while no `ui` runs (hidden or minimised).
 //! - Nothing is stored: eframe's `persistence` feature is off, so eframe
 //!   makes no storage (`create_storage` returns `None` without it,
 //!   `eframe-0.37.0/src/native/epi_integration.rs`), and
-//!   `persist_window` is off as well.
+//!   `persist_window` is off as well. Nothing here logs a sentence or an
+//!   application's name.
 
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Margin, Ui, ViewportCommand};
+use egui::{Id, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{Keeper, LoopSource};
 use crate::pipeline;
-use crate::platform::{self, Settled, System};
+use crate::platform::{self, NoTray, Settled, System, TrayLabels};
+use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
+use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
+use crate::view_model::{Facts, Readers};
 use crate::window::chrome::{self, BarOutput};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
+use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
 /// about one camera frame at 30 fps, well inside the keeper's lease.
 /// LinuxBroadcast polls its loop the same way
 /// (`crates/app/src/ui/mod.rs`, `request_repaint_after`).
 const REPAINT: Duration = Duration::from_millis(33);
+
+/// How often `logic` asks for a pass, so the tray follows the keeper while
+/// no `ui` runs: eframe gives a hidden or minimised window logic passes
+/// only when one was asked for (`eframe-0.37.0/src/native/run.rs`).
+/// LinuxBroadcast asks from its `logic` every 150 ms while minimised
+/// (`crates/app/src/ui/mod.rs`); 500 ms keeps the tray within a second of
+/// the state at two wake-ups a second. A shown window's own [`REPAINT`]
+/// is the earlier request and wins.
+///
+/// The ceiling: while the window is not drawn (hidden, minimised or
+/// covered), a change of state, a bare face being sent included, reaches
+/// the tray within one poll plus eframe's floor for a window that is not
+/// visible (`INVISIBLE_WINDOW_REPAINT_INTERVAL`, 100 ms, `run.rs`), about
+/// 600 ms. Just after the window stopped being drawn, the first logic pass
+/// (asked for by the last drawn pass, so within that floor) leaves the
+/// tray to that drawn pass, which adds at most one floor: about 700 ms.
+/// Both are under the plan's one second.
+const TRAY_POLL: Duration = Duration::from_millis(500);
+
+/// The widest the refused Quit's dialog grows; its sentence wraps inside.
+const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
 
 /// What the window needs to start.
 pub struct Parts {
@@ -53,15 +85,16 @@ pub struct Parts {
     pub fallback_theme: egui::Theme,
 }
 
-/// Opens the window and runs it until it is closed. Takes the settled
-/// start environment, which only `platform::settle_start_environment`
+/// Opens the window and the tray and runs them until Garim quits. Takes the
+/// settled start environment, which only `platform::settle_start_environment`
 /// makes, so no window can open before the start-up check (ADR-0010).
 ///
 /// # Errors
 ///
 /// What eframe reports when the window or its GL context cannot be made,
 /// and `eframe::Error::AppCreation` when the keeper thread cannot be
-/// spawned.
+/// spawned. A tray that cannot be built is not an error: closing the
+/// window then quits.
 pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
     // Taking it is the proof of order; what it holds is not used yet.
     let _ = settled;
@@ -72,7 +105,16 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
         Box::new(move |cc| {
             install_theme(&cc.egui_ctx, &parts);
             let keeper = Keeper::spawn(parts.source, parts.settings)?;
-            Ok(Box::new(App::new(keeper, parts.strings, platform::SYSTEM)))
+            // Here, on the main thread with the event loop running, as the
+            // macOS status item needs.
+            let labels = tray_labels(&parts.strings);
+            let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
+            Ok(Box::new(App::new(
+                keeper,
+                parts.strings,
+                platform::SYSTEM,
+                tray,
+            )))
         }),
     )
 }
@@ -95,21 +137,69 @@ fn native_options(system: System, strings: &Strings) -> eframe::NativeOptions {
     }
 }
 
+fn tray_labels(strings: &Strings) -> TrayLabels {
+    TrayLabels {
+        open: strings.label("tray-open"),
+        quit: strings.label("tray-quit"),
+    }
+}
+
+/// Asks the window for a pass from any thread, so a tray event reaches a
+/// hidden window at once (LinuxBroadcast and Mister Download Manager wake
+/// their context from the tray's handler the same way).
+fn waker(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
+    let ctx = ctx.clone();
+    Box::new(move || ctx.request_repaint())
+}
+
+/// The app's tray: `None` when none was built, whatever the reason, so
+/// closing the window quits.
+fn tray_from(built: Result<Box<dyn TrayHandle>, NoTray>) -> Option<TrayState> {
+    built.ok().map(TrayState::new)
+}
+
+/// The reason of a refused Quit while its dialog is open. No `Debug`: it
+/// can carry an application's name.
+struct Refusal {
+    text: String,
+    /// The button has yet to take keyboard focus: it takes it once, so
+    /// Enter confirms and a screen reader lands on it, and the user may
+    /// then Tab away.
+    focus_pending: bool,
+}
+
 /// The window's state on the user interface thread.
 struct App {
     keeper: Keeper,
     preview: Preview,
     strings: Strings,
     system: System,
+    /// `Some` exactly when a tray was built; closing then hides.
+    tray: Option<TrayState>,
+    /// The user closed the window to the tray. Only the tray's Open, or a
+    /// refused Quit, shows it again (winit 0.30 reports no Dock reopen on
+    /// macOS, ui-spec 4.3).
+    hidden: bool,
+    /// A quit is going ahead: the close request it causes must not hide.
+    quitting: bool,
+    /// Whether a drawn `ui` ran since the last `logic`; when not, `logic`
+    /// tells the tray, so a pass without `ui` never leaves it behind.
+    ui_ran: bool,
+    refusal: Option<Refusal>,
 }
 
 impl App {
-    fn new(keeper: Keeper, strings: Strings, system: System) -> App {
+    fn new(keeper: Keeper, strings: Strings, system: System, tray: Option<TrayState>) -> App {
         App {
             keeper,
             preview: Preview::new(),
             strings,
             system,
+            tray,
+            hidden: false,
+            quitting: false,
+            ui_ran: false,
+            refusal: None,
         }
     }
 
@@ -127,14 +217,198 @@ impl App {
         shown
     }
 
-    /// What a logic-only call does: when the system says the window is not
-    /// visible, the picture goes and the keeper is told at once. It never
-    /// counts as a shown window (no [`Preview::pass`]). `None` (the toolkit
-    /// cannot tell) and `Some(true)` leave it to the full pass that
-    /// follows, or to the lease.
-    fn on_logic(&mut self, visible: Option<bool>) {
-        if visible == Some(false) {
-            self.preview.idle(&self.keeper, visible);
+    /// What `logic` does at `now`, with and without a window: the tray is
+    /// told when no `ui` ran since the last call, a close request hides or
+    /// lets Garim quit, the tray's events are handled, a window that is not
+    /// visible ends its demand, and the next pass is asked for.
+    fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
+        let (reported, close_requested) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.visible(), viewport.close_requested())
+        });
+        if !self.ui_ran {
+            self.tell_tray_unseen(now, reported);
+        }
+        self.ui_ran = false;
+        if close_requested {
+            self.on_close_request(ctx);
+        }
+        self.drain_tray(ctx, now);
+        // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
+        // full pass that follows, or to the lease.
+        if self.visible(reported) == Some(false) {
+            self.preview.idle(&self.keeper, Some(false));
+        }
+        ctx.request_repaint_after(TRAY_POLL);
+    }
+
+    /// What `ui` does: a hidden window draws nothing and never runs the
+    /// preview's pass (no lease renewal); a shown one draws, tells the tray
+    /// the facts it drew, and shows the refused Quit's dialog.
+    ///
+    /// Only a drawn pass sets `ui_ran`: a hidden one tells the tray from the
+    /// same unseen facts `logic` uses, so the next `logic` may tell it again
+    /// (an unchanged view is not passed on) and no poll is skipped.
+    fn on_ui(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) {
+        let reported = ui.ctx().input(|input| input.viewport().visible());
+        if self.hidden {
+            self.preview.idle(&self.keeper, Some(false));
+            self.tell_tray_unseen(now.0, reported);
+        } else {
+            let shown = self.draw(ui, now);
+            self.after_facts(&shown.facts, self.wanted(reported));
+            self.refusal_dialog(ui.ctx());
+            ui.ctx().request_repaint_after(REPAINT);
+            self.ui_ran = true;
+        }
+    }
+
+    /// What the window is: hidden counts as not visible, whatever the
+    /// system reports.
+    fn visible(&self, reported: Option<bool>) -> Option<bool> {
+        if self.hidden { Some(false) } else { reported }
+    }
+
+    /// Whether the window asks for a loop: exactly when it is shown, which
+    /// is when its passes renew the keeper's lease.
+    fn wanted(&self, reported: Option<bool>) -> bool {
+        self.visible(reported) != Some(false)
+    }
+
+    fn presence(&self) -> TrayPresence {
+        if self.tray.is_some() {
+            TrayPresence::Present
+        } else {
+            TrayPresence::Absent
+        }
+    }
+
+    /// The red button, Cmd-W, the Dock or the Window menu asked to close.
+    /// Goes ahead when a quit is under way or nothing could show the window
+    /// again; otherwise the window is hidden. eframe honours `CancelClose`
+    /// from a logic-only pass too (`epi_integration.rs`,
+    /// `update_logic_only`), so a minimised window closed from the Dock
+    /// hides as well.
+    fn on_close_request(&mut self, ctx: &egui::Context) {
+        if self.quitting || close_action(self.presence()) == CloseAction::Quit {
+            return;
+        }
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        self.hide(ctx);
+    }
+
+    /// Hides the window to the tray and ends its demand in this pass.
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.hidden = true;
+        self.refusal = None;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.preview.idle(&self.keeper, Some(false));
+    }
+
+    /// Shows the window and brings it to the front. The order is
+    /// LinuxBroadcast's (`crates/app/src/ui/mod.rs`): winit's macOS
+    /// `focus_window` does nothing for a minimised or invisible window
+    /// (`window_delegate.rs`), so both are undone before `Focus`, and
+    /// egui-winit applies commands in order.
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        let commands = [
+            ViewportCommand::Minimized(false),
+            ViewportCommand::Visible(true),
+            ViewportCommand::Focus,
+        ];
+        for command in commands {
+            ctx.send_viewport_cmd(command);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Handles the tray's events in order. A quit that goes ahead ends the
+    /// drain: an Open after it cannot undo it.
+    fn drain_tray(&mut self, ctx: &egui::Context, now: Instant) {
+        let events = self.tray.as_mut().map(TrayState::events);
+        for event in events.unwrap_or_default() {
+            if self.quitting {
+                break;
+            }
+            match event {
+                TrayEvent::Open => self.show_window(ctx),
+                TrayEvent::Quit => self.quit_from_tray(ctx, now),
+            }
+        }
+    }
+
+    /// The tray's Quit: goes ahead unless an application is known to read
+    /// Garim Camera; refused, the window comes back and says why (OBS's
+    /// `promptToClose` and qBittorrent's `mainwindow.cpp` also show the
+    /// window, then a dialog). The repaint makes a hidden window apply the
+    /// close now rather than at the next poll.
+    fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
+        let facts = self.preview.unseen_facts(&self.keeper, now);
+        if quit_allowed(facts.readers) {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+        } else {
+            self.show_window(ctx);
+            let text = self.strings.quit_refused(facts.garim_camera_app.as_ref());
+            self.refusal = Some(Refusal {
+                text,
+                focus_pending: true,
+            });
+        }
+    }
+
+    /// Tells the tray the state with no picture drawn.
+    fn tell_tray_unseen(&mut self, now: Instant, reported: Option<bool>) {
+        let facts = self.preview.unseen_facts(&self.keeper, now);
+        self.after_facts(&facts, self.wanted(reported));
+    }
+
+    /// What follows from a pass's facts: the refusal's dialog goes once no
+    /// application is known to read, and the tray is told its view.
+    fn after_facts(&mut self, facts: &Facts, wanted: bool) {
+        if facts.readers != Readers::Reading {
+            self.refusal = None;
+        }
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        let view = tray_view(facts, wanted);
+        tray.show(Shown {
+            glyph: view.glyph,
+            sentence: self.strings.text(&view.sentence),
+        });
+    }
+
+    /// The refused Quit's reason, in egui's modal over the main view, with
+    /// one button, which takes keyboard focus once when the dialog appears
+    /// (as OBS's and qBittorrent's message boxes focus their default
+    /// button), so Enter confirms and a screen reader lands on it. It closes
+    /// on the button and as egui's modal closes (`ModalResponse::
+    /// should_close`: Escape, or a click on the backdrop). The state strip
+    /// stays where it is, under the backdrop, so a bare-face warning is
+    /// neither moved nor replaced.
+    fn refusal_dialog(&mut self, ctx: &egui::Context) {
+        let Some(refusal) = self.refusal.as_mut() else {
+            return;
+        };
+        let ok = self.strings.label("tray-quit-refused-ok");
+        let response = Modal::new(Id::unique("garim-quit-refused")).show(ctx, |ui| {
+            ui.set_max_width(DIALOG_WIDTH);
+            ui.label(refusal.text.as_str());
+            ui.add_space(space::X3);
+            let button = ui.button(ok);
+            // egui only measures a newly shown area on its first pass, so
+            // the focus is taken on the pass that shows the button.
+            if refusal.focus_pending && !ui.is_sizing_pass() {
+                button.request_focus();
+                refusal.focus_pending = false;
+            }
+            button.clicked()
+        });
+        if response.inner || response.should_close() {
+            self.refusal = None;
         }
     }
 }
@@ -163,14 +437,13 @@ fn paint(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.on_logic(ctx.input(|input| input.viewport().visible()));
+        self.on_logic(ctx, Instant::now());
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let (bar, left) = chrome::traffic_lights();
         frame.set_traffic_lights_position(ui.ctx(), bar, left);
-        self.draw(ui, (Instant::now(), SystemTime::now()));
-        ui.ctx().request_repaint_after(REPAINT);
+        self.on_ui(ui, (Instant::now(), SystemTime::now()));
     }
 
     /// Transparent, so the corners outside Garim's rounded fill show what
@@ -182,249 +455,4 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::i18n::Locale;
-    use crate::view_model::{Facts, Liveness, Readers, window_view};
-    use crate::window::test_support::{Tree, bounds, frame, themed};
-    use egui::accesskit::Role;
-    use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
-    use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
-    use garim_vcam::SessionState;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
-
-    /// A source whose every start fails, so no camera and no loop exist;
-    /// it counts the starts tried.
-    struct NoCamera(Arc<AtomicU64>);
-
-    impl LoopSource for NoCamera {
-        fn start(&mut self, _: pipeline::Settings) -> Result<crate::keeper::Started, StageError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(StageError {
-                stage: Stage::Capture(CaptureErrorKind::Other),
-                recovery: Recovery::Fatal,
-            })
-        }
-    }
-
-    fn app(system: System) -> App {
-        counted(system).0
-    }
-
-    /// An app on a [`NoCamera`] source, and the source's start count.
-    fn counted(system: System) -> (App, Arc<AtomicU64>) {
-        let starts = Arc::new(AtomicU64::new(0));
-        let settings = crate::settings::UserSettings::default().pipeline();
-        let source = Box::new(NoCamera(Arc::clone(&starts)));
-        let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
-        let strings = Strings::for_system(Locale::En, system);
-        (App::new(keeper, strings, system), starts)
-    }
-
-    #[test]
-    fn the_window_installs_the_theme_its_parts_carry() {
-        for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            let parts = Parts {
-                strings: Strings::for_system(Locale::En, System::Linux),
-                source: Box::new(NoCamera(Arc::new(AtomicU64::new(0)))),
-                settings: crate::settings::UserSettings::default().pipeline(),
-                fallback_theme: theme,
-            };
-            let ctx = egui::Context::default();
-            install_theme(&ctx, &parts);
-            assert_eq!(ctx.options(|o| o.fallback_theme), theme);
-        }
-    }
-
-    fn now() -> (Instant, SystemTime) {
-        (Instant::now(), SystemTime::now())
-    }
-
-    /// The viewport commands one pass of the app sends with `events`.
-    fn commands(ctx: &egui::Context, app: &mut App, events: Vec<Event>) -> Vec<ViewportCommand> {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                vec2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
-            )),
-            events,
-            ..RawInput::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| {
-            app.draw(ui, now());
-        });
-        output.textures_delta.clear();
-        output
-            .viewport_output
-            .remove(&egui::ViewportId::ROOT)
-            .map(|viewport| viewport.commands)
-            .unwrap_or_default()
-    }
-
-    /// The text of the badge that labels the preview's image node.
-    fn badge_of(tree: &Tree) -> Option<String> {
-        let image = tree.of_role(Role::Image)?;
-        let first = image.labelled_by().first()?;
-        let node = tree.node(*first)?;
-        node.value().or(node.label()).map(str::to_owned)
-    }
-
-    #[test]
-    fn the_window_clears_to_transparent() {
-        for system in SYSTEMS {
-            let app = app(system);
-            for visuals in [egui::Visuals::light(), egui::Visuals::dark()] {
-                let colour = eframe::App::clear_color(&app, &visuals);
-                assert_eq!(colour, [0.0; 4], "{system:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_window_asks_for_no_system_font_fallback() {
-        for system in SYSTEMS {
-            let options = native_options(system, &Strings::for_system(Locale::En, system));
-            assert!(!options.system_font_fallback, "{system:?}");
-            assert!(!options.persist_window, "{system:?}");
-        }
-    }
-
-    #[test]
-    fn the_app_draws_the_bar_and_the_main_view_from_one_pass() {
-        let mut app = app(System::Windows);
-        let ctx = themed();
-        let mut shown = None;
-        let tree = frame(&ctx, Vec::new(), |ui| shown = Some(app.draw(ui, now())));
-        let shown = shown.expect("a pass ran");
-        let strings = &app.strings;
-        // A label carries its text as its value.
-        let name_text = strings.label("window-app-name");
-        let name = tree
-            .nodes
-            .iter()
-            .find(|node| node.value().or(node.label()) == Some(name_text.as_str()))
-            .expect("no bar");
-        let image = tree.of_role(Role::Image).expect("no preview block");
-        assert!(bounds(name).bottom() <= bounds(image).top());
-        // The badge that labels the preview is the pass's own.
-        assert_eq!(badge_of(&tree), Some(strings.text(&shown.view.badge)));
-    }
-
-    /// A view the failing source never produces: a live loop whose covered
-    /// picture an application reads.
-    fn covered() -> PassOutput {
-        let view = window_view(&Facts {
-            liveness: Liveness::Live,
-            picture: Some(PolicyOutput::Covered),
-            composed: Some(PolicyOutput::Covered),
-            published: Some(PolicyOutput::Covered),
-            readers: Readers::Reading,
-            session: SessionState::Owner,
-            capture_error: None,
-            inference_failed: false,
-            start_failed: false,
-            normal_camera_in_use: false,
-            garim_camera_app: None,
-            normal_camera_app: None,
-        });
-        PassOutput {
-            view,
-            strip_shown: false,
-            texture: None,
-        }
-    }
-
-    #[test]
-    fn the_window_paints_exactly_the_pass_it_was_given() {
-        for system in SYSTEMS {
-            let strings = Strings::for_system(Locale::En, system);
-            let shown = covered();
-            let tree = frame(&themed(), Vec::new(), |ui| {
-                paint(ui, system, &strings, &shown);
-            });
-            let expected = strings.text(&shown.view.badge);
-            assert_eq!(badge_of(&tree), Some(expected), "{system:?}");
-        }
-    }
-
-    /// Waits until `starts` reaches `count`, then for one more keeper turn;
-    /// the count at the end.
-    fn settle(app: &App, starts: &AtomicU64, count: u64) -> u64 {
-        app.keeper
-            .wait_for_view(|_| starts.load(Ordering::SeqCst) >= count, 100);
-        assert!(app.keeper.wait_for_turn(Duration::from_secs(5)));
-        starts.load(Ordering::SeqCst)
-    }
-
-    /// A failed start is tried again only after the window's demand ended
-    /// (`keeper::may_start`), so a retry on the next pass shows that
-    /// `on_logic` ended it; with `None` or `Some(true)` it does not.
-    #[test]
-    fn logic_on_a_window_that_is_not_visible_ends_the_demand() {
-        let ctx = themed();
-        for (visible, retried) in [(Some(false), true), (None, false), (Some(true), false)] {
-            let (mut app, starts) = counted(System::Windows);
-            app.draw_once(&ctx);
-            assert_eq!(settle(&app, &starts, 1), 1, "{visible:?}");
-            app.on_logic(visible);
-            assert!(app.keeper.wait_for_turn(Duration::from_secs(5)));
-            app.draw_once(&ctx);
-            let expected = if retried { 2 } else { 1 };
-            assert_eq!(settle(&app, &starts, expected), expected, "{visible:?}");
-        }
-    }
-
-    /// `logic` runs while the window is hidden too, so it must never count
-    /// as a pass: the keeper is told nothing that starts a loop.
-    #[test]
-    fn logic_never_counts_as_a_shown_window() {
-        let mut app = app(System::Windows);
-        for visible in [Some(true), None, Some(false)] {
-            app.on_logic(visible);
-            assert!(app.keeper.wait_for_turn(Duration::from_secs(5)));
-            let view = app.keeper.view();
-            assert_eq!(view.start_error, None, "{visible:?}: a start was tried");
-        }
-        // The control: a full pass does start one (which fails here).
-        app.draw_once(&themed());
-        let started = app
-            .keeper
-            .wait_for_view(|view| view.start_error.is_some(), 100);
-        assert!(started.is_some());
-    }
-
-    impl App {
-        fn draw_once(&mut self, ctx: &egui::Context) {
-            frame(ctx, Vec::new(), |ui| {
-                self.draw(ui, now());
-            });
-        }
-    }
-
-    #[test]
-    fn a_close_click_sends_the_close_command() {
-        let mut app = app(System::Linux);
-        let ctx = themed();
-        let tree = frame(&ctx, Vec::new(), |ui| {
-            app.draw(ui, now());
-        });
-        let label = app.strings.label("window-close");
-        let at = bounds(tree.named(&label).expect("no close button")).center();
-        let button = |pressed| Event::PointerButton {
-            pos: at,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let mut sent = Vec::new();
-        for events in [vec![Event::PointerMoved(at)], vec![button(true)]] {
-            sent.extend(commands(&ctx, &mut app, events));
-        }
-        assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
-        sent.extend(commands(&ctx, &mut app, vec![button(false)]));
-        assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
-    }
-}
+mod tests;

@@ -137,9 +137,13 @@ pub struct PassOutput {
     /// [`Picture::Preview`] and a picture is held. A cheap handle; egui
     /// compares it by id.
     pub texture: Option<egui::TextureHandle>,
+    /// The facts `view` was chosen from, so the tray reads the very state
+    /// the window drew on this pass.
+    pub facts: Facts,
 }
 
-/// Prints the view, the strip flag and the texture's id; no pixel.
+/// Prints the view, the strip flag and the texture's id; no pixel. The
+/// facts are left out: the view already says what they chose.
 impl std::fmt::Debug for PassOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PassOutput")
@@ -149,7 +153,7 @@ impl std::fmt::Debug for PassOutput {
                 "texture",
                 &self.texture.as_ref().map(egui::TextureHandle::id),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -235,6 +239,17 @@ impl Preview {
         }
     }
 
+    /// The facts of the state at `now` when no pass draws the window
+    /// (hidden, minimised, or a logic-only pass): no picture, and the
+    /// liveness on the same per-loop status clock [`Preview::pass`] feeds,
+    /// so the tray says what the window would show. It does not tell the
+    /// keeper the window is shown.
+    pub fn unseen_facts(&mut self, keeper: &Keeper, now: Instant) -> Facts {
+        let view = keeper.view();
+        let liveness = shown_liveness(&view, self.still_for(&view, now));
+        facts(&view, liveness, None)
+    }
+
     /// The user closed the strip of the view last returned.
     pub fn close_strip(&mut self) {
         if let Some(view) = &self.last_view {
@@ -306,10 +321,12 @@ impl Preview {
     /// clears the picture, and is then chosen again without it, so the
     /// facts always describe what is drawn.
     fn output(&mut self, view: &LoopView, liveness: Liveness) -> PassOutput {
-        let mut shown = view_model::window_view(&facts(view, liveness, self.texture.policy()));
+        let mut drawn = facts(view, liveness, self.texture.policy());
+        let mut shown = view_model::window_view(&drawn);
         if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.policy().is_some() {
             self.clear_picture();
-            shown = view_model::window_view(&facts(view, liveness, None));
+            drawn = facts(view, liveness, None);
+            shown = view_model::window_view(&drawn);
         }
         self.dismissed.update(&shown);
         let strip_shown = self.dismissed.strip_shown(&shown);
@@ -322,6 +339,7 @@ impl Preview {
             view: shown,
             strip_shown,
             texture,
+            facts: drawn,
         }
     }
 }

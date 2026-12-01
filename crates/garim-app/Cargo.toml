@@ -39,6 +39,9 @@ libc.workspace = true
 # `platform::linux`).
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus.workspace = true
+# tray-icon needs one Linux backend to build; `ksni` speaks
+# StatusNotifierItem over the session bus without GTK.
+tray-icon = { workspace = true, features = ["ksni"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }

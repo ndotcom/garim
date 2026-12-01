@@ -375,6 +375,8 @@ mod tests {
             view: view.clone(),
             strip_shown,
             texture: texture.cloned(),
+            // The block draws from the view alone; the facts are the tray's.
+            facts: facts(),
         }
     }
 
