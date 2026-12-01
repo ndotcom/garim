@@ -907,7 +907,8 @@ fn a_take_with_the_modules_default_of_two_buffers() {
 }
 
 /// The buffers are busy (mapped by another program, or another opener
-/// holds the stream): `REQBUFS` is refused with `EBUSY`, the take is held, and the state is logged once when it begins.
+/// holds the stream): `REQBUFS` is refused with `EBUSY`, the take is held,
+/// and the state is logged once when it begins.
 #[test]
 fn busy_buffers_leave_the_device_held() {
     let busy = || {

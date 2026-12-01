@@ -143,14 +143,14 @@ Chosen option: 2, with these parts (accepted by the maintainer on
 2026-12-02, all six questions below as recommended). Each **hard call**
 names its precedents.
 
-**Transport.** The host opens the device read-write and writes one whole
-frame per `write`, after `S_FMT` on the output side and `S_PARM`, with
+**Transport.** The host opens the device read-write and, after `S_FMT`
+on the output side and `S_PARM`, writes each frame through the device's
+mapped output buffers ("The writer queues mapped buffers" below, which
+replaced one whole frame per `write` on 2026-12-02), with
 Garim's own V4L2 calls on `uoctl` and `libc` (ADR-0016's method and
 crates, which this ADR extends to `garim-vcam`'s Linux side). A granted
 format other than the asked one is an error: the host does not write.
-A failed copy into a buffer or a failed queue is an error too: the host
-closes the device, the module's timeout shows the placeholder, and the
-next `start` takes the device again.
+
 Precedents: OBS sets the format and writes
 (`plugins/linux-v4l2/v4l2-output.c` L158-212, L309 at 33.0.3) and also
 probes `STREAMON` for modules 0.12 to 0.13; pyvirtualcam sets the format
@@ -255,9 +255,11 @@ before that start (added measurement of 2026-12-02, mapped buffers), and
 the last queue starts the module's placeholder timer. Each frame is then
 written into the next buffer by index and queued; a buffer is never
 queued without being written first, and the writer does not dequeue
-(0.15.3 mishandles the dequeue; the queue needs none). If the buffers
-cannot be had, the take fails or waits; there is no second way of
-writing. This replaces "one whole frame per `write`" and the 32 priming
+(Ubuntu's packaged 0.15.3 mishandles the dequeue; the queue needs
+none). A failed copy into a buffer or a failed queue closes the device:
+the module's timeout shows the placeholder and the next `start` takes
+the device again. If the buffers cannot be had, the take fails or
+waits; there is no second way of writing. This replaces "one whole frame per `write`" and the 32 priming
 writes. Precedent: `v4l2-ctl --stream-out-mmap` fills and queues all
 buffers, then starts the stream (`utils/v4l2-ctl/v4l2-ctl-streaming.cpp`
 at 95ad25f6); OBS and pyvirtualcam write per frame (cited above).
@@ -281,10 +283,13 @@ build (`v4l2_fh_add` takes two arguments from kernel 6.18) and 0.15.2
 builds but faults in its own `vidioc_querycap` on every call. What is
 known of them is by source: `vidioc_reqbufs`, `vidioc_qbuf`,
 `vidioc_streamon`, `buffer_written` and `check_timers` are textually
-identical in the three; against 0.15.3 they differ in how the opener is
-looked up and in the output dequeue, which the writer does not use; the
-reader gate in `vidioc_streamon` is there. They matter: Debian 13
-packages 0.15.0-2 with kernel 6.12, and so do its derivatives; RPM
+identical in the three; against v0.15.3 the three ioctl
+handlers differ in one line each, the opener's lookup (`fh_to_opener(fh)`
+became `v4l2l_f_to_opener(file, fh)`), and `buffer_written` and
+`check_timers` not at all; the reader gate is the same line in
+`vidioc_streamon` (L2039 at v0.15.0, L2045 at v0.15.2). Compared from
+the module's tags on 2026-12-02. They matter: Debian 13
+packages 0.15.0-2 with kernel 6.12; RPM
 Fusion for EL 8 and 9 packages 0.15.1. A measurement on such a system
 is owed. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
 0.15; Ubuntu 24.04 and Debian 12 package 0.12.7 (the user needs a newer
@@ -556,7 +561,7 @@ filled every buffer.
 | After a hand-over (an earlier writer wrote and closed), a reader starting at once; the writer maps, fills and queues all buffers, then `STREAMON`, then queues by index in a cycle | every frame wholly the writer's | 10 of 10 on 0.15.3; 3 of 3 on v0.15.4; 3 of 3 on main; 8 buffers |
 | The same with one frame per `write` and no priming | the first three frames wholly unwritten | 10 of 10 on 0.15.3; 1 of 1 on v0.15.4 and on main (issue 678 is not fixed in main at d4af902); 8 buffers |
 | A reader tried at each step of the mapped take (after `S_FMT`; after the maps; after the fill; after `QBUF` of all but one; after `QBUF` of all) | no frame at any step; after the writer's `STREAMON` the writer's frame | 1 run with exclusive caps, 1 without; 0.15.3; 8 buffers |
-| `DQBUF` then `QBUF` instead of queueing by index | starves the reader on 0.15.3 (`DQBUF` removes the buffer from the module's list and then answers `EFAULT`); works on v0.15.4 and main | 2 runs each |
+| `DQBUF` then `QBUF` instead of queueing by index | starves the reader on Ubuntu's packaged 0.15.3 (0.15.3-1ubuntu2: its `vidioc_dqbuf` removes the buffer from the module's list, `list_del_init`, and then answers `EFAULT`; the module's own v0.15.0 to v0.15.4 move it to the list's tail instead); works on v0.15.4 and main | 2 runs each |
 | 150 frames at 30 a second, 300 at 120 | no torn, repeated or out-of-order frame, with `write` or with the cycle; sent far faster than read, both tear | 1 run each; 0.15.3; 8 buffers |
 | The timeout image, loaded as now, with the mapped writer paused 1.5 s | the reader got the image and nothing else; the module copies the image into a ring buffer, so a buffer queued again unwritten carries it | 2 runs; 0.15.3; 8 buffers |
 | A take that then sends nothing; a reader (`v4l2-ctl`, which waits with `select`) started after it | one writer frame, then the image about every 333 ms, whether the last buffer is queued before or after `STREAMON` | 1 run each at 8 and 2 buffers in both orders, and at 1 buffer; 0.15.3 |

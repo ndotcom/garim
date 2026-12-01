@@ -70,9 +70,9 @@ pub(super) enum Hold {
     /// Another writer holds the device, or its format.
     Writer,
     /// The output buffers are busy: `vidioc_reqbufs` answers `EBUSY` when
-    /// another program has the frame memory mapped (L1739-1742) or another
-    /// opener holds the output stream's buffers (L1725-1728); which one is
-    /// not told apart.
+    /// another program has the frame memory mapped (L1739-1742 at v0.15.4)
+    /// or another opener holds the output stream's buffers (L1725-1728 at
+    /// v0.15.4); which one is not told apart.
     BusyBuffers,
 }
 
@@ -421,8 +421,9 @@ fn listen(node: &impl Node) -> Result<(), Refused> {
 /// Maps the output buffers, writes the placeholder into every one, queues
 /// all but the last, starts the output stream and queues the last; the
 /// count of buffers, or `None` when the buffers are busy (`EBUSY`: mapped
-/// by another program, or another opener holds the stream). Any other failure refuses the take (`Prime`, or `Gone`
-/// for a device that went); the caller then drops the node, maps first.
+/// by another program, or another opener holds the stream). Any other
+/// failure refuses the take (`Prime`, or `Gone` for a device that went);
+/// the caller then drops the node, maps first.
 ///
 /// No reader can stream before the start: while `keep_format` is 0 the
 /// module refuses a reader's `STREAMON` with `EIO` until a writer holds the
