@@ -92,8 +92,15 @@ below as Garim's own) has a precedent.
   objects and writes into none it did not create. When a name exists it
   tries again for two seconds (readers of a dead host let go within the
   freshness limit, below) and only then tells the user that another
-  program, or a stuck earlier copy of Garim, holds Garim Camera. The
-  filter reads `Frames` only when its owner is the user it runs as and
+  program, or a stuck earlier copy of Garim, or an application that was
+  using Garim Camera and has stopped responding, holds Garim Camera (the
+  host cannot tell the three apart: a create on a held name answers only
+  that it exists or is denied; what the user can do is the same in all
+  three; the third case added 2026-12-02). The
+  filter reads `Frames` only when its owner is the user it runs as
+  (compared by value) and it carries an explicit, non-inherit-only label
+  of medium or higher (an unlabelled object is refused, so nothing rests
+  on the system's default for unlabelled objects; added 2026-12-02), and
   its label is medium or higher. A program already running as the user
   at medium level is not kept out: creating the names first it can show
   any picture as Garim Camera's, and through `Readers` it can keep the
@@ -127,9 +134,16 @@ below as Garim's own) has a precedent.
   ordering it can rely on otherwise. It never uses an interlocked
   operation on `Frames`, which is mapped read-only. If either check
   fails it tries the newest slot once more and then delivers nothing for
-  this tick. Numbers are compared for equality only. Three slots are
-  provisional until the conversion's cost inside an emulated reader is
-  measured.
+  this tick, as long as the last frame this reader delivered is younger
+  than the limit by its stamp; after that it delivers the neutral frame
+  while the published value still moves, so a reader lapped by a live
+  host is never told that Garim is not running (added 2026-12-02). Numbers are compared for equality only. Three slots are
+  enough (measured 2026-12-02 in the guest, 300 ticks at 33 ms, the view
+  kept mapped: reading and converting took at most 3.8 ms as ARM64, 15
+  ms as emulated x64 and 11.5 ms as emulated x86, against the 66 ms after
+  which a reader is lapped; mapping the section on every tick cost about
+  3 ms a frame more and reached 66 ms at worst in the emulated x86
+  reader, so the filter keeps its view).
 - **No new-frame event.** The filter's thread ticks at the negotiated
   rate on its own clock and takes the newest published frame, as the
   macOS extension's timer does. This removes the frame event
@@ -150,7 +164,16 @@ below as Garim's own) has a precedent.
   ticks. Whenever it closes `Frames` it closes `Readers` and `Wake` too:
   a reader that kept them would keep a restarted host out for ever
   (added 2026-12-02). So no reader keeps a dead host's section alive past the limit,
-  and a restarted host is picked up without the consumer doing anything. A host
+  and a restarted host is picked up without the consumer doing anything,
+  with one exception (maintainer, 2026-12-02): a reader whose running
+  graph is stuck downstream (blocked in its renderer or its allocator)
+  holds the view until it moves, pauses, stops or exits; pause and stop
+  close the view from the control thread whatever the streaming thread is
+  blocked in. OBS's filter and softcam hold their mapping in every state
+  (`virtualcam-filter.cpp` L216-218, L310-317 at 6b65810;
+  `DShowSoftcam.cpp` L338-348 at fa38d89); a watchdog in the filter that
+  closes a view no tick has used within the limit is the remedy if a
+  common consumer is found to sit in a running graph without pulling. A host
   that exits in order says "stopping" first; a killed one is caught by
   age.
 - **Readers.** `Readers` is a table of 32 records (a browser alone opens
