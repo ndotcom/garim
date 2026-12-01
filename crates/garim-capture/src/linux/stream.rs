@@ -21,8 +21,10 @@
 //! `stride × height`), publishes, and only then requeues the buffer (the
 //! publisher copies). Any `DQBUF` error ends the stream at once, as
 //! Chromium treats it (L5): `ENODEV` as `NotFound`, the rest as `Other`.
-//! After the stream ends the thread parks on the wake pipe until the
-//! camera drops, so the receivers' timeout hook keeps reporting the error.
+//! After the stream ends the thread tears the device down at once (so the
+//! camera is released and its light goes off) and parks on the wake pipe
+//! until the camera drops, keeping the publisher, so the receivers'
+//! timeout hook keeps reporting the error.
 //!
 //! Teardown is the drop of values the thread owns, in Chromium's order
 //! (L7): the publisher (closing every mailbox), then `STREAMOFF`, the
@@ -68,6 +70,10 @@ const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 const BUFFERS: u32 = 4;
 /// The fewest buffers streaming works with (OBS fails below 2; L4).
 const MIN_BUFFERS: u32 = 2;
+/// Turns in a row that neither waited nor took a frame (`EAGAIN` from
+/// `poll` or from `DQBUF` after `POLLIN`) before the stream ends with
+/// `Other`: such a turn returns at once, so without a bound it would spin.
+const MAX_IDLE_TURNS: u32 = 10;
 
 fn other() -> StageError {
     StageError::capture(CaptureErrorKind::Other)
@@ -284,6 +290,9 @@ pub(crate) fn start<C: Calls + Clone + 'static>(
         }
         Err(RecvTimeoutError::Timeout) => {
             tracing::warn!("opening a capture device did not finish in time");
+            // From here a late answer cannot be sent: the thread tears
+            // down at once, before streaming (or turning it off again).
+            drop(opened_rx);
             stop(&calls, wake, &closed, handle, Duration::ZERO);
             Err(other())
         }
@@ -338,7 +347,8 @@ fn capture_thread<C: Calls>(thread: Thread<C>) {
         }
     };
     if thread.opened.send(Ok(device.opened)).is_err() {
-        // The caller gave up waiting: tear down what was built.
+        // The caller gave up waiting and dropped the receiving end: tear
+        // down what was built (the device's drop turns streaming off).
         return;
     }
     let mut stream = Stream {
@@ -346,8 +356,20 @@ fn capture_thread<C: Calls>(thread: Thread<C>) {
         device,
         wake: &wake.read,
         shared: &thread.shared,
+        idle_turns: 0,
     };
-    stream.run();
+    if stream.run() == Flow::Ended {
+        // Release the device (and the camera's light) now; the publisher
+        // stays so receivers keep the error until the camera drops. The
+        // guard stays until then too, as the macOS backend holds it in the
+        // camera's `SessionParts`.
+        let Stream {
+            publisher, device, ..
+        } = stream;
+        drop(device);
+        park(&thread.calls, &wake.read);
+        drop(publisher);
+    }
 }
 
 /// The open device: the node, its mappings and what was started, torn
@@ -523,7 +545,10 @@ pub(crate) fn colour_of(pix: &PixFormat) -> Colour {
 
 /// `S_PARM` with the chosen interval only when `G_PARM` reports the
 /// capability (Chromium, libwebrtc, L3); the interval the driver granted,
-/// else the chosen one.
+/// else the chosen one. A failing `S_PARM` fails the open, as Chromium
+/// does (`v4l2_capture_delegate.cc` L424-427, "Failed to set camera
+/// framerate"); libwebrtc logs it and goes on (`video_capture_v4l2.cc`
+/// L265-268).
 fn set_rate<C: Calls>(calls: &C, fd: Fd, chosen: Chosen) -> Result<Fract, StageError> {
     let mut parm = StreamParm::zeroed();
     parm.type_ = BUF_TYPE_VIDEO_CAPTURE;
@@ -644,36 +669,46 @@ pub(crate) struct Stream<'a, C: Calls> {
     pub(crate) device: Device<'a, C>,
     pub(crate) wake: &'a WakeRead,
     pub(crate) shared: &'a Shared,
+    /// Turns in a row that returned at once without a frame.
+    pub(crate) idle_turns: u32,
+}
+
+/// Waits on the wake pipe alone (`Calls::poll` with a negative device)
+/// until the camera drops: its drop closes the write end, which makes the
+/// read end report hang-up, so this ends without a timeout even when the
+/// wake write failed. A `poll` error ends it rather than spinning.
+fn park<C: Calls>(calls: &C, wake: &WakeRead) {
+    loop {
+        match calls.poll(Fd(-1), wake, Duration::MAX) {
+            Ok(Ready { woken: true, .. }) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
 }
 
 impl<C: Calls> Stream<'_, C> {
-    /// Runs the loop until the camera drops; after an error, parks until
-    /// then. A panic in the loop ends it with `Other`.
-    fn run(&mut self) {
-        let flow = loop {
+    /// Runs the loop until the camera drops (`Woken`) or the stream ends
+    /// with an error already published (`Ended`). A panic in the loop ends
+    /// it with `Other`.
+    fn run(&mut self) -> Flow {
+        loop {
             match catch_unwind(AssertUnwindSafe(|| self.step())) {
                 Ok(Flow::Next) => {}
-                Ok(flow) => break flow,
-                Err(_) => break self.end(CaptureErrorKind::Other),
+                Ok(flow) => return flow,
+                Err(_) => return self.end(CaptureErrorKind::Other),
             }
-        };
-        if flow == Flow::Ended {
-            self.park();
         }
     }
 
-    /// Waits on the wake pipe alone (a negative descriptor is ignored by
-    /// `poll`) until the camera drops: its drop closes the write end, which
-    /// makes the read end report hang-up, so this ends without a timeout
-    /// even when the wake write failed. A `poll` error ends it rather than
-    /// spinning.
-    fn park(&self) {
-        loop {
-            match (self.device.calls).poll(Fd(-1), self.wake, Duration::MAX) {
-                Ok(Ready { woken: true, .. }) | Err(_) => return,
-                Ok(_) => {}
-            }
+    /// A turn that returned at once without a frame; `Other` once there
+    /// were [`MAX_IDLE_TURNS`] in a row.
+    fn idle(&mut self) -> Flow {
+        self.idle_turns += 1;
+        if self.idle_turns < MAX_IDLE_TURNS {
+            return Flow::Next;
         }
+        tracing::warn!("a capture device kept answering EAGAIN");
+        self.end(CaptureErrorKind::Other)
     }
 
     /// Records why the stream ended, for the timeout hook, then tells
@@ -688,31 +723,44 @@ impl<C: Calls> Stream<'_, C> {
     pub(crate) fn step(&mut self) -> Flow {
         let fd = self.device.node.fd();
         match self.device.calls.poll(fd, self.wake, POLL_TIMEOUT) {
-            Err(Errno(libc::EAGAIN)) => Flow::Next,
+            Err(Errno(libc::EAGAIN)) => self.idle(),
             Err(Errno(errno)) => {
                 tracing::warn!(errno, "polling a capture device failed");
                 self.end(CaptureErrorKind::Other)
             }
             Ok(Ready { woken: true, .. }) => Flow::Woken,
-            Ok(Ready { frame: true, .. }) => self.dequeue(),
             Ok(Ready {
-                device_error: true, ..
-            }) => {
-                tracing::warn!("a capture device reported an error");
-                self.end(CaptureErrorKind::Other)
+                frame,
+                device_error,
+                ..
+            }) if frame || device_error => self.dequeue(device_error),
+            Ok(_) => {
+                self.idle_turns = 0;
+                Flow::Next
             }
-            Ok(_) => Flow::Next,
         }
     }
 
     /// Dequeues one buffer, publishes it if it holds a whole frame, and
     /// requeues it.
-    fn dequeue(&mut self) -> Flow {
+    ///
+    /// After `poll` reported an error or hang-up (`device_error`) the one
+    /// `DQBUF` says which: an unregistered node makes `poll` answer
+    /// `EPOLLERR | EPOLLHUP | EPOLLPRI` and never readable, and every ioctl
+    /// `-ENODEV` (`drivers/media/v4l2-core/v4l2-dev.c`, `v4l2_poll` L341-357
+    /// and `v4l2_ioctl` L359-371, torvalds/linux at 19cc08c1a6a6), so an
+    /// unplug is `ENODEV` → `NotFound` whichever bits a kernel sets; another
+    /// errno, or nothing to dequeue, is `Other`; a frame is a frame.
+    fn dequeue(&mut self, device_error: bool) -> Flow {
         let fd = self.device.node.fd();
         let mut taken = buffer(0);
         match self.device.calls.dequeue_buffer(fd, &mut taken) {
-            Ok(()) => {}
-            Err(Errno(libc::EAGAIN)) => return Flow::Next,
+            Ok(()) => self.idle_turns = 0,
+            Err(Errno(libc::EAGAIN)) if device_error => {
+                tracing::warn!("a capture device reported an error");
+                return self.end(CaptureErrorKind::Other);
+            }
+            Err(Errno(libc::EAGAIN)) => return self.idle(),
             Err(Errno(libc::ENODEV)) => return self.end(CaptureErrorKind::NotFound),
             Err(Errno(errno)) => {
                 tracing::warn!(errno, "DQBUF failed");

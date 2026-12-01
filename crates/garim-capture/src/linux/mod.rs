@@ -94,6 +94,10 @@ impl Capture for V4l2 {
 /// inside an ioctl after the second is detached. A capture thread stuck in
 /// an ioctl that never returns keeps the one-camera guard, so every later
 /// open in this process is `Busy` until the process restarts.
+///
+/// When capture ends with an error (an unplug, a driver error), the device
+/// is released at once, before the camera is dropped; the receivers keep
+/// reporting the error, and a new open stays `Busy` until this value drops.
 pub struct V4l2Camera {
     running: Running<Real>,
 }

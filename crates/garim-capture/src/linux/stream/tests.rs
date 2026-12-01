@@ -923,8 +923,10 @@ fn dqbuf_eio_on_every_call_ends_without_spinning() {
 #[test]
 fn unplug_reports_not_found_until_the_camera_drops() {
     let _one = one_at_a_time();
+    // As the kernel answers once the node is unregistered (`v4l2-dev.c`):
+    // `poll` error and hang-up without readable, every ioctl `ENODEV`.
     let (calls, (running, mut receivers)) = open(&Script::yuyv(), |calls| {
-        calls.push(frame_ready());
+        calls.push(unregistered());
         calls.push(Answer::DequeueBuffer(Err(errno(libc::ENODEV))));
     });
     let not_found = Some(CaptureErrorKind::NotFound);
@@ -939,17 +941,131 @@ fn unplug_reports_not_found_until_the_camera_drops() {
     assert_eq!(closed, Some(CaptureErrorKind::Other));
 }
 
+/// What `poll` reports for an unregistered node: `EPOLLERR | EPOLLHUP |
+/// EPOLLPRI`, never readable.
+fn unregistered() -> Answer {
+    Answer::Poll(PollAnswer::Now(Ok(Ready {
+        device_error: true,
+        ..Ready::default()
+    })))
+}
+
 #[test]
-fn pollerr_alone_is_other() {
+fn a_device_error_then_enodev_is_not_found() {
     let _one = one_at_a_time();
     let (_calls, kinds) = ended_with(|calls| {
-        calls.push(Answer::Poll(PollAnswer::Now(Ok(Ready {
-            device_error: true,
-            ..Ready::default()
-        }))));
+        calls.push(unregistered());
+        calls.push(Answer::DequeueBuffer(Err(errno(libc::ENODEV))));
+    });
+    let not_found = Some(CaptureErrorKind::NotFound);
+    assert_eq!(kinds, [not_found, not_found]);
+}
+
+#[test]
+fn a_device_error_with_another_errno_is_other() {
+    let _one = one_at_a_time();
+    let (_calls, kinds) = ended_with(|calls| {
+        calls.push(unregistered());
+        calls.push(Answer::DequeueBuffer(Err(errno(libc::EIO))));
     });
     let other = Some(CaptureErrorKind::Other);
     assert_eq!(kinds, [other, other]);
+}
+
+#[test]
+fn pollerr_alone_is_other() {
+    let _one = one_at_a_time();
+    // An error with nothing to dequeue.
+    let (calls, kinds) = ended_with(|calls| {
+        calls.push(unregistered());
+        calls.push(Answer::DequeueBuffer(Err(errno(libc::EAGAIN))));
+    });
+    let other = Some(CaptureErrorKind::Other);
+    assert_eq!(kinds, [other, other]);
+    let dequeues = calls.log().iter().filter(|c| **c == dequeue_call()).count();
+    assert_eq!(dequeues, 1);
+}
+
+#[test]
+fn poll_eagain_does_not_spin() {
+    let _one = one_at_a_time();
+    let (calls, kinds) = ended_with(|calls| {
+        for _ in 0..(2 * MAX_IDLE_TURNS) {
+            calls.push(Answer::Poll(PollAnswer::Now(Err(errno(libc::EAGAIN)))));
+        }
+    });
+    let other = Some(CaptureErrorKind::Other);
+    assert_eq!(kinds, [other, other]);
+    let device_polls = (calls.log().iter())
+        .filter(|call| matches!(call, Call::Poll { device: DEVICE, .. }))
+        .count();
+    assert_eq!(device_polls, MAX_IDLE_TURNS as usize);
+}
+
+#[test]
+fn an_ended_stream_releases_the_device_before_the_drop() {
+    let _one = one_at_a_time();
+    let (calls, (running, mut receivers)) = open(&Script::yuyv(), |calls| {
+        calls.push(unregistered());
+        calls.push(Answer::DequeueBuffer(Err(errno(libc::ENODEV))));
+    });
+    wait_parked(&calls);
+    // The camera still exists, the device is already closed, in order,
+    // before the park; the guard stays until the drop (as on macOS).
+    let log = calls.log();
+    let at = (log
+        .iter()
+        .position(|call| matches!(call, Call::StreamOff { .. })))
+    .unwrap();
+    let park = (log
+        .iter()
+        .position(|call| matches!(call, Call::Poll { device: Fd(-1), .. })))
+    .unwrap();
+    let expected = [
+        Call::StreamOff {
+            fd: DEVICE,
+            buffer_type: BUF_TYPE_VIDEO_CAPTURE,
+        },
+        Call::Munmap { offset: 0 },
+        Call::Munmap { offset: 4096 },
+        Call::RequestBuffers {
+            fd: DEVICE,
+            buffer_type: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            count: 0,
+        },
+        Call::Close(DEVICE),
+    ];
+    assert_eq!(log[at..park], expected);
+    let busy = Err(StageError::capture(CaptureErrorKind::Busy));
+    assert_eq!(OpenGuard::acquire().map(|_| ()), busy);
+    let later = receivers[0].next_frame(Duration::from_millis(10));
+    assert_eq!(kind_of(&later), Some(CaptureErrorKind::NotFound));
+    drop(running);
+    assert!(OpenGuard::acquire().is_ok());
+}
+
+#[test]
+fn a_late_open_never_leaves_the_stream_on() {
+    let _one = one_at_a_time();
+    let calls = Scripted::new();
+    Script::yuyv().push(&calls);
+    calls.push(Answer::Poll(PollAnswer::UntilWoken));
+    calls.hold(&Answer::SetFormat(Ok(Format::zeroed())));
+    let opening = calls.clone();
+    let result = returns_in_time(move || start_with(&opening, SHORT).map(|_| ()));
+    calls.release();
+    assert_eq!(result, Err(other()));
+    wait_until_free();
+    let log = calls.log();
+    let on = (log.iter())
+        .filter(|c| matches!(c, Call::StreamOn { .. }))
+        .count();
+    let off = (log.iter())
+        .filter(|c| matches!(c, Call::StreamOff { .. }))
+        .count();
+    assert_eq!(on, off, "{log:?}");
+    assert!(log.contains(&Call::Close(DEVICE)));
 }
 
 #[test]
@@ -992,14 +1108,18 @@ fn a_panic_in_the_loop_ends_in_other() {
 #[test]
 fn a_failed_requeue_ends_the_stream() {
     let _one = one_at_a_time();
-    let (_calls, kinds) = ended_with(|calls| {
+    let (calls, (_running, mut receivers)) = open(&Script::yuyv(), |calls| {
         calls.push(frame_ready());
         calls.push(dequeued(1, FRAME, 0));
         calls.push(Answer::QueueBuffer(Err(errno(libc::EINVAL))));
     });
-    // The frame came first, then the error replaced it (newest wins).
+    // Taken only once parked: the frame came first, then the error
+    // replaced it (newest wins); later waits get it from the hook.
+    wait_parked(&calls);
     let other = Some(CaptureErrorKind::Other);
-    assert_eq!(kinds, [other, other]);
+    assert_eq!(kind_of(&receivers[0].next_frame(Duration::ZERO)), other);
+    let later = receivers[0].next_frame(Duration::from_millis(10));
+    assert_eq!(kind_of(&later), other);
 }
 
 #[test]
@@ -1154,6 +1274,7 @@ fn the_yuyv_frame_path_does_not_allocate() {
         device,
         wake: &read,
         shared: &shared,
+        idle_turns: 0,
     };
     // The first frame starts a generation; it is not the steady state.
     assert_eq!(stream.step(), Flow::Next);

@@ -12,6 +12,12 @@
 //! It never opens a real camera: it refuses to run unless the named node
 //! is listed under the name `vivid` drivers give their capture nodes.
 //! Frames stay in the pool; only counts, sizes and stamps are printed.
+//!
+//! vivid's "Disconnect" button control (`VIVID_CID_DISCONNECT`) would
+//! unregister the node as an unplug does, but setting it needs
+//! `VIDIOC_S_CTRL`, which the backend's call seam does not have; run
+//! `v4l2-ctl -d <node> -c disconnect=1` by hand while a camera is open to
+//! see `NotFound`.
 
 #![expect(
     clippy::unwrap_used,
@@ -80,8 +86,7 @@ fn stream(device: &DeviceId) -> usize {
 fn vivid_lists_opens_streams_and_closes() {
     let node = std::env::var("GARIM_VIVID_NODE").expect("GARIM_VIVID_NODE names the vivid node");
     let devices = SystemCapture.devices().unwrap();
-    let listed: Vec<&String> = devices.iter().map(|d| &d.id.0).collect();
-    report(&format!("listed={listed:?}"));
+    report(&format!("listed={}", devices.len()));
     let device = devices
         .iter()
         .find(|device| device.id.0 == node)
