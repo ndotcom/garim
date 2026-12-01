@@ -17,6 +17,70 @@ use tracing as _;
 use tracing_subscriber as _;
 use tray_icon as _;
 
-fn main() -> anyhow::Result<()> {
-    Ok(())
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    // First, in every build profile: ONNX Runtime's telemetry switches,
+    // overwriting whatever the environment held (ADR-0007). Nothing may
+    // come before this block; a test below reads this file to check.
+    // SAFETY: `set_var` needs no concurrent reader of the environment. No
+    // Garim code runs before this block. macOS: one thread at this line
+    // (counted with lldb, debug build). Windows: the standard library
+    // documents the call as "always sound to call on Windows, in
+    // single-threaded and multi-threaded programs". Linux: one thread at
+    // this line (counted with gdb, debug build, aarch64 container,
+    // 2026-12-01).
+    unsafe {
+        std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
+        std::env::set_var("ORT_RUNNING_UNIT_TESTS", "1");
+    }
+    // Core dumps and error-report memory off (ADR-0018); never panics.
+    let hardened = garim_app::harden::harden();
+    garim_app::start::logging();
+    garim_app::start::report(&hardened);
+    garim_app::start::run(
+        std::env::args_os().skip(1),
+        cfg!(debug_assertions),
+        &hardened,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    /// `main`'s body, without comments and whitespace, from its opening
+    /// brace on.
+    fn mains_body() -> String {
+        let source: String = include_str!("main.rs")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect();
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect();
+        let start = compact.find("fnmain()").unwrap();
+        let brace = start + compact[start..].find('{').unwrap();
+        compact[brace + 1..].to_string()
+    }
+
+    /// Nothing, in any build profile, may come before the switches
+    /// (ADR-0007): no thread may exist yet when `set_var` runs.
+    #[test]
+    fn the_switches_are_mains_first_statement() {
+        let expected = concat!(
+            "unsafe{",
+            "std::env::set_var(\"ORT_DISABLE_TELEMETRY\",\"1\");",
+            "std::env::set_var(\"ORT_RUNNING_UNIT_TESTS\",\"1\");",
+            "}"
+        );
+        let body = mains_body();
+        assert!(body.starts_with(expected), "main begins with: {body:.200}");
+    }
+
+    /// A release build accepts no development argument (ADR-0019), so
+    /// `main` passes the build's own setting, not a constant.
+    #[test]
+    fn main_accepts_development_arguments_only_with_debug_assertions() {
+        let body = mains_body();
+        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
+        let expected = "start::run(std::env::args_os().skip(1),cfg!(debug_assertions),&hardened";
+        assert!(main_only.contains(expected), "main is: {main_only}");
+    }
 }
