@@ -1,0 +1,2 @@
+# Every file under assets/tray has a SHA-256 in its SOURCES.md; keep the bytes on every OS.
+* -text
