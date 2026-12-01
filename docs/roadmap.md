@@ -1372,3 +1372,84 @@ Added to later tasks by the work so far:
   Windows source reader keeps its converters on (ADR-0016, amendment).
   The ruleset on `main` requires the one check `ci-ok`; the maintainer
   let the agent make that one switch.
+
+- **A3.2 T2a: the 마스크 and 이모지 covers draw artwork** (2026-12-01).
+  `garim-render` fills each region as before and draws the artwork on
+  top: a square of the region's longer side, turned by the eye line,
+  steadied by a One Euro filter (MediaPipe's formulas and parameters,
+  adapted; listed in `THIRD_PARTY.md`) with one state per track,
+  cleared on a new capture generation. The mask is tinted with the
+  cover colour (grey 128 is the colour; lighter mixes toward white,
+  darker toward black). Float arithmetic is limited to basic
+  operations and square root, so the exact goldens are identical on
+  macOS, Linux (arm64, amd64) and Windows on ARM. Artwork arrives as
+  decoded pixels: embedding and decoding the pictures of
+  `assets/covers/` is T2b (`garim-app`), which first needs the
+  release archive to carry the asset licence files. Provisional
+  budgets from a loaded M1: 2 ms for one face, 10 ms for one face
+  filling the frame; the target-hardware measurement is https://github.com/ndotcom/garim/issues/71. The
+  64-region worst case (about 600 ms) is recorded in #51. Issue #50
+  now covers only the user's image as a whole-frame cover.
+- **CI: text-only pull requests skip the heavy jobs; one macOS job**
+  (2026-12-01, pull requests #70, #79). `scripts/ci_changes.sh`
+  decides; `ci-ok` is the one required check. The macOS leg does
+  clippy, the tests and the camera extension in about six minutes.
+- **The release archive carries bundled assets' licence files**
+  (2026-12-01, pull request #76): `scripts/package_asset_licences.sh`,
+  `about.hbs`, and a sentence in `licensing.md`.
+- **P2.2b, `main`'s first actions, complete** (2026-12-01, pull
+  requests #64, #78, #84). `main` sets the two ONNX Runtime switches
+  first, then `harden()` (ADR-0018), logging, and `run`. `install`
+  finds the runtime library and the model at ADR-0019's places; the
+  detector is built only from model bytes whose SHA-256 was verified
+  and is loaded from memory. A debug build has `--self-check`. Owed:
+  ADR-0018's marker-in-memory CI job and its three unverified cases;
+  ADR-0019's check on the built bundle; the emptied-environment proof
+  on a release binary. `anyhow` left the workspace (`CLAUDE.md` and
+  `rust.md` still name it for binaries).
+- **A3.2 T2b: the cover artwork is embedded and decoded once**
+  (2026-12-01, pull request #81). `garim-app::artwork` decodes the
+  PNG artwork with eframe's own decoder; JPEG pictures are decoded
+  with `zune-jpeg` (ADR-0007, amendment; pull request #83, which also
+  aligned `rust.md`'s platform sentence with `engineering.md`).
+- **A6 Linux, steps (a) and (b)** (2026-12-01 and 2026-12-02, pull
+  requests #77, #85). Garim's own V4L2 calls on `uoctl` and `libc`
+  (ADR-0016, amendment): nodes are listed (capture nodes only;
+  `Permission` when nothing is listed and a node refused access), a
+  camera is opened on the capture thread within 10 s and streams
+  YUYV; a poll error is decided by one `DQBUF` (`ENODEV` is
+  `NotFound`); the device is torn down before the thread parks.
+  Proven on the kernel's `vivid` driver in the Linux guest (1280x720
+  at 30 fps, 61 frames in each of two two-second rounds, closed and
+  opened again). Step (c), Motion-JPEG, is in work; a real camera is
+  part 2.
+- **A4-1, A4-2, A4-3** (2026-12-02, pull requests #87, #88, #86).
+  The state view's strings in English and Korean with the loader
+  (`sys-locale` is new; the English wording is a draft the maintainer
+  still reads, listed in #87); the settings file (`settings.toml`,
+  read per key without failing, written through a temporary file,
+  unknown keys kept); the pure decisions on which display and buses a
+  Linux session may use.
+- **Found for A4-3b (2026-12-02), waiting for the maintainer.**
+  ADR-0010 passes the X display on as `unix:N`. libxcb 1.16 and later
+  read a value starting `unix:` as a socket path (libxcb commit
+  09525553; xcb issue 73), and in the Linux guest (libxcb 1.17, Xvfb
+  with TCP off, `strace` on `xdpyinfo`) `unix:99` did not open, `:99`
+  and `unix/:99` opened over the Unix socket only, `:98` with no
+  socket tried TCP on 127.0.0.1, and `unix/:98` did not. Proposed:
+  pass on `unix/:N`. Also read from source: libdbus treats an empty
+  session address as unset and looks one up, GLib and zbus fail it;
+  `accesskit_unix` 0.24.1 always connects to the session bus first.
+- **A status race in tests, not in the product** (2026-12-02, pull
+  request #90). The inference thread publishes `capture` and
+  `inference` after the pair is in the mailbox, so the status can be
+  one update behind `sent`. Requirement on A4-4: the window repaints
+  on every status change, and `Status`' doc says so.
+- **Test guests** (2026-12-02, pull request #89): privileges inside
+  the guests are used without asking (`orchestration.md`). The Linux
+  guest has passwordless `sudo`, its user is in group `video`, and
+  `xvfb`, `x11-utils` and `strace` are installed.
+- **Open for the maintainer (2026-12-02).** The `unix/:N` form above;
+  whether the preview may run the camera while only the window is
+  open (`ui-spec.md` section 4 says yes, `CLAUDE.md` says Garim wakes
+  only while an application reads the virtual camera).
