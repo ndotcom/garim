@@ -57,6 +57,9 @@ allow = [
 exceptions = [
   # Per-crate carve-outs only, with a reason, and only after /license-check:
   # { crate = "ring", allow = ["OpenSSL"], reason = "ISC-style terms, widely accepted" },
+  # ADR-0014: libFuzzer's licence, for fuzz/ only and never shipped; the
+  # FSF lists NCSA as GPL-compatible. (cargo-deny takes no `reason` key here.)
+  { crate = "libfuzzer-sys", allow = ["NCSA"] },
 ]
 unused-allowed-license = "allow"
 

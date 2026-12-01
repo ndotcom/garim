@@ -570,9 +570,9 @@ fn test_only_features_are_not_enabled_by_a_normal_dependency()
     assert!(test_only_feature_enablements("[dependencies]\nfakeit = \"1\"\n").is_empty());
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    // The root and `crates/*` only: a manifest added outside `crates/` must be
-    // added here, the first expected one being ADR-0014's `fuzz/` (its own workspace).
-    let mut manifests = vec![root.join("Cargo.toml")];
+    // The root, `crates/*` and ADR-0014's `fuzz/` (its own workspace): a
+    // manifest added anywhere else must be added here.
+    let mut manifests = vec![root.join("Cargo.toml"), root.join("fuzz/Cargo.toml")];
     for entry in std::fs::read_dir(root.join("crates"))? {
         let manifest = entry?.path().join("Cargo.toml");
         if manifest.exists() {
@@ -584,6 +584,7 @@ fn test_only_features_are_not_enabled_by_a_normal_dependency()
             .iter()
             .any(|m| m.ends_with("crates/garim-core/Cargo.toml"))
     );
+    assert!(manifests.iter().all(|m| m.exists()));
     for manifest in manifests {
         let found = test_only_feature_enablements(&std::fs::read_to_string(&manifest)?);
         assert!(

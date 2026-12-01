@@ -24,6 +24,8 @@ mod camera;
 mod copy;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
@@ -33,6 +35,7 @@ mod macos;
 mod reader_count;
 mod taken;
 mod usage;
+mod windows;
 
 pub use camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
 #[cfg(target_os = "macos")]

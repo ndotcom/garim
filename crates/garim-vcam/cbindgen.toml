@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Generates platform/windows/src/garim_transport.h from src/windows/layout.rs
+# alone (ADR-0021); run platform/windows/scripts/generate_header.sh, which
+# pins cbindgen and clang-format, and check the result in.
+language = "C"
+pragma_once = true
+no_includes = true
+sys_includes = ["stddef.h", "stdint.h"]
+header = "// SPDX-License-Identifier: GPL-3.0-or-later"
+autogen_warning = """
+// Generated from crates/garim-vcam/src/windows/layout.rs by cbindgen 0.29.4,
+// then formatted by clang-format 19.1.5: run
+// platform/windows/scripts/generate_header.sh, do not edit. The layout of
+// ADR-0021; a change takes a new layout version and an ADR."""
+line_endings = "LF"
+# The objects' names, with the layout version as the digit; a Rust test
+# compares them with the constants in layout.rs.
+after_includes = '''
+
+#define GARIM_FRAMES_NAME L"Local\\GarimCamera.1.Frames"
+#define GARIM_READERS_NAME L"Local\\GarimCamera.1.Readers"
+#define GARIM_WAKE_NAME L"Local\\GarimCamera.1.Wake"'''
+# Every C++ file that includes the header checks the layout in its own
+# compile; transport_layout_test.cpp includes it in every tree.
+trailer = '''
+#ifdef __cplusplus
+static_assert(sizeof(GARIM_FramesHeader) == GARIM_FRAMES_HEADER_SIZE, "FramesHeader size");
+static_assert(offsetof(GARIM_FramesHeader, magic) == GARIM_FRAMES_OFFSET_MAGIC, "magic");
+static_assert(offsetof(GARIM_FramesHeader, layout_version) == GARIM_FRAMES_OFFSET_LAYOUT_VERSION, "layout_version");
+static_assert(offsetof(GARIM_FramesHeader, header_size) == GARIM_FRAMES_OFFSET_HEADER_SIZE, "header_size");
+static_assert(offsetof(GARIM_FramesHeader, slot_count) == GARIM_FRAMES_OFFSET_SLOT_COUNT, "slot_count");
+static_assert(offsetof(GARIM_FramesHeader, slot_size) == GARIM_FRAMES_OFFSET_SLOT_SIZE, "slot_size");
+static_assert(offsetof(GARIM_FramesHeader, slot_header_size) == GARIM_FRAMES_OFFSET_SLOT_HEADER_SIZE, "slot_header_size");
+static_assert(offsetof(GARIM_FramesHeader, width) == GARIM_FRAMES_OFFSET_WIDTH, "width");
+static_assert(offsetof(GARIM_FramesHeader, height) == GARIM_FRAMES_OFFSET_HEIGHT, "height");
+static_assert(offsetof(GARIM_FramesHeader, row_stride) == GARIM_FRAMES_OFFSET_ROW_STRIDE, "row_stride");
+static_assert(offsetof(GARIM_FramesHeader, pixel_format) == GARIM_FRAMES_OFFSET_PIXEL_FORMAT, "pixel_format");
+static_assert(offsetof(GARIM_FramesHeader, host_state) == GARIM_FRAMES_OFFSET_HOST_STATE, "host_state");
+static_assert(offsetof(GARIM_FramesHeader, published) == GARIM_FRAMES_OFFSET_PUBLISHED, "published");
+static_assert(offsetof(GARIM_FramesHeader, reserved) == GARIM_FRAMES_OFFSET_RESERVED, "reserved");
+static_assert(sizeof(GARIM_SlotHeader) == GARIM_SLOT_HEADER_SIZE, "SlotHeader size");
+static_assert(offsetof(GARIM_SlotHeader, sequence) == GARIM_SLOT_OFFSET_SEQUENCE, "sequence");
+static_assert(offsetof(GARIM_SlotHeader, reserved0) == GARIM_SLOT_OFFSET_RESERVED0, "reserved0");
+static_assert(offsetof(GARIM_SlotHeader, stamp) == GARIM_SLOT_OFFSET_STAMP, "stamp");
+static_assert(offsetof(GARIM_SlotHeader, reserved) == GARIM_SLOT_OFFSET_RESERVED, "slot reserved");
+static_assert(sizeof(GARIM_ReadersHeader) == GARIM_READERS_HEADER_SIZE, "ReadersHeader size");
+static_assert(offsetof(GARIM_ReadersHeader, magic) == GARIM_READERS_OFFSET_MAGIC, "readers magic");
+static_assert(offsetof(GARIM_ReadersHeader, layout_version) == GARIM_READERS_OFFSET_LAYOUT_VERSION, "readers layout_version");
+static_assert(offsetof(GARIM_ReadersHeader, header_size) == GARIM_READERS_OFFSET_HEADER_SIZE, "readers header_size");
+static_assert(offsetof(GARIM_ReadersHeader, record_count) == GARIM_READERS_OFFSET_RECORD_COUNT, "record_count");
+static_assert(offsetof(GARIM_ReadersHeader, record_size) == GARIM_READERS_OFFSET_RECORD_SIZE, "record_size");
+static_assert(offsetof(GARIM_ReadersHeader, reserved) == GARIM_READERS_OFFSET_RESERVED, "readers reserved");
+static_assert(sizeof(GARIM_ReaderRecord) == GARIM_RECORD_SIZE, "ReaderRecord size");
+static_assert(offsetof(GARIM_ReaderRecord, token) == GARIM_RECORD_OFFSET_TOKEN, "token");
+static_assert(offsetof(GARIM_ReaderRecord, heartbeat) == GARIM_RECORD_OFFSET_HEARTBEAT, "heartbeat");
+static_assert(GARIM_ROW_STRIDE == GARIM_WIDTH * 4u, "row stride");
+static_assert(GARIM_SLOT_SIZE == GARIM_SLOT_HEADER_SIZE + GARIM_HEIGHT * GARIM_ROW_STRIDE, "slot size");
+static_assert(GARIM_FRAMES_SECTION_SIZE == GARIM_FRAMES_HEADER_SIZE + 1ull * GARIM_SLOT_COUNT * GARIM_SLOT_SIZE, "frames section size");
+static_assert(GARIM_READERS_SECTION_SIZE == GARIM_READERS_HEADER_SIZE + 1ull * GARIM_RECORD_COUNT * GARIM_RECORD_SIZE, "readers section size");
+#endif'''
+
+[export]
+include = ["FramesHeader", "SlotHeader", "ReadersHeader", "ReaderRecord"]
+prefix = "GARIM_"
+
+[parse]
+parse_deps = false

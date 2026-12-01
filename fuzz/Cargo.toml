@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Fuzz targets for the parsers of bytes other processes write (ADR-0014):
+# their own workspace and lock file, so `libfuzzer-sys` stays out of the
+# product's build. Run from the repository root with the stable toolchain:
+#   cargo fuzz run --sanitizer none <target> fuzz/corpus/<target> fuzz/seeds/<target>
+[package]
+name = "garim-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# With a version, since deny.toml denies wildcards and cargo-deny counts a
+# path dependency without one as a wildcard.
+garim-vcam = { path = "../crates/garim-vcam", version = "0.0.0" }
+
+[[bin]]
+name = "windows_frames_header"
+path = "fuzz_targets/windows_frames_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "windows_readers_table"
+path = "fuzz_targets/windows_readers_table.rs"
+test = false
+doc = false
+bench = false
