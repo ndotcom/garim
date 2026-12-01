@@ -22,7 +22,10 @@
 # The scratch directory lies outside the repository; logs go there (they
 # hold timings, sizes and counts, never a pixel). Nothing is deleted.
 #
-# Guards before `case`, `system-rate` and `watch`, which open a camera: `ulimit -c`
+# Guards before `case`, `system-rate` and `watch`, which open a camera: first,
+# GARIM_OPEN_REAL_CAMERA must hold the exact value the example checks
+# (.claude/rules/engineering.md, "Checks on a real camera"; the script never
+# sets it, and `list`, which starts no stream, is not gated); `ulimit -c`
 # must be 0 (macOS shells start there, core(5)); the analytics setting
 # ("Share Mac Analytics", AutoSubmit) must not be 1 or unreadable unless
 # --analytics-deviation-approved is given, which only the maintainer's own
@@ -96,6 +99,16 @@ now_ms() {
 }
 
 # --- guards -------------------------------------------------------------
+
+# The example refuses `open` and `watch` by itself; this also covers
+# `system-rate`, where ffmpeg opens the device, and stops the probe from
+# starting. scripts/test_run_spike_s3_gate.sh keeps the value equal to
+# CONSENT_VALUE in crates/garim-capture/examples/spike_s3.rs.
+guard_real_camera() {
+  [ "${GARIM_OPEN_REAL_CAMERA-}" = "the-developer-is-present" ] ||
+    refuse "GARIM_OPEN_REAL_CAMERA is not set as .claude/rules/engineering.md asks: this mode opens the camera"
+  echo "real_camera_gate=set"
+}
 
 guard_capture() {
   local core analytics
@@ -306,6 +319,7 @@ start_probe() {
 
 mode_case() {
   local id rate
+  guard_real_camera
   [ $# -eq 2 ] || usage
   id=$1
   [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
@@ -351,6 +365,7 @@ ffmpeg_name_is_unique() {
 
 mode_system_rate() {
   local id size fps pixel_format name last
+  guard_real_camera
   [ $# -eq 4 ] || usage
   id=$1 size=$2 fps=$3 pixel_format=$4
   [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"
@@ -382,6 +397,7 @@ mode_system_rate() {
 # wake events comes with the host (track A6, task 3).
 mode_watch() {
   local id
+  guard_real_camera
   [ $# -eq 1 ] || usage
   id=$1
   [ "$id" != "$garim_camera" ] || refuse "Garim Camera is not measured"

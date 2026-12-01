@@ -9,7 +9,7 @@ frame intervals; counted from the earlier of its presentation time and its
 arrival), else its placeholder: a synthetic test picture (dark grey, a
 moving bar and the frame index as eight blocks). Neither the extension nor
 the app opens a camera, and neither has a camera entitlement. Plan: issue
-#14. Apple Silicon only, macOS 13 or later (ADR-0009).
+#14. Apple Silicon only, macOS 13 or later (ADR-0009, ADR-0013).
 
 ## Layout
 

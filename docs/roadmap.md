@@ -747,8 +747,6 @@ Added to later tasks by the work so far:
   changes; the preview is derived from the output frame.
 - **Phase 5**: the release workflow runs the model licence checker; a
   Linux package that bundles GTK carries its licence texts.
-- **The next change under `platform/macos`**: `README.md` cites ADR-0009
-  for "macOS 13 or later", but ADR-0013 is the ADR that states it.
 - **The shared types are frozen** (2026-11-30, after ADR-0017). From here
   a type in `garim-core`'s public surface changes only through a serial
   task. What the freeze settled: one working format after capture (BGRA,
@@ -1521,3 +1519,14 @@ Added to later tasks by the work so far:
   driver test "a format chosen by the consumer". The behaviour exists
   (one format; a request is logged and ignored), but only a reader
   against the running extension can show it: a hands-on row.
+- **The camera switch in the macOS spike script** (2026-12-02).
+  `scripts/run_spike_s3.sh`'s `case`, `watch` and `system-rate` refuse
+  first of all unless `GARIM_OPEN_REAL_CAMERA` holds its exact value;
+  the script never sets it; `list` is not gated. A test with stubs
+  (no camera) runs in the macOS CI job and keeps the value equal to
+  the example's. The spike's counters property, feeding modes and test
+  picture in `platform/macos` (ADR-0011: "do not ship") stay until the
+  Rust host replaces the container app, because the hands-on
+  measurements still use them.
+- **B3's spike, tools** (2026-12-02, pull request #106). `spike_b3` (an example of `garim-vcam`, Linux only) feeds a `v4l2loopback` device with a drawn test picture through Garim's own V4L2 calls and prints the module's client-usage events; `platform/linux/spike/reader.html` reads the device in a browser and logs numbers only; `colours.py` holds the colour tables. No measurement yet: the guest runs come next and feed ADR-0022. A throwaway CI run showed that a hosted `ubuntu-24.04` runner loads the packaged module 0.12.7 (run 46579714512), so a CI job for the device tests is possible; 0.12.7 has no usage event.
+- **The camera switch in the tools** (2026-12-02, pull request #108). `spike_s3`'s `open` and `watch` refuse, before any call into the capture backend, unless `GARIM_OPEN_REAL_CAMERA` holds its exact value; `list` is not gated; the Linux runner's `case` and `system-rate` refuse the same way and never set the variable. Checked in the Linux guest on `vivid` under `strace`: a refused command opens no `/dev/video*`. Still open: the Linux runner's `case` mode cannot measure until it is rewritten for the capture trait (with the crash-report guard change of #102); the macOS and Windows runners' `system-rate` modes are not gated.
