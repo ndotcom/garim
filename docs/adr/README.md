@@ -27,7 +27,7 @@ the `/adr` skill.
 | [0019](0019-where-the-host-finds-its-runtime-and-model.md) | The host finds the ONNX Runtime library and the model inside its own installation, at fixed places beside the executable | accepted |
 | [0020](0020-garims-own-top-bar-is-the-window-frame.md) | Garim's own top bar is the window frame: the system's buttons in a full-size content view on macOS, an undecorated transparent window on Windows and Linux | accepted |
 | [0021](0021-windows-transport-shared-section-polled.md) | Windows transport: a read-only shared section of three frame slots that the filter polls, and a table of readers | accepted |
+| [0022](0022-linux-virtual-camera-on-v4l2loopback.md) | The Linux virtual camera is a v4l2loopback device the host writes, held by a small helper when the host is not running | accepted |
 
-Reserved (2026-12-02), not yet filed: 0022 the Linux virtual camera's transport
-(Linux lane); 0023 a transport with no driver, for the preview where no
-virtual camera exists (coordinator).
+Reserved (2026-12-02), not yet filed: 0023 a transport with no driver,
+for the preview where no virtual camera exists (coordinator).
