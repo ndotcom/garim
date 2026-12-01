@@ -133,6 +133,7 @@ The window in each state (the controls stay usable in all of them):
 | Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" |
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
+| Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
 | Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 닫기 |
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error) | dark grey, "준비 중 · Zoom" | the neutral frame |
