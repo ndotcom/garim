@@ -47,8 +47,10 @@ Rust. The IPC contract (frame ring + control events) is defined once in a
 C header generated from Rust (`cbindgen`) and consumed by both drivers.
 Amended 2026-11-30 by ADR-0011: on macOS there is no ring and no generated
 header; the host feeds the extension's sink stream through Core Media I/O.
-The ring and the header remain the starting point for Windows and Linux,
-whose transport ADRs decide them.
+Amended 2026-12-02 by ADR-0021: on Windows the frames cross in a shared
+section of three slots that the filter polls, with a table of readers,
+and the layout's C header is generated from Rust with `cbindgen` and
+checked in. Linux is decided by its own transport ADR.
 
 ### Consequences
 
