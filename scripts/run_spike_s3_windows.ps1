@@ -15,6 +15,12 @@
 #   run_spike_s3_windows.ps1 -Scratch <dir> case closest <W>x<H> <YUYV|MJPEG> | highest-rate | none
 #   run_spike_s3_windows.ps1 -Scratch <dir> system-rate <W>x<H> <fps> <YUY2|MJPG>
 #
+# `case` and `system-rate` open the camera to stream and refuse unless
+# GARIM_OPEN_REAL_CAMERA is set as .claude/rules/engineering.md ("Checks on
+# a real camera") asks; `list` and `abort-check` start no stream and are not
+# gated. The runner reads its process environment and never sets the
+# variable; a value set for the user or the machine reaches every new shell.
+#
 # Build the example first: cargo build --release -p garim-capture --example spike_s3
 #
 # The scratch directory lies outside any git work tree (asked of git, and
@@ -118,8 +124,10 @@
 #                            are taken (<root>\ProgramData\..., <root>\SystemRoot\...)
 #
 # Exit status: 0 measured (the run's own result is in `exit=`); 1 `list`
-# failed; 2 usage; 3 a guard refused or `abort-check` failed; 4 a crash
-# trace appeared during `case` or `system-rate`.
+# failed; 2 usage; 3 a guard refused (the real-camera switch included,
+# checked before the mode's arguments, so bad arguments give 3 without the
+# switch and 2 with it) or `abort-check` failed; 4 a crash trace appeared
+# during `case` or `system-rate`.
 
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -963,6 +971,22 @@ function Assert-CaptureAllowed {
   Assert-NoRunningSpike
 }
 
+# engineering.md, "Checks on a real camera": a mode that opens the camera to
+# stream refuses unless the developer's switch holds its exact value, the one
+# `CONSENT_VALUE` of crates/garim-capture/examples/spike_s3.rs. The example
+# refuses `open` by itself; this also covers `system-rate`, where OpenCV
+# opens the device. It is the first line of both modes, so that neither
+# another letter case of the mode word nor calling the function after
+# dot-sourcing passes it by. The comparison is ordinal (`-ceq` compares by
+# culture, which ignores characters such as U+00AD). The value is not in the
+# message: a pasted error line must not be a working command.
+function Assert-RealCameraAllowed {
+  if (-not [string]::Equals([Environment]::GetEnvironmentVariable('GARIM_OPEN_REAL_CAMERA'), 'the-developer-is-present', [StringComparison]::Ordinal)) {
+    Refuse 'GARIM_OPEN_REAL_CAMERA is not set as .claude/rules/engineering.md asks: this mode opens the camera'
+  }
+  Say 'real_camera_gate=set'
+}
+
 function Mode-AbortCheck([string[]]$Words) {
   if ($Words.Count -ne 0) { Show-Usage }
   if (-not (Test-Path -LiteralPath $script:Example -PathType Leaf)) { Refuse "build the example first: $script:Example" }
@@ -1027,6 +1051,7 @@ function Assert-CaseWords([string[]]$Words) {
 }
 
 function Mode-Case([string[]]$Words) {
+  Assert-RealCameraAllowed
   Assert-CaseWords $Words
   Assert-CaptureAllowed
   $python = Resolve-Python
@@ -1059,6 +1084,7 @@ function Mode-Case([string[]]$Words) {
 }
 
 function Mode-SystemRate([string[]]$Words) {
+  Assert-RealCameraAllowed
   if ($Words.Count -ne 3 -or $Words[0] -notmatch '^[1-9][0-9]*x[1-9][0-9]*$' -or $Words[1] -notmatch '^[1-9][0-9]*$' -or
     -not ($Words[2] -ceq 'YUY2' -or $Words[2] -ceq 'MJPG')) { Show-Usage }
   Assert-CaptureAllowed
