@@ -92,6 +92,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `cover/720p_emoji_1_face_full_frame` | As `720p_mask_1_face_full_frame`, 이모지 | 10 ms | 8.80 ms (C); 28.3 ms (B) | same | not measured |
 | `cover/720p_emoji_64_full_frame` | As `720p_mask_64_full_frame`, 이모지 | not set | 589 ms (C, 10 samples); 1004 ms (B); 897 ms (A) | same | not measured |
 | `preview/offer_1280x720_wanted` (`garim-app`, `cargo bench -p garim-app --bench preview`) | `PreviewTap::offer` of a covered 1280x720 BGRA output frame, reader wanting pictures; runs inside `send_with`, so it adds to the time the transport's slot is lent. `preview/offer_1280x720_not_wanted`: 2.05 ns | not set (provisional) | 0.194 ms on the development Mac (Apple M1, above), under heavy load; provisional | 21.79 20.80 13.68 / 15.30 19.08 14.31, 2026-12-01 | not measured |
+| `output/bgra_to_yuyv_1280x720` (`garim-vcam`, `cargo bench -p garim-vcam --bench yuyv`) | `yuyv::convert` (reached through `garim_vcam::fake::convert`) of one synthetic 1280x720 BGRA frame to YUYV, BT.601 limited range, rounded to nearest as ADR-0017 fixes; the Linux virtual camera's writer runs it once per frame (ADR-0022) | not set | `median.point_estimate` not recorded; criterion's `time:` line read 633 / 640 / 647 µs (its low / middle / high estimates) on the development Mac (Apple M1, above), under load (other work running); about 2% of a 33.3 ms frame period. Measured by the Linux lane | not recorded, 2026-12-02 | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
@@ -155,6 +156,7 @@ section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 | `preprocess/*`, `decode_nms/*`, `track_update/*`, `detect_720p` | `GARIM_ONNXRUNTIME_TEST_LIBRARY=<path to libonnxruntime> ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1 cargo bench -p garim-vision --bench vision` (`python3 scripts/fetch_onnxruntime.py` fetches the library) |
 | `policy_update/*`, `compose/*` | `cargo bench -p garim-core --bench policy` |
 | `cover/*` | `cargo bench -p garim-render --bench cover` |
+| `output/*` | `cargo bench -p garim-vcam --bench yuyv` |
 
 Then read every median, in nanoseconds:
 
