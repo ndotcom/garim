@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Where the host finds its ONNX Runtime library and the YuNet model: at
+//! one fixed place per file inside its own installation, resolved from the
+//! executable's canonical path, and nowhere else (ADR-0019). Nothing here
+//! reads an environment variable or searches a list of directories, so the
+//! absolute path the loader needs (ADR-0007) has one source.
+//!
+//! [`Layout::current`] holds the module's only `cfg(target_os)`; every
+//! layout is a value, so each one is tested on every system.
+
+use std::path::{Path, PathBuf};
+
+use garim_core::{Recovery, Stage, StageError};
+
+/// The bundled YuNet model's file name (`models/MANIFEST.toml`).
+pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
+
+/// The bundled YuNet model's SHA-256, as `models/MANIFEST.toml` records it.
+/// The factory refuses a model file whose digest differs (ADR-0019); a test
+/// checks this value against the manifest and the file.
+pub const YUNET_SHA256: [u8; 32] = [
+    0x8f, 0x23, 0x83, 0xe4, 0xdd, 0x3c, 0xfb, 0xb4, 0x55, 0x3e, 0xa8, 0x71, 0x81, 0x07, 0xfc, 0x04,
+    0x23, 0x21, 0x0d, 0xc9, 0x64, 0xf9, 0xf4, 0x28, 0x06, 0x04, 0x80, 0x4e, 0xd2, 0x55, 0x2f, 0xa4,
+];
+
+/// Which system's installation layout to resolve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// `Garim.app/Contents/MacOS/<exe>`: the library in
+    /// `Contents/Frameworks`, the model in `Contents/Resources`. Only the
+    /// `Contents/MacOS` part is checked, not the bundle's own name: a
+    /// renamed bundle is still the user's installation, and a directory
+    /// that merely looks like one gains nothing, since the library must
+    /// exist there and the model must match [`YUNET_SHA256`].
+    MacBundle,
+    /// Both files under the executable's directory.
+    Windows,
+    /// `<prefix>/bin/<exe>`: the library in `<prefix>/lib/garim`, the model
+    /// in `<prefix>/share/garim`.
+    Linux,
+}
+
+impl Layout {
+    /// The layout of the system this build runs on; `None` on a system
+    /// ADR-0019 gives no layout.
+    pub(crate) const fn current() -> Option<Layout> {
+        if cfg!(target_os = "macos") {
+            Some(Layout::MacBundle)
+        } else if cfg!(target_os = "windows") {
+            Some(Layout::Windows)
+        } else if cfg!(target_os = "linux") {
+            Some(Layout::Linux)
+        } else {
+            None
+        }
+    }
+}
+
+/// The two files of ADR-0019. Absolute when the executable path they were
+/// resolved from is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paths {
+    /// The ONNX Runtime library, for `garim_vision::runtime::onnx_runtime`.
+    pub runtime_library: PathBuf,
+    /// The YuNet model file, checked against [`YUNET_SHA256`] before use.
+    pub model: PathBuf,
+}
+
+/// The two files for an executable at `exe` under `layout`. Pure: no file
+/// is read, and the result is built from `exe`'s ancestors (never a `..`
+/// component), so it is as normal as `exe`.
+///
+/// `None` when `exe` has no parent directory, for [`Layout::Linux`] when
+/// that directory has no parent either, and for [`Layout::MacBundle`] when
+/// the executable's directory is not named `MacOS` or its parent is not
+/// named `Contents` (a bare binary run from a build directory is not a
+/// bundle).
+pub(crate) fn locate(exe: &Path, layout: Layout) -> Option<Paths> {
+    let dir = exe.parent().filter(|dir| !dir.as_os_str().is_empty())?;
+    let (library, data) = match layout {
+        Layout::MacBundle => {
+            let contents = dir.parent()?;
+            if dir.file_name()? != "MacOS" || contents.file_name()? != "Contents" {
+                return None;
+            }
+            (
+                contents.join("Frameworks").join("libonnxruntime.dylib"),
+                contents.join("Resources"),
+            )
+        }
+        Layout::Windows => (dir.join("onnxruntime.dll"), dir.to_path_buf()),
+        Layout::Linux => {
+            let prefix = dir.parent().filter(|p| !p.as_os_str().is_empty())?;
+            (
+                prefix.join("lib").join("garim").join("libonnxruntime.so"),
+                prefix.join("share").join("garim"),
+            )
+        }
+    };
+    Some(Paths {
+        runtime_library: library,
+        model: data.join("models").join("yunet").join(YUNET_FILE),
+    })
+}
+
+/// The two files of this installation: `std::env::current_exe()`,
+/// canonicalised (a symlinked launcher resolves to the real installation;
+/// on Windows the result is a verbatim `\\?\` path, which `std::fs` and the
+/// library loader accept), then [`locate`] under [`Layout::current`].
+///
+/// # Errors
+///
+/// `StageError { stage: Detect, recovery: Fatal }` when the executable's
+/// path cannot be read or canonicalised (the `io::ErrorKind` is logged),
+/// when the system has no layout, or when the executable is not inside one.
+/// The logged events carry no path.
+pub fn installed() -> Result<Paths, StageError> {
+    installed_from(std::env::current_exe(), Layout::current())
+}
+
+/// [`installed`] for a given executable path and layout, so the
+/// canonicalisation and both failures can be tested.
+fn installed_from(
+    exe: std::io::Result<PathBuf>,
+    layout: Option<Layout>,
+) -> Result<Paths, StageError> {
+    let exe = exe.and_then(std::fs::canonicalize).map_err(|error| {
+        tracing::error!(kind = ?error.kind(), "the executable's path could not be resolved");
+        DETECT_FATAL
+    })?;
+    layout
+        .and_then(|layout| locate(&exe, layout))
+        .ok_or_else(|| {
+            tracing::error!("the executable is not inside an installation of this system's layout");
+            DETECT_FATAL
+        })
+}
+
+const DETECT_FATAL: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Fatal,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::path::Component;
+
+    use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    fn located(exe: &str, layout: Layout) -> Option<(PathBuf, PathBuf)> {
+        locate(Path::new(exe), layout).map(|paths| (paths.runtime_library, paths.model))
+    }
+
+    #[test]
+    fn a_mac_bundle_resolves_to_frameworks_and_resources() {
+        assert_eq!(
+            located(
+                "/Applications/Garim.app/Contents/MacOS/Garim",
+                Layout::MacBundle
+            ),
+            Some((
+                PathBuf::from("/Applications/Garim.app/Contents/Frameworks/libonnxruntime.dylib"),
+                PathBuf::from(
+                    "/Applications/Garim.app/Contents/Resources/models/yunet/\
+                     face_detection_yunet_2023mar.onnx"
+                ),
+            ))
+        );
+    }
+
+    #[test]
+    fn a_windows_directory_resolves_beside_the_executable() {
+        assert_eq!(
+            located("/Program Files/Garim/garim.exe", Layout::Windows),
+            Some((
+                PathBuf::from("/Program Files/Garim/onnxruntime.dll"),
+                PathBuf::from(
+                    "/Program Files/Garim/models/yunet/face_detection_yunet_2023mar.onnx"
+                ),
+            ))
+        );
+    }
+
+    #[test]
+    fn a_linux_prefix_resolves_to_lib_and_share() {
+        assert_eq!(
+            located("/usr/bin/garim", Layout::Linux),
+            Some((
+                PathBuf::from("/usr/lib/garim/libonnxruntime.so"),
+                PathBuf::from("/usr/share/garim/models/yunet/face_detection_yunet_2023mar.onnx"),
+            ))
+        );
+    }
+
+    #[test]
+    fn a_bare_binary_on_macos_is_not_a_bundle() {
+        for exe in [
+            "/Users/dev/garim/target/debug/garim",
+            "/Applications/Garim.app/Contents/Other/Garim",
+            "/Applications/Garim.app/Stuff/MacOS/Garim",
+            "/MacOS/Garim",
+        ] {
+            assert_eq!(located(exe, Layout::MacBundle), None, "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_path_without_a_parent_is_refused() {
+        for layout in [Layout::MacBundle, Layout::Windows, Layout::Linux] {
+            for exe in ["/", "", "garim"] {
+                assert_eq!(located(exe, layout), None, "{exe} {layout:?}");
+            }
+        }
+        assert_eq!(located("/garim", Layout::Linux), None);
+    }
+
+    /// The real `Garim.app/Contents/MacOS/Garim` under a unique temp
+    /// directory and a launcher symlinked to it elsewhere; removed on drop.
+    #[cfg(unix)]
+    struct LinkedInstallation(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for LinkedInstallation {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_launcher_resolves_to_the_real_installation() {
+        let root = std::env::temp_dir().join(format!("garim-install-{}", std::process::id()));
+        let tree = LinkedInstallation(root.clone());
+        let macos = root.join("real/Garim.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(macos.join("Garim"), b"").unwrap();
+        let launcher = root.join("bin/garim");
+        std::os::unix::fs::symlink(macos.join("Garim"), &launcher).unwrap();
+        let paths = installed_from(Ok(launcher), Some(Layout::MacBundle)).unwrap();
+        let contents = std::fs::canonicalize(root.join("real/Garim.app/Contents")).unwrap();
+        assert!(
+            paths.model.starts_with(&contents),
+            "{}",
+            paths.model.display()
+        );
+        drop(tree);
+    }
+
+    #[test]
+    fn an_executable_that_cannot_be_resolved_is_fatal() {
+        let missing = std::env::temp_dir().join("garim-no-such-dir/Contents/MacOS/Garim");
+        let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for exe in [Err(error), Ok(missing)] {
+            let result = installed_from(exe, Layout::current());
+            assert_eq!(result, Err(DETECT_FATAL));
+        }
+    }
+
+    #[test]
+    fn an_unknown_system_is_fatal() {
+        let exe = std::env::current_exe();
+        assert_eq!(installed_from(exe, None), Err(DETECT_FATAL));
+    }
+
+    #[test]
+    fn current_layout_is_this_systems() {
+        let expected = match std::env::consts::OS {
+            "macos" => Some(Layout::MacBundle),
+            "windows" => Some(Layout::Windows),
+            "linux" => Some(Layout::Linux),
+            _ => None,
+        };
+        assert_eq!(Layout::current(), expected);
+    }
+
+    fn repository_file(path: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(path)
+    }
+
+    /// The `sha256` of the manifest's `yunet` entry, by a line scan: the
+    /// first `sha256` line after `name = "yunet"` and before the next
+    /// `[[model]]`, so an entry without a digest fails here instead of
+    /// taking the next model's.
+    fn manifest_digest() -> [u8; 32] {
+        let manifest = std::fs::read_to_string(repository_file("models/MANIFEST.toml")).unwrap();
+        let hex = manifest
+            .lines()
+            .skip_while(|line| line.split('=').map(str::trim).ne(["name", "\"yunet\""]))
+            .skip(1)
+            .take_while(|line| line.trim() != "[[model]]")
+            .find_map(|line| line.trim().strip_prefix("sha256"))
+            .and_then(|rest| rest.split('"').nth(1))
+            .unwrap();
+        let mut digest = [0_u8; 32];
+        for (byte, pair) in digest.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        }
+        assert_eq!(hex.len(), 64, "{hex}");
+        digest
+    }
+
+    #[test]
+    fn the_compiled_hash_equals_the_manifests_and_the_files() {
+        assert_eq!(manifest_digest(), YUNET_SHA256, "the manifest");
+        let file = std::fs::read(repository_file("models/yunet").join(YUNET_FILE)).unwrap();
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&file)),
+            YUNET_SHA256,
+            "the file"
+        );
+    }
+
+    /// `std::fs` reads through the canonical path of the test executable,
+    /// which on Windows is a verbatim `\\?\` path: the form [`installed`]
+    /// hands on.
+    #[test]
+    fn a_file_reads_through_the_canonical_executable_path() {
+        let exe = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert!(exe.is_absolute(), "{}", exe.display());
+        assert!(!std::fs::read(&exe).unwrap().is_empty());
+    }
+
+    proptest! {
+        #[test]
+        fn located_paths_are_absolute_normal_and_end_in_the_fixed_names(
+            segments in proptest::collection::vec("[A-Za-z0-9_ -][A-Za-z0-9._ -]{0,10}", 0..5),
+            name in "[A-Za-z0-9_-][A-Za-z0-9._-]{0,10}",
+        ) {
+            let mut base = std::env::temp_dir();
+            base.extend(&segments);
+            let bundle = base.join("Garim.app").join("Contents").join("MacOS").join(&name);
+            let cases = [
+                (base.join(&name), Layout::Windows, "onnxruntime.dll"),
+                (base.join(&name), Layout::Linux, "libonnxruntime.so"),
+                (bundle, Layout::MacBundle, "libonnxruntime.dylib"),
+            ];
+            for (exe, layout, library) in cases {
+                let paths = locate(&exe, layout).unwrap();
+                for path in [&paths.runtime_library, &paths.model] {
+                    prop_assert!(path.is_absolute(), "{}", path.display());
+                    prop_assert!(!path.components().any(|c| c == Component::ParentDir));
+                }
+                prop_assert!(paths.runtime_library.ends_with(library));
+                prop_assert!(paths.model.ends_with(Path::new("models/yunet").join(YUNET_FILE)));
+            }
+        }
+    }
+}
