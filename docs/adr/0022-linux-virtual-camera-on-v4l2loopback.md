@@ -177,7 +177,9 @@ own drawing, ui-spec 9) before the first frame; if either fails, it does
 not write. With that, a killed, hung or stalled host is replaced by the
 placeholder within a third of a second by the kernel module itself, in
 both browsers (measurement 5), and no setting of Garim's leaves a stale
-real frame. `sustain_framerate` is left off: with it on and no timeout
+real frame. Until that drawing exists (a later UI task), the picture
+loaded is the neutral frame, drawn by `garim-vcam` itself (maintainer,
+2026-12-02). `sustain_framerate` is left off: with it on and no timeout
 the module repeats the last real frame without end, so it is never
 turned on. 333 ms is ten frame intervals, the figure the macOS driver
 uses (roadmap, lane B); the module's README shows 3000 as its example;

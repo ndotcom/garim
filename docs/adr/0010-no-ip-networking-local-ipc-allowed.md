@@ -52,6 +52,14 @@ it. This is the old rule, unchanged in effect.
 | The operating system's camera service (AVFoundation, Media Foundation, V4L2, the PipeWire camera portal) | frames coming in, device control going out | any frame going out |
 | The virtual camera (the transports the transport ADRs choose; on Windows the three named objects of ADR-0021: the frames section, the table of readers, the wake event) | the `OutputFrame` and control signals (on Windows: the layout's header, a frame's sequence number and time, a reader's token and heartbeat) | an input frame; on Windows also anything that names a reader (no process id, no path) |
 
+A lock on an empty file in Garim's configuration directory, taken at
+start so that one instance runs per user (ADR-0012), is not a channel: the
+file carries nothing and nothing is read from it. A second launch that
+finds it held says so in one line and exits; bringing the first
+instance's window forward is a later task and needs its own row here
+(maintainer, 2026-12-02; LinuxBroadcast guards with a lock file and
+activates over a bus name, `crates/app/src/lock.rs`).
+
 Handing a web or mail address to the system's browser or mail client is a
 request to an operating-system service; Garim opens no connection.
 
