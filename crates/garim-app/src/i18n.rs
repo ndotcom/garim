@@ -252,10 +252,7 @@ fn pseudo_transform(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::{
-        AppName, Picture, PipelineStatus, Readers, STATE_IDS, StateView, state_view,
-    };
-    use garim_core::PolicyOutput;
+    use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -300,19 +297,12 @@ mod tests {
         (text.into_owned(), errors.len())
     }
 
-    fn status_with_app(policy: PolicyOutput, app: Option<&str>) -> PipelineStatus {
-        PipelineStatus {
-            policy,
-            capture_error: None,
-            readers: Readers::Reading,
-            normal_camera_in_use: false,
-            garim_camera_app: app.map(|name| AppName(name.to_owned())),
-            normal_camera_app: None,
-        }
-    }
-
-    fn view_with_app(app: Option<&str>) -> StateView {
-        state_view(&status_with_app(PolicyOutput::Covered, app)).expect("a decided row")
+    /// The "face covered" view with the app name `Zoom`.
+    fn covered_with_app() -> StateView {
+        one_view_per_row()
+            .into_iter()
+            .find(|view| view.badge.id() == "state-badge-face-covered-with-app")
+            .expect("a face-covered view with a name")
     }
 
     fn system(tags: &[&str]) -> Vec<String> {
@@ -426,23 +416,30 @@ mod tests {
         }
     }
 
-    /// Three rows of ui-spec section 4's table, copied from the spec.
+    /// Rows of ui-spec section 4's table, copied from the spec.
     #[test]
     fn a_korean_string_of_the_spec_is_exact() {
         let korean = Strings::new(Locale::Ko);
         assert_eq!(
-            korean.text(&view_with_app(Some("Zoom")).badge),
+            korean.text(&covered_with_app().badge),
             "얼굴 가리는 중 · Zoom"
         );
-        let resting = PipelineStatus {
-            readers: Readers::NoReader,
-            ..status_with_app(PolicyOutput::Covered, None)
-        };
-        let resting = state_view(&resting).expect("a decided row");
-        assert_eq!(korean.text(&resting.badge), "쉬는 중");
+        assert_eq!(korean.label("state-badge-resting"), "쉬는 중");
         assert_eq!(
             korean.label("state-panel-permission-body"),
             "시스템 설정에서 가림의 카메라 사용을 켜 주세요"
+        );
+        assert_eq!(
+            korean.label("state-strip-as-is-last-sent"),
+            "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요"
+        );
+        assert_eq!(
+            korean.label("state-strip-other-feeder"),
+            "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요"
+        );
+        assert_eq!(
+            korean.label("state-strip-face-lost-image"),
+            "얼굴을 못 찾아서 고른 이미지를 보내고 있어요"
         );
     }
 
@@ -549,56 +546,22 @@ mod tests {
     fn no_text_carries_directional_isolation_marks() {
         let marks = ['\u{2068}', '\u{2069}'];
         for locale in [Locale::En, Locale::Ko] {
-            let text = Strings::new(locale).text(&view_with_app(Some("Zoom")).badge);
+            let text = Strings::new(locale).text(&covered_with_app().badge);
             assert!(!text.contains(marks), "{locale:?}: {text:?}");
         }
     }
 
     // The pseudo-locale (Android's checks, P5).
 
-    /// Views for every decided row, with and without an app's name (`Zoom`).
-    fn every_view() -> Vec<StateView> {
-        use garim_core::{CaptureErrorKind, FaceLostSetting, WholeFrameFill};
-        let lost = |setting| PolicyOutput::FaceNotFound(setting);
-        let policies = [
-            PolicyOutput::Covered,
-            lost(FaceLostSetting::StrongBlur),
-            lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)),
-            lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
-            lost(FaceLostSetting::ShowAsIs),
-        ];
-        let mut views = Vec::new();
-        for app in [None, Some("Zoom")] {
-            let base = status_with_app(PolicyOutput::Covered, app);
-            let mut extra = vec![
-                PipelineStatus {
-                    readers: Readers::NoReader,
-                    ..base.clone()
-                },
-                PipelineStatus {
-                    capture_error: Some(CaptureErrorKind::Permission),
-                    ..base.clone()
-                },
-                PipelineStatus {
-                    normal_camera_in_use: true,
-                    normal_camera_app: base.garim_camera_app.clone(),
-                    ..base.clone()
-                },
-            ];
-            extra.extend(policies.map(|policy| status_with_app(policy, app)));
-            views.extend(extra.iter().filter_map(state_view));
-        }
-        views
-    }
-
     /// Every state message as the window formats it, through `text` and
     /// `label`, keyed by id; panics unless every id of `STATE_IDS` is seen.
     fn every_state_text(strings: &Strings) -> BTreeMap<&'static str, String> {
         let mut texts = BTreeMap::new();
-        for view in every_view() {
+        texts.insert(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID));
+        for view in one_view_per_row() {
             texts.insert(view.badge.id(), strings.text(&view.badge));
             match view.picture {
-                Picture::Preview { strip } => {
+                Picture::Preview { strip } | Picture::Nothing { strip } => {
                     if let Some(strip) = strip {
                         texts.insert(strip.id(), strings.text(&strip));
                     }
@@ -642,7 +605,7 @@ mod tests {
     #[test]
     fn the_app_name_is_not_transformed() {
         let pseudo = Strings::new(Locale::Pseudo);
-        let text = pseudo.text(&view_with_app(Some("Zoom")).badge);
+        let text = pseudo.text(&covered_with_app().badge);
         assert!(text.contains("Zoom"), "{text}");
         assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
         assert_eq!(text.matches(['[', ']']).count(), 2, "{text}");

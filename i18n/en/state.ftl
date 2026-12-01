@@ -18,6 +18,20 @@ state-badge-normal-camera-with-app = Normal camera in use · { $app }
 state-badge-looking-for-face = Looking for a face
 # draft (M6): not yet confirmed by the maintainer
 state-badge-looking-for-face-with-app = Looking for a face · { $app }
+# draft (M6): not yet confirmed by the maintainer
+state-badge-stopped = Stopped
+# draft (M6): not yet confirmed by the maintainer
+state-badge-preparing = Getting ready
+# draft (M6): not yet confirmed by the maintainer
+state-badge-preparing-with-app = Getting ready · { $app }
+# draft (M6): not yet confirmed by the maintainer
+state-badge-no-person = No one in view
+# draft (M6): not yet confirmed by the maintainer
+state-badge-no-person-with-app = No one in view · { $app }
+# draft (M6): not yet confirmed by the maintainer
+state-badge-cannot-cover = Can't cover
+# draft (M6): not yet confirmed by the maintainer
+state-badge-other-feeder = Another program's picture
 
 ## Strips
 
@@ -28,9 +42,21 @@ state-strip-face-lost-blurred = No face found, so the picture is blurred
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-solid = No face found, so a solid frame is being sent
 # draft (M6): not yet confirmed by the maintainer
-state-strip-face-lost-image = No face found, so the background image is being sent
+state-strip-face-lost-image = No face found, so your chosen image is being sent
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-as-is = No face found, so the picture is going out as it is
+# draft (M6): not yet confirmed by the maintainer
+state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
+# draft (M6): not yet confirmed by the maintainer
+state-strip-as-is-last-sent = Garim stopped. The meeting app may still show your last picture, with your face uncovered
+# draft (M6): not yet confirmed by the maintainer
+state-strip-stopped = Garim isn't sending video
+# draft (M6): not yet confirmed by the maintainer
+state-strip-cannot-cover = Couldn't start face covering, so a blank frame is being sent
+# draft (M6): not yet confirmed by the maintainer
+state-strip-other-feeder = Another program is feeding Garim Camera. This is not Garim's picture
+# draft (M6): not yet confirmed by the maintainer
+state-strip-close = Close
 
 ## Camera permission panel
 
