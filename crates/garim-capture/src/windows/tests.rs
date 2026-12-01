@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use ::windows::Win32::Foundation::{E_FAIL, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReaderCallback,
+    IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReaderCallback,
+    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
     MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN,
     MF_E_VIDEO_DEVICE_LOCKED, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
     MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
@@ -27,14 +28,14 @@ use ::windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_FLAG, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
     MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READERF_STREAMTICK, MF_VERSION,
-    MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
 };
 use ::windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
-use ::windows::core::{Error, GUID, HRESULT, Interface};
+use ::windows::core::{Error, GUID, HRESULT, Interface, PCWSTR, w};
 use garim_core::test_support::{FakeCover, fake_plan, fixed_generation};
 use garim_core::{
     CaptureErrorKind, CaptureTime, CoverRegion, FrameBuffer, FrameSize, OutputLoan, PixelFormat,
@@ -49,13 +50,14 @@ use super::callback::{
 use super::clock::{capture_now, nanos};
 use super::owner::{
     Command, Configured, FLUSH_BOUND, Job, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner, Parts, Seen,
-    Step, Trace, close, decoded_copy, decoding_holds, devices_with, formats_with, is_listed,
-    is_the_decoding_asked, is_the_type_set, native_type_of, serve, serve_until_closed, start,
+    Step, Trace, close, decoded_copy, decoding_holds, device_of, devices_with, formats_with,
+    is_listed, is_the_decoding_asked, is_the_type_set, native_type_of, serve, serve_until_closed,
+    start,
 };
 use super::sample::{test_seams as sample_seams, with_picture};
 use super::types::{Packing, SampleLayout, matrix_of, range_of, sample_layout};
 use super::{MediaFoundationCamera, camera_diagnostics, open_with};
-use crate::capture::{ActiveFormat, CaptureRequest, DeviceId};
+use crate::capture::{ActiveFormat, CaptureRequest, Device, DeviceId};
 use crate::choose::media_foundation::{NativeType, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, PooledFrame, TimeoutHook, hand_off, output_for};
@@ -1280,6 +1282,95 @@ fn listing_starts_and_stops_com_and_media_foundation_in_pairs() {
     let listed = devices_with(Some(ready()), trace, OPEN_BOUND);
     assert_eq!(listed.map(drop), Ok(()));
     assert_eq!(steps(&seen), START_AND_STOP);
+}
+
+// --- a listed source as a device: attribute stores built in memory, no
+// device and no enumeration ------------------------------------------------
+
+/// An attribute store holding `link` as the symbolic link and `name` as
+/// the friendly name, each only when given.
+fn source(link: Option<PCWSTR>, name: Option<PCWSTR>) -> IMFAttributes {
+    // SAFETY: the fixture started Media Foundation; a live store; the keys
+    // are static; the values are NUL-terminated literals.
+    unsafe {
+        let mut store: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut store, 2).unwrap();
+        let store = store.unwrap();
+        if let Some(link) = link {
+            let key = &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK;
+            store.SetString(key, link).unwrap();
+        }
+        if let Some(name) = name {
+            store
+                .SetString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, name)
+                .unwrap();
+        }
+        store
+    }
+}
+
+fn device(id: &str, name: &str) -> Device {
+    Device {
+        id: DeviceId(String::from(id)),
+        name: String::from(name),
+    }
+}
+
+#[test]
+fn a_source_with_a_link_and_a_name_becomes_that_device() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("\\\\?\\usb#test")), Some(w!("Test camera")));
+    assert_eq!(
+        device_of(&listed),
+        Some(device("\\\\?\\usb#test", "Test camera"))
+    );
+}
+
+#[test]
+fn a_source_without_a_symbolic_link_is_skipped() {
+    let _mf = MediaFoundationForTest::start();
+    assert_eq!(device_of(&source(None, Some(w!("Test camera")))), None);
+}
+
+#[test]
+fn a_source_without_a_name_has_an_empty_name() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("\\\\?\\usb#test")), None);
+    assert_eq!(device_of(&listed), Some(device("\\\\?\\usb#test", "")));
+}
+
+#[test]
+fn a_name_with_non_ascii_text_is_kept() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("\\\\?\\usb#test")), Some(w!("가림 카메라")));
+    assert_eq!(
+        device_of(&listed).map(|found| found.name),
+        Some(String::from("가림 카메라"))
+    );
+}
+
+#[test]
+fn a_source_whose_link_is_not_a_string_is_skipped() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(None, Some(w!("Test camera")));
+    // SAFETY: the fixture started Media Foundation; a live store; the key
+    // and the value are static GUIDs.
+    unsafe {
+        listed
+            .SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                &MFVideoFormat_NV12,
+            )
+            .unwrap();
+    }
+    assert_eq!(device_of(&listed), None);
+}
+
+#[test]
+fn a_source_with_an_empty_link_is_kept_with_that_id() {
+    let _mf = MediaFoundationForTest::start();
+    let listed = source(Some(w!("")), Some(w!("Test camera")));
+    assert_eq!(device_of(&listed), Some(device("", "Test camera")));
 }
 
 #[test]

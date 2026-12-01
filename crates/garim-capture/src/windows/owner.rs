@@ -269,11 +269,11 @@ fn video_sources(_: Ready) -> Result<Vec<IMFActivate>, StageError> {
     Ok(Listed { array, count }.take_all())
 }
 
-/// A string attribute of `activation`, freed after it is copied.
-fn string(activation: &IMFActivate, key: &GUID) -> Option<String> {
+/// A string attribute of `source`, freed after it is copied.
+fn string(source: &IMFAttributes, key: &GUID) -> Option<String> {
     let (mut value, mut length) = (PWSTR::null(), 0);
-    // SAFETY: a live activation object and valid out-pointers.
-    unsafe { activation.GetAllocatedString(key, &mut value, &mut length) }.ok()?;
+    // SAFETY: a live attribute store and valid out-pointers.
+    unsafe { source.GetAllocatedString(key, &mut value, &mut length) }.ok()?;
     // SAFETY: on success `value` is a NUL-terminated string from the COM
     // allocator, freed once, right after it is copied.
     unsafe {
@@ -283,11 +283,26 @@ fn string(activation: &IMFActivate, key: &GUID) -> Option<String> {
     }
 }
 
-fn symbolic_link(activation: &IMFActivate) -> Option<String> {
+fn symbolic_link(source: &IMFAttributes) -> Option<String> {
     string(
-        activation,
+        source,
         &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
     )
+}
+
+/// The device a listed source is: its symbolic link as the id and its
+/// friendly name. `None` (the source is skipped) when the link cannot be
+/// read as a string: missing, not a string, not valid UTF-16, or any other
+/// read failure; an empty link is kept, with an empty id. The name is
+/// empty when it cannot be read as a string (whether a name that is not
+/// valid UTF-16 should rather be shown with replacement characters is
+/// open: <https://github.com/ndotcom/garim/issues/189>). A value is read
+/// up to its first NUL, as `find` and `is_listed` compare it.
+pub(crate) fn device_of(source: &IMFAttributes) -> Option<Device> {
+    Some(Device {
+        id: DeviceId(symbolic_link(source)?),
+        name: string(source, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_default(),
+    })
 }
 
 /// The listed device whose symbolic link is `id`, compared exactly.
@@ -318,13 +333,7 @@ pub(crate) fn devices_with(
     on_own_thread(ready, trace, bound, |ready| {
         Ok(video_sources(ready)?
             .iter()
-            .filter_map(|activation| {
-                Some(Device {
-                    id: DeviceId(symbolic_link(activation)?),
-                    name: string(activation, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
-                        .unwrap_or_default(),
-                })
-            })
+            .filter_map(|activation| device_of(activation))
             .collect())
     })
 }
