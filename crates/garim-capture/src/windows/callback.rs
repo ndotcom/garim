@@ -247,10 +247,12 @@ pub(crate) struct Shared {
     /// race inside close: after a real close `closing` stops the callback
     /// before `publish`, and no camera is left to ask the diagnostics of.
     /// A refused sample counts because `Diagnostics::last_buffer_code`
-    /// names "the last buffer that arrived", as on macOS, where
-    /// `macos/delegate.rs` `on_pixel_buffer` stores the code (`note_code`)
-    /// and the matrix before the buffer is locked or checked; the Linux
-    /// backend (`linux/stream.rs`) counts only published buffers.
+    /// names "the last buffer that arrived", as the other two backends
+    /// record it, before the buffer is checked: `macos/delegate.rs`
+    /// `on_pixel_buffer` stores the code (`note_code`) and the matrix
+    /// before the buffer is locked, and `linux/stream.rs` `dequeue` sets
+    /// `seen` once a dequeued buffer's index is known, before the picture
+    /// is read or refused.
     arrived: AtomicBool,
     /// Why the stream ended, once it has; shared with the timeout hook.
     lost: Arc<Lost>,
