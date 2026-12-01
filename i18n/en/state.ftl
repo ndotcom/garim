@@ -60,11 +60,24 @@ state-strip-close = Close
 
 ## Camera permission panel
 
+# Worded per system: `$system` is macos, windows or linux. Linux's wording is
+# the default variant, so an unknown value never claims a permission switch
+# exists.
+
 # draft (M6): not yet confirmed by the maintainer
-state-panel-permission-title = Camera access is off
-# macOS wording; per-system text is decided with the window task (Firefox selects with PLATFORM(), Chromium keeps per-system strings)
+state-panel-permission-title =
+    { $system ->
+        [macos] Camera access is off
+        [windows] Camera access is off
+       *[linux] No permission to open the camera
+    }
 # draft (M6): not yet confirmed by the maintainer
-state-panel-permission-body = Turn on camera access for Garim in System Settings
+state-panel-permission-body =
+    { $system ->
+        [macos] Turn on camera access for Garim in System Settings
+        [windows] Turn on camera access for desktop apps in Settings
+       *[linux] Check that your account may use the camera
+    }
 
 ## Actions
 

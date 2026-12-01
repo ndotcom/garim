@@ -18,6 +18,9 @@
 
 use std::process::{Command, Output};
 
+use garim_app::i18n::{Locale, Strings};
+use garim_app::platform::SYSTEM;
+
 const SETTLED: &str = "start environment settled x11=false session_bus=true accessibility=false";
 const NOT_USABLE: &str = "start environment not usable";
 /// The first step of `harden::harden` on Linux, as `start::report` logs it.
@@ -51,6 +54,14 @@ fn count(text: &str, line: &str) -> usize {
     text.lines().filter(|held| held.contains(line)).count()
 }
 
+/// How many lines of `stderr` are exactly the user's start line `id` in
+/// English: the children here set no language variable, so the system
+/// reports none and the locale falls back to `en`.
+fn start_line_count(stderr: &str, id: &str) -> usize {
+    let text = Strings::for_system(Locale::En, SYSTEM).label(id);
+    stderr.lines().filter(|line| *line == text).count()
+}
+
 fn assert_started_again_once(command: &mut Command) {
     let (code, stderr) = outcome(command);
     assert_eq!(code, Some(0), "{stderr}");
@@ -68,7 +79,12 @@ fn with_a_wayland_display_the_program_starts_itself_once() {
 #[test]
 fn without_a_display_nothing_is_started_again() {
     let (code, stderr) = outcome(&mut program());
-    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        start_line_count(&stderr, "start-no-local-display"),
+        1,
+        "{stderr}"
+    );
     let not_usable: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains(NOT_USABLE))
@@ -115,6 +131,11 @@ fn a_forged_guard_with_this_pid_does_not_start() {
         .arg(env!("CARGO_BIN_EXE_garim-app"));
     let (code, stderr) = outcome(&mut command);
     assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(
+        start_line_count(&stderr, "start-could-not-start"),
+        1,
+        "{stderr}"
+    );
     let not_usable: Vec<&str> = stderr
         .lines()
         .filter(|line| line.contains(NOT_USABLE))
