@@ -2,8 +2,9 @@
 //! The parts of Garim's tray app that run without a window: the frame loop,
 //! generic over the camera, detector, cover and virtual camera so tests
 //! drive it with fakes, the keeper thread that starts and stops it for the
-//! window, the view model's pure logic, the window's theme and fonts, and
-//! the start-up calls that switch off core dumps.
+//! window, the view model's pure logic, the window's theme and fonts, the
+//! window's preview block and the per-pass logic that feeds it, and the
+//! start-up calls that switch off core dumps.
 
 #![deny(unsafe_code)]
 
@@ -24,3 +25,4 @@ pub mod settings;
 pub mod start;
 pub mod theme;
 pub mod view_model;
+pub mod window;
