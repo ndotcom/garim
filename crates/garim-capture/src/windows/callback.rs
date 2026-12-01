@@ -241,6 +241,12 @@ pub(crate) struct Shared {
     layout: Mutex<SampleLayout>,
     /// Set by close (under the reader lock) or by a re-entered callback.
     pub(crate) closing: AtomicBool,
+    /// A sample reached `publish` while the publisher was in place (set
+    /// before the sample is read, so a refused sample counts; a callback
+    /// after the publisher was taken does not). That last case is only a
+    /// race inside close: after a real close `closing` stops the callback
+    /// before `publish`, and no camera is left to ask the diagnostics of.
+    arrived: AtomicBool,
     /// Why the stream ended, once it has; shared with the timeout hook.
     lost: Arc<Lost>,
     /// Set by `OnFlush`; close waits on it.
@@ -276,6 +282,7 @@ impl Shared {
             reader: Mutex::new(None),
             layout: Mutex::new(layout),
             closing: AtomicBool::new(false),
+            arrived: AtomicBool::new(false),
             lost,
             flushed: Mutex::new(false),
             flush_done: Condvar::new(),
@@ -292,6 +299,32 @@ impl Shared {
     /// and before the first request).
     pub(crate) fn set_layout(&self, layout: SampleLayout) {
         *lock(&self.layout) = layout;
+    }
+
+    /// The layout samples are read by, for the diagnostics: `None` until a
+    /// sample reached `publish` with the publisher in place; then the
+    /// layout that sample was read by or a later one, and transiently the
+    /// next type between a type change and its sample. The layout's lock is
+    /// taken for a copy and released here, so it never nests in another.
+    ///
+    /// Media Foundation attaches no format to a sample: a sample is read
+    /// by the reader's current type, which `follow_type_change` re-reads
+    /// on the type-changed flags. Microsoft documents
+    /// `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (`MF_SOURCE_READER_FLAG`,
+    /// <https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/ne-mfreadwrite-mf_source_reader_flag>)
+    /// as "The current media has type changed for one or more streams. To
+    /// get the current media type, call the
+    /// IMFSourceReader::GetCurrentMediaType method."
+    ///
+    /// The `Release` store in `publish` and the `Acquire` load here pair,
+    /// as for `pending`: once the flag is seen, so is the layout written
+    /// before that sample was published.
+    pub(crate) fn last_layout(&self) -> Option<SampleLayout> {
+        if !self.arrived.load(Acquire) {
+            return None;
+        }
+        let layout = *lock(&self.layout);
+        Some(layout)
     }
 
     /// Pictures the publisher dropped because every pool slot was held; 0
@@ -372,6 +405,8 @@ impl Shared {
         let Some(publisher) = publisher.as_mut() else {
             return;
         };
+        // Before the read: a sample the frame path refuses still arrived.
+        self.arrived.store(true, Release);
         let read = with_picture(self.ready, sample, layout, |picture| {
             #[cfg(test)]
             test_seams::panic_if_planted();

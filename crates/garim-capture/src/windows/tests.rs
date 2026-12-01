@@ -1023,6 +1023,8 @@ fn a_late_callback_after_the_publisher_was_taken_publishes_nothing() {
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     // Closed: every wait now returns `Other` at once.
     assert_eq!(next(&mut rig).err(), Some(other()));
+    // Nor does it count as a sample that arrived.
+    assert_eq!(rig.shared.last_layout(), None);
 }
 
 #[test]
@@ -1593,6 +1595,116 @@ fn diagnostics_read_only_what_open_and_the_callback_stored() {
     assert_eq!(diagnostics.out_of_bounds, 3);
     assert_eq!(diagnostics.pool_drops, 0);
     // The owner closes at once, so the drop does not wait.
+    closed_signal.send(()).unwrap();
+}
+
+#[test]
+fn packing_codes_are_the_four_character_codes() {
+    assert_eq!(Packing::Nv12.code(), *b"NV12");
+    assert_eq!(Packing::Yuy2.code(), *b"YUY2");
+}
+
+/// The last buffer's code and matrix as the diagnostics report them.
+fn last_buffer(camera: &MediaFoundationCamera) -> (Option<[u8; 4]>, Option<Matrix>) {
+    let diagnostics = camera_diagnostics(camera).unwrap();
+    (diagnostics.last_buffer_code, diagnostics.last_matrix)
+}
+
+fn nv12_bt709() -> SampleLayout {
+    SampleLayout {
+        matrix: Some(Matrix::Bt709),
+        ..layout(Packing::Nv12, None)
+    }
+}
+
+fn yuy2_sample() -> IMFSample {
+    sample_of(&[&whole(Packing::Yuy2, 2 * WIDTH as usize)])
+}
+
+/// The mandatory "returns nothing" case: no sample has reached the frame
+/// path, so there is no last buffer. A stream tick (even with a sample), a
+/// callback with no sample and a failing status are not samples that
+/// arrived.
+#[test]
+fn diagnostics_have_no_buffer_code_before_a_sample_arrives() {
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(ready());
+    assert_eq!(last_buffer(&camera), (None, None));
+    closed_signal.send(()).unwrap();
+    let mf = MediaFoundationForTest::start();
+    let empty = rig(mf.ready, Packing::Nv12, None);
+    let tick = has(MF_SOURCE_READERF_STREAMTICK);
+    deliver(&empty, S_OK, tick, Some(&nv12_sample()));
+    assert_eq!(empty.shared.last_layout(), None);
+    deliver(&empty, S_OK, 0, None);
+    assert_eq!(empty.shared.last_layout(), None);
+    let failed = rig(mf.ready, Packing::Nv12, None);
+    deliver(&failed, E_FAIL, 0, Some(&nv12_sample()));
+    assert_eq!(failed.shared.last_layout(), None);
+}
+
+#[test]
+fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
+    let mf = MediaFoundationForTest::start();
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
+    camera.shared.set_layout(nv12_bt709());
+    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
+    closed_signal.send(()).unwrap();
+    drop(camera);
+    // The layout differs from what open requested: the layout is reported.
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
+    camera.shared.set_layout(layout(Packing::Yuy2, None));
+    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&yuy2_sample()));
+    assert_eq!(camera.configured.requested_code, *b"NV12");
+    assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
+    closed_signal.send(()).unwrap();
+}
+
+#[test]
+fn diagnostics_follow_a_type_change() {
+    let mf = MediaFoundationForTest::start();
+    let (camera, _inbox, closed_signal, _receiver) = stuck_camera_and_receiver(mf.ready);
+    camera.shared.put_reader(Requester::Scripted(Script {
+        current: Some(nv12_bt709()),
+        ..Script::default()
+    }));
+    camera.shared.set_layout(layout(Packing::Yuy2, None));
+    let callback = callback_for(&camera.shared);
+    deliver_to(&callback, S_OK, 0, Some(&yuy2_sample()));
+    assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver_to(&callback, S_OK, changed, Some(&nv12_sample()));
+    assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
+    closed_signal.send(()).unwrap();
+}
+
+/// "The last buffer that arrived": a sample the frame path refuses still
+/// arrived, so it is counted and its code reported.
+#[test]
+fn a_refused_sample_still_counts_as_arrived() {
+    let mf = MediaFoundationForTest::start();
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
+    let bytes = picture_bytes(Packing::Nv12, WIDTH as usize);
+    let short = sample_of(&[&memory_buffer(&bytes, bytes.len() - 1)]);
+    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&short));
+    let diagnostics = camera_diagnostics(&camera).unwrap();
+    assert_eq!(diagnostics.out_of_bounds, 1);
+    assert_eq!(diagnostics.last_buffer_code, Some(*b"NV12"));
+    closed_signal.send(()).unwrap();
+}
+
+/// The mandatory "errors" case: a stream lost after a sample keeps
+/// reporting that sample's code and matrix; diagnostics never fail.
+#[test]
+fn a_lost_stream_keeps_its_last_values() {
+    let mf = MediaFoundationForTest::start();
+    let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
+    camera.shared.set_layout(nv12_bt709());
+    let callback = callback_for(&camera.shared);
+    deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
+    deliver_to(&callback, E_FAIL, 0, None);
+    assert!(camera.shared.closing.load(SeqCst));
+    assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
     closed_signal.send(()).unwrap();
 }
 
