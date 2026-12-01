@@ -27,8 +27,9 @@ fn main() -> ExitCode {
     // Garim code runs before this block. macOS: one thread at this line
     // (counted with lldb, debug build). Windows: the standard library
     // documents the call as "always sound to call on Windows, in
-    // single-threaded and multi-threaded programs". Linux: not yet
-    // measured.
+    // single-threaded and multi-threaded programs". Linux: one thread at
+    // this line (counted with gdb, debug build, aarch64 container,
+    // 2026-12-01).
     unsafe {
         std::env::set_var("ORT_DISABLE_TELEMETRY", "1");
         std::env::set_var("ORT_RUNNING_UNIT_TESTS", "1");
