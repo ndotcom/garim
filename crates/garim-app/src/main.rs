@@ -110,6 +110,9 @@ mod tests {
             "main is: {main_only}"
         );
         assert!(positions.is_sorted(), "main is: {main_only}");
+        // `mains_body` strips only `//` comments; a block comment could
+        // hide a call from the checks below.
+        assert!(!main_only.contains("/*"), "main is: {main_only}");
         // `mains_body` drops what follows `//` on each line, so a call
         // commented out that way cannot stand in for this statement.
         assert!(

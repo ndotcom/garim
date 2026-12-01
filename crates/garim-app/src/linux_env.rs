@@ -360,10 +360,13 @@ pub fn decide_a11y(answer: A11yAnswer<'_>, session_bus: &Bus) -> A11y {
 
 /// The longest accessibility address passed on, in bytes. The answer comes
 /// from another process and is written into the environment of the
-/// program started again; an oversized value would make that `execve`
-/// fail (`E2BIG`) on every start. A Unix socket path is at most 108 bytes
-/// (`sun_path`); the rest of a real address is keys such as `guid=`, so
-/// 4096 leaves room for any address the launcher gives.
+/// program started again. On Linux one argument or environment string may
+/// be at most `MAX_ARG_STRLEN`, 32 pages (131072 bytes with 4 KiB pages,
+/// `include/uapi/linux/binfmts.h`); beyond it `execve` fails with `E2BIG`,
+/// so an oversized answer would stop every start. A Unix socket path is at
+/// most 108 bytes (`sun_path`, unix(7)), and the rest of a real address is
+/// keys such as `guid=`. 4096 is far above any real address and far below
+/// that limit: a sanity bound, not a tuned number.
 const A11Y_ADDRESS_MAX: usize = 4096;
 
 /// Every variable [`found`], [`is_settled`] and [`written`] read or write.
@@ -506,9 +509,11 @@ fn a11y_changes(a11y: &A11y) -> Vec<Change> {
 /// is removed because IBus creates the file's directory and places a file
 /// monitor on it even when the address is set (L592-596, L708).
 /// Precedents differ: Firejail copies the `IBUS_*` values into its sandbox
-/// unchecked (`src/firejail/env.c` L54-108 at bbafd1d3); Flatpak leaves
-/// the variables and IBus's client uses the portal over the session bus
-/// inside a sandbox (`src/ibusbus.c` L508-527). Neither refuses a non-local
+/// unchecked (`src/firejail/env.c` L54-108 at bbafd1d3); Flatpak's list of
+/// variables it exports or clears has no `IBUS_*` entry
+/// (`common/flatpak-run.c` L538-597 at 1.16.0), and inside a sandbox
+/// IBus's client then uses the portal over the session bus
+/// (`src/ibusbus.c` L508-527). Neither refuses a non-local
 /// address; refusing it is Garim's addition, as ADR-0010 refuses a remote
 /// display. Reading the file and checking its address is not done because
 /// nothing in Garim's process uses IBus today: there is no GTK text entry,
@@ -557,6 +562,11 @@ fn bus_value(bus: &Bus) -> OsString {
 /// left, GDK's own default order among the kept displays
 /// (`gdkdisplaymanager.c` L259-276), so a stray value cannot leave GDK
 /// with no backend. Empty only when neither display is kept.
+///
+/// Flatpak is the precedent that disagrees: it clears `GDK_BACKEND`
+/// (`common/flatpak-run.c` L588 at 1.16.0), which leaves GDK its own
+/// fallback order, broadway included; Garim writes the filtered value
+/// instead.
 fn gdk_backend_value(inherited: Option<&OsStr>, wayland: bool, x11: bool) -> String {
     let allowed = |entry: &str| (wayland && entry == "wayland") || (x11 && entry == "x11");
     let mut kept: Vec<&str> = Vec::new();
@@ -1951,6 +1961,20 @@ mod tests {
         let over = an_a11y_address_of(4097);
         assert_eq!(
             decide_a11y(A11yAnswer::Address(&over), &a_session_bus()),
+            A11y::Off
+        );
+        // The bound counts bytes, not characters: `é` is two bytes.
+        let ends_in_two_bytes = format!("{}é", an_a11y_address_of(4094));
+        assert_eq!(ends_in_two_bytes.len(), 4096);
+        assert_eq!(
+            decide_a11y(A11yAnswer::Address(&ends_in_two_bytes), &a_session_bus()),
+            A11y::Use(ends_in_two_bytes.clone())
+        );
+        let over_in_bytes = format!("unix:path=/{}", "é".repeat(2043));
+        assert_eq!(over_in_bytes.len(), 4097);
+        assert!(over_in_bytes.chars().count() < 4096);
+        assert_eq!(
+            decide_a11y(A11yAnswer::Address(&over_in_bytes), &a_session_bus()),
             A11y::Off
         );
     }
