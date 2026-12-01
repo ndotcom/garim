@@ -51,6 +51,9 @@ windows-core = { version = "0.62", default-features = false }
 # amendment): ioctl requests on `uoctl`; `open`, `poll`, `mmap`,
 # `munmap`, `pipe2` and the clock on `libc` (the entry above).
 uoctl = "1.0.1"
+# The Linux capture backend's Motion-JPEG decoder (ADR-0016), pinned to
+# the version measured there.
+zune-jpeg = "=0.5.15"
 # Provisional renderer; track A4's design confirms it. Never `default_fonts`.
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
 egui = { version = "0.37", default-features = false }

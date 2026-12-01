@@ -4,7 +4,8 @@
 //! so no raw pointer crosses it. [`Real`] makes the calls with `libc` and
 //! `uoctl`; the scripted implementation (tests only, `scripted.rs`) plays
 //! answers and records every call in order, as Chromium tests its V4L2
-//! capture against `fake_v4l2_impl.cc` (`a6-linux-precedents.md` L9).
+//! capture against `fake_v4l2_impl.cc` (Chromium's
+//! `media/capture/video/linux/`, behind `v4l2_capture_device.h`).
 //!
 //! `EINTR` is retried inside every call but `close`: on Linux the
 //! descriptor is released even when `close` reports `EINTR`, so a retry
@@ -87,7 +88,8 @@ pub(crate) trait Calls: Send + Sync {
     type Mapping: Mapping;
 
     /// `open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC)`: non-blocking as OBS
-    /// and libwebrtc open (`a6-linux-precedents.md` L4).
+    /// (`plugins/linux-v4l2/v4l2-input.c`) and libwebrtc
+    /// (`video_capture_v4l2.cc`) open.
     fn open(&self, path: &Path) -> CallResult<Fd>;
     fn close(&self, fd: Fd) -> CallResult<()>;
     fn query_capability(&self, fd: Fd) -> CallResult<Capability>;

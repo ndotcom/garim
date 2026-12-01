@@ -8,7 +8,6 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,51 +19,56 @@ use garim_core::{
 
 use super::*;
 use crate::handoff::{PooledFrame, output_for};
+use crate::linux::mjpeg;
+use crate::linux::mjpeg::tests as mjpeg_tests;
 use crate::linux::scripted::{Answer, Call, PollAnswer, Scripted};
 use crate::linux::sys::{
     CAP_STREAMING, CAP_VIDEO_CAPTURE, COLORSPACE_DEFAULT, COLORSPACE_SRGB, Capability,
     FRMIVAL_TYPE_DISCRETE, FRMSIZE_TYPE_DISCRETE, FmtDesc, FrmIvalEnum, FrmSizeEnum, PIX_FMT_MJPEG,
-    QUANTIZATION_LIM_RANGE,
+    PIX_FMT_YUYV, QUANTIZATION_LIM_RANGE,
 };
 
 // --- the counting allocator: `rust.md`'s `unsafe` rule allows test code a
 // counting `GlobalAlloc` (approved by the maintainer on 2026-11-30) ------
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
-    // `const` initialisation with no destructor: reading it never allocates.
+    // `const` initialisation with no destructor: using them never
+    // allocates. Per thread, so tests counting on other threads of the
+    // test process do not add to each other's counts.
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    /// The largest single allocation made while armed.
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Counting;
 
-fn count() {
+fn count(size: usize) {
     if ARMED.with(Cell::get) {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        ALLOCATIONS.with(|count| count.set(count.get() + 1));
+        LARGEST.with(|largest| largest.set(largest.get().max(size)));
     }
 }
 
 // SAFETY: every method forwards to `System` with the caller's arguments
 // unchanged, so `System`'s contract is this allocator's; the counting
-// touches only an atomic and a const thread-local, neither of which
-// allocates or frees.
+// touches only const thread-locals, which neither allocate nor free.
 #[expect(unsafe_code, reason = "the test-only counting allocator, rust.md")]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
-        count();
+        count(layout.size());
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: AllocLayout) -> *mut u8 {
-        count();
+        count(layout.size());
         // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
-        count();
+        count(new_size);
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -80,11 +84,20 @@ static COUNTING: Counting = Counting;
 
 /// Allocations made by `work` on this thread.
 fn allocations_in(work: impl FnOnce()) -> usize {
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.with(Cell::get);
     ARMED.with(|armed| armed.set(true));
     work();
     ARMED.with(|armed| armed.set(false));
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+/// The largest single allocation made by `work` on this thread.
+fn largest_allocation_in(work: impl FnOnce()) -> usize {
+    LARGEST.with(|largest| largest.set(0));
+    ARMED.with(|armed| armed.set(true));
+    work();
+    ARMED.with(|armed| armed.set(false));
+    LARGEST.with(Cell::get)
 }
 
 // --- helpers ---------------------------------------------------------------
@@ -118,8 +131,12 @@ fn size() -> FrameSize {
 }
 
 fn request() -> CaptureRequest {
+    request_of(size())
+}
+
+fn request_of(size: FrameSize) -> CaptureRequest {
     CaptureRequest {
-        output_size: size(),
+        output_size: size,
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
     }
@@ -149,6 +166,7 @@ fn yuyv(stride: u32, y: u8, pad: u8) -> Vec<u8> {
 #[derive(Clone)]
 struct Script {
     pixel_format: u32,
+    size: FrameSize,
     granted: PixFormat,
     buffers: u32,
     buffer_length: u32,
@@ -172,6 +190,7 @@ impl Script {
         granted.colorspace = COLORSPACE_SRGB;
         Script {
             pixel_format: PIX_FMT_YUYV,
+            size: size(),
             granted,
             buffers: 2,
             buffer_length: FRAME,
@@ -225,7 +244,7 @@ impl Script {
         calls.push(Answer::EnumFormat(Err(errno(libc::EINVAL))));
         let mut frame_size = FrmSizeEnum::zeroed();
         frame_size.type_ = FRMSIZE_TYPE_DISCRETE;
-        frame_size.discrete = [WIDTH, HEIGHT];
+        frame_size.discrete = [self.size.width(), self.size.height()];
         calls.push(Answer::EnumFrameSizes(Ok(frame_size)));
         calls.push(Answer::EnumFrameSizes(Err(errno(libc::EINVAL))));
         let mut interval = FrmIvalEnum::zeroed();
@@ -253,7 +272,7 @@ fn open(script: &Script, then: impl FnOnce(&Scripted)) -> (Scripted, Opening) {
     then(&calls);
     calls.push(Answer::Poll(PollAnswer::UntilWoken));
     calls.push(Answer::Poll(PollAnswer::UntilWoken));
-    let opening = start_with(&calls, TESTING).unwrap();
+    let opening = start(calls.clone(), node(), request_of(script.size), TESTING).unwrap();
     (calls, opening)
 }
 
@@ -506,18 +525,6 @@ fn a_granted_format_other_than_the_chosen_one_is_refused() {
     other_size.granted.bytesperline = WIDTH * 4;
     other_size.granted.sizeimage = FRAME * 2;
     assert_eq!(refused_with(&other_size).1, not_offered);
-}
-
-#[test]
-fn a_motion_jpeg_mode_is_not_offered_until_its_decode_exists() {
-    let _one = one_at_a_time();
-    let mut script = Script::yuyv();
-    script.pixel_format = PIX_FMT_MJPEG;
-    let (calls, result) = refused_with(&script);
-    let not_offered = StageError::capture(CaptureErrorKind::FormatNotOffered);
-    assert_eq!(result, Err(not_offered));
-    let set = |call: &Call| matches!(call, Call::SetFormat { .. });
-    assert!(!calls.log().iter().any(set));
 }
 
 #[test]
@@ -1321,4 +1328,233 @@ fn a_negative_device_is_ignored_by_the_real_poll() {
     };
     assert_eq!(hung_up, Ok(woken));
     calls.close(read.fd()).unwrap();
+}
+
+// --- Motion-JPEG -------------------------------------------------------------
+
+/// What a UVC camera's buffer holds past a frame: zeros.
+const JPEG_PADDING: u32 = 64;
+
+impl Script {
+    /// A Motion-JPEG-only camera of `size` at 30 fps granting two buffers,
+    /// each holding `jpeg` followed by zeros.
+    fn mjpeg(jpeg: &[u8], size: FrameSize) -> Script {
+        let length = u32::try_from(jpeg.len()).unwrap() + JPEG_PADDING;
+        let mut frame = jpeg.to_vec();
+        frame.resize(length as usize, 0);
+        let mut granted = PixFormat::zeroed();
+        granted.width = size.width();
+        granted.height = size.height();
+        granted.pixelformat = PIX_FMT_MJPEG;
+        granted.sizeimage = length;
+        granted.colorspace = COLORSPACE_JPEG;
+        Script {
+            pixel_format: PIX_FMT_MJPEG,
+            size,
+            granted,
+            buffer_length: length,
+            contents: vec![frame.clone(), frame],
+            ..Script::yuyv()
+        }
+    }
+}
+
+/// The 64x16 bands without Huffman tables, as most UVC cameras send them.
+fn bands() -> Vec<u8> {
+    mjpeg_tests::without_tables(mjpeg_tests::BANDS_420)
+}
+
+fn bands_len() -> u32 {
+    u32::try_from(bands().len()).unwrap()
+}
+
+fn mjpeg_script() -> Script {
+    Script::mjpeg(&bands(), mjpeg_tests::size(64, 16))
+}
+
+#[test]
+fn a_motion_jpeg_camera_publishes_decoded_frames() {
+    let _one = one_at_a_time();
+    let (calls, (running, mut receivers)) = open(&mjpeg_script(), |calls| {
+        push_frame(calls, 1, bands_len(), 0);
+    });
+    let frame = receivers[0].next_frame(WAIT).unwrap();
+    assert_eq!(frame.frame().size(), mjpeg_tests::size(64, 16));
+    // The first band is red: in BGRA blue and green low, red high.
+    let first = pixels(&frame)[8 * 64 + 8];
+    assert!(
+        first[0] < 40 && first[1] < 40 && first[2] > 215,
+        "{first:?}"
+    );
+    let asked = |call: &Call| {
+        matches!(
+            call,
+            Call::SetFormat {
+                pixel_format: PIX_FMT_MJPEG,
+                ..
+            }
+        )
+    };
+    assert!(calls.log().iter().any(asked));
+    // The diagnostics are written after the publish: read them once the
+    // buffer is back.
+    wait_requeued(&calls, 1, 2);
+    let diagnostics = running.diagnostics();
+    assert_eq!(diagnostics.active.code, *b"MJPG");
+    assert_eq!(diagnostics.requested_code, *b"MJPG");
+    assert_eq!(diagnostics.last_buffer_code, Some(*b"MJPG"));
+    assert_eq!(diagnostics.last_matrix, None);
+    assert_eq!(diagnostics.out_of_bounds, 0);
+}
+
+#[test]
+fn a_motion_jpeg_frame_with_its_padding_is_published() {
+    let _one = one_at_a_time();
+    let whole = bands_len() + JPEG_PADDING;
+    assert_eq!(one_frame(&mjpeg_script(), whole, 0), (true, 0));
+}
+
+#[test]
+fn a_truncated_motion_jpeg_frame_is_skipped_counted_and_requeued() {
+    let _one = one_at_a_time();
+    // 4:2:2 at 64x16 has two MCU rows; half the bytes end in the first.
+    let jpeg = mjpeg_tests::without_tables(mjpeg_tests::BANDS_422_RESTART);
+    let script = Script::mjpeg(&jpeg, mjpeg_tests::size(64, 16));
+    let half = u32::try_from(jpeg.len() / 2).unwrap();
+    assert_eq!(one_frame(&script, half, 0), (false, 1));
+}
+
+#[test]
+fn an_error_flagged_motion_jpeg_frame_is_skipped() {
+    let _one = one_at_a_time();
+    let flagged = one_frame(&mjpeg_script(), bands_len(), BUF_FLAG_ERROR);
+    assert_eq!(flagged, (false, 1));
+}
+
+#[test]
+fn a_motion_jpeg_frame_of_another_size_is_skipped() {
+    let _one = one_at_a_time();
+    let other = mjpeg_tests::claiming(&bands(), 64, 8);
+    let script = Script::mjpeg(&other, mjpeg_tests::size(64, 16));
+    assert_eq!(one_frame(&script, bands_len(), 0), (false, 1));
+}
+
+#[test]
+fn bad_motion_jpeg_frames_in_a_row_never_end_the_stream() {
+    const BAD: u32 = 25;
+    let _one = one_at_a_time();
+    let (_calls, (running, mut receivers)) = open(&mjpeg_script(), |calls| {
+        for turn in 0..BAD {
+            push_frame(calls, turn % 2, bands_len() / 2, 0);
+        }
+        push_frame(calls, 1, bands_len(), 0);
+    });
+    let frame = receivers[0].next_frame(WAIT);
+    assert!(frame.is_ok(), "{frame:?}");
+    assert_eq!(running.diagnostics().out_of_bounds, u64::from(BAD));
+}
+
+#[test]
+fn motion_jpeg_capture_follows_cover_policy_when_the_device_returns_nothing() {
+    let _one = one_at_a_time();
+    let (_calls, (_running, mut receivers)) = open(&mjpeg_script(), |calls| {
+        calls.push(Answer::Poll(PollAnswer::Now(Ok(Ready::default()))));
+    });
+    let next = receivers[0].next_frame(Duration::from_millis(20));
+    assert_eq!(kind_of(&next), Some(CaptureErrorKind::Timeout));
+    assert!(sent_as_neutral(&next));
+}
+
+#[test]
+fn motion_jpeg_capture_sends_neutral_frame_when_the_decoder_errors() {
+    let _one = one_at_a_time();
+    // Every frame fails to decode: each is skipped, nothing is published,
+    // and the receiver's wait ends in its timeout, the neutral frame.
+    let (calls, (running, mut receivers)) = open(&mjpeg_script(), |calls| {
+        for turn in 0..3 {
+            push_frame(calls, turn % 2, bands_len() / 2, 0);
+        }
+    });
+    wait_requeued(&calls, 0, 3);
+    let next = receivers[0].next_frame(Duration::from_millis(20));
+    assert_eq!(kind_of(&next), Some(CaptureErrorKind::Timeout));
+    assert!(sent_as_neutral(&next));
+    let diagnostics = running.diagnostics();
+    assert_eq!(diagnostics.last_buffer_code, None);
+    assert_eq!(diagnostics.out_of_bounds, 3);
+}
+
+/// Allocations `zune-jpeg` 0.5.15 makes decoding the 1280x720 fixture
+/// without tables (the `AVI1` path builds the standard tables) to BGRA:
+/// 17, measured in an aarch64 Linux container, the figure ADR-0016
+/// recorded for a frame with tables. The frame path is held to it.
+const DECODE_ALLOCATIONS: usize = 17;
+
+#[test]
+fn the_motion_jpeg_frame_path_allocates_only_inside_the_decode() {
+    const FRAMES: usize = 10;
+    let _one = one_at_a_time();
+    let jpeg = mjpeg_tests::without_tables(mjpeg_tests::BANDS_720P);
+    let hd = mjpeg_tests::size(1280, 720);
+    // The decoder's own count, on the marked frame with the same options.
+    let mut scratch = vec![0; jpeg.len() + 9];
+    let marked = mjpeg::with_marker(&jpeg, &mut scratch).unwrap();
+    let mut out = vec![0; 1280 * 720 * 4];
+    let inside = allocations_in(|| {
+        let cursor = zune_jpeg::zune_core::bytestream::ZCursor::new(marked);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(cursor, mjpeg::options(hd));
+        assert!(decoder.decode_into(&mut out).is_ok());
+    });
+    assert!(inside <= DECODE_ALLOCATIONS, "the decode made {inside}");
+    let mut alone = mjpeg::Decoder::new(hd, u32::try_from(jpeg.len()).unwrap()).unwrap();
+    let wrapped = allocations_in(|| assert!(alone.decode(&jpeg).is_some()));
+    assert_eq!(wrapped, inside, "the decoder's wrapper allocated");
+    let calls = Scripted::new();
+    Script::mjpeg(&jpeg, hd).push(&calls);
+    let used = u32::try_from(jpeg.len()).unwrap();
+    for turn in 0..=FRAMES {
+        push_frame(&calls, (turn % 2) as u32, used, 0);
+    }
+    // Room for the open's calls too, which are logged after this.
+    calls.reserve_log(4 * FRAMES + 64);
+    let (read, _write) = calls.wake_pipe().unwrap();
+    let (publisher, mut receivers) = hand_off(hd, NonZeroU8::MIN, None).unwrap();
+    let device = open_device(&calls, &node(), request_of(hd)).unwrap();
+    let shared = Shared::default();
+    let mut stream = Stream {
+        publisher,
+        device,
+        wake: &read,
+        shared: &shared,
+        idle_turns: 0,
+    };
+    // The first frame starts a generation; it is not the steady state.
+    assert_eq!(stream.step(), Flow::Next);
+    drop(receivers[0].next_frame(Duration::ZERO));
+    for _ in 0..FRAMES {
+        let counted = allocations_in(|| {
+            assert_eq!(stream.step(), Flow::Next);
+        });
+        let taken = allocations_in(|| {
+            drop(receivers[0].next_frame(Duration::ZERO));
+        });
+        assert_eq!(
+            (counted, taken),
+            (inside, 0),
+            "Garim's code around the decode allocated"
+        );
+    }
+    assert_eq!(shared.skipped.load(Relaxed), 0);
+}
+
+#[test]
+fn a_header_claiming_a_huge_picture_is_skipped_without_a_large_allocation() {
+    let jpeg = mjpeg_tests::without_tables(mjpeg_tests::BANDS_720P);
+    let huge = mjpeg_tests::claiming(&jpeg, 16_000, 16_000);
+    let mut decoder = mjpeg::Decoder::new(mjpeg_tests::size(1280, 720), 64 * 1024).unwrap();
+    let mut decoded = true;
+    let largest = largest_allocation_in(|| decoded = decoder.decode(&huge).is_some());
+    assert!(!decoded);
+    // A 1280x720 BGRA picture is 3.6 MB, a 16000x16000 one 1 GB.
+    assert!(largest < 1 << 20, "{largest} bytes");
 }

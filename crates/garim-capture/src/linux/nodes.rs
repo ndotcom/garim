@@ -5,10 +5,13 @@
 //! not `capabilities`, which a UVC driver fills with the union of the
 //! camera's two nodes) has single-planar capture and streaming and no
 //! metadata capture: OBS, libwebrtc and GStreamer test the same field;
-//! FFmpeg's use of `capabilities` lists the metadata node
-//! (`a6-linux-precedents.md` L1). A node that also outputs is listed (OBS,
-//! libwebrtc); a multi-planar-only node is not (Chromium, OBS, libwebrtc,
-//! L2). Only discrete sizes and intervals are listed.
+//! FFmpeg's use of `capabilities` lists the metadata node (the kernel's
+//! `uvc_metadata.c` L36-37 puts VIDEO_CAPTURE in the metadata node's
+//! `capabilities`, `uvc_driver.c` L2072 only META_CAPTURE in its
+//! `device_caps`; OBS `v4l2-helpers.c` L388-391, libwebrtc
+//! `device_info_v4l2.cc` L69-70). A node that also outputs is listed (OBS,
+//! libwebrtc); a multi-planar-only node is not (Chromium, OBS and
+//! libwebrtc capture single-planar only). Only discrete sizes and intervals are listed.
 //!
 //! Every enumeration is bounded, so a driver that never answers `EINVAL`
 //! cannot spin the caller; the bounds limit a loop and say nothing about
@@ -135,8 +138,8 @@ fn modes_of(open: &OpenNode<'_, impl Calls>) -> Result<Vec<Mode>, Gone> {
     Ok(modes)
 }
 
-/// The capture error kind for the errno of a failed `open` (design
-/// section 4).
+/// The capture error kind for the errno of a failed `open`: refused access
+/// is `Permission`, a held device `Busy`, a missing one `NotFound`.
 fn open_error(errno: Errno) -> CaptureErrorKind {
     match errno.0 {
         libc::EACCES | libc::EPERM => CaptureErrorKind::Permission,
