@@ -40,11 +40,12 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
 use self::choose::{choose_format, permission_for_status, requested_code};
 use self::delegate::Shared;
-use self::session::{OpenGuard, SessionParts, find_device, observe, set_delegate, timeout_hook};
+use self::session::{SessionParts, find_device, observe, set_delegate, timeout_hook};
 use crate::capture::{
     ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
 };
 use crate::handoff::{FrameReceiver, hand_off};
+use crate::open_guard::OpenGuard;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 
 fn capture(kind: CaptureErrorKind) -> StageError {

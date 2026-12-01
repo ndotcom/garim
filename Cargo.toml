@@ -18,7 +18,8 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 anyhow = "1"
-# The start-up calls that switch off core dumps (ADR-0018).
+# The start-up calls that switch off core dumps (ADR-0018), and the Linux
+# capture backend's system calls (ADR-0016, second amendment).
 libc = "0.2.191"
 windows-sys = { version = "0.61.2", default-features = false }
 # An exact pin is an ADR decision (ADR-0007); Dependabot ignores it.
@@ -45,6 +46,10 @@ windows = { version = "0.62", default-features = false, features = ["Win32_Found
 # Named directly only for `#[implement]` of the source reader callback, whose
 # expansion refers to `::windows_core` (ADR-0016, third amendment).
 windows-core = { version = "0.62", default-features = false }
+# The Linux capture backend's own V4L2 calls (ADR-0016, second
+# amendment): ioctl requests on `uoctl`; `open`, `poll`, `mmap`,
+# `munmap`, `pipe2` and the clock on `libc` (the entry above).
+uoctl = "1.0.1"
 # Provisional renderer; track A4's design confirms it. Never `default_fonts`.
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
 egui = { version = "0.37", default-features = false }

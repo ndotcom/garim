@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The seam between the backend and the kernel: every system call the
+//! backend makes goes through [`Calls`], one typed method per V4L2 request,
+//! so no raw pointer crosses it. [`Real`] makes the calls with `libc` and
+//! `uoctl`; the scripted implementation (tests only, `scripted.rs`) plays
+//! answers and records every call in order, as Chromium tests its V4L2
+//! capture against `fake_v4l2_impl.cc` (`a6-linux-precedents.md` L9).
+//!
+//! `EINTR` is retried inside every call but `close`: on Linux the
+//! descriptor is released even when `close` reports `EINTR`, so a retry
+//! could close a descriptor another thread has just been given (close(2),
+//! "Dealing with error returns from close()"; Chromium's
+//! `base/files/scoped_file.cc` and the Rust standard library's
+//! `OwnedFd::drop` do not retry it either).
+
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::NonNull;
+use std::time::Duration;
+
+use garim_core::CaptureTime;
+
+use super::sys::{
+    Buffer, Capability, FmtDesc, Format, FrmIvalEnum, FrmSizeEnum, RequestBuffers, StreamParm,
+    VIDIOC_DQBUF, VIDIOC_ENUM_FMT, VIDIOC_ENUM_FRAMEINTERVALS, VIDIOC_ENUM_FRAMESIZES,
+    VIDIOC_G_PARM, VIDIOC_QBUF, VIDIOC_QUERYBUF, VIDIOC_QUERYCAP, VIDIOC_REQBUFS, VIDIOC_S_FMT,
+    VIDIOC_S_PARM, VIDIOC_STREAMOFF, VIDIOC_STREAMON, Zeroed,
+};
+
+/// An `errno` value a call failed with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Errno(pub(crate) i32);
+
+pub(crate) type CallResult<T> = Result<T, Errno>;
+
+/// A descriptor, closed only through [`Calls::close`]. Not an `OwnedFd`:
+/// the scripted implementation hands out numbers no process owns.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Fd(pub(crate) RawFd);
+
+impl AsRawFd for Fd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+/// The wake pipe's read end, polled beside the device. Closed with
+/// [`Calls::close`] on its [`WakeRead::fd`].
+#[derive(Debug)]
+pub(crate) struct WakeRead(pub(crate) Fd);
+
+impl WakeRead {
+    pub(crate) fn fd(&self) -> Fd {
+        self.0
+    }
+}
+
+/// The wake pipe's write end; [`Calls::close_wake`] consumes it.
+#[derive(Debug)]
+pub(crate) struct WakeWrite(pub(crate) Fd);
+
+/// What `poll` found; all `false` is a timeout.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) struct Ready {
+    /// The device has a frame to dequeue (`POLLIN`).
+    pub(crate) frame: bool,
+    /// The device reported `POLLERR` or `POLLHUP`.
+    pub(crate) device_error: bool,
+    /// The wake pipe is readable or its write end was closed (`POLLHUP`).
+    pub(crate) woken: bool,
+}
+
+/// A memory-mapped driver buffer, unmapped when dropped.
+pub(crate) trait Mapping: Send {
+    /// The first `len` bytes, or `None` when `len` is zero or larger than
+    /// the mapped length: the one place a driver's `bytesused` becomes a
+    /// slice.
+    fn bytes(&self, len: u32) -> Option<&[u8]>;
+}
+
+/// The system calls of the backend. Every method returns the call's
+/// `errno` on failure; `EINTR` never reaches the caller except from
+/// `close` (module comment).
+pub(crate) trait Calls: Send + Sync {
+    type Mapping: Mapping;
+
+    /// `open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC)`: non-blocking as OBS
+    /// and libwebrtc open (`a6-linux-precedents.md` L4).
+    fn open(&self, path: &Path) -> CallResult<Fd>;
+    fn close(&self, fd: Fd) -> CallResult<()>;
+    fn query_capability(&self, fd: Fd) -> CallResult<Capability>;
+    fn enum_format(&self, fd: Fd, desc: &mut FmtDesc) -> CallResult<()>;
+    fn enum_frame_sizes(&self, fd: Fd, size: &mut FrmSizeEnum) -> CallResult<()>;
+    fn enum_frame_intervals(&self, fd: Fd, interval: &mut FrmIvalEnum) -> CallResult<()>;
+    fn set_format(&self, fd: Fd, format: &mut Format) -> CallResult<()>;
+    fn get_parm(&self, fd: Fd, parm: &mut StreamParm) -> CallResult<()>;
+    fn set_parm(&self, fd: Fd, parm: &mut StreamParm) -> CallResult<()>;
+    fn request_buffers(&self, fd: Fd, request: &mut RequestBuffers) -> CallResult<()>;
+    fn query_buffer(&self, fd: Fd, buffer: &mut Buffer) -> CallResult<()>;
+    fn queue_buffer(&self, fd: Fd, buffer: &mut Buffer) -> CallResult<()>;
+    fn dequeue_buffer(&self, fd: Fd, buffer: &mut Buffer) -> CallResult<()>;
+    fn stream_on(&self, fd: Fd, buffer_type: u32) -> CallResult<()>;
+    fn stream_off(&self, fd: Fd, buffer_type: u32) -> CallResult<()>;
+    /// Maps `length` bytes of the device at `offset`, shared, read-only.
+    fn mmap(&self, fd: Fd, length: u32, offset: u32) -> CallResult<Self::Mapping>;
+    /// Waits for the device or the wake pipe, at most `timeout`.
+    fn poll(&self, device: Fd, wake: &WakeRead, timeout: Duration) -> CallResult<Ready>;
+    /// `pipe2(O_CLOEXEC | O_NONBLOCK)`.
+    fn wake_pipe(&self) -> CallResult<(WakeRead, WakeWrite)>;
+    /// Writes one byte; a full pipe already wakes, so `EAGAIN` is `Ok`.
+    fn wake(&self, end: &WakeWrite) -> CallResult<()>;
+    /// Closes the write end, which makes the read end report hang-up.
+    fn close_wake(&self, end: WakeWrite) -> CallResult<()>;
+    /// `CLOCK_BOOTTIME`, the capture clock on Linux (ADR-0017).
+    fn now(&self) -> CaptureTime;
+}
+
+/// The calls on the running kernel.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Real;
+
+fn last_errno() -> Errno {
+    Errno(
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO),
+    )
+}
+
+/// Runs `call` until it does not fail with `EINTR`.
+fn retrying<T>(mut call: impl FnMut() -> std::io::Result<T>) -> CallResult<T> {
+    loop {
+        match call() {
+            Ok(value) => return Ok(value),
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EINTR) => {}
+                code => return Err(Errno(code.unwrap_or(libc::EIO))),
+            },
+        }
+    }
+}
+
+/// A libc call's `-1` as the error of `errno`.
+fn checked(result: libc::c_int) -> std::io::Result<libc::c_int> {
+    if result == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(result)
+    }
+}
+
+macro_rules! ioctl_in_out {
+    ($($name:ident($ty:ty) = $request:ident;)*) => {$(
+        fn $name(&self, fd: Fd, arg: &mut $ty) -> CallResult<()> {
+            // SAFETY: `fd` is a V4L2 node opened by `open` (only `/dev/video*`
+            // paths reach it), `arg` is a live, exclusive `#[repr(C)]` value
+            // whose layout `sys.rs` asserts against the kernel header, and the
+            // request encodes that type's size.
+            retrying(|| unsafe { $request.ioctl(&fd, std::ptr::from_mut(arg)) }).map(|_| ())
+        }
+    )*};
+}
+
+impl Calls for Real {
+    type Mapping = RealMapping;
+
+    fn open(&self, path: &Path) -> CallResult<Fd> {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno(libc::ENOENT))?;
+        let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: `path` is a NUL-terminated string that lives across the call.
+        retrying(|| checked(unsafe { libc::open(path.as_ptr(), flags) })).map(Fd)
+    }
+
+    fn close(&self, fd: Fd) -> CallResult<()> {
+        // SAFETY: the caller gives up `fd` here and never uses it again; not
+        // retried on `EINTR` (module comment).
+        checked(unsafe { libc::close(fd.0) })
+            .map(|_| ())
+            .map_err(|error| Errno(error.raw_os_error().unwrap_or(libc::EIO)))
+    }
+
+    fn query_capability(&self, fd: Fd) -> CallResult<Capability> {
+        let mut capability = Capability::zeroed();
+        let arg = std::ptr::from_mut(&mut capability);
+        // SAFETY: as `ioctl_in_out`: a V4L2 node and a live `v4l2_capability`.
+        retrying(|| unsafe { VIDIOC_QUERYCAP.ioctl(&fd, arg) })?;
+        Ok(capability)
+    }
+
+    ioctl_in_out! {
+        enum_format(FmtDesc) = VIDIOC_ENUM_FMT;
+        enum_frame_sizes(FrmSizeEnum) = VIDIOC_ENUM_FRAMESIZES;
+        enum_frame_intervals(FrmIvalEnum) = VIDIOC_ENUM_FRAMEINTERVALS;
+        set_format(Format) = VIDIOC_S_FMT;
+        get_parm(StreamParm) = VIDIOC_G_PARM;
+        set_parm(StreamParm) = VIDIOC_S_PARM;
+        request_buffers(RequestBuffers) = VIDIOC_REQBUFS;
+        query_buffer(Buffer) = VIDIOC_QUERYBUF;
+        queue_buffer(Buffer) = VIDIOC_QBUF;
+        dequeue_buffer(Buffer) = VIDIOC_DQBUF;
+    }
+
+    fn stream_on(&self, fd: Fd, buffer_type: u32) -> CallResult<()> {
+        let arg = std::ptr::from_ref(&buffer_type).cast::<i32>();
+        // SAFETY: a V4L2 node; the kernel reads one `int` through `arg`, which
+        // points at a live `u32` of the same size.
+        retrying(|| unsafe { VIDIOC_STREAMON.ioctl(&fd, arg) }).map(|_| ())
+    }
+
+    fn stream_off(&self, fd: Fd, buffer_type: u32) -> CallResult<()> {
+        let arg = std::ptr::from_ref(&buffer_type).cast::<i32>();
+        // SAFETY: as `stream_on`.
+        retrying(|| unsafe { VIDIOC_STREAMOFF.ioctl(&fd, arg) }).map(|_| ())
+    }
+
+    fn mmap(&self, fd: Fd, length: u32, offset: u32) -> CallResult<RealMapping> {
+        let len = usize::try_from(length).map_err(|_| Errno(libc::EINVAL))?;
+        if len == 0 {
+            return Err(Errno(libc::EINVAL));
+        }
+        let offset = libc::off_t::from(offset);
+        let call = || {
+            // SAFETY: a fresh shared read-only mapping chosen by the kernel
+            // (null hint); `fd` is a V4L2 node and `offset` the driver's
+            // `m.offset` for a buffer; nothing is mapped over existing memory.
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd.0,
+                    offset,
+                )
+            };
+            if address == libc::MAP_FAILED {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(address)
+            }
+        };
+        let address = retrying(call)?;
+        let address = NonNull::new(address.cast::<u8>()).ok_or(Errno(libc::EINVAL))?;
+        Ok(RealMapping { address, len })
+    }
+
+    fn poll(&self, device: Fd, wake: &WakeRead, timeout: Duration) -> CallResult<Ready> {
+        let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+        let mut fds = [
+            libc::pollfd {
+                fd: device.0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake.0.0,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // ponytail: an `EINTR` restarts the full timeout; the loop treats a
+        // timeout as "wait again", so a longer wait changes nothing.
+        // SAFETY: `fds` is a live array of two `pollfd`, and its length is
+        // passed with it.
+        retrying(|| checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, millis) }))?;
+        let [device, wake] = fds;
+        Ok(Ready {
+            frame: device.revents & libc::POLLIN != 0,
+            device_error: device.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0,
+            woken: wake.revents != 0,
+        })
+    }
+
+    fn wake_pipe(&self) -> CallResult<(WakeRead, WakeWrite)> {
+        let mut ends: [libc::c_int; 2] = [-1; 2];
+        let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+        // SAFETY: `ends` is a live array of two `int`, which `pipe2` fills.
+        retrying(|| checked(unsafe { libc::pipe2(ends.as_mut_ptr(), flags) }))?;
+        Ok((WakeRead(Fd(ends[0])), WakeWrite(Fd(ends[1]))))
+    }
+
+    fn wake(&self, end: &WakeWrite) -> CallResult<()> {
+        let byte = 1u8;
+        let written = retrying(|| {
+            // SAFETY: writes one byte from a live local to the pipe's write end.
+            let result = unsafe { libc::write(end.0.0, std::ptr::from_ref(&byte).cast(), 1) };
+            if result == -1 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+        match written {
+            Err(Errno(libc::EAGAIN)) => Ok(()),
+            other => other,
+        }
+    }
+
+    fn close_wake(&self, end: WakeWrite) -> CallResult<()> {
+        self.close(end.0)
+    }
+
+    fn now(&self) -> CaptureTime {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a live, writable `timespec`. `CLOCK_BOOTTIME`
+        // exists since Linux 2.6.39; on a failure `time` stays zero.
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
+        let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
+        let nanos = u32::try_from(time.tv_nsec).unwrap_or(0);
+        CaptureTime::from_duration(Duration::new(seconds, nanos))
+    }
+}
+
+/// A buffer mapped by [`Real::mmap`]; `munmap` on drop.
+#[derive(Debug)]
+pub(crate) struct RealMapping {
+    address: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain shared memory owned by this value alone; no
+// thread-bound state is attached to it.
+unsafe impl Send for RealMapping {}
+
+impl Mapping for RealMapping {
+    fn bytes(&self, len: u32) -> Option<&[u8]> {
+        let len = usize::try_from(len).ok()?;
+        if len == 0 || len > self.len {
+            return None;
+        }
+        // SAFETY: `address` starts a live mapping of `self.len` readable bytes
+        // that lasts as long as `self`, and `len <= self.len`.
+        Some(unsafe { std::slice::from_raw_parts(self.address.as_ptr(), len) })
+    }
+}
+
+impl Drop for RealMapping {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the range `mmap` returned, once; no slice
+        // from `bytes` outlives `self`.
+        let result = unsafe { libc::munmap(self.address.as_ptr().cast(), self.len) };
+        if result == -1 {
+            tracing::warn!(errno = last_errno().0, "munmap of a capture buffer failed");
+        }
+    }
+}

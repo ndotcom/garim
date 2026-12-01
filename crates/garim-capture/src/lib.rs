@@ -30,6 +30,13 @@ mod convert;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod handoff;
+#[cfg(target_os = "linux")]
+#[expect(
+    dead_code,
+    reason = "listing only, not yet `SystemCapture`, until steps (b) and (c) of A6 on Linux add streaming"
+)]
+#[expect(unsafe_code, reason = "the V4L2 system calls, ADR-0013, ADR-0016")]
+mod linux;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
@@ -38,6 +45,14 @@ mod handoff;
 mod macos;
 #[cfg(not(target_os = "macos"))]
 mod no_backend;
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        dead_code,
+        reason = "only the macOS backend opens a camera until step (b) of the Linux backend"
+    )
+)]
+mod open_guard;
 #[cfg(windows)]
 #[cfg_attr(
     not(test),

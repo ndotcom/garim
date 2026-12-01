@@ -6,7 +6,7 @@
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
 use block2::RcBlock;
@@ -26,28 +26,7 @@ use objc2_foundation::{
 use super::choose::{is_garim_camera, kind_for_code};
 use super::delegate::{SampleDelegate, Shared, capture_now, guarded};
 use crate::handoff::TimeoutHook;
-
-/// Set while a camera of this process is open (one camera per process).
-static OPEN: AtomicBool = AtomicBool::new(false);
-
-/// Holds the process's one open camera; dropping it lets the next open in.
-pub(crate) struct OpenGuard(());
-
-impl OpenGuard {
-    /// Fails with `capture(Busy)` while another camera of this process is
-    /// open: switching devices is drop, then open.
-    pub(crate) fn acquire() -> Result<OpenGuard, StageError> {
-        OPEN.compare_exchange(false, true, SeqCst, SeqCst)
-            .map(|_| OpenGuard(()))
-            .map_err(|_| StageError::capture(CaptureErrorKind::Busy))
-    }
-}
-
-impl Drop for OpenGuard {
-    fn drop(&mut self) {
-        OPEN.store(false, SeqCst);
-    }
-}
+use crate::open_guard::OpenGuard;
 
 /// An observer registration, removed in [`SessionParts::tear_down`].
 pub(crate) type Observer = Retained<ProtocolObject<dyn NSObjectProtocol>>;
