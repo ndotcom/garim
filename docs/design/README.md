@@ -70,8 +70,9 @@ map format. Convert when generating code. Token names follow SEED's
 
 ## Open items
 
-- Pretendard covers Hangul and Latin; other scripts fall back to the
-  system font until per-script fonts are chosen.
+- Pretendard covers Hangul and Latin. A glyph it lacks is drawn as a
+  box until per-script fonts are chosen: eframe's `system_fonts`
+  feature is off (ADR-0007), so there is no fall-back to a system font.
 - **SEED icons are not in the repository yet.** When they are copied in,
   keep the Apache-2.0 licence text and list them in `THIRD_PARTY.md`.
 - **The first-run illustration is not in the repository.** The figure in

@@ -1458,3 +1458,9 @@ Added to later tasks by the work so far:
   is shown, for the preview, and stops when the window is closed,
   hidden or minimised (`CLAUDE.md`, `ui-spec.md` sections 1 and 4).
   The preview is shown as it is sent, not mirrored.
+- **Decisions of 2026-12-02, the window.** Until the tray exists,
+  closing the window quits Garim on every system (`ui-spec.md` 4.3).
+  The 배경 control is added with the background effect in phase 4; the
+  window shows two controls until then (`ui-spec.md` section 4).
+  Development runs in lanes, one session each, with a coordinator
+  (`orchestration.md`, `docs/lanes.md`).

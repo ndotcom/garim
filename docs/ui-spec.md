@@ -80,6 +80,9 @@ resizable in height only. From top to bottom:
   - 마스크 색: six round swatches, with the selected colour's name
     at the right end of the label row
   - 배경: 그대로 / 흐림 / 이미지
+  The 배경 row is added with the background effect (roadmap phase 4);
+  until then the window shows the first two, and its layout leaves room
+  for the third (maintainer, 2026-12-02).
 - Settings opens in the same window (back arrow returns).
 - Launching Garim while it runs opens this window.
 
@@ -187,6 +190,14 @@ and dragging it moves the window. The window has the same rounded corners
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
 | Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
+
+Until the tray exists (track A4's tray task), closing the window quits
+Garim on every system, so the camera is certainly off and a new launch
+opens the window; the table above takes effect with the tray, and the
+Linux case without a tray host is decided with it (maintainer,
+2026-12-02). A hidden window cannot be brought back without a tray:
+winit 0.30 reports no Dock-reopen event on macOS and cannot hide a
+window on Wayland.
 
 - macOS: the system draws its three buttons inside the top bar (transparent
   title bar, full-size content); Garim does not draw its own.
