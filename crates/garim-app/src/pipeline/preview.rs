@@ -31,7 +31,7 @@ use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
-use garim_core::{FrameSize, OutputFrame, PixelFormat};
+use garim_core::{FrameSize, OutputFrame, PixelFormat, PolicyOutput};
 
 /// Whether [`super::Pipeline::start`] makes a preview hand-off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,12 +43,19 @@ pub enum Preview {
     On,
 }
 
-/// A copy of one output frame: BGRA, opaque, rows without stride padding.
+/// A copy of one output frame: BGRA, opaque, rows without stride padding,
+/// with the policy that frame was composed under.
 /// Only [`PreviewTap::offer`] writes one, from an [`OutputFrame`]; there is
 /// no public constructor and no mutable access to the bytes.
+///
+/// The policy says what the picture shows: it is copied in the same step as
+/// the rows, so a picture always carries its own frame's policy. A window
+/// labels a picture with it and with nothing else (not the loop's status,
+/// which may already describe a later frame).
 pub struct PreviewImage {
     size: FrameSize,
     bytes: Vec<u8>,
+    policy: PolicyOutput,
     /// [`Shared::generation`] when the copy began.
     generation: u64,
 }
@@ -67,8 +74,15 @@ impl PreviewImage {
         Some(PreviewImage {
             size,
             bytes,
+            policy: PolicyOutput::Neutral,
             generation: 0,
         })
+    }
+
+    /// The policy of the frame this picture was copied from; `Neutral` for
+    /// a frame that fell back.
+    pub fn policy(&self) -> PolicyOutput {
+        self.policy
     }
 
     /// Dimensions, the loop's frame size.
@@ -110,6 +124,7 @@ impl std::fmt::Debug for PreviewImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewImage")
             .field("size", &self.size)
+            .field("policy", &self.policy)
             .finish_non_exhaustive()
     }
 }
@@ -181,6 +196,7 @@ impl PreviewTap {
         if !self.shared.wanted.load(Ordering::SeqCst) || !self.own.copy_from(frame) {
             return;
         }
+        self.own.policy = frame.policy();
         self.own.generation = generation;
         let mut slot = match self.shared.slot.try_lock() {
             Ok(slot) => slot,
@@ -207,10 +223,10 @@ impl PreviewReader {
     /// it is shown and the loop is live, `false` otherwise. `false` also
     /// forgets a picture not yet taken, and one being copied meanwhile.
     pub fn want(&self, wanted: bool) {
-        let shared = &self.shared;
-        shared.wanted.store(wanted, Ordering::SeqCst);
-        if !wanted {
-            shared.generation.fetch_add(1, Ordering::SeqCst);
+        if wanted {
+            self.shared.wanted.store(true, Ordering::SeqCst);
+        } else {
+            stop_copies(&self.shared);
         }
     }
 
@@ -230,6 +246,45 @@ impl PreviewReader {
         let current = self.shared.generation.load(Ordering::SeqCst);
         (self.own.generation == current).then_some(&self.own)
     }
+}
+
+impl PreviewReader {
+    /// A handle that can end the copies from another thread while this
+    /// reader is held elsewhere.
+    pub fn stopper(&self) -> PreviewStop {
+        PreviewStop {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+/// Ends a reader's copies without holding the reader: whoever owns the loop
+/// stops the preview while the window holds the reader on another thread.
+/// It cannot take a picture and cannot ask for copies again; only the
+/// reader's own [`PreviewReader::want`] can.
+#[derive(Clone)]
+pub struct PreviewStop {
+    shared: Arc<Shared>,
+}
+
+impl PreviewStop {
+    /// Does what `PreviewReader::want(false)` does: no frame is copied
+    /// until the reader wants pictures again, and a picture copied before
+    /// (or being copied meanwhile) is never returned. Never blocks.
+    pub fn stop(&self) {
+        stop_copies(&self.shared);
+    }
+}
+
+impl std::fmt::Debug for PreviewStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewStop").finish_non_exhaustive()
+    }
+}
+
+fn stop_copies(shared: &Shared) {
+    shared.wanted.store(false, Ordering::SeqCst);
+    shared.generation.fetch_add(1, Ordering::SeqCst);
 }
 
 impl Drop for PreviewReader {

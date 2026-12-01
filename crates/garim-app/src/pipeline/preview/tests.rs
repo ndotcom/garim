@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use garim_core::test_support::{fake_plan, fixed_generation};
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverRegion, FrameBuffer, FrameMut, FrameSize, OutputFrame,
-    OutputLoan, PixelFormat, PixelRect, PolicyConfig, PolicyOutput, StageError, compose,
+    CaptureTime, Cover, CoverInput, CoverRegion, FaceLostSetting, FrameBuffer, FrameMut, FrameSize,
+    OutputFrame, OutputLoan, PixelFormat, PixelRect, PolicyConfig, PolicyOutput, StageError,
+    compose,
 };
 
 use super::{PreviewImage, PreviewReader, PreviewTap, Shared, lock, pair};
@@ -67,6 +68,16 @@ fn with_frame(value: u8, body: impl FnOnce(&OutputFrame<'_>)) {
 /// Calls `body` with a covered output frame of `size` drawn by `cover`, in
 /// a buffer whose stride is eight bytes wider than its rows.
 fn with_cover(size: FrameSize, cover: &mut dyn Cover, body: impl FnOnce(&OutputFrame<'_>)) {
+    with_policy(size, PolicyOutput::Covered, cover, body);
+}
+
+/// Calls `body` with an output frame composed under a plan of `policy`.
+fn with_policy(
+    size: FrameSize,
+    policy: PolicyOutput,
+    cover: &mut dyn Cover,
+    body: impl FnOnce(&OutputFrame<'_>),
+) {
     let input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let frame = input.frame(
         fixed_generation(1),
@@ -80,7 +91,7 @@ fn with_cover(size: FrameSize, cover: &mut dyn Cover, body: impl FnOnce(&OutputF
         height: size.height(),
     };
     let region = CoverRegion::new(whole, None, None).unwrap();
-    let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+    let plan = fake_plan(frame.stamp(), policy, &[region]);
     let stride = size.width() as usize * 4 + 8;
     let mut out = FrameBuffer::with_strides(PixelFormat::Bgra8, size, stride).unwrap();
     let config = PolicyConfig::default();
@@ -91,7 +102,7 @@ fn with_cover(size: FrameSize, cover: &mut dyn Cover, body: impl FnOnce(&OutputF
         cover,
         OutputLoan::new(out.frame_mut()),
     );
-    assert_eq!(output.policy(), PolicyOutput::Covered);
+    assert_eq!(output.policy(), policy);
     body(&output);
 }
 
@@ -197,6 +208,62 @@ fn a_frame_copied_before_want_false_is_never_taken() {
     assert_eq!(taken(&mut reader), None);
     offer(&mut tap, 2);
     assert_eq!(taken(&mut reader), Some(2));
+}
+
+#[test]
+fn a_picture_carries_the_policy_of_its_frame() {
+    let (mut tap, mut reader) = wanted_pair();
+    let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+    // Each frame's own policy, with the three buffers cycling, so a picture
+    // that kept a recycled buffer's old policy would show here.
+    for policy in [
+        as_is,
+        PolicyOutput::Covered,
+        PolicyOutput::Neutral,
+        as_is,
+        PolicyOutput::Neutral,
+        PolicyOutput::Covered,
+    ] {
+        with_policy(size(), policy, &mut Fill(1), |frame| tap.offer(frame));
+        assert_eq!(reader.take().map(PreviewImage::policy), Some(policy));
+    }
+}
+
+#[test]
+fn a_blank_picture_says_neutral() {
+    assert_eq!(
+        PreviewImage::blank(size()).unwrap().policy(),
+        PolicyOutput::Neutral
+    );
+}
+
+#[test]
+fn the_stopper_ends_copies_while_the_reader_is_held() {
+    let (mut tap, mut reader) = wanted_pair();
+    let stopper = reader.stopper();
+    std::thread::spawn(move || stopper.stop()).join().unwrap();
+    offer(&mut tap, 1);
+    let slot = lock(&tap.shared.slot);
+    assert!(slot.ready.is_none(), "a picture was copied after the stop");
+    drop(slot);
+    assert_eq!(taken(&mut reader), None);
+}
+
+#[test]
+fn a_picture_from_before_the_stopper_is_never_taken() {
+    let (mut tap, mut reader) = wanted_pair();
+    offer(&mut tap, 1);
+    reader.stopper().stop();
+    reader.want(true);
+    assert_eq!(taken(&mut reader), None);
+    offer(&mut tap, 2);
+    assert_eq!(taken(&mut reader), Some(2));
+}
+
+#[test]
+fn a_stopper_prints_nothing_of_the_picture() {
+    let (_tap, reader) = wanted_pair();
+    assert_eq!(format!("{:?}", reader.stopper()), "PreviewStop { .. }");
 }
 
 /// Where the whole pictures in the slot, the tap and the reader live,
