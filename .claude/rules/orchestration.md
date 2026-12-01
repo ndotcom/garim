@@ -60,6 +60,46 @@ The built-in Explore and Plan agents ignore that variable; pass
 - Report the commands they ran with the real output, what they could not
   run and why, and anything they noticed outside their scope.
 
+## Lanes: several sessions (maintainer, 2026-12-02)
+
+Development may run as several Claude Code sessions at once: one
+**coordinator** and one **lane session** per lane. `docs/lanes.md` names
+the lanes, the paths each owns and the session that holds each.
+
+- A lane session is the orchestrator of its lane: everything this file
+  and `workflow.md` say of the orchestrator holds for it inside its
+  lane (it plans, designs, runs the three red teams and the reviewers,
+  starts workers on Opus, writes no product code itself, runs `/check`,
+  opens its pull requests and merges them when `ci-ok` and the reviews
+  have passed).
+- A lane session changes only the paths its lane owns. A change it
+  needs elsewhere (another lane's path or a shared file) is asked of
+  the coordinator in a message that says what and why; it does not
+  make the change itself. The shared files are: the root `Cargo.toml`
+  and `Cargo.lock`, `deny.toml`, `about.toml`, `clippy.toml`,
+  `.github/`, `scripts/`, `CLAUDE.md`, `.claude/`, `docs/` (ADRs, the
+  roadmap, the UI specification), `garim-core`, `garim-vision`,
+  `garim-render`, `garim-vcam`'s traits, and in `garim-capture` every
+  file outside the lane's own backend directory. A dependency line a
+  lane's accepted design needs in the root `Cargo.toml` is the one
+  shared change a lane makes in its own pull request; it tells the
+  coordinator, who orders the merges.
+- The coordinator owns the shared files, the roadmap and the ADRs,
+  decides the order of merges where two lanes meet, keeps the lanes'
+  work from colliding, and is the one voice to the maintainer: a lane
+  session sends its questions for the maintainer, and what it found
+  that the maintainer should know, to the coordinator, with its
+  recommendation and the precedents. A lane session answers the
+  maintainer directly only when the maintainer writes to it.
+- Each test guest belongs to one lane (`docs/lanes.md`); another
+  session does not use it.
+- A lane session reports to the coordinator when a pull request
+  merges (one paragraph for the roadmap), when it is blocked, and when
+  its lane's queue is empty. It does not go idle with work left in its
+  lane that needs nobody else.
+- The rule on precedent, the six stages, the invariants and every
+  other rule apply in each session exactly as written.
+
 ## Test guests
 
 - Inside the test guests (the Linux and Windows virtual machines of
