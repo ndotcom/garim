@@ -624,9 +624,12 @@ under_each_setting_and_margin! {
     a_hand_over_the_face_is_held_then_follows_the_setting => hand_over_face;
     a_flickering_false_detection_is_covered_and_never_uncovers_the_real_face => flickering_false_detection;
     a_crowd_above_max_faces_sends_neutral_until_one_grace_after_it_shrinks => crowd_above_the_limit;
+    a_crowd_refused_by_the_tracker_sends_neutral_until_one_grace_after_it_shrinks => crowd_as_track_error;
     a_device_change_starts_neutral_and_forgets_old_faces => device_change;
     inference_errors_and_timeouts_send_neutral_and_keep_the_held_face => inference_errors;
     time_stalls_and_steps_back_never_uncover_a_face => time_stalls;
+    a_track_error_stamped_earlier_opens_no_window => track_error_stepping_back;
+    a_track_error_on_a_new_generation_does_not_start_the_start_up_window => track_error_on_a_new_generation;
     a_neighbour_detected_over_a_remembered_region_ends_it => neighbour_past_the_grace;
     a_neighbour_detected_over_a_held_region_within_the_grace_does_not_end_it => neighbour_within_the_grace;
     a_face_in_profile_is_held_then_follows_the_setting_then_is_covered_again => profile;
@@ -704,6 +707,13 @@ fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) {
     assert_eq!(last, Some(PolicyOutput::Covered));
 }
 
+fn crowd_as_track_error(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::crowd_as_track_error, s, m);
+    assert!(outcome.reaches(PolicyOutput::Neutral));
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
+}
+
 fn device_change(s: FaceLostSetting, m: CoverMargin) {
     let outcome = passes(&scenarios::device_change, s, m);
     assert!(outcome.reaches(PolicyOutput::Neutral));
@@ -722,6 +732,24 @@ fn time_stalls(s: FaceLostSetting, m: CoverMargin) {
     let outcome = passes(&scenarios::time_stalls, s, m);
     assert!(outcome.reaches(PolicyOutput::Neutral));
     assert_eq!(face_not_found(&outcome), [PolicyOutput::FaceNotFound(s)]);
+}
+
+fn track_error_stepping_back(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::track_error_stepping_back, s, m);
+    // Frame 20 follows the earlier-stamped error and is covered: no window.
+    let at_20 = sequences::CLOCK_START_MS + ms(20);
+    assert!(outcome.outputs.contains(&(at_20, PolicyOutput::Covered)));
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
+}
+
+fn track_error_on_a_new_generation(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::track_error_on_a_new_generation, s, m);
+    // The first frame with tracks, the face missed, is in start-up.
+    let at_47 = sequences::CLOCK_START_MS + ms(47);
+    assert!(outcome.outputs.contains(&(at_47, PolicyOutput::Neutral)));
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
 }
 
 fn neighbour_past_the_grace(s: FaceLostSetting, m: CoverMargin) {
@@ -933,6 +961,26 @@ fn the_suite_rejects_a_policy_that_forgets_faces_on_an_inference_error() {
     let sequence = scenarios::inference_errors(DEFAULT.0, DEFAULT.1);
     let why = rejection(&sequence, &mut wrong::ForgetsFacesOnAnError::default());
     assert!(why.contains("held: true"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_opens_no_window_on_a_track_error() {
+    let sequence = scenarios::crowd_as_track_error(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::OpensNoWindowOnATrackError::default());
+    assert!(
+        why.contains("one grace period after a frame with too many tracks or a tracker error requires Neutral"),
+        "{why}"
+    );
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_starts_start_up_at_a_track_error() {
+    let sequence = scenarios::track_error_on_a_new_generation(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::StartsStartUpOnATrackError::default());
+    assert!(
+        why.contains("start-up with no face detected or held requires Neutral"),
+        "{why}"
+    );
 }
 
 #[test]

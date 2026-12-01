@@ -116,9 +116,12 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut TimebaseInfo) -> i32;
 }
 
-/// Now, on the sleep-counting clock that every frame's capture time uses
-/// (ADR-0017): `mach_continuous_time` in nanoseconds.
-pub(crate) fn capture_now() -> CaptureTime {
+/// Now, on the clock every frame's capture time is read from (ADR-0017):
+/// `mach_continuous_time` in nanoseconds, which counts sleep. The same
+/// reading the backend stamps frames with, so "now minus a frame's capture
+/// time" is that frame's age. Never fails (a failed timebase leaves the
+/// ticks unscaled), never allocates, callable from any thread.
+pub fn capture_now() -> CaptureTime {
     let ticks = u128::from(mach_continuous_time());
     let mut info = TimebaseInfo { numer: 1, denom: 1 };
     // SAFETY: `info` is a valid, writable local of the layout the function

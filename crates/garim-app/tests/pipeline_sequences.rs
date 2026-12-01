@@ -428,10 +428,92 @@ fn flickering_false_detection_through_the_loop() {
     });
 }
 
-// `crowd_above_the_limit` is left out: after a frame with more faces than
-// the limit the loop goes straight back to `Covered`, where the policy's
-// rule asks for one grace period of neutral frames
-// (https://github.com/ndotcom/garim/issues/112).
+/// The real tracker refuses the 33 detections with its error, and the
+/// policy keeps the frames neutral for one grace period after the last
+/// refused frame (ADR-0004; issue #112).
+#[test]
+fn crowd_above_the_limit_through_the_loop() {
+    under_each_setting_and_margin(|s, m| {
+        let outcome = passes(&scenarios::crowd_above_the_limit, s, m);
+        assert!(outcome.reaches(PolicyOutput::Neutral), "{s:?}, {m:?}");
+        let last = outcome.outputs.last().map(|(_, state)| *state);
+        assert_eq!(last, Some(PolicyOutput::Covered), "{s:?}, {m:?}");
+    });
+}
+
+/// The policy-level scenario of the crowd as a tracker error. Here the
+/// scenario detector itself returns the `Track` error, so the real tracker
+/// is skipped on those frames; its own refusal is
+/// `a_crowd_of_held_and_new_tracks_opens_the_window` and
+/// `crowd_above_the_limit_through_the_loop`.
+#[test]
+fn crowd_as_track_error_through_the_loop() {
+    under_each_setting_and_margin(|s, m| {
+        let outcome = passes(&scenarios::crowd_as_track_error, s, m);
+        assert!(outcome.reaches(PolicyOutput::Neutral), "{s:?}, {m:?}");
+        let last = outcome.outputs.last().map(|(_, state)| *state);
+        assert_eq!(last, Some(PolicyOutput::Covered), "{s:?}, {m:?}");
+    });
+}
+
+/// A 16x16 box in cell `i` of a 15-column grid 16 px apart.
+fn grid_box(i: usize) -> PixelRect {
+    PixelRect {
+        x: 16 * (i % 15) as i32,
+        y: 16 * (i / 15) as i32,
+        width: 16,
+        height: 16,
+    }
+}
+
+/// 20 faces detected; then, while those are held by the tracker, 13 new
+/// ones elsewhere: 33 tracks, so the real tracker fails with 32 or fewer
+/// detections (`garim-vision` `track.rs`, `advance`). The frames after it
+/// are neutral for one grace period, then the face left is covered
+/// (ADR-0004; issue #112). The sequence is driven by
+/// hand: the ledger judges by the tracks a scenario declares, and these
+/// arise only inside the real tracker.
+#[test]
+fn a_crowd_of_held_and_new_tracks_opens_the_window() {
+    const START: u64 = sequences::CLOCK_START_MS;
+    let held: Vec<PixelRect> = (0..20).map(grid_box).collect();
+    let new: Vec<PixelRect> = (20..33).map(grid_box).collect();
+    let mut answers: Answers = vec![Ok(held); 5];
+    answers.push(Ok(new));
+    let refused = START + 5 * sequences::FRAME_MS;
+    answers.extend((0..25).map(|_| Ok(vec![grid_box(40)])));
+    let answers = Arc::new(answers);
+    let steps = answers.len();
+    let mut harness = Setup {
+        size: loop_size(),
+        capture_size: loop_size(),
+        settings: settings(FaceLostSetting::StrongBlur, CoverMargin::Generous),
+        limits: PACED,
+        ..Setup::default()
+    }
+    .start_with(
+        move || {
+            Ok(ScenarioDetector {
+                answers: Arc::clone(&answers),
+                out: Vec::new(),
+            })
+        },
+        |_| Ok(RegionsOnlyCover::new()),
+    );
+    assert!(is_neutral(&harness.next()), "start-up is neutral");
+    let mut camera = Camera::new(loop_size());
+    for n in 0..steps {
+        let millis = START + n as u64 * sequences::FRAME_MS;
+        camera.deliver(&mut harness, u32::try_from(n).unwrap(), millis);
+        let policy = harness.next().policy;
+        let expected = match millis {
+            _ if millis < refused => PolicyOutput::Covered,
+            _ if millis <= refused + sequences::GRACE_MS => PolicyOutput::Neutral,
+            _ => PolicyOutput::Covered,
+        };
+        assert_eq!(policy, expected, "step {n} at {millis} ms");
+    }
+}
 
 #[test]
 fn device_change_through_the_loop() {

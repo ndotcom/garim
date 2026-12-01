@@ -60,8 +60,10 @@ than its limit, or more held and new tracks together than the limit),
 neutral frames continue for one grace period, as after a frame refused
 for too many tracks: with its tracks gone, a face seen just before can no
 longer be held and covered. A tracker error with a capture time earlier
-than the last one, or on a new capture generation, is first handled as
-such a frame is. Other pipeline errors keep the rule of the table
+than the last one makes only its own frame neutral and opens no such
+period; one on a new capture generation starts that generation first
+and then opens it, and the generation's start-up time still counts from
+its first processed frame. Other pipeline errors keep the rule of the table
 (maintainer, 2026-12-02; issue #112).
 
 "Strong blur" blurs the whole frame strongly, so no part of the picture is

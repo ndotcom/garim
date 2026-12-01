@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `CoverPolicy::update` and `reset` allocate nothing once the policy and a
 //! plan of `CoverPolicy::MAX_REGIONS` capacity exist, from the first frame
-//! on, over a script that takes every branch of `update`'s rows: E1, T1, G1
-//! with no run and with a run, C1 for too many tracks and for a repeated id,
+//! on, over a script that takes every branch of `update`'s rows: E1, a
+//! tracker error's window, T1, G1 with no run and with a run (once from a
+//! tracker error), C1 for too many tracks and for a repeated id,
 //! C2, a fitting frame inside the neutral window, each output of `decide`
 //! (`FaceNotFound` under each face-lost setting), `fill` with detected,
 //! held and remembered regions and its empty-plan fallback, and `reset` of
@@ -142,6 +143,11 @@ const DETECT_ERROR: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
+const TRACK_ERROR: StageError = StageError {
+    stage: Stage::Track,
+    recovery: Recovery::Retry,
+};
+
 /// One scripted frame and what the policy must give for it: the output and
 /// the number of regions in the plan. Several rows give `Neutral` with no
 /// region, so these alone do not show which row a step took; the comment on
@@ -239,8 +245,11 @@ fn policy_update_and_reset_allocate_nothing_after_construction() {
         step(stamp(1, 966), Ok(&repeated), (Neutral, 0)),
         // An inference error (E1).
         step(stamp(1, 1000), Err(DETECT_ERROR), (Neutral, 0)),
-        // Earlier than the last accepted time, 966, in the same generation
-        // (T1); the error frame moved no time.
+        // A tracker error at the same time: it passes T1 and opens the
+        // window.
+        step(stamp(1, 1000), Err(TRACK_ERROR), (Neutral, 0)),
+        // Earlier than the last accepted time, 1000, in the same generation
+        // (T1).
         step(stamp(1, 10), Ok(&one), (Neutral, 0)),
         // Generation 2 (G1 from a run) forgets every record and ends the
         // window; its first frame, with nothing detected, is in start-up.
@@ -251,12 +260,16 @@ fn policy_update_and_reset_allocate_nothing_after_construction() {
         // gives `Covered`, the region is clipped away, and `fill` turns the
         // empty plan to `Neutral` (R10).
         step(stamp(3, 3000), Ok(&outside), (Neutral, 0)),
+        // Generation 4 opens with a tracker error (G1 from a run, the window
+        // opened), and its first frame with tracks lies in that window.
+        step(stamp(4, 4000), Err(TRACK_ERROR), (Neutral, 0)),
+        step(stamp(4, 4033), Ok(&one), (Neutral, 0)),
     ];
     let config = PolicyConfig::default();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let mut never_begun = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
-    let mut results = [(Neutral, 0); 18];
+    let mut results = [(Neutral, 0); 21];
 
     let counted = allocations_in(|| {
         for (step, result) in steps.iter().zip(results.iter_mut()) {
@@ -278,7 +291,7 @@ fn policy_update_and_reset_allocate_nothing_after_construction() {
     let expected: Vec<_> = steps.iter().map(|step| step.expect).collect();
     assert_eq!(results.as_slice(), expected.as_slice());
     assert_eq!(plan.policy(), Neutral, "after reset");
-    assert_eq!(plan.stamp(), Some(stamp(3, 3000)), "after reset");
+    assert_eq!(plan.stamp(), Some(stamp(4, 4033)), "after reset");
     assert_eq!(never_begun.stamp(), None, "after reset");
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }

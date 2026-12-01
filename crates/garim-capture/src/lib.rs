@@ -58,25 +58,27 @@ pub use capture::{
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
-// Each system exports the same names: `SystemCapture`, `camera_diagnostics`
-// and `serve_main_thread_until`, so no caller needs `cfg(target_os)`.
+// Each system exports the same names: `SystemCapture`, `camera_diagnostics`,
+// `serve_main_thread_until` and `capture_now` (the one clock reading its
+// backend stamps frames with, ADR-0017), so no caller needs `cfg(target_os)`.
 #[cfg(target_os = "linux")]
 pub use linux::{
-    V4l2, V4l2 as SystemCapture, V4l2Camera, camera_diagnostics, serve_main_thread_until,
+    V4l2, V4l2 as SystemCapture, V4l2Camera, camera_diagnostics, capture_now,
+    serve_main_thread_until,
 };
 #[cfg(target_os = "macos")]
 pub use macos::{
     AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
-    serve_main_thread_until,
+    capture_now, serve_main_thread_until,
 };
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_backend::{
-    NoBackend, NoBackend as SystemCapture, camera_diagnostics, serve_main_thread_until,
+    NoBackend, NoBackend as SystemCapture, camera_diagnostics, capture_now, serve_main_thread_until,
 };
 #[cfg(windows)]
 pub use windows::{
     MediaFoundation, MediaFoundation as SystemCapture, MediaFoundationCamera, camera_diagnostics,
-    serve_main_thread_until,
+    capture_now, serve_main_thread_until,
 };
 
 // Linked now so every CI system builds the dependency tree ADR-0007 approved; the line goes when the crate first uses the dependency.

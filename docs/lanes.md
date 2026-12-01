@@ -7,7 +7,7 @@ file current.
 | Lane | Session | Owns | Test machine |
 | --- | --- | --- | --- |
 | Coordinator, macOS | `garim-d6` | Shared files (see the rule); `platform/macos`; `crates/garim-capture/src/macos`; phase 2's loop on macOS; `crates/garim-app/src/source.rs` and `crates/garim-app/tests/source.rs` (the real loop source); hands-on sessions with the maintainer | The Mac |
-| Windows | `garim-50` | `platform/windows`; `crates/garim-capture/src/windows`; `garim-vcam`'s Windows side | The Windows guest |
+| Windows | `garim-50` | `platform/windows`; `crates/garim-capture/src/windows`; `garim-vcam`'s Windows side; `scripts/run_spike_s3_windows.ps1` and its two test scripts | The Windows guest |
 | Linux | `garim-c5` | `platform/linux`; `crates/garim-capture/src/linux`; `garim-vcam`'s Linux side; `crates/garim-app/src/linux_env.rs` and the Linux part of `garim-app`'s `platform` module | The Linux guest |
 | UI | `garim-be` | `crates/garim-app` (except the Linux lane's files and the coordinator's `source` files), `i18n/`, `design/`, `assets/` | The Mac (no guest) |
 

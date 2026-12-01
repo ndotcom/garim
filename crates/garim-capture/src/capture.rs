@@ -25,7 +25,8 @@ use crate::handoff::FrameReceiver;
 /// and `Other` for the rest, each with the kind's own recovery. A system
 /// without a backend returns `Fatal` (`NoBackend`).
 ///
-/// Every method runs on the host's control thread.
+/// Every method runs on the host's control thread; for `default_device`
+/// and `open` that thread is the host's keeper thread.
 pub trait Capture {
     /// An open camera. Dropping it closes it: when the drop returns,
     /// capture has stopped, no further frame is published, every receiver
@@ -40,6 +41,23 @@ pub trait Capture {
     /// The formats `device` offers, reported as the device states them,
     /// without configuring it. Fails with `NotFound` for an unknown id.
     fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError>;
+
+    /// The camera to open when the user has chosen none: the first of
+    /// [`Capture::devices`], in the system's listing order. `Ok(None)` when
+    /// no camera is listed; an error of `devices` is returned as it is (a
+    /// system without a backend returns `Fatal`). Garim's own camera is not
+    /// returned where the backend's listing leaves it out: on macOS the
+    /// listing leaves Garim Camera out. On Linux the listing must leave
+    /// Garim's v4l2loopback node out, and on Windows Garim's device (issue
+    /// #148: the Linux lane's task once its virtual camera lands, the
+    /// Windows lane's with the filter's registration); until a virtual
+    /// camera of Garim's exists on those systems, nothing can be picked
+    /// wrongly. The system's own default camera, where the system names
+    /// one, is a later task. Allocates; not for the frame path.
+    // TODO(#148): the Linux and Windows listings leave Garim's own device out.
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        Ok(self.devices()?.into_iter().next().map(|device| device.id))
+    }
 
     /// Opens `device` and starts capture at `request.output_size`. Returns
     /// the camera and exactly `request.consumers` receivers, one per
@@ -139,4 +157,67 @@ pub struct Diagnostics {
     /// Compressed frames the decoder refused: unreadable, cut short where
     /// it can tell, larger than its marker buffer, or stating another size.
     pub undecoded: u64,
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::convert::Infallible;
+
+    use garim_core::{CaptureErrorKind, Recovery, Stage};
+
+    use super::*;
+
+    /// A camera system that lists what it was given and opens nothing.
+    pub(crate) struct Listing(pub(crate) Result<Vec<Device>, StageError>);
+
+    impl Capture for Listing {
+        type Camera = Infallible;
+
+        fn devices(&self) -> Result<Vec<Device>, StageError> {
+            self.0.clone()
+        }
+
+        fn formats(&self, _: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+            Ok(Vec::new())
+        }
+
+        fn open(
+            &self,
+            _: &DeviceId,
+            _: CaptureRequest,
+        ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
+            Err(LISTING_FAILED)
+        }
+    }
+
+    const LISTING_FAILED: StageError = StageError {
+        stage: Stage::Capture(CaptureErrorKind::Other),
+        recovery: Recovery::Restart,
+    };
+
+    fn device(id: &str) -> Device {
+        Device {
+            id: DeviceId(id.to_owned()),
+            name: id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_default_device_is_the_first_listed() {
+        let listing = Listing(Ok(vec![device("a"), device("b")]));
+        assert_eq!(listing.default_device(), Ok(Some(DeviceId("a".to_owned()))));
+    }
+
+    #[test]
+    fn no_device_gives_none() {
+        assert_eq!(Listing(Ok(Vec::new())).default_device(), Ok(None));
+    }
+
+    #[test]
+    fn a_listing_error_is_returned() {
+        assert_eq!(
+            Listing(Err(LISTING_FAILED)).default_device(),
+            Err(LISTING_FAILED)
+        );
+    }
 }

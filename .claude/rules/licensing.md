@@ -17,7 +17,7 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
 
 ## Code dependencies
 - Allowed via `deny.toml`: permissive (MIT, Apache-2.0, BSD, ISC, Zlib,
-  MPL-2.0, Unicode, CC0, 0BSD, BSL-1.0), LGPL, GPL-2.0-**or-later**,
+  MPL-2.0, Unicode, CC0, 0BSD, BSL-1.0, Unlicense), LGPL, GPL-2.0-**or-later**,
   GPL-3.0-only/or-later. Not allowed: GPL-2.0-**only** (incompatible with
   GPLv3), AGPL (would add network terms), SSPL, BUSL, non-commercial, no
   license. If `cargo deny check licenses` fails, stop and ask; never add an

@@ -218,16 +218,40 @@ fn crowd_box(i: usize) -> PixelRect {
 pub fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("crowd_above_the_limit", s, m);
     for k in 0..75 {
-        let mut faces = vec![Face::detected(1, 1, still())];
-        let others = match k {
-            0..15 => 0,
-            15..45 => 32,
-            _ => 1,
-        };
-        for i in 0..others {
-            faces.push(Face::detected(200 + i as u32, 100 + i as u32, crowd_box(i)));
+        script.frame(ms(k), &crowd_frame(k));
+    }
+    script.build().unwrap()
+}
+
+/// Frame `k` of the crowd scenarios: one face; then 32 more on frames 15 to
+/// 44; then one of them stays.
+fn crowd_frame(k: u64) -> Vec<Face> {
+    let mut faces = vec![Face::detected(1, 1, still())];
+    let others = match k {
+        0..15 => 0,
+        15..45 => 32,
+        _ => 1,
+    };
+    for i in 0..others {
+        faces.push(Face::detected(200 + i as u32, 100 + i as u32, crowd_box(i)));
+    }
+    faces
+}
+
+/// As [`crowd_above_the_limit`], with the crowd reaching the policy as the
+/// tracker's error, as it does in the loop (the tracker refuses more than
+/// `MAX_FACES` detections and drops every track): neutral frames for the
+/// crowd and for one grace period after its last frame (ADR-0004; issue
+/// #112).
+pub fn crowd_as_track_error(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("crowd_as_track_error", s, m);
+    for k in 0..75 {
+        let faces = crowd_frame(k);
+        if (15..45).contains(&k) {
+            script.error(ms(k), error(Stage::Track, Recovery::Retry), &faces);
+        } else {
+            script.frame(ms(k), &faces);
         }
-        script.frame(ms(k), &faces);
     }
     script.build().unwrap()
 }
@@ -264,7 +288,10 @@ pub fn inference_errors(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     // A timeout reaches the policy as a detect error it may retry.
     let errors = [
         (32, error(Stage::Detect, Recovery::Retry)),
-        (33, error(Stage::Track, Recovery::Retry)),
+        // Not a tracker error: after one the frames stay neutral for a
+        // grace period (`crowd_as_track_error`), and this scenario shows
+        // that a held face survives an error.
+        (33, error(Stage::Detect, Recovery::Retry)),
         (35, error(Stage::Detect, Recovery::Retry)),
         (36, error(Stage::Segment, Recovery::Restart)),
         (38, error(Stage::Pose, Recovery::Fatal)),
@@ -299,6 +326,57 @@ pub fn time_stalls(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     script.frame(ms(30) + 2000, &[Face::lost(1, 1, Some(still()))]);
     for k in 1..20 {
         script.frame(ms(30) + 2000 + ms(k), &[Face::detected(1, 2, still())]);
+    }
+    script.build().unwrap()
+}
+
+/// A face detected throughout. A tracker error stamped 100 ms before the
+/// last accepted frame, which time then catches up with: neutral frames
+/// until it does, and no window. Then a tracker error at frame 30 and a
+/// frame stamped between frame 29 and it: that frame is earlier than the
+/// latest accepted time, and the window runs one grace period from frame 30.
+pub fn track_error_stepping_back(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("track_error_stepping_back", s, m);
+    let face = [Face::detected(1, 1, still())];
+    let track_error = error(Stage::Track, Recovery::Retry);
+    for k in 0..20 {
+        script.frame(ms(k), &face);
+    }
+    script.error(ms(19) - 100, track_error, &face);
+    for at in [ms(19) - 67, ms(19) - 34, ms(19)] {
+        script.frame(at, &face);
+    }
+    for k in 20..30 {
+        script.frame(ms(k), &face);
+    }
+    script.error(ms(30), track_error, &face);
+    script.frame(ms(30) - 10, &face);
+    for k in 31..60 {
+        script.frame(ms(k), &face);
+    }
+    script.build().unwrap()
+}
+
+/// A face for 1 s; a device switch, whose first frame is a tracker error;
+/// detector errors past its window; the first frame with tracks has the face
+/// missed, and opens the start-up window (a frame whose inference failed is
+/// no processed frame); then the face is detected again.
+pub fn track_error_on_a_new_generation(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("track_error_on_a_new_generation", s, m);
+    for k in 0..30 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+    }
+    script.new_generation(FrameSize::new(240, 135).unwrap());
+    let missed = [Face::unreported(1, still())];
+    script.error(ms(30), error(Stage::Track, Recovery::Retry), &missed);
+    for k in 31..47 {
+        script.error(ms(k), error(Stage::Detect, Recovery::Retry), &missed);
+    }
+    for k in 47..50 {
+        script.frame(ms(k), &missed);
+    }
+    for k in 50..70 {
+        script.frame(ms(k), &[Face::detected(1, 1, still())]);
     }
     script.build().unwrap()
 }
@@ -407,9 +485,12 @@ pub fn all(s: FaceLostSetting, m: CoverMargin) -> Vec<Sequence> {
         hand_over_face(s, m),
         flickering_false_detection(s, m),
         crowd_above_the_limit(s, m),
+        crowd_as_track_error(s, m),
         device_change(s, m),
         inference_errors(s, m),
         time_stalls(s, m),
+        track_error_stepping_back(s, m),
+        track_error_on_a_new_generation(s, m),
         a_neighbour_over_a_lost_face(s, m, Arrival::PastTheGrace),
         a_neighbour_over_a_lost_face(s, m, Arrival::WithinTheGrace),
         profile(s, m),

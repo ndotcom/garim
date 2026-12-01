@@ -403,13 +403,20 @@ fn policy_sends_neutral_frame_when_model_errors_or_times_out() {
             assert_eq!(rig.feed(GRACE + 110, Err(error)), PolicyOutput::Neutral);
             assert!(rig.rects().is_empty());
             assert_eq!(rig.records(), before, "{error:?}");
-            // Mid-`Covered`: the face is still held afterwards.
+            // Mid-`Covered`: the face is still held afterwards, except that a
+            // tracker error keeps the frames neutral for one grace period
+            // (ADR-0004).
             let mut rig = Rig::new();
             rig.step(0, &[seen(1, face_at(100))]);
             let before = rig.records();
             assert_eq!(rig.feed(10, Err(error)), PolicyOutput::Neutral);
             assert_eq!(rig.records(), before, "{error:?}");
-            assert_eq!(rig.step(20, &[]), PolicyOutput::Holding);
+            let after = if stage == Stage::Track {
+                PolicyOutput::Neutral
+            } else {
+                PolicyOutput::Holding
+            };
+            assert_eq!(rig.step(20, &[]), after, "{error:?}");
         }
     }
 }
@@ -667,8 +674,9 @@ fn a_held_face_survives_an_inference_error_after_its_track_is_dropped() {
     let mut rig = Rig::new();
     rig.step(0, &[seen(1, face_at(100))]);
     assert_eq!(rig.step(100, &[]), PolicyOutput::Holding);
+    // Not the tracker's error, after which the next frames stay neutral.
     let error = StageError {
-        stage: Stage::Track,
+        stage: Stage::Detect,
         recovery: Recovery::Retry,
     };
     assert_eq!(rig.feed(200, Err(error)), PolicyOutput::Neutral);
@@ -1512,4 +1520,184 @@ fn a_prediction_widens_the_held_region() {
     let widened = clipped(held_region_for(last, Some(moved), rig.margin));
     assert_ne!(widened, clipped(held_region_for(last, None, rig.margin)));
     assert_eq!(rig.rects(), [widened]);
+}
+
+// A tracker error: the tracker has dropped every track (more faces than its
+// limit, or more held and new tracks together), so neutral frames continue
+// for one grace period, as after a refused frame (ADR-0004; issue #112).
+
+const TRACK_ERROR: StageError = StageError {
+    stage: Stage::Track,
+    recovery: Recovery::Retry,
+};
+
+#[test]
+fn a_track_error_opens_the_neutral_window() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    assert_eq!(rig.step(0, &face), PolicyOutput::Covered);
+    assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert_eq!(rig.step(133, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(400, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(700, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn the_frame_at_the_window_end_is_neutral_and_the_next_is_not() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.step(0, &face);
+    rig.feed(100, Err(TRACK_ERROR));
+    assert_eq!(rig.step(100 + GRACE, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(101 + GRACE, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_track_error_at_the_same_time_as_the_last_frame_opens_the_window() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.step(100, &face);
+    assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert_eq!(rig.step(200, &face), PolicyOutput::Neutral);
+}
+
+#[test]
+fn a_track_error_with_an_earlier_time_opens_no_window() {
+    // Row T1 comes first: the frame is neutral and nothing else changes.
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.step(0, &face);
+    rig.step(200, &face);
+    assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert_eq!(rig.step(233, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_track_error_does_not_shorten_an_open_window() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(500))];
+    rig.step(0, &face);
+    // A crowd at 100 opens the window until 600; a tracker error stamped
+    // earlier must not move its end to 550.
+    assert_eq!(rig.step(100, &crowd()), PolicyOutput::Neutral);
+    assert_eq!(rig.feed(50, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert_eq!(rig.step(580, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(100 + GRACE, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(101 + GRACE, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_track_error_on_the_first_frame_opens_the_window() {
+    // Without the error, a face detected at start-up is covered at once.
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    assert_eq!(rig.feed(0, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert_eq!(rig.step(100, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(GRACE, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(GRACE + 1, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_track_error_on_a_new_generation_opens_the_window() {
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.step(0, &face);
+    rig.new_generation();
+    assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    assert!(rig.records().is_empty());
+    assert_eq!(rig.step(200, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(101 + GRACE, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_face_seen_only_in_the_crowd_is_not_bare_after_it() {
+    // The crowd reaches the policy as the tracker's error, so a face seen
+    // in it has no record; afterwards one face is detected and that one is
+    // missed.
+    let mut rig = Rig::new();
+    rig.face_lost = FaceLostSetting::ShowAsIs;
+    rig.step(0, &[]);
+    assert_eq!(rig.step(GRACE + 1, &[]), BARE);
+    let crowd_at = GRACE + 30;
+    assert_eq!(rig.feed(crowd_at, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    let other = [seen(2, face_at(450))];
+    assert_eq!(rig.step(crowd_at + 33, &other), PolicyOutput::Neutral);
+    assert_eq!(rig.step(crowd_at + GRACE, &other), PolicyOutput::Neutral);
+}
+
+#[test]
+fn no_face_is_held_past_the_window_without_a_new_detection() {
+    // Every record was last detected at or before the error, so once the
+    // window has passed none is within its grace period.
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(100))]);
+    rig.step(100, &[seen(1, face_at(100))]);
+    rig.feed(100, Err(TRACK_ERROR));
+    assert_eq!(rig.step(100 + GRACE, &[]), PolicyOutput::Neutral);
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(101 + GRACE, &[]), lost);
+}
+
+#[test]
+fn a_track_error_keeps_remembered_faces() {
+    let mut rig = rig_with_a_remembered_face();
+    assert_eq!(rig.feed(700, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    // After the window, which ends at 1200.
+    assert_still_remembered(&mut rig, 1300);
+}
+
+#[test]
+fn repeated_track_errors_stay_neutral() {
+    // A crowd that stays above the limit: each error extends the window.
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    rig.step(0, &face);
+    for k in 0..10 {
+        let t = 100 + 400 * k;
+        assert_eq!(rig.feed(t, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+        assert_eq!(rig.step(t + 200, &face), PolicyOutput::Neutral, "{t}");
+    }
+    assert_eq!(rig.step(3700 + GRACE + 1, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn the_start_up_window_begins_at_the_first_good_frame_after_a_track_error() {
+    // A frame whose inference failed is not a processed frame, so it does
+    // not start the generation's start-up window.
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    for setting in SETTINGS {
+        let mut rig = Rig::new();
+        rig.face_lost = setting;
+        rig.person = PersonSignal::Present;
+        rig.step(0, &[seen(1, face_at(100))]);
+        rig.new_generation();
+        assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+        for t in [200, 400, 650] {
+            assert_eq!(rig.feed(t, Err(detect_error)), PolicyOutput::Neutral);
+        }
+        assert_eq!(rig.step(700, &[]), PolicyOutput::Neutral, "{setting:?}");
+        // The window includes its last instant.
+        let edge = rig.step(700 + GRACE, &[]);
+        assert_eq!(edge, PolicyOutput::Neutral, "{setting:?}");
+        let lost = PolicyOutput::FaceNotFound(setting);
+        assert_eq!(rig.step(701 + GRACE, &[]), lost, "{setting:?}");
+    }
+}
+
+#[test]
+fn an_error_of_another_stage_opens_no_window() {
+    for stage in all_stages().into_iter().filter(|s| *s != Stage::Track) {
+        let mut rig = Rig::new();
+        let face = [seen(1, face_at(100))];
+        rig.step(0, &face);
+        let error = StageError {
+            stage,
+            recovery: Recovery::Retry,
+        };
+        assert_eq!(rig.feed(100, Err(error)), PolicyOutput::Neutral);
+        assert_eq!(rig.step(133, &face), PolicyOutput::Covered, "{stage:?}");
+    }
 }

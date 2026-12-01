@@ -46,8 +46,22 @@ fn main() -> ExitCode {
         &hardened,
         &environment,
         open_window,
+        take_instance_lock,
         &mut std::io::stderr(),
     )
+}
+
+/// Takes the one-instance lock beside the settings file, waiting about a
+/// second for a Garim that is quitting (`instance`). Called only by a
+/// window start, after the Linux restart, so the first process image never
+/// holds it.
+fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
+    use garim_app::instance;
+    let settings = garim_app::settings::default_path();
+    let dir = settings.as_deref().and_then(std::path::Path::parent);
+    instance::acquire(dir, instance::ATTEMPTS, &mut || {
+        std::thread::sleep(instance::PAUSE);
+    })
 }
 
 /// Opens the window with the user's settings and the system's language,
@@ -191,7 +205,8 @@ mod tests {
     }
 
     /// The start lines go to standard error, the one place a user can read
-    /// them when no window can exist.
+    /// them when no window can exist. The one-instance lock is passed
+    /// right before them, after the opener.
     #[test]
     fn main_writes_the_start_lines_to_standard_error() {
         let body = mains_body();
@@ -199,6 +214,10 @@ mod tests {
         let call = main_only.replace(",)", ")");
         assert!(
             call.contains(",&mutstd::io::stderr())"),
+            "main is: {main_only}"
+        );
+        assert!(
+            call.contains(",open_window,take_instance_lock,&mutstd::io::stderr())"),
             "main is: {main_only}"
         );
     }

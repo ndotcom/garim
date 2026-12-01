@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2_av_foundation::AVAuthorizationStatus;
 
-use crate::capture::DeviceFormat;
+use crate::capture::{Device, DeviceFormat, DeviceId};
 use crate::choose::Choice;
 use crate::convert::{ColourRange, Layout};
 
@@ -20,6 +20,19 @@ const GARIM_CAMERA: &str = "E07B98A7-01D7-4DD2-9B3D-FA5FB5F04A76";
 /// Whether `id` is Garim Camera, which is never listed or opened.
 pub(crate) fn is_garim_camera(id: &str) -> bool {
     id.eq_ignore_ascii_case(GARIM_CAMERA)
+}
+
+/// The cameras the system found, as `(uniqueID, localizedName)` in its
+/// order, without Garim Camera.
+pub(crate) fn listed(found: impl IntoIterator<Item = (String, String)>) -> Vec<Device> {
+    found
+        .into_iter()
+        .filter(|(id, _)| !is_garim_camera(id))
+        .map(|(id, name)| Device {
+            id: DeviceId(id),
+            name,
+        })
+        .collect()
 }
 
 /// Codes the backend can read, best first; `None` for any other code,
@@ -102,7 +115,7 @@ mod tests {
     use garim_core::Recovery;
 
     use super::*;
-    use crate::capture::RateRange;
+    use crate::capture::{Capture, RateRange};
 
     fn size(width: u32, height: u32) -> FrameSize {
         FrameSize::new(width, height).unwrap()
@@ -237,5 +250,23 @@ mod tests {
         assert!(is_garim_camera(GARIM_CAMERA));
         assert!(is_garim_camera(&GARIM_CAMERA.to_ascii_lowercase()));
         assert!(!is_garim_camera("0x8020000005ac8514"));
+    }
+
+    #[test]
+    fn the_default_device_is_never_garim_camera() {
+        // The system may list Garim Camera first; the listing leaves it out,
+        // so the default is the next camera.
+        let found = [
+            (GARIM_CAMERA.to_owned(), "Garim Camera".to_owned()),
+            (
+                "0x8020000005ac8514".to_owned(),
+                "FaceTime HD Camera".to_owned(),
+            ),
+        ];
+        let listing = crate::capture::tests::Listing(Ok(listed(found)));
+        assert_eq!(
+            listing.default_device(),
+            Ok(Some(DeviceId("0x8020000005ac8514".to_owned())))
+        );
     }
 }
