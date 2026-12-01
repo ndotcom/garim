@@ -179,3 +179,23 @@ camera's drop writes to. Both ends stay in this process, the pipe is
 never inherited, and it carries one byte and no frame data: an
 in-process wake-up, not inter-process communication, so ADR-0010's
 list of IPC forms does not apply to it.
+
+## Amendment, 2026-12-01 (maintainer): the Windows reader keeps its converters on
+
+The decision above lets the source reader's converters stay on "only
+for a size offered as Motion-JPEG alone". That cannot be built: the
+attribute that switches them off (`MF_READWRITE_DISABLE_CONVERTERS`)
+is read when the reader is created, and the format is chosen from the
+native types the reader lists afterwards. The reader is therefore
+created with converters on, its default, as OpenCV's Media Foundation
+backend, Chromium and Qt create theirs. For an uncompressed mode the
+backend sets the camera's native type itself, so no converter is
+inserted; after every `SetCurrentMediaType` it reads the current type
+back and refuses a subtype or size other than the one it chose
+(`FormatNotOffered`), which is what the earlier sentence was for: no
+conversion the backend did not ask for. GStreamer creates its reader
+with converters off always, which would rule out the Motion-JPEG
+route; listing formats from the source's presentation descriptor
+before any reader exists (Microsoft Learn, "How to Set the Video
+Capture Format") would keep the earlier sentence at the cost of a
+second listing path no project read uses.

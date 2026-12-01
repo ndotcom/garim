@@ -70,8 +70,9 @@ guess, or by picking the first thing that works.
   (`VirtualCamera`, `CameraUsageMonitor`) and behind the capture trait in
   `garim-capture`, whose backends are per system (ADR-0013); the rest of
   the code never sees `cfg(target_os)`, except `garim-app`'s modules
-  `harden` (ADR-0018) and `install` (ADR-0019), approved by the
-  maintainer on 2026-12-01.
+  `harden` (ADR-0018), `install` (ADR-0019) and `platform` (the
+  per-system code of the tray app and window, track A4), approved by
+  the maintainer on 2026-12-01.
 - Frame data flows through explicit types (`Frame`, `Mask`, `FacePose`,
   `CoverRegion`), never through tuples or `Vec<f32>` with implied layout.
   Pixel formats and strides are fields, not conventions.
@@ -175,7 +176,7 @@ guess, or by picking the first thing that works.
    proposed.
 5. Any `unwrap`, `clone` of a frame, allocation in the hot path, or
    `cfg(target_os)` outside `garim-vcam`, `garim-capture`'s backends and
-   `garim-app`'s `harden` and `install` modules?
+   `garim-app`'s `harden`, `install` and `platform` modules?
 6. Would a reader at HEAD understand this without the conversation?
 7. Was any hard call made along the way? Then the precedents are cited
    where the decision is recorded ("Precedent before judgement").
