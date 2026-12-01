@@ -1,4 +1,1630 @@
+# Development roadmap
 
+Status: decided on 2026-11-29 after five red-team reviews (section 8).
+
+The order in which Garim is built, what runs in parallel, and what each
+phase must prove before the next one starts. Every task still goes through
+the six stages of `.claude/rules/workflow.md`; this document fixes only the
+order between tasks. Product behaviour is in `docs/ui-spec.md`,
+architecture in `reports/` section 10 and the ADRs.
+
+## 1. Where the work runs
+
+Development runs in a Claude Code session on the maintainer's Mac. That
+session installs the tools, the hypervisor and both guests itself.
+
+| Place | What it is | What it can prove | What it cannot |
+| --- | --- | --- | --- |
+| The Mac | Apple Silicon, macOS native, real camera | Everything on macOS, including the camera extension | The x86 performance target |
+| Windows guest | Windows 11 on ARM | Builds for x86, x64 and ARM64; driver registration; native ARM64 meeting apps and browsers; x64 apps under emulation | GPU execution providers; timing; native x64 behaviour |
+| Linux guest | aarch64 Linux | Build; `v4l2loopback` as a kernel module; Firefox and Chromium | Zoom (its Linux client is x86-64 only); GPU; timing |
+| CI | GitHub Actions: Ubuntu, macOS, Windows x64, Windows 11 ARM | fmt, clippy, tests, `cargo deny`; driver registration, enumeration and a test graph that pulls frames; instruction counts for the hot path | Meeting apps; camera permission prompts; wall-clock budgets |
+| Reference laptop | The maintainer's x86 laptop from about 2018; low priority, used late | The target "720p at 30 frames per second on a 2018-class laptop CPU"; native x64 Windows or Linux with Zoom | — |
+
+Decisions; the hard calls among them cite precedents in section 7:
+
+- **macOS is the first complete platform**, because it is the machine the
+  maintainer works on. This is a constraint, not a choice.
+- **Hypervisor: VMware Fusion.** It is free, gives a Windows 11 ARM guest
+  DirectX 11 and an ARM Linux guest OpenGL, and passes a USB camera
+  through. UTM's Windows graphics driver is experimental and its USB
+  passthrough on Apple Silicon is reported broken. If task 0.1 shows a
+  guest cannot draw the window or get a camera, try Parallels (paid, shares
+  the Mac's camera) for that guest and record why.
+- **Guests prove that code works, not how fast it runs.** Wall-clock
+  budgets in `BUDGETS.md` have two columns: a Mac figure, measured on a
+  quiet machine with no other track building and used as the gate until
+  the laptop is available, and the reference-laptop figure that signs the
+  target off. CI gates only on instruction counts.
+- **Until the reference laptop has been used, the performance target is
+  unverified** and no release text may claim it.
+- **Windows ships three filter binaries: x86, x64, and Arm64X.** The
+  installer registers the x86 one on every system for 32-bit apps, the x64
+  one on Intel and AMD systems, and the Arm64X one on Windows on ARM, where it serves native ARM64 apps and emulated x64
+  apps under one registration. A plain ARM64 DLL next to an x64 one would
+  fight over that registration, as OBS's does; an Arm64X binary is not
+  expected to load on an Intel or AMD system (not documented; the x64
+  runner records what happens). ADR-0009 sets what track B2's spike must
+  settle before the filter is written.
+
+## 2. Order at a glance
+
+```
+Phase 0  foundation ── Phase 1 ─┬─ lane A  crates, six tracks  ─┬─ Phase 2  the loop on macOS ── Phase 3  real meetings ── Phase 4  quality ── Phase 5  release
+                                └─ lane B  drivers, three tracks ┘
+```
+
+Lanes A and B start together when phase 0 closes. Up to nine tracks may
+run at once: workers run in the background, so the limit is the gates in
+section 5, not the number of workers.
+
+## 3. Phases
+
+### Phase 0. Foundation
+
+Tasks on the same line run in parallel; lines run in order.
+
+1. **0.1 Machines** ‖ **0.2 Apple signing** ‖ **0.3 First ADRs**
+2. **0.4 Workspace and CI**
+3. **0.5 Shared types, draft** ‖ **0.6 Model and runtime in place**
+4. **0.7 Spikes** (three in parallel)
+5. **0.8 Second ADRs**, then the shared types are frozen
+
+- **0.1 Machines.** Rust and Xcode on the Mac; VMware Fusion; a Windows 11
+  ARM guest with MSVC (x86, x64, ARM64 and ARM64EC targets) and CMake; an aarch64 Linux
+  desktop guest. Checked in each guest: an egui window draws; a camera is
+  reachable and at what size and rate; on Linux, `v4l2loopback` builds and
+  loads. On the Mac, the size and rate of the built-in camera and of a USB
+  webcam are measured with the system's own tool (ADR-0008).
+- **0.2 Apple signing.** Team ID, App Group, provisioning profiles for the
+  app and the extension with the system-extension entitlement as
+  `swift-cmio.md` requires, notarisation credentials in the keychain.
+  Whether daily builds can use a development profile is settled in spike
+  S1's plan, with precedent. The session runs the tools; the steps only a
+  person can do are in section 6.
+- **0.3 First ADRs**, accepted before code depends on them. Done on
+  2026-11-29 as ADR-0006 (detector), ADR-0007 (dependencies, ONNX Runtime,
+  instruction counts, who adds a dependency), ADR-0008 (`garim-capture`)
+  and ADR-0009 (Windows binaries, macOS architecture). They answered:
+  - the "MediaPipe-only build" question first, because it decides whether
+    YuNet exists in the default build and so shapes A2, A3 and spike S2;
+  - the dependency set (`cbindgen` moved to B2's transport ADR), the
+    instruction-count benchmark tool, and how the ONNX Runtime library reaches development
+    machines and CI. The ADR chooses the way with precedent; `rust.md`
+    already rules out network access from `build.rs`;
+  - the models;
+  - a `garim-capture` crate for camera capture and pixel-format conversion,
+    which no existing crate owns. The report already chose `nokhwa` over
+    per-system capture code (`reports/`, section 4, with its comparison
+    table); the crate contains no `cfg(target_os)`, and anything specific
+    to one system stays behind a trait in `garim-vcam`;
+  - the Windows filter binaries (x86, x64, Arm64X) and macOS build
+    architectures;
+  - that a worker may add a dependency or a model this ADR names, when its
+    brief says so (an amendment to `orchestration.md`, section 6).
+- **0.4 Workspace and CI.** The crates exist and each declares the
+  dependencies the ADR approved for it, so `Cargo.lock` and `cargo deny`
+  check real dependencies. A dependency added later is a serial task, and
+  a change to `deny.toml` needs the maintainer's approval first.
+- **0.5 Shared types, draft**: `Frame`, `Mask`, `FacePose`, `CoverRegion`,
+  pixel formats and strides as fields, the stage error enum, the policy
+  output enum, `FaceLostSetting`, `PersonSignal { Present, Absent,
+  Unknown }`, and `OutputFrame`, the only type a transport accepts.
+  `garim-core` builds an `OutputFrame` in one place: after the cover trait
+  it defines (implemented in `garim-render`, with a fake for tests) has
+  returned `Ok` into an output buffer that is not the input, or from the
+  neutral frame otherwise. There is no public constructor and no
+  test-support one, except `OutputFrame::neutral`, which can only produce
+  the neutral frame. `Mask` and `FacePose` are not in the draft; they are
+  added at the start of 4A and 4B, where their first users are (both
+  agreed by the maintainer on 2026-11-30). A trait goes into `garim-core` only when it has two
+  implementations, the real one and the fake used in tests.
+- **0.6 Model and runtime in place.** The session adds both YuNet files
+  (ADR-0006) under `licensing.md` (licence files, manifest entries, hashes,
+  licence audit), and writes the fetch script that puts ONNX Runtime
+  1.31.0 from NuGet, checked against a recorded hash, on the Mac, in both
+  guests and in CI (ADR-0007).
+- **0.7 Spikes.** Thin end-to-end slices carrying a synthetic frame, never
+  camera video outside S3. Each is code and goes through the six stages, kept short.
+  - S1 macOS: a signed, notarised, approved minimal camera extension whose
+    frame applications show: a `getUserMedia` page in Chrome and in Safari,
+    and QuickTime Player or Photo Booth, which are already on the Mac and
+    need no account. Meeting applications, and what the other participant
+    of a meeting receives, are checked in phase 3 with the real picture
+    (changed by the maintainer on 2026-11-30: for a test picture the
+    browser is enough).
+  - S2 Inference: `ort` loads each YuNet file and runs one inference on the
+    Mac, in both guests and on CI; `tract` does the same. The spike times
+    them and keeps one file (ADR-0006), and records an ETW trace of ONNX
+    Runtime on Windows, ARM64 and x64, to show no telemetry event is
+    emitted (ADR-0007).
+  - S3 Capture: nokhwa reads the Mac's built-in camera and a USB webcam,
+    and a camera in each guest, recording size, format, frame count and
+    timings only, with the pass criteria of ADR-0008.
+- **0.8 Second ADRs**, from what the spikes showed: the macOS transport
+  (the host pushes sample buffers into the extension's sink, so one shared
+  ring format for every system may be the wrong abstraction; the ADR must
+  require that the extension's sink accepts only the host's signing
+  identifier and team, with no takeover by another process, that a frame's
+  age is counted from when the host queued it, and it must settle how a
+  camera frame's colour attachments reach a stream format that matches
+  them, all of which spike S1 part 2 showed), and behaviour
+  requirements 1 to 5 and 8 of `docs/ui-spec.md` section 10. The Windows
+  and Linux transport ADRs are written at the start of B2 and B3 from
+  their own spikes; items 6 and 7 of section 10 wait for phase 3; the
+  window frame ADR is written with the window code.
+
+Exit: build, lint, tests and `cargo deny` pass on CI with real
+dependencies; all three spikes work; signing works on the Mac; the ADRs above
+are accepted; the shared types have closed a design red team and are
+frozen. After the freeze they change only through a serial task.
+
+### Phase 1, lane A. One crate each (six tracks)
+
+Each track owns one crate, depends only on the frozen types, and is tested
+on synthetic frames.
+
+- **A1 `garim-core`**: the cover-policy state machine with time passed in;
+  property tests; the allocation-counting harness; `BUDGETS.md` with
+  numbers; the generator of synthetic sequences with ground-truth face
+  boxes (behind a test-support feature), which phase 2 uses as its oracle.
+  The design defines "covered" for each cover mode (which part of the face
+  box, and how strong a blur or mosaic counts), with precedent. This track
+  owns `BUDGETS.md`; other tracks report their numbers to it. Required
+  test: `unknown_person_signal_never_reaches_no_person`.
+- **A2 `garim-vision`**: the detector through `ort` (the only runtime,
+  ADR-0007), box decoding and NMS, the tracker with a time-based lost-track
+  buffer. Tests here: model returns nothing; model returns an error.
+  Timeouts and panics belong to the threads and are tested in phase 2.
+- **A3 `garim-render`**: starts with an ADR on two things, each with
+  precedent: where mask and emoji artwork comes from, and how the default
+  mode 마스크 works before the 3D mask exists (a 2D mask placed from the
+  detector's five landmarks, or falling back to 얼굴 전체 until 4B). Then
+  the covers: mask, blur, mosaic, emoji; the full-frame substitutes. Golden tests,
+  and for each cover the two mandatory tests of `privacy-invariants.md`.
+- **A4 `garim-app`**: the egui shell on a fake pipeline: every surface in
+  `docs/ui-spec.md` including Help, theme from `design/tokens.json`,
+  Pretendard, settings persistence, a pseudo-locale in CI. Every row of
+  the state table in `docs/ui-spec.md` section 4 has a test, including the
+  warning shown while "그대로 보여주기" sends an uncovered picture. This
+  track is the only one that edits `i18n/`; others ask it for strings.
+- **A5 `garim-vcam`**: starts with the fuzzing ADR (a `fuzz/` crate in its
+  own workspace while the product stays on stable, short runs on every
+  pull request; the ADR chooses how that crate gets the nightly features
+  `cargo fuzz` needs). The `VirtualCamera` and `CameraUsageMonitor` traits,
+  fake backends and the macOS transport first. The Windows and Linux
+  codecs, their fuzz targets and the generated C header that B2 reads
+  follow the transport ADRs written at the starts of B2 and B3.
+- **A6 `garim-capture`**: capture behind a trait, with a timeout reported
+  as an error, in Garim's own backend per system (macOS first, ADR-0013;
+  Windows and Linux, ADR-0016, which also settles the Motion-JPEG decoder
+  and pixel conversion), then nokhwa and the spike's example leave.
+
+### Phase 1, lane B. Drivers (three tracks)
+
+A driver is fed synthetic frames only until phase 3.
+
+- **B1 macOS**: the Swift camera extension grown from spike S1;
+  `xcodebuild` job in CI.
+- **B2 Windows**: starts with its own spike (a minimal filter seen in a
+  browser and in Zoom, ARM64 and x64) and the transport ADR. Then the C++
+  DirectShow filter; CMake job in CI with registration, enumeration and a
+  frame-pulling test graph.
+- **B3 Linux**: starts with its own spike (a `v4l2loopback` device fed from
+  Rust, seen in Firefox and Chromium) and the ADR on transport and on where
+  the backend and its helper live. PipeWire afterwards.
+
+Every driver passes these as tests, each with a CI job: the "Garim is not
+running" frame; a placeholder when frames stop arriving, never a stale real
+frame (`v4l2loopback` keeps the last frame by itself, so B3's design must
+say how it is replaced); a placeholder while the host warms up and after
+wake from sleep; the host dying in the middle of a write; a consumer
+connecting before the first processed frame; a format chosen by the
+consumer.
+
+Exit for every track in both lanes: its three red teams closed;
+`privacy-reviewer` for core, vision, render, vcam, capture and the
+drivers; `license-auditor` for artwork, fonts, models and any code copied
+from OBS or elsewhere; the orchestrator's own `/check`.
+
+### Phase 2. The loop on macOS (serial)
+
+Camera to preview: capture, the three threads, detection, tracking, policy,
+cover, preview in the app window.
+
+- No segmentation exists yet, so the person signal is `Unknown` and a lost
+  face ends in `FaceNotFound`, never in `NoPerson`.
+- The host's start-up time is measured from the start request to its
+  first processed frame; the drivers' start-up allowance (ADR-0012) is set
+  from it.
+- Each of these inputs has a test that ends in the neutral frame: camera
+  unplugged, device switched, resolution changed, model fails to load, the
+  ONNX Runtime cannot be initialised (library missing, or a telemetry
+  switch not set), inference times
+  out, inference panics, wake from sleep.
+- The task that first calls `onnx_runtime` from the product binary
+  (`main`; not `garim-app`'s library code or tests) sets
+  `ORT_DISABLE_TELEMETRY` and `ORT_RUNNING_UNIT_TESTS` as the first action
+  of `main` and carries the test ADR-0007 asks for (the built program run
+  with an emptied environment). The call needs `unsafe`; `rust.md` allows
+  it there as its one exception (approved 2026-11-30).
+- Core dumps and error reports are switched off at start-up on each
+  system, with precedent and a test (ADR-0008).
+- The synthetic sequences (hand over face, profile, leaving, two people,
+  low light) are checked against their ground-truth boxes with A1's
+  definition of "covered", once for each `FaceLostSetting`: no output
+  frame leaves a face box uncovered, except in `FaceNotFound` under
+  "show as is", where the warning state must be reported instead.
+- A compile-fail test shows that a transport accepts `OutputFrame` and
+  nothing else.
+- Real camera output is judged under "Checks on a real camera" in
+  `engineering.md`.
+
+Exit: the tests above pass; `privacy-reviewer` has passed the wiring; the
+Mac figures in `BUDGETS.md` are met.
+
+### Phase 3. Garim Camera in real meetings
+
+The loop's output goes into the drivers; the wake and sleep state machine,
+the normal-camera monitor and notice card, the tray menu and the tray setting (ADR-0012)
+are wired in.
+
+Exit, where "works" means **the other participant receives covered
+frames**:
+
+| System | Checked with |
+| --- | --- |
+| macOS | Zoom, Teams, Google Meet in Chrome and in Safari |
+| Windows guest, native ARM64 | Zoom, Teams, Chrome, Edge |
+| Windows guest, x64 apps under emulation (Arm64X binary) | x64 builds of Zoom and Chrome installed on purpose |
+| Windows, x64 binary | CI test graph on the x64 runner; meeting apps on the reference laptop later |
+| Windows, x86 binary | a 32-bit test graph |
+| Linux guest | Firefox and Chromium with Google Meet and Teams on the web |
+
+If native ARM64 Zoom and Teams do not list DirectShow sources (checked in
+B2's spike), that row is recorded as unsupported for the first release and
+4D is planned for them (ADR-0009).
+
+Also at exit, `privacy-reviewer` has passed the hand-over, and two limits
+hold. They are this project's choice; no comparable project publishes
+numbers (section 7).
+
+- From the last consumer stopping to the system's camera indicator going
+  off: within one second, measured on each system. Where a guest shows no
+  indicator, the moment the capture device is closed is measured instead.
+- The other participant in these checks is the maintainer's own second
+  device, or a guest of task 0.1 that joins with no camera attached
+  (agreed on 2026-11-30), so nobody else appears in a picture an agent
+  may look at.
+- With nothing reading Garim Camera: under one percent of one core over
+  sixty seconds, with timers stopped rather than merely skipped.
+
+Zoom on Linux and native x64 Windows are checked on the reference laptop
+when it is used; until then they are recorded as untested.
+
+### Phase 4. Quality (parallel)
+
+- **4A Segmentation**: Selfie Segmenter gives a real `PersonSignal`, which
+  enables `NoPerson`; background blur and replacement; the picker wired to
+  real output. Required tests: a wrong `Absent` while `Holding` does not
+  shortcut to `NoPerson`; a segmenter error ends in `Neutral`, not in
+  `Unknown`.
+- **4B Landmarks and the 3D mask**: Face Landmarker, pose solver, mask
+  mesh and its artwork, shading, colour matching.
+- **4C Performance** on the reference laptop.
+- **4D Windows Media Foundation backend**, if phase 3 shows it is needed.
+
+Each feature in 4A and 4B names its "model returns nothing" and "model
+errors or times out" tests.
+
+### Phase 5. Release
+
+Notarisation and signing in CI, installers, the opt-in update check with
+minisign, translation and accessibility pass, help pages, the privacy
+notice and the note about exam software, app icon exports, the third-party
+licence bundle, release notes.
+
+Windows signing: SignPath Foundation signs only projects that are already
+released and known, and Azure Artifact Signing is not open to an
+individual in Korea. The first Windows release is therefore unsigned or
+signed with an OV certificate on a cloud HSM; the SignPath application
+follows it.
+
+## 4. What the maintainer sees
+
+1. Phase 0: a test picture from Garim Camera in a browser on macOS.
+2. Phase 1: the app window with every screen working on fake video; a test
+   picture from Garim Camera in both guests.
+3. Phase 2: the maintainer's own camera, face covered, in the preview.
+4. Phase 3: a real meeting through Garim Camera, macOS first.
+5. Phase 4: the 3D mask and backgrounds.
+6. Phase 5: signed releases.
+
+## 5. Rules for parallel work
+
+- One worker owns one crate or one platform directory, in its own
+  worktree.
+- A stage starts only when the red team before it has closed: plan, red
+  team, design, red team, implement, red team. A track waiting on a red
+  team does not hold the others.
+- These have one owner each, and a track that needs a change there stops
+  and reports it: the frozen types (serial task); the root `Cargo.toml`
+  and `.github/workflows/` (one infrastructure worker at a time, sequenced
+  by the orchestrator); `deny.toml` (the same worker, after the
+  maintainer's approval); `i18n/` (A4); `BUDGETS.md` (A1);
+  `THIRD_PARTY.md` (the orchestrator); the generated C header (A5).
+- A track whose input is missing (weights, an ADR, a signing step) waits;
+  the others go on.
+
+## 6. What needs the maintainer
+
+In person, where the session cannot answer for the maintainer:
+
+- Accounts: the Apple developer account with its second factor and its
+  Developer ID certificates; the account VMware Fusion's download asks
+  for; a Windows licence if the guest needs one; a meeting account.
+- Prompts: approving the camera extension and the camera permission in
+  System Settings; administrator prompts in the guests (UAC, the sudo
+  password); enrolling a signing key if the Linux guest uses Secure Boot.
+- A second device to be "the other participant", where a guest cannot
+  stand in for it.
+- Agreeing, per session, before an agent looks at real camera output.
+
+Decisions:
+
+- Each ADR in 0.8 and at the start of A3, A5, A6, B2 and B3. The ADRs of
+  0.3 were accepted on 2026-11-29.
+- An ADR that changes a rule file or an earlier ADR lists the edits, and
+  they go in with its approval. ADR-0006 to ADR-0009 did so for
+  `licensing.md`, `orchestration.md`, `.claude/agents/implementer.md` and
+  `privacy-reviewer.md`, `CLAUDE.md`, `rust.md`, `engineering.md`,
+  `privacy-invariants.md`, `windows-dshow.md` and ADR-0002. The fuzz
+  crate runs on the stable toolchain (ADR-0014), so no rule changes for it;
+  its one `deny.toml` exception goes in with the first fuzz target, which
+  waits for the codecs of B2 and B3 (decided 2026-11-30, section 9).
+
+Later: the reference laptop, for 4C and the two untested rows of phase 3.
+
+## 7. Precedents behind the hard calls
+
+| Decision | What other projects do | What follows |
+| --- | --- | --- |
+| Windows on ARM gets an Arm64X filter; Intel and AMD get plain x64 | OBS builds a separate ARM64 module next to 32 and 64 bit ([CMakeLists](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/CMakeLists.txt)) and documents that enabling it for native ARM64 apps disables it for emulated x64 apps ([FAQ](https://obsproject.com/kb/windows-on-arm)). Microsoft names "a plugin that loads into either an x64 or Arm64 app" as a case for Arm64X ([docs](https://learn.microsoft.com/en-us/windows/arm/arm64x-pe)). softcam documents x64 and Win32 only | x86 and x64 as everyone ships, plus Arm64X on Windows on ARM so the clash OBS has does not arise; ADR-0009 records what Microsoft documents and what B2's spike must still show (that Arm64X fails to load on Intel and AMD is expected, not documented) |
+| CI gates on instruction counts, not time | criterion's FAQ on cloud CI: "You probably shouldn't (or, if you do, don't rely on the results)" ([FAQ](https://bheisler.github.io/criterion.rs/book/faq.html)). rustc-perf compares instruction counts "because it has the least variation" ([README](https://github.com/rust-lang/rustc-perf/blob/master/collector/README.md)). rust-lang/compiler-builtins gates CI on instruction counts with a 5% limit ([PR](https://github.com/rust-lang/compiler-builtins/pull/1033/files)). Firefox Talos measures time, but on dedicated hardware ([docs](https://firefox-source-docs.mozilla.org/testing/perfdocs/talos.html)) | Instruction counts in Linux CI; wall-clock budgets on a named machine |
+| Fuzz crate in its own workspace, nightly for it alone | cargo-fuzz "needs a nightly compiler" ([README](https://github.com/rust-fuzz/cargo-fuzz/blob/main/README.md)). rustls keeps a separate fuzz workspace and runs each target for ten seconds on every pull request, using stable with `RUSTC_BOOTSTRAP` ([Cargo.toml](https://github.com/rustls/rustls/blob/main/fuzz/Cargo.toml), [workflow](https://github.com/rustls/rustls/blob/main/.github/workflows/build.yml)). regex does the same ([fuzz](https://github.com/rust-lang/regex/tree/master/fuzz)). wgpu differs: its fuzz crate inherits the main workspace and CI does not run it ([Cargo.toml](https://github.com/gfx-rs/wgpu/blob/trunk/naga/fuzz/Cargo.toml)) | The rustls layout; the fuzzing ADR chooses between `RUSTC_BOOTSTRAP` as rustls does and a pinned nightly file |
+| VMware Fusion as the hypervisor | Fusion: free for all use ([announcement](https://blogs.vmware.com/cloud-foundation/vmware-fusion-and-workstation-are-now-free-for-all-users/)), DirectX 11 for Windows 11 on ARM ([KB](https://knowledge.broadcom.com/external/article/315609/features-of-windows-11-vm-on-vmware-fusi.html)). UTM: Windows 3D driver experimental ([docs](https://docs.getutm.app/guest-support/windows/)), USB passthrough on Apple Silicon reported unusable ([QEMU issue](https://gitlab.com/qemu-project/qemu/-/issues/2178)). Parallels: shares the Mac's camera by default, paid ([guide](https://docs.parallels.com/landing/pdfm-ug/v20-en-us/parallels-desktop-for-mac-20-users-guide/use-windows-on-your-mac/using-the-built-in-or-external-webcam)). No virtual-camera project documents testing on Windows on ARM beyond OBS's FAQ | Fusion first, Parallels as fallback, both confirmed by task 0.1 |
+| Windows signing after the first release | SignPath Foundation requires that the project "must already be released" and be known ([terms](https://signpath.org/terms)); pandoc and DB Browser for SQLite sign through it ([pandoc](https://pandoc.org/code-signing-policy.html), [sqlitebrowser](https://sqlitebrowser.org/blog/signing-windows-executables-our-journey-with-signpath)). Azure Artifact Signing: "individual developers must be located in the United States or Canada" ([quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)) | First release unsigned or OV on a cloud HSM; SignPath afterwards |
+| Camera released within one second; idle under one percent | No project publishes numbers. GNOME turns its camera indicator off after 500 ms ([source](https://github.com/GNOME/gnome-shell/blob/main/src/shell-camera-monitor.c)); NVIDIA Broadcast sleeps after 30 s without a consumer (`research_notes`, camera_in_use_auto_activation.md); OBS never releases the physical camera, and its Windows filter thread keeps ticking after Stop ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/win-dshow/virtualcam-module/virtualcam-filter.cpp)). OBS's macOS extension stops its placeholder timer on the last `stopStream` by reference count ([source](https://github.com/obsproject/obs-studio/blob/master/plugins/mac-virtualcam/src/camera-extension/OBSCameraDeviceSource.swift)) | One second and one percent as project choices, measured as written in phase 3 |
+
+Checked in task 0.1 on 2026-11-29 (they were open when this table was
+written): the ARM Linux guest in Fusion offers OpenGL 4.3 core (renderer
+SVGA3D, Mesa 26.0.8) and loads `v4l2loopback` with Secure Boot off; the
+Windows guest reports Direct3D feature level 11_0.
+
+## 8. Red-team record
+
+Five red teams attacked the drafts: one on order, invariants and rule
+collisions; one on the Mac and virtual-machine environment; one on each of
+the two revisions; one on the fixes to the last blockers. The last one
+left four small points (how the runtime library is fetched, the 2D mask,
+the worker file and `deny.toml` in section 6, where the x86 binary is
+registered); they were fixed as it specified and not run again.
+
+| Finding | Severity | What was done |
+| --- | --- | --- |
+| The person signal was untyped, so a missing segmenter could be read as "nobody there" and pass the raw frame | blocker | `PersonSignal` with `Unknown` in 0.5; required test in A1 |
+| The detection track needed weights and a runtime library nobody may fetch | blocker | The maintainer lifted the rule; task 0.6, owned by the session under `licensing.md`; provisioning in the dependency ADR |
+| Signing was scheduled after the phase that needs it | blocker | Task 0.2 and spike S1 in phase 0 |
+| Nothing could measure the 2018-laptop target | blocker | Reference laptop, used late; instruction counts in CI; no claim until measured |
+| A Windows guest on ARM cannot load x86 or x64 filters into native ARM64 apps | blocker | Arm64X binary for Windows on ARM; exit table names the binary per check |
+| An Arm64X binary alone would not load on Intel and AMD Windows | blocker | Three binaries; the installer registers by system architecture |
+| Hard calls without cited precedent | blocker | Section 7; calls not yet made (daily signing profile, the meaning of "covered", the fuzz toolchain) are left to the task that decides them, with precedent |
+| Workers were asked to add dependencies, which `orchestration.md` forbids | blocker | Amendment listed in section 6, approved with the dependency ADR |
+| Phase 0 needed commands agents were blocked from, with no owner | blocker | The maintainer lifted the rules on signing tools, driver registration and kernel modules; the steps that need a person are in section 6 |
+| Drivers, transport and runtime loading tried late; IPC ADR before any driver | warning | Spikes; transport ADRs after them; drivers as lane B |
+| Driver safety had no exit test | warning | Six tests per driver with CI jobs |
+| The hand-over from synthetic to real frames was undefined; a blessing type could be handed the raw frame | warning | `OutputFrame` built in one place after the cover trait succeeds; compile-fail test; `privacy-reviewer` at phases 2 and 3 |
+| "Covered" was undefined; the "show as is" warning had no test | warning | Definition in A1; oracle per setting in phase 2; state row added to `docs/ui-spec.md` and tested in A4 |
+| Phase 3 exits could not be met in the guests | warning | Exit table with named builds; "the other participant receives covered frames" |
+| `garim-core` had no stable owner; speculative traits | warning | Types frozen at the end of phase 0; two-implementation rule |
+| Unused workspace dependencies never reach the lock file | warning | Crates declare approved dependencies in 0.4 |
+| The default mode 마스크 had no implementation until phase 4 | warning | A3's ADR chooses between a 2D mask and a fallback, with precedent |
+| Timeout and panic tests unprovable in the vision crate; fuzzing needs nightly | warning | Moved to phase 2; fuzzing ADR at the start of A5 |
+| Exit criteria without an oracle or a number | warning | Ground-truth sequences in A1; error inputs listed; limits with how they are measured |
+| Reviewers missing from exits; no owner for capture | warning | One exit for both lanes naming the reviewers; A6 |
+| Shared files without owners; one track owning two crates | warning | Owners in section 5; A5 and A6 split |
+| The roadmap changed rules by itself | warning | Listed in section 6 as edits that go in with the maintainer's approval of the ADR |
+| Phase 0 ordered types before the ADRs that shape them, and was too large | warning | Draft in 0.5, freeze after 0.8; the Windows and Linux spikes, the generator and two ADRs moved to their tracks |
+| Agent-read screenshots of a real camera leave the machine | warning | "Checks on a real camera" in `engineering.md`, agreed by the maintainer |
+| Benchmarks run while other tracks build | warning | Quiet machine, stated in section 1 |
+| Too many tracks for one orchestrator | warning | Not reduced, at the maintainer's direction: workers run in the background. The gates in section 5 stand instead |
+| Zoom has no aarch64 Linux client; camera sharing unproven; GPU providers absent in guests | warning | Stated in section 1; checked in 0.1 |
+| Windows signing from a VM; SignPath conditions | warning | Signing in CI; route in phase 5 |
+| Phase numbering, MediaPipe-only build, Help, pseudo-locale, privacy notice, Media Foundation, Linux helper location, 4A tests | notes | Each placed in the task named above |
+
+## 9. Progress and what waits for the maintainer
+
+As of 2026-11-30. This section records what was done and what differs from
+the text above; the sections above are changed only where the maintainer
+has agreed.
+
+| Task | State |
+| --- | --- |
+| 0.1 Machines | Both guests exist, powered off with a `clean-install` snapshot: Ubuntu 26.04.1 aarch64 and Windows 11 Pro on ARM 26H2, each 4 vCPUs and 6 GB. Left for later tasks: an egui window in each guest (track A4), a camera in each guest (spike S3), ONNX Runtime in each guest (task 0.6) |
+| 0.2 Apple signing | Developer ID Application certificate, notarisation profile `garim-notary`, App IDs `me.netwalk.garim` and `me.netwalk.garim.camera-extension`, and a Developer ID profile for each. Left: approving the extension in System Settings (spike S1) |
+| 0.3 First ADRs | ADR-0006 to ADR-0009, accepted |
+| 0.4 Workspace and CI | Merged (#6). CI runs on Ubuntu x64 and ARM, macOS, Windows x64 and ARM; main requires a pull request and 14 checks |
+| 0.5 Shared types, draft | Merged (#9); frozen after 0.8, see "The shared types are frozen" below |
+| 0.6 Model and runtime | Done. The YuNet weights are merged (#8). `scripts/fetch_onnxruntime.py` (#17) downloads ONNX Runtime 1.31.0, checks its size and SHA-256, and unpacks one library per runtime identifier; it ran, and the library loaded, on the Mac (osx-arm64), in the Linux guest (linux-arm64, Python 3.14), in the Windows guest (win-arm64, Python 3.13 for ARM64 installed with winget) and on the five CI runners, which now fetch it in the `nextest` jobs |
+| 0.7 Spikes | S2 done (#19) and S1 done (#22, #23). S3's hands-off parts are done (#25, #28, and the Windows part): nokhwa fails on the Mac's USB webcam and dies at drop on Windows; in the Linux guest it passes; unplug, sleep and wake remain for the session with the maintainer, see below |
+
+Found on the way, to be used by later tasks:
+
+- **Fusion.** A guest gets 3D only when started with `vmrun ... start`; with
+  `vmcli Power Start` it falls back to software rendering without saying so.
+  Fusion can also give a guest the Mac's camera as a virtual USB camera,
+  so the reason section 1 gives for falling back to Parallels is weaker
+  than written. The Windows guest has Secure Boot but no TPM (Fusion needs
+  an encrypted VM for one, which its command line cannot set up); the
+  installer's `LabConfig` values were used.
+- **Windows guest.** MSVC builds x86, x64, ARM64 and ARM64EC, and an
+  ARM64EC link produces an Arm64X image; x64 and x86 programs run under
+  emulation. This supports ADR-0009; the filter itself is still B2's spike.
+- **nokhwa on this Mac** (a pre-check outside the repository, counting
+  frames only): the built-in camera and a Logitech C922 both open; asking
+  the C922 for its highest resolution kills the process inside nokhwa's
+  format code (the defect ADR-0008 names), asking for the highest frame
+  rate gives 1280x720 at 30 frames per second, and asking for nothing
+  gives 160x90. Spike S3 measures the rest.
+- **ONNX Runtime.** `github.com/microsoft/onnxruntime` returned 404 on
+  2026-11-29; the NuGet package 1.31.0 is intact and its hash matches the
+  one NuGet publishes.
+- **YuNet.** Upstream's README gives hard AP 0.708 in its text and 0.7503
+  in its table; ADR-0006's "0.750 to 0.768" takes the upper figure from
+  libfacedetection. The model card says so.
+
+- **Spike S2 (#19).** Both YuNet files ran in `ort` and in `tract` on the
+  five platforms and agreed; 2026may was removed (ADR-0006). ONNX Runtime
+  1.31.0 produces telemetry although `ort` switches it off: ETW events on
+  Windows, and on Linux and macOS a client that writes a device id and
+  uploads to Microsoft. Two environment variables switch all of it off, the
+  loader refuses without them, and CI checks every platform with a control
+  run (ADR-0007). The maintainer then removed `tract`: one runtime, and a
+  machine where ONNX Runtime cannot start shows the neutral frame.
+  Building `tract` for Windows on ARM had needed clang, which no longer
+  matters. For A2: any `RuntimeError` means no inference and a neutral
+  output; a panic inside `ort` is caught at the thread boundary;
+  `ort::sys` is not banned by `clippy.toml` and is reached only through
+  `unsafe`. On every ONNX Runtime version bump: the CI telemetry checks
+  must pass and the source is searched again for readers of
+  `ORT_RUNNING_UNIT_TESTS`.
+
+- **Spike S1, part 1 (#22).** A Developer ID signed and notarised camera
+  extension, built from a CMake-generated Xcode project and signed with
+  `codesign` after an unsigned build, was activated on the maintainer's Mac
+  on 2026-11-30 by a faceless command-line container app: macOS registers
+  the request and the maintainer approves it in System Settings (Camera
+  Extensions). AVFoundation lists "Garim Camera" at 1280x720, 30 fps.
+  Chrome 158 and Safari 26.6 open it through `getUserMedia`, and a page that
+  reads the test picture back saw the bar move 8 px per frame and the frame
+  counter advance in step; QuickTime Player shows it too. With Chrome and
+  Safari reading together, closing Chrome left Safari's picture moving.
+  The extension uses about 2.5% of a core while read and 0.0% when nobody
+  reads. Removal by the same tool worked; macOS finishes the uninstall at
+  the next restart ("terminated waiting to uninstall on reboot"). For B1
+  and part 2: both browsers obtain permission by opening the default camera
+  first unless the user picks the device in the prompt, so the product's
+  first-run guide must say which camera to choose; a page cannot see device
+  labels before permission. Not verified: the extension's own log lines
+  (not readable without administrator rights), what happens when a client
+  is killed (part 2 measures it with the feeder), a stock Mac (this one
+  reports a custom System Integrity Protection configuration), and Zoom's
+  browser test meeting (not tried; it asks to accept terms).
+
+- **Spike S1, part 2 (#23): constants and their precedents.** The
+  extension's sink asks the framework for the next sample; after an empty
+  answer it waits 4 ms, doubling to a cap of 100 ms, and after a delivered
+  sample it rests a third of a frame interval (11.1 ms) unless more are
+  queued. Precedents for the numbers: FastBG backs off from 4 ms to 100 ms
+  and rests 20 ms after a frame (`heathdutton/FastBG@fb03f5a`,
+  `Extension/Relay.swift` L146-164); lensbar waits a fixed 5 ms
+  (`andrew-craig/lensbar@11df387`, `LensBar/LensBarCamera/CameraDevice.swift`
+  L39, L318-322); OBS polls on a timer three times per frame interval
+  (`obsproject/obs-studio@6b658101`, `OBSCameraDeviceSource.swift`
+  L278-288). What was open: how long to wait after an empty answer. A
+  doubling wait keeps a silent or dead feeder from keeping the extension
+  busy, which a fixed 5 ms does not, and it still reacts within a few
+  milliseconds when frames return; so Garim takes the doubling range from
+  the first and the rest after a frame from OBS. The staleness timeout is ten frame intervals (333 ms), after
+  OBS's Windows camera (`shared-memory-queue.c` L194-217); Unity Capture
+  uses 1 s and v4l2loopback a configurable value, off by default. FastBG
+  and lensbar have no licence: only numbers and behaviour were taken from
+  them. The sink stream source, the feeder and the reader-count handling
+  were written clean-room: a specification team read both projects in full
+  and wrote 97 numbered requirements, a screener went through each one
+  against the sources (37 reworded, 15 facts corrected, 14 marked as
+  context), and an implementer who had not seen the sources worked from the
+  screened text; a final comparison found no copied code.
+- **Spike S1, part 2 (#23): what was measured** on the maintainer's Mac on
+  2026-11-30 with the notarised build (all pictures synthetic, read back by
+  a page in Chrome 158; no camera opened, and the page did not open another
+  camera because the permission was already granted).
+  - The container app, run from a terminal, feeds the sink through the Core
+    Media I/O C API. No permission prompt appeared and the app has no camera
+    entitlement or usage string. A copy of the executable outside
+    `/Applications`, re-signed ad hoc, fed it just the same: in this spike
+    any local process can. The extension saw every feeder's signing
+    identifier as absent (`CMIOExtensionClient.signingID` gave nothing for
+    these command-line clients), so the ADR cannot assume that property
+    identifies the host; it must find what does.
+  - The sink's queue held 10 samples although the stream declares 1.
+  - Delay from the feeder's timestamp to the extension's send: median
+    33.1 ms (31.7 to 34.9 ms over 300 frames), about one frame interval,
+    which is the cost of the timer-driven send. To a frame in the browser:
+    median 71 ms, worst 89 ms while feeding.
+  - Host absence, as seen by the page: with no feeder, the placeholder; a
+    feeder killed with `kill -9` was replaced by the placeholder 349 ms
+    later; one that stalled, about 300 ms after its last frame; a restarted
+    feeder showed again within 160 ms of the process starting. Wrong
+    buffers (640x480, or 1280x720 in another pixel format) were dropped (59
+    of 60 counted) and the placeholder stayed.
+  - Two feeders at once: the later one took the session; the earlier one's
+    queue filled and it dropped 50 of 150 frames itself.
+  - The reader-count property reached a listener 85 ms before the page got
+    its first frame, and 13 ms after the page stopped. No poll was needed
+    in either case.
+  - The extension used about 2% of a core while read and 0.0% with no
+    reader. Replacing the removed part 1 extension with this build asked for
+    approval in System Settings again.
+  - Not measured: a killed reader, two readers with one closing, replacing
+    the extension while a feeder runs, sleep and wake, a Developer ID signed
+    copy outside the app bundle, and Safari. The extension is left
+    installed for lane B1.
+
+- **Spike S3, Mac part (#25), 2026-11-30.** nokhwa 0.10.11 on the Mac's
+  built-in camera and a USB UVC webcam; frames were counted and dropped,
+  none shown or stored. Run under two deviations from ADR-0008 that the
+  maintainer approved (recorded there): the Mac's sharing of crash reports
+  stayed on, and others could be in view.
+  - **Built-in camera: passes.** All three requests (closest to 1280x720
+    at 30 fps, highest frame rate, none) gave 1280x720 at 30 fps: 300
+    frames, median interval 33.3 ms, worst 36.7 to 52.7 ms; open 0.2 s,
+    first frame 0.09 s later, stop 0.1 s. The system's tool (`ffmpeg`,
+    300 frames) also read 30 fps. A second process saw the device in use
+    while streaming and free one second after `stop` and after exit. No
+    crash report or core file appeared.
+  - **USB webcam: fails.** Asking for 1280x720 at 30 fps, and asking for
+    the highest frame rate, both end in a panic inside nokhwa while the
+    camera object is created (`nokhwa-bindings-macos` 0.2.4, `set_all`,
+    `lib.rs` L1080: an uncaught Objective-C exception), before any stream
+    opens; the process exits 101 and wrote no crash report. Only "no
+    format" opens, at 160x90 (nokhwa takes the first format in device
+    order), 300 frames at a 33.0 ms median. From the code: `set_all`
+    matches formats by size only, keeps the last one of that size and the
+    frame-rate range of whichever matched the rate; this webcam offers
+    every size twice (two pixel formats with different rates), so the pair
+    it sets does not exist. This is the defect ADR-0008 names, and it now
+    covers the ordinary request, not only the highest resolution.
+  - What nokhwa reports is not what the camera sends: it labels several
+    native formats `YUYV` and asks the system for a converted output (the
+    built-in camera's native `420v` arrived as 2 bytes per pixel). A6 must
+    read the real format from the buffer, not from nokhwa's label. Creating
+    a camera object already configures the device, so formats cannot be
+    listed through nokhwa without touching it.
+  - The in-use probe: the Core Media I/O "running somewhere" property
+    showed use and release correctly; AVFoundation's "in use by another
+    application" never changed. Unique identifiers are the same in both
+    frameworks.
+  - The system's tool read the USB webcam at 1280x720 at 10 fps when asked
+    for 30 in `nv12`; whether 30 fps is reachable there (the device lists a
+    second format at that size up to 60 fps) is not settled.
+  - **Consequence.** ADR-0008 says that when nokhwa is the cause and no
+    setting avoids it, the system moves to option 3 (capture code per
+    system) by a new ADR. That is the case on macOS for this webcam.
+  - **Still open in S3:** unplugging the webcam mid-stream, sleep and wake,
+    for the session with the maintainer. Phase 0's exit ("all spikes") is
+    not met.
+- **Spike S3, Linux guest part (#28), 2026-11-30.** nokhwa 0.10.11 on
+  Video4Linux, Ubuntu 26.04 aarch64 guest, the same USB webcam through USB
+  passthrough, run by `scripts/run_spike_s3_linux.sh`. A guest shows that
+  the code works, not how fast: the figures are compared with `v4l2-ctl`
+  in the same guest and are not a native machine's.
+  - **Passes every hands-off criterion as measured** (the example drops
+    the camera right after the stop, so "after a stop" and "after the
+    drop" are one reading; from the source the device is held until the
+    drop). No abort, no call that did not return, the format asked for was the format granted, and the device
+    was free at the reading 1.1 s after drop and after exit, in all four
+    cases (the probe saw the example hold it while streaming each time).
+
+    | Case | Granted | nokhwa, 300 frames | `v4l2-ctl`, 300 frames |
+    | --- | --- | --- | --- |
+    | closest 640x480 YUYV | 640x480 YUYV 30 | 38.3 s (7.8 fps) | 7.7 fps |
+    | closest 1280x720 MJPEG | 1280x720 MJPEG 30 | 16.1 s (18.7 fps) | 18.9 fps |
+    | highest-rate | 1280x720 MJPEG 60 | 8.2 s (36.7 fps) | 36.5 fps |
+    | none | 640x480 YUYV 30 | 39.0 s (7.7 fps) | as the first row |
+
+    Both tools deliver the same rate, far under the nominal one: the limit
+    is the passthrough, not nokhwa. Open took under 20 ms, the first frame
+    about 0.3 s, stop about 0.15 s.
+  - **Findings for the trait (A6).** Every frame is handed out as the
+    whole mapped buffer (1,843,200 bytes for each Motion-JPEG frame at
+    1280x720), so the frame's real length is lost and a decoder gets
+    padding (v4l 0.14.0 `io/mmap/stream.rs` L190-209). The wait for a
+    frame has no timeout (L163). `none` took the first format in driver
+    order whatever the device was set to before. Identifiers are empty, so
+    a device is chosen by its `/dev/video<n>` number and a metadata node
+    is listed beside the capture node under the same name.
+  - **Guards as run.** apport stayed on in the guest (ADR-0008's
+    deviation); both binaries were in the user's apport ignore list, no
+    crash trace and no apport log line appeared, PipeWire's node for the
+    camera was suspended, `v4l2loopback` was not loaded.
+  - **Not measured on Linux:** unplugging, sleep and wake, a native
+    machine's rates, PipeWire's camera portal.
+- **Spike S3, Windows guest part, 2026-11-30.** nokhwa 0.10.11 on Media
+  Foundation, Windows 11 on ARM guest (build 26300.9974), the same USB
+  webcam through USB passthrough, run over OpenSSH (session 0) by
+  `scripts/run_spike_s3_windows.ps1`; the comparison is OpenCV 5.1.0
+  through the same Media Foundation path.
+  - **Fails: the process dies when the camera is dropped.** In all five
+    runs (two `none`, `closest 640x480 YUYV`, `closest 1280x720 MJPEG`,
+    `highest-rate`) the example read its 300 frames, returned from
+    `stop_stream`, printed `start=drop` and ended with an access violation
+    (`0xC0000005`). The backend's `Drop` shuts Media Foundation and COM
+    down before it releases the source reader (nokhwa-bindings-windows
+    0.4.6 `lib.rs` L1231-1251). By ADR-0008 an abort is a failure and no
+    setting avoids a drop.
+  - **Up to the drop it works.** Capture from an SSH session is possible.
+
+    | Case | Granted | nokhwa, 300 frames | OpenCV, 300 frames |
+    | --- | --- | --- | --- |
+    | closest 640x480 YUYV | 640x480 YUYV | 10.0 s (30.0 fps) | YUY2: 30.2 fps |
+    | closest 1280x720 MJPEG | 1280x720 MJPEG | 10.0 s (30.0 fps) | granted NV12: 30.0 fps |
+    | highest-rate | 1280x720 MJPEG | 6.0 s (49.7 fps) | granted NV12 at 60: 49.8 fps |
+    | none | 640x480 YUYV | 10.0 s (30.0 fps) | as the first row |
+
+    OpenCV cannot be made to keep Motion-JPEG (it chooses the native type
+    by size and rate), so the two 1280x720 rows compare nokhwa's
+    undecoded frames with frames the system decoded; they are not a
+    like-for-like comparison and are given as read.
+  - **Not readable here.** The granted rate: the backend reports the
+    rate's denominator, so every run printed `fps=1` (`lib.rs` L952-953).
+    Release: the sensor activity report listed the example while it
+    streamed, also without streaming, but sent no report after the
+    process ended, so "free one second later" stayed unknown in every run.
+  - **Findings for the trait (A6).** `frame_raw` returns the real payload
+    length (155 to 156 kB per Motion-JPEG frame at 1280x720) but copies
+    and waits without a timeout; `stop_stream` keeps the device; the
+    backend runs a type at its default rate when asked for its minimum or
+    maximum, and drops 29.97 fps types (source lines in the research).
+  - **Guards as run.** Error reporting was switched off for the whole
+    guest and its service disabled, kernel dumps off (ADR-0008's
+    deviation record). With the setting alone, each deliberate abort
+    still made Windows create and delete entries in the machine's report
+    queue, archive and temp folders, seen only by a file watcher; with
+    the service disabled nothing was written, and the five access
+    violations above left no file, no report and no event. One OpenCV run
+    that ended normally saw two files created and deleted in the
+    machine's `WER\Temp` eight seconds after it finished; no report
+    followed and the cause is not known.
+  - **Not measured on Windows:** unplugging, sleep and wake, a native
+    machine, the DirectShow path.
+
+Waiting for the maintainer:
+
+1. **Spike S3's rest**: someone at the Mac to unplug the webcam and to
+   sleep and wake it, in the one session planned in
+   `research_notes/…/exceptional_situations_session.md`, after A6's macOS
+   backend exists. (Capture itself is settled: Garim's own code on macOS,
+   ADR-0013, and on Windows and Linux, ADR-0016, both accepted.)
+2. **`about.toml`** still lacks `LGPL-3.0-only`, which `deny.toml` allows;
+   no dependency uses it today.
+3. **#10** (how old a plan may be) and **#11** (the neutral shade).
+
+Added to later tasks by the work so far:
+
+- **A2**: a test `lost_track_buffer_outlives_the_cover_grace_period`,
+  reading `PolicyConfig::default().grace_period()` from `garim-core`; track ids start afresh on
+  each capture generation; a test that ONNX Runtime is initialised in one
+  place with telemetry off.
+- **A3**: each cover is run through `assert_cover_writes_every_byte`, and
+  tested against the privacy obligation written on the `Cover` trait; a
+  cover placed from landmarks falls back to the box while `Holding`.
+- **A4**: the tray icon comes only from bundled artwork and is written to a
+  directory Garim owns.
+- **A5 and the drivers**: the memory behind an output buffer is neither
+  read nor written by anything else before the frame is published; a
+  transport copies from the `OutputFrame` or releases its slot only by
+  consuming it.
+- **A6**: the capture side starts a new `CaptureGeneration` on open,
+  device switch, format or size change, wake and resume, and numbers every
+  captured frame; whether wake is handled by invalidating or by reopening
+  is decided from spike S3; a format request that can kill the process is
+  never issued.
+- **Phase 2**: tests `wake_from_sleep_at_the_same_size_sends_the_neutral_frame`,
+  `a_no_person_plan_is_not_reused_after_the_inference_timeout`, and "the
+  cover step panics" among the inputs that end in the neutral frame; the
+  output thread logs when an output frame's fallback or neutral state
+  changes; the preview is derived from the output frame.
+- **Phase 5**: the release workflow runs the model licence checker; a
+  Linux package that bundles GTK carries its licence texts.
+- **The shared types are frozen** (2026-11-30, after ADR-0017). From here
+  a type in `garim-core`'s public surface changes only through a serial
+  task. What the freeze settled: one working format after capture (BGRA,
+  full-range sRGB, alpha `0xFF` on output; no colour field); a
+  `CaptureTime` on every frame, on the system's sleep-counting clock,
+  never read inside core; the plan-age limit as a duration in
+  `PolicyConfig` (500 ms, provisional, issue #10) with the grace period
+  (500 ms, provisional, issue #33), neither settable outside core;
+  capture error kinds, each ending in the neutral frame, and the two new
+  recoveries (wait for the user, wait for the device); `CoverRegion` with
+  its track and `CoverStyle` as variants only; an output written only
+  into a lent slot and handed on only as a `Published` proof that borrows
+  the slot's bytes; cover plans built only inside core. Left to their
+  first users: the frame pool and the hand-off between threads (A6),
+  whether landmarks carry a presence value (4A), settings (A4). Two
+  conventions the compiler cannot check go to `garim-vcam`'s tests and
+  the privacy review: a transport sends exactly the bytes of the proof,
+  and lends the whole region its driver reads.
+
+- **A5.1, the virtual camera's traits** (2026-11-30). `garim-vcam` has
+  `VirtualCamera` and `CameraUsageMonitor`, both sealed, with fakes behind
+  the `fake` feature. A transport composes into a private staging buffer
+  and hands the driver a copy of the proof's bytes, so the second
+  convention above moves to the hand-off: the copy writes every byte of
+  the picture, and bytes of a driver buffer beyond the picture are only
+  ever written by Garim. The doc comments of `OutputLoan::new` and
+  `Published` in `garim-core` still describe composing straight into
+  driver memory; a serial documentation task corrects them. What the
+  types enforce: a proof cannot leave `send_with`, a proof from other
+  memory is refused, and the staging bytes are readable only as a
+  proof's. What stays a convention until the first real transport
+  (A5.2, which must add `the_enqueued_image_buffer_comes_from_the_pool`
+  and `the_enqueued_buffer_lies_outside_the_staging_range`): the
+  hand-off copies exactly the proof's bytes. An unknown reader count is
+  neither zero nor above zero, and the host does not open the physical
+  camera on it. The convention test and CI's tree check now cover four
+  test-only features (`garim-core` `test-support`, `garim-vcam` `fake`,
+  `garim-capture` `fake`, `garim-vision` `test-hooks`).
+- **A4, task T1a: the state table as a pure function** (2026-11-30).
+  `garim-app` has a library with `view_model`: `state_row` and
+  `state_view` turn the pipeline's status into the row of ui-spec 4
+  (badge, tone, picture area, action) as message identifiers, with no
+  text, clock or window. While "show as is" sends a bare face to a
+  reader, or to a reader count that cannot be read, that row outranks
+  every other in the window; a test over all 1,344 inputs pins the whole
+  order. Left out on purpose, each under the open question that owns it:
+  the rows for start-up, nobody in the picture, a stopped pipeline and
+  inference unavailable; the strip for "normal camera in use" without an
+  application name; the tray glyph while a bare face goes out; the state
+  sentence of the tooltip. No `.ftl` file yet: the strings, their English
+  source text and the file checks come with T1b.
+- **Lane B2's spike, part 1** (2026-11-30): a DirectShow source filter,
+  "Garim Camera", that sends a test picture drawn in code
+  (`platform/windows/`; a spike CLSID, which the product filter does not
+  keep). In the Windows 11 on ARM guest (build 26300, Visual Studio Build
+  Tools 17.14, Smart App Control state 2, the DLLs unsigned):
+  - The four trees build without warnings; the unit tests pass as ARM64,
+    x64 and x86; the Arm64X DLL loads from an ARM64 and from an x64
+    process; every DLL carries control-flow guard, dynamic base and NX,
+    the x64 one CET, and none depends on a separately installed C runtime.
+  - One registration of the Arm64X DLL plus one of the x86 DLL lists the
+    camera in both registry views. The test program reads it as ARM64, as
+    x64 (emulated, through the same Arm64X DLL) and as x86: I420, YUY2 and
+    NV12 at a median interval of 33.3 ms, no repeated frame, restart,
+    pause, a consumer's own allocator, a sample one byte short (nothing
+    written past it), failing and flushing consumers, Stop called from
+    inside the consumer, and unload.
+  - Edge 158 (ARM64, headless, started over SSH) lists "Garim Camera"
+    through `getUserMedia`, opens it at 1280x720 and 30 frames per second,
+    and the page reads the moving bar and the counting frame index.
+  - Two readers at once (Edge and the test program, ARM64 and x64): both
+    read and neither repeats a frame; closing Edge leaves the other
+    reading. While Edge starts, the filter's thread in the other process
+    misses deadlines (gaps up to 214 ms; 7 and 14 ticks skipped in 300),
+    which the test program's steady-state limit counts as a failure of
+    that one pass; alone, and once Edge is up, no tick is skipped. The
+    filter skips and does not burst, as designed. Whether its thread
+    should ask for a higher priority is a question for the lane's design,
+    with precedent.
+  - A browser that has listed the camera and reads nothing: the DLL is
+    loaded in one Edge process, which used 0 ms of processor time in 60 s.
+  - Removal leaves both registry views clean; no crash report appeared.
+  - Not done, and why: Chrome x64, Firefox and Zoom are not installed in
+    the guest, and nobody is logged on at its desktop (a meeting
+    application's preview needs one), so the rows "Chrome x64", "Firefox
+    ARM64", "Firefox opened and closed twenty times" and "Zoom ARM64 and
+    x64" wait for the maintainer. CI's two new jobs first run with the
+    pull request.
+
+- **The maintainer's decisions for phase 1** (2026-11-30; items 1 to 12
+  "as recommended" in the designs of A1a, A2, A5 and A6, item 13 the same
+  day):
+  1. A face lost among several, past the grace period: while another face
+     is detected or held, its remembered region stays covered (ADR-0004).
+  2. The allocation-counting harness uses a test-only
+     `unsafe impl GlobalAlloc` (`rust.md`).
+  3. What `ort` and ONNX Runtime allocate inside a run is excepted from
+     the hot-path rule; four Rust allocations per run (ADR-0007).
+  4. The capture trait hands out a `PooledFrame` (ADR-0013).
+  5. The minimum macOS version is 13.0 (ADR-0013).
+  6. Time comes in on the frame's stamp; no clock type (`testing.md`).
+  7. Faces smaller than about 48 px at 720p (about 3.6 m from the camera)
+     are not reliably covered. Provisional rule: score >= 0.3 and box
+     height >= 32/720 of the frame height; issue #38 tracks it.
+  8. `MAX_FACES` = 32; beyond it the neutral frame.
+  9. A one-slot newest-wins mailbox is a bounded channel (`rust.md`).
+  10. A run that never returns keeps the designed handling (the thread is
+      abandoned and the neutral frame goes out; after a second loss the
+      app needs a restart); a child process would need its own ADR.
+  11. The first fuzz target and `fuzz/` wait for the codecs of B2 and B3
+      (ADR-0014).
+  12. `block2` and `dispatch2` are direct dependencies of `garim-vcam`'s
+      macOS transport (ADR-0011).
+  13. A new face that finds no free record gets the neutral frame; no
+      record is dropped (ADR-0004).
+- **A6, task 1: the capture trait, the pool and conversion** (2026-11-30).
+  `garim-capture` has the `Capture` trait, a pool of `consumers + 2` BGRA
+  slots written only while nobody else holds them, a one-slot newest-wins
+  mailbox per consumer, and the one conversion of NV12, UYVY, YUY2 and
+  BGRA pictures into the working format, cropped to fill and centred
+  (`yuv` 0.8.21, ADR-0016, required as an ordinary version, not an exact
+  pin). Every error and timeout ends in a `StageError` and the neutral
+  frame; a `Debug` of a picture prints lengths, never pixels. Found in
+  review and fixed: `yuv` skips a row pair that is short of a whole
+  chunk without an error, so a cropped or minimally long NV12 picture
+  left its last two rows unwritten and an earlier frame's pixels went out
+  under the new stamp; every output row is now tested for every layout.
+  An allocation test with a counting allocator local to that test file
+  shows no allocation per frame after open. Medians on an Apple M1 under
+  load, 1280x720: NV12 about 0.25 ms, UYVY and YUY2 0.33 to 0.62 ms, far
+  under the 11.1 ms budget; `BUDGETS.md` takes its rows with A1c. Left
+  for task 2: the macOS backend, the removal of nokhwa and of the
+  `expect(dead_code)` marks on the publisher, `NoBackend` only where no
+  backend exists.
+- **Lane B2's spike, part 1, the rows added later** (2026-11-30, after the
+  maintainer allowed installing Chrome and Firefox in the guest). Firefox
+  160 (ARM64, headless) lists "Garim Camera", opens it at 1280x720 and 30
+  frames per second and reads the moving picture; opened, read and closed
+  twenty times: twenty passes, no process left, no crash file. Chrome
+  x64 is not installed: `winget` reported success twice (the enterprise
+  MSI) and left only the updater, cause not found; an x64 consumer
+  reading the Arm64X DLL is covered by the x64 test program. Zoom still
+  waits for someone logged on at the guest's desktop.
+- **A1a, the cover policy** (2026-11-30). `garim-core` has `CoverPolicy`
+  (`policy.rs`): rows checked in the order inference error, time going
+  backwards, new generation, more than `MAX_FACES` (32) tracks or a
+  repeated id, no free record, then the outputs. Margins reach 0.1, 0.3
+  and 0.5 of the box per side; a held or remembered region 1.1, 1.1 and
+  1.5. The policy's grace period (500 ms) decides when a lost face stops
+  being held, not the tracker's longer buffer. Found by the red team
+  running its own sequences against the implementation, and fixed in the
+  design first: after time went backwards a face detected one frame
+  earlier lost its grace and could go out bare under "show as is" (now
+  that row changes no record); a face seen only on a refused frame was
+  not held (now a neutral window of one grace period follows the last
+  refused frame); a person returning under a new id while the old id was
+  still predicted was refused on alternate frames (a stale prediction
+  under a detection adds no record). Eight mutations of the code are each
+  caught by a test; the property tests check detected and held faces
+  against a ledger the test keeps itself, and a third of their cases
+  reach a full table. Costs of the decided rules, as accepted: a
+  remembered patch stays where someone left; with the 64 records full a
+  new face keeps the frame neutral while it stays in the picture. For
+  A2: at most one track per id per frame, or the frame is neutral. For
+  A3: a region's track may be `None` for a held or remembered face.
+  Still owed by a serial documentation task: the comments in `cover.rs`
+  and `signal.rs` that call the margins and the grace period provisional
+  (issue #33 closes with it).
+- **A2, the detector and the tracker** (2026-11-30). `garim-vision` has
+  `YunetDetector` (frames of 1280x720, 1920x1080, 640x480 and 640x360
+  only, reduced by whole-number block averaging; the provisional rule of
+  issue #38; NMS at 0.3; more than 750 boxes is an error) and
+  `FaceTracker` (greedy association by box overlap at 0.3; a missed face
+  held for 1 s as `Predicted`; ids never reused in a generation; more
+  than 32 faces is an error). Measured: no allocation in Garim's code per
+  `detect` or `update`; four allocations and two reallocations inside
+  `ort`'s run (ADR-0007's note corrected from the source count of four).
+  Medians on an Apple M1 under load: pre-processing 0.85 ms at 720p and
+  1.8 ms at 1080p, decoding and NMS 0.08 to 0.23 ms, tracking 0.05 ms,
+  one whole `detect` at 720p 17.3 ms; `BUDGETS.md` takes its rows with
+  A1c. Fifteen mutations of the code were caught by the first test suite
+  and four gaps were closed after review (the NMS threshold was pinned by
+  no fixed input; the broken-detector path; two property tests that a
+  stub passed). Handed to phase 2's design: a run that is slow or never
+  returns needs the pipeline's own time limit and a test there; after a
+  detect error the tracker's `update` is skipped and the frame is
+  neutral, with a test; `NoPerson` must keep coming from the person
+  signal, never from an empty detection list, because the rule drops
+  small faces.
+- **A6, task 2: the macOS capture backend** (2026-11-30).
+  `garim-capture` has `AvFoundation` on the objc2 bindings of ADR-0013
+  (`objc2-av-foundation`, `objc2-core-media`, `objc2-core-video` 0.3;
+  `objc2-io-surface`, which the ADR also names, is not used and not
+  added). nokhwa and the 46 packages only it pulled in are gone, and CI
+  no longer installs `libclang-dev`. What the code does: one device format
+  gives size, code and rate (exact size first, a crop only when one side
+  matches; Chromium's rate tolerance 0.001); the device's own YUV code is
+  asked of the system, `420v` for Motion-JPEG; every plane is bounded by
+  `CVPixelBufferGetDataSize` as Chromium does, and a buffer that fails
+  is refused; unplug, runtime errors and interruptions reach every
+  receiver, and a silence is checked against the device at most once a
+  second; one tear-down serves a failed open and `Drop`, and drains the
+  capture queue before the delegate is released (no precedent drains;
+  Apple's header is silent). No real camera was opened by any worker,
+  reviewer or test. External webcams are found through
+  `AVCaptureDeviceTypeExternalUnknown` on every macOS version, because
+  the binding links `External` strongly and the binary would not load on
+  macOS 13; both symbols are linked strongly, so if Apple removes the
+  deprecated one the app will not start: watch the SDK's release notes.
+  The example `spike_s3` runs on the trait (`list`, `open`, `watch`).
+  Still to be shown with the maintainer at the Mac, in this order: both
+  cameras deliver buffers with a non-zero data size (else every frame is
+  refused and only the neutral frame goes out); the format and pixel
+  code actually delivered; unplug and replug; sleep and wake; the camera
+  light off after close; whether `deviceWithUniqueID` keeps returning
+  the same instance; a permission prompt left open by a process that
+  exits. For phase 5's release check: the four new crates ship no
+  licence file, so the generated licence bundle must be read for their
+  texts.
+- **A1c, the policy's allocation tests and `BUDGETS.md`** (2026-11-30).
+  `CoverPolicy::update`, `reset` and `compose` allocate nothing after
+  construction: a script of 18 frames takes every branch of the policy's
+  rows, and an allocation planted in each of 23 branches of a copy of the
+  policy fails the test. `crates/garim-core/benches/BUDGETS.md` lists
+  every hot-path benchmark with its measured median and sets only the two
+  budgets that have a source (the 33.3 ms frame period; 11.1 ms for the
+  NV12 capture conversion). It says itself that this does not yet meet
+  the rule of a budget per function. Waiting for the maintainer: a split
+  of the frame period per stage, and a measurement on a 2018-class
+  laptop, which nobody has made. Open finding against the 720p30 target:
+  one whole detection has a median of 17.4 ms on an Apple M1 under load,
+  more than half of one frame period for one stage. Still owed: a
+  measurement on a quiet machine (under load the same code gave medians
+  up to three times apart between runs); one shared allocation harness
+  in place of the four local copies (a module in `test_support` needs
+  the maintainer, because it relaxes `forbid(unsafe_code)` under the
+  feature; a file shared across crates needs precedent); the `/bench`
+  skill names a fixtures directory that does not exist.
+- **A5.2, the macOS transport** (2026-11-30). `garim-vcam`'s `SinkCamera`
+  feeds Garim Camera's sink stream (ADR-0011): compose into the private
+  staging buffer, copy into a pool buffer with every padding byte
+  zeroed, unlock, wrap in a sample stamped with host time, enqueue. The
+  two tests A5.1 made obligatory exist
+  (`the_enqueued_image_buffer_comes_from_the_pool`,
+  `the_enqueued_buffer_lies_outside_the_staging_range`). The reader
+  count is `Known` only for the canonical decimal text the extension
+  writes; anything else is `Unknown`. `NotOwner` is judged from the
+  queue's count over a 2 s window, provisional on one precedent. The
+  send path allocates nothing in Garim's code. Proven without the
+  extension only: no automated test starts a stream on the real device.
+  Waiting for the maintainer's hands-on session: the six `#[ignore]`
+  rows of `crates/garim-vcam/src/macos/tests.rs` and the checks listed
+  at the top of that file (among them whether removing a listener waits
+  for a callback in flight, which the documentation does not settle).
+  Known limit: when the stream stop fails the queue is not drained, so
+  up to its capacity of old samples is leaked and only the extension's
+  freshness gate keeps them from being shown late. Next: A5.3, the
+  usage monitor.
+- **A1b, the policy's named scenarios** (2026-11-30).
+  `crates/garim-core/tests/policy_sequences.rs` runs thirteen scripted
+  scenarios (fifteen sequences) through the real `CoverPolicy` and
+  `compose` under all four face-lost settings and three margins. A
+  ledger keyed by ground-truth identity, restated from ADR-0004 and the
+  maintainer's decisions and importing nothing from the policy, judges
+  the state and the pixels of every output frame. The real policy passes
+  every frame; eighteen deliberately wrong policies are each rejected by
+  a named scenario, among them one that forgets a remembered face after
+  2 s and one that does not enlarge a held region. What it does not
+  prove: anything about a real cover (the cover is a stand-in that marks
+  the plan's regions); the margin setting's reach (the policy's unit
+  tests do); faces under 16 px or never detected (decision 7, issue
+  #38: counted as residuals, and every scenario but the declared
+  neighbour case asserts none). For A3's design: the renderer needs its
+  own oracle for blur strength and smoothing. For phase 2: the same
+  sequences use only the public API, so they can drive the whole
+  pipeline. Owed in the serial documentation task: `Cover::cover`'s doc
+  should say that under `Covered` and `Holding` pixels outside every
+  region may be the camera's.
+- **A5.3, the macOS usage monitor** (2026-11-30). `garim-vcam`'s
+  `SystemUsage` implements `CameraUsageMonitor` (ADR-0012 rule 4): each
+  `snapshot` reads the Core Media I/O device list and, for every device
+  but Garim Camera, "running somewhere". Unreadable or dead is `Unknown`,
+  never `NotInUse`; the held device is `InUseByGarim`; a device whose UID
+  cannot be read, is over 1024 units or is not valid Unicode is left out.
+  Decided against the plan's listeners, on precedent: projects that must
+  report a change at once use listeners and read again in each callback
+  (`objective-see/OverSight` `AVMonitor.m`, `Hammerspoon/hammerspoon`,
+  `AerialScreensaver/Aerial`, `home-assistant/iOS`); projects that ask at
+  a moment of their own poll every device with no listener
+  (`timrogers/litra-autotoggle` `src/macos_camera.rs`, 500 ms, a failed
+  read keeps the previous state; `macadmins/nudge`;
+  `samuelcolvin/nextcall`). The trait is poll-only, so Garim polls. One
+  `snapshot` took 3.5 µs in a debug build with two devices. Constraint
+  found in litra-autotoggle: the system updates the device list on the
+  main run loop, so the list follows plug and unplug only while the
+  owning process's main thread runs its loop. The real property reads
+  are proven by no automated test. Waiting for the maintainer's hands-on
+  session: the state follows a physical camera opened and closed by
+  another program (OverSight reports the value sometimes staying on, on
+  Apple Silicon); a camera plugged or unplugged while the app runs
+  appears and disappears; Continuity Camera as the held device reads
+  `InUseByGarim` (the equality of the capture id and the Core Media I/O
+  UID is proven for a built-in camera and one USB webcam only); reading
+  the property lights no camera and raises no prompt. For phase 3:
+  `FakeUsageMonitor` compares Garim Camera's UID exactly, the real
+  monitor ignoring ASCII case.
+- **`garim-core`'s stale doc comments** (2026-11-30). The comments that
+  merged work had made untrue now say what the code does: the grace
+  period (500 ms, no longer provisional; issue #33 closed), the margin
+  fractions, the staging buffer in `OutputLoan::new` and `Published`,
+  and where a `Cover` may leave camera pixels. Waiting for the
+  maintainer: `PolicyConfig::max_plan_age` (500 ms) is still provisional
+  (issue #10); no track has chosen it.
+- **A3.1, the covers that need no artwork** (2026-12-01). `garim-render`
+  has `FrameCover`, the first real `Cover`, with `RenderSettings` (style,
+  cover colour as BGR from the caller, mosaic size). Under `Covered` and
+  `Holding`: the camera picture with every region filled (얼굴 전체) or
+  mosaicked (모자이크). Under the face-lost settings: a strong blur of
+  the whole frame, a solid whole-frame cover, or the camera picture.
+  CPU, integer arithmetic, own code, no run-time dependency, no
+  allocation per frame. Decided in the design, with precedent, and
+  provisional (issue #49, for the maintainer to confirm):
+  - Mosaic: blocks across the region's longer side, 잘게 12, 보통 8
+    (the inference of `cover_artwork_and_2d_mask.md` Q3), 크게 5 (no
+    exact precedent; below the 6x7 blocks per face McPherson et al.
+    2016 still identified). Area-averaged, grid anchored to the frame.
+    Filled instead of mosaicked: a region whose block would be under
+    2 px, a strip under 2 px thin, and a region touching two
+    perpendicular frame edges (clipped on both axes its size no longer
+    tells the face's scale; no precedent, falls back to the stronger
+    cover).
+  - Strong blur: the frame reduced to about 80 px on its long side,
+    four box blurs of radius 2, bilinear back up: a standard deviation
+    of about 3.5 % of the long side at every size, matched to Signal's
+    whole-image blur. Borders clamp, as Signal's blur (RenderScript),
+    Pillow and `obs-composite-blur` do; OpenCV and Chromium's backdrop
+    blur mirror; Skia and the W3C default treat the outside as
+    transparent, which would darken an opaque frame's borders. Limit:
+    across a frame edge the effective strength is about 0.6 of the
+    interior's (any border rule folds the kernel there).
+  Neither is called safe anywhere: a network trained on mosaics
+  identifies faces through all three sizes. Interim, not to ship (issue
+  #50): 마스크 and 이모지 draw the plain fill and a whole-frame image
+  draws the solid colour until A3.2. Measured on an M1 at 720p
+  (medians): pass-through, fills and mosaics of one to eight faces 0.27
+  to 0.51 ms; strong blur 3.55 ms. Finding (issue #51): the mosaic costs
+  the sum of its regions' areas, and 64 near-full-frame regions took
+  29 ms at 720p and 65 ms at 1080p, at or past a frame period; late
+  frames, not exposure; phase 2's design decides (a cap on the area,
+  merging regions, or the pipeline's time limit). Twenty-nine wrong
+  implementations are each caught by a test. Waiting for the maintainer
+  before A3.2: the PNG decoder (with A4's design, ADR-0007), who draws
+  the mask artwork, the six emoji, and phase 1's minimum set of styles.
+  For phase 2: `CoverRegion` carries the clipped rect only, so a face
+  clipped at one edge gets blocks up to its aspect ratio finer; the
+  caller rebuilds `FrameCover` on every new capture generation.
+- **P2.1, the frame loop on fakes** (2026-12-01). `garim-app::pipeline`
+  runs an inference thread and an output thread between one camera
+  receiver and one virtual camera, generic over the detector (`Detect`),
+  the cover and the camera, and tested on the crates' fakes only; no
+  real camera, model, ONNX Runtime or driver is touched, and `main` is
+  still empty. Decided, with precedent:
+  - **A plan covers only the frame it was made for.** The inference
+    thread hands each frame together with its own plan to the output
+    thread (one receiver, a one-slot newest-wins mailbox), so a cover is
+    drawn where the face was in the very frame sent, however fast it
+    moves; the output rate is the inference rate. MediaPipe
+    (`face_detection_mobile_gpu.pbtxt`, `synchronization.md`) and deface
+    keep result and frame together; obs-backgroundremoval and
+    obs-face-tracker draw the newest frame with an older result. A
+    misplaced cover is a bare face; a lower frame rate is not. Cost: on
+    a machine where one detection takes longer than a frame period the
+    output falls below 30 fps (17.4 ms on an M1; a 2018-class laptop is
+    unmeasured). This settles both bullets of issue #10's "old plan"
+    question for this loop; `max_plan_age` itself stays provisional.
+  - **Inference that hangs.** ONNX Runtime has no run timeout and no
+    project found documents a watchdog that falls back; the output
+    thread sends the neutral frame itself when no frame-and-plan
+    arrives within `output_limit`, and does not send a pair older than
+    that in capture time (measured on the injected sleep-counting
+    clock, ADR-0017; checked when taken and again after the cover
+    drew). Ceiling 333 ms (ADR-0011's driver freshness); the value is
+    P2.2's. Residual: a sleep that begins in the about one millisecond
+    between the last check and the copy into driver memory can still
+    send a frame from before it.
+  - **After a panic** the detector, tracker and policy (inference) or
+    the cover (output) are dropped and built again; MediaPipe destroys a
+    failed calculator, obs-backgroundremoval keeps its session.
+  Every error, timeout and panic ends in the neutral frame: tests for a
+  camera unplugged, a capture timeout, a device switch, a frame of
+  another size, inference errors, a hung detector, a late pair, a pair
+  from before a sleep, panics in inference and in the cover, stages and
+  a camera that cannot be built, a failed send, and stop. Twenty-five
+  wrong implementations tried by the implementer are each caught by a
+  test, and so were the red team's, except one in the plan hand-off that
+  a unit test of the mailbox now catches; the loop allocates
+  nothing per frame. `garim-vcam`'s fake gained an observer for these
+  tests (task 1). Not done here, for P2.2 and partly with the
+  maintainer: `main` with the two ONNX Runtime switches and ADR-0007's
+  emptied-environment test; core dumps and error reports off
+  (ADR-0008); the real detector behind `Detect` ("model fails to load"
+  and "runtime cannot be initialised" are tested only as a factory that
+  fails); the real camera and `SinkCamera`; `garim-capture`'s capture
+  clock made public for the loop; the values of the two limits; start-up
+  time; wake from sleep on the real system; the preview (after A4).
+  Open for the maintainer: `testing.md` says "there is no clock type",
+  while this loop takes an injected clock because ADR-0017 needs the
+  sleep-counting one; the rule's wording should say which. Not checked
+  from the Mac: `garim-app`'s clippy for a Linux target (GTK through
+  `tray-icon` does not cross-compile here); CI builds it. A1b's
+  sequence generator still lives in `garim-core`'s integration tests;
+  the loop's sequences are a small local script.
+- **The maintainer's decisions of 2026-12-01.** Asked with the
+  orchestrator's recommendations and answered "all as recommended",
+  then three more answered one by one:
+  1. The two ONNX Runtime switches in `main` and the emptied-environment
+     test belong to the task that first calls `onnx_runtime` from the
+     product binary (`main`), not from `garim-app`'s library code or
+     tests (ADR-0007 and phase 2's text reworded). P2.2a, the real
+     detector behind the frame loop's `Detect`, proceeds.
+  2. On Windows the Media Foundation libraries are delay-loaded and
+     checked before the first call (ADR-0016, amendment): linker
+     arguments from the build scripts of `garim-capture` and
+     `garim-app` (not `.cargo/config.toml`, whose flags a `RUSTFLAGS`
+     variable replaces, as CI's does) and the Media Foundation feature
+     on CI's server runners follow.
+  3. Motion-JPEG frames without Huffman tables: the Linux backend
+     inserts the nine-byte `AVI1` marker and lets `zune-jpeg` fill the
+     empty slots; no tables are inserted and nothing is parsed
+     (ADR-0016 reworded). The fuzz target ADR-0016 asked for falls away
+     with the parsing.
+  4. ADR-0018 accepted as drafted: core dumps and error-report memory
+     are switched off at start-up by system calls in
+     `garim-app::harden`; `libc` and `windows-sys` become direct
+     dependencies; `rust.md` names the module as a third `unsafe`
+     exception. Its unverified cases stay hands-on or guest checks.
+  5. ADR-0019 accepted as drafted, with the model's hash check (`sha2`):
+     fixed places beside the executable, the Rust host as `Garim.app`'s
+     main executable with a camera usage string;
+     `privacy-invariants.md` allows reading the two files from the
+     installation.
+  6. Inside the test guests (Linux and Windows) an agent may use
+     `sudo` and elevated commands for whatever the work needs (first
+     answered as `modprobe` and `rmmod` in the Linux guest only, then
+     widened the same day); never on the Mac. Passwords stay the
+     maintainer's: this works only where no password is asked. What
+     is changed in a guest is recorded.
+  7. Track A4's open points, as recommended in its plan: M1 the app's
+     own top bar; M3 option (b) for platform code; M4 the tray-icon
+     `ksni` feature on Linux (its Unlicense needs a `deny.toml` change,
+     which is confirmed again when that change is made); M6 the new
+     rows of the UI specification; M10 the "not running" pictures by an
+     amendment of ADR-0012; M11 high contrast deferred; the warning
+     glyph in the tray while a bare picture goes out under "show as
+     is". Still the maintainer's to choose: M2, the notice card, which
+     has no recommendation.
+  Not decided by this answer because nothing was recommended: A3.2's
+  questions (who draws the mask artwork, the six emoji, phase 1's
+  minimum set of styles; the PNG decoder goes with A4's design).
+  Standing as provisional: issues #49, #10, #51; the per-stage budgets.
+- **A6 task 3, step A of four: the shared format choice** (2026-12-01).
+  The Windows capture backend (ADR-0016) is built in four steps, each
+  its own pull request: A the choice, B the Media Foundation gate with
+  delay-loading and CI, C samples and the callback on samples built in
+  memory, D the owner thread with open and close. Step A:
+  `choose_format` moved from the macOS backend to
+  `crates/garim-capture/src/choose.rs` unchanged (the same 99 macOS
+  tests before and after), with the ranking as a parameter; and
+  `choose/media_foundation.rs`, the pure choice among a camera's native
+  media types (NV12, YUY2, Motion-JPEG), not yet called. It groups
+  types by subtype and size and sorts them, so the answer does not
+  depend on the order a camera lists them in (first written without
+  the grouping: 29.97 or 15 fps was opened for a request of 30
+  depending on listing order). Tested on the Mac and in the Windows
+  guest (44 tests there, through `scratchpad/winguest/run.sh`, which is
+  how workers run Windows tests). The order of preference is the
+  merged macOS one and the docs now say it: a rate containing the
+  request first, then exact size before cropped, then the lower
+  maximum, then the pixel format. Open, issue #59, to decide with
+  precedent before step D and for the maintainer to confirm since it
+  changes macOS too: when no rate contains the request the highest is
+  opened (24 and 120 offered, 30 asked: 120), where the plan said the
+  nearest. For step D, not settled yet: a guard against a second open
+  while a detached owner thread still closes; the bound on open; a
+  cited precedent for holding the reader's lock across the next read
+  request. Part 2, with the maintainer, blocks any Windows release: a
+  real camera, the drop, unplug, sleep and wake.
+- **Two rule changes approved by the maintainer** (2026-12-01):
+  `engineering.md` allows `cfg(target_os)` in `garim-app`'s `harden`
+  (ADR-0018) and `install` (ADR-0019) modules, which those ADRs need;
+  `licensing.md` records that the Microsoft C++ runtime and toolchain
+  libraries a Windows build links (`delayimp.lib` among them) are system
+  libraries and need no `THIRD_PARTY.md` row.
+- **P2.2a, the real detector in the frame loop** (2026-12-01).
+  `garim-app::pipeline::yunet`: `YunetDetector` implements the loop's
+  `Detect`, and `yunet_factory` loads ONNX Runtime and the model for
+  `Pipeline::start`. Every load failure (runtime missing, a relative
+  path, not a library, a telemetry switch unset, model missing or not
+  the model, an invalid rule) is `Fatal` for the pipeline that met it:
+  neutral frames, the failure in the status, no rebuild; a new pipeline
+  tries afresh. No project read retries a failed load on a timer
+  (obs-backgroundremoval's rewrite, OBS `nv-filters`, MediaPipe); the
+  old obs-backgroundremoval passed the raw frame on such a failure and
+  its rewrite reversed that. Tested through the whole loop on the fake
+  camera and the fake virtual camera with the real runtime and model:
+  a blank scene follows the face-lost setting and the model ran once
+  per frame; each failure ends in neutral frames under "show as is".
+  Nine wrong implementations tried by the implementer are each caught
+  by a test, as are the red team's, except `Environment` mapped to
+  another recovery. `main` is
+  untouched (the maintainer's decision 1 of 2026-12-01). Not covered:
+  a face found by the real model through the loop (the drawn-face
+  helper lives in `garim-vision`'s own tests; owed when it has a home
+  both crates can use: `a_face_the_real_model_finds_is_covered`);
+  `RuntimeError::Environment` (not constructible without `ort`); the
+  model's hash check, which ADR-0019 requires and which goes **inside
+  the factory, on every build**, in the task that adds `sha2`, so a
+  rebuild after a panic is checked as the first build is. Next for
+  `main`: the switches and ADR-0007's test, ADR-0018's `harden`,
+  ADR-0019's paths and hash.
+- **A6 task 3, step B of four: the Media Foundation gate** (2026-12-01).
+  On Windows, `crates/garim-capture/src/windows/available.rs` checks
+  that `mf.dll`, `mfplat.dll` and `mfreadwrite.dll` load from the system
+  directory and hands out a `Ready` token that every backend function
+  calling Media Foundation takes. The build scripts of `garim-capture`
+  and `garim-app` delay-load `mfplat.dll` (the one library imported so
+  far; the other two join in step D with their first import), so a
+  system without Media Foundation starts the process and the gate says
+  no (ADR-0016, amendment). Shown in the Windows guest: without a
+  build script each package's `tests/delay_load.rs` fails ("mfplat.dll
+  was loaded at start"), with it the library loads only on the first
+  call behind the gate. `SystemCapture` on Windows is still
+  `NoBackend`. CI's `windows-latest` test job installs
+  `Server-Media-Foundation` first; whether that works on the runner, how
+  long it takes and whether it asks for a restart was not knowable
+  before the pull request's first run (see the pull request). Known
+  until step D: four binaries that make no Media Foundation call print
+  the linker's LNK4199 ("/DELAYLOAD ignored; no imports found"), which
+  rustc reports as a warning that `-D warnings` does not raise; from
+  step D on that warning means a misspelled name and its red team
+  checks for it. Not exercised: the windows-rs issue 5442 trap (the
+  same library imported under another spelling), which needs a second
+  import to exist.
+- **Decision of 2026-12-01 on the Linux capture backend.** The
+  maintainer chose own V4L2 calls on `uoctl` and `libc` over the
+  `linuxvideo` crate ADR-0016 had named (ADR-0016, second amendment):
+  the crate cannot give a frame's length or index without a slice or an
+  index that panics on a driver's value. The same day the maintainer
+  allowed any `sudo` inside the test guests, so the backend can also be
+  run against a kernel test camera (`vivid`, `v4l2loopback`) in the
+  Linux guest without the maintainer present.
+- **P2.2b T1: `garim-app::harden`** (2026-12-01). The start-up calls of
+  ADR-0018: Linux `prctl(PR_SET_DUMPABLE, 0)` (release builds) and
+  `setrlimit(RLIMIT_CORE, 0)`; macOS the limit; Windows the two error
+  mode flags added to the mode already set and
+  `WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP)`. It returns a `Report`
+  and is not called yet: `main` calls it in T3. `garim-app`'s library
+  now denies `unsafe` outside this module. Tested on macOS, in a Linux
+  container as a non-root user (debug and release) and in the Windows
+  guest; CI's Linux job runs the module's tests once in the release
+  profile, the only one that makes the process not dumpable. Owed:
+  ADR-0018's second confirmation (a CI job that aborts a child holding a
+  marker and searches for it) and its three unverified cases (Windows
+  fast-fail with `LocalDumps`/WER, stack memory in a macOS `.ips`
+  report, Debian's collectors); the status line when a step fails (T3).
+  Not catchable by a test: a failed system call reported as done.
+- **A3.2 T1: the cover artwork** (2026-12-01). `assets/covers/`: the
+  project's own mask drawing (one grey SVG, recoloured at run time; the
+  maintainer asked for a simple drawing, the 3D mask of 4B being the
+  main form) and six Noto Emoji SVGs (1f600, 1f602, 1f60e, 1f431,
+  1f436, 1f43c; unmodified, Apache-2.0, with the folder's notice and
+  the full licence text), each with a 512×512 PNG, and `SOURCES.md`
+  with every hash. Nothing reads them yet. Owed before a binary embeds
+  them: the release archive must carry the Noto licence files (and
+  Pretendard's `OFL.txt`, which it does not carry today either).
+- **A6 task 3, step C of four: the Windows sample path** (2026-12-01).
+  Under `crates/garim-capture/src/windows/`: a Media Foundation sample
+  read in place with its bounds from the lock itself (`sample.rs`),
+  the colour range and matrix read from the media type (`types.rs`),
+  the capture clock, and the source reader callback (`callback.rs`):
+  the next sample requested under the lock the close path takes, a
+  re-entry guard, panics caught at the COM boundary, nothing published
+  after a loss or a close. Tested in the Windows guest on samples
+  built in memory; no device is opened and `SystemCapture` on Windows
+  is still `NoBackend`. `windows-core` is a direct dependency
+  (ADR-0016, third amendment). Decided here with cited precedent: a
+  camera that states no matrix gets the crate's height rule (BT.601 up
+  to 576 lines, BT.709 above), as Qt and Microsoft's DXVA2 page, not
+  BT.709 always as Chromium and Microsoft's enum page. Not tested: a
+  buffer offering `IMF2DBuffer` without `IMF2DBuffer2` (skipped by
+  design); a decoder that pads the picture's height (wrong colour, in
+  bounds; part 2). Step D (the owner thread, open and close) must make
+  the owner thread fail when it cannot enter the multithreaded
+  apartment: the callback's `Send`/`Sync` claim rests on it.
+- **A flaky property test fixed** (2026-12-01, pull request #68).
+  `held_region_contains_the_detected_region_for_every_margin_and_
+  predicted_box` failed about once in sixteen CI runs, only for an
+  empty generated face box, which has no pixel to cover; the product
+  code was right. Follow-up: issue #67 (`Face::first_seen` and
+  `FaceTrack::new` accept boxes `Face::update` would ignore).
+- **Decisions of 2026-12-01, later the same day.** The 2D mask is a
+  simple drawing made by the project's agents, the 3D mask (4B) being
+  the main form; the six preset emoji and how artwork is decoded are
+  the agents' choice (no decoder dependency was needed). `windows-core`
+  is a direct dependency on Windows (ADR-0016, third amendment). The
+  release archive is to carry the licence files of bundled assets,
+  and CI is to require one aggregate check (`ci-ok`) in place of 14
+  names, with text-only pull requests skipping the heavy jobs.
+  Independent work runs in parallel, always (`orchestration.md`).
+- **Decisions of 2026-12-01 on track A4 and Windows capture** (pull
+  request #80 wrote them into the ADRs, the rule and the UI
+  specification). M2: option (c), no notice-card window: the
+  normal-camera notice is section 4's state and strip plus the tray's
+  warning glyph and tooltip (`ui-spec.md` section 6). A4's
+  dependencies are approved (ADR-0007, amendment), `Unlicense` for
+  `ksni` included; `cfg(target_os)` is allowed in `garim-app`'s
+  `platform` module. The artwork A4 needs (tray glyphs, the "not
+  running" icon, the first-run illustration) is drawn by the agents as
+  simple SVGs, and the wording of the new state rows (M6) is drafted
+  by them; both are shown to the maintainer before they merge. The
+  Windows source reader keeps its converters on (ADR-0016, amendment).
+  The ruleset on `main` requires the one check `ci-ok`; the maintainer
+  let the agent make that one switch.
+
+- **A3.2 T2a: the 마스크 and 이모지 covers draw artwork** (2026-12-01).
+  `garim-render` fills each region as before and draws the artwork on
+  top: a square of the region's longer side, turned by the eye line,
+  steadied by a One Euro filter (MediaPipe's formulas and parameters,
+  adapted; listed in `THIRD_PARTY.md`) with one state per track,
+  cleared on a new capture generation. The mask is tinted with the
+  cover colour (grey 128 is the colour; lighter mixes toward white,
+  darker toward black). Float arithmetic is limited to basic
+  operations and square root, so the exact goldens are identical on
+  macOS, Linux (arm64, amd64) and Windows on ARM. Artwork arrives as
+  decoded pixels: embedding and decoding the pictures of
+  `assets/covers/` is T2b (`garim-app`), which first needs the
+  release archive to carry the asset licence files. Provisional
+  budgets from a loaded M1: 2 ms for one face, 10 ms for one face
+  filling the frame; the target-hardware measurement is https://github.com/ndotcom/garim/issues/71. The
+  64-region worst case (about 600 ms) is recorded in #51. Issue #50
+  now covers only the user's image as a whole-frame cover.
+- **CI: text-only pull requests skip the heavy jobs; one macOS job**
+  (2026-12-01, pull requests #70, #79). `scripts/ci_changes.sh`
+  decides; `ci-ok` is the one required check. The macOS leg does
+  clippy, the tests and the camera extension in about six minutes.
+- **The release archive carries bundled assets' licence files**
+  (2026-12-01, pull request #76): `scripts/package_asset_licences.sh`,
+  `about.hbs`, and a sentence in `licensing.md`.
+- **P2.2b, `main`'s first actions, complete** (2026-12-01, pull
+  requests #64, #78, #84). `main` sets the two ONNX Runtime switches
+  first, then `harden()` (ADR-0018), logging, and `run`. `install`
+  finds the runtime library and the model at ADR-0019's places; the
+  detector is built only from model bytes whose SHA-256 was verified
+  and is loaded from memory. A debug build has `--self-check`. Owed:
+  ADR-0018's marker-in-memory CI job and its three unverified cases;
+  ADR-0019's check on the built bundle; the emptied-environment proof
+  on a release binary. `anyhow` left the workspace (`CLAUDE.md` and
+  `rust.md` still name it for binaries).
+- **A3.2 T2b: the cover artwork is embedded and decoded once**
+  (2026-12-01, pull request #81). `garim-app::artwork` decodes the
+  PNG artwork with eframe's own decoder; JPEG pictures are decoded
+  with `zune-jpeg` (ADR-0007, amendment; pull request #83, which also
+  aligned `rust.md`'s platform sentence with `engineering.md`).
+- **A6 Linux, steps (a) and (b)** (2026-12-01 and 2026-12-02, pull
+  requests #77, #85). Garim's own V4L2 calls on `uoctl` and `libc`
+  (ADR-0016, amendment): nodes are listed (capture nodes only;
+  `Permission` when nothing is listed and a node refused access), a
+  camera is opened on the capture thread within 10 s and streams
+  YUYV; a poll error is decided by one `DQBUF` (`ENODEV` is
+  `NotFound`); the device is torn down before the thread parks.
+  Proven on the kernel's `vivid` driver in the Linux guest (1280x720
+  at 30 fps, 61 frames in each of two two-second rounds, closed and
+  opened again). Step (c), Motion-JPEG, is in work; a real camera is
+  part 2.
+- **A4-1, A4-2, A4-3** (2026-12-02, pull requests #87, #88, #86).
+  The state view's strings in English and Korean with the loader
+  (`sys-locale` is new; the English wording is a draft the maintainer
+  still reads, listed in #87); the settings file (`settings.toml`,
+  read per key without failing, written through a temporary file,
+  unknown keys kept); the pure decisions on which display and buses a
+  Linux session may use.
+- **Found for A4-3b (2026-12-02), waiting for the maintainer.**
+  ADR-0010 passes the X display on as `unix:N`. libxcb 1.16 and later
+  read a value starting `unix:` as a socket path (libxcb commit
+  09525553; xcb issue 73), and in the Linux guest (libxcb 1.17, Xvfb
+  with TCP off, `strace` on `xdpyinfo`) `unix:99` did not open, `:99`
+  and `unix/:99` opened over the Unix socket only, `:98` with no
+  socket tried TCP on 127.0.0.1, and `unix/:98` did not. Proposed:
+  pass on `unix/:N`. Also read from source: libdbus treats an empty
+  session address as unset and looks one up, GLib and zbus fail it;
+  `accesskit_unix` 0.24.1 always connects to the session bus first.
+- **A status race in tests, not in the product** (2026-12-02, pull
+  request #90). The inference thread publishes `capture` and
+  `inference` after the pair is in the mailbox, so the status can be
+  one update behind `sent`. Requirement on A4-4: the window repaints
+  on every status change, and `Status`' doc says so.
+- **Test guests** (2026-12-02, pull request #89): privileges inside
+  the guests are used without asking (`orchestration.md`). The Linux
+  guest has passwordless `sudo`, its user is in group `video`, and
+  `xvfb`, `x11-utils` and `strace` are installed.
+- **Open for the maintainer (2026-12-02).** The `unix/:N` form above;
+  whether the preview may run the camera while only the window is
+  open (`ui-spec.md` section 4 says yes, `CLAUDE.md` says Garim wakes
+  only while an application reads the virtual camera).
+- **Decisions of 2026-12-02.** The X display is passed on as `unix/:N`
+  (ADR-0010, amendment). The camera also runs while Garim's own window
+  is shown, for the preview, and stops when the window is closed,
+  hidden or minimised (`CLAUDE.md`, `ui-spec.md` sections 1 and 4).
+  The preview is shown as it is sent, not mirrored.
+- **Decisions of 2026-12-02, the window.** Until the tray exists,
+  closing the window quits Garim on every system (`ui-spec.md` 4.3).
+  The 배경 control is added with the background effect in phase 4; the
+  window shows two controls until then (`ui-spec.md` section 4).
+  Development runs in lanes, one session each, with a coordinator
+  (`orchestration.md`, `docs/lanes.md`).
+- **A4-5's design (2026-12-02): shared texts.** ADR-0020 (proposed):
+  Garim's own top bar is the window frame. ADR-0012, amendment: how
+  fast "the preview is closed" is known. `ui-spec.md`: buttons arrive
+  with their screens; the permission panel is worded per system; what
+  closing the strip hides; the preview's text equivalent; nine state
+  rows whose wording is a draft the maintainer reads. The rows added
+  to section 4's table rank as section 3 orders them; the as-is row
+  ranks with the existing as-is row.
+- **For A4-7 (first run and Help).** It also owns how Garim recovers
+  from a camera that could not be opened while the window stays open
+  (a retry rule, with precedent). A4-5's loop keeper does not retry by
+  itself: the next attempt comes when the window is shown again. Its
+  first child process on Linux must not inherit ADR-0010's corrected
+  environment unchanged.
+- **Accepted by the maintainer on 2026-12-02**: ADR-0020 and the
+  wording of the state rows and of the per-system permission panel
+  added to `ui-spec.md` that day.
+- **Decisions of 2026-12-02, housekeeping.** A session may remove the
+  `target` directory of its own merged or abandoned worktree
+  (`orchestration.md`, "Lanes"). `scripts/run_spike_s3_linux.sh` may
+  require its crash-report flag only while `core_pattern` pipes to
+  apport: with a plain file pattern and the core limit at 0 it goes on
+  and says that no collector is set; a pipe to any other program is
+  still refused (the Linux lane makes the change, with
+  `privacy-reviewer`).
+- **A4-5 S1: theme and fonts** (2026-12-02, pull request #101). `garim-app::theme` holds the tokens of `design/tokens.json` as committed Rust constants (42 colours for light and dark, nine text styles, spacing, radii, sizes) with a test that fails on any difference from the file; the three Pretendard faces are embedded unmodified and bound to three egui families, no other font registered; `theme::apply` installs both styles, follows the system theme and is light when the system reports none (Linux until the portal read exists). Owed in shared files: `design/tokens.json` names `PretendardVariable.woff2` while three static `.otf` ship; `THIRD_PARTY.md`'s SEED row should also name `crates/garim-app/src/theme/tokens.rs`.
+- **Accepted by the maintainer on 2026-12-02**: ADR-0010's two
+  amendments (how the start-up check is applied on Linux; one portal
+  call for the colour scheme); the wording of the row "Garim stopped
+  while an application may still hold an as-is picture" (badge "멈춤");
+  `linux-vcam.md` names v4l2loopback's licence as GPL-2.0-or-later.
+- **A4-5 S3a: the window's state table** (2026-12-02, pull request #105). `view_model::window_row`/`window_view` replace `state_row`/`state_view`: the state shown is chosen by one total rule table from the picture on screen (its own frame's policy), the last composed frame, the last frame a reader took (kept across loops), the loop's liveness, the readers and the virtual camera's session. A bare face that is on screen or may be held by a reader is always warned and never green; a preview is asked for only for a live loop; the rows `ui-spec.md` section 4 gained have their content and strings (26 English strings are drafts the maintainer still reads, listed in #105); notice strips can be closed for one occurrence. An exhaustive test runs 171,072 fact combinations against a separate oracle. Nothing calls it until the main view lands.
+- **A4-4: liveness and the preview hand-off** (2026-12-02, pull
+  request #97). The output thread copies each composed frame into one
+  of three recycled pictures for a reader the window holds; a preview
+  can only be made from an output frame. `Status` gains `composed` and
+  `composed_frames`; `view_model` tells a stuck loop from them (1 s).
+  The copy costs about 0.2 ms at 1280x720 on a loaded M1 (provisional).
+- **A6 Linux, step (c): Motion-JPEG** (2026-12-02, pull request #95),
+  the last step of part 1. Frames get the `AVI1` marker and are decoded
+  by `zune-jpeg` in strict mode; the picture buffer is cleared before
+  every decode, after a review reproduced rows of an earlier frame
+  inside a new one. Not proven on a device (`vivid` offers no
+  Motion-JPEG); the benchmark is issue #94.
+- **Where each lane stands (2026-12-02, evening).** Windows: B2's
+  spike, part 2, measured on a branch that is not merged. Linux: A4-3b
+  (the start-up environment) and B3's spike in review; the real-camera
+  switch in `spike_s3` designed. UI: A4-5's steps S1 and S3a merged,
+  the loop keeper in review, the shell waits for A4-3b. Coordinator:
+  the macOS spike script's switch waits for the Linux lane's; the real
+  loop source and the scenarios through the loop wait for the loop
+  keeper; the macOS sink ownership rule (ADR-0011) waits for
+  measurements on the installed extension (hands-on).
+- **Not yet proven on macOS, and it blocks lane B's exit there**: the
+  driver test "a format chosen by the consumer". The behaviour exists
+  (one format; a request is logged and ignored), but only a reader
+  against the running extension can show it: a hands-on row.
+- **The camera switch in the macOS spike script** (2026-12-02).
+  `scripts/run_spike_s3.sh`'s `case`, `watch` and `system-rate` refuse
+  first of all unless `GARIM_OPEN_REAL_CAMERA` holds its exact value;
+  the script never sets it; `list` is not gated. A test with stubs
+  (no camera) runs in the macOS CI job and keeps the value equal to
+  the example's. The spike's counters property, feeding modes and test
+  picture in `platform/macos` (ADR-0011: "do not ship") stay until the
+  Rust host replaces the container app, because the hands-on
+  measurements still use them.
+- **B3's spike, tools** (2026-12-02, pull request #106). `spike_b3` (an example of `garim-vcam`, Linux only) feeds a `v4l2loopback` device with a drawn test picture through Garim's own V4L2 calls and prints the module's client-usage events; `platform/linux/spike/reader.html` reads the device in a browser and logs numbers only; `colours.py` holds the colour tables. No measurement yet: the guest runs come next and feed ADR-0022. A throwaway CI run showed that a hosted `ubuntu-24.04` runner loads the packaged module 0.12.7 (run 46579714512), so a CI job for the device tests is possible; 0.12.7 has no usage event.
+- **The camera switch in the tools** (2026-12-02, pull request #108). `spike_s3`'s `open` and `watch` refuse, before any call into the capture backend, unless `GARIM_OPEN_REAL_CAMERA` holds its exact value; `list` is not gated; the Linux runner's `case` and `system-rate` refuse the same way and never set the variable. Checked in the Linux guest on `vivid` under `strace`: a refused command opens no `/dev/video*`. Still open: the Linux runner's `case` mode cannot measure until it is rewritten for the capture trait (with the crash-report guard change of #102); the macOS and Windows runners' `system-rate` modes are not gated.
+- **A4-5 S2b-1: the loop keeper** (2026-12-02, pull request #110). `garim-app::keeper` is the thread that owns the frame loop for the window. The window reports each full UI pass (`shown`, a one-second lease, because a minimise is not reported on macOS and Wayland) or `not_shown`, and reads a copy (`view`, `take_preview`); none of its calls waits behind a start, a stop or a join, and dropping the keeper never joins. The camera runs while the window counts as shown or a reader keeps the loop; at a stop the keeper drops the camera handle before it joins the loop (ADR-0012 rule 3). No retry by itself (A4-7 owns recovery). `LoopView::published` keeps the policy of the last frame the transport accepted across loops. In `pipeline/`: each `PreviewImage` carries its own frame's policy; `PreviewStop`; `StatusHandle`.
+- **A4-3b: the start-up environment on Linux** (2026-12-02, pull request #109). On Linux the app settles its environment at start-up as ADR-0010's amendment describes. The first process image decides which X display and buses its libraries may see, asks `org.a11y.Bus` for its address over the validated session bus (zbus, a wait of 5 s on its own thread), and starts itself again once with the corrected environment and a marker holding its pid; the second image checks that it holds exactly that environment and otherwise exits 1. `platform::settle_start_environment()` returns `Settled` (which only that module can build, for the window to require), `NoLocalDisplay` or `Failed`; `start::run` exits 1 on `Failed`. Measured in the Linux guest on the built binary with hostile inherited variables: one restart, every governed variable as the table says, one close-on-exec Unix socket to the session bus, no IP socket, the accessibility bus found.
+- **Lane B2's spike, part 2** (2026-12-02; branch `spike/vcam-win-part2` at 173192e, measuring code that is not merged). In the Windows 11 on ARM guest (build 26300, over SSH: session 0, nobody logged on, the session's processes inside OpenSSH's job; Edge 158 and Firefox 160 ARM64 headless; unsigned binaries; Smart App Control state 2 before and after):
+  - ADR-0009 item 1: a code-free Arm64X forwarder in front of a plain ARM64 and a plain x64 DLL loads from an ARM64 and from an x64 process and, registered by hand, is read by the ARM64 and x64 test programs and by Edge. Its target registers its own path, so a forwarder cannot register itself. Both forms work, so the merged image is used, as the ADR says.
+  - ADR-0009 item 2: with a plain ARM64 DLL and a plain x64 DLL under two CLSIDs, the ARM64 and x64 test programs, Edge and Firefox each list both cameras and can open only the one of their own architecture (`0x800700C1`; "Could not start video source"). So a second CLSID is out and Arm64X stays. Zoom and Teams were not run.
+  - ADR-0012 rule 2, a helper started detached from inside the reader (a stub that reports its job and token through its exit code): it starts from the test program as ARM64, x64 (emulated, through the Arm64X DLL) and x86, from Edge's capture process and from Firefox, with the reader's integrity level and token. Started plainly it stays in the reader's job. Asked to break away it leaves the job wherever the job allows it; a job that forbids it refuses the start with error 5, and a plain start then works. Asking only when the job kills on close and allows breakaway (Firefox's own rule) left the helper in a job when the reader was Firefox. A killed reader takes the helper along only when both sit in a kill-on-close job the helper could not leave. The start cost 1 to 48 ms; the first start of the x86 helper 3.1 s.
+  - Defender (real-time on) recorded no detection and Code Integrity no event; in evaluation mode Smart App Control logs none, so that says nothing about it. No crash report.
+  - Not measured: a low-integrity reader (over SSH a low-integrity process may not create a window, so COM's apartment-threaded start fails with access denied; a constructed low token itself works), an AppContainer reader, a reader on a logged-on desktop, a UAC-filtered token (`runas /trustlevel` kept high integrity and an S4U task at least privilege ran elevated; the medium rows use a constructed token: restricted, Administrators deny-only, label lowered), Zoom and Teams. These wait for the hands-on session, which builds from the branch.
+- **Decisions of 2026-12-02, phase 2.** Which camera: the system's
+  default camera where the system names one, else the first listed,
+  never Garim Camera, until the camera picker exists. Where no virtual
+  camera exists (the extension missing or not approved; Windows and
+  Linux before their drivers) the loop still composes and shows the
+  preview, and nothing leaves the process (ADR-0023, reserved). The
+  roadmap's "profile" and "low light" sequences are sequences of
+  detector behaviour (misses within and beyond the grace period;
+  jittered boxes and intermittent misses): they test the policy and
+  the loop under an unreliable detector, not the detector's accuracy.
+- **Found, not yet reproduced: issue #112.** With more faces than
+  `MAX_FACES` the tracker errors before the policy sees the frame, so
+  the policy's neutral window after a refused crowd frame may not open
+  in the loop. The scenario test (P2.3b) runs it and reports.
+- **B3's spike, results** (2026-12-02; Ubuntu 26.04 aarch64 guest, v4l2loopback 0.15.3, headless Chromium 158 and Firefox 154). A loopback device fed from Rust with `write()` at 1280x720 is listed and read by both browsers at 30 frames per second in YUYV and in I420, colours as BT.601 limited range. With no writer process there is no usable camera at all. One consumer at a time: a second reader fails to start. When the writer is killed or hangs, a reader gets the module's timeout image within the timeout (0.3 s at 333 ms) if `timeout` and an image are set; without a timeout Firefox keeps the last real frame and, with `sustain_framerate`, both browsers get it repeated without end. A second writer taking over under a streaming reader restores the picture within a frame. The usage event arrives under two ids on Ubuntu, with a reader's start, stop and death, and not on enumeration. A user in group `video` creates devices and sets controls without root; loading the module needs root. PipeWire lists no node for the device. A hosted `ubuntu-24.04` runner loads the packaged 0.12.7. Not run: suspend (the guest has no wake alarm), Zoom, modules before 0.15.
+- **Lane B2's spike, part 2, one more row** (2026-12-02, measured for ADR-0021; belongs under the part 2 entry). Named objects made with default security, opened from other integrity levels (same guest, over SSH; readers at medium and low through the constructed token): a section made by a medium-integrity process is opened for reading at high, medium and low integrity and for writing at medium and high only; its event is refused to a low-integrity process. Made by a high-integrity process, the section is readable at all three levels and writable only at high, and the event is refused at medium and low. So the transport sets explicit security descriptors (ADR-0021).
+- **A4-5 S2a-1: the start path** (2026-12-02, pull request #113). `start::run` takes the window opener and a writer; with no argument it calls the opener only for `StartEnvironment::Settled` (still a placeholder that logs and exits 0), and with no local display or a failed start it writes one localised line to standard error and exits 1 (ADR-0010's "exits with a message"); `--self-check` and usage errors are unchanged. `platform::SYSTEM` names the build's system for layout and wording. `i18n::Strings` loads `state.ftl` and the new `start.ftl`, checks each against its id list, and passes `$system` to every message; the camera-permission panel is worded per system. Behaviour change: on Linux, starting Garim with no argument and no local display exits 1 with the line, where it exited 0 before. Drafts the maintainer still reads: the two start lines (Korean and English) and the English permission wording, listed in #113.
+- **ADR-0021 accepted** (2026-12-02): the Windows transport is a
+  read-only shared section of three frame slots that the filter polls,
+  with a table of readers. Accepting it approves `cbindgen` (MPL-2.0)
+  as a pinned build tool that no crate depends on, and amends
+  `windows-dshow.md`, ADR-0002 and ADR-0010's virtual camera row. Its
+  provisional points (how the host is started, the access
+  measurements, three slots) are confirmed in the hands-on session.
+- **ADR-0022 accepted** (2026-12-02, pull request #115). The Linux virtual camera: the host writes a `v4l2loopback` device with Garim's own V4L2 calls, one whole frame per `write`, YUYV at 1280x720 in BT.601 limited range, the format fixed for the life of the device; the module's timeout image at 333 ms is the placeholder (`sustain_framerate` stays off), so a killed, hung or stalled host is replaced by the kernel module itself; a small per-user helper (`garim-camera-helper`, in `platform/linux/`) holds the device while the host is not running, shows the "Garim is not running" picture through that image and starts the host on the module's usage event, so "always listed" (ADR-0012) means "while the helper runs" on Linux; one consumer at a time; the minimum module is 0.15.0 and there is no `inotify` or `/proc` fallback for wake-up; the module is loaded only by the user's action (the command shown, `pkexec modprobe` offered on a click), and the helper creates Garim's own device through the control device without root; the backend lives in `crates/garim-vcam/src/linux/`, with `uoctl` and `libc` as its Linux-only dependencies; the device tests get a hosted CI job that builds the module from an upstream 0.15 tag; a PipeWire `Video/Source` node stays a later, separate transport. Lane B3's backend may start.
+- **The Linux start-up tests end in a usage error** (2026-12-02, pull request #120). The tests in `crates/garim-app/tests/linux_start_environment.rs` that prove the Linux restart now end in a usage error (`--self-check --garim-test-unknown`, exit 2) instead of an idle start, so no window mode is reached once the window shell opens a window on an idle settled start.
+- **ADR-0021 and ADR-0022 accepted** (2026-12-02, pull requests #121, #115): the Windows and the Linux virtual camera transports.
+- **A4-5 S3b: the main view** (2026-12-02, pull request #118). `garim-app::window` has `picture` (`PreviewTexture`: one egui texture from a `PreviewImage`, one reused image buffer), `pass` (`Preview::pass` per full UI pass: tells the keeper the window is shown, adopts the loop's reader, clears the picture when the loop is not live or changed, on the first pass and after a gap of more than a second by either clock, takes the newest picture and picks the state table's view for the policy of the very texture it returns) and `main_view` (the 16:9 frame, the solid badge, the strip that grows inside the frame and is never cut, the permission panel; the frame is an image node labelled by the badge and strip, the badge a polite live status node). Nothing in the binary calls them yet. It also fixed a test of #110 that failed by timing about once in a hundred runs (`a_status_handle_outlives_its_pipeline`).
+- **The system theme on Linux** (2026-12-02, pull request #122). `platform::system_theme(&Settled) -> Scheme` in `garim-app` reads the system's colour scheme once per process; on Linux it is the one portal call of ADR-0010's amendment (`ReadOne` on `org.freedesktop.portal.Settings` for `org.freedesktop.appearance` `color-scheme`, the deprecated `Read` only when `ReadOne` is an unknown method) over the session bus the start-up settle permitted, bounded at 5 s; `Light` on every failure, for "no preference", and off Linux. Measured in the guest's GNOME session: 6 to 35 ms warm; 1.5 s with the portal stopped first; once 4.3 s right after a heavy build; one `AF_UNIX` socket and no IP socket. The maintainer decided (2026-12-02) that the read stays blocking before the window opens, as Qt does it, rather than opening light and switching.
+- **Decisions of 2026-12-02, evening.** ADR-0022 corrected: the
+  module's usage event is the transport's reader signal, not the
+  monitor of other cameras, which is decided later for Linux. The
+  window gains a row for a Garim Camera that is listed but cannot be
+  fed: yellow "연결 안 됨" with the live picture (`ui-spec.md` section 4;
+  ADR-0023, in design). The Linux theme read stays blocking before the
+  window opens.
+- **The USB camera is passed to a guest by a rule in the guest's
+  `.vmx`** (`usb.autoConnect.device0`), applied at the guest's start:
+  `vmrun` cannot attach a USB device to a running guest. First used
+  for the Linux guest on 2026-12-02.
+- **Two tests that failed by timing are fixed** (2026-12-02, pull requests #118, #125). `a_status_handle_outlives_its_pipeline` waited on the wrong moment. Tests in `garim-app` that assert on log lines now capture through one test-only helper (`garim-app::test_log`): one `fmt` subscriber installed once for the test process, each thread's lines kept in that thread's buffer; `settings::tests::an_oversized_file_gives_defaults` had failed in about 7 of 30 runs of plain `cargo test` since #88 (tracing-core decides once per process whether a callsite is enabled). The same exposure in `garim-capture`'s `teardown.rs` is issue #119.
+- **The named scenarios run through the whole loop** (2026-12-02, pull request #123): 15 scenarios, each under every face-lost setting and margin, through a real `Pipeline` with the real tracker, judged by garim-core's ledger; three scenarios new (`profile`, `low_light`, `fast_motion`). `crowd_above_the_limit` fails through the loop and is left out until issue #112 is fixed.
+- **Linux capture, part 2, the rows that need no hand** (2026-12-02; the C922 through VMware's USB pass-through into the Linux guest; counts, timings and error kinds only). One device listed, the metadata node left out. Motion-JPEG chosen and decoded at 1280x720 (30 and 60) and 1920x1080; YUYV chosen at 640x480; a size not offered refused before any stream; open 0.3 to 0.5 s, first frame 0.13 to 0.14 s, close 0.25 s. Frame pacing is NOT proven on this path: the system's own reader gets a quarter (YUYV) to a half (Motion-JPEG) of the nominal rate through the pass-through; truncated Motion-JPEG frames the driver does not flag arrive now and then and are skipped by the decoder as designed (33 to 98 of about 350 per run); one YUYV run ended in `Timeout` (`Retry`) after a 2 s gap. Open: unplug, a camera held by another program, sleep, pacing on real hardware; a counter per refusal kind is issue #127.
+- **The Linux runner of `spike_s3` rewritten** (2026-12-02, pull request #126). `scripts/run_spike_s3_linux.sh` runs the capture trait's example: `list`, `case <n> <size> <fps|max>`, a new `watch` (the example in the background with the caller's input, its PID given to the in-use probe, one report on `quit` or on a signal), `system-rate` unchanged; the crash guard follows the decision of 2026-12-02 (the flag only while `core_pattern` pipes to apport; any other pipe or a socket pattern refused either way; a file pattern needs no flag), and `core_pattern` is compared after each run. `scripts/test_run_spike_s3_linux.sh` tests the output-reading helpers, the `case` readings and the guard's table on fixture text. Proved in the guest on `vivid` and on the C922.
+- **For B3-3 (the Linux helper), from B3-1's design reviews** (2026-12-02): the v4l2loopback timeout-image load must not assume 4K pages (the module rounds its buffer to whole pages; 16K and 64K arm64 kernels give a longer buffer); the device's colourspace is whatever its first setter at that size asked (the module does not update it when only the colourspace differs), so the helper asks for the same one as the host.
+- **CI runs the Linux runner's own tests** (2026-12-02, pull request #129): `scripts/test_run_spike_s3_linux.sh` in the Linux rows of the test job, so the runner's output readers and its crash-guard table are checked on every code change.
+- **Windows capture, part 2, the rows that need no hand** (2026-12-02; `origin/main` at 89af11e, the example `spike_s3` built in the Windows 11 on ARM guest, a Logitech C922 passed through by VMware's USB rule, nobody logged on; `GARIM_OPEN_REAL_CAMERA` set on each run's own process only; counts, timings, types and error kinds, no frame looked at or stored). `list` names the camera in 1.8 ms and needs no variable; `open` without the variable refuses with exit 2. With it, the Media Foundation backend opened, read 300 frames and closed, exit 0, five times: 1280x720 at 30 (twice), 640x480 at 30, 1920x1080 at 30 and 1280x720 at `max` (60 per second). Open took 1.2 s the first time and 0.09 to 0.12 s afterwards; the first frame 0.28 to 0.82 s; close 0.32 to 0.41 s. The median interval was 32.0 ms at 30 and 16.2 ms at 60, the worst single interval 49 to 437 ms (pacing through a USB pass-through is not the backend's). In every run the active format was NV12 at the size and rate asked, with no generation change, no pool or late drop and nothing refused; the camera was listed and opened again at once after each close. No TCP or UDP endpoint belonged to the process while it streamed, no file appeared in the temp directory or the workspace, no crash dump, no process left. Not shown: the Motion-JPEG route (the system offered this camera as NV12 at every size and rate tried); which native types were offered; whether `formats()` lights the lamp. Still for the maintainer's session: unplugging while open, a second program holding the camera, sleep and wake, Windows N, a driver that never flushes. Guest change: `usb.autoConnect.device0 = "0x046d:0x085c"` in the guest's `.vmx` and one restart.
+- **The window opens** (2026-12-02, pull request #131, A4-5 step S2a-2). `garim-app` with no argument opens Garim's window on every system: the frame of ADR-0020 (macOS: the system's buttons in a full-size content view, content after a 92-point inset; Windows and Linux: undecorated, transparent, a 12-point rounded fill, own close button, top and bottom resize zones), the top bar with the app name, and the eframe app, which runs the preview's pass only on a full pass and paints from that pass, ends the demand when the system reports the window not visible, and quits on close. No camera loop is wired yet, so the binary shows "멈춤"; `cargo run -p garim-app --example fake_video` shows the window on synthetic video. Seen on the Mac only; ADR-0020's table lists what waits for the guests and for a hand on the mouse. A4-5's steps S1, S2a, S2b, S3 are merged (#101, #105, #110, #113, #118, #131); S4 (the two controls) comes after the tray. The window's application id is `me.netwalk.garim`.
+- **The Windows spike runner refuses to open a camera without the switch** (2026-12-02, pull request #128): `scripts/run_spike_s3_windows.ps1` and a checked-in test script; proved in the guest (41 checks, six mutants). This replaces the earlier line that named the Windows runner's `system-rate` as ungated.
+- **The window in the Linux guest** (2026-12-02, `fake_video` on main at e0c3ebd; Ubuntu 26.04 aarch64, GNOME on Wayland; X11 rows through the session's XWayland; synthetic video). Wayland: starts and the loop runs (`Neutral`, then `Covered`); nothing could be seen or clicked from outside the session (the shell refuses screenshots and input), so every visual and pointer row on Wayland is for a hands-on session; with the screen locked the loop stopped by itself 1.4 s after start. X11: the window opens at 420x588, 32-bit, undecorated, and mutter adds no decorations; it draws (top bar, preview with its badge and the cover, body); the corner pixels are unpainted (transparent); a move request is honoured; the width is fixed at 420 and the height resizes; minimise stops the loop 296 ms after the request and restore brings it back in 0.2 s. Not done: a real pointer drag, pointer resize, the close button, the move shortcut. A foreign destroy of the X window makes winit 0.30.13 panic (`x11/window.rs:1200`), after which the process ends (not the close button's path). Guest changes: `gnome-screenshot`, `xdotool`, `x11-utils`, `imagemagick` installed; the session unlocked for the runs.
+- **The capture crate's warning count survives parallel tests** (2026-12-02, pull request #130, issue #119): the macOS test that counts warnings uses a test-only helper with one subscriber for the process and a counter per thread, the pattern of `garim-app::test_log`.
+- **Decisions of 2026-12-02, night** (all as recommended). ADR-0004 amended: after a tracker error neutral frames continue for one grace period (issue #112). On Linux the timeout image is the neutral frame until the "Garim is not running" drawing exists (ADR-0022). ADR-0008 records the diagnostic counters beside the capture trait, with two new ones (issue #127, pull request #132). `Unlicense` joins `deny.toml`'s allow list when the tray's `ksni` dependency lands (ADR-0007's amendment of 2026-12-01; tray-icon 0.27 without defaults, `ksni` 0.3.8). One instance per user is guarded by a lock on an empty file in the configuration directory; a second launch says so and exits; bringing the first window forward is a later task (ADR-0010). The tray shows the Camera glyph while a bare face is being sent (ui-spec section 3). ADR-0021 gains the rule for a scan that comes late.
+- **For the hands-on sessions, added 2026-12-02.** Windows: the Motion-JPEG route (the system offered the C922 as NV12 everywhere). Any system: a dim room with a real camera (the provisional 167 ms capture timeout against a camera that falls below 6 fps). macOS: whether approving the camera extension raises a device-list event for a running process; whether a Mac whose only camera is external lists it before camera permission is granted; whether the 5 s backstop notices a dead device id; saved window state for the bundled app. Windows and Linux: the window rows that need a pointer (ADR-0020's table).
+- **The window in the Windows guest: not judged yet** (2026-12-02, `fake_video` on main at 30b8c72, run over SSH: session 0, nobody logged on). The window does not open there: no desktop composition (`Setting transparent window is failed`, 0x80263001) and the system's software OpenGL 1.1 (`egui_glow requires opengl 2.0+`); one error line, exit 1, nothing left behind. That says nothing about a logged-on desktop. All of ADR-0020's Windows column is for a hands-on session, and its first row is new: does the guest's logged-on desktop open the window at all. A risk named by the UI lane, not a proposal: a Windows session without OpenGL 2.0 (a virtual machine without a 3D driver, some remote sessions) cannot open Garim's window with the glow backend; if that turns out to matter, the renderer needs a decision with precedent.
+- **A counter per refusal kind in the capture diagnostics** (2026-12-02, pull request #132, issue #127). `Diagnostics` has `flagged` (buffers the system marked as damaged) and `undecoded` (compressed frames the decoder refused); the Linux backend counts each skipped frame once, by the first check it fails (the driver's flag, the length, the decode), where it had put all of them into `out_of_bounds`; macOS and Windows report 0 for the two new counters; `spike_s3` prints `refused_flagged=` and `refused_undecoded=`. Which frames are skipped or published is unchanged (ADR-0008's record).
+- **The window follows the Linux desktop's light or dark setting** (2026-12-02, pull request #134): the opener asks `platform::system_theme` once before the window opens and passes it as the theme egui uses when the system reports none (`theme::apply(ctx, fallback)`, `Parts::fallback_theme`); macOS and Windows keep following the system's own report. Not yet seen in the Linux guest.
+- **`Unlicense` is an allowed licence** (2026-12-02, pull request #139): `deny.toml`'s allow list and `about.toml`'s accepted list, ahead of the tray's `ksni` dependency (ADR-0007). The six crates already licensed `Unlicense OR MIT` stay listed under MIT in the release bundle.
+- **The tray's state model** (2026-12-02, pull request #140, A4-8 step T2): `view_model/tray.rs` has `tray_view(facts, wanted)` with the seven-row order of ui-spec section 3, `quit_allowed` and `close_action`; `i18n/*/tray.ftl`. Nothing calls it until the run-time step. Recorded with it for lane B3: Quit with an unknown reader count rests on the driver showing its own "not running" picture, so B3 is accepted only with the guest tests that a reader gets the timeout image after the host exits, is killed or hangs.
+- **A finding in v4l2loopback: a reader can be handed a buffer nobody wrote** (2026-12-02, the Linux guest, module 0.15.3, 5 of 5 runs; cause read in the module's source at v0.15.4). After the last opener closes, the module frees its frame buffers; the next writer's `S_FMT` allocates new ones without clearing them (`allocate_buffers`: "FIXME: set buffers to 0") while the write position is kept, so a reader that starts right after the new writer's first frame can get one frame the writer never wrote. The guest's kernel zeroes new pages (`CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y`), so it was zeros there; on a kernel without that option it is whatever the reused pages held. A fresh device's first take is the same. Garim's answer (lane B3, in design): a take ends by writing the placeholder 32 times, the module's maximum buffer count, before any real frame, so every buffer a reader can get was written by Garim; device row `the_first_frames_after_a_take_are_never_unwritten`. B3-3's helper must prime too (ADR-0022's helper paragraph gains a sentence). Whether to report it to the module's project is the maintainer's decision.
+- **B2-1, the Windows transport's layout** (2026-12-02, pull request #138): `garim-vcam` has `windows::layout`, pure and compiled on every system: ADR-0021's four `repr(C)` structs with every size and offset as a constant tied to them by assertions (frames header and slot header 64 bytes, a slot 3 686 464, the frames section 11 059 456; readers header 32, record 8, readers section 288), and the rules the host runs over copies of shared memory: writing and checking a header (ten identity fields, named in order), the slot and sequence values of a write, and the scan of the readers table with the late-scan rule. The filter's header `platform/windows/src/garim_transport.h` is generated from that one file by `cbindgen` 0.29.4, formatted with clang-format 19.1.5, checked in, and regenerated and compared in CI; its `static_assert`s pass under MSVC as ARM64, x64 and x86. `fuzz/` exists (ADR-0014) with two targets over these rules; the CI job found a planted bug on Linux x64 within its ten seconds (run 46627672398) before the bug was reverted; `cargo deny` also runs over `fuzz/`. Not here: any named object, mapping or Windows call (B2-2), the filter's reading (B2-3). For B2-3: the filter closes `Readers` and `Wake` whenever it closes `Frames`.
+- **Decisions of 2026-12-02, late** (all as recommended). ADR-0023 accepted (the loop composes and previews where no virtual camera is fed; `SystemCamera`; the session values "not started" and "not feeding"; the start tried once per pass; `garim-app`'s `source`), with one sentence in the ADR counting as the record for items that are `pub` for integration tests. ADR-0017 amended (`capture_now`, the default device). ADR-0021 amended (`windows` for `garim-vcam`; the instance check is ADR-0010's lock file; a host below medium integrity is refused by the transport too; the filter closes all three objects together; the late-scan sentence holds while the host scans about once a second). The `deny.toml` exception for `libfuzzer-sys` (NCSA) confirmed. v4l2loopback's unwritten buffers: Garim keeps `write`, reads the device's buffer count and primes every buffer at a take, states the residual window in ADR-0022, and the fault is reported to the module's project (the maintainer sends or approves the report). The tray: ui-spec section 3's decision table; a refused Quit says why in a dialog inside the window (section 5); the macOS accessible-name gap recorded (section 8); the Windows taskbar's light or dark read from one registry value, a fourth `unsafe` exception in `rust.md`. `licensing.md` names Unlicense.
+- **For the hands-on sessions, added 2026-12-02, late.** macOS: App Nap with the window hidden, a meeting app reading and another app in front (Activity Monitor's App Nap column, `pmset -g assertions`, output frame intervals, with and without an activity assertion; the lifecycle phase's input). Linux, Wayland and X11: whether the dark window's body is painted black or left transparent.
+- **One Garim runs per user** (2026-12-02, pull request #143; ADR-0012 rule 2, ADR-0010's lock-file row). A window start takes an exclusive lock (std's `File::try_lock`) on the empty file `garim.lock` beside the settings file, after the start environment has settled and before the window opens, and holds it while the window runs; a second start says "가림이 이미 실행 중이에요." and exits 0; a lock that cannot be tried says so and exits 1; neither opens a window (`instance.rs`; `start::run` takes `lock` between `open_window` and `messages`). Seen in CI on Windows: the lock is exclusive against other handles. Known: a second start with no console does nothing visible (bringing the first window forward is a later task with its own ADR-0010 row); a system with no configuration directory no longer starts; every way of starting the loop must take this lock, the later start by a reader included; anything that clears the configuration directory must leave `garim.lock` alone while Garim runs.
+- **The Windows spike runner's `case` is usable again** (2026-12-02, pull request #150): `scripts/run_spike_s3_windows.ps1` takes `case <width>x<height> <fps|max>` as the Linux runner does and reads the example's present lines; a new `scripts/test_run_spike_s3_windows_case.ps1` tests its reading without a camera. Proved in the guest (the new test, the gate test, nine mutants) and by two runs on the C922 (`1280x720 30`: 300 frames at a 31.98 ms median; `1280x720 max`: 60 per second at 16.54 ms). The in-use probe does see the capture trait's Media Foundation reader while it streams. A `watch` mode on Windows waits for the hands-on session.
+- **The capture clock and the default device** (2026-12-02, pull request #149, P2.3 T2; ADR-0017's amendment): `garim_capture::capture_now()` on every system is the reading each backend stamps its frames with (confirmed by reading on all three: no frame is stamped from the system's own buffer timestamp); `Capture::default_device` is the first camera listed; on macOS the listing leaves Garim Camera out, on Linux and Windows that is issue #148.
+- **For ADR-0021's "Not verified" list, measured in the Windows guest by lane B2 (2026-12-02; elevated, session 0; medium and low by a thread impersonating a lowered copy of the token).** Verified and to be struck from the list: the explicit descriptors from an elevated host (created and read back: owner the user, protected DACL, medium no-write-up label); the owner-rights entry (the user's own open for writing is refused); the owner read back from an elevated host. A create on a taken name returns 5 (access denied) when the existing object carries Garim's descriptor, 6 (invalid handle) when an object of another kind holds the name, 183 (already exists) when the existing object has an open descriptor: all three mean "taken". A low-integrity creator asking for a medium label gets 1314. A medium reader reads `Frames`, cannot map it for writing, claims a record and sets `Wake`; a low reader reads `Frames` and can write nothing. The label reads back with the auto-inherited flag (`S:AI(ML;;NW;;;ME)`). The slot write costs about 5.3 ms a frame in the guest (a virtual machine, composing the neutral frame included; not a reference machine).
+- **Decisions of 2026-12-02, last.** The tray's four glyphs approved (#141). ADR-0022: the writer primes every buffer at each take and clears `keep_format`; the helper keeps a descriptor on the device for its whole life; the residue of the module's uncleared buffers is stated as a "Bad" consequence; writing through mapped buffers is lane B3's next step (the text is filed when its red team has closed). ADR-0021: `Readers` and `Wake` carry an owner-rights entry and grant SYSTEM; "below medium" is judged on the effective token. The report to the v4l2loopback project is approved in wording; its final text, with the direct-mapping paragraph, is shown to the maintainer before it is posted.
+- **Order in phase 2, corrected 2026-12-02.** The real loop source (T3) merges after the window's row for "Garim Camera cannot be fed" (issue #145): since T1a the session reads "not feeding" for the whole of a transport's start (milliseconds; 57 to 174 ms for a process's first Core Media I/O call), which the interim mapping would draw as the stopped row at every launch. The pipeline's status gains `transport_start` so that the row can tell a start in flight from a failed one.
+- **macOS has a tray** (2026-12-02, pull request #153, A4-8 step T3; the glyphs #141). A menu-bar status item (tray-icon 0.27, a template image at 16 pt from the 32 px glyph render) whose glyph, tooltip and first menu line show the state (`tray_view`), with 가림 열기 and 가림 종료; closing the window hides it when a tray exists and ends the camera's demand in the same pass; the tray is kept current every 500 ms while the window is not drawn; the tray's Quit is refused while an application is known to read Garim Camera, the window coming forward with the reason in a dialog. `tray-icon` is built without its default features (28 packages of the GTK tree left `Cargo.lock`; `ksni` 0.3.8, `arc-swap`, `crossbeam-queue`, `task-local` entered). No tray on Windows or Linux yet: closing still quits there. Known: on macOS the reader count is unknown today, so Quit always goes ahead in practice; hidden to the tray Garim does not yet start for a meeting app; a status item that does not fit the menu bar is hidden by the system with no signal. A4-8's steps T0 to T3 are merged (#143, #141, #140, #153); left: the Windows tray, the Linux tray with the tray-host check, single-instance activation.
+- **For the hands-on sessions, added 2026-12-02 (the macOS tray, nobody has seen it).** The status item's icon and tint in a light and a dark menu bar, its size, the menu, hide on close and restore, Quit, a Dock click while hidden, minimise, App Nap.
+- **For lane B3-3 (the Linux helper), from the coordinator (2026-12-02).** With the helper, "the helper holds the device and nobody reads" is the resting state and must not read as a failed start: the transport tells Garim's helper from a foreign writer; in the helper-held state `start()` answers `Ok` without taking the device, readers are `Known(0)`, and the session is one the window draws as resting (`Owner` with `Known(0)` already does, by the UI lane's reading of its rows); when a reader arrives the host's next `start()` takes the device, primes, and the neutral frame goes first. The helper needs a documented way to stop, and uninstall stops it first (the module cannot be unloaded while it holds the device).
+- **The uncleared frame buffers are reported to the v4l2loopback project** (2026-12-02): https://github.com/v4l2loopback/v4l2loopback/issues/678 (the maintainer's decision to post it on GitHub; the approved text; the proposed fix is `vzalloc` at allocation). ADR-0022's "the report to its project is the maintainer's to send" is to read "reported, issue 678" in the next docs change.
+- **The pipeline's status names a failed transport start** (2026-12-02, pull request #156): `Status::transport_start`, for the window's row of issue #145 to tell a start in flight from a failed one.
+- **ADR-0022 records the module's uncleared frame buffers** (2026-12-02, pull request #155): every take clears `keep_format` and primes every buffer; the helper keeps a descriptor on the device; the residue is stated as a "Bad" consequence; writing through mapped buffers is lane B3's next step. For the module's source, its GitHub repository is the reference (main at 480d12b1 on 2026-11-22; the GitLab copy is five months behind).
+- **Sharing the Mac** (2026-12-02): a lane's build container is given a processor limit, and a heavy run is announced when another lane has a guest run planned; an unlimited container starved the Windows guest until SSH dropped (load near 50).
+- **B2-2, the host's Windows transport** (2026-12-02, pull request #159). `garim-vcam` has `SectionCamera`, Windows' `SystemCamera` (ADR-0023): it creates ADR-0021's three named objects with their descriptors (owner the user; the user, SYSTEM and owner rights; medium no-write-up label), writes finished frames into the three-slot section under the sequence rule with a fence after the odd store, counts readers from the table on a worker thread (first scan at once, then on `Wake` or each second), refuses to start below medium integrity, never waits in `start` (one real try a second; a held name reads `NotFeeding`, then `NotOwner` after two seconds), and allocates nothing per frame. Shown in tests at medium and low integrity with privileges dropped, in the guest and on both GitHub Windows runners. `fuzz/Cargo.lock` regenerated for the `windows` entries. Not yet: the session never reads `Owner` or `DriverAbsent` on Windows (issue #158, with the filter); nothing reads the section until B2-3; `section_host` has not run against a filter.
+- **The window says "연결 안 됨" when Garim Camera cannot be fed** (2026-12-02, pull request #161, issue #145): yellow, with the live covered picture and the strip "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요", shown when the transport's session is not feeding and its last start failed (`Status::transport_start`), whatever the reader count; a transport start in flight reads "준비 중"; the tray shows the mask with dot for the row; the bare-face rule is unchanged.
+- **The drivers' "not running" pictures are owed** (issue #163, track A4): until they exist every driver shows the plain neutral frame in their place (Linux by ADR-0022; Windows' filter by the same decision; macOS still has the spike's drawing).
+- **The real camera loop: the window shows the default camera's covered preview** (2026-12-02, pull request #157, P2.3 T3; ADR-0023 decision 5). `garim-app::source`: a file check first (the runtime library's path absolute, both files present; what only loading shows is issue #133), the default device, one consumer at 1280x720 and 30 fps, the pipeline with the preview on and the capture clock, provisional limits (167 ms capture timeout, 333 ms output limit). A reader count that is not known does not keep the loop (provisional until phase 3). `main` uses it in place of the placeholder; development builds take `--onnxruntime` and `--model` for the window too. From this merge on the plain binary opens a real camera while its window is shown: workers and reviewers run tests, `--self-check` and the examples only. Nobody has looked at a real camera through it yet: the first look is a hands-on session with the maintainer. Known: first run on macOS with the camera permission undecided fails the start and nothing retries until the window is shown again (A4-7); hidden to the tray on macOS the loop stops although a meeting application reads, until the reader count is known (B1a); on Linux and Windows the default device is the first listed (issue #148).
+- **The fake transport can keep failing its start** (pull request #167, issue #162): test support for the window's standing "cannot be fed" row.
+- **CI**: the formatting job's toolchain install failed three times on the runner on 2026-12-02 and passed on rerun (issue #165).
+- **Decisions of 2026-12-02, the last round.** The two controls under the preview approved (their look, the six emoji's Korean names, the English strings, their behaviour: ui-spec sections 4 and 8). ADR-0021: a reader whose running graph is stuck may hold the view; the notice's third case; three slots confirmed by measurement; a reader lapped by a live host is not told "not running"; the filter trusts `Frames` only with an explicit label of medium or higher. ADR-0022's decision list carries the accepted residue, `privacy-invariants.md` names it, and ADR-0017 has one output conversion rule (#164).
+- **For the hands-on sessions, added 2026-12-02 (last).** The first look at a real camera through the window (the camera permission prompt is the maintainer's; first run on macOS needs the window shown again after allowing). The controls in the dark appearance and with VoiceOver, Narrator and Orca; a held arrow key against the live cover. Windows: does Zoom, Teams, a browser or OBS ever sit in a running graph without pulling frames (minimised, camera off): the stuck-reader case of ADR-0021.
+- **The two controls under the preview; A4-5 is complete** (2026-12-02, pull request #166, step S4). 가리는 방식 (four equal segments) and the second control in a slot of one height (six swatches for 마스크 색 / 가림 색, three sizes for 모자이크 크기, six emoji drawn bare with a corner badge); the 배경 row's place kept empty; each control is one Tab stop and a radio group; a choice reaches the loop in the same pass and is written to the settings file once it has stood for 500 ms, on hide and at exit; the settings the controls do not own pass through a save unchanged. A4-5's steps: S1 #101, S2a #113 and #131, S2b #110, S3 #105 and #118, S4 #166. Hands-on rows for it: the dark appearance, the screen readers, a held arrow key against the live cover, Windows and Linux.
+- **The "연결 안 됨" row is pinned over delivered frames** (2026-12-02, pull request #170, test only, on #167's `set_start_fails`): the row stays over three delivered frames while every transport start fails, each frame's covered picture is shown, the start is tried again on each, nothing is handed to the driver, and the row goes when the failure clears. Closes the gap #161 named.
+- **The reader watch, part 1 (phase 3's first task)** (2026-12-02, pull requests #171 and #172). ADR-0012 amended: one `ReaderWatch` per host process in `garim-vcam`, the one source of the reader count for the host's decisions; macOS first (the extension's count read and listened to with no feed and no stream, Garim Camera looked up again on device-list changes and every 5 s; `Unknown` while absent, not alive, before the first look or once two looks were missed: never older than 10 s of awake time); none on Linux and Windows until their host-start tasks. Nothing reads it yet. Next: the keeper's input (with lane A4's recovery plan), then App Nap, then starting a host that is not running (B1's spike). Hands-on rows: no permission prompt from the bundled application; the watch survives the extension being replaced; a reader starting changes the count within a second; Core Media I/O delivers on the watch's queue. CI: issue #173 (macOS runner jobs cancelled unassigned after 15 minutes).
+- **Found by lane A4's survey for failed starts (2026-12-02), each with its owner.** First run on macOS does not recover by itself after the camera permission is allowed (the request's completion handler is to reach the keeper as "try again now": coordinator and A4). A capture error never ends or restarts a running loop, and nothing reopens a device (a cross-lane hard call in A4's recovery plan). The app bundle has no `NSCameraUsageDescription` yet (B1d; its text is the maintainer's). Windows: another program holding the camera is not mapped to "busy", and Media Foundation clients may share a camera without any failure (lane B2 measures first). Issue #133: whether a loop whose detector cannot be built keeps the camera (the same plan).
 - **B3-1, the Linux virtual camera's writer** (2026-12-02, pull request #169). `LoopbackCamera`, Linux's `SystemCamera` (ADR-0023): finds Garim's v4l2loopback device by its label, takes it as writer (1280x720 YUYV, BT.601 limited, `keep_format` 0, the timeout image the neutral frame, 32 priming writes), writes one whole frame per `write` converted from BGRA with ADR-0017's one rounding rule, reports "not feeding" on a held device and "driver absent" without one. Ten device rows pass in the Linux guest on v4l2loopback 0.15.3; the uncleared-buffer residue is as ADR-0022 item 7 states. With it every system has its host-side transport on main. Not in it: creating the device (B3-2), the helper (B3-3), CI on a real module (B3-4), the usage monitor (B3-5), mapped output buffers. `BUDGETS.md` row owed: `output/bgra_to_yuyv_1280x720` 633 / 640 / 647 µs on the Apple M1 under load, budget not set.
 - **The Linux capture backend never lists or opens Garim's own camera** (2026-12-02, pull request #177; issue #148 closed). A node whose sysfs name is `Garim Camera` is refused before it is opened (the listing skips it; opening by id is "not found"), with a backstop on driver plus card after `QUERYCAP`; other loopback devices stay listed; the label and driver name are checked against the writer's source by a test; checked in the guest under strace. Accepted and stated in the module: an unreadable name means one open judged by the backstop; containers that renumber devices; a foreign device with the same label. Windows: measured not to apply (Media Foundation's listing does not show the DirectShow filter). `Capture::default_device` is thereby safe on every system.
 - **B2-3a, the Windows filter reads the host's frames section** (2026-12-02, pull request #176). The DirectShow filter no longer draws a test picture: on each tick it reads `Frames` (ADR-0021): opened by name read-only, trusted only when its owner is the user (compared by value) and it carries an explicit label of medium or higher, its header checked by the same verdict as the Rust side (the fuzz seeds replayed in C++), the newest slot read under the two sequence checks with barriers, a frame shown only while younger than 333 ms by its stamp, converted from BGRA to I420, YUY2 or NV12 by ADR-0017's rule. With no fresh frame it sends the neutral frame (both placeholder kinds until #163); a reader lapped by a live host is not told "not running". The view is kept while the graph runs and closed from the control thread on pause and stop, and when a stream ends (ADR-0021 gained the accepted sentence on a stream ended by the consumer's own failure). Measured in the guest: conversion 1.2-1.5 ms a frame native, 4-7 ms emulated, no lapped tick; three slots confirmed. CI registers the filter and reads it through a DirectShow graph per reader kind (x64 and x86 on Intel; ARM64, x64 and x86 on ARM) against the Rust test host and with none, asserting content only. Not yet: the reader's record and `Wake` (after the reader watch), starting the host, the product CLSID and registration check (#158), `QueryAccept` (#175), cadence and real consumers (hands-on).
