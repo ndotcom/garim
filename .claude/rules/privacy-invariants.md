@@ -26,15 +26,30 @@ that weakens one needs an ADR and explicit user approval.
   running" frame and core dumps and error reports are switched off at
   start-up, so no frame reaches disk.
   One more stated exception, on Linux only, accepted by the maintainer on
-  2026-12-02 (ADR-0022, "What the maintainer decided", item 7): the
-  v4l2loopback module allocates its frame buffers uncleared, so for a few
-  milliseconds when Garim takes the device a reader that starts streaming
-  at that instant can be handed memory Garim did not write, which on a
-  machine that captures can be a raw camera frame. Garim primes every
-  buffer at each take and its helper keeps the device open; the exception
-  ends when the module clears its buffers or Garim writes through mapped
-  buffers. It excuses nothing else: no path of Garim's own code may send
-  the raw frame.
+  2026-12-02 and narrowed when Garim's writer began to queue mapped
+  buffers (ADR-0022, "What the maintainer decided", item 7): the
+  v4l2loopback module allocates its frame buffers uncleared. Garim fills
+  every buffer before it starts its stream, so once Garim's take has
+  cleared the module's `keep_format` control, a reader that streams is
+  not handed memory Garim did not write (in the device tests on 0.15.0,
+  0.15.3, v0.15.4 and the module's main; 0.15.1 and 0.15.2 are admitted
+  and not measured). What remains: (a) if another program left
+  `keep_format` set, a reader can stream what that program left (its
+  frames, or memory the module did not clear) until Garim's take clears
+  the control; (b) a program that requests, maps or dequeues the
+  device's buffers itself without starting a stream, in the milliseconds
+  of a take before Garim has filled them, can read memory the module did
+  not clear, which on a machine that captures can be a raw camera frame,
+  and keeps what it mapped; (c) when a reader that is already streaming
+  owns fewer buffers than the device has, Garim writes only those, and a
+  program that maps the device's memory itself can read the others,
+  which hold what earlier writers wrote, or memory the module did not
+  clear if nothing was written to them since they were allocated. In
+  none of these does Garim send the memory. The part about memory the
+  module did not clear ends when the module clears its buffers at
+  allocation; what other programs wrote to the device is theirs and
+  stays outside Garim's reach. The exception excuses nothing else: no
+  path of Garim's own code may send the raw frame.
 - Every detected face is covered; there is no "only my face" mode, because
   telling faces apart would be recognition.
 - Tests for every new vision/render feature include a "model returns
