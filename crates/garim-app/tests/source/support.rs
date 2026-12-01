@@ -173,13 +173,16 @@ pub fn transport(
     }
 }
 
-/// A source of `capture`, `detector` and the bundled pictures.
+/// A source of `capture`, `detector` and the bundled pictures, with no
+/// detector check: the binaries on fakes must not load ONNX Runtime, and
+/// `onnx_runtime` keeps a loaded runtime for the process whatever path is
+/// asked next.
 pub fn source<M>(
     capture: TestCapture,
     detector: Result<DetectorSource, StageError>,
     make: M,
 ) -> Source<TestCapture, M> {
-    Source::from_parts(capture, detector, artwork::load(), make)
+    Source::from_parts(capture, detector, artwork::load(), make).without_detector_check()
 }
 
 pub fn start(source: &mut impl LoopSource) -> Result<Started, StageError> {

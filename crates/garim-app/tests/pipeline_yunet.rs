@@ -262,6 +262,14 @@ fn the_bundled_model_passes_the_hash() {
 }
 
 #[test]
+fn the_detector_check_passes_on_the_bundled_model() {
+    assert_eq!(
+        garim_app::source::detector_builds(&source(bundled_model())),
+        Ok(())
+    );
+}
+
+#[test]
 fn a_wrong_expected_hash_ends_in_neutral() {
     let setup = at_accepted_size(FaceLostSetting::ShowAsIs);
     let wrong = DetectorSource {

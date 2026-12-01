@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The real loop source on fakes: the file check before any camera opens,
-//! which camera it opens and how, that frames reach the loop, that it
+//! The real loop source on fakes: the file check and the detector check
+//! before any camera opens, which camera it opens and how, that frames reach the loop, that it
 //! closes what it opened when a start fails, and what its signals say
 //! before and after the virtual camera exists, with and without the
 //! process's reader watch.
 //!
 //! The runtime library here is a file that is not a library, so no test of
-//! this binary loads ONNX Runtime; the real detector's test is in
+//! this binary loads ONNX Runtime: a load is tried and fails, and a failed
+//! load is not remembered for the process. The real detector's test is in
 //! `source_yunet.rs`, since `onnx_runtime` keeps a loaded runtime for the
 //! process whatever path is asked next.
 
@@ -19,6 +20,7 @@
 #[path = "source/support.rs"]
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -142,6 +144,92 @@ fn an_installation_that_cannot_be_read_fails_the_start_before_any_camera_opens()
     let mut source = source(capture, Err(DETECT_FATAL), plain_transport());
     assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
     assert_eq!(record.opens(), 0);
+}
+
+/// What the device list answers in the order tests: a start that returns it
+/// asked for a camera.
+const DEVICE_LIST_ASKED: StageError = StageError::capture(CaptureErrorKind::Permission);
+
+/// A capture whose device list answers [`DEVICE_LIST_ASKED`].
+fn capture_that_reports_the_device_list() -> TestCapture {
+    TestCapture {
+        devices: devices(Err(DEVICE_LIST_ASKED)),
+        ..capture()
+    }
+}
+
+fn detector_does_not_build(_: &garim_app::pipeline::DetectorSource) -> Result<(), StageError> {
+    Err(DETECT_FATAL)
+}
+
+/// Calls of [`counted_check`]; only the order test installs it.
+static CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+fn counted_check(_: &garim_app::pipeline::DetectorSource) -> Result<(), StageError> {
+    CHECKS.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+#[test]
+fn a_detector_that_cannot_be_built_fails_the_start_before_a_camera_opens() {
+    let capture = capture_that_reports_the_device_list();
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport())
+        .with_detector_check(detector_does_not_build);
+    // The check's error, not the device list's: no camera was asked for.
+    assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn the_detector_is_checked_after_the_files_and_before_the_camera() {
+    let missing = repository_file("models/yunet/no_such_file");
+    let mut missing_file = source(
+        capture_that_reports_the_device_list(),
+        Ok(detector(missing, bundled_model())),
+        plain_transport(),
+    )
+    .with_detector_check(counted_check);
+    assert_eq!(start(&mut missing_file).err(), Some(DETECT_FATAL));
+    assert_eq!(CHECKS.load(Ordering::SeqCst), 0, "checked before the files");
+    let mut files = source(
+        capture_that_reports_the_device_list(),
+        Ok(files_that_do_not_load()),
+        plain_transport(),
+    )
+    .with_detector_check(counted_check);
+    assert_eq!(start(&mut files).err(), Some(DEVICE_LIST_ASKED));
+    assert_eq!(CHECKS.load(Ordering::SeqCst), 1);
+}
+
+/// Built without the helper, so the check is the one `from_parts`
+/// installs: the library does not load, so the start fails before the
+/// device list is asked for.
+#[test]
+fn a_source_from_parts_checks_the_real_detector() {
+    let capture = capture_that_reports_the_device_list();
+    let record = capture.record.clone();
+    let mut source = garim_app::source::Source::from_parts(
+        capture,
+        Ok(files_that_do_not_load()),
+        garim_app::artwork::load(),
+        plain_transport(),
+    );
+    assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
+    assert_eq!(record.opens(), 0);
+}
+
+/// The helpers' sources have no check, so files that do not load reach
+/// the camera and the pipeline's lazy build.
+#[test]
+fn a_source_without_a_check_starts_as_before() {
+    let capture = capture();
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(record.opens(), 1);
+    drop(started);
+    assert_eq!(record.closes(), 1);
 }
 
 #[test]

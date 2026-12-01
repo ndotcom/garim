@@ -40,7 +40,8 @@ fn start_opens_the_default_camera_and_frames_reach_the_preview() {
     let capture = capture();
     let record = capture.record.clone();
     let files = detector(library_path(), bundled_model());
-    let mut source = source(capture, Ok(files), transport(|_| {}));
+    let mut source = source(capture, Ok(files), transport(|_| {}))
+        .with_detector_check(garim_app::source::detector_builds);
     let mut started = start(&mut source).expect("the source started");
     assert_eq!(record.opens(), 1);
     let mut reader = started.pipeline.take_preview().expect("a preview reader");
