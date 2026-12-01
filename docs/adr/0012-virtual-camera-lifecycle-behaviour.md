@@ -141,3 +141,48 @@ L368-371). The second is pinned by the test
 A window that is fully covered counts as not shown where the system
 reports it (macOS, X11): eframe gives one signal for "covered" and
 "minimised" on macOS.
+
+## Amendment, 2026-12-02: a running host with no loop knows the reader count
+
+Rules 2 and 3 open and close the camera on the reader count of ADR-0011,
+but until now the host read that count only through a feeding transport,
+so a host hidden to the tray (no loop, no feed) could not learn that a
+reader had arrived. This amendment (accepted by the maintainer on
+2026-12-02) says where the count comes from then.
+It covers a host that is already running; starting a host that is not
+running stays as rule 2 describes.
+
+- **One watch per host process.** `garim-vcam` gains `ReaderWatch`, made
+  once at start-up by `system_reader_watch()` and kept until exit. It
+  keeps the reader count current with no feed and no stream, opens no
+  camera and handles no frame. It is the one source of the count for the
+  host's decisions; the feeding transport's own reading is not used for
+  them. Precedents: in OBS's camera extension, akvirtualcamera's service
+  and v4l2-relayd the count has one source each (driver, broker, kernel
+  module); v4l2-relayd is the one whose producer reads it while not
+  producing, subscribed with the initial state.
+- **macOS first.** The watch reads the extension's reader-count property
+  (ADR-0011) and listens for its change, and re-reads every 5 s as
+  ADR-0011 says of the feed; it looks Garim Camera up again when the
+  device list changes and at each re-read, so a host started before the
+  extension is approved, or across an extension update, recovers by
+  itself. Measured on a Mac with the extension enabled, with no feed and
+  no stream: the count read correctly 600 times of 600 at about 4 µs a
+  read, and the system's privacy log showed no camera request. That the
+  bundled application raises no permission prompt for it is likely, not
+  yet seen (hands-on). Windows and Linux get their watches with their
+  host-start tasks (B2, B3); until then `system_reader_watch()` answers
+  none there and the host behaves as before.
+- **An unknown count never opens the camera.** While Garim Camera is
+  absent, not alive, or its count cannot be read, the watch answers
+  "unknown", and no loop is started on it (rule 2: "only while the reader
+  count ... is above zero").
+- **A stated bound.** If the extension stops answering without leaving
+  the device list, the last count can stand until the next 5 s re-read.
+  Worst case: the camera stays open about 5 s with no reader. Rule 3's
+  "at once" holds in every other case.
+- **Not decided here** (with the keeper's design, lane A4, as a further
+  amendment): how long a running loop is kept when its count turns
+  unknown, and when a start that a reader asked for is tried again after
+  it failed. Precedent read so far: no comparable project retries on a
+  timer; v4l2-relayd tries again at the next count change.
