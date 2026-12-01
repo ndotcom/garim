@@ -599,6 +599,41 @@ fn a_reader_leaving_while_hidden_stops_the_camera() {
     assert!(rig.capture_closed());
 }
 
+/// The keeper's behaviour when a source's signals answer `keeps_loop ==
+/// false` on an unknown count (this rig's `FakeSignals` carries its own
+/// copy of that rule): with the window hidden the loop stops, and nothing
+/// starts it again until the window is shown, since a stopped loop has no
+/// signals. The real source's rule itself is pinned by
+/// `keeps_loop_is_true_only_for_a_known_count_above_zero` in
+/// `tests/source.rs`.
+#[test]
+fn an_unknown_count_with_the_window_hidden_stops_the_loop_for_good() {
+    let faults = Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Unknown))),
+        ..Faults::default()
+    };
+    let mut rig = rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        faults,
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.keeper().not_shown();
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    for _ in 0..3 {
+        rig.wait_turn();
+    }
+    assert_eq!(rig.view().phase, Phase::Idle);
+    assert_eq!(rig.starts(), 1, "a loop started with the window hidden");
+    rig.show();
+    rig.running(2);
+}
+
 #[test]
 fn quit_during_a_start_closes_the_loop_it_started() {
     let mut rig = rig_attempting(Arc::new(|_| Attempt::HoldThenStart));

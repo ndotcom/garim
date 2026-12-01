@@ -4,12 +4,13 @@
 //! Here rather than in `main.rs` so it can be tested.
 //!
 //! A release build accepts no argument. A build with debug assertions also
-//! accepts `--self-check`, with `--onnxruntime <absolute path>` and
-//! `--model <path>` (ADR-0019), which loads the runtime and builds one
-//! detector, so the order of `main`'s first actions can be observed from
-//! outside (ADR-0007). No argument opens the window, through the opener
-//! `main` passes in, once the one-instance lock `main` also passes in is
-//! taken; no mode here opens a camera.
+//! accepts `--self-check`, which loads the runtime and builds one detector,
+//! so the order of `main`'s first actions can be observed from outside
+//! (ADR-0007), and `--onnxruntime <absolute path>` with `--model <path>`
+//! (ADR-0019), always together: with `--self-check` the self-check loads
+//! them, without it the window's camera loop does. No `--self-check` opens
+//! the window, through the opener `main` passes in, once the one-instance
+//! lock `main` also passes in is taken; no mode here opens a camera itself.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -17,13 +18,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use garim_core::StageError;
-use garim_vision::DetectionRule;
 
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::instance::{InstanceLock, Refusal};
-use crate::pipeline::{DetectorSource, yunet_factory};
+use crate::pipeline::yunet_factory;
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
@@ -38,8 +38,10 @@ pub const START_IDS: &[&str] = &[
 /// What the arguments ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// No argument: open the window.
-    Idle,
+    /// No `--self-check`: open the window, whose loop loads the runtime
+    /// and the model from the paths of `--onnxruntime` and `--model`, or,
+    /// without them, from the installation (`install::installed`).
+    Idle(Option<Paths>),
     /// Load the runtime and build one detector, then exit: from the paths
     /// of `--onnxruntime` and `--model`, or, without both, from the
     /// installation (`install::installed`).
@@ -90,15 +92,15 @@ pub fn report(hardened: &Report) {
 ///
 /// [`UsageError`] for any argument when `accept_development` is false; else
 /// for an unknown, repeated or value-less argument, or for `--onnxruntime`
-/// or `--model` without `--self-check` or without the other one.
+/// or `--model` without the other one.
 pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
 ) -> Result<Mode, UsageError> {
     let mut args = args.into_iter().zip(1..);
     let (mut self_check, mut runtime, mut model) = (false, None, None);
-    // Where the first path argument stood, for the error when no
-    // `--self-check` follows.
+    // Where the first path argument stood, for the error when the other
+    // path does not follow.
     let mut first_path = None;
     while let Some((arg, position)) = args.next() {
         let error = UsageError { position };
@@ -126,14 +128,21 @@ pub fn parse(
         first_path.get_or_insert(position);
     }
     match (self_check, first_path, runtime, model) {
-        (false, None, ..) => Ok(Mode::Idle),
+        (false, None, ..) => Ok(Mode::Idle(None)),
         (true, None, ..) => Ok(Mode::SelfCheck(None)),
-        (true, Some(_), Some(runtime_library), Some(model)) => Ok(Mode::SelfCheck(Some(Paths {
-            runtime_library,
-            model,
-        }))),
-        // Without `--self-check`, or one path without the other (ADR-0019:
-        // a development build takes both).
+        (self_check, Some(_), Some(runtime_library), Some(model)) => {
+            let paths = Some(Paths {
+                runtime_library,
+                model,
+            });
+            Ok(if self_check {
+                Mode::SelfCheck(paths)
+            } else {
+                Mode::Idle(paths)
+            })
+        }
+        // One path without the other (ADR-0019: a development build takes
+        // both).
         (_, Some(position), ..) => Err(UsageError { position }),
     }
 }
@@ -154,9 +163,10 @@ const USAGE_EXIT: u8 = 2;
 ///
 /// `Mode::Idle` with `Settled` first calls `lock` for the one-instance
 /// lock (`instance`, ADR-0012 rule 2) and holds what it gives while
-/// `open_window` runs, returning what `open_window` returns. A lock held
-/// by another Garim writes one line and exits 0 without opening the window
-/// (qBittorrent and LinuxBroadcast end a second launch with success); a
+/// `open_window` runs with the mode's paths, returning what `open_window`
+/// returns. A lock held by another Garim writes one line and exits 0
+/// without opening the window (qBittorrent and LinuxBroadcast end a second
+/// launch with success); a
 /// lock that could not be tried writes another line and exits 1, also
 /// without the window. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
 /// window can be shown. The self-check, usage errors and every outcome but
@@ -184,7 +194,7 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
-    open_window: impl FnOnce(&Settled) -> ExitCode,
+    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
     lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -194,8 +204,10 @@ pub fn run(
         return ExitCode::FAILURE;
     }
     match parse(args, accept_development) {
-        Ok(Mode::Idle) => match environment {
-            StartEnvironment::Settled(settled) => open_locked(settled, open_window, lock, messages),
+        Ok(Mode::Idle(paths)) => match environment {
+            StartEnvironment::Settled(settled) => {
+                open_locked(settled, paths, open_window, lock, messages)
+            }
             StartEnvironment::NoLocalDisplay => {
                 tracing::error!("no local display; the window cannot open");
                 tell(messages, system_locale(), "start-no-local-display");
@@ -222,7 +234,8 @@ pub fn run(
 /// window does not open without the lock.
 fn open_locked(
     settled: &Settled,
-    open_window: impl FnOnce(&Settled) -> ExitCode,
+    paths: Option<Paths>,
+    open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
     lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
@@ -239,7 +252,7 @@ fn open_locked(
             return ExitCode::FAILURE;
         }
     };
-    let code = open_window(settled);
+    let code = open_window(settled, paths);
     drop(instance);
     code
 }
@@ -261,20 +274,11 @@ fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
 /// paths or else the installation's. Each failure is logged where it
 /// happens.
 fn build_detector(paths: Option<Paths>) -> Result<(), StageError> {
-    let Paths {
-        runtime_library,
-        model,
-    } = match paths {
+    let paths = match paths {
         Some(paths) => paths,
         None => install::installed()?,
     };
-    let mut build = yunet_factory(DetectorSource {
-        runtime_library,
-        model,
-        model_sha256: install::YUNET_SHA256,
-        // The rule the pipeline's tests build their detector with.
-        rule: DetectionRule::default(),
-    });
+    let mut build = yunet_factory(install::detector_source(paths));
     build()?;
     tracing::info!("self-check: runtime loaded and detector ready");
     Ok(())
@@ -320,8 +324,8 @@ mod tests {
 
     #[test]
     fn no_argument_is_idle_in_every_build() {
-        assert_eq!(parse(args(&[]), true), Ok(Mode::Idle));
-        assert_eq!(parse(args(&[]), false), Ok(Mode::Idle));
+        assert_eq!(parse(args(&[]), true), Ok(Mode::Idle(None)));
+        assert_eq!(parse(args(&[]), false), Ok(Mode::Idle(None)));
     }
 
     #[test]
@@ -394,21 +398,44 @@ mod tests {
         assert_eq!(parsed(&["--model", "m.onnx", "--self-check"]), at(1));
     }
 
+    /// ADR-0019's development paths, without `--self-check`, go to the
+    /// window's loop; still only both together.
     #[test]
-    fn a_path_without_the_self_check_is_a_usage_error() {
+    fn development_paths_reach_the_window_opener() {
+        let list = ["--onnxruntime", "/lib/ort", "--model", "m.onnx"];
+        let paths = Paths {
+            runtime_library: PathBuf::from("/lib/ort"),
+            model: PathBuf::from("m.onnx"),
+        };
+        assert_eq!(parsed(&list), Ok(Mode::Idle(Some(paths.clone()))));
         assert_eq!(parsed(&["--onnxruntime", "/lib/ort"]), at(1));
         assert_eq!(parsed(&["--model", "m.onnx"]), at(1));
+        let (expected, environment) = settled();
+        let idle = ran(args(&list), true, &done(), &environment);
+        assert_eq!(idle.code, ExitCode::from(OPENED));
+        assert_eq!(idle.opened, Some((expected, Some(paths))));
+    }
+
+    #[test]
+    fn the_paths_are_still_refused_in_a_release_build() {
+        let list = ["--onnxruntime", "/lib/ort", "--model", "m.onnx"];
+        assert_eq!(parse(args(&list), false), at(1));
+        let (_, environment) = settled();
+        let refused = ran(args(&list), false, &done(), &environment);
+        assert_eq!(refused.code, ExitCode::from(2));
+        assert_eq!(refused.opened, None);
     }
 
     /// The exit code the test opener returns, so a test can tell it from
     /// `run`'s own codes.
     const OPENED: u8 = 7;
 
-    /// What one call of `run` did: its exit code, the `Settled` the opener
-    /// was called with (if it was), and what it wrote to `messages`.
+    /// What one call of `run` did: its exit code, the `Settled` and the
+    /// paths the opener was called with (if it was), and what it wrote to
+    /// `messages`.
     struct Ran {
         code: ExitCode,
-        opened: Option<Settled>,
+        opened: Option<(Settled, Option<Paths>)>,
         messages: String,
     }
 
@@ -442,9 +469,9 @@ mod tests {
     ) -> Ran {
         let mut opened = None;
         let mut messages = Vec::new();
-        let opener = |settled: &Settled| {
+        let opener = |settled: &Settled, paths: Option<Paths>| {
             assert!(opened.is_none(), "the opener runs at most once");
-            opened = Some(settled.clone());
+            opened = Some((settled.clone(), paths));
             ExitCode::from(OPENED)
         };
         let code = run(
@@ -492,7 +519,7 @@ mod tests {
         );
         let scratch = Scratch::new("idle");
         let idle = |code: u8| {
-            let opener = |_: &Settled| ExitCode::from(code);
+            let opener = |_: &Settled, _| ExitCode::from(code);
             let lock = a_lock(&scratch);
             run(
                 args(&[]),
@@ -515,7 +542,7 @@ mod tests {
         for accept_development in [true, false] {
             let idle = ran(args(&[]), accept_development, &done, &environment);
             assert_eq!(idle.code, ExitCode::from(OPENED));
-            assert_eq!(idle.opened.as_ref(), Some(&expected));
+            assert_eq!(idle.opened, Some((expected.clone(), None)));
             assert_eq!(idle.messages, "");
         }
         let failed = StartEnvironment::Failed(Failure::Exec);
@@ -629,7 +656,7 @@ mod tests {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
-            let opener = |_: &Settled| ExitCode::SUCCESS;
+            let opener = |_: &Settled, _| ExitCode::SUCCESS;
             let lock = || Err(Refusal::Held);
             let code = run(
                 args(&[]),
@@ -816,7 +843,7 @@ mod tests {
         let dir = scratch.dir();
         let (_, settled) = settled();
         let mut second = None;
-        let opener = |_: &Settled| {
+        let opener = |_: &Settled, _| {
             second = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
             ExitCode::from(OPENED)
         };
