@@ -64,7 +64,10 @@ below as Garim's own) has a precedent.
   SYSTEM and the owner (an owner-rights entry, so that owning it gives no
   right to change the descriptor) read access only; the host writes
   through the handle it created. `Readers` and `Wake` grant the user
-  read and write. So a low-integrity process can read the picture, as
+  read and write, and SYSTEM, and carry the same owner-rights entry:
+  without it any process of the user could rewrite their access lists
+  and let another principal write the table or set the event (pixels
+  were never reachable that way; added 2026-12-02). So a low-integrity process can read the picture, as
   it can open the camera, and can write nothing; a low-integrity reader
   is not counted, and is not supported until one has been measured. The
   user's SID
@@ -74,7 +77,10 @@ below as Garim's own) has a precedent.
   process creates is readable at low integrity but neither writable nor,
   for an event, openable there; what a high process creates is not
   writable from medium.
-- **Who may feed.** A host whose own level is below medium leaves at
+- **Who may feed.** A host whose own level is below medium (judged on
+  the effective token: the thread's while it impersonates, else the
+  process's, since that is the token a create is checked against;
+  added 2026-12-02) leaves at
   once, before anything else, as Looking Glass's helper refuses such
   tokens: it could not create these objects and would only stand in a
   proper host's way; the transport itself refuses to be made in such a
@@ -349,9 +355,23 @@ virtual camera row (the three named objects and what each carries).
   settings page ("Fast is the default mode ... strict ... will increase
   the number of barriers"); acquiring high-resolution time stamps
   (consistent across processes, counts sleep, "± 1 tick").
-- Not verified: the explicit descriptors, from a medium and from an
-  elevated host, the owner-rights entry among them; whether a
-  low-integrity process can create a name in the session namespace; a
+- Measured in the guest by the transport's tests (2026-12-02; elevated,
+  session 0; medium and low by a thread impersonating a lowered copy of
+  the token): the explicit descriptors from an elevated host, created
+  and read back (owner the user, protected DACL, medium no-write-up
+  label, which reads back with the auto-inherited flag,
+  `S:AI(ML;;NW;;;ME)`); the owner-rights entry (the user's own open for
+  writing is refused); a create on a taken name returns 5 (access
+  denied) when the existing object carries Garim's descriptor, 6
+  (invalid handle) when an object of another kind holds the name, 183
+  (already exists) when the existing object has an open descriptor, and
+  all three mean "taken"; a low-integrity creator asking for a medium
+  label gets 1314; a medium reader reads `Frames`, cannot map it for
+  writing, claims a record and sets `Wake`; a low reader reads `Frames`
+  and can write nothing.
+- Not verified: the explicit descriptors from a medium host; whether a
+  low-integrity process can create a name in the session namespace
+  under its own label; a
   reader on a logged-on desktop, at low
   integrity with the filter loaded, with a restricted token, in an
   AppContainer or in another session; Zoom and Teams; the conversion's

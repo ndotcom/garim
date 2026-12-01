@@ -75,6 +75,8 @@ All rules here and under `.claude/rules/` are binding as written.
   plus 1280×720 PNG)
 - `assets/covers/`      mask drawings (own) and six Noto Emoji files
   (Apache-2.0, unmodified, with their licence; ADR-0015)
+- `assets/tray/`       tray glyphs (own drawings, SVG source plus 16, 20,
+  24, 32 and 44 px PNG)
 - `design/`             design tokens and reference CSS (`docs/design/`)
 - `models/`             bundled weights, each in `models/<name>/` with
   `LICENSE`, `NOTICE` (if any) and `MODEL_CARD.md`; `models/MANIFEST.toml`
