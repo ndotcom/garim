@@ -56,6 +56,11 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "x11"
 egui = { version = "0.37", default-features = false }
 tray-icon = "0.27"
 fluent-bundle = "0.16"
+# The system language and its negotiation against the shipped locales
+# (ADR-0007, A4 amendment).
+sys-locale = "0.3.2"
+unic-langid = "0.9.6"
+fluent-langneg = "0.13.1"
 # The settings file (ADR-0007, A4 amendment): parsed and written as a
 # `toml::Table`, so no `serde` derive is needed.
 toml = "1.2.3"

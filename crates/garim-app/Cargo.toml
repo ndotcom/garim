@@ -19,6 +19,10 @@ eframe.workspace = true
 egui.workspace = true
 tray-icon.workspace = true
 fluent-bundle.workspace = true
+# The system language, parsed and negotiated (ADR-0007, A4 amendment).
+sys-locale.workspace = true
+unic-langid.workspace = true
+fluent-langneg.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # The bundled model's SHA-256, checked before every load (ADR-0019).
