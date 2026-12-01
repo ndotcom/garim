@@ -4,8 +4,8 @@
 //! keeper thread that starts and stops it for the window, the view model's
 //! pure logic, the window's theme and fonts, the window itself (its frame,
 //! its preview block and the per-pass logic that feeds it, and
-//! `window::run`, which opens it), and the start-up calls that switch off
-//! core dumps. Everything but `window::run` runs without a window.
+//! `window::run`, which opens it), the start-up calls that switch off
+//! core dumps, and the one-instance lock. Everything but `window::run` runs without a window.
 
 #![deny(unsafe_code)]
 
@@ -18,6 +18,7 @@ pub mod artwork;
 pub mod harden;
 pub mod i18n;
 pub mod install;
+pub mod instance;
 pub mod keeper;
 pub mod linux_env;
 pub mod pipeline;

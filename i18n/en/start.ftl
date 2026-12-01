@@ -6,3 +6,7 @@
 start-no-local-display = Garim needs a display on this computer. It does not start on a remote display.
 # draft (M6): not yet confirmed by the maintainer
 start-could-not-start = Garim could not start. Please run it again.
+# draft (A4-8): not yet confirmed by the maintainer
+start-already-running = Garim is already running.
+# draft (A4-8): not yet confirmed by the maintainer
+start-instance-check-failed = Garim could not check whether it is already running, so it did not start.

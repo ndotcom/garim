@@ -8,7 +8,8 @@
 //! `--model <path>` (ADR-0019), which loads the runtime and builds one
 //! detector, so the order of `main`'s first actions can be observed from
 //! outside (ADR-0007). No argument opens the window, through the opener
-//! `main` passes in; no mode here opens a camera.
+//! `main` passes in, once the one-instance lock `main` also passes in is
+//! taken; no mode here opens a camera.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -21,12 +22,18 @@ use garim_vision::DetectionRule;
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
+use crate::instance::{InstanceLock, Refusal};
 use crate::pipeline::{DetectorSource, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
 /// Garim cannot start. They take no argument.
-pub const START_IDS: &[&str] = &["start-no-local-display", "start-could-not-start"];
+pub const START_IDS: &[&str] = &[
+    "start-no-local-display",
+    "start-could-not-start",
+    "start-already-running",
+    "start-instance-check-failed",
+];
 
 /// What the arguments ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,10 +152,16 @@ const USAGE_EXIT: u8 = 2;
 /// start again may have left it in a state the standard library does not
 /// promise (std resets `SIGPIPE` before `execve`).
 ///
-/// `Mode::Idle` with `Settled` returns what `open_window` returns; with
-/// `NoLocalDisplay` it exits 1, since no window can be shown. The
-/// self-check and usage errors do not look at `NoLocalDisplay` or
-/// `Settled`.
+/// `Mode::Idle` with `Settled` first calls `lock` for the one-instance
+/// lock (`instance`, ADR-0012 rule 2) and holds what it gives while
+/// `open_window` runs, returning what `open_window` returns. A lock held
+/// by another Garim writes one line and exits 0 without opening the window
+/// (qBittorrent and LinuxBroadcast end a second launch with success); a
+/// lock that could not be tried writes another line and exits 1, also
+/// without the window. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
+/// window can be shown. The self-check, usage errors and every outcome but
+/// `Mode::Idle` with `Settled` call neither `lock` nor `open_window`, and
+/// do not look at `NoLocalDisplay` or `Settled`.
 ///
 /// `Failed` and `NoLocalDisplay` in `Mode::Idle` also write one line, in
 /// the system's language, to `messages` (`main` passes standard error).
@@ -172,6 +185,7 @@ pub fn run(
     hardened: &Report,
     environment: &StartEnvironment,
     open_window: impl FnOnce(&Settled) -> ExitCode,
+    lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
     if let StartEnvironment::Failed(kind) = environment {
@@ -181,7 +195,7 @@ pub fn run(
     }
     match parse(args, accept_development) {
         Ok(Mode::Idle) => match environment {
-            StartEnvironment::Settled(settled) => open_window(settled),
+            StartEnvironment::Settled(settled) => open_locked(settled, open_window, lock, messages),
             StartEnvironment::NoLocalDisplay => {
                 tracing::error!("no local display; the window cannot open");
                 tell(messages, system_locale(), "start-no-local-display");
@@ -202,6 +216,32 @@ pub fn run(
             ExitCode::from(USAGE_EXIT)
         }
     }
+}
+
+/// Takes the one-instance lock and opens the window while holding it; the
+/// window does not open without the lock.
+fn open_locked(
+    settled: &Settled,
+    open_window: impl FnOnce(&Settled) -> ExitCode,
+    lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+    messages: &mut dyn Write,
+) -> ExitCode {
+    let instance = match lock() {
+        Ok(instance) => instance,
+        Err(Refusal::Held) => {
+            tracing::info!("Garim is already running; this start ends");
+            tell(messages, system_locale(), "start-already-running");
+            return ExitCode::SUCCESS;
+        }
+        Err(Refusal::Unavailable(kind)) => {
+            tracing::error!(?kind, "the one-instance lock could not be tried");
+            tell(messages, system_locale(), "start-instance-check-failed");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = open_window(settled);
+    drop(instance);
+    code
 }
 
 /// The locale of the start lines. The settings file has no language yet,
@@ -261,6 +301,7 @@ mod tests {
     use super::*;
     use crate::harden::{Outcome, Step};
     use crate::i18n::Strings;
+    use crate::instance::{self, tests::Scratch};
     use crate::platform::Failure;
 
     const NO_DISPLAY: StartEnvironment = StartEnvironment::NoLocalDisplay;
@@ -377,6 +418,28 @@ mod tests {
         hardened: &Report,
         environment: &StartEnvironment,
     ) -> Ran {
+        let scratch = Scratch::new("ran");
+        ran_locked(
+            list,
+            accept_development,
+            hardened,
+            environment,
+            a_lock(&scratch),
+        )
+    }
+
+    /// The real lock, in a scratch directory of the test's own.
+    fn a_lock(scratch: &Scratch) -> impl FnOnce() -> Result<InstanceLock, Refusal> + '_ {
+        || instance::acquire(Some(&scratch.dir()), 1, &mut || {})
+    }
+
+    fn ran_locked(
+        list: impl IntoIterator<Item = OsString>,
+        accept_development: bool,
+        hardened: &Report,
+        environment: &StartEnvironment,
+        lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+    ) -> Ran {
         let mut opened = None;
         let mut messages = Vec::new();
         let opener = |settled: &Settled| {
@@ -390,6 +453,7 @@ mod tests {
             hardened,
             environment,
             opener,
+            lock,
             &mut messages,
         );
         let messages = String::from_utf8(messages).unwrap();
@@ -426,9 +490,19 @@ mod tests {
             ran(args(&["--verbose"]), true, &done, &NO_DISPLAY).code,
             ExitCode::from(2)
         );
+        let scratch = Scratch::new("idle");
         let idle = |code: u8| {
             let opener = |_: &Settled| ExitCode::from(code);
-            run(args(&[]), false, &done, &settled, opener, &mut Vec::new())
+            let lock = a_lock(&scratch);
+            run(
+                args(&[]),
+                false,
+                &done,
+                &settled,
+                opener,
+                lock,
+                &mut Vec::new(),
+            )
         };
         assert_eq!(idle(0), ExitCode::SUCCESS);
         assert_eq!(idle(3), ExitCode::from(3));
@@ -556,7 +630,16 @@ mod tests {
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
             let opener = |_: &Settled| ExitCode::SUCCESS;
-            let code = run(args(&[]), true, &done, environment, opener, &mut Broken);
+            let lock = || Err(Refusal::Held);
+            let code = run(
+                args(&[]),
+                true,
+                &done,
+                environment,
+                opener,
+                lock,
+                &mut Broken,
+            );
             assert_eq!(code, ExitCode::FAILURE, "{environment:?}");
         }
     }
@@ -664,5 +747,90 @@ mod tests {
             ran(args(&["--verbose"]), true, &done, &settled).code,
             ExitCode::from(2)
         );
+    }
+
+    fn done() -> Report {
+        Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None])
+    }
+
+    #[test]
+    fn a_held_lock_says_so_once_and_exits_0_without_a_window() {
+        let (_, settled) = settled();
+        let mut result = None;
+        let text = logged(|| {
+            let held = || Err(Refusal::Held);
+            result = Some(ran_locked(args(&[]), true, &done(), &settled, held));
+        });
+        let result = result.unwrap();
+        assert_eq!(result.code, ExitCode::SUCCESS);
+        assert_eq!(result.opened, None);
+        assert_eq!(result.messages, line("start-already-running"));
+        assert!(
+            text.contains(" INFO ") && text.contains("already running"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_lock_says_so_and_exits_1_without_a_window() {
+        let (_, settled) = settled();
+        let mut result = None;
+        let text = logged(|| {
+            let unavailable = || Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
+            result = Some(ran_locked(args(&[]), true, &done(), &settled, unavailable));
+        });
+        let result = result.unwrap();
+        assert_eq!(result.code, ExitCode::FAILURE);
+        assert_eq!(result.opened, None);
+        assert_eq!(result.messages, line("start-instance-check-failed"));
+        assert!(
+            text.contains(" ERROR ") && text.contains("PermissionDenied"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_a_window_start_takes_the_lock() {
+        let (_, settled) = settled();
+        let failed = StartEnvironment::Failed(Failure::Exec);
+        for (list, environment) in [
+            (a_missing_runtime(), &settled),
+            (args(&["--verbose"]), &settled),
+            (args(&[]), &NO_DISPLAY),
+            (args(&[]), &failed),
+        ] {
+            let mut taken = false;
+            let lock = || {
+                taken = true;
+                Err(Refusal::Held)
+            };
+            let result = ran_locked(list.clone(), true, &done(), environment, lock);
+            assert!(!taken, "{list:?} {environment:?}");
+            assert_eq!(result.opened, None, "{list:?} {environment:?}");
+        }
+    }
+
+    #[test]
+    fn the_lock_is_held_while_the_window_runs() {
+        let scratch = Scratch::new("held-while-open");
+        let dir = scratch.dir();
+        let (_, settled) = settled();
+        let mut second = None;
+        let opener = |_: &Settled| {
+            second = Some(instance::acquire(Some(&dir), 1, &mut || {}).err());
+            ExitCode::from(OPENED)
+        };
+        let code = run(
+            args(&[]),
+            true,
+            &done(),
+            &settled,
+            opener,
+            a_lock(&scratch),
+            &mut Vec::new(),
+        );
+        assert_eq!(code, ExitCode::from(OPENED));
+        assert_eq!(second, Some(Some(Refusal::Held)));
+        assert!(instance::acquire(Some(&dir), 1, &mut || {}).is_ok());
     }
 }
