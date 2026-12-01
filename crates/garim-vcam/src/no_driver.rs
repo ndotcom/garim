@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The transport of a system that has no virtual-camera driver yet
-//! (ADR-0023): Windows until ADR-0021's transport is built, Linux until
-//! ADR-0022's.
+//! The transport of a system that has no driver transport (ADR-0023).
 //!
 //! Invariant: nothing leaves the process. It lends its staging buffer so
 //! the host composes each frame (the preview is made from it) and hands
@@ -74,7 +72,7 @@ impl VirtualCamera for NoDriver {
 
 /// This system's transport for frames of `size`: [`NoDriver::new`], which
 /// fails as it does.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn system_camera(size: FrameSize) -> Result<NoDriver, StageError> {
     NoDriver::new(size)
 }

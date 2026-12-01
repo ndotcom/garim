@@ -98,19 +98,24 @@ pub trait VirtualCamera: Sealed {
     /// Finds the driver and begins feeding it. Idempotent: while a present
     /// driver is fed it returns `Ok` at once and changes nothing. A
     /// transport starts stopped. Fails with stage `Output`, and feeding
-    /// stays off: recovery `WaitForDevice` when no driver can be fed now
-    /// (not installed, not approved, not alive, or the system objects the
-    /// transport needs are held by another program), `Restart` when an
+    /// stays off: recovery `WaitForDevice` when the driver cannot be fed
+    /// now (not installed, not approved, not alive, or the system objects
+    /// the transport needs are held by another program), `Restart` when an
     /// operating-system call fails.
     ///
     /// The caller does not wait for a notification: while not feeding it
     /// calls `start` again on each pass, at least three times a second. A
     /// transport for which a real try that often would be wrong keeps its
     /// own cadence inside `start`. A try writes the session
-    /// [`SessionState::NotFeeding`] before it looks, and afterwards only
-    /// `DriverAbsent` when no driver can be fed: a start that succeeds
-    /// leaves `NotFeeding` until a send judges the session, so `Ok` while
-    /// the session reads `NotFeeding` means a start just succeeded.
+    /// [`SessionState::NotFeeding`] before it looks, and afterwards
+    /// `DriverAbsent` only when no driver is there to be fed (not
+    /// installed, not approved, not alive, its device missing). A driver
+    /// that exists and is held by another program leaves `NotFeeding`, and
+    /// `NotOwner` once the transport knows that another program is feeding
+    /// it (on Windows after two seconds of refusals, ADR-0021). A start
+    /// that succeeds leaves `NotFeeding` until a send judges the session,
+    /// so `Ok` while the session reads `NotFeeding` means a start just
+    /// succeeded.
     fn start(&mut self) -> Result<(), StageError>;
 
     /// Ends feeding; nothing more is sent until [`VirtualCamera::start`].

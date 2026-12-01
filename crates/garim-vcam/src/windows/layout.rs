@@ -31,21 +31,15 @@ use std::time::Duration;
 /// The layout version, the digit in the objects' names. A new layout takes
 /// a new version and new names.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const LAYOUT_VERSION: u32 = 1_u32;
 
 /// `FramesHeader::magic`: the bytes "GRMF".
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const FRAMES_MAGIC: u32 = 0x464D5247_u32;
 /// Size of `FramesHeader` in bytes, and offset of slot 0.
@@ -65,38 +59,26 @@ pub const HEIGHT: u32 = 720_u32;
 pub const ROW_STRIDE: u32 = 5120_u32;
 /// `FramesHeader::pixel_format`: BGRA, 8 bits per channel, alpha 0xFF.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const PIXEL_FORMAT_BGRA: u32 = 1_u32;
 /// `FramesHeader::host_state`: the host is starting.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const HOST_STARTING: u32 = 1_u32;
 /// `FramesHeader::host_state`: the host publishes frames.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const HOST_RUNNING: u32 = 2_u32;
 /// `FramesHeader::host_state`: the host is leaving in order.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const HOST_STOPPING: u32 = 3_u32;
 /// Size of the `Frames` section in bytes: the header and three slots.
@@ -104,11 +86,8 @@ pub const FRAMES_SECTION_SIZE: u64 = 11059456_u64;
 
 /// `ReadersHeader::magic`: the bytes "GRMR".
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const READERS_MAGIC: u32 = 0x524D5247_u32;
 /// Size of `ReadersHeader` in bytes, and offset of record 0.
@@ -133,21 +112,15 @@ pub const FRESHNESS_LIMIT_MS: u32 = 333_u32;
 /// A reader whose heartbeat has not changed for this long, on the host's
 /// clock, is not counted and its record is freed (milliseconds).
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const READER_TIMEOUT_MS: u32 = 1000_u32;
 /// How long a host retries when one of the names exists already, before it
 /// tells the user (milliseconds).
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const HOST_RETRY_MS: u32 = 2000_u32;
 /// A readers scan more than this after the previous one (milliseconds)
@@ -155,11 +128,8 @@ pub const HOST_RETRY_MS: u32 = 2000_u32;
 /// Twice the timeout, so a host whose one-second wait comes back a little
 /// late is not taken for a stalled one.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub const SCAN_GAP_MS: u32 = 2000_u32;
 
@@ -217,29 +187,20 @@ pub const RECORD_OFFSET_HEARTBEAT: u32 = 4_u32;
 /// The frames section's name; the header repeats it from `cbindgen.toml`,
 /// and a test compares the two.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) const FRAMES_NAME: &str = "Local\\GarimCamera.1.Frames";
 /// The readers table's name.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) const READERS_NAME: &str = "Local\\GarimCamera.1.Readers";
 /// The wake event's name.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.1.Wake";
 
@@ -368,11 +329,8 @@ const _: () = {
 /// targets (`crate::fuzzing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub enum HeaderFault {
     /// Fewer bytes than the header's size.
@@ -422,11 +380,8 @@ pub enum HeaderFault {
 /// The frames header's identity fields in table order, with this build's
 /// values: what the writer stores and the check requires.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 const FRAMES_IDENTITY: [(u32, u32, HeaderFault); 10] = [
     (FRAMES_OFFSET_MAGIC, FRAMES_MAGIC, HeaderFault::Magic),
@@ -459,11 +414,8 @@ const FRAMES_IDENTITY: [(u32, u32, HeaderFault); 10] = [
 
 /// The readers header's identity fields in table order.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 const READERS_IDENTITY: [(u32, u32, HeaderFault); 5] = [
     (READERS_OFFSET_MAGIC, READERS_MAGIC, HeaderFault::Magic),
@@ -492,11 +444,8 @@ const READERS_IDENTITY: [(u32, u32, HeaderFault); 5] = [
 /// The little-endian `u32` at `at`; 0 past the end, which the callers rule
 /// out by checking the length first.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn read_u32(bytes: &[u8], at: u32) -> u32 {
     let at = at as usize;
@@ -507,11 +456,8 @@ fn read_u32(bytes: &[u8], at: u32) -> u32 {
 }
 
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn write_u32(out: &mut [u8], at: u32, value: u32) {
     let at = at as usize;
@@ -521,11 +467,8 @@ fn write_u32(out: &mut [u8], at: u32, value: u32) {
 }
 
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn millis(ms: u32) -> Duration {
     Duration::from_millis(u64::from(ms))
@@ -533,11 +476,8 @@ fn millis(ms: u32) -> Duration {
 
 /// Zeroes the header's bytes and stores the identity fields.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn write_identity(
     out: &mut [u8],
@@ -555,11 +495,8 @@ fn write_identity(
 /// `TooShort`, then the first identity field that differs, then
 /// `SectionSize`.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn check_identity(
     header: &[u8],
@@ -592,11 +529,8 @@ fn check_identity(
 ///
 /// `TooShort`, writing nothing, when `out` is shorter than the header.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub fn write_frames_header(out: &mut [u8]) -> Result<(), HeaderFault> {
     write_identity(out, FRAMES_HEADER_SIZE, &FRAMES_IDENTITY)?;
@@ -612,11 +546,8 @@ pub fn write_frames_header(out: &mut [u8]) -> Result<(), HeaderFault> {
 ///
 /// `TooShort`, writing nothing, when `out` is shorter than the header.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) fn write_readers_header(out: &mut [u8]) -> Result<(), HeaderFault> {
     write_identity(out, READERS_HEADER_SIZE, &READERS_IDENTITY)
@@ -656,11 +587,8 @@ pub fn check_frames_header(header: &[u8], section_len: u64) -> Result<(), Header
 /// once in 2^31 frames; a reader slow at that moment fails its sequence
 /// check and delivers nothing for that tick.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) const fn slot_of(published: u32) -> u32 {
     (published / 2) % SLOT_COUNT
@@ -669,11 +597,8 @@ pub(crate) const fn slot_of(published: u32) -> u32 {
 /// The host's next write after `published`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) struct SlotWrite {
     /// The slot written: never the one `published` names.
@@ -688,11 +613,8 @@ pub(crate) struct SlotWrite {
 /// (wrapping); 0 has no meaning of its own, since a zero-filled section's
 /// stamp 0 already fails the freshness check.
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub(crate) const fn next_write(published: u32) -> SlotWrite {
     let written = published.wrapping_add(2);
@@ -706,11 +628,8 @@ pub(crate) const fn next_write(published: u32) -> SlotWrite {
 /// What the host remembers of one record between scans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 struct Seen {
     token: u32,
@@ -726,11 +645,8 @@ struct Seen {
 /// targets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub struct ReaderMemory {
     records: [Seen; RECORD_COUNT as usize],
@@ -771,11 +687,8 @@ impl ReaderMemory {
 /// notwithstanding. Public only for the fuzz targets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub struct Scan {
     /// The readers counted: `counted.count_ones()`, at most 32.
@@ -820,11 +733,8 @@ pub struct Scan {
 /// `table` is shorter than `READERS_SECTION_SIZE`), leaving `memory`
 /// untouched; the caller then reports the count as unknown.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 pub fn scan_readers(
     table: &[u8],
@@ -862,11 +772,8 @@ pub fn scan_readers(
 }
 
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 enum Verdict {
     /// Token 0: nobody holds the record.
@@ -878,11 +785,8 @@ enum Verdict {
 
 /// One record's rule; updates what is remembered of it.
 #[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(
-        dead_code,
-        reason = "used by the Windows VirtualCamera implementation, which does not exist yet"
-    )
+    not(any(test, fuzzing, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
 )]
 fn judge(seen: &mut Seen, token: u32, heartbeat: u32, now: Duration) -> Verdict {
     if token == 0 {
