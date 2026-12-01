@@ -9,11 +9,14 @@
 //! from fakes with [`Source::from_parts`].
 //!
 //! Invariants:
-//! - what a file check shows fails [`LoopSource::start`] before any camera
-//!   opens: no detector source, or a runtime library or model path that is
-//!   not a file. What only loading shows (a wrong digest, a library that
-//!   will not load) is the pipeline's: the camera opens and the loop sends
-//!   neutral frames with the detector reported `Failed` (issue #133);
+//! - a detector that cannot be built fails [`LoopSource::start`] before
+//!   any camera is asked for: no detector source, a runtime library or
+//!   model path that is not a file, and then, by the source's detector
+//!   check ([`detector_builds`] unless the source says otherwise), a
+//!   library that will not load, a wrong digest or a model that does not
+//!   build. A detector that fails during a run is still the pipeline's:
+//!   the camera stays open and the loop sends neutral frames with the
+//!   detector reported `Failed` (issue #133);
 //! - on every `Err` of `start` the camera, if it was opened, is closed
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
@@ -99,6 +102,9 @@ pub struct Source<C: Capture, M> {
     make_camera: M,
     /// The process's reader watch, where this system has one.
     watch: Option<&'static ReaderWatch>,
+    /// Run on each start after the file check and before any camera is
+    /// asked for.
+    check_detector: fn(&DetectorSource) -> Result<(), StageError>,
 }
 
 impl<C: Capture, M> Source<C, M> {
@@ -107,6 +113,9 @@ impl<C: Capture, M> Source<C, M> {
     /// output thread, once per loop. An `Err` detector fails every start
     /// before a camera opens; an `Err` artwork does not fail a start, and
     /// the loop then sends neutral frames (`artwork::cover_factory`).
+    /// Each start builds the detector once with [`detector_builds`] before
+    /// it asks for a camera; [`Source::without_detector_check`] and
+    /// [`Source::with_detector_check`] change that.
     pub fn from_parts(
         capture: C,
         detector: Result<DetectorSource, StageError>,
@@ -119,7 +128,26 @@ impl<C: Capture, M> Source<C, M> {
             artwork,
             make_camera,
             watch: None,
+            check_detector: detector_builds,
         }
+    }
+
+    /// This source with `check` run on each start after the file check and
+    /// before any camera is asked for; an `Err` from it is the start's
+    /// error. Cannot fail.
+    pub fn with_detector_check(self, check: fn(&DetectorSource) -> Result<(), StageError>) -> Self {
+        Source {
+            check_detector: check,
+            ..self
+        }
+    }
+
+    /// This source with no detector check: files that pass the file check
+    /// reach the camera, and what only loading shows is met by the
+    /// pipeline's own build. For sources that must not load ONNX Runtime
+    /// in their process (the tests on fakes). Cannot fail.
+    pub fn without_detector_check(self) -> Self {
+        self.with_detector_check(|_| Ok(()))
     }
 
     /// This source with `watch` as the reader count of every loop it
@@ -181,21 +209,23 @@ where
     V: VirtualCamera + 'static,
     M: Fn(FrameSize) -> Result<V, StageError> + Send + Clone + 'static,
 {
-    /// Checks the detector's files, opens the default camera with one
-    /// consumer at 1280x720 and 30 fps, and starts the loop with the
-    /// preview on.
+    /// Checks the detector's files, runs the source's detector check,
+    /// opens the default camera with one consumer at 1280x720 and 30 fps,
+    /// and starts the loop with the preview on.
     ///
     /// # Errors
     ///
     /// Before any camera opens: the detector source's error, or stage
     /// `Detect`, `Fatal`, when the runtime library or the model is not a
-    /// file or the library's path is not absolute; the device list's error; capture `NotFound` when no camera is
+    /// file or the library's path is not absolute; the detector check's
+    /// error; the device list's error; capture `NotFound` when no camera is
     /// listed. After: the camera's `open` error; capture `Other`, `Fatal`,
     /// when the backend hands back no receiver; `Pipeline::start`'s error.
     /// The camera opened is closed before an error is returned.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
         let detector = self.detector.clone()?;
         check_files(&detector)?;
+        (self.check_detector)(&detector)?;
         let size = FrameSize::new(WIDTH, HEIGHT).map_err(|_| SIZE_REFUSED)?;
         let device = self
             .capture
@@ -247,6 +277,25 @@ fn check_files(detector: &DetectorSource) -> Result<(), StageError> {
         tracing::error!("the ONNX Runtime library or the face model is not a file");
         Err(DETECT_FATAL)
     }
+}
+
+/// The real detector check: builds the detector from `source` once, as the
+/// pipeline will, and drops it.
+///
+/// Costs one ONNX Runtime session build and one read and hash of the model
+/// (about 230 kB) per start, on the caller's thread (the keeper's). The
+/// runtime stays loaded for the process once it has loaded, so the
+/// pipeline's own build, which still happens on its inference thread,
+/// does not load it again. A runtime that failed to load is not
+/// remembered, so a later start checks again.
+///
+/// # Errors
+///
+/// Stage `Detect`, `Fatal`, when the runtime library does not load, the
+/// model cannot be read or does not match its digest, or the detector
+/// cannot be built from it (`yunet_factory`).
+pub fn detector_builds(source: &DetectorSource) -> Result<(), StageError> {
+    yunet_factory(source.clone())().map(drop)
 }
 
 /// The loop's `make_camera`: runs on the output thread, makes the transport
@@ -324,5 +373,39 @@ impl LoopSignals for SlotSignals {
     /// watch itself (ADR-0012: "Not decided here").
     fn keeps_loop(&self) -> bool {
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use garim_core::{Recovery, Stage, StageError};
+    use garim_vision::DetectionRule;
+
+    use super::detector_builds;
+    use crate::install::YUNET_SHA256;
+    use crate::pipeline::DetectorSource;
+
+    /// An absolute path to a file that is not a library, as `garim-vision`'s
+    /// runtime tests use.
+    fn not_a_library() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
+    }
+
+    #[test]
+    fn the_real_check_reports_a_runtime_that_will_not_load() {
+        let source = DetectorSource {
+            runtime_library: not_a_library(),
+            model: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../models/yunet/face_detection_yunet_2023mar.onnx"),
+            model_sha256: YUNET_SHA256,
+            rule: DetectionRule::default(),
+        };
+        let expected = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Fatal,
+        };
+        assert_eq!(detector_builds(&source), Err(expected));
     }
 }
