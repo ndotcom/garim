@@ -343,6 +343,57 @@ pub fn a_neighbour_over_a_lost_face(
     script.build().unwrap()
 }
 
+/// A face in profile, which the detector misses for stretches: detected
+/// (k 0..30), missed for nine frames (k 30..39, 297 ms: `Holding`),
+/// detected (k 39..60), missed for 21 frames (k 60..81, 693 ms: `Holding`
+/// up to 495 ms, `FaceNotFound` from the 16th miss at 528 ms), detected
+/// again (k 81..100: `Covered`). The tracker predicts within its buffer.
+pub fn profile(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("profile", s, m);
+    for k in 0..100 {
+        let report = if (30..39).contains(&k) || (60..81).contains(&k) {
+            Face::lost(1, 1, Some(still()))
+        } else {
+            Face::detected(1, 1, still())
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// Low light: the detector finds the face with its jitter but misses every
+/// third frame (k 2, 5, ..., 17 of k 0..18, about 600 ms), each miss one
+/// frame long, never on the first. It shows that the tracker and the policy
+/// hold a face across single-frame misses; no miss comes near the grace
+/// period.
+pub fn low_light(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("low_light", s, m);
+    for k in 0..18 {
+        let report = if k % 3 == 2 {
+            Face::lost(1, 1, Some(still()))
+        } else {
+            Face::detected(1, 1, still())
+        };
+        script.frame(ms(k), &[report]);
+    }
+    script.build().unwrap()
+}
+
+/// A 20 px face moving 24 px a frame from x = 4 for ten frames, detected on
+/// each. Consecutive boxes do not overlap, so a tracker matching by IoU
+/// starts a new track on every frame; here each frame's box is a new track
+/// and the previous one goes unreported. The last box ends at x = 240, and
+/// the builder's 1 px jitter may move a box past the frame edge, as it may
+/// anywhere in this suite.
+pub fn fast_motion(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("fast_motion", s, m);
+    for k in 0..10u32 {
+        let x = 4 + 24 * k as i32;
+        script.frame(ms(u64::from(k)), &[Face::detected(1, k + 1, face(x, 57))]);
+    }
+    script.build().unwrap()
+}
+
 /// Every scenario under `s` and `m`, both variants included.
 pub fn all(s: FaceLostSetting, m: CoverMargin) -> Vec<Sequence> {
     vec![
@@ -361,5 +412,8 @@ pub fn all(s: FaceLostSetting, m: CoverMargin) -> Vec<Sequence> {
         time_stalls(s, m),
         a_neighbour_over_a_lost_face(s, m, Arrival::PastTheGrace),
         a_neighbour_over_a_lost_face(s, m, Arrival::WithinTheGrace),
+        profile(s, m),
+        low_light(s, m),
+        fast_motion(s, m),
     ]
 }
