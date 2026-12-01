@@ -16,4 +16,5 @@ pub mod harden;
 pub mod install;
 pub mod linux_env;
 pub mod pipeline;
+pub mod start;
 pub mod view_model;
