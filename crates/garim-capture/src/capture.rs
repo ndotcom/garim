@@ -68,6 +68,37 @@ pub trait Capture {
         device: &DeviceId,
         request: CaptureRequest,
     ) -> Result<(Self::Camera, Vec<FrameReceiver>), StageError>;
+
+    /// Whether this process may use cameras, as the system says now. Never
+    /// asks the user and never raises a prompt; opens and lists nothing;
+    /// never fails. Default, for a system with no such question (where a
+    /// refusal surfaces at `open`): `Granted`.
+    fn access_status(&self) -> Access {
+        Access::Granted
+    }
+
+    /// As [`Capture::access_status`], and when the system is undecided it
+    /// asks the user. `on_answer` is called exactly once, with `true` for a
+    /// grant, from any thread and possibly before this call returns, if and
+    /// only if this call returns `Pending`; otherwise it is dropped unused.
+    /// It must not block. Opens and lists nothing; never fails. Default:
+    /// `Granted`.
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        drop(on_answer);
+        Access::Granted
+    }
+}
+
+/// Whether this process may use cameras.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Access {
+    /// Cameras may be opened; also the answer of a system that never asks.
+    Granted,
+    /// The system is asking the user now.
+    Pending,
+    /// The user or a policy said no; only a change in the system's
+    /// settings helps.
+    Refused,
 }
 
 /// A device's stable identifier on its system: the AVFoundation `uniqueID`,
@@ -211,6 +242,22 @@ pub(crate) mod tests {
     #[test]
     fn no_device_gives_none() {
         assert_eq!(Listing(Ok(Vec::new())).default_device(), Ok(None));
+    }
+
+    #[test]
+    fn the_default_access_is_granted_and_never_calls_back() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listing = Listing(Ok(Vec::new()));
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&called);
+        let answer = listing.request_access(Box::new(move |_| flag.store(true, Ordering::SeqCst)));
+        assert_eq!(answer, Access::Granted);
+        assert_eq!(listing.access_status(), Access::Granted);
+        assert!(!called.load(Ordering::SeqCst));
+        // The callback was dropped, not kept: only the test holds the flag.
+        assert_eq!(Arc::strong_count(&called), 1);
     }
 
     #[test]

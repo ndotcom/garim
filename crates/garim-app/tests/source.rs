@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real loop source on fakes: the file check and the detector check
-//! before any camera opens, which camera it opens and how, that frames reach the loop, that it
-//! closes what it opened when a start fails, and what its signals say
-//! before and after the virtual camera exists, with and without the
-//! process's reader watch.
+//! before any camera opens, that camera access is asked before any device
+//! is listed and how its answer is passed on, which camera it opens and
+//! how, that frames reach the loop, that it closes what it opened when a
+//! start fails, and what its signals say before and after the virtual
+//! camera exists, with and without the process's reader watch.
 //!
 //! The runtime library here is a file that is not a library, so no test of
 //! this binary loads ONNX Runtime: a load is tried and fails, and a failed
@@ -26,8 +27,8 @@ use std::sync::{Arc, Mutex};
 
 use garim_app::keeper::Started;
 use garim_app::pipeline::InferenceState;
-use garim_capture::fake::FakeCapture;
-use garim_capture::{CaptureRequest, Device, DeviceId};
+use garim_capture::fake::{FakeAccess, FakeCapture};
+use garim_capture::{Access, CaptureRequest, Device, DeviceId};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::fake::FakeReaders;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
@@ -599,4 +600,187 @@ fn the_session_is_still_the_transports() {
     );
     wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
     assert_eq!(started.signals.session(), SessionState::Owner);
+}
+
+const PERMISSION: StageError = StageError::capture(CaptureErrorKind::Permission);
+
+/// The source of the access tests: its transport maker is a plain function.
+type AccessSource = garim_app::source::Source<
+    TestCapture,
+    fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError>,
+>;
+
+fn plain_transport_fn(size: FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> {
+    plain_transport()(size)
+}
+
+/// A source whose camera system says `access`, the handle that scripts
+/// it, and the record of the camera system.
+fn source_with_access(access: Access) -> (AccessSource, FakeAccess, Record) {
+    let capture = capture();
+    let script = capture.inner.access();
+    script.set(access);
+    let record = capture.record.clone();
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    let source = source(capture, Ok(files_that_do_not_load()), make);
+    (source, script, record)
+}
+
+/// A hook for `on_access_answered` and the count of its calls.
+fn counted_hook() -> (Arc<dyn Fn() + Send + Sync>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let hook = Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    (hook, calls)
+}
+
+#[test]
+fn access_is_asked_before_devices_are_listed() {
+    let (mut source, script, record) = source_with_access(Access::Refused);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(script.requests(), 1);
+    assert_eq!((record.lists(), record.opens()), (0, 0));
+}
+
+#[test]
+fn a_pending_answer_fails_the_start_and_the_answer_arrives_once() {
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    let error = start(&mut source).err().expect("a pending start fails");
+    assert_eq!(error, PERMISSION);
+    assert_eq!(error.recovery, Recovery::WaitForUser);
+    assert_eq!(source.access_state(), Some(Access::Pending));
+    assert_eq!(record.lists(), 0);
+    script.answer(true);
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    script.answer(true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_refused_answer_never_calls_back() {
+    let (mut source, script, _) = source_with_access(Access::Refused);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(source.access_state(), Some(Access::Refused));
+    // Nothing was kept for an answer to reach.
+    script.answer(true);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(source.access_state(), Some(Access::Refused));
+}
+
+#[test]
+fn every_start_asks_again() {
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(script.requests(), 2);
+    // Both waiters are called; the answer is one, so the hook runs once.
+    script.answer(true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    script.answer(true);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn two_pending_starts_give_one_hook_call() {
+    let (mut source, script, _) = source_with_access(Access::Pending);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(false);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.access_state(), Some(Access::Refused));
+}
+
+#[test]
+fn a_granted_access_goes_on_to_the_camera() {
+    let (mut source, script, record) = source_with_access(Access::Granted);
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(script.requests(), 1);
+    assert_eq!(record.opens(), 1);
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    drop(started);
+}
+
+#[test]
+fn access_state_is_none_before_the_first_start() {
+    let (source, script, _) = source_with_access(Access::Pending);
+    assert_eq!(source.access_state(), None);
+    assert_eq!(script.requests(), 0);
+}
+
+#[test]
+fn an_answer_fired_inside_the_request_is_not_overwritten() {
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    script.answer_inside_the_request(true);
+    // The call still returned `Pending`, so this start fails.
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn a_grant_while_pending_is_seen_by_the_next_start() {
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    // Granted in the system's settings; the prompt's handler never ran.
+    script.set(Access::Granted);
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(record.opens(), 1);
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    drop(started);
+}
+
+#[test]
+fn an_answer_opens_no_camera() {
+    let (mut source, script, record) = source_with_access(Access::Pending);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(true);
+    assert_eq!((record.lists(), record.opens()), (0, 0));
+}
+
+#[test]
+fn a_refused_then_granted_start_opens() {
+    let (mut source, script, record) = source_with_access(Access::Refused);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.set(Access::Granted);
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(record.opens(), 1);
+    drop(started);
+}
+
+#[test]
+fn the_answered_hook_is_called_once_per_answer_and_not_for_a_refusal() {
+    let (mut source, script, _) = source_with_access(Access::Refused);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    // A refusal read at the start is no answer: the state did not change.
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // A pending question answered `false` is an answer.
+    script.set(Access::Pending);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(false);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.access_state(), Some(Access::Refused));
+    // The refusal it left is read at the next start, with no call.
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    script.set(Access::Pending);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(true);
+    script.answer(true);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

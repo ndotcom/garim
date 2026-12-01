@@ -54,7 +54,8 @@ mod windows;
 pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
-    ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
+    Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
+    RateRange,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
