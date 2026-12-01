@@ -186,3 +186,41 @@ running stays as rule 2 describes.
   unknown, and when a start that a reader asked for is tried again after
   it failed. Precedent read so far: no comparable project retries on a
   timer; v4l2-relayd tries again at the next count change.
+
+## Correction, 2026-12-02: a running host does not see Garim Camera return
+
+The amendment above says that the watch, by looking Garim Camera up
+again, "recovers by itself" when the extension is approved late or
+updated. Measured on the maintainer's Mac the same day (twice): that is
+wrong for an extension that is switched off and on again, and by report
+for one that is updated.
+
+- When the extension is switched off in System Settings, a process that
+  is already running sees the device go at once (its device-list
+  listener fires; a re-read and AVFoundation's discovery lose it within
+  half a second). When it is switched on again, the extension restarts
+  and a NEW process lists the camera, but the running process never
+  does: no listener event, nothing in a re-read every 250 ms, nothing in
+  AVFoundation's discovery, in thirteen minutes. Its system log shows
+  Core Media I/O answering "no plugin for" the returning extension: the
+  in-process session makes a plug-in only for an extension that is new
+  to it.
+- It is known: on Apple's developer forums (thread 734259) a developer
+  reports the same after an update ("I do not receive the deviceConnect
+  notification"; "Photo Booth cannot automatically refresh the device
+  list when the camera extension is updated. The app must be
+  restarted"), with no answer from Apple; OBS tells its users "You may
+  need to restart OBS" (`plugins/mac-virtualcam/src/obs-plugin/data/locale/en-US.ini`
+  at 6b65810); one project (hkay-dev/closeup at c1cd744, `docs/notes.md`)
+  tried seven ways of refreshing inside the process, found none that
+  works, and relaunches itself once when nothing is disturbed. A first
+  approval is disputed (some report the device appearing without a
+  relaunch).
+- So the reader watch and the transport recover across a FIRST approval
+  at best; after the extension was switched off and on, or updated, the
+  host has to be started again. The 5 s re-read stays (it costs
+  microseconds and covers the cases that do recover). What Garim does
+  about it (telling the user to restart Garim, or restarting itself when
+  nothing is disturbed) is a design still to be made and brought to the
+  maintainer; until then the window's "Garim Camera missing" state
+  stands until Garim is restarted.
