@@ -15,7 +15,36 @@
 //! sections, the atomic accesses and the named objects are the glue that
 //! comes with the host's transport under `cfg(windows)`. What the rules
 //! read is a copy that glue made with atomic (or volatile) reads, never a
-//! slice of memory another process writes; the host may write a header
-//! straight into its own mapping, which no other process writes.
+//! slice of memory another process writes. A header is built in a local
+//! array and stored into the mapping word by word, the magic last: the
+//! name is visible to other processes from its creation on.
+//!
+//! [`tries`] is the cadence of the host's real tries, pure as `layout`.
+//! The rest is the glue, under `cfg(windows)`: `sys` is its only FFI,
+//! `objects` the three objects and their descriptors, `writer` the frame
+//! writes, `readers` the reader count, `camera` the [`SectionCamera`].
 
 pub(crate) mod layout;
+#[cfg(any(windows, test))]
+mod tries;
+
+#[cfg(windows)]
+mod camera;
+#[cfg(windows)]
+mod objects;
+#[cfg(windows)]
+mod readers;
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "FFI glue to the Win32 memory, event and security calls, ADR-0021"
+)]
+mod sys;
+#[cfg(test)]
+#[cfg(windows)]
+mod tests;
+#[cfg(windows)]
+mod writer;
+
+#[cfg(windows)]
+pub use camera::SectionCamera;

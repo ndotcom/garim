@@ -54,6 +54,8 @@ pub use no_driver::NoDriver as SystemCamera;
 #[cfg(not(target_os = "macos"))]
 pub use no_driver::system_camera;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
+#[cfg(windows)]
+pub use windows::SectionCamera;
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use thiserror as _;
