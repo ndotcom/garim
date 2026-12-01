@@ -1168,3 +1168,36 @@ fn the_yuyv_frame_path_does_not_allocate() {
     assert_eq!(shared.skipped.load(Relaxed), 0);
     assert!(shared.seen.load(Relaxed));
 }
+
+// --- the park's `poll` on the wake pipe alone ------------------------------
+
+#[test]
+fn a_negative_device_is_ignored_by_the_scripted_poll() {
+    let calls = Scripted::new();
+    let everything = Ready {
+        frame: true,
+        device_error: true,
+        woken: false,
+    };
+    calls.push(Answer::Poll(PollAnswer::Now(Ok(everything))));
+    let wake = WakeRead(Fd(1));
+    let ready = calls.poll(Fd(-1), &wake, Duration::ZERO);
+    assert_eq!(ready, Ok(Ready::default()));
+}
+
+#[test]
+fn a_negative_device_is_ignored_by_the_real_poll() {
+    let calls = crate::linux::calls::Real;
+    let (read, write) = calls.wake_pipe().unwrap();
+    let idle = calls.poll(Fd(-1), &read, Duration::ZERO);
+    assert_eq!(idle, Ok(Ready::default()));
+    // Closing the write end alone ends the park: the read end hangs up.
+    calls.close_wake(write).unwrap();
+    let hung_up = calls.poll(Fd(-1), &read, Duration::from_secs(5));
+    let woken = Ready {
+        woken: true,
+        ..Ready::default()
+    };
+    assert_eq!(hung_up, Ok(woken));
+    calls.close(read.fd()).unwrap();
+}

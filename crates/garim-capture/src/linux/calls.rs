@@ -105,7 +105,10 @@ pub(crate) trait Calls: Send + Sync {
     fn stream_off(&self, fd: Fd, buffer_type: u32) -> CallResult<()>;
     /// Maps `length` bytes of the device at `offset`, shared, read-only.
     fn mmap(&self, fd: Fd, length: u32, offset: u32) -> CallResult<Self::Mapping>;
-    /// Waits for the device or the wake pipe, at most `timeout`.
+    /// Waits for the device or the wake pipe, at most `timeout`. A negative
+    /// `device` waits on the wake pipe alone: POSIX `poll` ignores an entry
+    /// whose `fd` is negative and returns its `revents` as zero, so `frame`
+    /// and `device_error` stay `false` (the capture thread's park).
     fn poll(&self, device: Fd, wake: &WakeRead, timeout: Duration) -> CallResult<Ready>;
     /// `pipe2(O_CLOEXEC | O_NONBLOCK)`.
     fn wake_pipe(&self) -> CallResult<(WakeRead, WakeWrite)>;

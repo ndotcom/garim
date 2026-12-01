@@ -10,6 +10,9 @@
 //! backend's bound) for the answer; a thread that answers later tears down
 //! what it built. A thread stuck in an ioctl that never returns keeps the
 //! guard, so every later open in this process is `Busy` until restart.
+//! The wake pipe is made on the caller's thread before the device is
+//! opened, not after the buffers are queued: the caller must be able to
+//! wake a thread that is still opening (an open that timed out, a drop).
 //!
 //! The loop `poll`s the device and the wake pipe for at most 1 s
 //! (Chromium, libwebrtc; `a6-linux-precedents.md` L4); it dequeues only
@@ -414,6 +417,16 @@ fn call_error(Errno(errno): Errno) -> StageError {
 /// `S_FMT` with the chosen mode; the granted size and code must be the
 /// chosen ones (FFmpeg fails on a changed pixel format, L3; a changed size
 /// would no longer be the mode chosen for the output).
+///
+/// The field is `V4L2_FIELD_ANY`, as Chromium (`FillV4L2Format` zeroes the
+/// format, `v4l2_capture_delegate.cc` L112-121; `TRY_FMT` with
+/// `V4L2_FIELD_ANY`, `video_capture_device_factory_v4l2.cc` L331),
+/// libwebrtc (zeroed, `video_capture_v4l2.cc` L203) and FFmpeg
+/// (`libavdevice/v4l2.c` L228) ask; OBS keeps the driver's own field
+/// (`v4l2-helpers.c` L201-219). The granted field is not checked: FFmpeg
+/// (L251-255) and GStreamer (`gst_v4l2_object_get_interlace_mode`) accept
+/// an interlaced one, the others do not look. An alternate-field buffer is
+/// shorter than `stride × height` and is skipped as a short frame.
 fn set_format<C: Calls>(calls: &C, fd: Fd, chosen: Chosen) -> Result<Granted, StageError> {
     let mut format = Format::zeroed();
     format.type_ = BUF_TYPE_VIDEO_CAPTURE;
@@ -743,7 +756,7 @@ fn picture<'m>(
     if taken.flags & BUF_FLAG_ERROR != 0 {
         return None;
     }
-    let bytes = mapping.bytes(granted.sizeimage)?;
+    let bytes = mapping.bytes(taken.bytesused)?;
     let bytes = bytes.get(..usize::try_from(granted.frame_len).ok()?)?;
     Some(SourcePicture {
         size: granted.size,

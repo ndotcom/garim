@@ -438,6 +438,11 @@ impl Calls for Scripted {
         };
         let answer = self.answer(call, &Answer::Poll(PollAnswer::UntilWoken));
         match answer {
+            // A negative device is ignored, as `poll(2)` ignores it.
+            Answer::Poll(PollAnswer::Now(result)) if device.0 < 0 => result.map(|ready| Ready {
+                woken: ready.woken,
+                ..Ready::default()
+            }),
             Answer::Poll(PollAnswer::Now(result)) => result,
             Answer::Poll(PollAnswer::UntilWoken) => {
                 let state = self.shared.lock();
