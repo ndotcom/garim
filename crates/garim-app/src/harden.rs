@@ -85,6 +85,13 @@ impl Report {
         self.steps()
             .all(|(_, outcome)| !matches!(outcome, Outcome::Failed(_)))
     }
+
+    /// A report with chosen outcomes, for the tests of what `main` does
+    /// with one.
+    #[cfg(test)]
+    pub(crate) fn with_steps(steps: [Option<(Step, Outcome)>; 4]) -> Report {
+        Report { steps }
+    }
 }
 
 /// Switches off core dumps and error-report memory for this process.
