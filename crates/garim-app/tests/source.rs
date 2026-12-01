@@ -24,7 +24,7 @@ mod support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use garim_app::keeper::{Keeper, Phase, Started};
 use garim_app::pipeline::InferenceState;
@@ -792,9 +792,15 @@ fn keeper_over(source: AccessSource) -> Keeper {
     Keeper::spawn(Box::new(source), UserSettings::default().pipeline()).unwrap()
 }
 
+/// A pass dated an hour ahead, as the keeper tests' `show`: the window
+/// counts as shown however long the keeper thread stalls.
+fn show(keeper: &Keeper) {
+    keeper.shown(Instant::now() + Duration::from_secs(3600));
+}
+
 /// One full turn of the keeper with the window shown.
 fn turn(keeper: &Keeper) {
-    keeper.shown(Instant::now());
+    show(keeper);
     assert!(keeper.wait_for_turn(GUARD), "the keeper took no turn");
 }
 
@@ -814,7 +820,7 @@ fn an_answered_access_question_starts_again() {
     let (source, script, record) = source_with_access(Access::Pending);
     let keeper = keeper_over(source);
     first_start(&keeper, &script);
-    keeper.shown(Instant::now());
+    show(&keeper);
     script.answer(true);
     turn(&keeper);
     assert_eq!(script.requests(), 2);
@@ -827,7 +833,7 @@ fn a_refused_answer_starts_once_more_and_stops() {
     let (source, script, record) = source_with_access(Access::Pending);
     let keeper = keeper_over(source);
     first_start(&keeper, &script);
-    keeper.shown(Instant::now());
+    show(&keeper);
     script.answer(false);
     for _ in 0..3 {
         turn(&keeper);
@@ -837,14 +843,31 @@ fn a_refused_answer_starts_once_more_and_stops() {
 }
 
 #[test]
-fn a_start_that_needs_no_question_raises_no_retry() {
-    for access in [Access::Granted, Access::Refused] {
-        let (source, script, _) = source_with_access(access);
-        let keeper = keeper_over(source);
-        first_start(&keeper, &script);
-        for _ in 0..3 {
-            turn(&keeper);
+fn an_answer_inside_the_request_starts_again() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    script.answer_inside_the_request(true);
+    let keeper = keeper_over(source);
+    for _ in 0..20 {
+        if script.requests() == 2 {
+            break;
         }
-        assert_eq!(script.requests(), 1, "{access:?}");
+        turn(&keeper);
     }
+    assert_eq!(script.requests(), 2, "the answer started nothing");
+    assert_eq!(record.opens(), 1);
+    assert_eq!(keeper.view().phase, Phase::Running);
+}
+
+/// A refusal read at the start is no answer, so nothing retries it. (A
+/// start that reads `Granted` is left out: its loop runs, and a retry
+/// while a loop runs starts nothing, so that case could not fail.)
+#[test]
+fn a_start_that_needs_no_question_raises_no_retry() {
+    let (source, script, _) = source_with_access(Access::Refused);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    for _ in 0..3 {
+        turn(&keeper);
+    }
+    assert_eq!(script.requests(), 1);
 }
