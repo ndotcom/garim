@@ -22,6 +22,8 @@ fluent-bundle.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# The bundled model's SHA-256, checked before every load (ADR-0019).
+sha2.workspace = true
 
 # The start-up calls that switch off core dumps (ADR-0018, `harden`).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -37,6 +39,7 @@ garim-capture = { workspace = true, features = ["fake"] }
 garim-vcam = { workspace = true, features = ["fake"] }
 # The run hook that lets the real-detector test count model runs.
 garim-vision = { workspace = true, features = ["test-hooks"] }
+proptest.workspace = true
 
 # `harden`'s tests read the reporting flags through the current-process
 # pseudo-handle.
