@@ -543,6 +543,8 @@ fn covered_facts() -> Facts {
         normal_camera_in_use: false,
         garim_camera_app: None,
         normal_camera_app: None,
+        start_failure: None,
+        camera_unavailable: false,
     }
 }
 

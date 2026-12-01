@@ -21,10 +21,11 @@ use std::time::{Duration, Instant, SystemTime};
 use garim_core::{CaptureErrorKind, PolicyOutput, Stage, StageError};
 use garim_vcam::ReaderCount;
 
-use crate::keeper::{Keeper, LoopView, Phase};
+use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, PreviewReader};
 use crate::view_model::{
-    self, Dismissed, Facts, Liveness, Picture, Readers, STALE_AFTER, StateView, StatusClock,
+    self, Dismissed, Facts, Liveness, Picture, Readers, STALE_AFTER, StartFailure, StateView,
+    StatusClock,
 };
 use crate::window::picture::PreviewTexture;
 
@@ -68,7 +69,10 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
             ReaderCount::Unknown => Readers::Unknown,
         },
         session: view.session,
-        capture_error: capture_error(status.and_then(|status| status.capture), view.start_error),
+        capture_error: capture_error(
+            status.and_then(|status| status.capture),
+            view.start_error.map(|start| start.error),
+        ),
         inference_failed: status
             .is_some_and(|status| matches!(status.inference, InferenceState::Failed(_))),
         start_failed: view.start_error.is_some(),
@@ -76,6 +80,31 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         normal_camera_in_use: false,
         garim_camera_app: None,
         normal_camera_app: None,
+        start_failure: start_failure_of(view.start_error),
+        camera_unavailable: matches!(
+            status.and_then(|status| status.capture_standing),
+            Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound)
+        ),
+    }
+}
+
+/// What a failed start says about itself, for the rows of their own
+/// (pure): `None` for a loop that ended by itself, whose camera had been
+/// opened, and for every error those rows do not name. A permission error
+/// is left to [`Facts::capture_error`], which has its own row.
+pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure> {
+    use CaptureErrorKind::{Busy, FormatNotOffered, NotFound, Other, Permission, Timeout};
+    let start = start.filter(|start| !start.ended_by_itself)?;
+    match start.error.stage {
+        Stage::Capture(Busy | NotFound) => Some(StartFailure::CameraUnavailable),
+        Stage::Capture(FormatNotOffered) => Some(StartFailure::CameraFormat),
+        Stage::Detect => Some(StartFailure::Detector),
+        Stage::Capture(Permission | Timeout | Other)
+        | Stage::Track
+        | Stage::Segment
+        | Stage::Pose
+        | Stage::Render
+        | Stage::Output => None,
     }
 }
 
@@ -472,7 +501,7 @@ mod tests {
     fn a_failed_start_is_start_failed() {
         let permission = StageError::capture(CaptureErrorKind::Permission);
         let view = LoopView {
-            start_error: Some(permission),
+            start_error: failed_start(permission),
             ..idle()
         };
         let shown = facts(&view, Liveness::NotStarted, None);
@@ -483,7 +512,7 @@ mod tests {
             recovery: Recovery::Fatal,
         };
         let view = LoopView {
-            start_error: Some(output),
+            start_error: failed_start(output),
             ..idle()
         };
         let shown = facts(&view, Liveness::NotStarted, None);
@@ -499,7 +528,7 @@ mod tests {
                 capture: Some(busy),
                 ..status()
             }),
-            start_error: Some(StageError::capture(CaptureErrorKind::Permission)),
+            start_error: failed_start(StageError::capture(CaptureErrorKind::Permission)),
             ..running()
         };
         let shown = facts(&view, Liveness::Live, None);
@@ -628,5 +657,173 @@ mod tests {
             let liveness = shown_liveness(&view, Duration::ZERO);
             assert_eq!(liveness, Liveness::NotStarted, "{phase:?}");
         }
+    }
+
+    // The recovery rows, through the real path from the keeper's view.
+
+    use view_model::Row;
+
+    const KINDS: [CaptureErrorKind; 6] = [
+        CaptureErrorKind::Permission,
+        CaptureErrorKind::NotFound,
+        CaptureErrorKind::Busy,
+        CaptureErrorKind::FormatNotOffered,
+        CaptureErrorKind::Timeout,
+        CaptureErrorKind::Other,
+    ];
+
+    /// Every stage but capture.
+    const OTHER_STAGES: [Stage; 6] = [
+        Stage::Detect,
+        Stage::Track,
+        Stage::Segment,
+        Stage::Pose,
+        Stage::Render,
+        Stage::Output,
+    ];
+
+    fn failed_start(error: StageError) -> Option<StartError> {
+        Some(StartError {
+            error,
+            ended_by_itself: false,
+        })
+    }
+
+    fn ended(error: StageError) -> Option<StartError> {
+        Some(StartError {
+            error,
+            ended_by_itself: true,
+        })
+    }
+
+    fn fatal(stage: Stage) -> StageError {
+        StageError {
+            stage,
+            recovery: Recovery::Fatal,
+        }
+    }
+
+    /// The row the window shows for `view` without a picture, with the
+    /// liveness the pass would give it.
+    fn row_of(view: &LoopView) -> Row {
+        let liveness = shown_liveness(view, Duration::ZERO);
+        view_model::window_view(&facts(view, liveness, None)).row
+    }
+
+    /// No loop, after a start that returned `start_error`.
+    fn after(start_error: Option<StartError>) -> LoopView {
+        LoopView {
+            start_error,
+            ..idle()
+        }
+    }
+
+    #[test]
+    fn failed_start_kinds_table() {
+        let expected = |kind| match kind {
+            CaptureErrorKind::Busy | CaptureErrorKind::NotFound => Row::CameraCannotOpen,
+            CaptureErrorKind::Permission => Row::CameraPermissionOff,
+            CaptureErrorKind::FormatNotOffered => Row::CameraFormatUnusable,
+            CaptureErrorKind::Timeout | CaptureErrorKind::Other => Row::Stopped,
+        };
+        for kind in KINDS {
+            let view = after(failed_start(StageError::capture(kind)));
+            assert_eq!(row_of(&view), expected(kind), "{kind:?}");
+        }
+        for stage in OTHER_STAGES {
+            let view = after(failed_start(fatal(stage)));
+            let row = if stage == Stage::Detect {
+                Row::CoverNotStarted
+            } else {
+                Row::Stopped
+            };
+            assert_eq!(row_of(&view), row, "{stage:?}");
+        }
+    }
+
+    /// A live loop composing the neutral frame while `kind` stands.
+    fn standing(kind: CaptureErrorKind) -> LoopView {
+        LoopView {
+            status: Some(Status {
+                capture: Some(StageError::capture(kind)),
+                capture_standing: Some(kind),
+                composed: Some(PolicyOutput::Neutral),
+                ..status()
+            }),
+            ..running()
+        }
+    }
+
+    #[test]
+    fn running_standing_kinds_table() {
+        for kind in KINDS {
+            let view = standing(kind);
+            let unavailable = matches!(kind, CaptureErrorKind::Busy | CaptureErrorKind::NotFound);
+            let expected = match kind {
+                CaptureErrorKind::Busy | CaptureErrorKind::NotFound => Row::CameraCannotOpen,
+                CaptureErrorKind::Permission => Row::CameraPermissionOff,
+                // The policy's row for the neutral frame.
+                CaptureErrorKind::FormatNotOffered
+                | CaptureErrorKind::Timeout
+                | CaptureErrorKind::Other => Row::Preparing,
+            };
+            assert_eq!(row_of(&view), expected, "{kind:?}");
+            let read = facts(&view, Liveness::Live, None).camera_unavailable;
+            assert_eq!(read, unavailable, "{kind:?}");
+        }
+        assert!(!facts(&running(), Liveness::Live, None).camera_unavailable);
+    }
+
+    #[test]
+    fn a_loop_that_died_after_its_detector_failed_does_not_say_no_camera_was_opened() {
+        let view = after(ended(fatal(Stage::Detect)));
+        assert_eq!(row_of(&view), Row::Stopped);
+    }
+
+    #[test]
+    fn a_loop_that_ended_by_itself_with_a_busy_capture_error_reads_stopped() {
+        for kind in [
+            CaptureErrorKind::Busy,
+            CaptureErrorKind::NotFound,
+            CaptureErrorKind::FormatNotOffered,
+        ] {
+            let view = after(ended(StageError::capture(kind)));
+            assert_eq!(row_of(&view), Row::Stopped, "{kind:?}");
+        }
+    }
+
+    /// Written out again rather than computed, so a wrong arm disagrees.
+    #[test]
+    fn start_failure_of_table() {
+        use StartFailure::{CameraFormat, CameraUnavailable, Detector};
+        let table = [
+            (Stage::Capture(CaptureErrorKind::Permission), None),
+            (
+                Stage::Capture(CaptureErrorKind::NotFound),
+                Some(CameraUnavailable),
+            ),
+            (
+                Stage::Capture(CaptureErrorKind::Busy),
+                Some(CameraUnavailable),
+            ),
+            (
+                Stage::Capture(CaptureErrorKind::FormatNotOffered),
+                Some(CameraFormat),
+            ),
+            (Stage::Capture(CaptureErrorKind::Timeout), None),
+            (Stage::Capture(CaptureErrorKind::Other), None),
+            (Stage::Detect, Some(Detector)),
+            (Stage::Track, None),
+            (Stage::Segment, None),
+            (Stage::Pose, None),
+            (Stage::Render, None),
+            (Stage::Output, None),
+        ];
+        for (stage, expected) in table {
+            let error = fatal(stage);
+            assert_eq!(start_failure_of(failed_start(error)), expected, "{stage:?}");
+            assert_eq!(start_failure_of(ended(error)), None, "{stage:?}");
+        }
+        assert_eq!(start_failure_of(None), None);
     }
 }

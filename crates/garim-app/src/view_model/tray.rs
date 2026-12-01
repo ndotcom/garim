@@ -106,6 +106,9 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::NotFeeding
         | Row::Stopped
         | Row::OtherFeeder
+        | Row::CameraCannotOpen
+        | Row::CameraFormatUnusable
+        | Row::CoverNotStarted
         | Row::InferenceUnavailable => Glyph::MaskWithDot,
         Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
         Row::FaceCovered
@@ -163,7 +166,7 @@ pub fn close_action(tray: TrayPresence) -> CloseAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::{AppName, StateView, window_row};
+    use crate::view_model::{AppName, StartFailure, StateView, window_row};
     use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use garim_vcam::SessionState;
 
@@ -204,6 +207,8 @@ mod tests {
             normal_camera_in_use: false,
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
+            start_failure: None,
+            camera_unavailable: false,
         }
     }
 
@@ -231,7 +236,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 18] = [
+    const ALL_ROWS: [Row; 21] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -250,6 +255,9 @@ mod tests {
         Row::FaceNotFoundImage,
         Row::NoPerson,
         Row::Preparing,
+        Row::CameraCannotOpen,
+        Row::CameraFormatUnusable,
+        Row::CoverNotStarted,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -273,6 +281,9 @@ mod tests {
             Row::FaceNotFoundImage => 15,
             Row::NoPerson => 16,
             Row::Preparing => 17,
+            Row::CameraCannotOpen => 18,
+            Row::CameraFormatUnusable => 19,
+            Row::CoverNotStarted => 20,
         }
     }
 
@@ -340,6 +351,9 @@ mod tests {
             Row::FaceNotFoundImage => showing(IMAGE),
             Row::NoPerson => showing(PolicyOutput::NoPerson),
             Row::Preparing => showing(PolicyOutput::Neutral),
+            Row::CameraCannotOpen => failed_start(StartFailure::CameraUnavailable),
+            Row::CameraFormatUnusable => failed_start(StartFailure::CameraFormat),
+            Row::CoverNotStarted => failed_start(StartFailure::Detector),
         }
     }
 
@@ -355,6 +369,9 @@ mod tests {
             | Row::NotFeeding
             | Row::Stopped
             | Row::OtherFeeder
+            | Row::CameraCannotOpen
+            | Row::CameraFormatUnusable
+            | Row::CoverNotStarted
             | Row::InferenceUnavailable => Glyph::MaskWithDot,
             Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
             Row::FaceCovered
@@ -363,6 +380,89 @@ mod tests {
             | Row::FaceNotFoundImage
             | Row::NoPerson => Glyph::SolidMask,
         }
+    }
+
+    /// No loop after a start that failed as `failure` says, with a reader
+    /// known, so the resting rule does not apply.
+    fn failed_start(failure: StartFailure) -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            start_failed: true,
+            start_failure: Some(failure),
+            ..facts()
+        }
+    }
+
+    #[test]
+    fn the_recovery_rows_show_the_dotted_mask_and_their_badge() {
+        let rows = [
+            (Row::CameraCannotOpen, "state-badge-check-camera"),
+            (Row::CameraFormatUnusable, "state-badge-check-camera"),
+            (Row::CoverNotStarted, "state-badge-cannot-cover"),
+        ];
+        for (row, badge) in rows {
+            for wanted in [true, false] {
+                let shown = tray_view(&facts_for(row), wanted);
+                assert_eq!(shown.glyph, Glyph::MaskWithDot, "{row:?} {wanted}");
+                assert_eq!(shown.sentence, Message::plain(badge), "{row:?} {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_with_the_window_hidden_reads_resting_in_the_tray() {
+        for failure in [
+            StartFailure::CameraUnavailable,
+            StartFailure::CameraFormat,
+            StartFailure::Detector,
+        ] {
+            let input = Facts {
+                start_failed: true,
+                start_failure: Some(failure),
+                ..idle()
+            };
+            assert_eq!(tray_view(&input, true).glyph, Glyph::MaskWithDot);
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{failure:?}");
+            assert_eq!(shown.sentence, Message::plain(RESTING), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_start_while_a_bare_frame_may_be_held_keeps_the_trays_warning() {
+        for failure in [
+            StartFailure::CameraUnavailable,
+            StartFailure::CameraFormat,
+            StartFailure::Detector,
+        ] {
+            let input = Facts {
+                published: Some(AS_IS),
+                readers: Readers::Unknown,
+                start_failed: true,
+                start_failure: Some(failure),
+                ..idle()
+            };
+            for wanted in [true, false] {
+                let shown = tray_view(&input, wanted);
+                assert_eq!(shown.glyph, Glyph::Camera, "{failure:?} {wanted}");
+                let last_sent = Message::plain("state-strip-as-is-last-sent");
+                assert_eq!(shown.sentence, last_sent, "{failure:?} {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_running_loop_on_a_busy_camera_kept_by_a_reader_shows_the_dotted_mask_and_camera_check_in_the_tray()
+     {
+        let input = Facts {
+            camera_unavailable: true,
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(input.readers, Readers::Reading);
+        let shown = tray_view(&input, false);
+        assert_eq!(shown.glyph, Glyph::MaskWithDot);
+        assert_eq!(shown.sentence, Message::plain("state-badge-check-camera"));
     }
 
     fn is_covered_row(row: Row) -> bool {
@@ -439,6 +539,8 @@ mod tests {
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app,
                 normal_camera_app,
+                start_failure: None,
+                camera_unavailable: false,
             };
             (facts, pick(&[false, true], &mut i))
         })

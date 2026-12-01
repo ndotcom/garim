@@ -28,7 +28,8 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::epaint::ImageData;
 use egui::epaint::textures::TexturesDelta;
 use egui::{Color32, TextureId};
-use garim_app::keeper::{Keeper, LoopView, PASS_LEASE, Phase, TICK};
+use garim_app::keeper::{Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started, TICK};
+use garim_app::pipeline::Settings;
 use garim_app::view_model::{Picture, Row, Tone};
 use garim_app::window::pass::{PassOutput, Preview};
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError, WholeFrameFill};
@@ -85,11 +86,20 @@ fn window_of(
         feeds,
         started: 0,
     };
-    let keeper = Keeper::spawn(Box::new(source), settings(face_lost)).unwrap();
+    window_on(Box::new(source), received, face_lost)
+}
+
+/// A window on `source`, whose loops' feeds arrive on `feeds`.
+fn window_on(
+    source: Box<dyn LoopSource>,
+    feeds: mpsc::Receiver<Feed>,
+    face_lost: FaceLostSetting,
+) -> Window {
+    let keeper = Keeper::spawn(source, settings(face_lost)).unwrap();
     Window {
         ctx: egui::Context::default(),
         preview: Preview::new(),
-        feeds: received,
+        feeds,
         taken: Vec::new(),
         sent: 0,
         now: (
@@ -836,4 +846,57 @@ fn the_not_connected_row_stands_over_delivered_frames() {
     let bare = bare_in(&pixels, 5);
     assert!(bare > 0, "not frame 5's picture");
     assert!(bare < (WIDTH * HEIGHT) as usize, "nothing covered");
+}
+
+/// A source whose every start fails with its error and opens nothing.
+struct FailingSource(StageError);
+
+impl LoopSource for FailingSource {
+    fn start(&mut self, _settings: Settings) -> Result<Started, StageError> {
+        Err(self.0)
+    }
+}
+
+#[test]
+fn a_start_that_fails_on_a_busy_camera_shows_the_camera_row_without_a_picture() {
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    let (_, feeds) = mpsc::channel();
+    let mut window = window_on(
+        Box::new(FailingSource(busy)),
+        feeds,
+        FaceLostSetting::StrongBlur,
+    );
+    window.pass();
+    window.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    let shown = window.pass();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::CameraCannotOpen, "{:?}", shown.output);
+    assert_eq!(view.tone, Tone::Warning);
+    assert!(matches!(view.picture, Picture::Nothing { .. }));
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-cannot-open-camera")
+    );
+    assert!(shown.output.strip_shown);
+    assert_eq!(shown.texture, None);
+}
+
+#[test]
+fn a_running_loop_on_a_busy_camera_shows_the_camera_row_over_the_neutral_picture() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.fail(StageError::capture(CaptureErrorKind::Busy));
+    window.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::Busy))
+    });
+    let shown = window.pass();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::CameraCannotOpen, "{:?}", shown.output);
+    assert!(matches!(view.picture, Picture::Preview { .. }));
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-cannot-open-camera")
+    );
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
 }
