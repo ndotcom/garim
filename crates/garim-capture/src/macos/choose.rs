@@ -78,7 +78,10 @@ pub(crate) enum FrameDuration {
 /// Which duration runs `range` at the requested `fps`: `Fastest` for a
 /// range of one rate, or for a request within the epsilon of the highest
 /// rate or above it; `Slowest` for one within the epsilon of the lowest
-/// rate or below it; otherwise `Whole(fps)`.
+/// rate or below it; otherwise `Whole(fps)`. A range whose ends are
+/// reversed counts as one rate (`Fastest`); a range with a NaN end gets
+/// `Whole(fps)`, which the device's setter then refuses, so the open fails
+/// with `Other` and the tear-down unlocks the device.
 pub(crate) fn frame_duration(range: RateRange, fps: NonZeroU32) -> FrameDuration {
     let requested = f64::from(fps.get());
     let one_rate = range.max_fps - range.min_fps <= RATE_EPSILON;
@@ -301,6 +304,19 @@ mod tests {
     fn a_request_below_a_fractional_slowest_takes_the_range_own_duration() {
         assert_eq!(duration(7.5, 30.0, 5), FrameDuration::Slowest);
         assert_eq!(duration(7.500_001_875, 30.0, 7), FrameDuration::Slowest);
+    }
+
+    #[test]
+    fn a_request_just_inside_an_end_within_epsilon_takes_that_end() {
+        assert_eq!(duration(5.0, 30.000_5, 30), FrameDuration::Fastest);
+        assert_eq!(duration(29.999_5, 60.0, 30), FrameDuration::Slowest);
+    }
+
+    #[test]
+    fn a_range_that_is_not_a_number_asks_for_the_whole_rate() {
+        let whole = FrameDuration::Whole(NonZeroU32::new(30).unwrap());
+        assert_eq!(duration(f64::NAN, 60.0, 30), whole);
+        assert_eq!(duration(5.0, f64::NAN, 30), whole);
     }
 
     #[test]
