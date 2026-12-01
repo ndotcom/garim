@@ -211,6 +211,8 @@ fn ask(_: &Settled) -> Scheme {
 pub(crate) struct TrayLabels {
     /// 가림 열기 (`tray-open`).
     pub(crate) open: String,
+    /// 설정 (`tray-settings`).
+    pub(crate) settings: String,
     /// 가림 종료 (`tray-quit`).
     pub(crate) quit: String,
 }
@@ -225,8 +227,10 @@ pub(crate) struct TrayLabels {
     )
 )]
 pub(crate) enum TrayEvent {
-    /// 가림 열기: show the window.
+    /// 가림 열기: show the window on its main screen.
     Open,
+    /// 설정: show the window on Settings.
+    Settings,
     /// 가림 종료: quit, unless an application reads Garim Camera.
     Quit,
 }

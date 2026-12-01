@@ -170,6 +170,7 @@ fn native_options(system: System, strings: &Strings) -> eframe::NativeOptions {
 fn tray_labels(strings: &Strings) -> TrayLabels {
     TrayLabels {
         open: strings.label("tray-open"),
+        settings: strings.label("tray-settings"),
         quit: strings.label("tray-quit"),
     }
 }
@@ -460,6 +461,13 @@ impl App {
             if first_escape(ui) && self.refusal.is_none() && self.focused_at_end.is_none() {
                 self.go_back(ui.ctx());
             }
+            // Only where it acts is the shortcut taken from the widgets. As
+            // in `draw`, the app's own state keeps it from acting under the
+            // refused Quit's dialog.
+            let main = self.screen == Screen::Main && self.refusal.is_none();
+            if self.system == System::Macos && main && take_command_comma(ui) {
+                self.set_screen(ui.ctx(), Screen::Settings);
+            }
             match self.screen {
                 Screen::Main => self.draw_main(ui, now, reported),
                 Screen::Settings | Screen::About => self.draw_sub(ui, now.0),
@@ -583,7 +591,11 @@ impl App {
     }
 
     /// Handles the tray's events in order. A quit that goes ahead ends the
-    /// drain: an Open after it cannot undo it.
+    /// drain: an Open after it cannot undo it. Open and Settings each name
+    /// the screen they show, so neither depends on the screen the window
+    /// was hidden on; the refused Quit's dialog, if open, stays on top of
+    /// it. Settings is set here, in `logic`, so the same frame's `ui` draws
+    /// it: no main-screen pass, and so no loop, comes in between.
     fn drain_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let events = self.tray.as_mut().map(TrayState::events);
         for event in events.unwrap_or_default() {
@@ -591,9 +603,24 @@ impl App {
                 break;
             }
             match event {
-                TrayEvent::Open => self.show_window(ctx),
+                TrayEvent::Open => self.show_on(ctx, Screen::Main),
+                TrayEvent::Settings => self.show_on(ctx, Screen::Settings),
                 TrayEvent::Quit => self.quit_from_tray(ctx, now),
             }
+        }
+    }
+
+    /// Shows the window on `screen`. The focus is left alone when the
+    /// screen does not change; when it does, the change drops it, so the
+    /// refused Quit's button, if its dialog is open, takes it again.
+    fn show_on(&mut self, ctx: &egui::Context, screen: Screen) {
+        self.show_window(ctx);
+        if self.screen == screen {
+            return;
+        }
+        self.set_screen(ctx, screen);
+        if let Some(refusal) = self.refusal.as_mut() {
+            refusal.focus_pending = true;
         }
     }
 
@@ -718,6 +745,33 @@ fn first_escape(ui: &Ui) -> bool {
                 }
             )
         })
+    })
+}
+
+/// Takes this pass's first press of ⌘-, ("Open settings (preferences) for
+/// the front app", Apple's "Mac keyboard shortcuts",
+/// <https://support.apple.com/en-us/102650>) from the input, so no widget
+/// sees the comma. Returns whether there was one.
+///
+/// Only ⌘ with no other modifier counts: `Modifiers::MAC_CMD` matched
+/// exactly also rejects Ctrl, Shift and Alt. A repeat of a held key does
+/// not count, as for [`first_escape`], so a ⌘-, still held after going
+/// back does not open Settings again.
+fn take_command_comma(ui: &Ui) -> bool {
+    ui.input_mut(|input| {
+        let first = input.events.iter().position(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Comma,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(egui::Modifiers::MAC_CMD)
+            )
+        });
+        first.map(|at| input.events.remove(at)).is_some()
     })
 }
 

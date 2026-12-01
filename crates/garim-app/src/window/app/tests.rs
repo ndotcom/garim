@@ -2095,3 +2095,270 @@ fn hidden_on_settings_then_shown_starts_no_loop() {
     assert!(idle(&view), "{:?}", view.phase);
     assert_eq!(view.generation, running.generation, "a new start");
 }
+
+// The tray's Settings item.
+
+/// An app with a recording tray whose main screen was shown, tried its one
+/// failing start, and was then closed to the tray; the source's start
+/// count. The window's demand has ended, so the keeper tries a start again
+/// as soon as anything counts the window as shown.
+fn started_then_hidden() -> (egui::Context, App, Rc<RefCell<Record>>, Arc<AtomicU64>) {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Macos);
+    let record = tray_on(&mut app);
+    full(&ctx, &mut app, Some(true), false);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    (ctx, app, record, starts)
+}
+
+#[test]
+fn the_trays_settings_item_shows_the_window_on_settings() {
+    let (ctx, mut app, record, _) = started_then_hidden();
+    record.borrow_mut().queued.push(TrayEvent::Settings);
+    let seen = repaints(&ctx);
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert!(!app.hidden);
+    assert!(asked(&seen, Duration::ZERO), "no repaint asked for");
+    assert_eq!(app.screen, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&app.strings.label("settings-title")));
+}
+
+/// Whether the event's frame is logic only (eframe's pass for a window
+/// that is not visible) or also draws, no Main pass runs before Settings.
+#[test]
+fn opening_settings_from_the_tray_while_hidden_starts_no_loop() {
+    for drawn in [false, true] {
+        let (ctx, mut app, record, starts) = started_then_hidden();
+        record.borrow_mut().queued.push(TrayEvent::Settings);
+        if drawn {
+            full(&ctx, &mut app, Some(false), false);
+        } else {
+            logic(&ctx, &mut app, Some(false), false);
+        }
+        for _ in 0..3 {
+            full(&ctx, &mut app, Some(true), false);
+        }
+        assert!(app.keeper.wait_for_turn(GUARD));
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "drawn: {drawn}");
+        assert_eq!(app.screen, Screen::Settings);
+    }
+}
+
+#[test]
+fn the_trays_open_item_shows_the_main_screen_after_settings() {
+    let (ctx, mut app, record, starts) = started_then_hidden();
+    record.borrow_mut().queued.push(TrayEvent::Settings);
+    full(&ctx, &mut app, Some(true), false);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert_eq!(app.screen, Screen::Settings);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert_eq!(app.screen, Screen::Main);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.of_role(Role::Image).is_some(), "no preview");
+    assert_eq!(settle(&app, &starts, 2), 2, "no loop started");
+}
+
+#[test]
+fn the_trays_settings_item_on_a_shown_main_screen_goes_to_settings_and_ends_the_demand() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    let running = run.app.keeper.view();
+    assert_eq!(running.phase, crate::keeper::Phase::Running);
+    pass_of(&run.ctx, &mut run.app);
+    run.record.borrow_mut().queued.push(TrayEvent::Settings);
+    let sent = full(&run.ctx, &mut run.app, Some(true), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert_eq!(run.app.screen, Screen::Settings);
+    // Well within the keeper's lease, as in `settings_ends_the_windows_demand`.
+    let idle = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Idle;
+    assert!(
+        run.app.keeper.wait_for_view(idle, 8).is_some(),
+        "still running"
+    );
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(
+        run.camera.lock().expect("the slot").is_none(),
+        "camera open"
+    );
+}
+
+#[test]
+fn the_tray_items_keep_the_refusal_dialogs_button_focused() {
+    for event in [TrayEvent::Open, TrayEvent::Settings] {
+        let mut run = reading();
+        run.quit(Some(true));
+        shown_twice(&run.ctx, |ui| run.app.both(ui));
+        run.record.borrow_mut().queued.push(event);
+        let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+        assert!(run.app.refusal.is_some(), "{event:?}");
+        let ok = run.app.strings.label("tray-quit-refused-ok");
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_eq!(focused, Some(ok.as_str()), "{event:?}");
+    }
+}
+
+#[test]
+fn the_trays_open_item_on_the_main_screen_keeps_the_focus() {
+    let mut run = reading();
+    let mut group = None;
+    for _ in 0..8 {
+        frame(&run.ctx, key(Key::Tab), |ui| run.app.both(ui));
+        let tree = pass_of(&run.ctx, &mut run.app);
+        if tree.focus.as_ref().map(|node| node.role()) == Some(Role::RadioGroup) {
+            group = run.ctx.memory(|memory| memory.focused());
+            break;
+        }
+    }
+    assert!(group.is_some(), "Tab never reached a control group");
+    run.record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&run.ctx, &mut run.app);
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(run.ctx.memory(|memory| memory.focused()), group);
+}
+
+// Cmd-, on macOS.
+
+/// ⌘ as egui-winit reports it on macOS: both flags set.
+const CMD: egui::Modifiers = egui::Modifiers {
+    mac_cmd: true,
+    command: true,
+    ..egui::Modifiers::NONE
+};
+
+/// Ctrl as egui-winit reports it on Windows and Linux.
+const CTRL: egui::Modifiers = egui::Modifiers {
+    ctrl: true,
+    command: true,
+    ..egui::Modifiers::NONE
+};
+
+/// One press of comma with `modifiers` and no release; `repeat` as in
+/// [`pressed`].
+fn comma(modifiers: egui::Modifiers, repeat: bool) -> Vec<Event> {
+    vec![Event::Key {
+        key: Key::Comma,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    }]
+}
+
+/// Whether `events` hold a press of comma.
+fn has_comma(events: &[Event]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Key {
+                key: Key::Comma,
+                pressed: true,
+                ..
+            }
+        )
+    })
+}
+
+#[test]
+fn command_comma_opens_settings_on_macos_only() {
+    // Ctrl alone on macOS (`ctrl`, not `command`) is not ⌘, and ⌘ with
+    // Shift or Option is another shortcut.
+    let cases = [
+        CMD,
+        CTRL,
+        egui::Modifiers::CTRL,
+        CMD.plus(egui::Modifiers::SHIFT),
+        CMD.plus(egui::Modifiers::ALT),
+    ];
+    for modifiers in cases {
+        for system in SYSTEMS {
+            let ctx = themed();
+            let mut app = app(system);
+            pass_of(&ctx, &mut app);
+            let mut left = false;
+            frame(&ctx, comma(modifiers, false), |ui| {
+                app.both(ui);
+                left = ui.input(|input| has_comma(&input.events));
+            });
+            let opens = system == System::Macos && modifiers == CMD;
+            let case = format!("{system:?} {modifiers:?}");
+            assert_eq!(app.screen == Screen::Settings, opens, "{case}");
+            // The shortcut that acted is consumed; a press that did not
+            // act is left to the widgets.
+            assert_eq!(left, !opens, "{case}");
+        }
+    }
+}
+
+#[test]
+fn command_comma_does_nothing_under_a_dialog_or_on_a_sub_screen() {
+    // A fresh context each: egui counts a second press with no release
+    // between as a repeat.
+    for screen in [Screen::Settings, Screen::About] {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        app.set_screen(&ctx, screen);
+        pass_of(&ctx, &mut app);
+        frame(&ctx, comma(CMD, false), |ui| app.both(ui));
+        assert_eq!(app.screen, screen);
+    }
+    let mut run = reading();
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some());
+    frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
+    assert_eq!(run.app.screen, Screen::Main);
+    assert!(run.app.refusal.is_some());
+    // Released, so the next press is a first press again.
+    let up = vec![Event::Key {
+        key: Key::Comma,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: CMD,
+    }];
+    frame(&run.ctx, up, |ui| run.app.both(ui));
+    // The dialog opened by the tray in the very pass of the press.
+    run.app.refusal = None;
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, comma(CMD, false), |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(run.app.screen, Screen::Main);
+}
+
+/// The system's repeats of a held ⌘-, reach Main again after Escape and
+/// must not open Settings a second time.
+#[test]
+fn a_held_command_comma_opens_settings_once_and_escape_still_goes_back() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    pass_of(&ctx, &mut app);
+    frame(&ctx, comma(CMD, false), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    frame(&ctx, comma(CMD, true), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    for _ in 0..2 {
+        frame(&ctx, comma(CMD, true), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Main);
+    }
+}
+
+#[test]
+fn a_plain_comma_does_nothing() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        pass_of(&ctx, &mut app);
+        frame(&ctx, comma(egui::Modifiers::NONE, false), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert!(!app.left_main);
+    }
+}
