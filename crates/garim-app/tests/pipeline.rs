@@ -144,7 +144,8 @@ fn an_unplugged_camera_is_neutral_on_the_next_send_without_the_watchdog() {
     let unplugged = StageError::capture(CaptureErrorKind::NotFound);
     harness.fail(unplugged);
     assert!(is_neutral(&harness.next()));
-    let status = harness.wait_status(|status| status.sent == 3);
+    let status =
+        harness.wait_status(|status| status.sent == 3 && status.capture == Some(unplugged));
     assert_eq!(status.capture, Some(unplugged));
     assert_eq!(status.inference, InferenceState::Running);
 }
@@ -213,7 +214,9 @@ fn a_frame_of_another_size_sends_neutral() {
         "a frame of another size was detected"
     );
     let other_size = StageError::capture(CaptureErrorKind::FormatNotOffered);
-    let status = harness.wait_status(|status| status.sent == 2);
+    let status = harness.wait_status(|status| {
+        status.sent == 2 && status.inference == InferenceState::Failed(other_size)
+    });
     assert_eq!(status.inference, InferenceState::Failed(other_size));
 }
 
@@ -658,18 +661,19 @@ fn the_status_follows_what_was_sent() {
     let mut harness = Setup::default().start();
     harness.next();
     harness.send(1, 0);
-    let status = harness.wait_status(|status| status.sent == 2);
+    let status = harness
+        .wait_status(|status| status.sent == 2 && status.inference == InferenceState::Running);
     assert_eq!(status.published, Some(PolicyOutput::Covered));
     assert_eq!(status.fallback, None);
     assert_eq!((status.neutral_sent, status.capture), (1, None));
     assert_eq!(status.inference, InferenceState::Running);
     harness.fail(TIMEOUT);
     harness.next();
-    let status = harness.wait_status(|status| status.sent == 3);
+    let status = harness.wait_status(|status| status.sent == 3 && status.capture == Some(TIMEOUT));
     assert_eq!(status.published, Some(PolicyOutput::Neutral));
     assert_eq!((status.neutral_sent, status.capture), (2, Some(TIMEOUT)));
     harness.send(2, 100);
-    let status = harness.wait_status(|status| status.sent == 4);
+    let status = harness.wait_status(|status| status.sent == 4 && status.capture.is_none());
     assert_eq!(status.capture, None);
 }
 
