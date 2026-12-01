@@ -19,6 +19,7 @@ pub mod install;
 pub mod keeper;
 pub mod linux_env;
 pub mod pipeline;
+pub mod platform;
 pub mod settings;
 pub mod start;
 pub mod theme;

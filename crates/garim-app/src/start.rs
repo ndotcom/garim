@@ -19,6 +19,7 @@ use garim_vision::DetectionRule;
 use crate::harden::{Outcome, Report};
 use crate::install::{self, Paths};
 use crate::pipeline::{DetectorSource, yunet_factory};
+use crate::platform::StartEnvironment;
 
 /// What the arguments ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +131,13 @@ const USAGE_EXIT: u8 = 2;
 /// 0 when it succeeded, 1 when the self-check failed (the detector was not
 /// built, or a step of `hardened` failed), 2 for a usage error.
 ///
+/// `environment` is what `platform::settle_start_environment` returned.
+/// `Failed` exits 1 before the arguments are read, in every mode: the
+/// process does not hold the environment it was started with, or a failed
+/// start again may have left it in a state the standard library does not
+/// promise (std resets `SIGPIPE` before `execve`). `NoLocalDisplay` and
+/// `Settled` change nothing yet; the window will require `Settled`.
+///
 /// The self-check opens no camera and no window and handles no frame. A
 /// failed load logs the runtime library's path (`RuntimeError`'s text), on
 /// this machine only; a usage error logs the argument's position, never
@@ -138,7 +146,12 @@ pub fn run(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
     hardened: &Report,
+    environment: &StartEnvironment,
 ) -> ExitCode {
+    if let StartEnvironment::Failed(kind) = environment {
+        tracing::error!(?kind, "the start environment could not be settled");
+        return ExitCode::FAILURE;
+    }
     match parse(args, accept_development) {
         Ok(Mode::Idle) => {
             tracing::info!("no window yet; nothing to do");
@@ -199,6 +212,9 @@ mod tests {
 
     use super::*;
     use crate::harden::{Outcome, Step};
+    use crate::platform::Failure;
+
+    const NO_DISPLAY: StartEnvironment = StartEnvironment::NoLocalDisplay;
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
@@ -298,11 +314,14 @@ mod tests {
     fn run_exits_2_on_a_usage_error_and_0_when_idle() {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
         assert_eq!(
-            run(args(&["--self-check"]), false, &done),
+            run(args(&["--self-check"]), false, &done, &NO_DISPLAY),
             ExitCode::from(2)
         );
-        assert_eq!(run(args(&["--verbose"]), true, &done), ExitCode::from(2));
-        assert_eq!(run(args(&[]), false, &done), ExitCode::SUCCESS);
+        assert_eq!(
+            run(args(&["--verbose"]), true, &done, &NO_DISPLAY),
+            ExitCode::from(2)
+        );
+        assert_eq!(run(args(&[]), false, &done, &NO_DISPLAY), ExitCode::SUCCESS);
     }
 
     #[test]
@@ -316,7 +335,7 @@ mod tests {
             OsString::from("--model"),
             OsString::from("m.onnx"),
         ];
-        assert_eq!(run(list, true, &done), ExitCode::from(1));
+        assert_eq!(run(list, true, &done, &NO_DISPLAY), ExitCode::from(1));
     }
 
     #[test]
@@ -387,6 +406,61 @@ mod tests {
         assert!(
             text.contains(" INFO ") && text.contains("CoreLimit"),
             "{text}"
+        );
+    }
+
+    fn a_missing_runtime() -> Vec<OsString> {
+        let missing = std::env::temp_dir().join("garim-no-such-dir/libonnxruntime");
+        vec![
+            OsString::from("--self-check"),
+            OsString::from("--onnxruntime"),
+            missing.into_os_string(),
+            OsString::from("--model"),
+            OsString::from("m.onnx"),
+        ]
+    }
+
+    #[test]
+    fn a_failed_start_environment_exits_1_in_every_mode() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        for kind in [Failure::NoExecutable, Failure::Exec, Failure::NotSettled] {
+            let failed = StartEnvironment::Failed(kind);
+            for list in [args(&[]), a_missing_runtime(), args(&["--verbose"])] {
+                let mut code = None;
+                let text = logged(|| code = Some(run(list.clone(), true, &done, &failed)));
+                assert_eq!(code, Some(ExitCode::FAILURE), "{kind:?} {list:?}");
+                assert!(text.contains("could not be settled"), "{text}");
+                assert!(!text.contains("self-check failed"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_local_display_does_not_stop_the_self_check_or_idle() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        assert_eq!(run(args(&[]), true, &done, &NO_DISPLAY), ExitCode::SUCCESS);
+        let mut code = None;
+        let text = logged(|| code = Some(run(a_missing_runtime(), true, &done, &NO_DISPLAY)));
+        // The self-check ran and failed on its own account.
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(text.contains("self-check failed: no detector"), "{text}");
+        assert!(!text.contains("could not be settled"), "{text}");
+    }
+
+    #[test]
+    fn a_settled_environment_runs_idle_and_the_self_check_as_before() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let settled =
+            StartEnvironment::Settled(crate::platform::Settled::for_tests(true, true, true));
+        assert_eq!(run(args(&[]), true, &done, &settled), ExitCode::SUCCESS);
+        let mut code = None;
+        let text = logged(|| code = Some(run(a_missing_runtime(), true, &done, &settled)));
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(text.contains("self-check failed: no detector"), "{text}");
+        assert!(!text.contains("could not be settled"), "{text}");
+        assert_eq!(
+            run(args(&["--verbose"]), true, &done, &settled),
+            ExitCode::from(2)
         );
     }
 }
