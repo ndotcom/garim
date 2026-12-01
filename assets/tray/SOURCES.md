@@ -61,3 +61,12 @@ are anti-aliased at every size; straight edges are crisp at 16 and 32 px.
 The licence of the rendering tool (LGPL-2.1-or-later) does not reach the
 PNGs; the reasoning and its source are in `assets/covers/SOURCES.md`,
 section "Rendered PNGs".
+
+## Attributes
+
+`.gitattributes` turns off line-ending conversion for this folder, so a
+checkout on any system has the bytes hashed here.
+
+| File | SHA-256 |
+| --- | --- |
+| `.gitattributes` | `45dac5e4b35baecf867dde903c72dc4432e98685abaf3d8f9fc00d25a0a9c240` |
