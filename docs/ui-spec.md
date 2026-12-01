@@ -27,7 +27,7 @@ behaviour are in section 10 and need ADRs.
 
 1. **Main window**: top bar, preview with the state badge, three controls.
 2. **Tray icon and native menu**.
-3. **Notice card**: a meeting app is using the normal camera.
+3. **Notice** (a strip in the window and the tray icon): a meeting app is using the normal camera.
 4. **Settings**: one screen, with **About** (the maker's note) behind
    its last row.
 5. **Help**: bundled pages, opened from the main window or the tray menu.
@@ -228,16 +228,26 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 On Linux without a tray host, a one-time note says the app list opens
 Garim. Quit is refused while an app is connected, with the reason.
 
-## 6. Notice card
+## 6. Notice of the normal camera
 
-- A small Garim-drawn card in a screen corner, no sound, neutral colours,
-  shown when a meeting app starts using a video device other than Garim
-  Camera. (OS notifications are hidden during full-screen meetings.)
+Decided by the maintainer on 2026-12-01 (option (c) of track A4's
+question M2): no separate card window. A card in a screen corner would
+need per-system window code (`unsafe` on macOS), cannot be shown on
+Wayland and is not read by screen readers in the UI toolkit; an
+operating-system notification needs a permission and can be switched off.
+
+- When a meeting app starts using a video device other than Garim Camera,
+  Garim says so in two places: a strip in the main window, above the
+  preview, and the tray icon, which shows the warning glyph and whose
+  tooltip carries the same sentence. No sound, neutral colours.
 - "Zoom이 일반 카메라를 쓰고 있어요" · "지금은 얼굴이 그대로 보여요."
-  Actions: 닫기 · 바꾸는 방법. When Garim Camera is not installed yet:
-  "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
-- Closing it silences the notice for that app until the next meeting. A
-  per-app "do not notify" list is added to Settings only if users ask.
+  Actions in the strip: 닫기 · 바꾸는 방법. When Garim Camera is not
+  installed yet: "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
+- With the window closed only the tray shows it; clicking the tray icon
+  opens the window with the strip.
+- Closing the strip silences the notice for that app until the next
+  meeting. A per-app "do not notify" list is added to Settings only if
+  users ask.
 - The monitor observes device state only; it never opens another device.
 - The monitor runs only while Garim runs (ADR-0012). By default Garim
   starts when Garim Camera is read and quits afterwards, so a meeting on
@@ -361,6 +371,6 @@ Items 1 to 5 and 8 are decided by ADR-0012; items 6 and 7 are open.
 ## 11. Build order
 
 1. Main window: top bar, preview with the state badge, three controls.
-2. Setup line with just-in-time help; native tray menu; notice card.
+2. Setup line with just-in-time help; native tray menu; the normal-camera notice.
 3. Settings; face-not-found setting; backgrounds.
 4. i18n, accessibility pass, Help pages.

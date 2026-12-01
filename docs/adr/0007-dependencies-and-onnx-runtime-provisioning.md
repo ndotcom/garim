@@ -318,3 +318,23 @@ disallowed methods; the gungraun job. Telemetry, on every pull request:
   and Windows x64 with the switches (the CI checks measure both); the
   licence of egui's default fonts (avoided by not enabling them).
 - Relates to ADR-0001, ADR-0006, ADR-0008, ADR-0009.
+
+## Amendment, 2026-12-01 (maintainer): dependencies of the tray app and window (track A4)
+
+Approved for `garim-app`, all MIT OR Apache-2.0 unless said:
+`serde` (derive) and `toml` for the settings file; `dirs` for the
+per-system configuration directory; `sys-locale` for the system
+language; `unic-langid` and `fluent-langneg` (already under
+`fluent-bundle`) for language tags and negotiation; `zbus` (MIT;
+Linux only; already under `accesskit_unix`) for the accessibility-bus
+query and the tray-host check ADR-0010 describes; `serde_json` as a
+dev-dependency for the design-token test; eframe's features `links`
+and `clipboard` (opening the homepage in the system browser, copying
+help text); and tray-icon's feature `ksni` for the Linux tray, whose
+`ksni` crate is under the Unlicense: `Unlicense` joins `deny.toml`'s
+allow list (a public-domain dedication, compatible with
+GPL-3.0-or-later). Not approved here: `image` as a direct dependency
+(eframe's `icon_data::from_png_bytes` decodes the bundled PNGs) and
+`egui_kittest` (asked when a test needs it). `license-auditor`
+reviews the change that adds them, with every package entering
+`Cargo.lock` listed.
