@@ -642,11 +642,18 @@ fn a_status_handle_outlives_its_pipeline() {
     harness.next();
     harness.send(1, 0);
     let handle = harness.pipeline().status_handle();
+    // A closed capture is answered with a neutral frame, as the cover
+    // policy requires; it is waited for here, because stopping first would
+    // race it. The loop then sends nothing more until it stops. The wait
+    // counts the frame: the start-up frame was neutral too, and the status
+    // may not show frame 1 yet when its send was observed.
+    drop(harness.capture.take());
+    harness.wait_status(|status| status.sent == 3);
     harness.finish();
     let status = handle.status();
     assert!(!status.running);
-    assert_eq!(status.published, Some(PolicyOutput::Covered));
-    assert_eq!(status.sent, 2);
+    let last = (status.sent, status.published);
+    assert_eq!(last, (3, Some(PolicyOutput::Neutral)), "{status:?}");
 }
 
 #[test]

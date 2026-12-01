@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the window does on every pass, without drawing: tells the keeper it
+//! is shown, adopts the preview reader of the current loop, decides whether
+//! the picture on screen may stay, takes the newest picture, and picks the
+//! view of the state table for the picture it will draw.
+//!
+//! Invariants:
+//! - The facts are built from [`PreviewTexture::policy`] of the texture
+//!   that pass draws, never from the loop's status, which may already
+//!   describe a later frame ([`crate::view_model::Facts::picture`]).
+//! - The picture is cleared, and the reader told to stop copying, before
+//!   anything is taken or drawn when the loop is not live, when it is not
+//!   the loop the picture came from, on the first pass, and after a gap of
+//!   more than [`STALE_AFTER`] between passes by either clock.
+//! - A reader is held only for the loop it came from; it is dropped (which
+//!   stops its copies) once that loop is not the running one.
+//! - Nothing here logs a pixel, a rect, an application name or a path.
+
+use std::time::{Duration, Instant, SystemTime};
+
+use garim_core::{CaptureErrorKind, PolicyOutput, Stage, StageError};
+use garim_vcam::ReaderCount;
+
+use crate::keeper::{Keeper, LoopView, Phase};
+use crate::pipeline::{InferenceState, PreviewReader};
+use crate::view_model::{
+    self, Dismissed, Facts, Liveness, Picture, Readers, STALE_AFTER, StateView, StatusClock,
+};
+use crate::window::picture::PreviewTexture;
+
+/// Whether the picture on screen may be kept on this pass (pure). `false`
+/// when the loop is not live, when the loop is not the one the picture came
+/// from, on the very first pass (`since_last_pass` is `None`), and when the
+/// time since the previous pass exceeds [`STALE_AFTER`] (by [`gap`]).
+pub fn keep_picture(
+    liveness: Liveness,
+    since_last_pass: Option<Duration>,
+    same_loop: bool,
+) -> bool {
+    liveness == Liveness::Live
+        && same_loop
+        && since_last_pass.is_some_and(|since| since <= STALE_AFTER)
+}
+
+/// The longer of the two gaps since the previous pass: by the monotonic
+/// clock (which does not count sleep on macOS) and by the wall clock (which
+/// does); a wall clock that went backwards counts as zero.
+pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Duration {
+    let monotonic = now.0.saturating_duration_since(previous.0);
+    let wall = now.1.duration_since(previous.1).unwrap_or_default();
+    monotonic.max(wall)
+}
+
+/// The facts for the state table from the keeper's view (pure).
+/// `picture` is the policy of the texture drawn on this pass. Nothing
+/// reports the normal camera or application names before a later phase, so
+/// `normal_camera_in_use` is `false` and no name is set.
+pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>) -> Facts {
+    let status = view.status.as_ref();
+    Facts {
+        liveness,
+        picture,
+        composed: status.and_then(|status| status.composed),
+        published: view.published,
+        readers: match view.readers {
+            ReaderCount::Known(0) => Readers::NoReader,
+            ReaderCount::Known(_) => Readers::Reading,
+            ReaderCount::Unknown => Readers::Unknown,
+        },
+        session: view.session,
+        capture_error: capture_error(status.and_then(|status| status.capture), view.start_error),
+        inference_failed: status
+            .is_some_and(|status| matches!(status.inference, InferenceState::Failed(_))),
+        start_failed: view.start_error.is_some(),
+        normal_camera_in_use: false,
+        garim_camera_app: None,
+        normal_camera_app: None,
+    }
+}
+
+/// The capture error's kind: a permission problem of the running loop or of
+/// the failed start first, since that is the one the state table shows;
+/// otherwise the running loop's kind, else the failed start's. Only
+/// `Stage::Capture` carries a kind; other stages give none.
+fn capture_error(
+    running: Option<StageError>,
+    start: Option<StageError>,
+) -> Option<CaptureErrorKind> {
+    let kinds = [running, start]
+        .into_iter()
+        .flatten()
+        .filter_map(|error| match error.stage {
+            Stage::Capture(kind) => Some(kind),
+            _ => None,
+        });
+    let mut first = None;
+    for kind in kinds {
+        if kind == CaptureErrorKind::Permission {
+            return Some(kind);
+        }
+        first = first.or(Some(kind));
+    }
+    first
+}
+
+/// The liveness the window shows for the keeper's view (pure). `still_for`
+/// is how long the running loop's composed-frame count has stood still.
+pub fn shown_liveness(view: &LoopView, still_for: Duration) -> Liveness {
+    match view.phase {
+        Phase::Running => view_model::liveness(view.status.as_ref(), still_for),
+        Phase::Stopping => Liveness::Stopped,
+        Phase::Starting | Phase::Idle => Liveness::NotStarted,
+    }
+}
+
+/// Whether this pass may take and upload a picture: the loop is live, and
+/// the view chosen without a picture is not the permission panel, which no
+/// picture of this loop could replace (only an as-is picture outranks it,
+/// and with camera permission off no camera frame is captured). Deciding
+/// with "no picture" and any other row would be wrong: the as-is row without
+/// a picture asks for none, yet with its picture it shows it.
+fn may_show_preview(view: &LoopView, liveness: Liveness) -> bool {
+    let without = view_model::window_view(&facts(view, liveness, None));
+    liveness == Liveness::Live && !matches!(without.picture, Picture::Panel { .. })
+}
+
+/// What one pass shows: the view and the very texture drawn with it, so a
+/// caller cannot pair one pass's picture with another pass's state.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PassOutput {
+    /// The view of the state table for the picture drawn on this pass.
+    pub view: StateView,
+    /// Whether the view's strip is drawn (it has one and it was not
+    /// closed).
+    pub strip_shown: bool,
+    /// The texture to draw: `Some` only while `view.picture` is
+    /// [`Picture::Preview`] and a picture is held. A cheap handle; egui
+    /// compares it by id.
+    pub texture: Option<egui::TextureHandle>,
+}
+
+/// Prints the view, the strip flag and the texture's id; no pixel.
+impl std::fmt::Debug for PassOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassOutput")
+            .field("view", &self.view)
+            .field("strip_shown", &self.strip_shown)
+            .field(
+                "texture",
+                &self.texture.as_ref().map(egui::TextureHandle::id),
+            )
+            .finish()
+    }
+}
+
+/// Per-window state across passes: the reader of the current loop, its
+/// generation, the texture, the status clock, the time of the previous
+/// pass, and the strip's dismissal. Lives on the user interface thread.
+#[derive(Default)]
+pub struct Preview {
+    /// The reader and the generation of the loop it belongs to.
+    reader: Option<(u64, PreviewReader)>,
+    texture: PreviewTexture,
+    /// The generation of the loop the texture's picture came from.
+    picture_loop: Option<u64>,
+    /// One clock per loop, with that loop's generation.
+    clock: Option<(u64, StatusClock)>,
+    last_pass: Option<(Instant, SystemTime)>,
+    dismissed: Dismissed,
+    /// The view of the last pass, whose strip [`Preview::close_strip`]
+    /// closes.
+    last_view: Option<StateView>,
+}
+
+impl Preview {
+    /// No reader, no picture, no pass yet.
+    pub fn new() -> Preview {
+        Preview::default()
+    }
+
+    /// One full pass of the shown window at `now`: tells the keeper the
+    /// window is shown, adopts a new loop's reader, applies liveness and the
+    /// gap rule (clearing the picture and stopping the copies when it may
+    /// not be kept), takes the newest picture, and returns what to draw.
+    pub fn pass(
+        &mut self,
+        ctx: &egui::Context,
+        keeper: &Keeper,
+        now: (Instant, SystemTime),
+    ) -> PassOutput {
+        keeper.shown(now.0);
+        let view = keeper.view();
+        self.adopt_reader(keeper, &view);
+        let liveness = shown_liveness(&view, self.still_for(&view, now.0));
+        let since = self.last_pass.map(|previous| gap(previous, now));
+        self.last_pass = Some(now);
+        let same_loop = self.picture_loop.is_none_or(|from| from == view.generation);
+        if !keep_picture(liveness, since, same_loop) {
+            self.clear_picture();
+        }
+        if may_show_preview(&view, liveness) {
+            self.take_picture(ctx, view.generation);
+        } else {
+            self.clear_picture();
+        }
+        self.output(&view, liveness)
+    }
+
+    /// Asks the reader of loop `generation`, if held, for pictures and
+    /// shows the newest one it has.
+    fn take_picture(&mut self, ctx: &egui::Context, generation: u64) {
+        let Some((from, reader)) = self.reader.as_mut() else {
+            return;
+        };
+        if *from != generation {
+            return;
+        }
+        reader.want(true);
+        if let Some(picture) = reader.take() {
+            self.texture.show(ctx, picture);
+            self.picture_loop = Some(generation);
+        }
+    }
+
+    /// The window is not being painted (called from the logic-only pass):
+    /// drops a reader that is not the current loop's, clears the picture
+    /// and stops the copies, and tells the keeper when the window knows it
+    /// is not visible (`Some(false)`). `None` means the toolkit cannot tell.
+    pub fn idle(&mut self, keeper: &Keeper, visible: Option<bool>) {
+        let view = keeper.view();
+        self.drop_stale_reader(&view);
+        self.clear_picture();
+        if visible == Some(false) {
+            keeper.not_shown();
+        }
+    }
+
+    /// The user closed the strip of the view last returned.
+    pub fn close_strip(&mut self) {
+        if let Some(view) = &self.last_view {
+            self.dismissed.close(view);
+        }
+    }
+
+    /// The policy of the picture held, if any. For tests.
+    #[doc(hidden)]
+    pub fn picture_policy(&self) -> Option<PolicyOutput> {
+        self.texture.policy()
+    }
+
+    /// The generation of the loop whose reader is held. For tests.
+    #[doc(hidden)]
+    pub fn reader_generation(&self) -> Option<u64> {
+        self.reader.as_ref().map(|(generation, _)| *generation)
+    }
+
+    /// Drops a stale reader, then asks the keeper for the current loop's
+    /// reader while none is held and the loop runs.
+    fn adopt_reader(&mut self, keeper: &Keeper, view: &LoopView) {
+        self.drop_stale_reader(view);
+        if self.reader.is_none() && view.phase == Phase::Running {
+            self.reader = keeper.take_preview();
+        }
+    }
+
+    /// A reader of an older loop, or of a loop that does not run now, is
+    /// dropped, and the picture with it. A reader newer than `view` (taken
+    /// just after the view was read) is kept for the next pass.
+    fn drop_stale_reader(&mut self, view: &LoopView) {
+        let stale = self.reader.as_ref().is_some_and(|(generation, _)| {
+            *generation < view.generation || view.phase != Phase::Running
+        });
+        if stale {
+            self.reader = None;
+            self.clear_picture();
+        }
+    }
+
+    /// How long the running loop's composed-frame count has stood still,
+    /// on that loop's own clock.
+    fn still_for(&mut self, view: &LoopView, now: Instant) -> Duration {
+        let Some(status) = view.status.as_ref() else {
+            return Duration::ZERO;
+        };
+        if self
+            .clock
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation != view.generation)
+        {
+            self.clock = Some((view.generation, StatusClock::default()));
+        }
+        self.clock.as_mut().map_or(Duration::ZERO, |(_, clock)| {
+            clock.seen(status.composed_frames, now)
+        })
+    }
+
+    fn clear_picture(&mut self) {
+        if let Some((_, reader)) = &self.reader {
+            reader.want(false);
+        }
+        self.texture.clear();
+        self.picture_loop = None;
+    }
+
+    /// The view for the picture held. A view that asks for no preview
+    /// clears the picture, and is then chosen again without it, so the
+    /// facts always describe what is drawn.
+    fn output(&mut self, view: &LoopView, liveness: Liveness) -> PassOutput {
+        let mut shown = view_model::window_view(&facts(view, liveness, self.texture.policy()));
+        if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.policy().is_some() {
+            self.clear_picture();
+            shown = view_model::window_view(&facts(view, liveness, None));
+        }
+        self.dismissed.update(&shown);
+        let strip_shown = self.dismissed.strip_shown(&shown);
+        self.last_view = Some(shown.clone());
+        let texture = match shown.picture {
+            Picture::Preview { .. } => self.texture.texture().cloned(),
+            Picture::Panel { .. } | Picture::Nothing { .. } => None,
+        };
+        PassOutput {
+            view: shown,
+            strip_shown,
+            texture,
+        }
+    }
+}
+
+/// Prints the reader's generation and the texture's size and policy only.
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preview")
+            .field("reader", &self.reader_generation())
+            .field("texture", &self.texture)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::Status;
+    use garim_core::{FaceLostSetting, Recovery};
+    use garim_vcam::SessionState;
+
+    const SECOND: Duration = Duration::from_secs(1);
+    const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+
+    fn status() -> Status {
+        Status {
+            published: None,
+            fallback: None,
+            capture: None,
+            inference: InferenceState::Running,
+            output: None,
+            running: true,
+            sent: 0,
+            neutral_sent: 0,
+            not_sent: 0,
+            dropped_pairs: 0,
+            late: 0,
+            composed: Some(PolicyOutput::Covered),
+            composed_frames: 3,
+        }
+    }
+
+    fn running() -> LoopView {
+        LoopView {
+            phase: Phase::Running,
+            generation: 1,
+            status: Some(status()),
+            readers: ReaderCount::Known(1),
+            session: SessionState::Owner,
+            published: Some(PolicyOutput::Covered),
+            start_error: None,
+        }
+    }
+
+    fn idle() -> LoopView {
+        LoopView {
+            phase: Phase::Idle,
+            status: None,
+            readers: ReaderCount::Unknown,
+            session: SessionState::Unknown,
+            ..running()
+        }
+    }
+
+    const FRAME: Option<Duration> = Some(Duration::from_millis(33));
+
+    #[test]
+    fn a_stopped_loop_keeps_no_picture() {
+        assert!(keep_picture(Liveness::Live, FRAME, true));
+        for liveness in [Liveness::Stopped, Liveness::NotStarted] {
+            assert!(!keep_picture(liveness, FRAME, true), "{liveness:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_pass_keeps_no_picture() {
+        assert!(!keep_picture(Liveness::Live, None, true));
+    }
+
+    #[test]
+    fn a_new_loop_keeps_no_picture() {
+        assert!(!keep_picture(Liveness::Live, FRAME, false));
+    }
+
+    #[test]
+    fn a_gap_longer_than_a_second_keeps_no_picture() {
+        assert!(keep_picture(Liveness::Live, Some(SECOND), true));
+        let longer = SECOND + Duration::from_millis(1);
+        assert!(!keep_picture(Liveness::Live, Some(longer), true));
+    }
+
+    #[test]
+    fn a_wake_from_sleep_counts_by_the_wall_clock() {
+        let (instant, wall) = (Instant::now(), SystemTime::UNIX_EPOCH);
+        let hour = Duration::from_secs(3600);
+        let previous = (instant, wall);
+        // The monotonic clock stood still across the sleep.
+        assert_eq!(gap(previous, (instant, wall + hour)), hour);
+        assert_eq!(gap(previous, (instant + SECOND, wall)), SECOND);
+    }
+
+    #[test]
+    fn a_wall_clock_that_went_back_counts_as_zero() {
+        let (instant, wall) = (Instant::now(), SystemTime::UNIX_EPOCH + SECOND * 100);
+        let later = instant + Duration::from_millis(33);
+        assert_eq!(
+            gap((instant, wall), (later, wall - SECOND * 50)),
+            Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn known_zero_readers_are_no_reader_and_unknown_stays_unknown() {
+        let readers = |count| {
+            let view = LoopView {
+                readers: count,
+                ..running()
+            };
+            facts(&view, Liveness::Live, None).readers
+        };
+        assert_eq!(readers(ReaderCount::Known(0)), Readers::NoReader);
+        assert_eq!(readers(ReaderCount::Known(2)), Readers::Reading);
+        assert_eq!(readers(ReaderCount::Unknown), Readers::Unknown);
+    }
+
+    #[test]
+    fn a_failed_start_is_start_failed() {
+        let permission = StageError::capture(CaptureErrorKind::Permission);
+        let view = LoopView {
+            start_error: Some(permission),
+            ..idle()
+        };
+        let shown = facts(&view, Liveness::NotStarted, None);
+        assert!(shown.start_failed);
+        assert_eq!(shown.capture_error, Some(CaptureErrorKind::Permission));
+        let output = StageError {
+            stage: Stage::Output,
+            recovery: Recovery::Fatal,
+        };
+        let view = LoopView {
+            start_error: Some(output),
+            ..idle()
+        };
+        let shown = facts(&view, Liveness::NotStarted, None);
+        assert!(shown.start_failed);
+        assert_eq!(shown.capture_error, None);
+    }
+
+    #[test]
+    fn a_permission_problem_wins_over_another_capture_error() {
+        let busy = StageError::capture(CaptureErrorKind::Busy);
+        let view = LoopView {
+            status: Some(Status {
+                capture: Some(busy),
+                ..status()
+            }),
+            start_error: Some(StageError::capture(CaptureErrorKind::Permission)),
+            ..running()
+        };
+        let shown = facts(&view, Liveness::Live, None);
+        assert_eq!(shown.capture_error, Some(CaptureErrorKind::Permission));
+    }
+
+    #[test]
+    fn the_published_policy_comes_from_the_view() {
+        let view = LoopView {
+            published: Some(BLUR),
+            ..running()
+        };
+        let shown = facts(&view, Liveness::Live, Some(PolicyOutput::NoPerson));
+        assert_eq!(shown.published, Some(BLUR));
+        assert_eq!(shown.picture, Some(PolicyOutput::NoPerson));
+        assert_eq!(shown.composed, Some(PolicyOutput::Covered));
+    }
+
+    #[test]
+    fn a_failed_detector_is_inference_failed() {
+        let failed = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Fatal,
+        };
+        let view = LoopView {
+            status: Some(Status {
+                inference: InferenceState::Failed(failed),
+                ..status()
+            }),
+            ..running()
+        };
+        assert!(facts(&view, Liveness::Live, None).inference_failed);
+        assert!(!facts(&running(), Liveness::Live, None).inference_failed);
+    }
+
+    #[test]
+    fn a_live_loop_without_camera_permission_takes_no_picture() {
+        let permission = LoopView {
+            status: Some(Status {
+                capture: Some(StageError::capture(CaptureErrorKind::Permission)),
+                composed: Some(PolicyOutput::Neutral),
+                ..status()
+            }),
+            ..running()
+        };
+        assert!(!may_show_preview(&permission, Liveness::Live));
+        assert!(may_show_preview(&running(), Liveness::Live));
+        assert!(!may_show_preview(&running(), Liveness::Stopped));
+        // An as-is loop whose picture is not on screen yet asks for none
+        // without it, and still takes it: with it, its row shows it.
+        let as_is = LoopView {
+            status: Some(Status {
+                composed: Some(PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs)),
+                ..status()
+            }),
+            readers: ReaderCount::Known(0),
+            ..running()
+        };
+        assert!(may_show_preview(&as_is, Liveness::Live));
+    }
+
+    #[test]
+    fn a_stopping_loop_is_shown_as_stopped() {
+        let view = LoopView {
+            phase: Phase::Stopping,
+            ..running()
+        };
+        assert_eq!(shown_liveness(&view, Duration::ZERO), Liveness::Stopped);
+        assert_eq!(shown_liveness(&running(), Duration::ZERO), Liveness::Live);
+        let stale = shown_liveness(&running(), SECOND * 2);
+        assert_eq!(stale, Liveness::Stopped);
+    }
+
+    #[test]
+    fn no_loop_is_shown_as_not_started() {
+        for phase in [Phase::Idle, Phase::Starting] {
+            let view = LoopView { phase, ..idle() };
+            let liveness = shown_liveness(&view, Duration::ZERO);
+            assert_eq!(liveness, Liveness::NotStarted, "{phase:?}");
+        }
+    }
+}

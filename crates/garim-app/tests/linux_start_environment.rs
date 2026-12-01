@@ -4,11 +4,23 @@
 //! (ADR-0010). Linux only, as that module's Linux part is.
 //!
 //! Each test runs the debug binary with an empty environment plus the
-//! variables it names. "Started again once" is counted by the hardening
-//! report, which every process image logs: its first step's line appears
-//! once per image. The session bus address names no socket, so the
-//! accessibility query fails at once and accessibility is off. `argv[0]`
-//! is not observable from outside and is not tested here.
+//! variables and the arguments it names. "Started again once" is counted by
+//! the hardening report, which every process image logs: its first step's
+//! line appears once per image. The session bus address names no socket,
+//! so the accessibility query fails at once and accessibility is off.
+//! `argv[0]` is not observable from outside and is not tested here.
+//!
+//! Every test in which a wrong build could reach the idle mode with a
+//! settled environment (the two restart tests and the forged-marker test)
+//! hands the program an argument it does not accept, so a build that keeps
+//! its arguments never reaches a mode that opens a window: a correct build
+//! stops where the test expects, and one that took the forged marker as
+//! settled stops at the usage error. A build that lost the arguments on the
+//! restart would reach the idle mode instead.
+//! `without_a_display_nothing_is_started_again` passes no argument, since
+//! its line is written only in the idle mode. An image that kept starting
+//! itself again would hang its test: nextest ends it (`.config/nextest.toml`),
+//! plain `cargo test` does not.
 
 #![cfg(target_os = "linux")]
 #![expect(
@@ -62,11 +74,20 @@ fn start_line_count(stderr: &str, id: &str) -> usize {
     stderr.lines().filter(|line| *line == text).count()
 }
 
+/// Proves the program started itself again once and kept the arguments in
+/// their positions: a debug build accepts `--self-check` at position 1 and
+/// stops at the unknown argument at position 2.
 fn assert_started_again_once(command: &mut Command) {
-    let (code, stderr) = outcome(command);
-    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = outcome(command.args(["--self-check", "--garim-test-unknown"]));
+    assert_eq!(code, Some(2), "{stderr}");
     assert_eq!(count(&stderr, SETTLED), 1, "{stderr}");
     assert_eq!(count(&stderr, FIRST_STEP), 2, "{stderr}");
+    assert_eq!(
+        count(&stderr, "does not accept the argument"),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("position=2"), "{stderr}");
     assert!(!stderr.contains("unix:"), "{stderr}");
     assert!(!stderr.contains("/nonexistent"), "{stderr}");
 }
@@ -101,21 +122,6 @@ fn a_guard_of_another_process_is_ignored() {
     assert_started_again_once(&mut command);
 }
 
-#[test]
-fn an_argument_reaches_the_second_image() {
-    let (code, stderr) = outcome(on_wayland().arg("--garim-test-unknown"));
-    assert_eq!(code, Some(2), "{stderr}");
-    let settled = stderr.find(SETTLED);
-    let usage = stderr.find("does not accept the argument");
-    assert!(settled.is_some() && settled < usage, "{stderr}");
-    assert_eq!(count(&stderr, SETTLED), 1, "{stderr}");
-    assert_eq!(
-        count(&stderr, "does not accept the argument"),
-        1,
-        "{stderr}"
-    );
-}
-
 /// The marker equal to the reader's own pid, set by someone else: the
 /// image takes it as settled, finds its environment is not what Garim
 /// writes, and stops. `/bin/sh` sets the marker to its own pid (`$$`) and
@@ -127,8 +133,9 @@ fn a_forged_guard_with_this_pid_does_not_start() {
         .env_clear()
         .env("WAYLAND_DISPLAY", "wayland-test")
         .arg("-c")
-        .arg("GARIM_ENV_SETTLED=$$ exec \"$0\"")
-        .arg(env!("CARGO_BIN_EXE_garim-app"));
+        .arg("GARIM_ENV_SETTLED=$$ exec \"$0\" \"$1\"")
+        .arg(env!("CARGO_BIN_EXE_garim-app"))
+        .arg("--garim-test-unknown");
     let (code, stderr) = outcome(&mut command);
     assert_eq!(code, Some(1), "{stderr}");
     assert_eq!(

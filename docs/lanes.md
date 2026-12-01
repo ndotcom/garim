@@ -11,30 +11,33 @@ file current.
 | Linux | `garim-c5` | `platform/linux`; `crates/garim-capture/src/linux`; `garim-vcam`'s Linux side; `crates/garim-app/src/linux_env.rs` and the Linux part of `garim-app`'s `platform` module | The Linux guest |
 | UI | `garim-be` | `crates/garim-app` (except the Linux lane's files), `i18n/`, `design/`, `assets/` | The Mac (no guest) |
 
-## Queues (2026-12-02)
+## Queues (2026-12-02, evening)
 
-**Windows.** (1) B2: the DirectShow filter, continuing from the spike's
-part 1 (`docs/roadmap.md` section 9, "Lane B2's spike"; worktree branch
-`feat/vcam-win-spike-part1`): the spike's part 2 and the transport ADR
-come first. (2) Capture part 2 needs a real camera and the maintainer:
-prepare its checklist only.
+**Windows.** (1) The camera switch in `scripts/run_spike_s3_windows.ps1`
+(its `system-rate` mode), then its `case` mode brought in step with the
+example's arguments; the script belongs to the Windows lane for both.
+(2) B2: the filter and the host side, after ADR-0021 is accepted; the
+layout and codec with their tests and fuzz target may start before.
+(3) Capture part 2 on a real camera: the rows that need no hand, once a
+camera is passed to the guest.
 
-**Linux.** (1) A4-3b: apply the start-up decisions of `linux_env.rs`
-(ADR-0010 and its amendment of 2026-12-02: `unix/:N`; the facts read
-from libdbus, GLib, zbus and accesskit are in the amendment). (2) B3:
-the `v4l2loopback` spike and its transport ADR. (3) Capture part 2
-needs a real camera: checklist only.
+**Linux.** (1) The system theme read through the portal (ADR-0010,
+amendment). (2) The Linux runner of `spike_s3`: rewritten for the
+capture trait, with the crash-report guard change of pull request
+#102; `scripts/run_spike_s3_linux.sh` belongs to the Linux lane for
+it. (3) B3: the backend, after ADR-0022 is accepted. (4) Capture part 2
+on a real camera, as for Windows.
 
-**UI.** (1) A4-5: the window, tokens, fonts, top bar and the notice
-strip, on top of A4-4 (liveness and the preview hand-off, in review
-with the coordinator; its interface is fixed in the design note).
-Quit must not wait for the loop; the window polls status and preview
-while shown; the camera runs while the window is shown. (2) A4-6
-settings, About and picker screens; (3) A4-7 first run and Help;
-(4) A4-8 tray; (5) A4-9 not-running pictures.
+**UI.** A4-5: the main view's drawing, then the shell that opens the
+window; then the tray (pulled forward), the two controls, A4-6, A4-7,
+A4-9.
 
-**Coordinator.** A4-4 to its merge; the Linux Motion-JPEG pull
-request; the roadmap; macOS B1 and the phase 2 loop.
+**Coordinator.** Phase 2: the scenarios through the whole loop; the
+real loop source (the capture clock and default device, a transport
+with no driver under ADR-0023, the source itself). macOS: the sink
+ownership rule waits for measurements on the installed extension. The
+checklists for the hands-on sessions are kept with the coordinator's
+notes and are copied into the roadmap when a session is planned.
 
 ## Notes that are not in the repository
 

@@ -14,12 +14,15 @@ paths:
   by the installer with admin rights. During development the agent may
   register and unregister the filter on the development machine or guest to
   test it, and unregisters what it registered when the test ends.
-- Frames cross from the Rust host to the filter through a shared-memory ring
-  with a header (format, stride, frame counter, timestamp) plus a named
-  event; the filter's `Run/Pause/Stop` state is reported back to the host via
-  a named event so the pipeline can wake and sleep. Keep the IPC struct
-  layout in one header shared with `garim-vcam` (via `bindgen`/`cbindgen`),
-  versioned, and changed only with an ADR.
+- Frames cross from the Rust host to the filter as ADR-0021 decides: a
+  section of three frame slots that the host creates and the filter maps
+  read-only and polls on its own timer (no frame event); the filter
+  reports that it is streaming by a heartbeat in the host's table of
+  readers and sets the wake event, so the pipeline can wake and sleep.
+  The filter creates none of the named objects, holds the section only
+  while it streams, and never writes it. Keep the layout in one header
+  generated from `garim-vcam` with `cbindgen`, checked in, versioned in
+  the objects' names, and changed only with an ADR.
 - Design references: OBS `win-dshow` virtualcam module (GPL-2.0-or-later),
   `tshino/softcam` and `schellingb/UnityCapture` (MIT). Keep copyright
   headers on copied code; list in `THIRD_PARTY.md`.

@@ -1,0 +1,319 @@
+---
+status: "accepted"
+date: 2026-12-02
+decision-makers: [project owner]
+consulted: [lane B2's spike parts 1 and 2 (roadmap section 9), windows-dshow.md, ADR-0002, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0017]
+informed: [contributors]
+---
+
+# Windows transport: a read-only shared section of three frame slots that the filter polls, and a table of readers
+
+## Context and Problem Statement
+
+On Windows the virtual camera is a DirectShow filter loaded inside every
+application that reads it (ADR-0002, ADR-0009): x86, x64 and ARM64
+processes, some elevated, some at low integrity. The host, one per user,
+must hand them covered frames, learn when someone reads, and never leave
+a reader on a stale picture. `windows-dshow.md` sketches "a shared-memory
+ring with a header plus a named event"; this ADR fixes the transport and
+amends that sketch. "(provisional)" marks what rests on rows measured
+without a logged-on desktop (spike B2 part 2) and is confirmed or changed
+after the hands-on session.
+
+## Decision Drivers
+
+- Invariant 1 and ADR-0012: host absence shows a placeholder, never a
+  frame older than a timeout; nothing torn or half-written is shown.
+- ADR-0010: the transport carries the `OutputFrame` and control signals;
+  no socket. Garim's filter never writes the picture, and a process
+  below the user's normal level cannot write anything of the transport.
+- Several readers at once, of three architectures, one of them emulated;
+  a reader or the host can be killed at any instruction.
+- `garim-vcam` composes in a private staging buffer that no driver reads
+  and makes a frame visible only when written in full (`VirtualCamera`);
+  BGRA is the one working format (ADR-0017).
+
+## Considered Options
+
+1. A section the **host creates** and readers map read-only, holding three
+   slots; readers poll a counter; a second small section where readers
+   report themselves.
+2. One buffer guarded by a **named mutex**, readers writing a heartbeat
+   into it (softcam).
+3. Objects the **filter creates** and the host opens, with request and
+   reply events (Unity Capture).
+4. A named pipe or a socket to the host.
+
+## Decision Outcome
+
+Chosen option: 1. It is the only shape in which a reader holds no lock
+and needs no write access to the picture, and every part but two (named
+below as Garim's own) has a precedent.
+
+- **Objects.** Per logon session, in the session namespace:
+  `Local\GarimCamera.1.Frames` and `Local\GarimCamera.1.Readers`
+  (pagefile-backed sections) and `Local\GarimCamera.1.Wake` (an auto-reset
+  event). The host creates all three; the filter only opens them by name
+  and creates none. The digit is the layout version: a new layout takes
+  new names.
+- **Access.** The host creates each object with an explicit security
+  descriptor, so that access does not depend on the level the host runs
+  at (a host started by an elevated reader is elevated, since a started
+  process has the reader's token): the owner is the user and every object
+  carries a medium label with no-write-up. `Frames` grants the user,
+  SYSTEM and the owner (an owner-rights entry, so that owning it gives no
+  right to change the descriptor) read access only; the host writes
+  through the handle it created. `Readers` and `Wake` grant the user
+  read and write. So a low-integrity process can read the picture, as
+  it can open the camera, and can write nothing; a low-integrity reader
+  is not counted, and is not supported until one has been measured. The
+  user's SID
+  is used, not the logon SID that Looking Glass grants: the filter's
+  check below is by user, and readers of one user may come from several
+  logons. Measured with default descriptors (provisional): what a medium
+  process creates is readable at low integrity but neither writable nor,
+  for an event, openable there; what a high process creates is not
+  writable from medium.
+- **Who may feed.** A host whose own level is below medium leaves at
+  once, before anything else, as Looking Glass's helper refuses such
+  tokens: it could not create these objects and would only stand in a
+  proper host's way. The host then takes the one-instance-per-user check
+  of ADR-0012, whose object has the same descriptor as `Readers`; a
+  second instance leaves silently. It then creates the
+  objects and writes into none it did not create. When a name exists it
+  tries again for two seconds (readers of a dead host let go within the
+  freshness limit, below) and only then tells the user that another
+  program, or a stuck earlier copy of Garim, holds Garim Camera. The
+  filter reads `Frames` only when its owner is the user it runs as and
+  its label is medium or higher. A program already running as the user
+  at medium level is not kept out: creating the names first it can show
+  any picture as Garim Camera's, and through `Readers` it can keep the
+  camera on or off. The first is the residual ADR-0011 accepts on macOS;
+  such a program could as well write into the host's memory. The notice
+  is the only mitigation. After the notice the host goes on trying once
+  a second while it runs.
+- **Layout.** A header of fixed-width little-endian fields with explicit
+  padding, the same bytes for x86, x64 and ARM64, beginning with magic,
+  layout version and sizes; values shared while they change are 32 bits
+  wide. The fields are B2's design. The layout is defined once in Rust
+  (`garim-vcam`, `#[repr(C)]`, plain integers, size and offset
+  assertions); the C header the filter includes is generated with
+  `cbindgen`, checked in, and compared in CI; the filter repeats the
+  assertions with `static_assert` and refuses a section whose magic,
+  version, sizes or dimensions differ from what it was built for.
+- **Frames.** One format in phases 1 to 3: 1280x720 BGRA, 30 per second
+  (ADR-0017, as ADR-0011). The host composes in its private staging
+  buffer and copies the finished frame into the slot after the newest.
+  The filter converts to what its consumer negotiated (I420, YUY2 or
+  NV12) while copying out of the slot.
+- **Consistency.** The published value *p* is an even 32-bit number that
+  grows by two per frame; both sides take the slot from it, (*p*/2) mod
+  3. For the next frame the host sets that slot's sequence number to
+  *p*+1, writes the stamp and the pixels, sets it to *p*+2, then
+  publishes *p*+2; each store is an interlocked operation. The filter
+  reads *p* with an acquiring load, requires the slot's sequence number
+  to equal *p*, reads the stamp and copies the pixels, and requires the
+  same again; a full memory barrier (`MemoryBarrier`) stands after the
+  first check and after the copy, because an emulated x64 reader has no
+  ordering it can rely on otherwise. It never uses an interlocked
+  operation on `Frames`, which is mapped read-only. If either check
+  fails it tries the newest slot once more and then delivers nothing for
+  this tick. Numbers are compared for equality only. Three slots are
+  provisional until the conversion's cost inside an emulated reader is
+  measured.
+- **No new-frame event.** The filter's thread ticks at the negotiated
+  rate on its own clock and takes the newest published frame, as the
+  macOS extension's timer does. This removes the frame event
+  `windows-dshow.md` names.
+- **Freshness.** Each slot carries the `QueryPerformanceCounter` value of
+  its publication. The filter shows a frame only while it is younger than
+  333 ms on that counter (ADR-0011's limit; OBS's ten equal reads at 30
+  per second are the same time), which is common to all processes and
+  counts sleep; a stamp more than one tick in the future discards it.
+  Otherwise the placeholder (ADR-0012): the neutral frame while a start
+  is under way, judged on the filter's own clock from its own start of
+  the host, or from first seeing the header say "starting", until the
+  allowance ends; the "Garim is not running" picture otherwise. So the
+  host can shorten a frame's life and never extend the neutral time. The
+  filter holds `Frames` only while it streams: it opens the name when its
+  thread starts, closes view and handle when the thread ends (pause,
+  stop) and whenever it sees no fresh frame, and opens again on later
+  ticks. So no reader keeps a dead host's section alive past the limit,
+  and a restarted host is picked up without the consumer doing anything. A host
+  that exits in order says "stopping" first; a killed one is caught by
+  age.
+- **Readers.** `Readers` is a table of 32 records (a browser alone opens
+  the camera twice per page; LGMP's eight is for one client program). A
+  streaming filter claims a free record with a compare-and-swap of a
+  random nonzero 32-bit token, then counts a 32-bit heartbeat up on every
+  tick, and clears the record, again by compare-and-swap, when its
+  thread ends; it counts only while the record still holds its token and
+  claims again when it lost it. The host counts the records whose
+  heartbeat changed within the last second on the host's own clock
+  (LGMP's client timeout) and frees the others by compare-and-swap on
+  the token it saw; that is ADR-0012's reader count. The filter sets `Wake` after claiming;
+  the host waits on `Wake` with a one-second timeout. A filter that finds
+  no `Readers` starts the host and opens it on a later tick. With all 32
+  records alive a further reader is not counted and still reads frames.
+  A process of the user can claim a record, and the camera then runs
+  while it keeps counting: accepted, since any local process can also
+  open Garim Camera as a reader, with the same effect, and nothing is
+  shown to anyone.
+- **Starting the host** (provisional). When the filter starts streaming
+  and finds no fresh frame and no host starting, it starts the host as
+  ADR-0012 says, unless its own level is below medium, and not on the
+  streaming thread before the first sample: no
+  handles inherited, the host's directory as the working directory, a
+  breakaway from the reader's job always asked for, and, when that start
+  is refused (error 5 from a job that forbids breakaway), once more
+  without the request. The request carries nothing (ADR-0012).
+- **Host.** A `windows` module of `garim-vcam` behind `VirtualCamera` and
+  `CameraUsageMonitor`; how each outcome of those traits arises is B2's
+  design. `cbindgen` (MPL-2.0) is a build tool that developers and CI
+  run at a pinned version (`cargo install --locked`); no crate depends on
+  it, so `cargo deny` does not see it. Accepting this ADR is the
+  approval of that tool.
+- **Not supported.** Readers at low integrity (they read frames but are
+  not counted and start no host), in another logon session, in session 0
+  (services), in an AppContainer, running as another user, or with a
+  restricted token that lacks the user's SID: unmeasured, or refused by
+  the descriptors. A Media Foundation virtual camera will need its own
+  ADR for who creates the objects and where.
+
+### Consequences
+
+- Good, because Garim's filter cannot stall the host or change the
+  picture, a low-integrity process cannot write it, and no reader waits
+  on a lock.
+- Bad, because the picture is converted inside every reader's process on
+  each tick, polling adds up to one frame interval of delay, a reader
+  slower than about two intervals delivers nothing for that tick, and
+  the section holds about 11 MB per session.
+- Bad, because a program running as the user that takes a name first is
+  not prevented, only reported, and a reader at low integrity gets the
+  placeholder unless another reader keeps the host feeding.
+- License consequence: none for the product; `cbindgen`'s output, a
+  header of Garim's own declarations, is checked in. Nothing is copied
+  from the projects read.
+
+### Confirmation
+
+`garim-vcam`: unit tests of the layout's sizes and offsets and of the
+writer's order; a fuzz target for the host's reading of `Readers`, and
+one for the header check whose corpus the filter's unit tests replay
+against the C++ check. In `platform/windows`:
+`a_slot_being_written_when_the_copy_starts_is_not_delivered`,
+`a_frame_changed_during_the_copy_is_not_delivered`,
+`a_tick_whose_two_tries_fail_delivers_nothing`,
+`a_frame_older_than_the_limit_gives_the_placeholder`,
+`a_stamp_in_the_future_is_discarded`,
+`a_section_of_another_layout_is_refused`,
+`a_section_owned_by_someone_else_or_labelled_low_is_refused`,
+`the_filter_cannot_map_frames_for_writing`,
+`a_host_restarted_while_readers_stream_feeds_them_again`,
+`a_paused_graph_does_not_keep_a_new_host_out`,
+`a_host_started_below_medium_exits_before_the_instance_check`,
+`a_filter_below_medium_starts_no_host`,
+`a_killed_readers_record_is_freed_and_a_slow_reader_claims_again`; a test
+graph in CI that reads frames a test host writes, as ARM64, as x64 on
+Intel and under emulation on ARM, and as x86.
+The hands-on session confirms the provisional points. Accepting this ADR
+edits `windows-dshow.md` (no frame event; the reader table instead of a
+state event; "ring" becomes the three slots), ADR-0002 and ADR-0010's
+virtual camera row (the three named objects and what each carries).
+
+## Pros and Cons of the Options
+
+- **Host creates, three slots, polled.** OBS: the producer creates the
+  section and refuses an existing name, the filter maps it read-only,
+  three slots, polled at the frame interval, the filter closes and
+  reopens when the producer stops or ten reads are equal; but its fields
+  are only `volatile`, which MSVC does not order on ARM64, nothing
+  detects a slot overwritten during the copy, and there is no magic or
+  version. LGMP supplies those: magic and version, asserted layout,
+  atomics with explicit barriers and plain barrier-fenced reads, a table
+  of clients with timeouts. Every multi-reader project read polls. Two
+  parts are Garim's own. The odd and even sequence number is the Linux
+  kernel's sequence lock ("the sequence count is odd and indicates to
+  the readers that an update is in progress"); no video project read
+  uses it (searched the nine projects below for sequence or generation
+  counters around the pixel copy). And all four cameras judge a dead
+  producer by a counter that stopped, on the reader's own clock, never
+  by a stamp compared across processes: Garim compares the stamp because
+  the other rule lets a reader that was itself stalled show a frame as
+  old as its stall; Microsoft documents the counter as consistent across
+  processes.
+- **Named mutex, shared heartbeat (softcam).** Bad: a writer killed while
+  holding the mutex hands the reader a half-written frame as
+  `WAIT_ABANDONED`, which softcam ignores; a hung writer blocks every
+  reader's thread; the heartbeat needs write access to the picture's
+  section; one heartbeat cannot count readers.
+- **Filter creates (Unity Capture).** Good: the objects' existence tells
+  the sender a reader exists. Bad: whoever creates the names first
+  receives the frames; its auto-reset reply event wakes one reader and
+  the others time out; an elevated reader that creates first locks
+  medium readers out (the measurement above).
+- **Pipe or socket.** akvirtualcamera's control channel is TCP, which
+  ADR-0010 forbids; a pipe per reader copies each frame once per reader
+  and makes the host a server every reader can stall.
+- Access: every virtual camera read passes no security attributes and no
+  namespace prefix; OBS, softcam and Looking Glass treat an existing name
+  as failure; only Looking Glass sets an explicit descriptor and a label.
+  No project read checks the owner or label of a section it opens, or
+  uses a private namespace (searched the same projects for
+  `GetSecurityInfo`, `CreatePrivateNamespace`,
+  `CreateBoundaryDescriptor`): the filter's check is Garim's own.
+- Starting the host: akvirtualcamera starts its service from inside the
+  reader with no breakaway; Chromium's launcher and Firefox's crash
+  reporter ask for it always and accept failure; Firefox's restart asks
+  only when its job kills on close and allows it. Part 2 measured the
+  three (provisional): only asking always, with a plain start after a
+  refusal, left every job that could be left and started in every
+  reader. None of the projects retries: the retry is Garim's own.
+
+## More Information
+
+- Measurements: `docs/roadmap.md` section 9, "Lane B2's spike", parts 1
+  and 2 (part 2's code is on the branch `spike/vcam-win-part2`).
+- OBS (`obsproject/obs-studio@6b658101`): `shared/obs-shared-memory-queue/
+  shared-memory-queue.c` L5-25, L78-133, L161-172, L196-217;
+  `plugins/win-dshow/virtualcam-module/virtualcam-filter.cpp` L86-90,
+  L195-229, L313-316.
+- softcam (`tshino/softcam@fa38d892`): `src/softcamcore/FrameBuffer.cpp`
+  L10-28, L72-142, L228-280; `Misc.cpp` L73-133.
+- Unity Capture (`schellingb/UnityCapture@3ed54c32`): `Source/shared.inl`
+  L42-135.
+- Looking Glass (`gnif/LGMP@e38c140c`): `lgmp/src/headers.h` L31, L150-193,
+  L211-354; `client.c` L31, L281-303, L407-434. (`gnif/LookingGlass@1b485305`):
+  `idd/LGIddHelper/main.cpp` L1003-1009 (tokens refused), L1021-1172, L1889-1904, L2023-2029.
+- Also read: Spout (`leadedge/Spout2@2bd42d21`), CatxFish/obs-virtual-cam,
+  akvirtualcamera (`webcamoid/akvirtualcamera@9cf77ae6`,
+  `windows/PlatformUtils/src/utils.cpp` L1615-1689,
+  `VCamUtils/src/messageserver.cpp` L122-135), microsoft/Windows-Camera,
+  smourier/VCamSample.
+- Starting a process: Chromium (`chromium/src@0fd67798`)
+  `base/process/launch_win.cc` L384-386; Firefox
+  (`mozilla-firefox/firefox@229b0fef`) `toolkit/xre/nsWindowsRestart.cpp`
+  L66-109, `toolkit/crashreporter/nsExceptionHandler.cpp` L1174-1184.
+- A checked-in generated header: `rustls/rustls-ffi@d55e6700`,
+  `librustls/src/rustls.h`, `.github/workflows/test.yaml` L284-296.
+- Linux sequence locks: <https://docs.kernel.org/locking/seqlock.html>.
+- Microsoft: kernel object namespaces
+  (<https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces>);
+  mandatory integrity control
+  (<https://learn.microsoft.com/en-us/windows/win32/secauthz/mandatory-integrity-control>);
+  `CreateFileMappingW` (the creating handle "has full access"; views keep
+  the object alive); `CreateEventW` (auto-reset releases "a single
+  waiting thread"); `WaitForSingleObject` (`WAIT_ABANDONED`); `/volatile`
+  ("Acquire/release semantics are not guaranteed" on ARM); the emulation
+  settings page ("Fast is the default mode ... strict ... will increase
+  the number of barriers"); acquiring high-resolution time stamps
+  (consistent across processes, counts sleep, "± 1 tick").
+- Not verified: the explicit descriptors, from a medium and from an
+  elevated host, the owner-rights entry among them; whether a
+  low-integrity process can create a name in the session namespace; a
+  reader on a logged-on desktop, at low
+  integrity with the filter loaded, with a restricted token, in an
+  AppContainer or in another session; Zoom and Teams; the conversion's
+  cost in the reader. Amends ADR-0002 and `windows-dshow.md`; relates to
+  ADR-0009, 0010, 0011, 0012, 0016, 0017.

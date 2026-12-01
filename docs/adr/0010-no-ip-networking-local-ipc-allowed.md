@@ -50,7 +50,7 @@ it. This is the old rule, unchanged in effect.
 | Desktop session bus (tray, accessibility, file chooser) | UI state, the app's own artwork, settings requests, paths the user chose | a pixel from the camera or from a user's image |
 | Operating-system services (the system bus: polkit, logind; XPC, launchd, LaunchServices and, for the request that starts the host, the notification centre (ADR-0012); COM and an elevated installer) and Garim's own helper or second instance | requests and their results | any pixel |
 | The operating system's camera service (AVFoundation, Media Foundation, V4L2, the PipeWire camera portal) | frames coming in, device control going out | any frame going out |
-| The virtual camera (the transports the transport ADRs choose) | the `OutputFrame` and control signals | an input frame |
+| The virtual camera (the transports the transport ADRs choose; on Windows the three named objects of ADR-0021: the frames section, the table of readers, the wake event) | the `OutputFrame` and control signals (on Windows: the layout's header, a frame's sequence number and time, a reader's token and heartbeat) | an input frame; on Windows also anything that names a reader (no process id, no path) |
 
 Handing a web or mail address to the system's browser or mail client is a
 request to an operating-system service; Garim opens no connection.

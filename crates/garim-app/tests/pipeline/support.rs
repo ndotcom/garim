@@ -16,9 +16,10 @@
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
+use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
     Clock, Detect, Limits, Pipeline, Preview, PreviewImage, PreviewReader, Settings, Status,
 };
@@ -33,7 +34,7 @@ use garim_render::{
     Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
-use garim_vcam::{Signals, VirtualCamera as _};
+use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::Detection;
 
 /// Bounds every wait; reaching it fails the test.
@@ -649,6 +650,16 @@ impl Feed {
             .deliver(&picture.picture(), at(millis));
     }
 
+    /// Makes the capture report `error`, as a camera that fails or goes
+    /// away mid-stream does.
+    pub fn fail(&mut self, error: StageError) {
+        self.capture
+            .lock()
+            .as_mut()
+            .expect("the capture was closed")
+            .fail(error);
+    }
+
     /// A handle that closes this loop's capture from elsewhere (the source).
     pub fn closer(&self) -> CaptureCloser {
         self.capture.clone()
@@ -805,6 +816,65 @@ impl Setup {
             clock,
         };
         Ok((pipeline, feed))
+    }
+}
+
+/// A loop source that starts loop `k` (from 0) from `setups(k)` with the
+/// settings the keeper passes, as a real source does through
+/// [`Setup::start_loop`], and hands each loop's feed to the test. Its camera
+/// handle closes the loop's fake capture when the keeper drops it; its
+/// signals read the virtual camera once it was made, and keep the loop
+/// while it reports at least one reader.
+pub struct FeedSource {
+    pub setups: Arc<dyn Fn(u64) -> Setup + Send + Sync>,
+    pub feeds: mpsc::Sender<Feed>,
+    pub started: u64,
+}
+
+impl LoopSource for FeedSource {
+    fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
+        let setup = Setup {
+            settings,
+            ..(self.setups)(self.started)
+        };
+        self.started += 1;
+        let (pipeline, feed) = setup.start_loop()?;
+        let signals = Arc::new(MadeSignals(Arc::clone(&feed.made)));
+        let camera = Box::new(ClosesOnDrop(feed.closer()));
+        let _ = self.feeds.send(feed);
+        Ok(Started {
+            pipeline,
+            signals,
+            camera,
+        })
+    }
+}
+
+struct MadeSignals(Made);
+
+impl LoopSignals for MadeSignals {
+    fn readers(&self) -> ReaderCount {
+        self.0
+            .get()
+            .map_or(ReaderCount::Unknown, |(signals, _)| signals.readers())
+    }
+
+    fn session(&self) -> SessionState {
+        self.0
+            .get()
+            .map_or(SessionState::Unknown, |(signals, _)| signals.session())
+    }
+
+    fn keeps_loop(&self) -> bool {
+        matches!(self.readers(), ReaderCount::Known(count) if count > 0)
+    }
+}
+
+struct ClosesOnDrop(CaptureCloser);
+
+impl Drop for ClosesOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
