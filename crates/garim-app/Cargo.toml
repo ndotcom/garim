@@ -19,7 +19,6 @@ eframe.workspace = true
 egui.workspace = true
 tray-icon.workspace = true
 fluent-bundle.workspace = true
-anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # The bundled model's SHA-256, checked before every load (ADR-0019).
