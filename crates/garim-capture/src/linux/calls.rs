@@ -105,7 +105,10 @@ pub(crate) trait Calls: Send + Sync {
     fn stream_off(&self, fd: Fd, buffer_type: u32) -> CallResult<()>;
     /// Maps `length` bytes of the device at `offset`, shared, read-only.
     fn mmap(&self, fd: Fd, length: u32, offset: u32) -> CallResult<Self::Mapping>;
-    /// Waits for the device or the wake pipe, at most `timeout`.
+    /// Waits for the device or the wake pipe, at most `timeout`. A negative
+    /// `device` waits on the wake pipe alone: POSIX `poll` ignores an entry
+    /// whose `fd` is negative and returns its `revents` as zero, so `frame`
+    /// and `device_error` stay `false` (the capture thread's park).
     fn poll(&self, device: Fd, wake: &WakeRead, timeout: Duration) -> CallResult<Ready>;
     /// `pipe2(O_CLOEXEC | O_NONBLOCK)`.
     fn wake_pipe(&self) -> CallResult<(WakeRead, WakeWrite)>;
@@ -129,7 +132,10 @@ fn last_errno() -> Errno {
     )
 }
 
-/// Runs `call` until it does not fail with `EINTR`.
+/// Runs `call` until it does not fail with `EINTR`. Unbounded by design:
+/// each `EINTR` is a signal delivered during the call, and a retry makes
+/// progress once signals stop, as the standard library's `write_all` and
+/// `read_exact` retry `Interrupted` without a bound.
 fn retrying<T>(mut call: impl FnMut() -> std::io::Result<T>) -> CallResult<T> {
     loop {
         match call() {
@@ -347,5 +353,78 @@ impl Drop for RealMapping {
         if result == -1 {
             tracing::warn!(errno = last_errno().0, "munmap of a capture buffer failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::scripted::{Answer, Scripted};
+
+    /// `bytes(len)` of a 64-byte mapping: zero and beyond the mapping are
+    /// `None`, up to and including its length a slice of `len` bytes.
+    const CASES: [(u32, Option<usize>); 5] = [
+        (0, None),
+        (1, Some(1)),
+        (64, Some(64)),
+        (65, None),
+        (u32::MAX, None),
+    ];
+
+    fn check(mapping: &impl Mapping) {
+        for (len, expected) in CASES {
+            assert_eq!(mapping.bytes(len).map(<[u8]>::len), expected, "len {len}");
+        }
+    }
+
+    #[test]
+    fn the_real_mapping_bounds_bytesused_by_the_table() {
+        // SAFETY: a fresh private anonymous mapping chosen by the kernel;
+        // nothing is mapped over existing memory.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                64,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED);
+        let address = NonNull::new(address.cast::<u8>()).unwrap();
+        // Owns the mapping from here and unmaps it when dropped.
+        check(&RealMapping { address, len: 64 });
+    }
+
+    #[test]
+    fn the_scripted_mapping_bounds_bytesused_by_the_same_table() {
+        let calls = Scripted::new();
+        calls.push(Answer::Mmap(Ok(vec![0; 64])));
+        check(&calls.mmap(Fd(1), 64, 0).unwrap());
+    }
+
+    #[test]
+    fn eintr_is_retried_until_the_call_answers() {
+        let mut interrupted = 2;
+        let result = retrying(|| {
+            if interrupted > 0 {
+                interrupted -= 1;
+                Err(std::io::Error::from_raw_os_error(libc::EINTR))
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!((result, interrupted), (Ok(7), 0));
+    }
+
+    #[test]
+    fn another_errno_is_returned_at_once() {
+        let mut calls = 0;
+        let result: CallResult<()> = retrying(|| {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(libc::EBUSY))
+        });
+        assert_eq!((result, calls), (Err(Errno(libc::EBUSY)), 1));
     }
 }

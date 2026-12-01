@@ -161,6 +161,8 @@ struct State {
     woken: bool,
     wake_closed: bool,
     fail_wake: bool,
+    /// Calls of this kind block, after being recorded, until `release`.
+    held: Option<std::mem::Discriminant<Answer>>,
 }
 
 #[derive(Default)]
@@ -176,6 +178,7 @@ impl Shared {
 
     fn record(&self, call: Call) {
         self.lock().log.push(call);
+        self.changed.notify_all();
     }
 }
 
@@ -199,15 +202,49 @@ impl Scripted {
         self.shared.lock().log.clone()
     }
 
+    /// Room for `calls` more log entries, so recording them allocates
+    /// nothing (the allocation test).
+    pub(crate) fn reserve_log(&self, calls: usize) {
+        self.shared.lock().log.reserve(calls);
+    }
+
     /// Makes every `wake` fail with `EBADF`.
     pub(crate) fn fail_wake(&self) {
         self.shared.lock().fail_wake = true;
     }
 
-    /// Records `call` and takes the first answer of `kind`'s kind.
+    /// Makes every call of `kind`'s kind block, once recorded, until
+    /// [`Scripted::release`] or the next `hold` of another kind, which
+    /// takes its place in one step: a device that does not answer.
+    pub(crate) fn hold(&self, kind: &Answer) {
+        self.shared.lock().held = Some(kind.kind());
+        self.shared.changed.notify_all();
+    }
+
+    pub(crate) fn release(&self) {
+        self.shared.lock().held = None;
+        self.shared.changed.notify_all();
+    }
+
+    /// Waits at most `timeout` for the log to satisfy `done`; whether it
+    /// did.
+    pub(crate) fn wait_for(&self, timeout: Duration, done: impl Fn(&[Call]) -> bool) -> bool {
+        let state = self.shared.lock();
+        let (state, _) = (self.shared.changed)
+            .wait_timeout_while(state, timeout, |state| !done(&state.log))
+            .unwrap_or_else(PoisonError::into_inner);
+        done(&state.log)
+    }
+
+    /// Records `call` and takes the first answer of `kind`'s kind, after
+    /// waiting while that kind is held.
     fn answer(&self, call: Call, kind: &Answer) -> Answer {
         let mut state = self.shared.lock();
         state.log.push(call.clone());
+        self.shared.changed.notify_all();
+        let held = |state: &mut State| state.held == Some(kind.kind());
+        let mut state =
+            (self.shared.changed.wait_while(state, held)).unwrap_or_else(PoisonError::into_inner);
         let position = state.answers.iter().position(|a| a.kind() == kind.kind());
         match position.and_then(|at| state.answers.remove(at)) {
             Some(answer) => answer,
@@ -401,6 +438,11 @@ impl Calls for Scripted {
         };
         let answer = self.answer(call, &Answer::Poll(PollAnswer::UntilWoken));
         match answer {
+            // A negative device is ignored, as `poll(2)` ignores it.
+            Answer::Poll(PollAnswer::Now(result)) if device.0 < 0 => result.map(|ready| Ready {
+                woken: ready.woken,
+                ..Ready::default()
+            }),
             Answer::Poll(PollAnswer::Now(result)) => result,
             Answer::Poll(PollAnswer::UntilWoken) => {
                 let state = self.shared.lock();
