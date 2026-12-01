@@ -11,6 +11,7 @@
 //! decided here. The module is compiled and tested on every system.
 
 use std::ffi::OsStr;
+use std::fmt;
 
 /// What the process was started with, and what was found on disk.
 ///
@@ -38,8 +39,9 @@ pub struct Found<'a> {
     pub runtime_bus_exists: bool,
 }
 
-/// What Garim does with `DISPLAY`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What Garim does with `DISPLAY`. `Debug` prints the variant and the
+/// reason only, never the number.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Display {
     /// A local display whose socket exists; passed on as [`Display::value`].
     Local {
@@ -71,6 +73,15 @@ impl Display {
     }
 }
 
+impl fmt::Debug for Display {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local { .. } => f.write_str("Local(..)"),
+            Self::Withheld(reason) => f.debug_tuple("Withheld").field(reason).finish(),
+        }
+    }
+}
+
 /// Why `DISPLAY` is withheld. Carries no part of the value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayReason {
@@ -84,13 +95,30 @@ pub enum DisplayReason {
     Malformed,
 }
 
-/// What Garim does with one bus address variable.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What Garim does with one bus address variable. `Debug` prints the
+/// variant and the reason only: an address names a path that holds the
+/// user id (`/run/user/1000/bus`).
+#[derive(Clone, PartialEq, Eq)]
 pub enum Bus {
     /// Pass on exactly this address; every entry begins `unix:`.
     Use(String),
     /// No bus: no tray, no portal client, no accessibility bridge.
+    ///
+    /// Whoever applies the decision writes "no bus" explicitly and never
+    /// by leaving the variable unset: with it unset, libdbus and GDBus
+    /// look the address up themselves (autolaunch, the X root window), the
+    /// trap ADR-0010 names for the accessibility bus. It also always
+    /// overwrites or removes an inherited `AT_SPI_BUS_ADDRESS`.
     None(BusReason),
+}
+
+impl fmt::Debug for Bus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Use(_) => f.write_str("Use(..)"),
+            Self::None(reason) => f.debug_tuple("None").field(reason).finish(),
+        }
+    }
 }
 
 /// Why a bus is not used. Carries no part of the value.
@@ -101,7 +129,8 @@ pub enum BusReason {
     Unset,
     /// The variable is set but holds no entry (`""`, `";"`).
     Empty,
-    /// An entry does not begin `unix:`, or the value is not UTF-8.
+    /// An entry does not begin exactly `unix:`, the value holds a control
+    /// character, or it is not UTF-8.
     NotLocal,
     /// The session bus is unset and `XDG_RUNTIME_DIR` cannot build a
     /// replacement: relative, not UTF-8, or a byte that would need
@@ -109,7 +138,8 @@ pub enum BusReason {
     RuntimeDirUnusable,
 }
 
-/// The start-up decision.
+/// The start-up decision. Its derived `Debug` prints no address or display
+/// number, because [`Display`]'s and [`Bus`]'s do not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Start {
     /// Start, with these values.
@@ -202,7 +232,16 @@ fn bus_for(value: Option<&OsStr>) -> Bus {
 /// (L1350-1352), and then refuses it: `addr_array = g_strsplit (address,
 /// ";", 0); if (addr_array[0] == NULL)` ... `"The given address is empty"`
 /// (L980-985).
+///
+/// A leading empty entry (`;unix:path=/x`) is accepted here, yet libdbus
+/// fails the whole list on it ("Address does not contain a colon",
+/// `dbus-address.c` L419-422), so that bus simply does not connect. A
+/// control character (a newline, say) is refused outright: no library
+/// accepts it unescaped, so it is never passed on.
 fn checked(address: &str) -> Bus {
+    if address.chars().any(char::is_control) {
+        return Bus::None(BusReason::NotLocal);
+    }
     let mut entries = address.split(';').filter(|entry| !entry.is_empty());
     let Some(first) = entries.next() else {
         return Bus::None(BusReason::Empty);
@@ -248,6 +287,10 @@ fn session_bus_for(found: &Found<'_>) -> Bus {
 /// (<https://dbus.freedesktop.org/doc/dbus-specification.html>): "The set
 /// of optionally-escaped bytes is: `[-0-9A-Za-z_/.\*]`." and "It is an
 /// error if a non-optionally-escaped byte is seen unescaped."
+///
+/// This is stricter than libdbus, whose own set
+/// (`_DBUS_ADDRESS_OPTIONALLY_ESCAPED_BYTE`, `dbus-address.c` L89-98 at
+/// 484f24ba) also allows `\`; a directory with a backslash is refused.
 fn usable_runtime_dir(dir: &str) -> bool {
     dir.starts_with('/')
         && dir
@@ -255,8 +298,9 @@ fn usable_runtime_dir(dir: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_/.*".contains(&byte))
 }
 
-/// What `org.a11y.Bus` answered when asked for its address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What `org.a11y.Bus` answered when asked for its address. `Debug` prints
+/// the variant only.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum A11yAnswer<'a> {
     /// The address it gave.
     Address(&'a str),
@@ -264,13 +308,32 @@ pub enum A11yAnswer<'a> {
     NoAnswer,
 }
 
-/// What Garim does about the accessibility bus.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl fmt::Debug for A11yAnswer<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Address(_) => "Address(..)",
+            Self::NoAnswer => "NoAnswer",
+        })
+    }
+}
+
+/// What Garim does about the accessibility bus. `Debug` prints the variant
+/// only.
+#[derive(Clone, PartialEq, Eq)]
 pub enum A11y {
     /// Pass on `AT_SPI_BUS_ADDRESS=<address>`.
     Use(String),
     /// Both bridges switched off explicitly.
     Off,
+}
+
+impl fmt::Debug for A11y {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Use(_) => "Use(..)",
+            Self::Off => "Off",
+        })
+    }
 }
 
 /// Decides the accessibility bus from the answer and the session bus
@@ -376,6 +439,61 @@ mod tests {
                 "{address}"
             );
         }
+    }
+
+    #[test]
+    fn an_entry_not_starting_exactly_unix_is_refused() {
+        for address in [
+            " unix:path=/x",
+            "UNIX:path=/x",
+            "unix:path=/x; unix:path=/y",
+            "\tunix:path=/x",
+        ] {
+            assert_eq!(
+                session_from(address),
+                Bus::None(BusReason::NotLocal),
+                "{address:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_with_a_control_character_is_refused() {
+        for address in [
+            "unix:path=/x\n",
+            "unix:path=/x\nunix:path=/y",
+            "unix:path=/x\0",
+            "unix:path=/x\u{7f}",
+        ] {
+            assert_eq!(
+                session_from(address),
+                Bus::None(BusReason::NotLocal),
+                "{address:?}"
+            );
+        }
+        assert_eq!(
+            decide_a11y(A11yAnswer::Address("unix:path=/x\n"), &a_session_bus()),
+            A11y::Off
+        );
+    }
+
+    #[test]
+    fn debug_prints_no_address() {
+        let start = decide(&Found {
+            display: os(":7.3"),
+            session_bus: os("unix:path=/run/user/1000/bus"),
+            ..nothing()
+        });
+        let answer = A11yAnswer::Address("unix:path=/run/user/1000/at-spi");
+        let printed = format!(
+            "{start:?} {:?} {answer:?}",
+            decide_a11y(answer, &a_session_bus())
+        );
+        assert_eq!(
+            printed,
+            "Go { display: Local(..), session_bus: Use(..), system_bus: None(Unset), \
+             starter_bus: None(Unset) } Use(..) Address(..)"
+        );
     }
 
     #[test]
@@ -770,6 +888,7 @@ mod tests {
         let entry = prop::sample::select(vec![
             "unix:path=/x",
             "unix:",
+            " unix:path=/x",
             "UNIX:path=/x",
             "unixexec:path=/x",
             "autolaunch:",
