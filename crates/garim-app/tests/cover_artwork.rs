@@ -14,8 +14,10 @@
 #[expect(dead_code, reason = "this binary uses only part of the harness")]
 mod support;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -26,7 +28,7 @@ use garim_core::{
     CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput, Recovery,
     Stage, StageError,
 };
-use garim_render::{Artwork, CoverArtwork, EmojiChoice, FrameCover, RenderSettings};
+use garim_render::{Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, RenderSettings};
 use support::*;
 
 const CHOICES: [(EmojiChoice, &str); 6] = [
@@ -228,6 +230,7 @@ const LOAD_FAILED: StageError = StageError {
 
 #[test]
 fn a_picture_that_does_not_decode_ends_in_neutral() {
+    let builds = Arc::new(AtomicU64::new(0));
     let mut harness = Setup {
         settings: Settings {
             render: emoji_settings(EmojiChoice::Grinning),
@@ -235,18 +238,61 @@ fn a_picture_that_does_not_decode_ends_in_neutral() {
         },
         ..Setup::default()
     }
-    .start_with_cover(cover_factory(Err(LOAD_FAILED), size()));
+    .start_with_cover(counted(&builds, cover_factory(Err(LOAD_FAILED), size())));
     harness.next();
     for n in 1..=3 {
         let sent = harness.send(n, 100 * u64::from(n));
         assert!(is_neutral(&sent), "frame {n}: {sent:?}");
     }
-    // Another style is tried, and fails the same way.
+    // Built once for these settings, then not retried: the error is the
+    // factory's `Fatal`, not the pipeline's own stand-in for it.
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    // Another style is tried once, and fails the same way.
     harness
         .pipeline()
         .set_settings(settings(FaceLostSetting::StrongBlur));
-    let sent = harness.send(4, 400);
-    assert!(is_neutral(&sent), "{sent:?}");
+    for n in 4..=5 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+    }
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
     let status = harness.status_now();
     assert_eq!(status.output, Some(LOAD_FAILED));
+}
+
+/// `make_cover`, counting its calls in `builds`.
+fn counted<C>(
+    builds: &Arc<AtomicU64>,
+    mut make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+) -> impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static {
+    let builds = Arc::clone(builds);
+    move |render| {
+        builds.fetch_add(1, Ordering::SeqCst);
+        make_cover(render)
+    }
+}
+
+/// The mask in a mid-grey cover colour: a flat silhouette would draw one
+/// colour over the region; the mask's shading draws several.
+#[test]
+fn the_bundled_mask_is_drawn_with_its_shading() {
+    let grey = Bgr {
+        blue: 128,
+        green: 128,
+        red: 128,
+    };
+    let settings = RenderSettings {
+        style: CoverStyle::Mask,
+        ..render(grey)
+    };
+    let out = draw(load().unwrap(), settings);
+    let region = rect(32, 4, 64);
+    let colours: BTreeSet<&[u8]> = (region.y as u32..region.y as u32 + region.height)
+        .flat_map(|y| (region.x as u32..region.x as u32 + region.width).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let at = 4 * (y * WIDTH + x) as usize;
+            &out[at..at + 4]
+        })
+        .collect();
+    assert!(colours.len() > 2, "{}", colours.len());
 }
