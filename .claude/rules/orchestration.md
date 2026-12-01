@@ -93,6 +93,13 @@ the lanes, the paths each owns and the session that holds each.
   maintainer directly only when the maintainer writes to it.
 - Each test guest belongs to one lane (`docs/lanes.md`); another
   session does not use it.
+- A session removes the build output of its own work when that work has
+  merged or is abandoned: the `target` directory of that one worktree,
+  named exactly, with `rm -r` and no force option (maintainer,
+  2026-12-02). Nothing else is removed that way: no worktree, no other
+  session's directory, no path outside `.claude/worktrees/<name>/target`.
+  `cargo clean` and a forced recursive delete stay blocked by the
+  project's hook, and a hook's refusal is never worked around.
 - A lane session reports to the coordinator when a pull request
   merges (one paragraph for the roadmap), when it is blocked, and when
   its lane's queue is empty. It does not go idle with work left in its
