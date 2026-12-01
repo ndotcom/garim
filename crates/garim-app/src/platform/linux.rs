@@ -19,6 +19,10 @@
 //!
 //! The first image logs nothing about the decision: only the image that
 //! returns from `settle_start_environment` logs, and only kinds.
+//!
+//! The settled image may also ask the desktop portal, once, for the
+//! system's colour scheme (`system_theme`, ADR-0010's amendment of
+//! 2026-12-02), over the session bus the settle permitted.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::CommandExt;
@@ -28,7 +32,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use super::{Failure, Settled, StartEnvironment};
+use zbus::zvariant::{OwnedValue, Value};
+
+use super::{Failure, Scheme, Settled, StartEnvironment};
 use crate::linux_env::{
     A11y, A11yAnswer, Bus, Change, Display, Seen, Start, VARIABLES, decide, decide_a11y, found,
     is_settled, written,
@@ -177,7 +183,7 @@ impl World for Real {
 
     fn a11y_address(&self, session_address: &str, wait: Duration) -> Option<String> {
         let address = session_address.to_owned();
-        bounded(wait, move || query(&address).ok())
+        bounded("garim-a11y-query", wait, move || query(&address).ok())
     }
 
     /// Executes the resolved `current_exe()`, as OpenJDK's launcher does,
@@ -208,23 +214,33 @@ impl World for Real {
     }
 }
 
-/// Runs `ask` on a thread of its own and waits at most `wait` for its
+/// Runs `ask` on a thread named `name` and waits at most `wait` for its
 /// answer: zbus bounds a method call but not the connect, the
 /// authentication or `Hello` before it. `None` on timeout and when the
-/// thread cannot be spawned. The thread is not joined: `execve` ends it;
-/// after a failed exec a thread stuck in the query may stay parked until
-/// the process ends.
-fn bounded(
+/// thread cannot be spawned.
+///
+/// The thread is not joined. In the first process image (the
+/// accessibility query) `execve` ends it; after a failed exec it may stay
+/// parked until the process ends. In the settled image (the colour
+/// scheme) a stuck thread stays, holding its socket, until the process
+/// ends. zbus starts its executor thread only once the connection is
+/// built (`build_inner` in `src/connection/builder.rs` L568-583 at
+/// 5.19.0: `build_` first, then `start_internal_executor`), so a thread
+/// stuck in the connect, the authentication or `Hello` holds no executor
+/// thread; one stuck after the build, in a blocked send or a reply that
+/// never comes, leaves that thread too. That is why the theme read also
+/// sets zbus's method timeout, so a portal that took the call and never
+/// answers ends the thread by itself.
+fn bounded<T: Send + 'static>(
+    name: &str,
     wait: Duration,
-    ask: impl FnOnce() -> Option<String> + Send + 'static,
-) -> Option<String> {
+    ask: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
     let (sender, receiver) = mpsc::sync_channel(1);
-    let spawned = thread::Builder::new()
-        .name("garim-a11y-query".to_owned())
-        .spawn(move || {
-            // The receiver is gone after a timeout; nothing to tell.
-            let _ = sender.send(ask());
-        });
+    let spawned = thread::Builder::new().name(name.to_owned()).spawn(move || {
+        // The receiver is gone after a timeout; nothing to tell.
+        let _ = sender.send(ask());
+    });
     if spawned.is_err() {
         return None;
     }
@@ -259,11 +275,187 @@ fn query(session_address: &str) -> zbus::Result<String> {
     })
 }
 
+/// How long `system_theme` waits for the portal's answer.
+///
+/// Other projects disagree: sctk-adwaita bounds this very read at 100 ms
+/// (`dbus-send --reply-timeout=100`, `src/config.rs` L5-23 at 833c9c72);
+/// dark-light 3.0.0 (`src/platforms/freedesktop.rs`) and ashpd 0.14.3
+/// (`client/src/desktop/settings.rs` L278-307) set no bound. Measured on
+/// Ubuntu 26.04 (xdg-desktop-portal with its GNOME and GTK backends, idle
+/// machine, `ReadOne` through `gdbus call`): with the portal and its
+/// backends stopped first, 1161, 440 and 485 ms; with them running, 16 to
+/// 62 ms. A tray app starts at login, when the portal starts too and the
+/// machine is loaded, so the cold time is the one that counts, and 100 ms
+/// would turn a dark desktop's window light on such starts. A miss costs
+/// a light window for the whole run; the wait costs time only when the
+/// portal is wedged. 5 s is about four times the slowest measurement, and
+/// the same bound as `A11Y_WAIT` (a consistency, not a precedent). With
+/// both services wedged the window opens after 5 s plus 5 s.
+const THEME_WAIT: Duration = Duration::from_millis(5000);
+
+/// The D-Bus error a service answers for a method it does not have.
+const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+
+/// What the portal said. Carries no value beyond the kind, so it may be
+/// logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Dark,
+    Light,
+    NoPreference,
+    /// No session bus, no connection, an error or a time-out.
+    Unanswered,
+}
+
+/// One portal method's outcome.
+#[derive(Debug, PartialEq, Eq)]
+enum Reply {
+    Value(u32),
+    UnknownMethod,
+    Failed,
+}
+
+/// The colour scheme over the settled session bus, asked once per call;
+/// `platform::system_theme` makes it once per process. Logs the answer's
+/// kind, never the address or the bus's error.
+pub(super) fn system_theme(settled: &Settled) -> Scheme {
+    // The settled image's own variable: `Settled` exists only when the
+    // environment was verified to be what the settle wrote, and nothing
+    // changes the environment afterwards.
+    let address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+    let address = address.as_deref().and_then(OsStr::to_str);
+    let answer = theme_for(settled, address, |address| {
+        let address = address.to_owned();
+        bounded("garim-theme-query", THEME_WAIT, move || {
+            Some(read_scheme(&address))
+        })
+        .unwrap_or(Answer::Unanswered)
+    });
+    tracing::info!(?answer, "system colour scheme");
+    scheme_of(answer)
+}
+
+/// `Unanswered` without a session bus or an address, and then `ask` is
+/// not called; otherwise `ask(address)`.
+fn theme_for(settled: &Settled, address: Option<&str>, ask: impl FnOnce(&str) -> Answer) -> Answer {
+    match address {
+        Some(address) if settled.session_bus() => ask(address),
+        _ => Answer::Unanswered,
+    }
+}
+
+/// Asks the desktop portal for the colour scheme over a connection to
+/// exactly `address`, never zbus's own lookup of the session bus.
+///
+/// `ReadOne` first; the deprecated `Read` only when the portal does not
+/// know `ReadOne` (Settings interface version 1, xdg-desktop-portal
+/// `data/org.freedesktop.portal.Settings.xml` at 1.20.0). A portal
+/// without the Settings interface answers `ReadOne` with the same
+/// `UnknownMethod` error (seen on Ubuntu 26.04 in a session without a
+/// display), so `Read` follows and fails too: two calls with the same two
+/// strings, as ADR-0010 allows. The error is told by its name, not its
+/// text, which GLib translates. zbus does not split an address on `;`, so
+/// a session address of several entries gets no answer. Every zbus error
+/// is dropped here, never logged or wrapped: it can carry the address.
+fn read_scheme(address: &str) -> Answer {
+    let connection = zbus::block_on(async {
+        zbus::connection::Builder::address(address)?
+            .method_timeout(THEME_WAIT)
+            .build()
+            .await
+    });
+    let Ok(connection) = connection else {
+        return Answer::Unanswered;
+    };
+    let call = |method: &str| zbus::block_on(portal_read(&connection, method));
+    answer_after(call("ReadOne"), || call("Read"))
+}
+
+/// One call of the portal's `method` for the colour scheme.
+async fn portal_read(connection: &zbus::Connection, method: &str) -> Reply {
+    let reply = connection
+        .call_method(
+            Some("org.freedesktop.portal.Desktop"),
+            "/org/freedesktop/portal/desktop",
+            Some("org.freedesktop.portal.Settings"),
+            method,
+            &("org.freedesktop.appearance", "color-scheme"),
+        )
+        .await;
+    reply_from(reply)
+}
+
+/// A portal call's result as a `Reply`; only the error named
+/// `UNKNOWN_METHOD` is `UnknownMethod`, the one outcome that lets `Read`
+/// follow.
+fn reply_from(result: zbus::Result<zbus::Message>) -> Reply {
+    match result {
+        Ok(message) => reply_of(&message),
+        Err(zbus::Error::MethodError(name, ..)) if name.as_str() == UNKNOWN_METHOD => {
+            Reply::UnknownMethod
+        }
+        Err(_) => Reply::Failed,
+    }
+}
+
+/// The number in a reply's body, or `Failed`.
+fn reply_of(message: &zbus::Message) -> Reply {
+    match message.body().deserialize::<OwnedValue>() {
+        Ok(value) => u32_in(&value).map_or(Reply::Failed, Reply::Value),
+        Err(_) => Reply::Failed,
+    }
+}
+
+/// The `u32` a portal reply holds: the value itself, or one variant
+/// around it; nothing deeper and no other type.
+///
+/// zvariant's deserialiser consumes the body's own variant, so `ReadOne`'s
+/// reply (a variant holding the number) arrives as the number, and
+/// `Read`'s (the value inside two layers of variant, per the Settings
+/// interface's XML) as one variant around it. `downcast_ref` unwraps
+/// exactly one variant and converts to `u32` strictly.
+fn u32_in(value: &Value<'_>) -> Option<u32> {
+    value.downcast_ref::<u32>().ok()
+}
+
+/// `ReadOne`'s outcome, and `read` called only when `ReadOne` is an
+/// unknown method, so a time-out is never paid twice.
+fn answer_after(read_one: Reply, read: impl FnOnce() -> Reply) -> Answer {
+    let reply = match read_one {
+        Reply::UnknownMethod => read(),
+        other => other,
+    };
+    match reply {
+        Reply::Value(value) => answer_of(value),
+        Reply::UnknownMethod | Reply::Failed => Answer::Unanswered,
+    }
+}
+
+/// The portal's numbers: 1 dark, 2 light; 0 and anything unknown is no
+/// preference.
+fn answer_of(value: u32) -> Answer {
+    match value {
+        1 => Answer::Dark,
+        2 => Answer::Light,
+        _ => Answer::NoPreference,
+    }
+}
+
+/// Only a dark preference gives a dark window; no preference is light,
+/// as ADR-0010's amendment decides.
+fn scheme_of(answer: Answer) -> Scheme {
+    match answer {
+        Answer::Dark => Scheme::Dark,
+        Answer::Light | Answer::NoPreference | Answer::Unanswered => Scheme::Light,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use super::*;
+    use crate::linux_env::Found;
 
     #[derive(Debug, PartialEq)]
     enum Call {
@@ -523,7 +715,7 @@ mod tests {
     #[test]
     fn bounded_gives_none_when_the_query_never_returns() {
         let (_keep, blocked) = mpsc::channel::<()>();
-        let answer = bounded(Duration::ZERO, move || {
+        let answer = bounded("test-query", Duration::ZERO, move || {
             let _ = blocked.recv();
             Some("unix:path=/late".to_owned())
         });
@@ -532,7 +724,7 @@ mod tests {
 
     #[test]
     fn bounded_gives_the_answer() {
-        let answer = bounded(Duration::from_secs(60), || {
+        let answer = bounded("test-query", Duration::from_secs(60), || {
             Some("unix:path=/a11y".to_owned())
         });
         assert_eq!(answer.as_deref(), Some("unix:path=/a11y"));
@@ -544,9 +736,196 @@ mod tests {
     fn bounded_gives_none_at_once_when_the_query_panics() {
         let bound = Duration::from_secs(60);
         let started = std::time::Instant::now();
-        let answer = bounded(bound, || panic!("the query panicked"));
+        let answer = bounded("test-query", bound, || -> Option<String> {
+            panic!("the query panicked")
+        });
         let took = started.elapsed();
         assert_eq!(answer, None);
         assert!(took < bound / 4, "took {took:?}");
+    }
+
+    #[test]
+    fn answer_of_maps_one_to_dark_two_to_light_and_the_rest_to_no_preference() {
+        for (value, expected) in [
+            (0, Answer::NoPreference),
+            (1, Answer::Dark),
+            (2, Answer::Light),
+            (3, Answer::NoPreference),
+            (u32::MAX, Answer::NoPreference),
+        ] {
+            assert_eq!(answer_of(value), expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn only_dark_is_dark() {
+        for (answer, expected) in [
+            (Answer::Dark, Scheme::Dark),
+            (Answer::Light, Scheme::Light),
+            (Answer::NoPreference, Scheme::Light),
+            (Answer::Unanswered, Scheme::Light),
+        ] {
+            assert_eq!(scheme_of(answer), expected, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn read_is_tried_only_after_unknown_method() {
+        let never = || -> Reply { panic!("Read was called") };
+        assert_eq!(answer_after(Reply::Value(1), never), Answer::Dark);
+        assert_eq!(answer_after(Reply::Failed, never), Answer::Unanswered);
+        for (read, expected) in [
+            (Reply::Value(2), Answer::Light),
+            (Reply::UnknownMethod, Answer::Unanswered),
+            (Reply::Failed, Answer::Unanswered),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            let answer = answer_after(Reply::UnknownMethod, || {
+                calls.set(calls.get() + 1);
+                read
+            });
+            assert_eq!((answer, calls.get()), (expected, 1));
+        }
+    }
+
+    /// A message with `$body`, built without a bus. A macro because the
+    /// body's bound names `serde`, which this crate does not depend on.
+    macro_rules! message {
+        ($body:expr) => {
+            zbus::Message::method_call("/p", "M")
+                .unwrap()
+                .build(&$body)
+                .unwrap()
+        };
+    }
+
+    #[test]
+    fn replies_of_read_one_and_of_read_decode_alike() {
+        let read_one = message!((Value::new(1u32),));
+        let read = message!((Value::new(Value::new(1u32)),));
+        assert_eq!(reply_of(&read_one), Reply::Value(1));
+        assert_eq!(reply_of(&read), Reply::Value(1));
+    }
+
+    #[test]
+    fn a_reply_of_another_shape_is_not_a_scheme() {
+        let deep = Value::new(Value::new(Value::new(1u32)));
+        for body in [
+            message!(("prefer-dark",)),
+            message!((Value::new("prefer-dark"),)),
+            message!((Value::new(1i32),)),
+            message!((deep,)),
+            message!(()),
+        ] {
+            assert_eq!(
+                reply_of(&body),
+                Reply::Failed,
+                "{:?}",
+                body.body().signature()
+            );
+        }
+    }
+
+    /// The mapping alone decides whether `Read` follows `ReadOne`.
+    #[test]
+    fn only_an_unknown_method_error_is_unknown_method() {
+        assert_eq!(UNKNOWN_METHOD, "org.freedesktop.DBus.Error.UnknownMethod");
+        let method_error = |name: &str| {
+            let name = zbus::names::OwnedErrorName::try_from(name).unwrap();
+            Err(zbus::Error::MethodError(name, None, message!(())))
+        };
+        assert_eq!(
+            reply_from(method_error(UNKNOWN_METHOD)),
+            Reply::UnknownMethod
+        );
+        for name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.portal.Error.NotFound",
+        ] {
+            assert_eq!(reply_from(method_error(name)), Reply::Failed, "{name}");
+        }
+        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        assert_eq!(
+            reply_from(Err(zbus::Error::InputOutput(timed_out.into()))),
+            Reply::Failed
+        );
+        assert_eq!(
+            reply_from(Ok(message!((Value::new(1u32),)))),
+            Reply::Value(1)
+        );
+    }
+
+    fn the_bus_is_asked(_: &str) -> Answer {
+        panic!("the bus was asked")
+    }
+
+    #[test]
+    fn no_session_bus_asks_nothing() {
+        let settled = Settled::for_tests(true, false, false);
+        let answer = theme_for(&settled, Some("unix:path=/x"), the_bus_is_asked);
+        assert_eq!(answer, Answer::Unanswered);
+    }
+
+    #[test]
+    fn no_address_asks_nothing() {
+        let settled = Settled::for_tests(false, true, false);
+        assert_eq!(
+            theme_for(&settled, None, the_bus_is_asked),
+            Answer::Unanswered
+        );
+    }
+
+    #[test]
+    fn the_settled_address_is_the_one_asked() {
+        let asked = RefCell::new(Vec::new());
+        let settled = Settled::for_tests(false, true, false);
+        let answer = theme_for(&settled, Some(SESSION), |address| {
+            asked.borrow_mut().push(address.to_owned());
+            Answer::Dark
+        });
+        assert_eq!(answer, Answer::Dark);
+        assert_eq!(*asked.borrow(), vec![SESSION.to_owned()]);
+    }
+
+    fn report(line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+
+    /// A manual measurement, not a unit test, which is why it reads a
+    /// clock. Run it by name with `DBUS_SESSION_BUS_ADDRESS` naming a
+    /// logged-in desktop session's bus:
+    /// `cargo test -p garim-app --lib the_portal_answers_in_a_real_session
+    /// -- --ignored --nocapture`. It applies the start-up rule to that
+    /// address, asks the portal as `system_theme` does, and prints the
+    /// answer's kind and how long it took. Without a local session bus it
+    /// fails with "no local session bus".
+    #[test]
+    #[ignore = "needs a session bus with a desktop portal; run by name in the Linux guest (see the test's doc)"]
+    fn the_portal_answers_in_a_real_session() {
+        let session = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+        let no_socket = |_: u32| false;
+        let found = Found {
+            display: None,
+            wayland_display: Some(OsStr::new("wayland-0")),
+            wayland_socket: None,
+            session_bus: session.as_deref(),
+            system_bus: None,
+            starter_bus: None,
+            runtime_dir: None,
+            x11_socket_exists: &no_socket,
+            runtime_bus_exists: false,
+        };
+        let Start::Go {
+            session_bus: Bus::Use(address),
+            ..
+        } = decide(&found)
+        else {
+            panic!("no local session bus");
+        };
+        let started = std::time::Instant::now();
+        let answer = read_scheme(&address);
+        let took = started.elapsed().as_millis();
+        report(&format!("system colour scheme: {answer:?} in {took} ms"));
     }
 }
