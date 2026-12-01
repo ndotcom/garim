@@ -40,16 +40,16 @@ mod usage;
 mod windows;
 
 pub use camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
-/// This system's transport, made by [`system_camera`]: on macOS
-/// [`SinkCamera`], on Windows [`SectionCamera`], elsewhere a transport with
-/// no driver that composes and hands nothing on, until the system's own
-/// transport is built (ADR-0023).
+/// This system's transport, made by [`system_camera`] (ADR-0023): the sink
+/// transport of ADR-0011, [`SinkCamera`].
 #[cfg(target_os = "macos")]
 pub use macos::SinkCamera as SystemCamera;
 #[cfg(target_os = "macos")]
 pub use macos::system_camera;
 #[cfg(target_os = "macos")]
 pub use macos::{SinkCamera, SystemUsage};
+/// This system's transport, made by [`system_camera`] (ADR-0023): one with
+/// no driver, which composes and hands nothing on.
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use no_driver::NoDriver as SystemCamera;
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -57,6 +57,8 @@ pub use no_driver::system_camera;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
 pub use windows::SectionCamera;
+/// This system's transport, made by [`system_camera`] (ADR-0023): the
+/// section transport of ADR-0021, [`SectionCamera`].
 #[cfg(windows)]
 pub use windows::SectionCamera as SystemCamera;
 #[cfg(windows)]

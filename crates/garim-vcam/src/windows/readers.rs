@@ -153,8 +153,9 @@ impl Worker {
     /// open until the caller drops `shared`, after the join.
     pub(super) fn stop_and_join(self, shared: &Shared) {
         if let Err(error) = sys::set(&shared.stop) {
-            // Not reached for a private event; the join would then wait for
-            // the next timeout, which ends only on a stop, so say so.
+            // Not reached for a private event. If it were, the join below
+            // would not return: the worker ends only on its stop event, so
+            // say so before blocking.
             tracing::warn!(
                 stage = "output",
                 code = error.0,

@@ -43,8 +43,8 @@ const WAIT_FOR_DEVICE: StageError = StageError {
 /// pass. A name held by another program gives `WaitForDevice` from
 /// `start`, and the session reads `NotFeeding` for the first two seconds
 /// of refusals and `NotOwner` after them (ADR-0021). Until the filter's
-/// registration is checked the session is never `Owner` or
-/// `DriverAbsent`: a start that succeeds leaves `NotFeeding`, and the
+/// registration is checked (<https://github.com/ndotcom/garim/issues/158>)
+/// the session is never `Owner` or `DriverAbsent`: a start that succeeds leaves `NotFeeding`, and the
 /// first frame sent makes it `Unknown` (feeding, not judged). A send never
 /// gives `Dropped`: three overwriting slots always have room. A send
 /// allocates nothing, except when it replaces a worker thread that ended

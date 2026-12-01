@@ -10,7 +10,7 @@
 //! token at a lowered integrity level, and fail when that cannot be set up.
 //! Set `GARIM_TEST_LEVELS=optional` only where a level cannot be made (a
 //! process already below the level asked for); they then print "not shown"
-//! instead. In the test guests and on CI it stays unset.
+//! instead. On the Windows test machines and on CI it stays unset.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -514,7 +514,8 @@ fn refuses_descriptor_changes(names: &Names) {
 
 /// At the test process's own level and at medium, each through `at_level`,
 /// whose token has no enabled privilege: an enabled
-/// `SeTakeOwnershipPrivilege` (the guest's SSH session has one) would grant
+/// `SeTakeOwnershipPrivilege` (as a session whose token holds the
+/// take-ownership privilege, such as an elevated SSH session, has) would grant
 /// `WRITE_OWNER` whatever the descriptor says.
 #[test]
 fn the_user_cannot_change_a_descriptor() {
@@ -859,6 +860,34 @@ fn a_try_not_due_repeats_the_last_real_result() {
     camera.set_now(at(10));
     assert_eq!(camera.start(), first);
     assert_eq!(first, Err(WAIT_FOR_DEVICE));
+}
+
+/// Once a held name reads `NotOwner`, a real try that fails with a system
+/// error reads `NotFeeding`, and a `start` that is not due repeats
+/// `Restart` without writing `NotOwner` again.
+#[test]
+fn a_failed_call_after_not_owner_reads_not_feeding_until_the_next_try() {
+    let tag = tag();
+    let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
+    holder.start().unwrap();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    let signals = camera.signals();
+    for ms in [0, 1000, 2000] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+    }
+    assert_eq!(signals.session(), SessionState::NotOwner);
+    holder.stop();
+    // The names are free now; the worker's start fails, a system error.
+    camera.set_spawn(failing_spawn);
+    camera.set_now(at(3000));
+    assert_eq!(camera.start(), Err(RESTART));
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+    assert_eq!(camera.creates(), 4);
+    camera.set_now(at(3500));
+    assert_eq!(camera.start(), Err(RESTART));
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+    assert_eq!(camera.creates(), 4);
 }
 
 #[test]

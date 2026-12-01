@@ -746,10 +746,14 @@ pub(super) mod testing {
     /// level `rid` (for example `0x1000` low, `0x2000` medium), with every
     /// privilege but `SeChangeNotifyPrivilege` disabled, as a user's
     /// process at that level has them: an elevated session may run with
-    /// `SeTakeOwnershipPrivilege` enabled (the guest's SSH session does),
+    /// `SeTakeOwnershipPrivilege` enabled (an elevated SSH session does),
     /// which grants `WRITE_OWNER` on any object whatever its descriptor
     /// (Microsoft, privilege constants: "Required to take ownership of an
-    /// object without being granted discretionary access").
+    /// object without being granted discretionary access"). In an elevated
+    /// process the "medium" token is a lowered copy of the elevated one,
+    /// still a member of Administrators with its privileges dropped: the
+    /// unprivileged case for these descriptors, not a real medium logon's
+    /// token.
     pub(in crate::windows) fn impersonate_at(rid: u32) -> Result<Impersonating, SysError> {
         let mut process = HANDLE::default();
         // SAFETY: a pseudo-handle and a writable local.

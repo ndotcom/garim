@@ -23,8 +23,13 @@ fn copy(c: &mut Criterion, name: &str, stride: usize) {
 }
 
 /// One `send_with` of a neutral frame into a running Windows transport,
-/// under a tag of its own so a host may run beside it.
+/// under a tag of its own so a host may run beside it. Says why when the
+/// transport cannot be made or started, rather than skip in silence.
 #[cfg(windows)]
+#[expect(
+    clippy::print_stderr,
+    reason = "a bench reports on its own terminal why it measured nothing"
+)]
 fn slot_write(c: &mut Criterion) {
     use garim_core::{FrameSize, OutputFrame};
     use garim_vcam::{SectionCamera, VirtualCamera};
@@ -33,10 +38,15 @@ fn slot_write(c: &mut Criterion) {
         return;
     };
     let tag = format!("bench{}", std::process::id());
-    let Ok(mut camera) = SectionCamera::with_tag(size, &tag) else {
-        return;
+    let mut camera = match SectionCamera::with_tag(size, &tag) {
+        Ok(camera) => camera,
+        Err(error) => {
+            eprintln!("slot_write not measured: the transport was not made ({error:?})");
+            return;
+        }
     };
-    if camera.start().is_err() {
+    if let Err(error) = camera.start() {
+        eprintln!("slot_write not measured: the transport did not start ({error:?})");
         return;
     }
     let mut group = c.benchmark_group("output");
