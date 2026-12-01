@@ -303,6 +303,16 @@ fn take_all(receivers: &mut [FrameReceiver]) -> Vec<Result<PooledFrame, StageErr
         .collect()
 }
 
+// --- clock ------------------------------------------------------------------------
+
+#[test]
+fn capture_now_never_goes_back() {
+    let first = crate::capture_now();
+    let second = crate::capture_now();
+    assert!(second >= first);
+    assert!(first.as_duration() > Duration::ZERO);
+}
+
 // --- open, the hook -------------------------------------------------------
 
 #[test]

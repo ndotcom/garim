@@ -6,7 +6,7 @@
 
 use std::convert::Infallible;
 
-use garim_core::{CaptureErrorKind, Recovery, Stage, StageError};
+use garim_core::{CaptureErrorKind, CaptureTime, Recovery, Stage, StageError};
 
 use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
 use crate::handoff::FrameReceiver;
@@ -43,6 +43,12 @@ impl Capture for NoBackend {
     ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
         Err(NO_BACKEND)
     }
+}
+
+/// Now, on this system's capture clock: always zero, since no frame is
+/// stamped on a system without a backend. Never fails, never allocates.
+pub fn capture_now() -> CaptureTime {
+    CaptureTime::from_duration(std::time::Duration::ZERO)
 }
 
 /// What a camera has seen: always `None`, since no camera is ever made.

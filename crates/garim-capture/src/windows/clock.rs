@@ -9,13 +9,16 @@ use std::time::Duration;
 use ::windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use garim_core::CaptureTime;
 
-/// Now, on the clock every frame's capture time uses (ADR-0017):
-/// `QueryPerformanceCounter` in nanoseconds. Microsoft Learn says of both
+/// Now, on the clock every frame's capture time is read from (ADR-0017):
+/// `QueryPerformanceCounter` in nanoseconds. The same reading the backend
+/// stamps frames with, so "now minus a frame's capture time" is that
+/// frame's age. Never allocates, callable from any
+/// thread. Microsoft Learn says of both
 /// calls: "On systems that run Windows XP or later, the function will
 /// always succeed when given valid parameters and will thus never return
 /// zero", and the parameters here are valid locals; so a failure is not
 /// handled beyond not panicking: the time would read zero.
-pub(crate) fn capture_now() -> CaptureTime {
+pub fn capture_now() -> CaptureTime {
     // The frequency is fixed at boot (Microsoft Learn), so it is read once.
     static FREQUENCY: OnceLock<i64> = OnceLock::new();
     let frequency = *FREQUENCY.get_or_init(|| {

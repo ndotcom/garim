@@ -35,6 +35,7 @@ use garim_core::{FrameSize, StageError};
 
 use self::available::Ready;
 use self::callback::{Shared, timeout_hook};
+pub use self::clock::capture_now;
 use self::owner::{Command, Configured, DROP_BOUND, Job, OPEN_BOUND, Owner, Trace, other};
 use self::types::{Packing, SampleLayout};
 use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
