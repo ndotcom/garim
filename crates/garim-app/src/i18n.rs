@@ -34,10 +34,30 @@ const EN_TRAY: &str = include_str!("../../../i18n/en/tray.ftl");
 const KO_TRAY: &str = include_str!("../../../i18n/ko/tray.ftl");
 const EN_CONTROLS: &str = include_str!("../../../i18n/en/controls.ftl");
 const KO_CONTROLS: &str = include_str!("../../../i18n/ko/controls.ftl");
+const EN_SETTINGS: &str = include_str!("../../../i18n/en/settings.ftl");
+const KO_SETTINGS: &str = include_str!("../../../i18n/ko/settings.ftl");
+const EN_ABOUT: &str = include_str!("../../../i18n/en/about.ftl");
+const KO_ABOUT: &str = include_str!("../../../i18n/ko/about.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 5] = [EN_STATE, EN_START, EN_WINDOW, EN_TRAY, EN_CONTROLS];
-const KO_FILES: [&str; 5] = [KO_STATE, KO_START, KO_WINDOW, KO_TRAY, KO_CONTROLS];
+const EN_FILES: [&str; 7] = [
+    EN_STATE,
+    EN_START,
+    EN_WINDOW,
+    EN_TRAY,
+    EN_CONTROLS,
+    EN_SETTINGS,
+    EN_ABOUT,
+];
+const KO_FILES: [&str; 7] = [
+    KO_STATE,
+    KO_START,
+    KO_WINDOW,
+    KO_TRAY,
+    KO_CONTROLS,
+    KO_SETTINGS,
+    KO_ABOUT,
+];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
 /// same list. `tray-quit-refused` takes `$app`; the others take no
@@ -328,13 +348,15 @@ mod tests {
     use super::*;
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
+    use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
+    use crate::window::settings_view::SETTINGS_IDS;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 10] = [
+    const FILES: [(&str, &str, &[&str]); 14] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
@@ -345,6 +367,10 @@ mod tests {
         ("ko/tray", KO_TRAY, TRAY_IDS),
         ("en/controls", EN_CONTROLS, CONTROLS_IDS),
         ("ko/controls", KO_CONTROLS, CONTROLS_IDS),
+        ("en/settings", EN_SETTINGS, SETTINGS_IDS),
+        ("ko/settings", KO_SETTINGS, SETTINGS_IDS),
+        ("en/about", EN_ABOUT, ABOUT_IDS),
+        ("ko/about", KO_ABOUT, ABOUT_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -463,12 +489,20 @@ mod tests {
     }
 
     #[test]
+    fn every_settings_and_about_id_exists_in_en_and_ko() {
+        assert_every_id_exists(SETTINGS_IDS);
+        assert_every_id_exists(ABOUT_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
         assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
         assert_eq!(ids_in(EN_TRAY), ids_in(KO_TRAY));
         assert_eq!(ids_in(EN_CONTROLS), ids_in(KO_CONTROLS));
+        assert_eq!(ids_in(EN_SETTINGS), ids_in(KO_SETTINGS));
+        assert_eq!(ids_in(EN_ABOUT), ids_in(KO_ABOUT));
     }
 
     #[test]
@@ -586,7 +620,8 @@ mod tests {
                 .map(|&system| Strings::for_system(locale, system))
                 .collect();
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
-            for id in ids.chain(TRAY_IDS).chain(CONTROLS_IDS) {
+            let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
+            for id in ids.chain(SETTINGS_IDS).chain(ABOUT_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }

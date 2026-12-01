@@ -33,11 +33,23 @@
 //!   A failed write is not retried on a timer: it waits for the next
 //!   choice, hide or exit, and one warning (the error's kind, never the
 //!   path) is logged per run of failures.
+//! - Settings and About replace the main view in the same window
+//!   ([`Screen`]); only [`App::set_screen`] changes the screen. While one
+//!   of them is shown, the window asks the keeper for no loop, as a
+//!   hidden window does: its first drawn pass ends the demand
+//!   ([`Preview::idle`]), and no pass of theirs runs [`Preview::pass`]. A
+//!   reader still keeps its loop; the tray, the refused Quit's dialog and
+//!   a bare-face warning follow the keeper's facts as on the main screen.
+//! - Escape goes back one screen only when nothing else takes it: no
+//!   dialog is open and no widget had the focus at the end of the last
+//!   drawn pass (egui drops the focus on Escape before any app code runs,
+//!   so the focus has to be read one pass earlier). Nothing navigates
+//!   under the refused Quit's dialog.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-use egui::{Id, Margin, Modal, Ui, ViewportCommand};
+use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{Keeper, LoopSource};
@@ -46,11 +58,13 @@ use crate::settings::{self, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
-use crate::view_model::{Facts, Readers};
-use crate::window::chrome::{self, BarOutput};
+use crate::view_model::{Facts, Liveness, Readers, window_view};
+use crate::window::about_view::{self, about_view};
+use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
+use crate::window::settings_view::{self, settings_view};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -184,6 +198,36 @@ struct Refusal {
     focus_pending: bool,
 }
 
+/// What the window shows under its top bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Screen {
+    /// The preview and the controls.
+    #[default]
+    Main,
+    /// Settings, reached from the main screen's Settings button.
+    Settings,
+    /// About, reached from Settings.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the Settings list's row that opens it comes with the list"
+        )
+    )]
+    About,
+}
+
+impl Screen {
+    /// The screen back goes to; `None` on the main screen.
+    fn back(self) -> Option<Screen> {
+        match self {
+            Screen::Main => None,
+            Screen::Settings => Some(Screen::Main),
+            Screen::About => Some(Screen::Settings),
+        }
+    }
+}
+
 /// The user's settings and their way to the settings file.
 struct Saved {
     user: UserSettings,
@@ -284,6 +328,15 @@ struct App {
     /// tells the tray, so a pass without `ui` never leaves it behind.
     ui_ran: bool,
     refusal: Option<Refusal>,
+    /// What the window shows; changed only by [`App::set_screen`]. Hiding
+    /// keeps it.
+    screen: Screen,
+    /// The screen left [`Screen::Main`] and the window's demand has not
+    /// been ended since: the next drawn pass of a sub-screen ends it.
+    left_main: bool,
+    /// The widget that had the keyboard focus at the end of the last drawn
+    /// pass; Escape goes back only when it is `None`.
+    focused_at_end: Option<Id>,
 }
 
 impl App {
@@ -306,7 +359,27 @@ impl App {
             quitting: false,
             ui_ran: false,
             refusal: None,
+            screen: Screen::Main,
+            left_main: false,
+            focused_at_end: None,
         }
+    }
+
+    /// Shows `next`. Nothing keeps the keyboard focus across the change (no
+    /// source says where it should land after a navigation inside one
+    /// window, so the first Tab enters from the top), and leaving the main
+    /// screen marks the window's demand to be ended on the next drawn pass.
+    fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
+        if self.screen == Screen::Main && next != Screen::Main {
+            self.left_main = true;
+        }
+        self.screen = next;
+        ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        self.focused_at_end = None;
     }
 
     /// One full pass at `now`: the preview's pass, the window painted from
@@ -321,13 +394,16 @@ impl App {
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        // Nothing is chosen under the refused Quit's dialog. egui blocks a
-        // modal's underlay only from the pass after the one that opened it
-        // (the top modal layer is set at the end of a pass), and the tray's
-        // Quit opens it in this pass's `logic`, so the app's own state
-        // decides.
+        // Nothing is chosen, and nothing navigates, under the refused
+        // Quit's dialog. egui blocks a modal's underlay only from the pass
+        // after the one that opened it (the top modal layer is set at the
+        // end of a pass), and the tray's Quit opens it in this pass's
+        // `logic`, so the app's own state decides.
         if let Some(next) = chosen.filter(|_| self.refusal.is_none()) {
             self.choose(next, now.0);
+        }
+        if bar.settings_clicked && self.refusal.is_none() {
+            self.set_screen(ui.ctx(), Screen::Settings);
         }
         shown
     }
@@ -379,11 +455,66 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
-            let shown = self.draw(ui, now);
-            self.after_facts(&shown.facts, self.wanted(reported));
-            self.refusal_dialog(ui.ctx());
-            ui.ctx().request_repaint_after(REPAINT);
+            // Read before anything is painted, against the focus of the
+            // last pass: this pass's Escape has already dropped it.
+            if first_escape(ui) && self.refusal.is_none() && self.focused_at_end.is_none() {
+                self.go_back(ui.ctx());
+            }
+            match self.screen {
+                Screen::Main => self.draw_main(ui, now, reported),
+                Screen::Settings | Screen::About => self.draw_sub(ui, now.0),
+            }
             self.ui_ran = true;
+            self.focused_at_end = ui.ctx().memory(|memory| memory.focused());
+        }
+    }
+
+    /// Goes back one screen; nothing on the main screen.
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if let Some(back) = self.screen.back() {
+            self.set_screen(ctx, back);
+        }
+    }
+
+    /// A drawn pass of the main screen: the preview's pass, the tray told
+    /// what it drew, the refused Quit's dialog, and a pass asked for at the
+    /// camera's pace.
+    fn draw_main(&mut self, ui: &mut Ui, now: (Instant, SystemTime), reported: Option<bool>) {
+        // Taken before `draw`, whose Settings button may change the screen:
+        // this pass did run the preview's pass, so its tray says so.
+        let wanted = self.wanted(reported);
+        let shown = self.draw(ui, now);
+        self.after_facts(&shown.facts, wanted);
+        self.refusal_dialog(ui.ctx());
+        ui.ctx().request_repaint_after(REPAINT);
+    }
+
+    /// A drawn pass of Settings or About at `now`, which towards the keeper
+    /// is a hidden window's: the first such pass after the main screen
+    /// ends the window's demand, and every pass paints from the facts with
+    /// no picture. The tray is told those facts with the window asking for
+    /// no loop. A pass is asked for at the camera's pace while an
+    /// application reads Garim Camera or a loop is live: a frame, a bare
+    /// one included, can be sent only while a loop is live, and a reader
+    /// may hold the last one, so the warning must not wait. With no loop
+    /// and no reader, `on_logic`'s poll is enough.
+    fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
+        if std::mem::take(&mut self.left_main) {
+            self.preview.idle(&self.keeper, Some(false));
+        }
+        let facts = self.preview.unseen_facts(&self.keeper, now);
+        let bar = paint_sub(ui, self.system, &self.strings, self.screen, &facts);
+        if bar.close_clicked {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+        // As in `draw`: the app's own state decides under the dialog.
+        if bar.back_clicked && self.refusal.is_none() {
+            self.go_back(ui.ctx());
+        }
+        self.after_facts(&facts, false);
+        self.refusal_dialog(ui.ctx());
+        if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
+            ui.ctx().request_repaint_after(REPAINT);
         }
     }
 
@@ -393,10 +524,11 @@ impl App {
         if self.hidden { Some(false) } else { reported }
     }
 
-    /// Whether the window asks for a loop: exactly when it is shown, which
-    /// is when its passes renew the keeper's lease.
+    /// Whether the window asks for a loop: exactly when it shows the main
+    /// screen and is shown, which is when its passes renew the keeper's
+    /// lease. Settings and About ask for none.
     fn wanted(&self, reported: Option<bool>) -> bool {
-        self.visible(reported) != Some(false)
+        self.screen == Screen::Main && self.visible(reported) != Some(false)
     }
 
     fn presence(&self) -> TrayPresence {
@@ -553,7 +685,7 @@ fn paint(
     (user, pictures): (&UserSettings, &mut EmojiPictures),
 ) -> (BarOutput, MainOutput, Option<UserSettings>) {
     chrome::frame(ui, system);
-    let bar = chrome::top_bar(ui, system, strings);
+    let bar = chrome::top_bar(ui, system, strings, Bar::Main);
     chrome::resize_zones(ui, system);
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
@@ -566,6 +698,69 @@ fn paint(
         })
         .inner;
     (bar, main, chosen)
+}
+
+/// Whether this pass's input holds a first press of Escape. The system's
+/// repeats of a held key do not count (`Event::Key::repeat`), so a held
+/// Escape goes back one screen, and an Escape that closed the refused
+/// Quit's dialog does not go on to leave the screen under it. egui's
+/// `key_pressed` counts repeats, so the events are read instead.
+fn first_escape(ui: &Ui) -> bool {
+    ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                }
+            )
+        })
+    })
+}
+
+/// Paints Settings or About for one pass from `facts` alone: the frame,
+/// the sub-screen's top bar with `screen`'s title, the resize zones, and
+/// the body on the layer's background, with the bare-face warning when
+/// the facts' row is one of the three that say a bare face is sent or
+/// shown (the sentence the main view's strip has for that row). Returns
+/// what the user did in the bar. Paints nothing below the bar for
+/// [`Screen::Main`], which is never passed.
+fn paint_sub(
+    ui: &mut Ui,
+    system: System,
+    strings: &Strings,
+    screen: Screen,
+    facts: &Facts,
+) -> BarOutput {
+    chrome::frame(ui, system);
+    let title_id = match screen {
+        Screen::Settings => settings_view::TITLE_ID,
+        Screen::About | Screen::Main => about_view::TITLE_ID,
+    };
+    let title = strings.label(title_id);
+    let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
+    chrome::resize_zones(ui, system);
+    let view = window_view(facts);
+    let warning = view
+        .bare_output_warning()
+        .map(|message| strings.text(message));
+    let palette = tokens::palette(ui.ctx().theme());
+    let block = tokens::space::X4 as i8;
+    egui::Frame::NONE
+        .fill(palette.bg_layer_default.color32())
+        .inner_margin(Margin::symmetric(0, block))
+        .show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            match screen {
+                Screen::Settings => settings_view(ui, warning.as_deref()),
+                Screen::About => about_view(ui, warning.as_deref()),
+                Screen::Main => {}
+            }
+        });
+    bar
 }
 
 impl eframe::App for App {

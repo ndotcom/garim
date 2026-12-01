@@ -12,7 +12,7 @@ use crate::keeper::{LoopSignals, Started};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::view_model::tray::Glyph;
-use crate::view_model::{AppName, Liveness, STRIP_CLOSE_ID, window_view};
+use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID, window_view};
 use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::Role;
@@ -107,6 +107,8 @@ struct ReadingSource {
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
     clock: Arc<AtomicU64>,
+    /// The signals keep the loop while the count is unknown too.
+    keep_unknown: bool,
 }
 
 /// Closes the loop's camera when dropped.
@@ -120,7 +122,8 @@ impl Drop for Closes {
     }
 }
 
-struct CountSignals(Arc<Mutex<ReaderCount>>);
+/// The shared count, and whether an unknown count keeps the loop.
+struct CountSignals(Arc<Mutex<ReaderCount>>, bool);
 
 impl LoopSignals for CountSignals {
     fn readers(&self) -> ReaderCount {
@@ -132,7 +135,10 @@ impl LoopSignals for CountSignals {
     }
 
     fn keeps_loop(&self) -> bool {
-        matches!(self.readers(), ReaderCount::Known(count) if count > 0)
+        match self.readers() {
+            ReaderCount::Known(count) => count > 0,
+            ReaderCount::Unknown => self.1,
+        }
     }
 }
 
@@ -183,7 +189,7 @@ impl LoopSource for ReadingSource {
         *self.camera.lock().map_err(|_| FATAL)? = Some(camera);
         Ok(Started {
             pipeline,
-            signals: Arc::new(CountSignals(Arc::clone(&self.count))),
+            signals: Arc::new(CountSignals(Arc::clone(&self.count), self.keep_unknown)),
             camera: Box::new(Closes(Arc::clone(&self.camera))),
         })
     }
@@ -214,13 +220,30 @@ fn reading() -> Reading {
 /// A shown [`Reading`] app whose loops start with `settings`, once its
 /// loop runs and reports the reader.
 fn reading_with(settings: pipeline::Settings) -> Reading {
-    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    reading_counted(settings, ReaderCount::Known(1))
+}
+
+/// A shown [`Reading`] app whose loops start with `settings` and report
+/// `readers`, once its loop runs and reports them.
+fn reading_counted(settings: pipeline::Settings, readers: ReaderCount) -> Reading {
+    reading_source(settings, readers, false)
+}
+
+/// As [`reading_counted`], with signals that keep the loop while the
+/// count is unknown when `keep_unknown`.
+fn reading_source(
+    settings: pipeline::Settings,
+    readers: ReaderCount,
+    keep_unknown: bool,
+) -> Reading {
+    let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(ReadingSource {
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
         clock: Arc::clone(&clock),
+        keep_unknown,
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -230,7 +253,7 @@ fn reading_with(settings: pipeline::Settings) -> Reading {
     full(&ctx, &mut app, Some(true), false);
     let read = app
         .keeper
-        .wait_for_view(|view| view.readers == ReaderCount::Known(1), 100);
+        .wait_for_view(|view| view.readers == readers, 100);
     assert!(read.is_some(), "the loop never reported its reader");
     Reading {
         app,
@@ -1538,4 +1561,537 @@ fn the_controls_are_present_and_respond_in_every_state_row() {
         click(&ctx, mosaic.center(), &mut draw);
         assert_eq!(chosen, Some(styled(CoverStyle::Mosaic)), "{row:?}");
     }
+}
+
+// Settings and About.
+
+/// One drawn pass of `app` with no input; its tree.
+fn pass_of(ctx: &egui::Context, app: &mut App) -> Tree {
+    frame(ctx, Vec::new(), |ui| app.both(ui))
+}
+
+/// One drawn pass of `app` in which Escape is pressed.
+fn escape(ctx: &egui::Context, app: &mut App) {
+    frame(ctx, key(Key::Escape), |ui| app.both(ui));
+}
+
+/// The centre of the node named by the message `id` in a pass of `app`.
+fn centre_of(ctx: &egui::Context, app: &mut App, id: &str) -> Pos2 {
+    let name = app.strings.label(id);
+    let tree = pass_of(ctx, app);
+    let node = tree.named(&name).unwrap_or_else(|| panic!("no {id}"));
+    bounds(node).center()
+}
+
+/// Clicks the bar button named by the message `id`.
+fn press(ctx: &egui::Context, app: &mut App, id: &str) {
+    let at = centre_of(ctx, app, id);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+#[test]
+fn the_settings_button_opens_settings_and_back_returns() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        press(&ctx, &mut app, "window-settings");
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+        let tree = pass_of(&ctx, &mut app);
+        let title = app.strings.label("settings-title");
+        assert!(tree.texts().contains(&title), "{system:?}: no title");
+        assert!(tree.of_role(Role::Image).is_none(), "{system:?}: a preview");
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+        assert!(pass_of(&ctx, &mut app).of_role(Role::Image).is_some());
+    }
+}
+
+#[test]
+fn back_on_about_returns_to_settings() {
+    let ctx = themed();
+    let mut app = app(System::Linux);
+    app.set_screen(&ctx, Screen::About);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(tree.texts().contains(&app.strings.label("about-title")));
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn escape_goes_back_from_settings_and_from_about() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        app.set_screen(&ctx, Screen::About);
+        pass_of(&ctx, &mut app);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{system:?}");
+    }
+}
+
+#[test]
+fn escape_on_main_does_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    pass_of(&ctx, &mut app);
+    for _ in 0..2 {
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main);
+        assert!(!app.left_main);
+    }
+}
+
+#[test]
+fn escape_that_closes_the_refusal_dialog_does_not_leave_settings() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some());
+    escape(&run.ctx, &mut run.app);
+    assert!(run.app.refusal.is_none(), "Escape did not close it");
+    assert_eq!(run.app.screen, Screen::Settings);
+    // The dialog opened by the tray in the very pass of the Escape, with
+    // nothing focused yet: the Escape is the dialog's.
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    escape(&run.ctx, &mut run.app);
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+#[test]
+fn escape_with_a_focused_button_only_drops_the_focus() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+    let focused = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focused, Some(app.strings.label("window-back").as_str()));
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn escape_right_after_keyboard_navigation_goes_back() {
+    for between in [0, 1] {
+        let ctx = themed();
+        let mut app = app(System::Windows);
+        let name = app.strings.label("window-settings");
+        let mut reached = false;
+        for _ in 0..6 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            if tree.focus.as_ref().and_then(|node| node.label()) == Some(name.as_str()) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab never reached the Settings button");
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::Settings);
+        for _ in 0..between {
+            pass_of(&ctx, &mut app);
+        }
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Main, "{between} passes between");
+    }
+}
+
+#[test]
+fn settings_ends_the_windows_demand() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    let running = run.app.keeper.view();
+    assert_eq!(running.phase, crate::keeper::Phase::Running);
+    // A Main pass right before renews the lease, so it cannot have lapsed
+    // by the time the wait below ends (8 looks of at most 100 ms each).
+    pass_of(&run.ctx, &mut run.app);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    // Well within the keeper's lease: only the window's own end of demand
+    // stops the loop this soon. `the_first_settings_pass_ends_the_demand_once`
+    // shows the end of demand itself, without the lease.
+    let idle = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Idle;
+    assert!(
+        run.app.keeper.wait_for_view(idle, 8).is_some(),
+        "still running"
+    );
+    for _ in 0..3 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(
+        run.camera.lock().expect("the slot").is_none(),
+        "camera open"
+    );
+    let view = run.app.keeper.view();
+    assert_eq!(view.generation, running.generation, "a new start");
+    assert!(idle(&view));
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_of(&run.ctx, &mut run.app);
+    let again = run.app.keeper.wait_for_view(
+        |view| view.phase == crate::keeper::Phase::Running && view.generation > running.generation,
+        100,
+    );
+    assert!(again.is_some(), "no new start back on Main");
+}
+
+#[test]
+fn a_reader_keeps_the_loop_while_settings_is_shown() {
+    let mut run = reading();
+    let running = run.app.keeper.view();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    for _ in 0..3 {
+        pass_of(&run.ctx, &mut run.app);
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let view = run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Running);
+    assert_eq!(view.generation, running.generation);
+    assert!(run.camera.lock().expect("the slot").is_some());
+}
+
+#[test]
+fn unseen_facts_reach_the_tray_while_settings_is_shown() {
+    let (ctx, mut app, record) = stopped_and_shown();
+    app.set_screen(&ctx, Screen::Settings);
+    full(&ctx, &mut app, Some(true), false);
+    // What a window that asks for no loop shows.
+    let glyph = last(&record).map(|(glyph, _)| glyph);
+    assert_eq!(glyph, Some(Glyph::HollowMask));
+}
+
+#[test]
+fn the_refused_quit_dialog_shows_on_settings() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    let sent = run.quit(Some(true));
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let reason = run.app.strings.quit_refused(None);
+    assert!(tree.texts().contains(&reason), "no reason drawn");
+    let ok = run.app.strings.label("tray-quit-refused-ok");
+    assert_eq!(tree.named(&ok).map(|node| node.role()), Some(Role::Button));
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+/// Facts with no picture for each bare-face row that can occur without
+/// one: what a sub-screen's pass sees.
+fn bare_facts() -> [(Row, Facts); 3] {
+    let sent = Facts {
+        picture: None,
+        published: Some(AS_IS),
+        ..covered_facts()
+    };
+    let last_sent = Facts {
+        liveness: Liveness::Stopped,
+        ..sent.clone()
+    };
+    // The composed frame went as it is, and no count says nobody reads.
+    let shown_here = Facts {
+        picture: None,
+        composed: Some(AS_IS),
+        readers: Readers::Unknown,
+        ..covered_facts()
+    };
+    [
+        (Row::BareFaceSent, sent),
+        (Row::BareFaceLastSent, last_sent),
+        (Row::BareFaceShownHere, shown_here),
+    ]
+}
+
+/// One pass of a sub-screen painted from `facts` alone.
+fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
+    frame(&themed(), Vec::new(), |ui| {
+        paint_sub(ui, System::Macos, strings, screen, facts);
+    })
+}
+
+/// Delivers frames 300 ms apart from `from` until the published policy
+/// meets `until`; the time to deliver the next one at.
+fn deliver_until(run: &Reading, from: u64, until: impl Fn(Option<PolicyOutput>) -> bool) -> u64 {
+    for step in 0..40 {
+        let millis = from + step * 300;
+        run.deliver(millis);
+        let seen = run
+            .app
+            .keeper
+            .wait_for_view(|view| until(view.published), 5);
+        if seen.is_some() {
+            return millis + 300;
+        }
+    }
+    panic!("the loop never published what was awaited");
+}
+
+#[test]
+fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let close = strings.label(STRIP_CLOSE_ID);
+    for screen in [Screen::Settings, Screen::About] {
+        for (row, facts) in bare_facts() {
+            assert_eq!(crate::view_model::window_row(&facts), row);
+            let view = window_view(&facts);
+            let warning = strings.text(view.bare_output_warning().expect("a warning"));
+            let tree = sub_tree(&strings, screen, &facts);
+            assert!(tree.texts().contains(&warning), "{screen:?} {row:?}");
+            assert!(tree.named(&close).is_none(), "{screen:?} {row:?}");
+        }
+    }
+    // It appears and leaves while the screen is open.
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    for screen in [Screen::Settings, Screen::About] {
+        let mut run = reading_with(as_is);
+        run.app.set_screen(&run.ctx, screen);
+        let warning = run.app.strings.label("state-strip-face-lost-as-is");
+        let next = deliver_until(&run, 0, |published| published == Some(AS_IS));
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(tree.texts().contains(&warning), "{screen:?}: no warning");
+        assert!(tree.named(&close).is_none(), "{screen:?}: closable");
+        run.app.keeper.set_settings(settings());
+        deliver_until(&run, next, |published| published != Some(AS_IS));
+        let tree = pass_of(&run.ctx, &mut run.app);
+        assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
+        assert_eq!(run.app.screen, screen);
+    }
+}
+
+#[test]
+fn no_warning_strip_on_settings_for_a_covered_state() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let tree = sub_tree(&strings, Screen::Settings, &covered_facts());
+    let mut texts = tree.texts();
+    texts.sort();
+    let mut expected = vec![
+        strings.label("window-back"),
+        strings.label("settings-title"),
+    ];
+    expected.sort();
+    assert_eq!(texts, expected);
+}
+
+#[test]
+fn a_sub_screen_repaints_fast_only_while_an_application_reads() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    let seen = repaints(&run.ctx);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(asked(&seen, REPAINT), "no fast repaint with a reader");
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    let seen = repaints(&ctx);
+    pass_of(&ctx, &mut app);
+    assert!(!asked(&seen, REPAINT), "a fast repaint with no reader");
+    assert!(asked(&seen, TRAY_POLL), "no repaint asked for");
+}
+
+#[test]
+fn back_to_main_shows_no_picture_taken_before_settings() {
+    let mut run = reading();
+    // A Main pass of the running loop adopts its reader and asks for
+    // pictures.
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.preview.reader_generation().is_some());
+    let composed = |run: &Reading| {
+        let view = run.app.keeper.view();
+        view.status.map_or(0, |status| status.composed_frames)
+    };
+    let deliver = |run: &Reading, millis| {
+        let before = composed(run);
+        run.deliver(millis);
+        let done = |view: &crate::keeper::LoopView| {
+            view.status
+                .is_some_and(|status| status.composed_frames > before)
+        };
+        assert!(run.app.keeper.wait_for_view(done, 50).is_some());
+    };
+    // Copied for the window, not yet taken.
+    deliver(&run, 300);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(run.app.preview.picture_policy(), None);
+    deliver(&run, 600);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_of(&run.ctx, &mut run.app);
+    assert_eq!(run.app.preview.picture_policy(), None, "an old picture");
+    deliver(&run, 900);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(run.app.preview.picture_policy().is_some(), "no new picture");
+}
+
+/// Clicks the button named by the message `id` while the tray's Quit is
+/// refused in the pass of the release.
+fn click_as_quit_is_refused(run: &mut Reading, id: &str) {
+    let at = centre_of(&run.ctx, &mut run.app, id);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+}
+
+#[test]
+fn nothing_navigates_under_the_refusal_dialog() {
+    let mut run = reading();
+    click_as_quit_is_refused(&mut run, "window-settings");
+    assert_eq!(run.app.screen, Screen::Main);
+    run.app.refusal = None;
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    click_as_quit_is_refused(&mut run, "window-back");
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+/// One press of `key` with no release: `repeat` false for the first press
+/// of a key held down, true for the system's repeats after it. egui keeps
+/// the flag only while the key is down (`InputState::begin_pass` sets it
+/// from its own keys held), which is why there is no release between.
+fn pressed(key: Key, repeat: bool) -> Vec<Event> {
+    vec![Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers: egui::Modifiers::NONE,
+    }]
+}
+
+/// Escape held down over three passes: its first press, then two repeats.
+fn hold_escape(ctx: &egui::Context, app: &mut App, after_first: impl Fn(&App)) {
+    frame(ctx, pressed(Key::Escape, false), |ui| app.both(ui));
+    after_first(app);
+    for _ in 0..2 {
+        frame(ctx, pressed(Key::Escape, true), |ui| app.both(ui));
+    }
+}
+
+#[test]
+fn held_escape_goes_back_one_screen() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    app.set_screen(&ctx, Screen::About);
+    pass_of(&ctx, &mut app);
+    hold_escape(&ctx, &mut app, |app| {
+        assert_eq!(app.screen, Screen::Settings);
+    });
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn held_escape_that_closed_the_refusal_dialog_does_not_leave_settings() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    run.quit(Some(true));
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some());
+    hold_escape(&run.ctx, &mut run.app, |app| {
+        assert!(app.refusal.is_none(), "Escape did not close it");
+        assert_eq!(app.screen, Screen::Settings);
+    });
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+/// A loop that runs while the reader count is unknown can send a bare
+/// face, so its warning must not wait for the tray's poll.
+#[test]
+fn a_sub_screen_repaints_fast_while_a_loop_is_live() {
+    let mut run = reading_source(settings(), ReaderCount::Unknown, true);
+    let running = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Running;
+    assert!(run.app.keeper.wait_for_view(running, 100).is_some());
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    // A fresh frame, so the loop's status clock counts it live.
+    let before = run
+        .app
+        .keeper
+        .view()
+        .status
+        .map_or(0, |s| s.composed_frames);
+    run.deliver(300);
+    let composed =
+        |view: &crate::keeper::LoopView| view.status.is_some_and(|s| s.composed_frames > before);
+    assert!(run.app.keeper.wait_for_view(composed, 50).is_some());
+    let facts = run
+        .app
+        .preview
+        .unseen_facts(&run.app.keeper, Instant::now());
+    assert_eq!(
+        (facts.readers, facts.liveness),
+        (Readers::Unknown, Liveness::Live)
+    );
+    let seen = repaints(&run.ctx);
+    pass_of(&run.ctx, &mut run.app);
+    assert!(
+        asked(&seen, REPAINT),
+        "no fast repaint while a loop is live"
+    );
+}
+
+/// The keeper re-arms a failed start only after the window's demand ended
+/// (`keeper::may_start`). After each Settings pass something else counts
+/// the window as shown (`Keeper::shown`, as a Main pass would): a start is
+/// tried again exactly when that pass told the keeper `not_shown`.
+#[test]
+fn the_first_settings_pass_ends_the_demand_once() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Macos);
+    pass_of(&ctx, &mut app);
+    assert_eq!(settle(&app, &starts, 1), 1);
+    app.set_screen(&ctx, Screen::Settings);
+    for pass in 0..3 {
+        pass_of(&ctx, &mut app);
+        app.keeper.shown(Instant::now());
+        assert_eq!(settle(&app, &starts, 2), 2, "after Settings pass {pass}");
+    }
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_logic_only_pass_on_settings_tells_the_tray_the_window_wants_no_loop() {
+    let (ctx, mut app, record) = stopped_and_shown();
+    app.set_screen(&ctx, Screen::Settings);
+    // The first leaves the tray to the drawn pass before it.
+    for _ in 0..2 {
+        logic(&ctx, &mut app, Some(true), false);
+    }
+    let glyph = last(&record).map(|(glyph, _)| glyph);
+    assert_eq!(glyph, Some(Glyph::HollowMask));
+}
+
+#[test]
+fn hidden_on_settings_then_shown_starts_no_loop() {
+    let mut run = reading_counted(settings(), ReaderCount::Known(0));
+    let running = run.app.keeper.view();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    let idle = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Idle;
+    assert!(run.app.keeper.wait_for_view(idle, 100).is_some());
+    run.app.show_window(&run.ctx);
+    for _ in 0..3 {
+        full(&run.ctx, &mut run.app, Some(true), false);
+    }
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let view = run.app.keeper.view();
+    assert!(idle(&view), "{:?}", view.phase);
+    assert_eq!(view.generation, running.generation, "a new start");
 }
