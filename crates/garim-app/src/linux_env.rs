@@ -43,7 +43,15 @@ pub struct Found<'a> {
 /// reason only, never the number.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Display {
-    /// A local display whose socket exists; passed on as [`Display::value`].
+    /// A local display whose socket exists.
+    ///
+    /// This is a decision, not the text to pass on: the task that applies
+    /// it chooses that text. ADR-0010 names `unix:N`, but libxcb 1.16 and
+    /// later read a value starting `unix:` as a socket path (libxcb commit
+    /// 09525553, "DISPLAY starting with / or unix: is always a socket
+    /// path"; xcb issue 73, open), so `unix:0` fails there. `unix:N` is
+    /// still accepted as an input, as ADR-0010 lists it and older libxcb
+    /// understood it.
     Local {
         /// The display number `N`.
         number: u32,
@@ -52,25 +60,6 @@ pub enum Display {
     },
     /// `DISPLAY` is withheld from the toolkit.
     Withheld(DisplayReason),
-}
-
-impl Display {
-    /// The value to pass on as `DISPLAY`: `unix:N` or `unix:N.S` for a
-    /// local display (some X libraries try TCP on localhost when given
-    /// `:N` and no socket, ADR-0010), `None` when withheld.
-    pub fn value(&self) -> Option<String> {
-        match self {
-            Self::Local {
-                number,
-                screen: None,
-            } => Some(format!("unix:{number}")),
-            Self::Local {
-                number,
-                screen: Some(screen),
-            } => Some(format!("unix:{number}.{screen}")),
-            Self::Withheld(_) => None,
-        }
-    }
 }
 
 impl fmt::Debug for Display {
@@ -180,7 +169,7 @@ pub fn decide(found: &Found<'_>) -> Start {
 /// Local only as `:N` or `unix:N`, each with an optional `.S`, and only
 /// when the socket exists (ADR-0010; the same parse as Flatpak's
 /// `flatpak-run-x11.c`). `u32`'s parser accepts a leading `+`, so `:+0` is
-/// display 0 and is passed on as `unix:0`: the same display, harmless.
+/// decided as display 0: the same display, harmless.
 fn display_for(value: Option<&OsStr>, socket_exists: &dyn Fn(u32) -> bool) -> Display {
     let Some(value) = value else {
         return Display::Withheld(DisplayReason::Unset);
@@ -222,16 +211,19 @@ fn bus_for(value: Option<&OsStr>) -> Bus {
 /// GDBus try each entry in turn. The prefix includes the colon so that
 /// `unixexec:`, which starts a program, is refused. Empty entries are
 /// skipped, as the libraries skip a trailing `;`, but a value with no
-/// entry is refused rather than read as unset: neither library falls back
-/// to a default for a set but empty address. libdbus's `dbus_parse_address`
-/// (dbus 484f24ba, `dbus/dbus-address.c` L386-389):
-/// `if (len == 0) { dbus_set_error (error, DBUS_ERROR_BAD_ADDRESS, "Empty
-/// address '%s'", address);`. GLib (8db43bd8, `gio/gdbusaddress.c`) looks
-/// for the platform default only when the variable is unset, `ret =
-/// g_strdup (g_getenv ("DBUS_SESSION_BUS_ADDRESS")); if (ret == NULL)`
-/// (L1350-1352), and then refuses it: `addr_array = g_strsplit (address,
-/// ";", 0); if (addr_array[0] == NULL)` ... `"The given address is empty"`
-/// (L980-985).
+/// entry is refused (`Empty`) and, for the session bus, not replaced.
+///
+/// The libraries disagree on a set but empty value. libdbus reads it as
+/// unset and looks the address up itself (`$XDG_RUNTIME_DIR/bus`, then
+/// autolaunch): `get_from_env` has `if (s == NULL || *s == '\0') return
+/// TRUE; /* successfully didn't use the env var */` (dbus 484f24ba,
+/// `dbus/dbus-bus.c` L131-133; the session lookup follows at L150-166).
+/// GLib reads only an absent variable as unset, `ret = g_strdup (g_getenv
+/// ("DBUS_SESSION_BUS_ADDRESS")); if (ret == NULL)` (8db43bd8,
+/// `gio/gdbusaddress.c` L1350-1352), and fails an empty one with "The
+/// given address is empty" (L980-985); zbus 5.19 fails it too ("Invalid
+/// address"). Garim refuses it, so whoever applies the decision must never
+/// pass an empty value on: libdbus would start its own lookup.
 ///
 /// A leading empty entry (`;unix:path=/x`) is accepted here, yet libdbus
 /// fails the whole list on it ("Address does not contain a colon",
@@ -739,7 +731,6 @@ mod tests {
                 screen: Some(0)
             }
         );
-        assert_eq!(display.value().as_deref(), Some("unix:0.0"));
     }
 
     #[test]
@@ -750,28 +741,43 @@ mod tests {
             x11_socket_exists: &only_seven,
             ..nothing()
         };
-        assert_eq!(display_of(&found).value().as_deref(), Some("unix:7.1"));
+        assert_eq!(
+            display_of(&found),
+            Display::Local {
+                number: 7,
+                screen: Some(1)
+            }
+        );
     }
 
     #[test]
-    fn unix_colon_n_is_local_and_passed_on_in_the_unix_form() {
+    fn unix_colon_n_is_accepted_as_local() {
         let found = Found {
             display: os("unix:1"),
             ..nothing()
         };
-        assert_eq!(display_of(&found).value().as_deref(), Some("unix:1"));
+        assert_eq!(
+            display_of(&found),
+            Display::Local {
+                number: 1,
+                screen: None
+            }
+        );
     }
 
     #[test]
-    fn a_local_display_is_rewritten_to_unix_n() {
-        for (given, passed) in [(":0", "unix:0"), (":00", "unix:0"), (":+0", "unix:0")] {
+    fn every_local_form_of_display_zero_decides_display_zero() {
+        for given in [":0", ":00", ":+0", "unix:0"] {
             let found = Found {
                 display: os(given),
                 ..nothing()
             };
             assert_eq!(
-                display_of(&found).value().as_deref(),
-                Some(passed),
+                display_of(&found),
+                Display::Local {
+                    number: 0,
+                    screen: None
+                },
                 "{given}"
             );
         }
@@ -925,6 +931,7 @@ mod tests {
             wayland in any::<bool>(),
             answer in prop::option::of(bus_text()),
         ) {
+            let given = display.clone().unwrap_or_default();
             let found = Found {
                 display: display.as_deref().map(OsStr::new),
                 wayland_display: wayland.then(|| OsStr::new("wayland-0")),
@@ -937,8 +944,8 @@ mod tests {
                 runtime_bus_exists,
             };
             if let Start::Go { display, session_bus, system_bus, starter_bus } = decide(&found) {
-                if let Some(value) = display.value() {
-                    prop_assert!(value.starts_with("unix:"));
+                if let Display::Local { .. } = display {
+                    prop_assert!(given.starts_with(':') || given.starts_with("unix:"));
                 }
                 for bus in [&session_bus, &system_bus, &starter_bus] {
                     if let Bus::Use(address) = bus {
@@ -968,16 +975,6 @@ mod tests {
                 prop_assert_eq!(address, format!("unix:path={dir}/bus"));
                 prop_assert!(dir.starts_with('/'));
                 prop_assert!(dir.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/.*".contains(&b)));
-            }
-        }
-
-        #[test]
-        fn a_local_display_round_trips_through_the_unix_form(display in display_text()) {
-            let found = Found { display: Some(OsStr::new(&display)), ..on_wayland() };
-            let first = display_of(&found);
-            if let Some(value) = first.value() {
-                let again = Found { display: Some(OsStr::new(&value)), ..on_wayland() };
-                prop_assert_eq!(display_of(&again), first);
             }
         }
     }
