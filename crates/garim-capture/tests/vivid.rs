@@ -19,6 +19,10 @@
 //! `v4l2-ctl -d <node> -c disconnect=1` by hand while a camera is open to
 //! see `NotFound`.
 
+// The Linux backend's own test (`engineering.md`: `cfg(target_os)` belongs
+// to `garim-capture`'s backends); elsewhere the system camera is another
+// type, or none.
+#![cfg(target_os = "linux")]
 #![expect(
     clippy::unwrap_used,
     reason = "a manual test on a test machine; a failed step fails the test"
