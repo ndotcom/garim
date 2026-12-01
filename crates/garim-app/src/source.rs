@@ -20,6 +20,9 @@
 //! - every start asks the camera system for access after the detector
 //!   check and before any device is listed; only `Granted` goes on, so a
 //!   pending or refused answer lists no device and opens no camera;
+//! - the answer to a question a start left pending wakes the keeper with
+//!   one `retry(Permission)` ([`LoopSource::attach`]), so allowing access
+//!   starts the camera with no other event;
 //! - on every `Err` of `start` the camera, if it was opened, is closed
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
@@ -43,7 +46,7 @@ use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, 
 
 use crate::artwork::{self, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
-use crate::keeper::{LoopSignals, LoopSource, Started};
+use crate::keeper::{LoopSignals, LoopSource, RetryCause, RetryHandle, Started};
 use crate::pipeline::{self, DetectorSource, Limits, Pipeline, Preview, yunet_factory};
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -366,6 +369,14 @@ where
             camera: Box::new(camera),
             reopen: None,
         })
+    }
+
+    /// Raises one retry, `Permission`, once per answer to an access
+    /// question a start left pending, `true` or `false` alike
+    /// ([`Source::on_access_answered`]); never for a state a start read
+    /// itself. A second `attach` replaces the hook.
+    fn attach(&mut self, retry: RetryHandle) {
+        self.on_access_answered(Arc::new(move || retry.retry(RetryCause::Permission)));
     }
 }
 

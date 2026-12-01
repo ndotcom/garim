@@ -24,9 +24,11 @@ mod support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use garim_app::keeper::Started;
+use garim_app::keeper::{Keeper, Phase, Started};
 use garim_app::pipeline::InferenceState;
+use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
 use garim_capture::{Access, CaptureRequest, Device, DeviceId};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
@@ -783,4 +785,66 @@ fn the_answered_hook_is_called_once_per_answer_and_not_for_a_refusal() {
     script.answer(true);
     script.answer(true);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// A keeper over `source`, under the default settings.
+fn keeper_over(source: AccessSource) -> Keeper {
+    Keeper::spawn(Box::new(source), UserSettings::default().pipeline()).unwrap()
+}
+
+/// One full turn of the keeper with the window shown.
+fn turn(keeper: &Keeper) {
+    keeper.shown(Instant::now());
+    assert!(keeper.wait_for_turn(GUARD), "the keeper took no turn");
+}
+
+/// Turns until the first start asked for access.
+fn first_start(keeper: &Keeper, script: &FakeAccess) {
+    for _ in 0..20 {
+        if script.requests() == 1 {
+            return;
+        }
+        turn(keeper);
+    }
+    panic!("the keeper never started");
+}
+
+#[test]
+fn an_answered_access_question_starts_again() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    keeper.shown(Instant::now());
+    script.answer(true);
+    turn(&keeper);
+    assert_eq!(script.requests(), 2);
+    assert_eq!(record.opens(), 1);
+    assert_eq!(keeper.view().phase, Phase::Running);
+}
+
+#[test]
+fn a_refused_answer_starts_once_more_and_stops() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    keeper.shown(Instant::now());
+    script.answer(false);
+    for _ in 0..3 {
+        turn(&keeper);
+    }
+    assert_eq!(script.requests(), 2);
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn a_start_that_needs_no_question_raises_no_retry() {
+    for access in [Access::Granted, Access::Refused] {
+        let (source, script, _) = source_with_access(access);
+        let keeper = keeper_over(source);
+        first_start(&keeper, &script);
+        for _ in 0..3 {
+            turn(&keeper);
+        }
+        assert_eq!(script.requests(), 1, "{access:?}");
+    }
 }
