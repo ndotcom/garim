@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use garim_app::install::YUNET_SHA256;
 use garim_app::pipeline::{DetectorSource, InferenceState, yunet_factory};
 use garim_core::{FaceLostSetting, FrameSize, Recovery, Stage, StageError};
 use garim_vision::{DetectionRule, YunetDetector};
@@ -37,6 +38,7 @@ fn with_library(runtime_library: PathBuf) -> DetectorSource {
     DetectorSource {
         runtime_library,
         model: crate_file("../../models/yunet/face_detection_yunet_2023mar.onnx"),
+        model_sha256: YUNET_SHA256,
         rule: DetectionRule::default(),
     }
 }

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use garim_app::install::YUNET_SHA256;
 use garim_app::pipeline::{DetectorSource, InferenceState, yunet_factory};
 use garim_core::{
     FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
@@ -55,7 +56,35 @@ fn source(model: PathBuf) -> DetectorSource {
     DetectorSource {
         runtime_library: library_path(),
         model,
+        model_sha256: YUNET_SHA256,
         rule: DetectionRule::default(),
+    }
+}
+
+/// A copy of the bundled model under a unique name in the system's temp
+/// directory, deleted on drop.
+struct ModelCopy(PathBuf);
+
+impl ModelCopy {
+    fn new(test: &str) -> ModelCopy {
+        let name = format!("garim-{}-{test}.onnx", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::copy(bundled_model(), &path).unwrap();
+        ModelCopy(path)
+    }
+
+    /// Flips one bit of the byte in the middle of the file.
+    fn change_one_byte(&self) {
+        let mut bytes = std::fs::read(&self.0).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        std::fs::write(&self.0, bytes).unwrap();
+    }
+}
+
+impl Drop for ModelCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -192,6 +221,80 @@ fn a_new_pipeline_loads_again_after_a_failed_one() {
         sent.policy,
         PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur)
     );
+}
+
+/// Model runs of the one-byte test's detector; a detector is never built
+/// there, so nothing ever adds to it.
+static CHANGED_MODEL_RUNS: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn a_model_with_one_byte_changed_ends_in_neutral() {
+    let copy = ModelCopy::new("one-byte-changed");
+    copy.change_one_byte();
+    let mut make = yunet_factory(source(copy.0.clone()));
+    let setup = at_accepted_size(FaceLostSetting::ShowAsIs);
+    let builds = Arc::new(AtomicU64::new(0));
+    let counted_builds = Arc::clone(&builds);
+    let mut harness = setup.start_with_detector(move || {
+        counted_builds.fetch_add(1, Ordering::SeqCst);
+        let mut detector = make()?;
+        detector.set_around_run(|before| {
+            if !before {
+                CHANGED_MODEL_RUNS.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Ok(detector)
+    });
+    assert!(is_neutral(&harness.next()), "start-up");
+    for n in 1..=3 {
+        let sent = harness.send(n, 600 * u64::from(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+    }
+    let status = harness.wait_status(|status| status.sent == 4);
+    assert_eq!(status.inference, InferenceState::Failed(DETECT_FATAL));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+    assert_eq!(CHANGED_MODEL_RUNS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_bundled_model_passes_the_hash() {
+    assert!(yunet_factory(source(bundled_model()))().is_ok());
+}
+
+#[test]
+fn a_wrong_expected_hash_ends_in_neutral() {
+    let setup = at_accepted_size(FaceLostSetting::ShowAsIs);
+    let wrong = DetectorSource {
+        model_sha256: [0; 32],
+        ..source(bundled_model())
+    };
+    assert_neutral_and_built_once(setup, wrong);
+}
+
+#[test]
+fn the_hash_is_checked_on_every_build() {
+    let copy = ModelCopy::new("every-build");
+    let mut make = yunet_factory(source(copy.0.clone()));
+    assert!(make().is_ok(), "the first build, of the bundled bytes");
+    copy.change_one_byte();
+    assert_eq!(make().err(), Some(DETECT_FATAL), "the second build");
+}
+
+/// The runtime and the model through `std::fs::canonicalize`, the form
+/// `garim_app::install::installed` hands on: on Windows a verbatim `\\?\`
+/// path, which the library loader must accept. On macOS and Linux a
+/// canonical path is an ordinary absolute path, so there this test proves
+/// little; CI's Windows jobs, where the test library is set, are the proof
+/// that the verbatim path loads. Each test runs in its own process under
+/// nextest, so this call is the one that loads the runtime.
+#[test]
+fn the_runtime_and_model_load_through_canonical_paths() {
+    let canonical = DetectorSource {
+        runtime_library: std::fs::canonicalize(library_path()).unwrap(),
+        ..source(std::fs::canonicalize(bundled_model()).unwrap())
+    };
+    assert!(canonical.runtime_library.is_absolute());
+    assert!(yunet_factory(canonical)().is_ok());
 }
 
 #[test]

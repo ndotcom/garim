@@ -26,16 +26,17 @@ pub fn library_path() -> PathBuf {
     }
 }
 
-/// The bundled YuNet model.
-pub fn model_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models/yunet/face_detection_yunet_2023mar.onnx")
+/// The bundled YuNet model's bytes.
+pub fn model_bytes() -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/yunet/face_detection_yunet_2023mar.onnx");
+    std::fs::read(path).unwrap()
 }
 
 /// A detector over the bundled model with `rule`.
 pub fn detector_with(rule: DetectionRule) -> YunetDetector {
     let runtime = onnx_runtime(&library_path()).unwrap();
-    YunetDetector::new(runtime, &model_path(), rule).unwrap()
+    YunetDetector::new(runtime, &model_bytes(), rule).unwrap()
 }
 
 /// A view of `buffer` at capture time `millis`.
