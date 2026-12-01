@@ -108,7 +108,9 @@ resizable in height only. From top to bottom:
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
   if the user opened the window, and the camera light is on while it runs;
-  it stops when the window is closed, hidden to the tray or minimised.
+  it stops when the window is closed, hidden to the tray or minimised,
+  and while Settings or About replaces the main view (with a meeting app
+  reading Garim Camera the camera stays on for it, as when hidden).
   The picture is shown as it is sent, not mirrored (maintainer,
   2026-12-02).
 - **Three controls** directly under the preview, on the same surface with no
