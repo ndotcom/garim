@@ -47,6 +47,11 @@ fn main() -> ExitCode {
         cfg!(debug_assertions),
         &hardened,
         &environment,
+        |_| {
+            tracing::info!("no window yet; nothing to do");
+            ExitCode::SUCCESS
+        },
+        &mut std::io::stderr(),
     )
 }
 
@@ -119,11 +124,22 @@ mod tests {
             main_only.contains("letenvironment=garim_app::platform::settle_start_environment();"),
             "main is: {main_only}"
         );
-        // `&environment` is `start::run`'s last argument (rustfmt may add a
-        // trailing comma).
+        // `&environment` is passed right after `&hardened`.
+        assert!(
+            main_only.contains(",&hardened,&environment,"),
+            "main is: {main_only}"
+        );
+    }
+
+    /// The start lines go to standard error, the one place a user can read
+    /// them when no window can exist.
+    #[test]
+    fn main_writes_the_start_lines_to_standard_error() {
+        let body = mains_body();
+        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
         let call = main_only.replace(",)", ")");
         assert!(
-            call.contains(",&hardened,&environment)"),
+            call.contains(",&mutstd::io::stderr())"),
             "main is: {main_only}"
         );
     }

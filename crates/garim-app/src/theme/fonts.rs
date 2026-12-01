@@ -85,6 +85,8 @@ pub fn rich(text: impl Into<String>, token: &TextToken) -> RichText {
 mod tests {
     use super::*;
     use crate::i18n::{Locale, Strings};
+    use crate::platform::System;
+    use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
     use std::collections::BTreeSet;
@@ -199,9 +201,11 @@ mod tests {
     }
 
     /// Every state message formatted as the window formats it, with its id,
-    /// from views of every row with and without an app's name.
+    /// from views of every row with and without an app's name, and every
+    /// start line.
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
+        texts.extend(START_IDS.iter().map(|id| (*id, strings.label(id))));
         for view in one_view_per_row() {
             texts.push((view.badge.id(), strings.text(&view.badge)));
             match view.picture {
@@ -225,20 +229,28 @@ mod tests {
     #[test]
     fn every_shipped_and_pseudo_string_has_its_glyphs() {
         let ctx = context();
+        let systems = [System::Macos, System::Windows, System::Linux];
         // The pseudo texts must really be transformed, or the glyph check
         // below would only repeat English's.
-        let english = every_text(&Strings::new(Locale::En));
-        let pseudo = every_text(&Strings::new(Locale::Pseudo));
-        for ((id, source), (_, text)) in english.iter().zip(&pseudo) {
-            assert_ne!(text, source, "{id}: pseudo text not transformed");
-            if source.chars().any(char::is_alphabetic) {
-                assert!(!text.is_ascii(), "{id}: no accented letter: {text}");
+        for system in systems {
+            let english = every_text(&Strings::for_system(Locale::En, system));
+            let pseudo = every_text(&Strings::for_system(Locale::Pseudo, system));
+            for ((id, source), (_, text)) in english.iter().zip(&pseudo) {
+                assert_ne!(text, source, "{id}: pseudo text not transformed");
+                if source.chars().any(char::is_alphabetic) {
+                    assert!(!text.is_ascii(), "{id}: no accented letter: {text}");
+                }
             }
         }
-        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
-            let texts = every_text(&Strings::new(locale));
+        let shipped: BTreeSet<_> = STATE_IDS.iter().chain(START_IDS).copied().collect();
+        let locales = [Locale::En, Locale::Ko, Locale::Pseudo];
+        let pairs = systems
+            .iter()
+            .flat_map(|&s| locales.map(|locale| (locale, s)));
+        for (locale, system) in pairs {
+            let texts = every_text(&Strings::for_system(locale, system));
             let seen: BTreeSet<_> = texts.iter().map(|(id, _)| *id).collect();
-            assert_eq!(seen, STATE_IDS.iter().copied().collect(), "{locale:?}");
+            assert_eq!(seen, shipped, "{locale:?} {system:?}");
             for (id, text) in &texts {
                 for weight in WEIGHTS {
                     let missing: String = text

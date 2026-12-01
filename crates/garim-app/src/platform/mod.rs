@@ -16,6 +16,32 @@
 #[cfg(target_os = "linux")]
 mod linux;
 
+/// The system this build runs on, for what differs by system in the
+/// window: its frame and some wording.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum System {
+    /// macOS.
+    Macos,
+    /// Windows.
+    Windows,
+    /// Linux, and any other target.
+    Linux,
+}
+
+/// This build's system. Any target that is not macOS or Windows gets
+/// Linux's layout and wording.
+///
+/// A constant that callers pass on, not a query each layout or wording
+/// function makes: every such function takes a [`System`], so all three
+/// are tested on any host.
+pub const SYSTEM: System = if cfg!(target_os = "macos") {
+    System::Macos
+} else if cfg!(target_os = "windows") {
+    System::Windows
+} else {
+    System::Linux
+};
+
 /// What start-up found about the display and buses the app may use.
 #[derive(Debug)]
 pub enum StartEnvironment {
