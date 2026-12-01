@@ -1,0 +1,328 @@
+---
+status: "proposed"
+date: 2026-12-02
+decision-makers: [project owner]
+consulted: [spike of track B3 (#106), ADR-0002, ADR-0004, ADR-0010, ADR-0012, ADR-0016, ADR-0017, .claude/rules/linux-vcam.md]
+informed: [contributors]
+---
+
+# The Linux virtual camera is a v4l2loopback device the host writes, held by a small helper when the host is not running
+
+## Context and Problem Statement
+
+Lane B3 has to give Linux applications a camera named Garim Camera that
+shows the covered picture. The research report fixes `v4l2loopback` as
+the device (an external GPL-2.0-or-later kernel module, never bundled,
+loaded with `exclusive_caps=1`). What was open: how the host feeds it,
+in which format, how it learns that an application reads, what a reader
+sees when the host stops or is not there (ADR-0004: never a stale real
+frame; ADR-0012: Garim Camera is always listed and the host starts when
+it is read), who creates the device, and where the code lives.
+
+The spike (#106) measured the module's behaviour in the Linux test
+guest: Ubuntu 26.04 on aarch64, kernel 7.0.0-44, `v4l2loopback`
+0.15.3-1ubuntu2, `video_nr=10 exclusive_caps=1`, the Rust feeder
+`spike_b3`, headless Chromium 158 and headless Firefox 154 (both snaps)
+reading through `getUserMedia`, and `v4l2-ctl`. The module's line
+numbers below are `v4l2loopback.c` at v0.15.4, whose timer and stream
+logic is the same as 0.15.3's.
+
+## What was measured
+
+1. **Feeding.** `open(O_RDWR)`, `VIDIOC_S_FMT` on the output side
+   (1280x720, stride and image size filled by the module),
+   `VIDIOC_S_PARM` 1/30, then one whole frame per `write`, no
+   `STREAMON`: `v4l2-ctl` reads 29.99 frames per second; headless
+   Chromium and headless Firefox both list the device by its card
+   label, open it at 1280x720 and 30, and deliver 283 frames in 10 s at
+   a median interval of 33.3 ms with no frame out of order. No virtual
+   display was needed.
+2. **Format.** YUYV and I420 (`YU12`) both work in both browsers. The
+   colour bars read back exactly as BT.601 limited range in both
+   (Chromium attaches no colour space to V4L2 frames,
+   `media/capture/video/linux/v4l2_capture_delegate.cc` L1151-1165 at
+   a8bc004b). The writer fixes the format: a reader asking for another
+   pixel format is refused ("The pixelformat 'YU12' is invalid" on a
+   YUYV device); a page asking for 640x480 or 15 frames per second gets
+   it from the browser's own scaling and frame dropping, and the device
+   format does not change. While any reader holds the device a writer
+   cannot change the size (`S_FMT` returns the old format).
+3. **Listing.** With `exclusive_caps=1` the device reports OUTPUT only
+   until a writer has set a format and written; then CAPTURE (L913-922).
+   With no writer process, neither browser can use it, with
+   `keep_format` 0 or 1: Chromium lists no video input, Firefox lists
+   one and fails to start it, `v4l2-ctl` cannot stream. **The module
+   alone cannot show any picture to a new reader.**
+4. **One consumer.** While one reader streams (`v4l2-ctl` or Firefox), a
+   second (Chromium) fails: `NotReadableError: Could not start video
+   source`. (The module's ChangeLog dates the limit to 0.13.0; 0.12 let
+   several read.)
+5. **When the writer stops.** The module's controls `timeout` (ms) and
+   `sustain_framerate`, and an image loaded once through
+   `v4l2loopback-ctl set-timeout-image`, decide what a streaming reader
+   gets. Writer killed with `SIGKILL`, Chromium reading:
+
+   | `sustain_framerate` | `timeout` | The reader gets |
+   | --- | --- | --- |
+   | 0 | 0 | nothing; Chromium ends the track 0.95 s later |
+   | 1 | 0 | **the last real frame again and again, without end** |
+   | 1 | 3000, no image loaded | the last frame for 2.1 s, then the default image (all-zero bytes: green) |
+   | 1 or 0 | 3000 or 333, image loaded | the loaded image within the timeout of the last write (239 to 316 ms at 333; 3066 ms at 3000), repeated; the track does not end |
+
+   Firefox with no timeout keeps showing the last real frame and never
+   ends the track (10 s observed). A writer that hangs but keeps the
+   device open (`SIGSTOP`) is treated the same: the image appears 315 ms
+   (at 333) or 2995 ms (at 3000) after its last write. In 30 s of normal
+   feeding the image never appeared, at 333 and at 1000, in either
+   browser; once, with the guest busy, it appeared at 333 while the
+   feeder was alive but late.
+6. **Hand-over.** With `timeout` 333 and a loaded image, a reader that
+   is streaming when the writer dies gets the image about 320 ms later;
+   a second writer that opens the device and asks for the same format
+   is granted it at once, and the reader has the picture back within a
+   frame, with no track event, in both browsers. The loaded image
+   survives the change of writer.
+7. **The sleeping host.** A writer that wrote one frame and then idles
+   keeps the device listed. Without a timeout Chromium gives up the
+   device after about ten seconds (ten one-second waits,
+   `v4l2_capture_delegate.cc` L67-69); with `timeout` 333 and an image
+   a reader gets the image from 0.4 s after it starts, continuously.
+8. **The usage event.** Subscribed with `V4L2_EVENT_SUB_FL_SEND_INITIAL`
+   it arrives when a reader starts or stops streaming, also when a
+   reader is killed, with `count` 0 or 1, and at once with the current
+   state. Ubuntu's package sends it under two ids, upstream's
+   `V4L2_EVENT_PRIVATE_START + 0x08E00000 + 1` and
+   `V4L2_EVENT_PRIVATE_START` (its source defines
+   `V4L2_EVENT_PRI_CLIENT_USAGE_UBUNTU`). Enumeration by Chromium and by
+   Firefox, and PipeWire and WirePlumber running, raise no event. The
+   event exists from 0.13.0; Ubuntu 24.04 and Debian 12 package 0.12.7,
+   which has none.
+9. **Privilege.** Loading the module needs root. With it loaded, a user
+   in group `video` (the seat's user also has an ACL on the node) sets
+   the controls, loads the timeout image, and adds and deletes devices
+   through `/dev/v4l2loopback` (`v4l2loopback-ctl add`, exit 0) without
+   root. A device added that way without `exclusive_caps` reports
+   capture and output together, which Chromium drops
+   (`video_capture_device_factory_v4l2.cc` L195-212). Devices are told
+   apart by the card label (`QUERYCAP`, and
+   `/dev/v4l/by-id/v4l2loopback-<label>-video`); a device another writer
+   holds answers `S_FMT` with `EBUSY`. `rmmod` and device removal are
+   refused while it is open.
+10. **PipeWire** lists no node for the device, fed or not, so a browser
+    that takes cameras only from the camera portal does not see it.
+11. **CI.** A GitHub-hosted `ubuntu-24.04` runner builds and loads the
+    packaged 0.12.7 through DKMS (workflow run 46579714512).
+Not measured: Zoom (no aarch64 client), modules older than 0.15,
+suspend and resume (the guest has no wake alarm), Secure Boot.
+
+## Decision Drivers
+
+- ADR-0004: when frames stop, a placeholder, never a stale real frame;
+  an error never reaches the raw frame.
+- ADR-0012: the camera is listed without the host running, and reading
+  it starts the host.
+- The product never loads a kernel module without the user's action
+  (`linux-vcam.md`, ui-spec 10).
+- No new dependency, and no code of the module, in the product.
+
+## Considered Options
+
+1. The host alone writes the device; no helper. The camera exists only
+   while the host runs.
+2. The host writes the device; a small per-user helper holds it when
+   the host does not run, shows the "Garim is not running" picture
+   through the module's timeout image, and starts the host on the usage
+   event. The helper lets go when the host takes over.
+3. As 2, but the helper keeps the device for good and passes frames on
+   from the host (a second transport between host and helper).
+4. A PipeWire `Video/Source` node instead of the kernel device.
+
+## Decision Outcome
+
+Proposed: option 2, with these parts. Each **hard call** names its
+precedents.
+
+**Transport.** The host opens the device read-write and writes one whole
+frame per `write`, after `S_FMT` on the output side and `S_PARM`, with
+Garim's own V4L2 calls on `uoctl` and `libc` (ADR-0016's method and
+crates, which this ADR extends to `garim-vcam`'s Linux side). A short
+write, or a granted format other than the asked one, is an error: the
+host stops writing, and the module's timeout shows the placeholder.
+Precedents: OBS sets the format and writes
+(`plugins/linux-v4l2/v4l2-output.c` L158-212, L309 at 33.0.3) and also
+probes `STREAMON` for modules 0.12 to 0.13; pyvirtualcam sets the format
+and writes with no `STREAMON` (`pyvirtualcam/native_linux_v4l2loopback/
+virtual_output.h` L166-174, L225 at 54f28813); FFmpeg writes per packet
+(`libavdevice/v4l2enc.c`). Garim follows pyvirtualcam on the modules it
+supports.
+
+**Format: YUYV, 1280x720, BT.601 limited range, fixed for the life of
+the device.** Chromium prefers I420, NV12, then YUYV
+(`v4l2_capture_delegate.cc` L75-99); Firefox's libwebrtc I420, YV12,
+YUYV, with Motion-JPEG first above 640x480; OBS writes YUYV,
+pyvirtualcam I420. Both worked. YUYV is taken because it is what the
+largest installed base of consumers has been fed for years (OBS), and
+because a chroma sample per pixel pair keeps the cover's edges sharper
+than 4:2:0. The size is fixed because a reader locks it (measurement 2)
+and the working format is 1280x720 (ADR-0017); a resolution change of
+the real camera never changes the device. The conversion from the
+working format and its cost get a benchmark and a budget in the
+backend's task.
+
+**The placeholder is the module's timeout image; `timeout` is 333 ms,
+`sustain_framerate` stays 0.** Whoever opens the device for writing
+first sets `timeout` and loads the "Garim is not running" picture (an
+own drawing, ui-spec 9) before the first frame; if either fails, it does
+not write. With that, a killed, hung or stalled host is replaced by the
+placeholder within a third of a second by the kernel module itself, in
+both browsers (measurement 5), and no setting of Garim's leaves a stale
+real frame. `sustain_framerate` is left off: with it on and no timeout
+the module repeats the last real frame without end, so it is never
+turned on. 333 ms is ten frame intervals, the figure the macOS driver
+uses (roadmap, lane B); the module's README shows 3000 as its example;
+OBS, pyvirtualcam and FFmpeg set none and leave the last frame. Known
+cost: a host that stalls for more than a third of a second shows the
+placeholder for that time (seen once in the guest under load).
+
+**The helper.** A small per-user program, `garim-camera-helper`
+(Rust, in `platform/linux/`), started with the session (a systemd user
+unit installed by the package, or the desktop's autostart; the choice is
+the installer's task). When the host does not run it holds the device:
+it sets the format, the timeout and the image, writes nothing more, and
+waits on the usage event. A reader then gets the placeholder at once
+(measurement 7). On `count` 1 it starts the host (ADR-0012's "the first
+reader starts the host") and closes the device; the host opens it and
+asks for the same format; the reader has the picture a frame later
+(measurement 6). When the host quits (ADR-0012's rule) the helper takes
+the device back. A new reader that arrives in the moment between the
+helper's close and the host's open finds no camera; the host therefore
+opens the device before it does anything else, and the helper retries
+taking it back until it succeeds. With neither helper nor host running
+(the user removed the unit, or logged in on a console) there is no
+camera: on Linux "always listed" (ADR-0012) means "while the helper
+runs". The helper opens no camera and handles no frame; between helper
+and host go a start request and nothing else (ADR-0010: Garim's own
+helper).
+Precedents: the macOS shape in ADR-0012 (a per-user agent that starts
+the host when the reader count leaves zero); `v4l2-relayd` (a daemon
+that holds a loopback device and starts its source on the usage event,
+the reason Ubuntu carries its event patch). OBS has no helper: its
+camera exists only while OBS's virtual camera is started. Option 3 is
+not taken because it adds a second frame transport for no gain the
+measurements show; option 1 because it gives up ADR-0012 on Linux.
+
+**Wake-up: the module's usage event, both ids.** Subscribed with
+`SEND_INITIAL`; `count` is read as zero or not zero (0.13 counted
+readers, 0.14 and later give 0 or 1). Enumeration does not raise it
+(measurement 8), so a browser listing cameras does not start the host.
+
+**One consumer at a time.** With the supported modules a second
+application cannot read Garim Camera while a first does (measurement 4).
+ADR-0012's reader count is therefore 0 or 1 on Linux. Stated in the
+user's documentation; not worked around (a second device per consumer
+would need the user to choose devices by hand).
+
+**Minimum module version: 0.15.0.** Below 0.13 there is no usage event,
+and 0.13 differs in stream handling (OBS's workaround) and was not
+measured. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
+0.15; Ubuntu 24.04 and Debian 12 package 0.12.7 (the user needs a newer
+module there, from backports or the module's own DKMS package: said in
+the documentation). The helper reads the version
+(`/sys/module/v4l2loopback/version`) and says so in the app when it is
+older. The `inotify` and `/proc` fallback `linux-vcam.md` names is not
+built: open and close events do not tell a listing from a reading
+(measurement, Q13), and a `/proc` scan would have to poll.
+
+**Who creates the device.** The module is loaded by the user's action
+only: the app shows the command (`sudo modprobe v4l2loopback`, and the
+two files that make it permanent) and, on the user's click, may run
+exactly that through `pkexec`, as OBS does
+(`v4l2-output.c` L103-107: `pkexec modprobe v4l2loopback
+exclusive_caps=1 card_label='OBS Virtual Camera'`); Webcamoid writes the
+`modules-load.d` and `modprobe.d` files through `pkexec`. With the
+module loaded, the helper creates Garim's own device through the control
+device (`V4L2LOOPBACK_CTL_ADD` with `exclusive_caps` and the label
+"Garim Camera"), which needs group `video` and no root (measurement 9),
+finds it again by its label, and never touches a device with another
+label (RPM Fusion's package, for one, creates "OBS Virtual Camera" at
+boot). A user outside group `video` and without the seat's ACL is told
+so.
+
+**Where the code lives.** `crates/garim-vcam/src/linux/`: the
+`VirtualCamera` implementation (the writer) and the
+`CameraUsageMonitor` implementation (the event), with the own V4L2
+definitions (structs, request numbers, the module's event id and
+control ids, each asserted against the header's values as
+`garim-capture/src/linux/sys.rs` does; numbers and layouts only, no
+text of the module). `platform/linux/`: the helper (a Rust binary that
+uses `garim-vcam`'s Linux side), its unit file, and the spike.
+`uoctl` and `libc` become Linux-only dependencies of `garim-vcam`.
+
+**PipeWire** is a later, separate transport (a `Video/Source` node), as
+the roadmap already orders it: applications that take cameras only from
+the portal (Flatpak browsers) do not see the kernel device (measurement
+10; PipeWire issue 3659).
+
+### Consequences
+
+- Good: a dead, hung or stalled host is covered by the kernel module
+  within a third of a second without any Garim process running.
+- Good: no second frame transport and no privileged helper.
+- Bad: one consumer at a time.
+- Bad: without the helper running there is no camera; with it there is
+  a moment at hand-over in which a new reader finds none.
+- Bad: older distributions need a newer module than they package.
+- Bad: only applications that read V4L2 devices directly see the camera
+  until the PipeWire node exists.
+- License consequence: none. The module stays an external dependency;
+  the product takes numbers and layouts from its source and from the
+  kernel's header, and no text.
+
+### Confirmation
+
+The roadmap's driver requirements, as lane tests against a real module
+(`timeout` and image set by the code under test): the placeholder is
+what a reader gets with only the helper running; within the timeout
+after the writer is killed, and after it is stopped; while the host
+warms up; a reader that connects before the first processed frame gets
+the placeholder, then the picture; a killed writer leaves no frame
+after the placeholder appears; the format a reader gets is the fixed
+one whatever it asks. They need the module: in the Linux test guest,
+and in CI on a hosted runner that builds the module from an upstream
+0.15 tag through DKMS (the packaged 0.12.7 loads there but lacks the
+event; measurement 11). If the maintainer prefers no module build in
+CI, these tests run in the guest only and the roadmap's "each with a CI
+job" is waived for Linux: **the maintainer's decision.** Pure parts
+(format negotiation, the event's decoding, the hand-over state machine)
+are unit-tested on scripted devices on every system. Wake from suspend
+is checked by hand.
+
+## Questions for the maintainer
+
+1. One consumer at a time on Linux: accepted?
+2. `timeout` 333 ms (a stalled host shows the placeholder) or a longer
+   value such as 1000 ms (up to a second of stale picture)?
+3. The helper, and "always listed" meaning "while the helper runs":
+   accepted, or option 1 (no camera unless the app runs)?
+4. Minimum module 0.15.0, with Ubuntu 24.04 and Debian 12 needing a
+   newer module: accepted?
+5. CI: build the module in a hosted job, or guest only?
+6. `pkexec modprobe` on the user's click, or the shown command only?
+
+## More Information
+
+- Spike tools and their README: `crates/garim-vcam/examples/spike_b3.rs`,
+  `platform/linux/spike/` (#106).
+- v4l2loopback: <https://github.com/v4l2loopback/v4l2loopback/blob/v0.15.4/v4l2loopback.c>
+  (capabilities L913-922; format lock L1105-1145; timeout image
+  L1979-1994, L2642, L2713-2766; usage event L818-825, L2147-2202;
+  write L2498-2540; control device L3037-3100).
+- OBS: <https://github.com/obsproject/obs-studio/blob/33.0.3/plugins/linux-v4l2/v4l2-output.c>.
+- pyvirtualcam: <https://github.com/letmaik/pyvirtualcam/blob/54f28813bb80220a2043bd4efbc562e08495f020/pyvirtualcam/native_linux_v4l2loopback/virtual_output.h>.
+- Chromium: `media/capture/video/linux/v4l2_capture_delegate.cc`,
+  `video_capture_device_factory_v4l2.cc` at
+  a8bc004b0cc8507fc504e4c1b0487a503f0ddaf1.
+- Firefox: `third_party/libwebrtc/modules/video_capture/linux/video_capture_v4l2.cc`
+  at 229b0fef85ef8368b75234ec925db75fa0d1c2ad.
+- PipeWire issue 3659: <https://gitlab.freedesktop.org/pipewire/pipewire/-/issues/3659>.
+- Relates to ADR-0002, ADR-0004, ADR-0010, ADR-0012, ADR-0016, ADR-0017.
