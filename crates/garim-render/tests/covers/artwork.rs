@@ -225,6 +225,7 @@ fn the_chosen_emoji_is_drawn() {
     let artwork = CoverArtwork {
         mask: solid(RED),
         emoji: std::array::from_fn(|i| solid(shade(i as u8))),
+        whole_frame: None,
     };
     let area = rect(16, 8, 32, 32);
     for (i, choice) in [Grinning, Joy, Sunglasses, Cat, Dog, Panda]

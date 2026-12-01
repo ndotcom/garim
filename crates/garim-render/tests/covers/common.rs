@@ -10,7 +10,8 @@ use garim_core::{
     PixelRect, PolicyOutput, StageError,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
+    RenderSettings,
 };
 
 /// The cover colour of every test; no test picture uses it.
@@ -103,6 +104,7 @@ pub fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: grey_ramp(),
         emoji: std::array::from_fn(|_| Arc::clone(&emoji)),
+        whole_frame: None,
     }
 }
 
@@ -116,6 +118,26 @@ pub fn artwork_of(picture: Arc<Artwork>) -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        whole_frame: None,
+    }
+}
+
+/// A whole-frame picture `width` by `height`, each pixel BGRA from
+/// `pixel(x, y)`.
+pub fn cover_picture(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> CoverPicture {
+    let bgra: Vec<u8> = (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .flat_map(|(x, y)| pixel(x, y))
+        .collect();
+    CoverPicture::new(width, height, bgra.into()).unwrap()
+}
+
+/// The test artwork with `picture` fitted to `size` as the whole-frame
+/// picture.
+pub fn artwork_with_picture(picture: &CoverPicture, size: FrameSize) -> CoverArtwork {
+    CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(picture, size).unwrap()),
+        ..artwork()
     }
 }
 

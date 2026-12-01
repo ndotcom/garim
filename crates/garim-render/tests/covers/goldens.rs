@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Golden images: one per style under `Covered`, 마스크 and 이모지 also
 //! turned by the eye line, `Holding` for the mosaic and the emoji, the
-//! strong blur and the whole-frame cover, at 160x90 on the generated
+//! strong blur and the whole-frame cover (solid, and with a picture), at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
 //! (`tests/fixtures/SOURCES.md`). Stored as binary PAM (`P7`, RGB_ALPHA)
 //! under `tests/snapshots/`, so standard image tools open them.
@@ -193,4 +193,30 @@ fn golden_whole_frame_cover() {
         CoverStyle::Mosaic,
         PolicyOutput::FaceNotFound(fill),
     );
+}
+
+/// A synthetic 240x100 picture (gradients, a diagonal and a grid) fitted to
+/// 160x90: scaled by 0.9, its sides cropped, so the area average with cut
+/// edge pixels is drawn.
+#[test]
+fn golden_whole_frame_image() {
+    let picture = cover_picture(240, 100, |x, y| {
+        let line = x % 20 == 0 || y % 20 == 0 || x == 2 * y;
+        if line {
+            [0x10, 0x10, 0x10, 0xFF]
+        } else {
+            [x as u8, (2 * y) as u8, (x + y) as u8 ^ 0x5A, 0xFF]
+        }
+    });
+    let camera = pattern(size(160, 90));
+    let artwork = artwork_with_picture(&picture, camera.size());
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), artwork);
+    let fill = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    let out = draw(
+        &mut cover,
+        &camera,
+        PolicyOutput::FaceNotFound(fill),
+        &FACES,
+    );
+    assert_golden("whole_frame_image", &out);
 }

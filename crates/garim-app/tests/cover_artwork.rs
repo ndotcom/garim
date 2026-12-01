@@ -81,6 +81,7 @@ fn each_emoji_choice_is_its_own_picture() {
         let expected = CoverArtwork {
             mask: Arc::clone(&bundled.mask),
             emoji: std::array::from_fn(|_| Arc::clone(&only)),
+            whole_frame: None,
         };
         let got = draw(bundled.clone(), emoji_settings(choice));
         assert!(got == draw(expected, emoji_settings(choice)), "{name}");

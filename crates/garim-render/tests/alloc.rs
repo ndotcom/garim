@@ -25,7 +25,8 @@ use garim_core::{
     WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
+    RenderSettings,
 };
 
 thread_local! {
@@ -114,6 +115,20 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        whole_frame: None,
+    }
+}
+
+/// `artwork` with a synthetic 64x48 picture fitted to `size`, so the
+/// image cover draws it.
+fn artwork_with_picture(size: FrameSize) -> CoverArtwork {
+    let bgra: Vec<u8> = (0..64 * 48_u32)
+        .flat_map(|i| [i as u8, (i / 64) as u8, 0x40, 0xFF])
+        .collect();
+    let picture = CoverPicture::new(64, 48, bgra.into()).unwrap();
+    CoverArtwork {
+        whole_frame: Some(FittedPicture::fit(&picture, size).unwrap()),
+        ..artwork()
     }
 }
 
@@ -173,12 +188,16 @@ fn cover_allocates_nothing_after_construction() {
         CoverStyle::Mask,
         CoverStyle::Emoji,
     ] {
-        let mut cover = FrameCover::new(size, settings(style), artwork()).unwrap();
-        for plan in &plans {
-            let counted = allocations_in(|| {
-                run_cover(&mut cover, frame, plan, out.frame_mut()).unwrap();
-            });
-            assert_eq!(counted, 0, "{style:?} {:?}", plan.policy());
+        // Without a whole-frame picture and with one, so the image cover's
+        // copy is counted too.
+        for artwork in [artwork(), artwork_with_picture(size)] {
+            let mut cover = FrameCover::new(size, settings(style), artwork).unwrap();
+            for plan in &plans {
+                let counted = allocations_in(|| {
+                    run_cover(&mut cover, frame, plan, out.frame_mut()).unwrap();
+                });
+                assert_eq!(counted, 0, "{style:?} {:?}", plan.policy());
+            }
         }
     }
 }
