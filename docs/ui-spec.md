@@ -129,7 +129,7 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
-| Garim stopped while an application may still hold an as-is picture | yellow, "얼굴을 찾는 중" | no picture; strip: "가림이 멈췄어요. 회의 앱에 마지막 화면이 그대로 남아 있을 수 있어요" |
+| Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" |
 | Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" |
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |

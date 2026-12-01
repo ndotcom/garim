@@ -1490,3 +1490,8 @@ Added to later tasks by the work so far:
   still refused (the Linux lane makes the change, with
   `privacy-reviewer`).
 - **A4-5 S1: theme and fonts** (2026-12-02, pull request #101). `garim-app::theme` holds the tokens of `design/tokens.json` as committed Rust constants (42 colours for light and dark, nine text styles, spacing, radii, sizes) with a test that fails on any difference from the file; the three Pretendard faces are embedded unmodified and bound to three egui families, no other font registered; `theme::apply` installs both styles, follows the system theme and is light when the system reports none (Linux until the portal read exists). Owed in shared files: `design/tokens.json` names `PretendardVariable.woff2` while three static `.otf` ship; `THIRD_PARTY.md`'s SEED row should also name `crates/garim-app/src/theme/tokens.rs`.
+- **Accepted by the maintainer on 2026-12-02**: ADR-0010's two
+  amendments (how the start-up check is applied on Linux; one portal
+  call for the colour scheme); the wording of the row "Garim stopped
+  while an application may still hold an as-is picture" (badge "멈춤");
+  `linux-vcam.md` names v4l2loopback's licence as GPL-2.0-or-later.

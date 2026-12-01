@@ -5,7 +5,7 @@ paths:
 
 # Linux: v4l2loopback + PipeWire
 
-- v4l2loopback (GPL-2.0 kernel module) is an **external dependency**, never
+- v4l2loopback (a GPL-2.0-or-later kernel module: its source header says "either version 2 of the License, or (at your option) any later version") is an **external dependency**, never
   bundled; instruct users to load it with `exclusive_caps=1`. Use
   `V4L2_EVENT_PRI_CLIENT_USAGE` for wake/sleep when available, with an
   inotify/`/proc/*/fd` fallback.
