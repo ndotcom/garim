@@ -13,6 +13,24 @@
 //! libwebrtc); a multi-planar-only node is not (Chromium, OBS and
 //! libwebrtc capture single-planar only). Only discrete sizes and intervals are listed.
 //!
+//! Garim Camera's own v4l2loopback device is never listed or opened here
+//! (ADR-0017: the first listed camera is the default, and the host must
+//! never read its own output; issue #148). A node whose published name
+//! (`/sys/class/video4linux/video<N>/name`) is the device's label
+//! (ADR-0022), exactly or followed by the one newline the kernel prints,
+//! is refused before it is opened, because with this module any open of
+//! the device can take the image-loading role from the writer. After
+//! `QUERYCAP` a node whose driver is `v4l2 loopback` and whose card is the
+//! label is refused too. Other loopback devices (OBS's, a user's own) stay
+//! listed. Accepted: a node whose name cannot be read is opened once and
+//! judged by driver and card, since refusing it would hide every camera
+//! where `/sys` is missing; in a container that numbers devices
+//! differently in `/dev` and `/sys` the name read is another device's, so
+//! Garim's node is caught only after its open and a camera sharing its
+//! sysfs number is hidden (the writer finds its device the same way, so
+//! both sides agree); a device that merely carries the same label cannot
+//! be told from Garim's.
+//!
 //! Every enumeration is bounded, so a driver that never answers `EINVAL`
 //! cannot spin the caller; the bounds limit a loop and say nothing about
 //! real devices. Every descriptor opened here is closed on every path.
@@ -27,6 +45,12 @@ use super::sys::{
     FRMIVAL_TYPE_DISCRETE, FRMSIZE_TYPE_DISCRETE, FmtDesc, Fract, FrmIvalEnum, FrmSizeEnum, Zeroed,
 };
 use crate::capture::{Device, DeviceId};
+
+/// The card label of Garim Camera's device, as the writer sets it
+/// (ADR-0022; `garim-vcam`'s `LABEL`, checked by a test below).
+const GARIM_CAMERA: &str = "Garim Camera";
+/// `driver` of `v4l2_capability` as v4l2loopback fills it.
+const LOOPBACK_DRIVER: &str = "v4l2 loopback";
 
 /// At most this many pixel formats per node.
 const MAX_FORMATS: u32 = 64;
@@ -189,6 +213,18 @@ fn bounded<T>(
     Ok(found)
 }
 
+/// Whether a published name is Garim Camera's: the label, with at most
+/// the one trailing newline the kernel prints stripped (module comment).
+fn is_garims_name(name: &str) -> bool {
+    name.strip_suffix('\n').unwrap_or(name) == GARIM_CAMERA
+}
+
+/// Whether `QUERYCAP` names Garim Camera's device: both fields, so a real
+/// camera that happens to carry the label stays listed.
+fn is_garims_device(capability: &Capability) -> bool {
+    name_of(&capability.driver) == LOOPBACK_DRIVER && name_of(&capability.card) == GARIM_CAMERA
+}
+
 /// Whether the node's own capabilities make it a camera (module comment).
 fn is_camera(capability: &Capability) -> bool {
     let caps = capability.device_caps;
@@ -196,8 +232,8 @@ fn is_camera(capability: &Capability) -> bool {
     caps & needed == needed && caps & CAP_META_CAPTURE == 0
 }
 
-/// `card` up to its first NUL; empty when that is not UTF-8.
-fn name_of(card: &[u8; 32]) -> String {
+/// A kernel text field up to its first NUL; empty when that is not UTF-8.
+fn name_of(card: &[u8]) -> String {
     let end = card.iter().position(|&b| b == 0).unwrap_or(card.len());
     std::str::from_utf8(&card[..end])
         .unwrap_or_default()
@@ -216,7 +252,8 @@ pub(crate) struct OpenNode<'a, C: Calls> {
 enum Refused {
     /// `open` failed with this errno.
     Open(Errno),
-    /// `QUERYCAP` failed, or the node is not a camera.
+    /// `QUERYCAP` failed, or the node is not a camera, or it is Garim
+    /// Camera's.
     NotACamera,
 }
 
@@ -226,8 +263,15 @@ impl<'a, C: Calls> OpenNode<'a, C> {
         self.fd
     }
 
-    /// The node, open, when it opens, answers `QUERYCAP` and is a camera.
+    /// The node, open, when it is not Garim Camera's (module comment),
+    /// opens, answers `QUERYCAP` and is a camera.
     fn camera(calls: &'a C, node: &Path) -> Result<Self, Refused> {
+        if calls
+            .node_name(node)
+            .is_some_and(|name| is_garims_name(&name))
+        {
+            return Err(Refused::NotACamera);
+        }
         let fd = calls.open(node).map_err(Refused::Open)?;
         let mut open = OpenNode {
             calls,
@@ -236,7 +280,7 @@ impl<'a, C: Calls> OpenNode<'a, C> {
         };
         let capability = calls.query_capability(fd);
         open.capability = capability.map_err(|_| Refused::NotACamera)?;
-        if is_camera(&open.capability) {
+        if is_camera(&open.capability) && !is_garims_device(&open.capability) {
             Ok(open)
         } else {
             Err(Refused::NotACamera)
@@ -307,3 +351,16 @@ impl<C: Calls> Drop for OpenNode<'_, C> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod label {
+    /// The writer's label is read from its source, as the macOS backend
+    /// checks its camera's id against the Swift source (`macos/choose.rs`):
+    /// the two crates share no constant.
+    #[test]
+    fn the_label_is_the_writers() {
+        let writer = include_str!("../../../garim-vcam/src/linux/take.rs");
+        let label = format!("const LABEL: &str = {:?};", super::GARIM_CAMERA);
+        assert!(writer.contains(&label), "garim-vcam's LABEL is not {label}");
+    }
+}

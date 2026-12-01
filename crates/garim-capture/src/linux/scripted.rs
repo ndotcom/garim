@@ -5,7 +5,10 @@
 //! writes each kind's answers in order without interleaving the kinds; a
 //! call with no answer of its kind left panics with the call's name.
 //! `close`, `close_wake` and the unmap need no answer and always succeed;
-//! `wake` succeeds unless [`Scripted::fail_wake`] was set.
+//! `wake` succeeds unless [`Scripted::fail_wake`] was set. `node_name`
+//! answers from the names [`Scripted::name`] set, `None` for any other
+//! node, and is not logged: it reads a sysfs file, not the device, so the
+//! log stays the device's calls.
 //!
 //! A [`PollAnswer::UntilWoken`] blocks the polling thread until another
 //! thread wakes the pipe or closes its write end, as the real read end
@@ -157,6 +160,8 @@ impl Answer {
 struct State {
     answers: VecDeque<Answer>,
     log: Vec<Call>,
+    /// The published names `node_name` answers.
+    names: Vec<(PathBuf, String)>,
     next_fd: i32,
     woken: bool,
     wake_closed: bool,
@@ -206,6 +211,12 @@ impl Scripted {
     /// nothing (the allocation test).
     pub(crate) fn reserve_log(&self, calls: usize) {
         self.shared.lock().log.reserve(calls);
+    }
+
+    /// Makes `node_name(node)` answer `name`.
+    pub(crate) fn name(&self, node: &Path, name: &str) {
+        let names = &mut self.shared.lock().names;
+        names.push((node.to_path_buf(), name.to_owned()));
     }
 
     /// Makes every `wake` fail with `EBADF`.
@@ -485,5 +496,13 @@ impl Calls for Scripted {
 
     fn now(&self) -> CaptureTime {
         CaptureTime::from_duration(Duration::ZERO)
+    }
+
+    fn node_name(&self, node: &Path) -> Option<String> {
+        let state = self.shared.lock();
+        let mut names = state.names.iter();
+        names
+            .find(|(at, _)| at == node)
+            .map(|(_, name)| name.clone())
     }
 }
