@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Garim's real window on synthetic video, for looking at the window and
-//! for smoke runs: `cargo run -p garim-app --example fake_video`.
+//! for smoke runs: `cargo run -p garim-app --example fake_video`, or with
+//! the cover style it starts with, `cargo run -p garim-app --example
+//! fake_video -- emoji` (`mask`, the default, `whole-face`, `mosaic` or
+//! `emoji`). So that the tick and the badge show on something other than
+//! the first item, `whole-face` starts with the colour 블루 and `emoji`
+//! with the cat. Any other argument prints one usage line to standard
+//! error and exits with 2 before anything is started.
 //!
 //! It opens no camera and loads no model. The frame loop is the pipeline
 //! tests' harness (`tests/pipeline/support.rs`): the fake capture camera,
@@ -26,19 +32,61 @@
 #[expect(dead_code, reason = "the example uses only part of the harness")]
 mod support;
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::i18n::{self, LanguageChoice, Strings};
 use garim_app::platform::{self, StartEnvironment};
-use garim_app::settings::UserSettings;
+use garim_app::settings::{Swatch, UserSettings};
+use garim_core::CoverStyle;
+use garim_render::EmojiChoice;
 use support::{Feed, FeedSource, Setup, moving_face, one, script};
 
 /// About 30 frames a second.
 const FRAME: Duration = Duration::from_millis(33);
 
+const USAGE: &str = "usage: fake_video [mask | whole-face | mosaic | emoji]";
+
+/// The settings the window starts with for the command line's one optional
+/// `argument`; `None` when it names no cover style.
+fn starting_settings(argument: Option<&str>) -> Option<UserSettings> {
+    let defaults = UserSettings::default();
+    let (style, settings) = match argument.unwrap_or("mask") {
+        "mask" => (CoverStyle::Mask, defaults),
+        "whole-face" => (
+            CoverStyle::WholeFace,
+            UserSettings {
+                colour: Swatch::Blue,
+                ..defaults
+            },
+        ),
+        "mosaic" => (CoverStyle::Mosaic, defaults),
+        "emoji" => (
+            CoverStyle::Emoji,
+            UserSettings {
+                emoji: EmojiChoice::Cat,
+                ..defaults
+            },
+        ),
+        _ => return None,
+    };
+    Some(UserSettings { style, ..settings })
+}
+
 fn main() -> ExitCode {
+    let mut arguments = std::env::args().skip(1);
+    let first = arguments.next();
+    let user = match (starting_settings(first.as_deref()), arguments.next()) {
+        (Some(user), None) => user,
+        _ => {
+            // As `main` writes its start lines: to standard error, with
+            // nothing to do if even that fails.
+            let _ = writeln!(std::io::stderr(), "{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     // The logger starts no thread, so the settling below still runs before
     // any thread exists, as ADR-0010 needs on Linux.
     garim_app::start::logging();
@@ -68,7 +116,7 @@ fn main() -> ExitCode {
             &i18n::system_languages(),
         )),
         source: Box::new(source),
-        user: UserSettings::default(),
+        user,
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
