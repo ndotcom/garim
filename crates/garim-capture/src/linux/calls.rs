@@ -311,17 +311,26 @@ impl Calls for Real {
     }
 
     fn now(&self) -> CaptureTime {
-        let mut time = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `time` is a live, writable `timespec`. `CLOCK_BOOTTIME`
-        // exists since Linux 2.6.39; on a failure `time` stays zero.
-        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
-        let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
-        let nanos = u32::try_from(time.tv_nsec).unwrap_or(0);
-        CaptureTime::from_duration(Duration::new(seconds, nanos))
+        boottime_now()
     }
+}
+
+/// Now, on the clock every frame's capture time is read from (ADR-0017):
+/// `CLOCK_BOOTTIME`, which counts sleep. The same reading the backend
+/// stamps frames with (through `Real`), so "now minus a frame's capture
+/// time" is that frame's age. Never fails (a failed read gives zero),
+/// never allocates, callable from any thread.
+pub fn boottime_now() -> CaptureTime {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a live, writable `timespec`. `CLOCK_BOOTTIME`
+    // exists since Linux 2.6.39; on a failure `time` stays zero.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
+    let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
+    let nanos = u32::try_from(time.tv_nsec).unwrap_or(0);
+    CaptureTime::from_duration(Duration::new(seconds, nanos))
 }
 
 /// A buffer mapped by [`Real::mmap`]; `munmap` on drop.
@@ -428,5 +437,14 @@ mod tests {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         });
         assert_eq!((result, calls), (Err(Errno(libc::EBUSY)), 1));
+    }
+
+    #[test]
+    fn capture_now_never_goes_back() {
+        // Reads the real clock, unlike other tests: that reading is the whole job, and `>=` on a clock that never goes back cannot flake.
+        let first = crate::capture_now();
+        let second = crate::capture_now();
+        assert!(second >= first);
+        assert!(first.as_duration() > Duration::ZERO);
     }
 }

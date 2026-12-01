@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use garim_core::{CaptureErrorKind, StageError};
 
 use self::calls::Real;
+pub use self::calls::boottime_now as capture_now;
 use self::stream::{Bounds, Running};
 use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
 use crate::handoff::FrameReceiver;

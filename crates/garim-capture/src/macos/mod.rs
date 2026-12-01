@@ -40,6 +40,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
 use self::choose::{choose_format, permission_for_status, requested_code};
 use self::delegate::Shared;
+pub use self::delegate::capture_now;
 use self::session::{SessionParts, find_device, observe, set_delegate, timeout_hook};
 use crate::capture::{
     ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
@@ -122,18 +123,11 @@ fn list_devices() -> Vec<Device> {
         )
         .devices()
     };
-    found
-        .iter()
-        .filter_map(|device| {
-            // SAFETY: property getters on a live device.
-            let (id, name) = unsafe { (device.uniqueID(), device.localizedName()) };
-            let id = id.to_string();
-            (!choose::is_garim_camera(&id)).then(|| Device {
-                id: DeviceId(id),
-                name: name.to_string(),
-            })
-        })
-        .collect()
+    choose::listed(found.iter().map(|device| {
+        // SAFETY: property getters on a live device.
+        let (id, name) = unsafe { (device.uniqueID(), device.localizedName()) };
+        (id.to_string(), name.to_string())
+    }))
 }
 
 /// `duration` as frames per second, 0 for an invalid or zero duration.
