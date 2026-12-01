@@ -84,7 +84,7 @@ pub fn rich(text: impl Into<String>, token: &TextToken) -> RichText {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{Locale, Strings};
+    use crate::i18n::{Locale, Strings, TRAY_IDS};
     use crate::platform::System;
     use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
@@ -203,11 +203,16 @@ mod tests {
 
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
-    /// line and every string of the window's frame.
+    /// line, every string of the window's frame and every tray string (those
+    /// that take `$app` with the name `Zoom`).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
         texts.extend(START_IDS.iter().map(|id| (*id, strings.label(id))));
         texts.extend(WINDOW_IDS.iter().map(|id| (*id, strings.label(id))));
+        let tray = TRAY_IDS
+            .iter()
+            .map(|id| (*id, strings.text_with_app(id, "Zoom")));
+        texts.extend(tray);
         for view in one_view_per_row() {
             texts.push((view.badge.id(), strings.text(&view.badge)));
             match view.picture {
@@ -248,6 +253,7 @@ mod tests {
             .iter()
             .chain(START_IDS)
             .chain(WINDOW_IDS)
+            .chain(TRAY_IDS)
             .copied()
             .collect();
         let locales = [Locale::En, Locale::Ko, Locale::Pseudo];

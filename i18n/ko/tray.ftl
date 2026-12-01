@@ -1,0 +1,10 @@
+# The tray menu's own items (docs/ui-spec.md section 5) and the sentence
+# shown when its Quit is refused. `$app` is an application's name; no
+# particle that depends on its final consonant follows it.
+
+tray-open = 가림 열기
+tray-quit = 가림 종료
+# draft (M6): not yet confirmed by the maintainer
+tray-quit-refused = { $app }에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요.
+# draft (M6): not yet confirmed by the maintainer
+tray-quit-refused-no-app = 어떤 앱에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요.
