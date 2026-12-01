@@ -31,6 +31,9 @@ libc.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }
 
 [dev-dependencies]
+# `fake_plan` and `run_cover`, with which `tests/cover_artwork.rs` draws one
+# region with the bundled pictures.
+garim-core = { workspace = true, features = ["test-support"] }
 # The fakes the pipeline's tests drive it with; only a dev-dependency may
 # enable these test-only features (garim-core's convention test checks).
 garim-capture = { workspace = true, features = ["fake"] }
