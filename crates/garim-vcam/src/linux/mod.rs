@@ -18,8 +18,9 @@
 //! conversion, and a buffer is never queued without being written first;
 //! every failed fill or queue closes the device (its maps first); no frame
 //! byte, buffer address or path is logged, only call names, `errno`
-//! values, counts and the node's number; a send allocates nothing in any
-//! state.
+//! values, counts, the node's number, a take's cause and recovery, and the
+//! module's version (escaped, at most 64 bytes); a send allocates nothing
+//! in any state.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -34,8 +35,9 @@ mod tests;
 use std::num::NonZeroU32;
 
 use garim_core::{FrameSize, OutputFrame, OutputLoan, Published, Recovery, Stage, StageError};
+use tracing::field::DisplayValue;
 
-use self::device::{Errno, Node, Nodes, RealNodes};
+use self::device::{Errno, ModuleVersion, Node, Nodes, RealNodes};
 use self::take::{Cause, Hold, Refused, TakeOutcome, take};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::sealed::Sealed;
@@ -231,6 +233,11 @@ struct Camera<N: Nodes> {
     /// one is not warned again; cleared by a frame sent and by `stop`, not
     /// by a take, which follows every failure.
     queue_trouble: Option<i32>,
+    /// The module's version (or the `errno` of its read) last logged at
+    /// `info` when the device was taken; `None` until then. Not cleared by
+    /// `stop` or a lost device: the module is the same unless reloaded, and
+    /// every take reads it again to see a reload.
+    logged_version: Option<Result<ModuleVersion, Errno>>,
 }
 
 /// `len` zero bytes, or `Fatal` when they cannot be allocated (an abort
@@ -271,6 +278,7 @@ impl<N: Nodes> Camera<N> {
             held: None,
             last_refusal: None,
             queue_trouble: None,
+            logged_version: None,
         })
     }
 
@@ -280,12 +288,18 @@ impl<N: Nodes> Camera<N> {
         }
         self.signals.set_session(SessionState::NotFeeding);
         let outcome = take(&mut self.nodes, &self.placeholder);
+        let version = self.nodes.module_version();
         self.note_held(match outcome {
             Ok(TakeOutcome::Held(hold)) => Some(hold),
             _ => None,
         });
         match outcome {
-            Ok(TakeOutcome::Owner { node, buffers }) => {
+            Ok(TakeOutcome::Owner {
+                node,
+                number,
+                buffers,
+            }) => {
+                self.log_taken(number, buffers, version);
                 self.state = State::Feeding {
                     node,
                     buffers,
@@ -301,7 +315,7 @@ impl<N: Nodes> Camera<N> {
                 Err(WAIT_FOR_DEVICE)
             }
             Err(refused) => {
-                self.log_refusal(refused);
+                self.log_refusal(refused, version);
                 if refused.session == SessionState::DriverAbsent {
                     self.signals.set_session(SessionState::DriverAbsent);
                     self.signals.set_readers(ReaderCount::Known(0));
@@ -380,13 +394,47 @@ impl<N: Nodes> Camera<N> {
         self.held = held;
     }
 
-    /// A refusal is warned once per cause: the host calls `start` again on
-    /// every pass while it fails.
-    fn log_refusal(&mut self, refused: Refused) {
-        if self.last_refusal == Some(refused.cause) {
-            tracing::debug!(cause = ?refused.cause, "Garim Camera's device was not taken");
+    /// The take at `info` when the module's version differs from the last
+    /// one logged here, else at `debug`: a report then names the module it
+    /// ran on without a line per pass while a send keeps failing.
+    fn log_taken(
+        &mut self,
+        number: u32,
+        buffers: NonZeroU32,
+        version: Result<ModuleVersion, Errno>,
+    ) {
+        let buffers = buffers.get();
+        let (shown, version_errno) = version_fields(version);
+        if self.logged_version == Some(version) {
+            tracing::debug!(
+                number,
+                buffers,
+                version = shown,
+                version_errno,
+                "Garim Camera's device is taken"
+            );
         } else {
-            tracing::warn!(cause = ?refused.cause, recovery = ?refused.error.recovery, "Garim Camera's device was not taken");
+            tracing::info!(
+                number,
+                buffers,
+                version = shown,
+                version_errno,
+                "Garim Camera's device is taken"
+            );
+            self.logged_version = Some(version);
+        }
+    }
+
+    /// A refusal is warned once per cause: the host calls `start` again on
+    /// every pass while it fails. The warning is deduplicated by cause only,
+    /// so a reloaded module refused for the same cause shows its new version
+    /// at `debug`.
+    fn log_refusal(&mut self, refused: Refused, version: Result<ModuleVersion, Errno>) {
+        let (shown, version_errno) = version_fields(version);
+        if self.last_refusal == Some(refused.cause) {
+            tracing::debug!(cause = ?refused.cause, version = shown, version_errno, "Garim Camera's device was not taken");
+        } else {
+            tracing::warn!(cause = ?refused.cause, recovery = ?refused.error.recovery, version = shown, version_errno, "Garim Camera's device was not taken");
         }
         self.last_refusal = Some(refused.cause);
     }
@@ -443,6 +491,17 @@ impl<N: Nodes> Camera<N> {
         self.state = State::Stopped;
         self.signals.set_session(session);
         self.signals.set_readers(readers);
+    }
+}
+
+/// The module's version as a log field, or the `errno` of its read; a
+/// field that is `None` is not recorded.
+fn version_fields(
+    version: Result<ModuleVersion, Errno>,
+) -> (Option<DisplayValue<ModuleVersion>>, Option<i32>) {
+    match version {
+        Ok(version) => (Some(tracing::field::display(version)), None),
+        Err(errno) => (None, Some(errno.0)),
     }
 }
 

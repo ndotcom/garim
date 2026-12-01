@@ -20,8 +20,8 @@ use garim_core::{
 };
 
 use super::device::{
-    Capabilities, Errno, Event, Node, NodeNumbers, Nodes, PixFormat, RealNodes, field_is,
-    image_fits, name_matches, video_number,
+    Capabilities, Errno, Event, ModuleVersion, Node, NodeNumbers, Nodes, PixFormat, RealNodes,
+    field_is, image_fits, name_matches, video_number,
 };
 use super::sys::{
     CID_KEEP_FORMAT, CID_SUSTAIN_FRAMERATE, CID_TIMEOUT, CID_TIMEOUT_IMAGE_IO, USAGE_UBUNTU,
@@ -228,6 +228,9 @@ struct Shared {
     written: RefCell<Vec<u8>>,
     /// Nodes opened and not yet dropped.
     open: Cell<usize>,
+    /// The module's version reads, counted apart from `log` so the calls of
+    /// a take stay in the order the take makes them.
+    version_reads: Cell<usize>,
 }
 
 impl Shared {
@@ -511,6 +514,8 @@ impl Node for ScriptedNode {
 struct Scripted {
     names: Vec<(u32, &'static [u8])>,
     opens: VecDeque<Result<Answers, Errno>>,
+    /// The module's version for each take in turn; past them, 0.15.3.
+    versions: VecDeque<Result<ModuleVersion, Errno>>,
     next_id: usize,
     shared: Rc<Shared>,
 }
@@ -520,6 +525,22 @@ impl Scripted {
         self.opens.push_back(answer);
         self
     }
+
+    fn version_then(mut self, answer: Result<ModuleVersion, Errno>) -> Scripted {
+        self.versions.push_back(answer);
+        self
+    }
+}
+
+/// A version attribute holding `text`, read into a zeroed buffer.
+fn version(text: &str) -> ModuleVersion {
+    version_in([0; 64], text.as_bytes())
+}
+
+/// `text` read into `buffer`, which keeps what it held past it.
+fn version_in(mut buffer: [u8; 64], text: &[u8]) -> ModuleVersion {
+    buffer[..text.len()].copy_from_slice(text);
+    ModuleVersion::new(buffer, text.len())
 }
 
 impl Nodes for Scripted {
@@ -551,6 +572,14 @@ impl Nodes for Scripted {
             granted: Cell::new(0),
         })
     }
+
+    fn module_version(&mut self) -> Result<ModuleVersion, Errno> {
+        self.shared
+            .version_reads
+            .set(self.shared.version_reads.get() + 1);
+        let answer = self.versions.pop_front();
+        answer.unwrap_or_else(|| Ok(version("0.15.3\n")))
+    }
 }
 
 /// One device labelled Garim Camera at `/dev/video10`.
@@ -558,12 +587,14 @@ fn device() -> Scripted {
     Scripted {
         names: vec![(10, b"Garim Camera\n")],
         opens: VecDeque::new(),
+        versions: VecDeque::new(),
         next_id: 0,
         shared: Rc::new(Shared {
             log: RefCell::new(Vec::with_capacity(4096)),
             image: RefCell::new(Vec::with_capacity(YUYV_LEN)),
             written: RefCell::new(Vec::with_capacity(YUYV_LEN)),
             open: Cell::new(0),
+            version_reads: Cell::new(0),
         }),
     }
 }
@@ -2042,8 +2073,100 @@ fn the_held_state_is_logged_when_it_begins_and_ends() {
         assert_eq!(camera.start(), Ok(()));
         assert_eq!(camera.start(), Ok(()));
     });
-    assert_eq!(logged.infos, 2, "once when it begins, once when it ends");
+    // The third is the take's line, which carries the module's version.
+    assert_eq!(logged.infos, 3, "once when it begins, once when it ends");
     assert_eq!(logged.warnings, 0);
+}
+
+// --- the module's version ------------------------------------------------------
+
+#[test]
+fn the_version_is_what_the_file_holds_less_one_newline() {
+    assert_eq!(version("0.15.3\n"), version("0.15.3"));
+    assert_eq!(version("0.15.3\n").to_string(), "0.15.3");
+    let long = "v0.15.4-13-gd4af902-dirty";
+    assert_eq!(version(&format!("{long}\n")).to_string(), long);
+    assert_eq!(version("0.15.3\n\n").to_string(), "0.15.3\\n");
+    assert_eq!(version("").to_string(), "");
+    assert_ne!(version("0.15.3"), version("0.15.4"));
+    assert_ne!(version("0.15.3"), version("0.15.30"));
+}
+
+/// Only the bytes read are the version: a buffer that held something else
+/// past them reads as the same version.
+#[test]
+fn the_version_ignores_what_the_buffer_held_past_it() {
+    assert_eq!(version_in([0xAA; 64], b"0.15.3\n"), version("0.15.3\n"));
+    let full = ModuleVersion::new([b'9'; 64], 64);
+    assert_eq!(full.to_string().len(), 64);
+}
+
+#[test]
+fn an_odd_version_is_shown_escaped() {
+    let shown = version_in([0; 64], b"0.15\0 3\xe9\x1b").to_string();
+    assert_eq!(shown, "0.15\\x00 3\\xe9\\x1b");
+    assert!(
+        shown
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    );
+}
+
+/// One take after another, each after a `stop`: the line is at `info`
+/// exactly when the version read differs from the last one logged there.
+/// A set of versions seen would give 1, 1, 2, 2, ...; a read error never
+/// logged would give ..., 3, 3.
+#[test]
+fn a_take_logs_the_version_at_info_only_when_it_changes() {
+    let script = device()
+        .version_then(Ok(version("0.15.3\n")))
+        .version_then(Ok(version("0.15.3\n")))
+        .version_then(Ok(version("0.15.4\n")))
+        .version_then(Ok(version("0.15.3\n")))
+        .version_then(Err(Errno(libc::EACCES)))
+        .version_then(Ok(version("0.15.3\n")));
+    let (mut camera, _shared) = camera(script);
+    let mut infos = Vec::new();
+    for _ in 0..6 {
+        let ((), logged) = count_logs(|| {
+            assert_eq!(camera.start(), Ok(()));
+            camera.stop();
+        });
+        assert_eq!(logged.warnings, 0);
+        infos.push(infos.last().copied().unwrap_or(0) + logged.infos);
+    }
+    assert_eq!(infos, [1, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn stop_then_start_on_the_same_version_logs_at_debug() {
+    let (mut camera, _shared) = camera(device());
+    let ((), first) = count_logs(|| assert_eq!(camera.start(), Ok(())));
+    camera.stop();
+    let ((), second) = count_logs(|| assert_eq!(camera.start(), Ok(())));
+    assert_eq!((first.infos, second.infos), (1, 0));
+}
+
+/// `count_logs` sees no fields: the warning is counted, and the version
+/// was read in the call that refused.
+#[test]
+fn a_refused_take_logs_its_version() {
+    let answers = Answers::default()
+        .refuse_subscribe(USAGE_UPSTREAM, libc::EINVAL)
+        .refuse_subscribe(USAGE_UBUNTU, libc::EINVAL);
+    let (mut camera, shared) = camera(device().open_then(Ok(answers)));
+    let ((), logged) = count_logs(|| assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE)));
+    assert_eq!((logged.warnings, logged.infos), (1, 0));
+    assert_eq!(shared.version_reads.get(), 1);
+}
+
+#[test]
+fn an_unreadable_version_does_not_stop_the_take() {
+    let script = device().version_then(Err(Errno(libc::ENOENT)));
+    let (mut camera, _shared) = camera(script);
+    let ((), logged) = count_logs(|| assert_eq!(camera.start(), Ok(())));
+    assert_eq!(logged.infos, 1);
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
 }
 
 // --- allocation ----------------------------------------------------------------

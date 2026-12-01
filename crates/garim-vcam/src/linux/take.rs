@@ -57,9 +57,14 @@ pub(super) const FRAME_INTERVAL: (u32, u32) = (1, 30);
 
 /// What a take ended in when it did not fail.
 pub(super) enum TakeOutcome<D> {
-    /// This descriptor is the writer, set up, subscribed, primed and
-    /// streaming, with `buffers` output buffers mapped.
-    Owner { node: D, buffers: NonZeroU32 },
+    /// This descriptor is the writer of `/dev/video<number>`, set up,
+    /// subscribed, primed and streaming, with `buffers` output buffers
+    /// mapped.
+    Owner {
+        node: D,
+        number: u32,
+        buffers: NonZeroU32,
+    },
     /// The device is not ours to write now; nothing of ours is open.
     Held(Hold),
 }
@@ -183,8 +188,11 @@ pub(super) fn take<N: Nodes>(
     let Some(buffers) = prime(&mut node, placeholder)? else {
         return Ok(TakeOutcome::Held(Hold::BusyBuffers));
     };
-    tracing::debug!(number, buffers = buffers.get(), "the device is taken");
-    Ok(TakeOutcome::Owner { node, buffers })
+    Ok(TakeOutcome::Owner {
+        node,
+        number,
+        buffers,
+    })
 }
 
 /// Opens `video<number>`, checks it, asks for the format and proves the

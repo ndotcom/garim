@@ -9,6 +9,7 @@
 //! buffer address or a byte of a picture.
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
@@ -88,6 +89,49 @@ pub(super) trait Nodes {
     fn labelled(&mut self, label: &str, found: &mut NodeNumbers) -> Result<(), Errno>;
     /// `open(/dev/video<number>, O_RDWR | O_NONBLOCK | O_CLOEXEC)`.
     fn open(&mut self, number: u32) -> Result<Self::Node, Errno>;
+    /// The loaded module's `/sys/module/v4l2loopback/version`, read into a
+    /// buffer on the stack; the `errno` when it cannot be read.
+    fn module_version(&mut self) -> Result<ModuleVersion, Errno>;
+}
+
+/// The text of the module's `version` attribute: at most 64 bytes, less
+/// one trailing newline, unfiltered. Only the bytes read count: equality
+/// ignores what the buffer held past them. [`fmt::Display`] escapes every
+/// byte that is not printable ASCII, so nothing unprintable reaches a log.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ModuleVersion {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl ModuleVersion {
+    /// The first `len` bytes of `bytes` (at most all 64), less one
+    /// trailing newline.
+    pub(super) fn new(bytes: [u8; 64], len: usize) -> ModuleVersion {
+        let mut len = len.min(bytes.len());
+        if len > 0 && bytes[len - 1] == b'\n' {
+            len -= 1;
+        }
+        ModuleVersion { bytes, len }
+    }
+
+    fn text(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl PartialEq for ModuleVersion {
+    fn eq(&self, other: &ModuleVersion) -> bool {
+        self.text() == other.text()
+    }
+}
+
+impl Eq for ModuleVersion {}
+
+impl fmt::Display for ModuleVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.text().escape_ascii())
+    }
 }
 
 /// One open descriptor of a node; it closes when dropped.
@@ -149,6 +193,8 @@ const FRAME_BYTES: u32 = crate::yuyv::YUYV_LEN as u32;
 
 /// Where the kernel lists video nodes, one directory per node.
 const SYSFS_VIDEO4LINUX: &str = "/sys/class/video4linux";
+/// The loaded v4l2loopback module's version (ADR-0022).
+const MODULE_VERSION: &str = "/sys/module/v4l2loopback/version";
 
 /// The number of a sysfs entry named `video<digits>`; `None` for every
 /// other entry (vbi, radio, v4l-subdev, swradio, v4l-touch).
@@ -292,6 +338,12 @@ impl Nodes for RealNodes {
             maps: Vec::new(),
             file,
         })
+    }
+
+    fn module_version(&mut self) -> Result<ModuleVersion, Errno> {
+        let mut contents = [0; 64];
+        let len = read_attribute(Path::new(MODULE_VERSION), &mut contents)?;
+        Ok(ModuleVersion::new(contents, len))
     }
 }
 
