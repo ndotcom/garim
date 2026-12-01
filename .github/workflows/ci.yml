@@ -122,6 +122,10 @@ jobs:
           - { os: windows-latest, rid: win-x64 }
           - { os: windows-11-arm, rid: win-arm64 }
     runs-on: ${{ matrix.os }}
+    # One limit for the whole job, so a hung step fails in 30 minutes
+    # instead of GitHub's default of 360; it covers the camera extension's
+    # steps on macOS too.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - if: runner.os == 'Linux'
@@ -396,25 +400,20 @@ jobs:
       # pinned as OBS pins them (obsproject/obs-studio,
       # .github/workflows/build-project.yaml: runs-on macos-26, Xcode 26.5).
       # Signed builds are made on the maintainer's Mac with a newer Xcode, so
-      # the code must build clean on both; this proves 26.5 only. Each step
-      # has the 20 minutes the extension's own job had.
+      # the code must build clean on both; this proves 26.5 only. The job's
+      # timeout-minutes covers these steps.
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
         run: sudo xcode-select --switch /Applications/Xcode_26.5.app
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
         run: xcodebuild -version
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
         run: platform/macos/scripts/build.sh 1
       - name: test-picture tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
         run: >-
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -scheme TestPicture
           CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
-        timeout-minutes: 20
         run: xcrun swift-format lint --strict --recursive platform/macos
       # Last: the clippy step above does not fail the job by itself.
       - name: clippy failed
