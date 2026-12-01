@@ -2,8 +2,8 @@
 //! The Windows transport's send path allocates nothing: a send while
 //! feeding, and a `start` that is not due. A small counting allocator local
 //! to this test binary (the test-only exception in `rust.md`) counts the
-//! allocations made on this thread while it is armed; the transport's
-//! worker thread is not counted.
+//! allocations made on this thread while it is armed. The transport has no
+//! thread of its own; the reader watch's worker is another thread.
 
 #![cfg(windows)]
 #![expect(

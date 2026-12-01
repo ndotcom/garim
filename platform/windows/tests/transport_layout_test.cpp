@@ -31,6 +31,8 @@ static_assert(GARIM_FRAMES_SECTION_SIZE == 11059456ull,
               "the frames section of ADR-0021");
 static_assert(GARIM_READERS_SECTION_SIZE == 288ull,
               "the readers section of ADR-0021");
+static_assert(GARIM_LAYOUT_VERSION == 2u,
+              "the layout of ADR-0021's amendment of 2026-12-02");
 
 namespace {
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Windows transport's only FFI: owners for handles, descriptors and
 //! mapped views; creating the named objects; waiting, setting, the
-//! performance counter; the token's user and integrity level.
+//! performance counter; the token's user and integrity level, and whether
+//! the thread impersonates.
 //!
 //! Every other file of the transport uses the safe surface here. Shared
 //! words of a mapping are reached only as `&AtomicU32` (`AtomicU32::from_ptr`'s
@@ -35,7 +36,7 @@ use ::windows::Win32::System::Memory::{
 use ::windows::Win32::System::Performance::QueryPerformanceCounter;
 use ::windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetEvent,
-    WaitForMultipleObjects,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use ::windows::core::{PCWSTR, PWSTR};
 
@@ -57,10 +58,7 @@ const HEADER_WORDS: usize = FRAMES_HEADER_SIZE as usize / 4;
 /// Words in the readers section: its header and the records.
 pub(super) const TABLE_WORDS: usize = READERS_SECTION_SIZE as usize / 4;
 
-/// The medium integrity level's relative identifier (Microsoft,
-/// "Well-known SIDs": `SECURITY_MANDATORY_MEDIUM_RID`, `0x00002000`,
-/// "Medium integrity").
-pub(super) const MEDIUM_RID: u32 = 0x2000;
+pub(super) use super::watch_plan::MEDIUM_RID;
 
 /// The error codes a create call returns when its name is held.
 /// `ERROR_ALREADY_EXISTS` with a handle: an object of the same kind whose
@@ -278,6 +276,19 @@ pub(super) fn wait_two(first: &Handle, second: &Handle, ms: u32) -> Waited {
     }
 }
 
+/// Waits up to `ms` for `handle`: `First` when it is signalled.
+pub(super) fn wait_one(handle: &Handle, ms: u32) -> Waited {
+    // SAFETY: the handle is open and owned by a value the caller holds
+    // across the call, so it is not closed during the wait.
+    let event = unsafe { WaitForSingleObject(handle.0, ms) };
+    match event {
+        WAIT_TIMEOUT => Waited::TimedOut,
+        _ if event == WAIT_OBJECT_0 => Waited::First,
+        // SAFETY: reads this thread's last error, set by the failed wait.
+        _ => Waited::Failed(unsafe { GetLastError() }.0),
+    }
+}
+
 /// `QueryPerformanceCounter` in raw ticks: the stamp's clock, which
 /// Microsoft documents as consistent across processes. Never fails on
 /// Windows XP and later (Microsoft); a failure would read 0, which the
@@ -299,19 +310,34 @@ pub(super) fn counter() -> u64 {
 /// thread impersonating at low integrity is refused a medium label (error
 /// 1314), so the level that matters is the thread's.
 fn effective_token() -> Result<Handle, SysError> {
+    thread_token()?.map_or_else(process_token, Ok)
+}
+
+/// The calling thread's own token, `None` when it does not impersonate
+/// (`OpenThreadToken` answers `ERROR_NO_TOKEN`, Microsoft).
+fn thread_token() -> Result<Option<Handle>, SysError> {
     let mut token = HANDLE::default();
     // SAFETY: a pseudo-handle and a writable local; the access check is made
     // against the process (`OpenAsSelf`), so an impersonating thread at a
     // lower level can still read its own token.
     match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) } {
-        Ok(()) => return Ok(Handle(token)),
-        Err(error) if code_of(&error) != ERROR_NO_TOKEN.0 => return Err(SysError(code_of(&error))),
-        Err(_) => {}
+        Ok(()) => Ok(Some(Handle(token))),
+        Err(error) if code_of(&error) == ERROR_NO_TOKEN.0 => Ok(None),
+        Err(error) => Err(SysError(code_of(&error))),
     }
+}
+
+fn process_token() -> Result<Handle, SysError> {
+    let mut token = HANDLE::default();
     // SAFETY: a pseudo-handle and a writable local.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
         .map_err(|error| SysError(code_of(&error)))?;
     Ok(Handle(token))
+}
+
+/// Whether the calling thread impersonates (has a token of its own).
+pub(super) fn impersonating() -> Result<bool, SysError> {
+    Ok(thread_token()?.is_some())
 }
 
 /// One token information class into a buffer aligned for any of its
@@ -368,7 +394,16 @@ fn sid_text(sid: PSID) -> Result<String, SysError> {
 /// The effective token's integrity level as its relative identifier
 /// (`MEDIUM_RID` for medium).
 pub(super) fn integrity_rid() -> Result<u32, SysError> {
-    let buffer = token_information(&effective_token()?, TokenIntegrityLevel)?;
+    rid_of(&effective_token()?)
+}
+
+/// The process token's integrity level, whatever the thread impersonates.
+pub(super) fn process_integrity_rid() -> Result<u32, SysError> {
+    rid_of(&process_token()?)
+}
+
+fn rid_of(token: &Handle) -> Result<u32, SysError> {
+    let buffer = token_information(token, TokenIntegrityLevel)?;
     // SAFETY: the call filled the buffer with a `TOKEN_MANDATORY_LABEL`
     // whose SID points into the buffer; an integrity SID has one
     // subauthority at least, and the last one is the level.

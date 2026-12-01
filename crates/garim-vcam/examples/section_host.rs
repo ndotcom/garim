@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A test host for the Windows filter: feeds frames into Garim Camera's
-//! objects under the product's names (ADR-0021), 30 a second, then stops.
+//! A test host for the Windows filter: makes the process's reader watch
+//! (`Readers` and `Wake`), then feeds frames into `Frames` under the
+//! product's names (ADR-0021 and its amendment of 2026-12-02), 30 a
+//! second, then stops.
 //!
 //! `cargo run -p garim-vcam --example section_host -- 20` feeds neutral
 //! frames for the seconds given (10 when none).
@@ -13,15 +15,26 @@
 //! for 1. The pattern goes through `compose` with a test cover, the one way
 //! chosen pixels reach an `OutputFrame`.
 //!
-//! Gives up with exit status 1 after ten seconds of `WaitForDevice` (the
-//! names held by another program) or on any other failure, with one line
-//! saying which; prints counts only.
+//! `--expect <max>,<last> --within <seconds>`, after either form, ends the
+//! run as soon as the watch's count has been `max` (and never more) and
+//! then `last`, feeding or not; when that has not happened within the
+//! seconds given (counted from the start) it fails. The filter's graph
+//! tests use it to see readers counted and let go.
+//!
+//! At exit it prints `readers max=<n> last=<n|unknown> held=<bool>`: the
+//! largest count the watch reported, the last one, and whether another
+//! program held the table's names. Gives up with exit status 1 after ten
+//! seconds of `WaitForDevice` (the names held by another program) or on
+//! any other failure, with one line saying which; prints counts only.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::io::Write;
     let mut err = std::io::stderr();
-    match host::run() {
+    let mut watching = host::Watching::new(garim_vcam::system_reader_watch());
+    let result = host::run(&mut watching);
+    let _ = writeln!(std::io::stdout(), "section_host: {}", watching.line());
+    match result {
         Ok(sent) => {
             let _ = writeln!(std::io::stdout(), "section_host: sent {sent} frames");
             std::process::ExitCode::SUCCESS
@@ -43,7 +56,7 @@ mod host {
         CaptureGeneration, CaptureTime, Cover, CoverInput, FrameBuffer, FrameMut, FrameSize,
         OutputFrame, PixelFormat, PolicyConfig, PolicyOutput, Recovery, StageError, compose,
     };
-    use garim_vcam::{SectionCamera, SendOutcome, VirtualCamera};
+    use garim_vcam::{ReaderCount, ReaderWatch, SectionCamera, SendOutcome, VirtualCamera};
 
     const FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
     const START_BOUND: Duration = Duration::from_secs(10);
@@ -51,8 +64,7 @@ mod host {
     const MOST_SECONDS: u64 = 86_400;
     /// The most pattern frames asked for: about 55 minutes.
     const MOST_FRAMES: u64 = 100_000;
-    const USAGE: &str =
-        "usage: section_host [seconds, 1 to 86400; 10 when none] | --pattern <frames, 1 to 100000>";
+    const USAGE: &str = "usage: section_host [seconds, 1 to 86400; 10 when none] | --pattern <frames, 1 to 100000> [--expect <max>,<last> --within <seconds, 1 to 86400>]";
 
     /// The pattern's field, BGRA; `kPatternBgra` in the probe's sink.
     const FIELD: [u8; 4] = [0xE0, 0x30, 0x20, 0xFF];
@@ -66,44 +78,152 @@ mod host {
         Pattern { frames: u64 },
     }
 
-    fn mode() -> Result<Mode, String> {
-        let mut args = std::env::args().skip(1);
-        let usage = || String::from(USAGE);
-        let mode = match args.next() {
-            None => Mode::Neutral { seconds: 10 },
-            Some(flag) if flag == "--pattern" => {
-                let frames = args.next().ok_or_else(usage)?;
-                let frames = frames.parse::<u64>().map_err(|_| usage())?;
-                if !(1..=MOST_FRAMES).contains(&frames) {
+    /// The count `--expect` waits for, and until when.
+    #[derive(Clone, Copy)]
+    struct Expect {
+        max: u32,
+        last: u32,
+        deadline: Instant,
+    }
+
+    fn usage() -> String {
+        String::from(USAGE)
+    }
+
+    fn number(text: Option<String>, most: u64) -> Result<u64, String> {
+        let value = text
+            .ok_or_else(usage)?
+            .parse::<u64>()
+            .map_err(|_| usage())?;
+        if (1..=most).contains(&value) {
+            Ok(value)
+        } else {
+            Err(usage())
+        }
+    }
+
+    fn args() -> Result<(Mode, Option<Expect>), String> {
+        let started = Instant::now();
+        let mut args = std::env::args().skip(1).peekable();
+        let mode = match args.peek().map(String::as_str) {
+            None | Some("--expect") => Mode::Neutral { seconds: 10 },
+            Some("--pattern") => {
+                args.next();
+                Mode::Pattern {
+                    frames: number(args.next(), MOST_FRAMES)?,
+                }
+            }
+            Some(_) => Mode::Neutral {
+                seconds: number(args.next(), MOST_SECONDS)?,
+            },
+        };
+        let expect = match args.next() {
+            None => None,
+            Some(flag) if flag == "--expect" => {
+                let pair = args.next().ok_or_else(usage)?;
+                let (max, last) = pair.split_once(',').ok_or_else(usage)?;
+                let max = max.parse::<u32>().map_err(|_| usage())?;
+                let last = last.parse::<u32>().map_err(|_| usage())?;
+                if args.next().as_deref() != Some("--within") {
                     return Err(usage());
                 }
-                Mode::Pattern { frames }
+                let within = number(args.next(), MOST_SECONDS)?;
+                let deadline = started + Duration::from_secs(within);
+                Some(Expect {
+                    max,
+                    last,
+                    deadline,
+                })
             }
-            Some(text) => {
-                let seconds = text.parse::<u64>().map_err(|_| usage())?;
-                if !(1..=MOST_SECONDS).contains(&seconds) {
-                    return Err(usage());
-                }
-                Mode::Neutral { seconds }
-            }
+            Some(_) => return Err(usage()),
         };
         if args.next().is_some() {
             return Err(usage());
         }
-        Ok(mode)
+        Ok((mode, expect))
     }
 
-    /// Feeds as asked; the number of frames sent, or why not.
-    pub(super) fn run() -> Result<u64, String> {
-        let mode = mode()?;
+    /// What the process's reader watch has reported, and the expectation.
+    pub(super) struct Watching {
+        watch: Option<ReaderWatch>,
+        max: u32,
+        last: ReaderCount,
+        /// The count has been `expect.max`.
+        reached_max: bool,
+        expect: Option<Expect>,
+    }
+
+    impl Watching {
+        pub(super) fn new(watch: Option<ReaderWatch>) -> Watching {
+            Watching {
+                watch,
+                max: 0,
+                last: ReaderCount::Unknown,
+                reached_max: false,
+                expect: None,
+            }
+        }
+
+        fn look(&mut self) {
+            self.last = self
+                .watch
+                .as_ref()
+                .map_or(ReaderCount::Unknown, ReaderWatch::readers);
+            if let ReaderCount::Known(count) = self.last {
+                self.max = self.max.max(count);
+                if self.expect.is_some_and(|expect| count == expect.max) {
+                    self.reached_max = true;
+                }
+            }
+        }
+
+        /// Whether the run may end: the expectation met. `Err` once its
+        /// deadline has passed unmet.
+        fn done(&mut self) -> Result<bool, String> {
+            self.look();
+            let Some(expect) = self.expect else {
+                return Ok(false);
+            };
+            let met = self.reached_max
+                && self.max == expect.max
+                && self.last == ReaderCount::Known(expect.last);
+            if !met && Instant::now() >= expect.deadline {
+                return Err(format!(
+                    "the reader count was not {} then {} in time",
+                    expect.max, expect.last
+                ));
+            }
+            Ok(met)
+        }
+
+        pub(super) fn line(&self) -> String {
+            let last = match self.last {
+                ReaderCount::Known(count) => count.to_string(),
+                ReaderCount::Unknown => String::from("unknown"),
+            };
+            let held = self.watch.as_ref().is_some_and(ReaderWatch::held);
+            format!("readers max={} last={last} held={held}", self.max)
+        }
+    }
+
+    /// Feeds as asked, then waits for the expectation if one is given and
+    /// not yet met; the number of frames sent, or why not.
+    pub(super) fn run(watching: &mut Watching) -> Result<u64, String> {
+        let (mode, expect) = args()?;
+        watching.expect = expect;
         let size = FrameSize::new(1280, 720).map_err(|error| format!("{error:?}"))?;
         let mut camera = SectionCamera::new(size).map_err(|error| format!("new: {error:?}"))?;
         start(&mut camera)?;
         let sent = match mode {
-            Mode::Neutral { seconds } => feed_neutral(&mut camera, seconds)?,
-            Mode::Pattern { frames } => feed_pattern(&mut camera, size, frames)?,
+            Mode::Neutral { seconds } => feed_neutral(&mut camera, seconds, watching)?,
+            Mode::Pattern { frames } => feed_pattern(&mut camera, size, frames, watching)?,
         };
         camera.stop();
+        if watching.expect.is_some() {
+            while !watching.done()? {
+                std::thread::sleep(FRAME_INTERVAL);
+            }
+        }
         Ok(sent)
     }
 
@@ -114,10 +234,14 @@ mod host {
         }
     }
 
-    fn feed_neutral(camera: &mut SectionCamera, seconds: u64) -> Result<u64, String> {
+    fn feed_neutral(
+        camera: &mut SectionCamera,
+        seconds: u64,
+        watching: &mut Watching,
+    ) -> Result<u64, String> {
         let end = Instant::now() + Duration::from_secs(seconds);
         let mut count = 0;
-        while Instant::now() < end {
+        while Instant::now() < end && !watching.done()? {
             sent(camera.send_with(|loan| {
                 let id = loan.id();
                 OutputFrame::neutral(loan).publish(id).ok()
@@ -134,6 +258,7 @@ mod host {
         camera: &mut SectionCamera,
         size: FrameSize,
         frames: u64,
+        watching: &mut Watching,
     ) -> Result<u64, String> {
         // One input frame and one plan for it, kept for the whole run: the
         // plan always matches its frame, so `compose` calls the cover.
@@ -149,6 +274,9 @@ mod host {
         let mut cover = Pattern::new(size.width() as usize);
         let mut deadline = Instant::now();
         for index in 0..frames {
+            if watching.done()? {
+                return Ok(index);
+            }
             // The index is 16 bits on screen; it wraps after 65536 frames.
             cover.set_index((index & 0xFFFF) as u16);
             sent(camera.send_with(|loan| {

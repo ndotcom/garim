@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The three named objects of ADR-0021, their names and their security
-//! descriptors, created together or not at all.
+//! descriptors. Two owners create them (ADR-0021, amendment of
+//! 2026-12-02): the transport `Frames` alone, at each start
+//! ([`FramesObject`]); the reader watch `Readers` and `Wake` together or
+//! not at all, once for the life of the process ([`TableObjects`]).
 //!
 //! Each descriptor is one SDDL string, as Microsoft's low-integrity sample
 //! builds its label ("Designing Applications to Run at a Low Integrity
@@ -22,7 +25,8 @@ use super::layout::{
 };
 use super::sys::{self, Created, FramesView, Handle, SysError, TableView};
 
-/// The three objects' names as NUL-terminated wide strings, built once.
+/// The three objects' names as NUL-terminated wide strings, built once;
+/// each owner creates only its own.
 #[derive(Debug)]
 pub(super) struct Names {
     frames: Vec<u16>,
@@ -100,7 +104,7 @@ pub(super) fn wake_sddl(user: &str) -> String {
 }
 
 /// The three descriptors as NUL-terminated wide strings, built once for
-/// the user the transport runs as. No `Debug`: they hold the user's SID.
+/// the user the host runs as. No `Debug`: they hold the user's SID.
 pub(super) struct Descriptors {
     frames: Vec<u16>,
     readers: Vec<u16>,
@@ -120,7 +124,7 @@ impl Descriptors {
 /// Why the objects could not be made.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CreateError {
-    /// One of the names is held by another object.
+    /// A name is held by another object.
     Taken,
     /// A system call failed.
     System(SysError),
@@ -132,12 +136,23 @@ impl From<SysError> for CreateError {
     }
 }
 
-/// The three objects, created, with `Frames` and `Readers` mapped for
-/// writing through their creating handles.
+/// `Frames`, created and mapped for writing through its creating handle.
 #[derive(Debug)]
-pub(super) struct Objects {
+pub(super) struct FramesObject {
     pub(super) frames: Handle,
-    pub(super) frames_view: FramesView,
+    pub(super) view: FramesView,
+}
+
+/// `Readers` and `Wake`, created, with `Readers` mapped for writing
+/// through its creating handle.
+#[derive(Debug)]
+pub(super) struct TableObjects {
+    /// Kept open beside its view for the watch's life; only the tests read
+    /// it (its descriptor).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "held open, read only by the tests")
+    )]
     pub(super) readers: Handle,
     pub(super) table: TableView,
     pub(super) wake: Handle,
@@ -150,27 +165,39 @@ fn made(created: Created) -> Result<Handle, CreateError> {
     }
 }
 
-impl Objects {
-    /// Creates `Frames`, `Readers` and `Wake`, in that order, and maps the
-    /// two sections. A held name or a failure at any step drops what was
-    /// made and returns `Taken` or `System`.
-    pub(super) fn create(names: &Names, descriptors: &Descriptors) -> Result<Objects, CreateError> {
+impl FramesObject {
+    /// Creates `Frames` and maps it. A held name or a failed call drops
+    /// what was made and returns `Taken` or `System`.
+    pub(super) fn create(
+        names: &Names,
+        descriptors: &Descriptors,
+    ) -> Result<FramesObject, CreateError> {
         let frames = made(sys::create_section(
             &names.frames,
             FRAMES_SECTION_SIZE,
             &descriptors.frames,
         )?)?;
+        let view = sys::map_frames(&frames)?;
+        Ok(FramesObject { frames, view })
+    }
+}
+
+impl TableObjects {
+    /// Creates `Readers`, then `Wake`, and maps the table. A held name or
+    /// a failure at any step drops what was made (a `Readers` just created
+    /// is closed when `Wake` is taken) and returns `Taken` or `System`.
+    pub(super) fn create(
+        names: &Names,
+        descriptors: &Descriptors,
+    ) -> Result<TableObjects, CreateError> {
         let readers = made(sys::create_section(
             &names.readers,
             READERS_SECTION_SIZE,
             &descriptors.readers,
         )?)?;
         let wake = made(sys::create_event(&names.wake, &descriptors.wake)?)?;
-        let frames_view = sys::map_frames(&frames)?;
         let table = sys::map_table(&readers)?;
-        Ok(Objects {
-            frames,
-            frames_view,
+        Ok(TableObjects {
             readers,
             table,
             wake,

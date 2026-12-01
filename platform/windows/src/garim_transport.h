@@ -10,15 +10,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define GARIM_FRAMES_NAME L"Local\\GarimCamera.1.Frames"
-#define GARIM_READERS_NAME L"Local\\GarimCamera.1.Readers"
-#define GARIM_WAKE_NAME L"Local\\GarimCamera.1.Wake"
+#define GARIM_FRAMES_NAME L"Local\\GarimCamera.2.Frames"
+#define GARIM_READERS_NAME L"Local\\GarimCamera.2.Readers"
+#define GARIM_WAKE_NAME L"Local\\GarimCamera.2.Wake"
 
 /**
  * The layout version, the digit in the objects' names. A new layout takes
  * a new version and new names.
  */
-#define GARIM_LAYOUT_VERSION 1u
+#define GARIM_LAYOUT_VERSION 2u
 
 /**
  * `FramesHeader::magic`: the bytes "GRMF".
@@ -138,6 +138,20 @@
 #define GARIM_SCAN_GAP_MS 2000u
 
 /**
+ * While any record is claimed the host's reader watch beats at least this
+ * often (milliseconds); at every wake-up of its worker in any case. Nothing
+ * depends on the rate: a reader compares the beat for change only
+ * (ADR-0021, amendment of 2026-12-02).
+ */
+#define GARIM_HOST_BEAT_PERIOD_MS 250u
+
+/**
+ * A reader that saw no change of the host's beat for more than this, on its
+ * own clock, lets go of `Readers` and `Wake` (milliseconds).
+ */
+#define GARIM_HOST_BEAT_TIMEOUT_MS 1000u
+
+/**
  * Offset of `FramesHeader::magic`.
  */
 #define GARIM_FRAMES_OFFSET_MAGIC 0u
@@ -248,9 +262,14 @@
 #define GARIM_READERS_OFFSET_RECORD_SIZE 16u
 
 /**
+ * Offset of `ReadersHeader::host_beat`.
+ */
+#define GARIM_READERS_OFFSET_HOST_BEAT 20u
+
+/**
  * Offset of `ReadersHeader::reserved`.
  */
-#define GARIM_READERS_OFFSET_RESERVED 20u
+#define GARIM_READERS_OFFSET_RESERVED 24u
 
 /**
  * Offset of `ReaderRecord::token` in a record.
@@ -371,9 +390,16 @@ typedef struct GARIM_ReadersHeader {
    */
   uint32_t record_size;
   /**
+   * The host's beat: counted up, wrapping, at every wake-up of the
+   * host's reader watch while it lives, zero at creation. A reader
+   * compares it for change only, on its own clock; it is not an
+   * identity field and no check looks at its value.
+   */
+  uint32_t host_beat;
+  /**
    * Zero.
    */
-  uint32_t reserved[3];
+  uint32_t reserved[2];
 } GARIM_ReadersHeader;
 
 /**
@@ -463,6 +489,9 @@ static_assert(offsetof(GARIM_ReadersHeader, record_count) ==
 static_assert(offsetof(GARIM_ReadersHeader, record_size) ==
                   GARIM_READERS_OFFSET_RECORD_SIZE,
               "record_size");
+static_assert(offsetof(GARIM_ReadersHeader, host_beat) ==
+                  GARIM_READERS_OFFSET_HOST_BEAT,
+              "host_beat");
 static_assert(offsetof(GARIM_ReadersHeader, reserved) ==
                   GARIM_READERS_OFFSET_RESERVED,
               "readers reserved");

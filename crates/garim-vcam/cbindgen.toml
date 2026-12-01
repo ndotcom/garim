@@ -17,9 +17,9 @@ line_endings = "LF"
 # compares them with the constants in layout.rs.
 after_includes = '''
 
-#define GARIM_FRAMES_NAME L"Local\\GarimCamera.1.Frames"
-#define GARIM_READERS_NAME L"Local\\GarimCamera.1.Readers"
-#define GARIM_WAKE_NAME L"Local\\GarimCamera.1.Wake"'''
+#define GARIM_FRAMES_NAME L"Local\\GarimCamera.2.Frames"
+#define GARIM_READERS_NAME L"Local\\GarimCamera.2.Readers"
+#define GARIM_WAKE_NAME L"Local\\GarimCamera.2.Wake"'''
 # Every C++ file that includes the header checks the layout in its own
 # compile; transport_layout_test.cpp includes it in every tree.
 trailer = '''
@@ -49,6 +49,7 @@ static_assert(offsetof(GARIM_ReadersHeader, layout_version) == GARIM_READERS_OFF
 static_assert(offsetof(GARIM_ReadersHeader, header_size) == GARIM_READERS_OFFSET_HEADER_SIZE, "readers header_size");
 static_assert(offsetof(GARIM_ReadersHeader, record_count) == GARIM_READERS_OFFSET_RECORD_COUNT, "record_count");
 static_assert(offsetof(GARIM_ReadersHeader, record_size) == GARIM_READERS_OFFSET_RECORD_SIZE, "record_size");
+static_assert(offsetof(GARIM_ReadersHeader, host_beat) == GARIM_READERS_OFFSET_HOST_BEAT, "host_beat");
 static_assert(offsetof(GARIM_ReadersHeader, reserved) == GARIM_READERS_OFFSET_RESERVED, "readers reserved");
 static_assert(sizeof(GARIM_ReaderRecord) == GARIM_RECORD_SIZE, "ReaderRecord size");
 static_assert(offsetof(GARIM_ReaderRecord, token) == GARIM_RECORD_OFFSET_TOKEN, "token");

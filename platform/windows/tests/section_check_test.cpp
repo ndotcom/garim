@@ -75,7 +75,8 @@ void a_section_of_another_layout_is_refused() {
   CHECK(check_frames_header(view, GARIM_FRAMES_HEADER_SIZE,
                             GARIM_FRAMES_SECTION_SIZE) ==
         HeaderVerdict::Accept);
-  test::store32(view, GARIM_FRAMES_OFFSET_LAYOUT_VERSION, 2);
+  test::store32(view, GARIM_FRAMES_OFFSET_LAYOUT_VERSION,
+                GARIM_LAYOUT_VERSION + 1u);
   CHECK(check_frames_header(view, GARIM_FRAMES_HEADER_SIZE,
                             GARIM_FRAMES_SECTION_SIZE) ==
         HeaderVerdict::LayoutVersion);
