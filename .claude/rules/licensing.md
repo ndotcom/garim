@@ -60,7 +60,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   (the C runtime, `delayimp.lib`) are system libraries under GPL-3.0
   section 1; they need no row in `THIRD_PARTY.md` (maintainer,
   2026-12-01).
-- Every release archive includes `LICENSE`, `THIRD_PARTY.md`, the generated
-  `THIRD_PARTY_LICENSES.html` (cargo-about) and each model's LICENSE/NOTICE.
+- Every release archive, and every installer or bundle made from it,
+  includes `LICENSE`, `THIRD_PARTY.md`, the generated
+  `THIRD_PARTY_LICENSES.html` (cargo-about), each model's LICENSE/NOTICE,
+  and the licence and notice files of every bundled asset under `assets/`,
+  at their repository paths (`scripts/package_asset_licences.sh`;
+  maintainer, 2026-12-01). A binary is never shipped without them.
 - Source for the exact release tag must be available (GPL §6): tags are
   pushed before binaries are published.

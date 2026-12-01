@@ -35,6 +35,10 @@ dispatch2.workspace = true
 windows.workspace = true
 windows-core.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+uoctl.workspace = true
+libc.workspace = true
+
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
 # The crate itself with `fake`, so the integration tests and the benchmark

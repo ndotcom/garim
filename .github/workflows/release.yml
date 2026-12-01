@@ -44,9 +44,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      # Pinned: about.hbs is this version's default template (THIRD_PARTY.md).
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-about
+          tool: cargo-about@0.9.3
       - run: cargo build --release --locked --target ${{ matrix.target }} -p garim-app
       - name: Third-party license bundle (GPL compliance)
         run: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.html
@@ -67,6 +68,10 @@ jobs:
           cp -r models dist/models
           # Local downloads; never released (the licence checker skips them).
           rm -rf dist/models/cache dist/models/optional
+          # The bundled assets' licence texts travel with every copy
+          # (Apache-2.0 4(a) for Noto Emoji, OFL-1.1 condition 2 for
+          # Pretendard), at the paths THIRD_PARTY.md cites.
+          bash scripts/package_asset_licences.sh dist
           cp "$bin" dist/
           (cd dist && tar czf "../$name.tar.gz" .)
       - uses: actions/upload-artifact@v7

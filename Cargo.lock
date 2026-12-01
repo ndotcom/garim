@@ -1580,6 +1580,7 @@ dependencies = [
  "dispatch2",
  "garim-capture",
  "garim-core",
+ "libc",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-core-foundation",
@@ -1589,6 +1590,7 @@ dependencies = [
  "proptest",
  "thiserror 2.0.21",
  "tracing",
+ "uoctl",
  "windows",
  "windows-core",
  "yuv",
@@ -4286,6 +4288,15 @@ name = "unty-next"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16062d030850f35054e37746427b9febb74a2f24c9c6dd6fa2d0c13c5f53221e"
+
+[[package]]
+name = "uoctl"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82a1984060a018034bd16642b1c25a2178cf211c3930abb0099f01e995b38eeb"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "uuid"

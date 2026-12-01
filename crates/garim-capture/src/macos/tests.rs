@@ -45,11 +45,12 @@ use super::choose::kind_for_code;
 use super::delegate::{
     LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
 };
-use super::session::{OpenGuard, SessionParts, observe, set_delegate, timeout_hook};
+use super::session::{SessionParts, observe, set_delegate, timeout_hook};
 use crate::capture::{Capture, CaptureRequest, DeviceId};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
 use crate::handoff::{FrameReceiver, PooledFrame, hand_off, output_for};
+use crate::open_guard::OpenGuard;
 
 // --- the counting allocator: `rust.md`'s `unsafe` rule allows test code a
 // counting `GlobalAlloc` (approved by the maintainer on 2026-11-30) ------

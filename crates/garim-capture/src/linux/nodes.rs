@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Which `/dev/video*` nodes are cameras, and what each offers.
+//!
+//! A node is a camera when its `device_caps` (the node's own capabilities,
+//! not `capabilities`, which a UVC driver fills with the union of the
+//! camera's two nodes) has single-planar capture and streaming and no
+//! metadata capture: OBS, libwebrtc and GStreamer test the same field;
+//! FFmpeg's use of `capabilities` lists the metadata node
+//! (`a6-linux-precedents.md` L1). A node that also outputs is listed (OBS,
+//! libwebrtc); a multi-planar-only node is not (Chromium, OBS, libwebrtc,
+//! L2). Only discrete sizes and intervals are listed.
+//!
+//! Every enumeration is bounded, so a driver that never answers `EINVAL`
+//! cannot spin the caller; the bounds limit a loop and say nothing about
+//! real devices. Every descriptor opened here is closed on every path.
+
+use std::path::{Path, PathBuf};
+
+use garim_core::{CaptureErrorKind, FrameSize, StageError};
+
+use super::calls::{CallResult, Calls, Errno, Fd};
+use super::sys::{
+    BUF_TYPE_VIDEO_CAPTURE, CAP_META_CAPTURE, CAP_STREAMING, CAP_VIDEO_CAPTURE, Capability,
+    FRMIVAL_TYPE_DISCRETE, FRMSIZE_TYPE_DISCRETE, FmtDesc, Fract, FrmIvalEnum, FrmSizeEnum, Zeroed,
+};
+use crate::capture::{Device, DeviceId};
+
+/// At most this many pixel formats per node.
+const MAX_FORMATS: u32 = 64;
+/// At most this many frame sizes per pixel format.
+const MAX_SIZES: u32 = 256;
+/// At most this many frame intervals per size.
+const MAX_INTERVALS: u32 = 64;
+
+/// One discrete size of one pixel format, with its discrete intervals
+/// (each with a non-zero numerator and denominator), as the driver listed
+/// them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Mode {
+    pub(crate) pixel_format: u32,
+    pub(crate) size: FrameSize,
+    pub(crate) intervals: Vec<Fract>,
+}
+
+/// The `video<N>` entries of `dir`, by `N`; empty when `dir` cannot be
+/// read.
+pub(crate) fn video_nodes(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, PathBuf)> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix("video")?;
+            let number = number
+                .parse()
+                .ok()
+                .filter(|_| number.bytes().all(|b| b.is_ascii_digit()))?;
+            Some((number, entry.path()))
+        })
+        .collect();
+    nodes.sort_unstable();
+    nodes.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The cameras among `nodes`. A node that does not open or answer is
+/// left out, as Chromium's `GetDevicesInfo`
+/// (`media/capture/video/linux/video_capture_device_factory_v4l2.cc`
+/// L191-194, `continue` after a failed open) and OBS's `v4l2_device_list`
+/// (`plugins/linux-v4l2/v4l2-input.c` L373-375) do. Unlike them, when no
+/// camera is listed and some node refused access (`EACCES`, `EPERM`), the
+/// answer is `capture(Permission)`, not an empty list: a user outside the
+/// `video` group is told why, as the capture trait promises.
+pub(crate) fn list_cameras(
+    calls: &impl Calls,
+    nodes: &[PathBuf],
+) -> Result<Vec<Device>, StageError> {
+    let mut refused = false;
+    let mut cameras = Vec::new();
+    for node in nodes {
+        match OpenNode::camera(calls, node) {
+            Ok(open) => cameras.extend(node.to_str().map(|id| Device {
+                id: DeviceId(id.to_owned()),
+                name: name_of(&open.capability.card),
+            })),
+            Err(Refused::Open(Errno(libc::EACCES | libc::EPERM))) => refused = true,
+            Err(_) => {}
+        }
+    }
+    if cameras.is_empty() && refused {
+        return Err(StageError::capture(CaptureErrorKind::Permission));
+    }
+    Ok(cameras)
+}
+
+/// The modes of the camera at `node`. Fails with `NotFound` when it is
+/// not a camera or goes away (`ENODEV`) while listing, and with the kind
+/// of its `open` errno otherwise; any other failing enumeration ends that
+/// list with what it found.
+pub(crate) fn camera_modes(calls: &impl Calls, node: &Path) -> Result<Vec<Mode>, StageError> {
+    let not_found = StageError::capture(CaptureErrorKind::NotFound);
+    let open = OpenNode::camera(calls, node).map_err(|refused| match refused {
+        Refused::Open(errno) => StageError::capture(open_error(errno)),
+        Refused::NotACamera => not_found,
+    })?;
+    modes_of(&open).map_err(|Gone| not_found)
+}
+
+fn modes_of(open: &OpenNode<'_, impl Calls>) -> Result<Vec<Mode>, Gone> {
+    let mut modes = Vec::new();
+    for pixel_format in bounded(MAX_FORMATS, "formats", |index| open.format(index))? {
+        let sizes = bounded(MAX_SIZES, "sizes", |index| open.size(pixel_format, index))?;
+        for size in sizes {
+            let intervals = bounded(MAX_INTERVALS, "intervals", |index| {
+                open.interval(pixel_format, size, index)
+            })?;
+            modes.push(Mode {
+                pixel_format,
+                size,
+                intervals,
+            });
+        }
+    }
+    Ok(modes)
+}
+
+/// The capture error kind for the errno of a failed `open` (design
+/// section 4).
+fn open_error(errno: Errno) -> CaptureErrorKind {
+    match errno.0 {
+        libc::EACCES | libc::EPERM => CaptureErrorKind::Permission,
+        libc::EBUSY => CaptureErrorKind::Busy,
+        libc::ENOENT | libc::ENODEV | libc::ENXIO => CaptureErrorKind::NotFound,
+        _ => CaptureErrorKind::Other,
+    }
+}
+
+/// One answer of an enumeration.
+enum Entry<T> {
+    Item(T),
+    /// A listed entry the backend cannot use; the list goes on.
+    Skip,
+    /// The end of the list, or a failure that ends it.
+    End,
+}
+
+/// The device went away while it was being listed (`ENODEV`).
+struct Gone;
+
+/// The entry for an enumeration call's result: `item` on success.
+fn entry<T>(result: CallResult<()>, item: impl FnOnce() -> Entry<T>) -> Result<Entry<T>, Gone> {
+    match result {
+        Ok(()) => Ok(item()),
+        Err(Errno(libc::ENODEV)) => Err(Gone),
+        Err(_) => Ok(Entry::End),
+    }
+}
+
+/// The items of `next(0)`, `next(1)`, ... up to the first `End`, making
+/// at most `limit` calls; reaching the limit is logged.
+fn bounded<T>(
+    limit: u32,
+    what: &str,
+    mut next: impl FnMut(u32) -> Result<Entry<T>, Gone>,
+) -> Result<Vec<T>, Gone> {
+    let mut found = Vec::new();
+    for index in 0..limit {
+        match next(index)? {
+            Entry::Item(item) => found.push(item),
+            Entry::Skip => {}
+            Entry::End => return Ok(found),
+        }
+    }
+    tracing::warn!(limit, what, "a capture device's list reached its bound");
+    Ok(found)
+}
+
+/// Whether the node's own capabilities make it a camera (module comment).
+fn is_camera(capability: &Capability) -> bool {
+    let caps = capability.device_caps;
+    let needed = CAP_VIDEO_CAPTURE | CAP_STREAMING;
+    caps & needed == needed && caps & CAP_META_CAPTURE == 0
+}
+
+/// `card` up to its first NUL; empty when that is not UTF-8.
+fn name_of(card: &[u8; 32]) -> String {
+    let end = card.iter().position(|&b| b == 0).unwrap_or(card.len());
+    std::str::from_utf8(&card[..end])
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// A node opened for queries, closed when dropped, so every path out of
+/// a listing closes it.
+struct OpenNode<'a, C: Calls> {
+    calls: &'a C,
+    fd: Fd,
+    capability: Capability,
+}
+
+/// Why a node is not an open camera.
+enum Refused {
+    /// `open` failed with this errno.
+    Open(Errno),
+    /// `QUERYCAP` failed, or the node is not a camera.
+    NotACamera,
+}
+
+impl<'a, C: Calls> OpenNode<'a, C> {
+    /// The node, open, when it opens, answers `QUERYCAP` and is a camera.
+    fn camera(calls: &'a C, node: &Path) -> Result<Self, Refused> {
+        let fd = calls.open(node).map_err(Refused::Open)?;
+        let mut open = OpenNode {
+            calls,
+            fd,
+            capability: Capability::zeroed(),
+        };
+        let capability = calls.query_capability(fd);
+        open.capability = capability.map_err(|_| Refused::NotACamera)?;
+        if is_camera(&open.capability) {
+            Ok(open)
+        } else {
+            Err(Refused::NotACamera)
+        }
+    }
+
+    fn format(&self, index: u32) -> Result<Entry<u32>, Gone> {
+        let mut desc = FmtDesc::zeroed();
+        desc.index = index;
+        desc.type_ = BUF_TYPE_VIDEO_CAPTURE;
+        let result = self.calls.enum_format(self.fd, &mut desc);
+        entry(result, || Entry::Item(desc.pixelformat))
+    }
+
+    /// The `index`th size. A size that is not discrete ends the list (a
+    /// stepwise or continuous list has one entry); a zero side is skipped.
+    fn size(&self, pixel_format: u32, index: u32) -> Result<Entry<FrameSize>, Gone> {
+        let mut size = FrmSizeEnum::zeroed();
+        size.index = index;
+        size.pixel_format = pixel_format;
+        let result = self.calls.enum_frame_sizes(self.fd, &mut size);
+        entry(result, || {
+            if size.type_ != FRMSIZE_TYPE_DISCRETE {
+                return Entry::End;
+            }
+            match FrameSize::new(size.discrete[0], size.discrete[1]) {
+                Ok(size) => Entry::Item(size),
+                Err(_) => Entry::Skip,
+            }
+        })
+    }
+
+    /// The `index`th interval; one that is not discrete or has a zero term
+    /// is skipped.
+    fn interval(
+        &self,
+        pixel_format: u32,
+        size: FrameSize,
+        index: u32,
+    ) -> Result<Entry<Fract>, Gone> {
+        let mut interval = FrmIvalEnum::zeroed();
+        interval.index = index;
+        interval.pixel_format = pixel_format;
+        interval.width = size.width();
+        interval.height = size.height();
+        let result = self.calls.enum_frame_intervals(self.fd, &mut interval);
+        entry(result, || {
+            let Fract {
+                numerator,
+                denominator,
+            } = interval.discrete;
+            if interval.type_ == FRMIVAL_TYPE_DISCRETE && numerator != 0 && denominator != 0 {
+                Entry::Item(interval.discrete)
+            } else {
+                Entry::Skip
+            }
+        })
+    }
+}
+
+impl<C: Calls> Drop for OpenNode<'_, C> {
+    fn drop(&mut self) {
+        if let Err(errno) = self.calls.close(self.fd) {
+            tracing::debug!(errno = errno.0, "closing a listed capture device failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
