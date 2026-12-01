@@ -2,8 +2,7 @@
 //! Tear-down, observers, the delegate through the Objective-C runtime, the
 //! plane bound's edges and the matrix through the frame path.
 
-use std::sync::atomic::AtomicUsize;
-
+use super::log_count::count_warnings;
 use super::*;
 
 /// A pixel buffer of `code` whose data pointer is non-null and lies
@@ -283,27 +282,6 @@ fn panic_in_the_delegate_is_other_and_does_not_unwind() {
     }
 }
 
-/// Counts the warnings logged on the thread it is installed on.
-struct CountWarnings(Arc<AtomicUsize>);
-
-impl tracing::Subscriber for CountWarnings {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if *event.metadata().level() == tracing::Level::WARN {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 #[test]
 fn unknown_pixel_code_is_logged_once_per_change() {
     let marker = FakePicture::marker(Layout::Bgra, size(64, 32));
@@ -311,15 +289,35 @@ fn unknown_pixel_code_is_logged_once_per_change() {
     let rgb = packed_buffer(&marker.picture(), 0x18_u32.to_be_bytes());
     let argb = packed_buffer(&marker.picture(), 0x20_u32.to_be_bytes());
     let (shared, _receivers) = new_shared(size(64, 32), 1);
-    let warnings = Arc::new(AtomicUsize::new(0));
-    let subscriber = CountWarnings(Arc::clone(&warnings));
-    tracing::subscriber::with_default(subscriber, || {
+    let ((), warnings) = count_warnings(|| {
         for buffer in [&rgb, &rgb, &rgb, &argb, &argb] {
             on_pixel_buffer(&shared, &buffer.buffer, at(1));
         }
     });
     assert_eq!(shared.unknown_code.load(Ordering::Relaxed), 5);
-    assert_eq!(warnings.load(Ordering::Relaxed), 2);
+    assert_eq!(warnings, 2);
+}
+
+/// Another thread reaches the warning first, uncounted, inside the count;
+/// the counting thread's own hit is still counted. Under `cargo nextest`
+/// (one process per test) a subscriber scoped to the test's thread fails
+/// this; under `cargo test` an earlier test may already have registered
+/// the callsite, so there the guarantee is only nextest's. Each thread has
+/// its own `Shared`, because the warning is logged once per code change
+/// per `Shared`.
+#[test]
+fn a_warning_is_counted_after_another_thread_logged_it_uncaptured() {
+    let unknown_code = || {
+        let marker = FakePicture::marker(Layout::Bgra, size(64, 32));
+        let rgb = packed_buffer(&marker.picture(), 0x18_u32.to_be_bytes());
+        let (shared, _receivers) = new_shared(size(64, 32), 1);
+        on_pixel_buffer(&shared, &rgb.buffer, at(1));
+    };
+    let ((), warnings) = count_warnings(|| {
+        std::thread::spawn(unknown_code).join().unwrap();
+        unknown_code();
+    });
+    assert_eq!(warnings, 1);
 }
 
 /// A block held on the capture queue stands for a frame callback in
