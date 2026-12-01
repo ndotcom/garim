@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The frame path against the real Media Foundation, with no camera:
+//! The frame path against the real Media Foundation, with no camera opened:
 //! samples, buffers and media types built in memory (`MFCreateSample`,
 //! `MFCreateMemoryBuffer`, `MFCreate2DMediaBuffer`, `MFCreateMediaType`),
 //! and a scripted requester in the reader slot. Some tests list the
 //! system's real devices; no test activates one. The open and formats
 //! calls get only an id that no device has, so those that reach the
-//! listing end in `NotFound`.
+//! listing find nothing (`NotFound`).
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
