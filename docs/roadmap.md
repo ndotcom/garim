@@ -1495,3 +1495,29 @@ Added to later tasks by the work so far:
   call for the colour scheme); the wording of the row "Garim stopped
   while an application may still hold an as-is picture" (badge "멈춤");
   `linux-vcam.md` names v4l2loopback's licence as GPL-2.0-or-later.
+- **A4-5 S3a: the window's state table** (2026-12-02, pull request #105). `view_model::window_row`/`window_view` replace `state_row`/`state_view`: the state shown is chosen by one total rule table from the picture on screen (its own frame's policy), the last composed frame, the last frame a reader took (kept across loops), the loop's liveness, the readers and the virtual camera's session. A bare face that is on screen or may be held by a reader is always warned and never green; a preview is asked for only for a live loop; the rows `ui-spec.md` section 4 gained have their content and strings (26 English strings are drafts the maintainer still reads, listed in #105); notice strips can be closed for one occurrence. An exhaustive test runs 171,072 fact combinations against a separate oracle. Nothing calls it until the main view lands.
+- **A4-4: liveness and the preview hand-off** (2026-12-02, pull
+  request #97). The output thread copies each composed frame into one
+  of three recycled pictures for a reader the window holds; a preview
+  can only be made from an output frame. `Status` gains `composed` and
+  `composed_frames`; `view_model` tells a stuck loop from them (1 s).
+  The copy costs about 0.2 ms at 1280x720 on a loaded M1 (provisional).
+- **A6 Linux, step (c): Motion-JPEG** (2026-12-02, pull request #95),
+  the last step of part 1. Frames get the `AVI1` marker and are decoded
+  by `zune-jpeg` in strict mode; the picture buffer is cleared before
+  every decode, after a review reproduced rows of an earlier frame
+  inside a new one. Not proven on a device (`vivid` offers no
+  Motion-JPEG); the benchmark is issue #94.
+- **Where each lane stands (2026-12-02, evening).** Windows: B2's
+  spike, part 2, measured on a branch that is not merged. Linux: A4-3b
+  (the start-up environment) and B3's spike in review; the real-camera
+  switch in `spike_s3` designed. UI: A4-5's steps S1 and S3a merged,
+  the loop keeper in review, the shell waits for A4-3b. Coordinator:
+  the macOS spike script's switch waits for the Linux lane's; the real
+  loop source and the scenarios through the loop wait for the loop
+  keeper; the macOS sink ownership rule (ADR-0011) waits for
+  measurements on the installed extension (hands-on).
+- **Not yet proven on macOS, and it blocks lane B's exit there**: the
+  driver test "a format chosen by the consumer". The behaviour exists
+  (one format; a request is logged and ignored), but only a reader
+  against the running extension can show it: a hands-on row.
