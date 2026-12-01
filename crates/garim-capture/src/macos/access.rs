@@ -4,15 +4,19 @@
 //!
 //! One request serves every waiter, as Firefox does on macOS
 //! (`widget/cocoa/nsCocoaUtils.mm` `RequestCapturePermission`: "If we are
-//! already waiting ... don't start a new request"). The status is read, the
-//! waiter kept and the flag checked under one hold of the lock, so a waiter
-//! is either served by the request in flight or starts its own; the answer
-//! takes the waiters and clears the flag under one hold, and calls them
-//! with the lock released, so a waiter may join again from its callback.
-//! A waiter joining after the take, while the status still reads undecided,
-//! starts a fresh request; if the system never answers that one, the next
-//! join after the user's decision reads the status directly.
+//! already waiting ... don't start a new request"). The status is read
+//! before the lock is taken: the system's completion handler needs the
+//! same lock, and a status read held under it could wait on the queue the
+//! handler runs on. The waiter is then kept and the flag checked under one
+//! hold, so a waiter is either served by the request in flight or starts
+//! its own. The answer takes the waiters and clears the flag under one
+//! hold, and calls them with the lock released, so a waiter may join again
+//! from its callback. A `Pending` read that went stale before the lock
+//! (the answer came between) joins the request in flight or, after the
+//! take, starts a fresh one; if the system never answers that one, the
+//! next join after the user's decision reads the status directly.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::capture::Access;
@@ -36,7 +40,7 @@ impl Waiters {
         }))
     }
 
-    /// The access `status` reads, under the lock. When it is `Pending`,
+    /// The access `status` reads, read before the lock. When it is `Pending`,
     /// `on_answer` waits for the next [`Waiters::answer`], and the `bool`
     /// is `true` when no request was in flight: the caller must then start
     /// one, after this returns. Otherwise `on_answer` is dropped unused.
@@ -45,11 +49,11 @@ impl Waiters {
         status: impl FnOnce() -> Access,
         on_answer: OnAnswer,
     ) -> (Access, bool) {
-        let mut state = self.lock();
         let access = status();
         if access != Access::Pending {
             return (access, false);
         }
+        let mut state = self.lock();
         state.waiting.push(on_answer);
         let start = !state.in_flight;
         state.in_flight = true;
@@ -57,15 +61,23 @@ impl Waiters {
     }
 
     /// Calls every waiter once with `granted`, with the lock released, and
-    /// lets the next join start a new request.
+    /// lets the next join start a new request. A waiter that panics loses
+    /// only its own answer; the panic stops here, so none unwinds into the
+    /// system's queue, and one warning is logged per answer.
     pub(crate) fn answer(&self, granted: bool) {
         let waiting = {
             let mut state = self.lock();
             state.in_flight = false;
             std::mem::take(&mut state.waiting)
         };
+        let mut panicked = false;
         for on_answer in waiting {
-            on_answer(granted);
+            // The waiter is consumed by the call, so nothing it left half
+            // done is seen again.
+            panicked |= catch_unwind(AssertUnwindSafe(|| on_answer(granted))).is_err();
+        }
+        if panicked {
+            tracing::warn!("a camera access waiter panicked");
         }
     }
 
@@ -177,6 +189,39 @@ mod tests {
         assert_eq!(later.load(Ordering::SeqCst), 0, "served by the old answer");
         waiters.answer(true);
         assert_eq!(later.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_status_is_read_without_the_lock() {
+        // The system's handler takes the same lock; a status read that
+        // waits on the handler's queue must not hold it. Would deadlock if
+        // `status` were called under the lock.
+        let waiters = Arc::new(Waiters::new());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        waiters.join(pending, recorder(&seen));
+        let inner = Arc::clone(&waiters);
+        let joined = waiters.join(
+            move || {
+                inner.answer(true);
+                Access::Pending
+            },
+            Box::new(|_| {}),
+        );
+        // The answer inside the read served the first waiter and cleared
+        // the flag, so the stale `Pending` starts a fresh request.
+        assert_eq!(joined, (Access::Pending, true));
+        assert_eq!(*seen.lock().unwrap(), [true]);
+    }
+
+    #[test]
+    fn a_panicking_waiter_does_not_lose_the_others_their_answer() {
+        let waiters = Waiters::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        waiters.join(pending, recorder(&seen));
+        waiters.join(pending, Box::new(|_| panic!("a waiter that panics")));
+        waiters.join(pending, recorder(&seen));
+        waiters.answer(false);
+        assert_eq!(*seen.lock().unwrap(), [false, false]);
     }
 
     #[test]

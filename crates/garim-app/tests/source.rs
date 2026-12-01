@@ -683,11 +683,25 @@ fn every_start_asks_again() {
     assert_eq!(start(&mut source).err(), Some(PERMISSION));
     assert_eq!(start(&mut source).err(), Some(PERMISSION));
     assert_eq!(script.requests(), 2);
+    // Both waiters are called; the answer is one, so the hook runs once.
     script.answer(true);
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "each waiter once");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.access_state(), Some(Access::Granted));
     script.answer(true);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn two_pending_starts_give_one_hook_call() {
+    let (mut source, script, _) = source_with_access(Access::Pending);
+    let (hook, calls) = counted_hook();
+    source.on_access_answered(hook);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(false);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.access_state(), Some(Access::Refused));
 }
 
 #[test]

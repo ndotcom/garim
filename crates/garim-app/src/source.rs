@@ -32,7 +32,7 @@
 //!   session is always the virtual camera's.
 
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -114,6 +114,10 @@ pub struct Source<C: Capture, M> {
     access: Arc<AtomicU8>,
     /// Called after each answer to a pending access question.
     answered: AnsweredHook,
+    /// Counts the starts that asked; an answer's callback calls the hook
+    /// only when it belongs to the latest, so one answer reaching several
+    /// waiting starts calls the hook once.
+    asked: Arc<AtomicU64>,
 }
 
 /// What [`Source::on_access_answered`] keeps.
@@ -160,6 +164,7 @@ impl<C: Capture, M> Source<C, M> {
             check_detector: detector_builds,
             access: Arc::new(AtomicU8::new(ACCESS_UNKNOWN)),
             answered: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -171,10 +176,12 @@ impl<C: Capture, M> Source<C, M> {
         access_of(self.access.load(Ordering::SeqCst))
     }
 
-    /// Calls `hook` after each answer to an access question that a start
-    /// left pending, once per start that asked it, on the system's queue
-    /// with no lock of this source held; never for a state a start read
-    /// itself. It must not block. Replaces an earlier hook. Never fails.
+    /// Calls `hook` once per answer to an access question that a start
+    /// left pending, however many starts waited on it, and also for a
+    /// `false` answer (the answer changed); never for a state a start read
+    /// itself. It runs on any thread, possibly inside `start` (the answer
+    /// may arrive inside the request), with no lock of this source held.
+    /// It must not block. Replaces an earlier hook. Never fails.
     pub fn on_access_answered(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
@@ -190,6 +197,8 @@ impl<C: Capture, M> Source<C, M> {
             .store(access_code(Access::Pending), Ordering::SeqCst);
         let state = Arc::clone(&self.access);
         let answered = Arc::clone(&self.answered);
+        let asked = Arc::clone(&self.asked);
+        let this_start = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         let access = self.capture.request_access(Box::new(move |granted| {
             let answer = if granted {
                 Access::Granted
@@ -197,6 +206,10 @@ impl<C: Capture, M> Source<C, M> {
                 Access::Refused
             };
             state.store(access_code(answer), Ordering::SeqCst);
+            // An earlier start's waiter shares the answer of the latest.
+            if asked.load(Ordering::SeqCst) != this_start {
+                return;
+            }
             // Cloned out, so the hook runs with the lock released.
             let hook = answered
                 .lock()
@@ -308,8 +321,9 @@ where
     /// error; capture `Permission` (`WaitForUser`) when camera access is
     /// pending or refused, before any device is listed
     /// ([`Source::access_state`]); the device list's error; capture
-    /// `NotFound` when no camera is listed. After: the camera's `open` error; capture `Other`, `Fatal`,
-    /// when the backend hands back no receiver; `Pipeline::start`'s error.
+    /// `NotFound` when no camera is listed. After: the camera's `open`
+    /// error; capture `Other`, `Fatal`, when the backend hands back no
+    /// receiver; `Pipeline::start`'s error.
     /// The camera opened is closed before an error is returned.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
         let detector = self.detector.clone()?;

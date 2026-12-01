@@ -29,10 +29,10 @@
 //! keeps only each frame's stamp. Nothing is shown, stored or logged.
 //!
 //! Exit status: 0 done; 1 output failed; 2 usage, or
-//! `open`/`watch` without the variable; 3 no camera permission
-//! (refused, or no answer to the prompt within 30 s); 5 a capture error (`error_step=` names the step,
-//! `error=` the kind and recovery); 6 excluded or unknown device; 7 this
-//! system has no capture backend.
+//! `open`/`watch` without the variable; 3 no camera permission (refused,
+//! or no answer to the prompt within 30 s); 5 a capture error
+//! (`error_step=` names the step, `error=` the kind and recovery); 6
+//! excluded or unknown device; 7 this system has no capture backend.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};

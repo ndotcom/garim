@@ -250,23 +250,19 @@ fn read_access() -> Access {
     video_status().map_or(Access::Refused, access_for_status)
 }
 
-/// Starts the system's request; its handler answers every waiter. Without
-/// the media type there is nothing to ask, so the waiters are answered
-/// `false` at once rather than left waiting.
+/// Starts the system's request; its handler answers every waiter.
+/// `Waiters::answer` stops a waiter's panic, and the rest of the handler
+/// (a flag, a lock that recovers from poison, `mem::take`) does not panic,
+/// so nothing unwinds into the system's queue.
 fn start_request() {
     // SAFETY: AVFoundation's constant string.
     let Some(video) = (unsafe { AVMediaTypeVideo }) else {
-        WAITERS.answer(false);
+        // Not reached: a request is started only after a `Pending` read,
+        // which needed this constant, and the constant is fixed when
+        // AVFoundation loads.
         return;
     };
-    let handler = RcBlock::new(|granted: Bool| {
-        // A panic must not unwind into the system's queue; a waiter that
-        // panicked has lost its answer, which costs one retry.
-        let answered = std::panic::catch_unwind(|| WAITERS.answer(granted.as_bool()));
-        if answered.is_err() {
-            tracing::warn!("a camera access waiter panicked");
-        }
-    });
+    let handler = RcBlock::new(|granted: Bool| WAITERS.answer(granted.as_bool()));
     // SAFETY: a class method with a live media type. The block captures
     // nothing and reaches only the process-wide `WAITERS`, which is
     // `Sync`: the handler "is called on an arbitrary dispatch queue"
