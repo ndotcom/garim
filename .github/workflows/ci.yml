@@ -419,6 +419,11 @@ jobs:
         run: /bin/bash scripts/test_run_spike_s3_gate.sh
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: xcrun swift-format lint --strict --recursive platform/macos
+      # The Linux spike runner's output readers and crash-guard table,
+      # on fixture text (no camera, no root).
+      - name: spike S3 Linux runner helpers
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bash scripts/test_run_spike_s3_linux.sh
       # Last: the clippy step above does not fail the job by itself.
       - name: clippy failed
         if: ${{ !cancelled() && steps.clippy.outcome == 'failure' }}
