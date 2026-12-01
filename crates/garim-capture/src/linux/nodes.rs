@@ -99,12 +99,22 @@ pub(crate) fn list_cameras(
 /// of its `open` errno otherwise; any other failing enumeration ends that
 /// list with what it found.
 pub(crate) fn camera_modes(calls: &impl Calls, node: &Path) -> Result<Vec<Mode>, StageError> {
+    open_camera(calls, node).map(|(_, modes)| modes)
+}
+
+/// The camera at `node`, still open, with its modes; fails as
+/// [`camera_modes`] does. Dropping the [`OpenNode`] closes it.
+pub(crate) fn open_camera<'a, C: Calls>(
+    calls: &'a C,
+    node: &Path,
+) -> Result<(OpenNode<'a, C>, Vec<Mode>), StageError> {
     let not_found = StageError::capture(CaptureErrorKind::NotFound);
     let open = OpenNode::camera(calls, node).map_err(|refused| match refused {
         Refused::Open(errno) => StageError::capture(open_error(errno)),
         Refused::NotACamera => not_found,
     })?;
-    modes_of(&open).map_err(|Gone| not_found)
+    let modes = modes_of(&open).map_err(|Gone| not_found)?;
+    Ok((open, modes))
 }
 
 fn modes_of(open: &OpenNode<'_, impl Calls>) -> Result<Vec<Mode>, Gone> {
@@ -192,8 +202,8 @@ fn name_of(card: &[u8; 32]) -> String {
 }
 
 /// A node opened for queries, closed when dropped, so every path out of
-/// a listing closes it.
-struct OpenNode<'a, C: Calls> {
+/// a listing (and, in `stream.rs`, out of a stream) closes it.
+pub(crate) struct OpenNode<'a, C: Calls> {
     calls: &'a C,
     fd: Fd,
     capability: Capability,
@@ -208,6 +218,11 @@ enum Refused {
 }
 
 impl<'a, C: Calls> OpenNode<'a, C> {
+    /// The open descriptor; valid until `self` drops.
+    pub(crate) fn fd(&self) -> Fd {
+        self.fd
+    }
+
     /// The node, open, when it opens, answers `QUERYCAP` and is a camera.
     fn camera(calls: &'a C, node: &Path) -> Result<Self, Refused> {
         let fd = calls.open(node).map_err(Refused::Open)?;

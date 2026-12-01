@@ -19,11 +19,8 @@
 
 mod capture;
 #[cfg_attr(
-    not(any(test, target_os = "macos", windows)),
-    expect(
-        dead_code,
-        reason = "only the macOS and Windows backends call it until the Linux backend streams"
-    )
+    not(any(test, target_os = "macos", target_os = "linux", windows)),
+    expect(dead_code, reason = "only the system backends call it")
 )]
 mod choose;
 mod convert;
@@ -31,10 +28,6 @@ mod convert;
 pub mod fake;
 mod handoff;
 #[cfg(target_os = "linux")]
-#[expect(
-    dead_code,
-    reason = "listing only, not yet `SystemCapture`, until steps (b) and (c) of A6 on Linux add streaming"
-)]
 #[expect(unsafe_code, reason = "the V4L2 system calls, ADR-0013, ADR-0016")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -43,14 +36,11 @@ mod linux;
     reason = "FFI glue to AVFoundation and CoreVideo, ADR-0013"
 )]
 mod macos;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod no_backend;
 #[cfg_attr(
-    not(any(target_os = "macos", windows)),
-    expect(
-        dead_code,
-        reason = "only the macOS and Windows backends open a camera until step (b) of the Linux backend"
-    )
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    expect(dead_code, reason = "only the system backends open a camera")
 )]
 mod open_guard;
 #[cfg(windows)]
@@ -70,12 +60,16 @@ pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
 // Each system exports the same names: `SystemCapture`, `camera_diagnostics`
 // and `serve_main_thread_until`, so no caller needs `cfg(target_os)`.
+#[cfg(target_os = "linux")]
+pub use linux::{
+    V4l2, V4l2 as SystemCapture, V4l2Camera, camera_diagnostics, serve_main_thread_until,
+};
 #[cfg(target_os = "macos")]
 pub use macos::{
     AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
     serve_main_thread_until,
 };
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_backend::{
     NoBackend, NoBackend as SystemCapture, camera_diagnostics, serve_main_thread_until,
 };
