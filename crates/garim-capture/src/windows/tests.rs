@@ -2,8 +2,10 @@
 //! The frame path against the real Media Foundation, with no camera:
 //! samples, buffers and media types built in memory (`MFCreateSample`,
 //! `MFCreateMemoryBuffer`, `MFCreate2DMediaBuffer`, `MFCreateMediaType`),
-//! and a scripted requester in the reader slot. No test opens or lists a
-//! device.
+//! and a scripted requester in the reader slot. Some tests list the
+//! system's real devices; no test activates one. The open and formats
+//! calls get only an id that no device has, so those that reach the
+//! listing end in `NotFound`.
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
@@ -1181,8 +1183,8 @@ fn is_neutral(next: &Result<PooledFrame, StageError>) -> bool {
     frame.is_neutral() && neutral
 }
 
-// --- the owner thread, listing and opening: real Media Foundation calls with
-// no camera attached (the guest, CI), and seams; no device is activated -----
+// --- the owner thread, listing and opening: real Media Foundation calls and
+// seams; no device is activated ---------------------------------------------
 
 /// Tests that take the process-wide one-camera guard run one at a time
 /// under `cargo test`, which runs tests on threads of one process.
@@ -1268,15 +1270,13 @@ fn the_backend_makes_no_media_foundation_call_without_the_libraries() {
     assert!(steps(&seen).is_empty(), "{:?}", steps(&seen));
 }
 
-/// Expects no camera, as in the guest and on CI: a machine with one lists
-/// it.
+/// The listing's content depends on the machine's cameras and is not
+/// asserted; nothing about a listed device is printed.
 #[test]
-fn listing_with_no_camera_is_empty_on_the_real_calls() {
+fn listing_starts_and_stops_com_and_media_foundation_in_pairs() {
     let (trace, seen) = traced();
-    assert_eq!(
-        devices_with(Some(ready()), trace, OPEN_BOUND),
-        Ok(Vec::new())
-    );
+    let listed = devices_with(Some(ready()), trace, OPEN_BOUND);
+    assert_eq!(listed.map(drop), Ok(()));
     assert_eq!(steps(&seen), START_AND_STOP);
 }
 
