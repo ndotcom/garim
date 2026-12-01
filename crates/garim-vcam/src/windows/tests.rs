@@ -36,7 +36,7 @@ use super::objects::{
 use super::readers::{self, Hook, Worker};
 use super::sys::testing::{
     ReadView, create_mutex, impersonate_at, map_read, normalised, open_event, open_section,
-    security_of,
+    owner_of, security_of,
 };
 use super::sys::{self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, SysError, TableView, Waited};
 use super::writer::FramesWriter;
@@ -261,14 +261,29 @@ fn the_descriptors_read_back_as_written() {
         // Owner and DACL as written, the DACL protected.
         let (read_owner_dacl, read_sacl) = read.split_once("S:").unwrap();
         let (written_owner_dacl, _) = written.split_once("S:").unwrap();
-        assert_eq!(read_owner_dacl, written_owner_dacl);
-        assert!(read_owner_dacl.starts_with(&format!("O:{user}D:P(")));
+        // Both sides printed by the same conversion, so a SID it prints as
+        // an alias is printed so on both; the owner is checked by value.
+        assert_eq!(
+            read_owner_dacl, written_owner_dacl,
+            "read {read}, written {written}"
+        );
+        assert!(read_owner_dacl.contains("D:P("), "read {read}");
+        assert_owned_by_the_user(handle);
         // The label as written. The system marks the stored SACL
         // auto-inherited (`AI`, measured on Windows 11), a control flag
         // that grants and refuses nothing, so the ACE alone is compared.
         let label = read_sacl.trim_start_matches(|c: char| c.is_ascii_uppercase());
-        assert_eq!(label, "(ML;;NW;;;ME)");
+        assert_eq!(label, "(ML;;NW;;;ME)", "read {read}");
     }
+}
+
+/// The owner of the object behind `handle`, compared with the token's user
+/// by value; the message prints both in the standard `S-1-…` form.
+fn assert_owned_by_the_user(handle: &Handle) {
+    let user = sys::user_sid().unwrap();
+    let (owner, equal) = owner_of(handle).unwrap();
+    assert!(equal, "owner {owner}, user {user}");
+    assert_eq!(owner, user);
 }
 
 /// What the filter checks before it trusts `Frames` (ADR-0021): opened
@@ -279,7 +294,6 @@ fn the_descriptors_read_back_as_written() {
 fn a_reader_reads_the_owner_and_the_label() {
     let names = Names::tagged(&tag());
     let _made = objects(&names);
-    let user = sys::user_sid().unwrap();
     let opened = [
         open_section(names.frames(), READ_CONTROL | FILE_MAP_READ).unwrap(),
         open_section(names.readers(), READ_CONTROL | FILE_MAP_WRITE).unwrap(),
@@ -287,8 +301,8 @@ fn a_reader_reads_the_owner_and_the_label() {
     ];
     for handle in &opened {
         let read = security_of(handle).unwrap();
-        assert!(read.starts_with(&format!("O:{user}D:")));
-        assert!(read.ends_with("(ML;;NW;;;ME)"));
+        assert_owned_by_the_user(handle);
+        assert!(read.ends_with("(ML;;NW;;;ME)"), "read {read}");
     }
 }
 
@@ -541,11 +555,11 @@ fn a_medium_host_creates_the_objects() {
     let ran = at_level(MEDIUM_RID, || {
         let made = objects(&names);
         readers::init_table(&made.table).unwrap();
-        let user = sys::user_sid().unwrap();
         for handle in [&made.frames, &made.readers, &made.wake] {
             let read = security_of(handle).unwrap();
-            assert!(read.starts_with(&format!("O:{user}D:P(")));
-            assert!(read.ends_with("(ML;;NW;;;ME)"));
+            assert_owned_by_the_user(handle);
+            assert!(read.contains("D:P("), "read {read}");
+            assert!(read.ends_with("(ML;;NW;;;ME)"), "read {read}");
         }
         let reader = TestReader::open(&names);
         reader.claim(1, 9);

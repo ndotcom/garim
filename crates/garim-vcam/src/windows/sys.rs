@@ -24,7 +24,7 @@ use ::windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use ::windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSECURITY_DESCRIPTOR,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
     TokenIntegrityLevel, TokenUser,
 };
@@ -345,8 +345,15 @@ pub(super) fn user_sid() -> Result<String, SysError> {
     // SAFETY: the call filled the buffer with a `TOKEN_USER` at its start,
     // whose SID points into the same buffer, alive for this function.
     let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    sid_text(sid)
+}
+
+/// `sid` in the standard `S-R-I-S…` form, never an SDDL alias such as
+/// `LA` (Microsoft, "SID Strings": `ConvertSidToStringSid` "always use[s]
+/// the standard SID string notation"), so one SID has one text.
+fn sid_text(sid: PSID) -> Result<String, SysError> {
     let mut text = PWSTR::null();
-    // SAFETY: a valid SID and a writable local.
+    // SAFETY: a valid SID, alive for the call, and a writable local.
     unsafe { ConvertSidToStringSidW(sid, &mut text) }.map_err(|error| SysError(code_of(&error)))?;
     // SAFETY: the conversion returned a NUL-terminated string, read once
     // and freed with `LocalFree` as it says.
@@ -549,11 +556,11 @@ pub(super) mod testing {
     };
     use ::windows::Win32::Security::{
         CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
-        GetLengthSid, LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
+        EqualSid, GetLengthSid, LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
         SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE,
-        TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation,
-        TokenIntegrityLevel,
+        TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenImpersonation,
+        TokenIntegrityLevel, TokenUser,
     };
     use ::windows::Win32::System::Memory::{
         FILE_MAP_READ, MEMORY_BASIC_INFORMATION, OpenFileMappingW, VirtualQuery,
@@ -564,7 +571,10 @@ pub(super) mod testing {
     };
     use ::windows::core::PWSTR;
 
-    use super::{Descriptor, Handle, Mapping, SysError, code_of, terminated};
+    use super::{
+        Descriptor, Handle, Mapping, SysError, code_of, effective_token, sid_text, terminated,
+        token_information,
+    };
 
     fn failed(error: &::windows::core::Error) -> SysError {
         SysError(code_of(error))
@@ -647,6 +657,45 @@ pub(super) mod testing {
             return Err(SysError(code.0));
         }
         as_text(Descriptor(descriptor).0)
+    }
+
+    /// The owner of the object behind `handle` (opened with `READ_CONTROL`)
+    /// as a SID in the standard form, and whether it is this thread's user
+    /// by `EqualSid`. By value, because the descriptor's SDDL text may name
+    /// a well-known account by its alias (`LA` for the built-in
+    /// Administrator, Microsoft, "SID Strings"), which the user's
+    /// `S-1-5-21-…` text never equals.
+    pub(in crate::windows) fn owner_of(handle: &Handle) -> Result<(String, bool), SysError> {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: an open handle with `READ_CONTROL` and writable locals;
+        // `owner` points into the descriptor, which the `Descriptor` owner
+        // below frees after the last use of `owner`.
+        let code = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                Some(&mut owner),
+                None,
+                None,
+                None,
+                Some(&mut descriptor),
+            )
+        };
+        if code.0 != 0 {
+            return Err(SysError(code.0));
+        }
+        let descriptor = Descriptor(descriptor);
+        let user = token_information(&effective_token()?, TokenUser)?;
+        // SAFETY: the buffer holds a `TOKEN_USER` whose SID points into it;
+        // both SIDs are alive for the calls.
+        let (text, equal) = unsafe {
+            let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            (sid_text(owner)?, EqualSid(owner, user).is_ok())
+        };
+        drop(descriptor);
+        Ok((text, equal))
     }
 
     /// `sddl` as the system writes it back, for comparing with
