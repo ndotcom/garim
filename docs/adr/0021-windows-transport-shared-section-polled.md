@@ -172,7 +172,8 @@ below as Garim's own) has a precedent.
   blocked in. In the same way (maintainer, 2026-12-02), a stream that the
   consumer's own failure ended (its `Receive` failed) can deliver nothing
   more: the filter lets go of the section, and that consumer may show the
-  last frame until it pauses, stops or runs the graph again. OBS's filter and softcam hold their mapping in every state
+  last frame until it pauses, stops or runs the graph again. OBS's filter
+  and softcam hold their mapping in every state
   (`virtualcam-filter.cpp` L216-218, L310-317 at 6b65810;
   `DShowSoftcam.cpp` L338-348 at fa38d89); a watchdog in the filter that
   closes a view no tick has used within the limit is the remedy if a
