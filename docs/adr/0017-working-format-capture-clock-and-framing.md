@@ -71,7 +71,7 @@ accepting, on 2026-11-30.
   costs, with a number in `BUDGETS.md`; whether a new dependency is
   needed for it is asked then.
 
-**Proposed amendment (2026-12-02, not yet accepted): `garim-capture`
+**Amendment (2026-12-02, accepted by the maintainer): `garim-capture`
 exposes the capture clock and names the default device.** The sentence
 "Any crate that needs 'now' reads that clock itself, in its platform
 code" is replaced by: `garim-capture` reads the clock, in each backend,

@@ -28,4 +28,4 @@ the `/adr` skill.
 | [0020](0020-garims-own-top-bar-is-the-window-frame.md) | Garim's own top bar is the window frame: the system's buttons in a full-size content view on macOS, an undecorated transparent window on Windows and Linux | accepted |
 | [0021](0021-windows-transport-shared-section-polled.md) | Windows transport: a read-only shared section of three frame slots that the filter polls, and a table of readers | accepted |
 | [0022](0022-linux-virtual-camera-on-v4l2loopback.md) | The Linux virtual camera is a v4l2loopback device the host writes, held by a small helper when the host is not running | accepted |
-| [0023](0023-the-loop-composes-and-previews-where-no-virtual-camera-is-fed.md) | Where no virtual camera is being fed, the loop still composes and previews | proposed |
+| [0023](0023-the-loop-composes-and-previews-where-no-virtual-camera-is-fed.md) | Where no virtual camera is being fed, the loop still composes and previews | accepted |

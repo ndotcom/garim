@@ -77,9 +77,12 @@ below as Garim's own) has a precedent.
 - **Who may feed.** A host whose own level is below medium leaves at
   once, before anything else, as Looking Glass's helper refuses such
   tokens: it could not create these objects and would only stand in a
-  proper host's way. The host then takes the one-instance-per-user check
-  of ADR-0012, whose object has the same descriptor as `Readers`; a
-  second instance leaves silently. It then creates the
+  proper host's way; the transport itself refuses to be made in such a
+  process, since there an access-denied answer from the session's own
+  namespace would read as another program holding Garim Camera. The
+  one-instance-per-user check of ADR-0012 is the lock file of ADR-0010,
+  taken at `garim-app`'s start; no named object serves it (amended
+  2026-12-02). The host then creates the
   objects and writes into none it did not create. When a name exists it
   tries again for two seconds (readers of a dead host let go within the
   freshness limit, below) and only then tells the user that another
@@ -138,7 +141,9 @@ below as Garim's own) has a precedent.
   filter holds `Frames` only while it streams: it opens the name when its
   thread starts, closes view and handle when the thread ends (pause,
   stop) and whenever it sees no fresh frame, and opens again on later
-  ticks. So no reader keeps a dead host's section alive past the limit,
+  ticks. Whenever it closes `Frames` it closes `Readers` and `Wake` too:
+  a reader that kept them would keep a restarted host out for ever
+  (added 2026-12-02). So no reader keeps a dead host's section alive past the limit,
   and a restarted host is picked up without the consumer doing anything. A host
   that exits in order says "stopping" first; a killed one is caught by
   age.
@@ -156,7 +161,8 @@ below as Garim's own) has a precedent.
   comes more than two seconds after the one before it (the host slept or
   stood still, and the readers very likely with it) frees nothing and
   gives every record a further second. It applies to one scan: the scan
-  after it frees again, whatever its lateness, so a dead reader cannot
+  after it frees again, whatever its lateness, so, while the host scans
+  about once a second, a dead reader cannot
   stay counted.
 
   Two projects read time out a peer, and neither has a rule for an
@@ -196,7 +202,14 @@ below as Garim's own) has a precedent.
   without the request. The request carries nothing (ADR-0012).
 - **Host.** A `windows` module of `garim-vcam` behind `VirtualCamera` and
   `CameraUsageMonitor`; how each outcome of those traits arises is B2's
-  design. `cbindgen` (MPL-2.0) is a build tool that developers and CI
+  design. The module uses the `windows` crate (0.62, already in the
+  workspace for `garim-capture`) with the features `Win32_Security`,
+  `Win32_Security_Authorization`, `Win32_System_Memory` and
+  `Win32_System_Threading` besides those already on; no new crate
+  enters the lock file. cpal and ipc-channel use `windows` for such
+  glue, Firefox's Rust helper, tokio, mio and interprocess `windows-sys`;
+  `windows` keeps the host on the binding `garim-capture` already has
+  (added 2026-12-02). `cbindgen` (MPL-2.0) is a build tool that developers and CI
   run at a pinned version (`cargo install --locked`); no crate depends on
   it, so `cargo deny` does not see it. Accepting this ADR is the
   approval of that tool.
