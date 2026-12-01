@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::linux::calls::Real;
+use crate::linux::calls::{Real, read_name};
 use crate::linux::scripted::{Answer, Call, Scripted};
 use crate::linux::sys::{
     BUF_TYPE_VIDEO_CAPTURE, CAP_DEVICE_CAPS, CAP_META_CAPTURE, CAP_STREAMING, CAP_VIDEO_CAPTURE,
@@ -422,8 +422,9 @@ fn listing_with_no_video_nodes_is_empty() {
 fn a_file_that_is_not_a_v4l2_node_is_not_listed_on_the_real_calls() {
     // `QUERYCAP` on a regular file fails with `ENOTTY`: the real open,
     // ioctl and close run without a camera.
+    // A number no host has, so `Real` finds no sysfs name for it.
     let dir = scratch_dir("file");
-    std::fs::write(dir.join("video0"), b"").unwrap();
+    std::fs::write(dir.join("video999999"), b"").unwrap();
     let nodes = video_nodes(&dir);
     let cameras = list_cameras(&Real, &nodes);
     let modes = camera_modes(&Real, &nodes[0]);
@@ -431,4 +432,104 @@ fn a_file_that_is_not_a_v4l2_node_is_not_listed_on_the_real_calls() {
     assert_eq!(cameras, Ok(Vec::new()));
     let not_found = StageError::capture(CaptureErrorKind::NotFound);
     assert_eq!(modes, Err(not_found));
+}
+
+/// `capability` with `driver` set, as a v4l2loopback device answers.
+fn with_driver(driver: &[u8], card: &[u8]) -> Capability {
+    let mut capability = capability(card, CAMERA | CAP_VIDEO_OUTPUT);
+    capability.driver[..driver.len()].copy_from_slice(driver);
+    capability
+}
+
+fn opened(calls: &Scripted, at: &Path) -> bool {
+    calls.log().contains(&Call::Open(at.to_path_buf()))
+}
+
+#[test]
+fn garims_node_is_not_listed_and_not_opened() {
+    let calls = Scripted::new();
+    calls.name(&node(1), "Garim Camera\n");
+    push_node(&calls, b"Webcam", CAMERA);
+    push_node(&calls, b"Webcam", CAMERA);
+    assert_eq!(listed(&calls, 3), ["/dev/video0", "/dev/video2"]);
+    assert!(!opened(&calls, &node(1)), "{:?}", calls.log());
+}
+
+#[test]
+fn garims_node_cannot_be_opened_by_id() {
+    let calls = Scripted::new();
+    calls.name(&node(0), "Garim Camera\n");
+    let refused = open_camera(&calls, &node(0)).err();
+    assert_eq!(
+        refused,
+        Some(StageError::capture(CaptureErrorKind::NotFound))
+    );
+    assert_eq!(calls.log(), []);
+}
+
+#[test]
+fn garims_node_cannot_be_opened_by_id_through_camera_modes() {
+    let calls = Scripted::new();
+    calls.name(&node(0), "Garim Camera\n");
+    let not_found = StageError::capture(CaptureErrorKind::NotFound);
+    assert_eq!(camera_modes(&calls, &node(0)), Err(not_found));
+    assert_eq!(calls.log(), []);
+}
+
+#[test]
+fn the_published_name_is_matched_exactly() {
+    for name in ["Garim Camera", "Garim Camera\n"] {
+        assert!(is_garims_name(name), "{name:?}");
+    }
+    for name in [
+        "Garim Camera 2\n",
+        "garim camera",
+        "Garim Camera \n",
+        "Garim Camera\n\n",
+        "",
+    ] {
+        assert!(!is_garims_name(name), "{name:?}");
+    }
+}
+
+#[test]
+fn a_node_whose_name_cannot_be_read_is_judged_by_driver_and_card() {
+    // No name is set, so the scripted `node_name` answers `None` for all.
+    let calls = Scripted::new();
+    calls.push(Answer::Open(Ok(())));
+    let garims = with_driver(b"v4l2 loopback", b"Garim Camera");
+    calls.push(Answer::QueryCapability(Ok(garims)));
+    calls.push(Answer::Open(Ok(())));
+    let obs = with_driver(b"v4l2 loopback", b"OBS Virtual Camera");
+    calls.push(Answer::QueryCapability(Ok(obs)));
+    calls.push(Answer::Open(Ok(())));
+    let same_card = with_driver(b"uvcvideo", b"Garim Camera");
+    calls.push(Answer::QueryCapability(Ok(same_card)));
+    assert_eq!(listed(&calls, 3), ["/dev/video1", "/dev/video2"]);
+    // Garim's node was opened once, and that descriptor closed.
+    assert!(opened(&calls, &node(0)));
+    assert!(calls.log().contains(&Call::Close(Fd(101))));
+    assert_every_descriptor_closed_once(&calls);
+}
+
+#[test]
+fn another_loopback_device_stays_listed() {
+    let calls = Scripted::new();
+    calls.name(&node(0), "OBS Virtual Camera\n");
+    calls.push(Answer::Open(Ok(())));
+    let obs = with_driver(b"v4l2 loopback", b"OBS Virtual Camera");
+    calls.push(Answer::QueryCapability(Ok(obs)));
+    assert_eq!(listed(&calls, 1), ["/dev/video0"]);
+}
+
+#[test]
+fn the_real_name_is_read_from_the_sysfs_entry_of_the_nodes_file_name() {
+    let root = scratch_dir("sysfs");
+    std::fs::create_dir(root.join("video3")).unwrap();
+    std::fs::write(root.join("video3/name"), "Garim Camera\n").unwrap();
+    let found = read_name(&root, Path::new("/dev/video3"));
+    let missing = read_name(&root, Path::new("/dev/video4"));
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(found.as_deref(), Some("Garim Camera\n"));
+    assert_eq!(missing, None);
 }

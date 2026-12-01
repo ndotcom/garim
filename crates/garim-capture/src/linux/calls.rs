@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The seam between the backend and the kernel: every system call the
 //! backend makes goes through [`Calls`], one typed method per V4L2 request,
-//! so no raw pointer crosses it. [`Real`] makes the calls with `libc` and
+//! so no raw pointer crosses it, and one for the node's published name in
+//! sysfs. [`Real`] makes the calls with `libc` and
 //! `uoctl`; the scripted implementation (tests only, `scripted.rs`) plays
 //! answers and records every call in order, as Chromium tests its V4L2
 //! capture against `fake_v4l2_impl.cc` (Chromium's
@@ -17,7 +18,7 @@
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -120,6 +121,29 @@ pub(crate) trait Calls: Send + Sync {
     fn close_wake(&self, end: WakeWrite) -> CallResult<()>;
     /// `CLOCK_BOOTTIME`, the capture clock on Linux (ADR-0017).
     fn now(&self) -> CaptureTime;
+    /// The node's published name, as [`read_name`] reads it under
+    /// `/sys/class/video4linux`; `None` when it cannot be read or is not UTF-8. Allocates: for
+    /// opening a node, never for a frame.
+    fn node_name(&self, node: &Path) -> Option<String>;
+}
+
+/// Where the kernel publishes one directory per video node.
+const SYSFS_VIDEO4LINUX: &str = "/sys/class/video4linux";
+
+/// `<root>/<the node's file name>/name`; under `/sys/class/video4linux`
+/// the attribute the kernel prints the device's name into (`name_show`,
+/// `drivers/media/v4l2-core/v4l2-dev.c`); `None` for a path with no file
+/// name. Built from the file name alone: the backend opens only the
+/// `/dev/video<N>` paths its own listing returns, and the kernel names the
+/// sysfs entry as the `/dev` one.
+fn sysfs_name(root: &Path, node: &Path) -> Option<PathBuf> {
+    Some(root.join(node.file_name()?).join("name"))
+}
+
+/// The contents of [`sysfs_name`]'s file; `None` when it cannot be read or
+/// is not UTF-8. The root is a parameter so a test can read a scratch tree.
+pub(super) fn read_name(root: &Path, node: &Path) -> Option<String> {
+    std::fs::read_to_string(sysfs_name(root, node)?).ok()
 }
 
 /// The calls on the running kernel.
@@ -310,6 +334,10 @@ impl Calls for Real {
         self.close(end.0)
     }
 
+    fn node_name(&self, node: &Path) -> Option<String> {
+        read_name(Path::new(SYSFS_VIDEO4LINUX), node)
+    }
+
     fn now(&self) -> CaptureTime {
         boottime_now()
     }
@@ -413,6 +441,15 @@ mod tests {
         let calls = Scripted::new();
         calls.push(Answer::Mmap(Ok(vec![0; 64])));
         check(&calls.mmap(Fd(1), 64, 0).unwrap());
+    }
+
+    #[test]
+    fn the_sysfs_path_is_built_from_the_nodes_file_name() {
+        let root = Path::new(SYSFS_VIDEO4LINUX);
+        let path = sysfs_name(root, Path::new("/dev/video12"));
+        let expected = Path::new("/sys/class/video4linux/video12/name");
+        assert_eq!(path.as_deref(), Some(expected));
+        assert_eq!(sysfs_name(root, Path::new("/")), None);
     }
 
     #[test]
