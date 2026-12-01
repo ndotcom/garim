@@ -14,3 +14,4 @@ mod fills;
 mod goldens;
 mod mosaic;
 mod strong_blur;
+mod whole_frame;

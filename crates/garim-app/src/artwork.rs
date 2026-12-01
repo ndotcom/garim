@@ -97,6 +97,7 @@ fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
             decode(e)?,
             decode(f)?,
         ],
+        whole_frame: None,
     })
 }
 

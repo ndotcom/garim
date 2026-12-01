@@ -146,6 +146,69 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
     }
 }
 
+/// A pipeline whose cover holds a whole-frame picture fitted to the
+/// camera's size: 8x6 blocks of two colours the pattern does not make
+/// uniform.
+fn pipeline_with_picture(camera: &FrameBuffer) -> Pipeline {
+    let picture = cover_picture(64, 36, |x, y| {
+        if (x / 8 + y / 6) % 2 == 0 {
+            [0x30, 0x90, 0x50, 0xFF]
+        } else {
+            [0x90, 0x30, 0x70, 0xFF]
+        }
+    });
+    let mut pipeline = Pipeline::new(camera);
+    let artwork = artwork_with_picture(&picture, camera.size());
+    pipeline.cover = cover_with(camera.size(), settings(CoverStyle::WholeFace), artwork);
+    pipeline
+}
+
+/// With 배경 이미지 and a picture, nothing found past the start-up wait
+/// draws the picture: every pixel is the fitted picture's, none the
+/// camera's.
+#[test]
+fn image_cover_follows_cover_policy_when_model_returns_nothing() {
+    let camera = pattern(size(64, 36));
+    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    let mut pipeline = pipeline_with_picture(&camera);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let first = pipeline.run(&camera, (0, 0), Ok(&[]), setting, &mut slot);
+    assert!(first.is_neutral());
+    let output = pipeline.run(&camera, (1, 600), Ok(&[]), setting, &mut slot);
+    assert_eq!(output.policy(), PolicyOutput::FaceNotFound(setting));
+    for (x, y) in output_positions(&output) {
+        let block = (x / 8 + y / 6) % 2 == 0;
+        let expected = if block {
+            [0x30, 0x90, 0x50, 0xFF]
+        } else {
+            [0x90, 0x30, 0x70, 0xFF]
+        };
+        assert_eq!(output_pixel(&output, x, y), expected, "({x}, {y})");
+    }
+}
+
+/// With 배경 이미지 and a picture, an error after a covered frame is the
+/// neutral frame, not the picture and not the camera.
+#[test]
+fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    let camera = pattern(size(64, 36));
+    let setting = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    let timed_out = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Restart,
+    };
+    let mut pipeline = pipeline_with_picture(&camera);
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let face = [detected_face()];
+    let covered = pipeline.run(&camera, (0, 0), Ok(&face), setting, &mut slot);
+    assert_eq!(covered.policy(), PolicyOutput::Covered);
+    let output = pipeline.run(&camera, (1, 33), Err(timed_out), setting, &mut slot);
+    assert!(output.is_neutral());
+    for (x, y) in output_positions(&output) {
+        assert_eq!(output_pixel(&output, x, y), NEUTRAL, "({x}, {y})");
+    }
+}
+
 fn detected_face() -> FaceTrack {
     let point = LandmarkPoint { x: 20, y: 15 };
     let landmarks = FaceLandmarks {

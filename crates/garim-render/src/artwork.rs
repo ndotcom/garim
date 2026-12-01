@@ -21,6 +21,7 @@ use garim_core::FrameMut;
 
 use crate::placement::Placement;
 use crate::settings::Bgr;
+use crate::whole_frame::FittedPicture;
 
 /// The longest side [`Artwork::new`] accepts, in pixels.
 const MAX_SIDE: u32 = 1024;
@@ -99,6 +100,10 @@ pub struct CoverArtwork {
     pub mask: Arc<Artwork>,
     /// The six emoji, in the order of [`crate::EmojiChoice`].
     pub emoji: [Arc<Artwork>; 6],
+    /// The picture of 화면 전체를 가리기 → 배경 이미지, fitted to the frame
+    /// size of the covers it is handed to. `None`, or a picture fitted to
+    /// another size than the cover's, draws the solid fill instead.
+    pub whole_frame: Option<FittedPicture>,
 }
 
 /// A premultiplied BGRA picture, `side` pixels a side.

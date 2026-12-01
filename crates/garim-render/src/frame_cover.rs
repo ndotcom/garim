@@ -10,7 +10,7 @@
 
 use garim_core::{
     CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
-    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, Stage, StageError,
+    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
 };
 
 use crate::artwork::{self, CoverArtwork, Picture};
@@ -34,7 +34,7 @@ const RESTART: StageError = StageError {
 };
 
 /// A frame size whose scratch sizes overflow.
-const FATAL: StageError = StageError {
+pub(crate) const FATAL: StageError = StageError {
     stage: Stage::Render,
     recovery: Recovery::Fatal,
 };
@@ -88,8 +88,13 @@ impl Span {
 /// face. Filter state lives in the cover: a rebuilt cover, or a new
 /// capture generation, starts every track afresh, whose first frame is
 /// placed unfiltered.
-/// [`garim_core::WholeFrameFill::Image`] draws the solid cover colour until
-/// the user's own picture lands (<https://github.com/ndotcom/garim/issues/50>).
+///
+/// [`WholeFrameFill::Image`] (<https://github.com/ndotcom/garim/issues/50>)
+/// draws the artwork's [`crate::FittedPicture`], copied row by row with
+/// alpha 0xFF, so every pixel is the picture's and none the camera's. With
+/// no picture, or one fitted to another size than the cover's (dropped
+/// when the cover is built), it draws the solid cover colour, which holds
+/// no camera pixel either. [`WholeFrameFill::Solid`] ignores the picture.
 ///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
@@ -109,13 +114,15 @@ pub struct FrameCover {
 
 impl FrameCover {
     /// A cover for frames of `size`, drawing with `settings` and `artwork`.
-    /// Allocates the strong blur's scratch planes and the tinted mask.
+    /// Allocates the strong blur's scratch planes and the tinted mask. A
+    /// whole-frame picture fitted to another size than `size` is dropped
+    /// (the solid fill is drawn instead), not refused.
     /// Fails (stage `Render`, `Fatal`) only when a scratch size for `size`
     /// overflows.
     pub fn new(
         size: FrameSize,
         settings: RenderSettings,
-        artwork: CoverArtwork,
+        mut artwork: CoverArtwork,
     ) -> Result<FrameCover, StageError> {
         let width = usize::try_from(size.width()).map_err(|_| FATAL)?;
         let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
@@ -123,6 +130,14 @@ impl FrameCover {
         let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
         let mut tinted_mask = vec![0; 4 * (artwork.mask.side() as usize).pow(2)].into_boxed_slice();
         artwork::tint_into(&artwork.mask, settings.colour, &mut tinted_mask);
+        if artwork
+            .whole_frame
+            .as_ref()
+            .is_some_and(|p| p.size() != size)
+        {
+            tracing::debug!("whole-frame picture of another size dropped: the solid fill is drawn");
+            artwork.whole_frame = None;
+        }
         tracing::debug!(
             width = size.width(),
             height = size.height(),
@@ -167,18 +182,33 @@ impl FrameCover {
                 Ok(())
             }
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => self.blur.draw(&frame, out),
-            // `Image` too until the user's own picture lands
-            // (<https://github.com/ndotcom/garim/issues/50>): no camera pixel
-            // either way.
-            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(_)) => {
-                let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
-                fill(out, span, self.settings.colour.pixel())
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(choice)) => {
+                self.draw_whole_frame(choice, out)
             }
             PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs) | PolicyOutput::NoPerson => {
                 copy_picture(&frame, out)
             }
             // `compose` never calls a cover for it.
             PolicyOutput::Neutral => Err(RETRY),
+        }
+    }
+
+    /// The picture when `choice` is `Image` and the cover holds one (always
+    /// of the cover's size, `new` drops any other), else the solid colour.
+    /// Neither holds a camera pixel.
+    fn draw_whole_frame(
+        &self,
+        choice: WholeFrameFill,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        match (choice, &self.artwork.whole_frame) {
+            (WholeFrameFill::Image, Some(picture)) => {
+                copy_rows(picture.bgra(), self.row_bytes, out)
+            }
+            (WholeFrameFill::Image | WholeFrameFill::Solid, _) => {
+                let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
+                fill(out, span, self.settings.colour.pixel())
+            }
         }
     }
 
@@ -276,6 +306,27 @@ fn touches_a_corner(span: Span, size: FrameSize) -> bool {
 fn copy_picture(frame: &Frame<'_>, out: &mut FrameMut<'_>) -> Result<(), StageError> {
     for y in 0..frame.size().height() {
         let from = frame.row(y).ok_or(RETRY)?;
+        let to = out.row_mut(y).ok_or(RETRY)?;
+        if from.len() != to.len() {
+            return Err(RETRY);
+        }
+        to.copy_from_slice(from);
+        for px in to.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `pixels`, tightly packed rows of `row_bytes`, over every row of
+/// `out`, alpha set to 0xFF. `Retry` when `pixels` does not hold one row
+/// per row of `out`.
+fn copy_rows(pixels: &[u8], row_bytes: usize, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+    let rows = out.size().height();
+    if pixels.len() != row_bytes.checked_mul(rows as usize).ok_or(RETRY)? {
+        return Err(RETRY);
+    }
+    for (y, from) in (0..rows).zip(pixels.chunks_exact(row_bytes)) {
         let to = out.row_mut(y).ok_or(RETRY)?;
         if from.len() != to.len() {
             return Err(RETRY);

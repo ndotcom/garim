@@ -20,7 +20,9 @@ mod mosaic;
 mod one_euro;
 mod placement;
 mod settings;
+mod whole_frame;
 
 pub use artwork::{Artwork, CoverArtwork};
 pub use frame_cover::FrameCover;
 pub use settings::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
+pub use whole_frame::{CoverPicture, FittedPicture};

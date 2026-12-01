@@ -17,10 +17,11 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
-    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, TrackId,
+    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
+    RenderSettings,
 };
 
 fn size() -> FrameSize {
@@ -94,7 +95,17 @@ fn artwork() -> CoverArtwork {
     CoverArtwork {
         mask: Arc::clone(&picture),
         emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+        whole_frame: None,
     }
+}
+
+/// A 1920x1080 synthetic picture, the size of the bundled background: a
+/// gradient xor a hash, as `pattern`.
+fn picture() -> CoverPicture {
+    let bgra: Vec<u8> = (0..1920 * 1080 * 4_u32)
+        .map(|i| (i as u8) ^ (i.wrapping_mul(0x9E37_79B1) >> 24) as u8)
+        .collect();
+    CoverPicture::new(1920, 1080, bgra.into()).unwrap()
 }
 
 /// `regions` again, each with a track and eyes tilted by about 20 degrees
@@ -161,7 +172,13 @@ fn bench_in(
         mosaic,
         emoji: EmojiChoice::default(),
     };
-    let mut cover = FrameCover::new(size, settings, artwork()).unwrap();
+    let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    let whole_frame = (policy == image).then(|| FittedPicture::fit(&picture(), size).unwrap());
+    let artwork = CoverArtwork {
+        whole_frame,
+        ..artwork()
+    };
+    let mut cover = FrameCover::new(size, settings, artwork).unwrap();
     c.benchmark_group("cover").bench_function(name, |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
     });
@@ -169,6 +186,7 @@ fn bench_in(
 
 fn covers(c: &mut Criterion) {
     use CoverStyle::{Mosaic, WholeFace};
+    use FaceLostSetting::WholeFrameCover;
     use PolicyOutput::{Covered, FaceNotFound, NoPerson};
     let blur = FaceNotFound(FaceLostSetting::StrongBlur);
     bench_one(c, "720p_whole_face_1_face", WholeFace, Covered, &one_face());
@@ -191,6 +209,17 @@ fn covers(c: &mut Criterion) {
     );
     bench_one(c, "720p_strong_blur", WholeFace, blur, &[]);
     bench_one(c, "720p_pass_through", WholeFace, NoPerson, &[]);
+    let solid = FaceNotFound(WholeFrameCover(WholeFrameFill::Solid));
+    let image = FaceNotFound(WholeFrameCover(WholeFrameFill::Image));
+    bench_one(c, "720p_whole_frame_solid", WholeFace, solid, &[]);
+    bench_one(c, "720p_whole_frame_image", WholeFace, image, &[]);
+    // Off the frame path: once per cover factory, not per frame.
+    let picture = picture();
+    c.benchmark_group("cover")
+        .sample_size(10)
+        .bench_function("fit_1080p_picture_to_720p", |b| {
+            b.iter(|| FittedPicture::fit(black_box(&picture), size()).unwrap());
+        });
     let full_hd = FrameSize::new(1920, 1080).unwrap();
     for (name, size) in [
         ("720p_mosaic_64_full_frame", size()),
