@@ -66,7 +66,10 @@ The window is a narrow portrait: 420×588 logical px at first launch,
 resizable in height only. From top to bottom:
 
 - **Top bar** (52 px): the app name "가림" and two icon buttons, Settings
-  and Help. It doubles as the title bar (4.3).
+  and Help. It doubles as the title bar (4.3). Each button is added
+  with its screen (Settings with track A4's settings task, Help with
+  its help task), and the state rows' actions below with the help
+  task, so no button that does nothing is ever built.
 - **Preview** (16:9, full content width), with the state badge at its top
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
@@ -118,13 +121,21 @@ The window in each state (the controls stay usable in all of them):
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
 | Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
-| Setup needed (camera permission) | yellow, "설정 필요" | panel: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기 |
+| Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system (wording: draft, the maintainer reads it). macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기. Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
-| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the chosen image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
+| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the chosen image with the strip: "얼굴을 못 찾아서 고른 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
-| Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | to be decided in A4's design, with precedent | neutral frame; the wording and the action offered are A4's to decide |
+| Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
+| Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
+| Garim stopped while an application may still hold an as-is picture | yellow, "얼굴을 찾는 중" | no picture; strip: "가림이 멈췄어요. 회의 앱에 마지막 화면이 그대로 남아 있을 수 있어요" |
+| Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" |
+| Starting | dark grey, "준비 중" | no picture |
+| Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
+| Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 닫기 |
+| Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
+| Neutral frame going out (start-up, device change, an error) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
@@ -173,7 +184,7 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | Windows: UAC cancelled | "설치가 취소됐어요. Windows가 물을 때 '예'를 눌러 주세요." | 다시 설치 |
 | No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있어요." | 관리자에게 보낼 안내문 복사 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
-| Camera permission off | "카메라 권한이 꺼져 있어요. 시스템 설정에서 켜 주세요." | 카메라 설정 열기 |
+| Camera permission off | the two sentences of section 4's permission panel, joined (one wording per system for one situation) | 카메라 설정 열기 |
 | Camera busy or unplugged | "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요." | 카메라 선택 |
 | No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
@@ -263,8 +274,13 @@ operating-system notification needs a permission and can be switched off.
   strip reads "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
 - With the window closed only the tray shows it; clicking the tray icon
   opens the window with the strip.
-- Closing the strip silences the notice for that app until the next
-  meeting. A per-app "do not notify" list is added to Settings only if
+- Closing the strip hides the sentence for that application until it
+  stops using the normal camera; the next time it starts, the strip
+  is back (Garim sees devices in use, not meetings). The yellow badge
+  and the tray's glyph and tooltip stay while the strip is closed.
+  Only this strip and the "another program feeds Garim Camera" strip
+  can be closed; a strip that says a bare face is shown or sent
+  cannot. A per-app "do not notify" list is added to Settings only if
   users ask.
 - The monitor observes device state only; it never opens another device.
 - The monitor runs only while Garim runs (ADR-0012). By default Garim
@@ -351,7 +367,9 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   text, right-to-left kept possible, fonts loaded per script, a
   pseudo-locale in CI.
 - Tray tooltip and accessible name equal the state sentence. The preview
-  has a text equivalent ("마스크를 씌운 화면이 나가고 있어요").
+  has a text equivalent: the badge's text and, when a strip is shown,
+  the strip's sentence (one fixed sentence would be false while
+  resting or while a bare face is shown).
 - Polite announcements only. Every control has a name, a selected state and
   a visible focus ring; segmented controls and swatches are single tab
   stops with arrow keys.
