@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
-//! and the system's colour scheme.
+//! the system's colour scheme, and the tray ([`build_tray`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -16,8 +16,12 @@
 
 use std::sync::OnceLock;
 
+use crate::window::tray::TrayHandle;
+
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -197,6 +201,77 @@ fn ask(settled: &Settled) -> Scheme {
 #[cfg(not(target_os = "linux"))]
 fn ask(_: &Settled) -> Scheme {
     Scheme::Light
+}
+
+/// The tray menu's own items, in the window's locale.
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(dead_code, reason = "only the macOS tray reads them until T3b and T4")
+)]
+pub(crate) struct TrayLabels {
+    /// 가림 열기 (`tray-open`).
+    pub(crate) open: String,
+    /// 가림 종료 (`tray-quit`).
+    pub(crate) quit: String,
+}
+
+/// What the user chose in the tray's menu.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(
+        dead_code,
+        reason = "only the macOS tray sends events until T3b and T4"
+    )
+)]
+pub(crate) enum TrayEvent {
+    /// 가림 열기: show the window.
+    Open,
+    /// 가림 종료: quit, unless an application reads Garim Camera.
+    Quit,
+}
+
+/// Why there is no tray. No payload: the kind is all that is logged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NoTray {
+    /// This build makes no tray on this system yet (Windows: T3b; Linux:
+    /// T4, the tray-host check).
+    #[cfg_attr(
+        all(target_os = "macos", not(test)),
+        expect(
+            dead_code,
+            reason = "macOS builds its tray; the other systems' arm and the tests make this"
+        )
+    )]
+    NotOnThisSystem,
+    /// The system's tray could not be built; logged once where it failed.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only the macOS tray can fail until T3b and T4")
+    )]
+    Failed,
+}
+
+/// Builds the system's tray, or says why there is none. Call it on the
+/// main thread with the event loop running (eframe's app creator): macOS
+/// needs both for a status item. `wake` is called, from whichever thread
+/// delivers the event, after an event was queued, so a hidden window gets
+/// a pass to read it.
+#[cfg(target_os = "macos")]
+pub(crate) fn build_tray(
+    labels: TrayLabels,
+    wake: Box<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn TrayHandle>, NoTray> {
+    macos::build_tray(&labels, wake)
+}
+
+/// No tray is built here yet, so closing the window quits (ui-spec 4.3).
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn build_tray(
+    _: TrayLabels,
+    _: Box<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn TrayHandle>, NoTray> {
+    Err(NoTray::NotOnThisSystem)
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use unic_langid::LanguageIdentifier;
 
 use crate::platform::{SYSTEM, System};
-use crate::view_model::Message;
+use crate::view_model::{AppName, Message};
 
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
@@ -46,6 +46,7 @@ pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-quit",
     "tray-quit-refused",
     "tray-quit-refused-no-app",
+    "tray-quit-refused-ok",
 ];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
@@ -164,12 +165,14 @@ impl Strings {
         self.format(id, None)
     }
 
-    /// `id` formatted with `$app` set to `app`, for the tests outside this
-    /// module that check every shipped string (`theme::fonts`); a message
-    /// that does not use `$app` ignores it.
-    #[cfg(test)]
-    pub(crate) fn text_with_app(&self, id: &str, app: &str) -> String {
-        self.format(id, Some(app))
+    /// Why the tray's Quit was refused (ui-spec section 5): with the name of
+    /// the application reading Garim Camera when it is known, else the
+    /// sentence without a name. Falls back as [`Strings::text`] does.
+    pub fn quit_refused(&self, app: Option<&AppName>) -> String {
+        match app {
+            Some(app) => self.format("tray-quit-refused", Some(&app.0)),
+            None => self.label("tray-quit-refused-no-app"),
+        }
     }
 
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
@@ -660,6 +663,62 @@ mod tests {
         // ui-spec section 5's menu items.
         assert_eq!(korean.label("tray-open"), "가림 열기");
         assert_eq!(korean.label("tray-quit"), "가림 종료");
+    }
+
+    fn zoom() -> AppName {
+        AppName("Zoom".to_owned())
+    }
+
+    /// The Korean with a name is the maintainer's accepted text
+    /// (2026-12-02); the English is a draft.
+    #[test]
+    fn quit_refused_names_the_app_when_known() {
+        let korean = Strings::new(Locale::Ko);
+        assert_eq!(
+            korean.quit_refused(Some(&zoom())),
+            "Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈 뒤에 가림을 종료해 주세요."
+        );
+        let english = Strings::new(Locale::En);
+        assert_eq!(
+            english.quit_refused(Some(&zoom())),
+            "Zoom is using Garim Camera. Stop the video there first, then quit Garim."
+        );
+    }
+
+    #[test]
+    fn quit_refused_without_a_name_uses_the_sentence_without_one() {
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let text = strings.quit_refused(None);
+            let expected = strings.label("tray-quit-refused-no-app");
+            assert_eq!(text, expected, "{locale:?}");
+            assert_ne!(text, "tray-quit-refused-no-app", "{locale:?}");
+        }
+        assert_eq!(
+            Strings::new(Locale::Ko).label("tray-quit-refused-ok"),
+            "확인"
+        );
+        assert_eq!(Strings::new(Locale::En).label("tray-quit-refused-ok"), "OK");
+    }
+
+    /// Whether the line before `id`'s entry in `source` is a draft mark.
+    fn marked_draft(source: &str, id: &str) -> bool {
+        let lines: Vec<&str> = source.lines().collect();
+        let at = lines.iter().position(|line| scanned_id(line) == Some(id));
+        let at = at.unwrap_or_else(|| panic!("{id} missing"));
+        at > 0 && lines[at - 1].starts_with("# draft")
+    }
+
+    /// The accepted Korean sentence carries no draft mark; the other tray
+    /// strings that are drafts keep theirs.
+    #[test]
+    fn only_the_accepted_korean_refusal_lost_its_draft_mark() {
+        assert!(!marked_draft(KO_TRAY, "tray-quit-refused"));
+        assert!(marked_draft(KO_TRAY, "tray-quit-refused-no-app"));
+        assert!(marked_draft(KO_TRAY, "tray-quit-refused-ok"));
+        for id in TRAY_IDS {
+            assert!(marked_draft(EN_TRAY, id), "{id}");
+        }
     }
 
     // Choosing the locale.

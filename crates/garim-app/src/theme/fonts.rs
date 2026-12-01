@@ -88,7 +88,7 @@ mod tests {
     use crate::platform::System;
     use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
-    use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
+    use crate::view_model::{AppName, Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
     use crate::window::chrome::WINDOW_IDS;
     use std::collections::BTreeSet;
 
@@ -203,16 +203,22 @@ mod tests {
 
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
-    /// line, every string of the window's frame and every tray string (those
-    /// that take `$app` with the name `Zoom`).
+    /// line, every string of the window's frame and every tray string (the
+    /// refused Quit's as `Strings::quit_refused` formats it, with the name
+    /// `Zoom` and without a name).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
         texts.extend(START_IDS.iter().map(|id| (*id, strings.label(id))));
         texts.extend(WINDOW_IDS.iter().map(|id| (*id, strings.label(id))));
-        let tray = TRAY_IDS
-            .iter()
-            .map(|id| (*id, strings.text_with_app(id, "Zoom")));
-        texts.extend(tray);
+        let zoom = AppName("Zoom".to_owned());
+        for id in TRAY_IDS {
+            let text = match *id {
+                "tray-quit-refused" => strings.quit_refused(Some(&zoom)),
+                "tray-quit-refused-no-app" => strings.quit_refused(None),
+                _ => strings.label(id),
+            };
+            texts.push((*id, text));
+        }
         for view in one_view_per_row() {
             texts.push((view.badge.id(), strings.text(&view.badge)));
             match view.picture {
