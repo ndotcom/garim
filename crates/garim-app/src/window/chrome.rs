@@ -162,15 +162,29 @@ pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings) -> BarOutp
 
 /// Sends `StartDrag` once per primary drag of the bar, when egui has
 /// decided the press is a drag (the pointer moved past the click distance,
-/// or was held past the click time). A drag-only widget is "dragged" from
-/// the press on, so waiting for that decision keeps a click and a double
-/// click from sending anything, the timing egui's `custom_window_frame`
-/// example (0.37.0) gets from `Sense::click_and_drag` with
-/// `drag_started_by`, without the click sense that would give the area a
-/// click action. The flag lives in egui's temporary memory under the
-/// area's id, and clears when the drag ends.
+/// or was held past the click time) and the press began on the bar. A
+/// drag-only widget is "dragged" from the press on, so waiting for that
+/// decision keeps a click and a double click from sending anything. Two
+/// precedents do the same: egui's `custom_window_frame` example (0.37.0)
+/// gets the timing from `Sense::click_and_drag` with `drag_started_by`,
+/// here without the click sense that would give the area a click action;
+/// GTK 4's `GtkWindowHandle` (`gtk/gtkwindowhandle.c`, 4.14.4,
+/// `drag_gesture_update_cb`) begins the move only once
+/// `gtk_drag_check_threshold_double` passes, once per press (it resets the
+/// gesture after `gdk_toplevel_begin_move`), and denies the drag on a
+/// second press of a double click.
+///
+/// The system's move can swallow the button's release (macOS, Wayland,
+/// X11), so egui may still count the bar as dragged when the next press
+/// comes; requiring the press to have begun on the bar keeps a drag
+/// elsewhere in the window from moving it. The flag lives in egui's
+/// temporary memory under the area's id, and clears when the drag ends.
 fn move_when_dragged(ui: &Ui, drag: &egui::Response) {
-    let decided = drag.dragged_by(PointerButton::Primary)
+    let pressed_here = ui
+        .input(|input| input.pointer.press_origin())
+        .is_some_and(|origin| drag.rect.contains(origin));
+    let decided = pressed_here
+        && drag.dragged_by(PointerButton::Primary)
         && ui.input(|input| input.pointer.is_decidedly_dragging());
     let sent = ui.data(|data| data.get_temp::<bool>(drag.id).unwrap_or(false));
     if decided && !sent {
@@ -223,10 +237,14 @@ fn close_button(ui: &Ui, bar: Rect, strings: &Strings, palette: &Palette) -> boo
     let side = size::BUTTON_SMALL;
     let centre = pos2(bar.right() - space::X2 - side / 2.0, bar.center().y);
     let rect = Rect::from_center_size(centre, vec2(side, side));
+    // It takes drags too, so a press on it never makes the bar beneath the
+    // drag target (which would move the window); a release within the click
+    // distance still clicks. `click_and_drag` keeps the focusable bit and
+    // the same AccessKit actions (focus, click) as `click`.
     let response = ui.interact(
         rect,
         ui.scope_id().with("garim-window-close"),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
     let label = strings.label(CLOSE_ID);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
@@ -445,20 +463,40 @@ mod tests {
             let strings = english(system);
             let ctx = themed();
             let at = pos2(size::WINDOW_WIDTH / 2.0, size::TOPBAR / 2.0);
+            let end = at + vec2(40.0, 0.0);
             let mut sent = Vec::new();
-            let steps = [
-                vec![egui::Event::PointerMoved(at)],
-                vec![press(at, true)],
-                vec![egui::Event::PointerMoved(at + vec2(20.0, 0.0))],
-                vec![egui::Event::PointerMoved(at + vec2(40.0, 0.0))],
-            ];
-            for events in steps {
+            let mut steps = drag_from(at);
+            let first = steps.len();
+            steps.extend([vec![press(end, false)]]);
+            steps.extend(drag_from(at));
+            for (index, events) in steps.into_iter().enumerate() {
                 sent.extend(commands(&ctx, events, |ui| {
                     top_bar(ui, system, &strings);
                 }));
+                if index + 1 == first {
+                    assert_eq!(starts(&sent), 1, "{system:?}: one drag, one move");
+                }
             }
-            assert!(sent.contains(&ViewportCommand::StartDrag), "{system:?}");
+            assert_eq!(starts(&sent), 2, "{system:?}: the flag clears on release");
         }
+    }
+
+    /// A move to `at`, a press there, and two moves of 20 pt to the right,
+    /// with no release: one pass each.
+    fn drag_from(at: Pos2) -> Vec<Vec<egui::Event>> {
+        vec![
+            vec![egui::Event::PointerMoved(at)],
+            vec![press(at, true)],
+            vec![egui::Event::PointerMoved(at + vec2(20.0, 0.0))],
+            vec![egui::Event::PointerMoved(at + vec2(40.0, 0.0))],
+        ]
+    }
+
+    /// How many `StartDrag` commands `sent` holds.
+    fn starts(sent: &[ViewportCommand]) -> usize {
+        sent.iter()
+            .filter(|command| **command == ViewportCommand::StartDrag)
+            .count()
     }
 
     #[test]
@@ -667,5 +705,48 @@ mod tests {
         let (sent, closed) = bar_and_zones(System::Windows, steps);
         assert!(closed);
         assert!(!sent.iter().any(moves), "{sent:?}");
+    }
+
+    /// A drag of the bar whose release the system's move swallowed, then a
+    /// second press and drag at `second`: the `StartDrag` commands of all.
+    fn after_a_lost_release(system: System, second: Pos2) -> usize {
+        let on_bar = pos2(size::WINDOW_WIDTH / 2.0, size::TOPBAR / 2.0);
+        let mut steps = drag_from(on_bar);
+        steps.extend(drag_from(second));
+        starts(&bar_and_zones(system, steps).0)
+    }
+
+    #[test]
+    fn a_drag_after_a_lost_release_moves_only_from_the_bar() {
+        for system in SYSTEMS {
+            let below = after_a_lost_release(system, pos2(210.0, 300.0));
+            assert_eq!(
+                below, 1,
+                "{system:?}: a drag below the bar moved the window"
+            );
+            // The recovery: a new press on the bar moves it again.
+            let on_bar = after_a_lost_release(system, pos2(100.0, size::TOPBAR / 2.0));
+            assert_eq!(on_bar, 2, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_from_the_close_button_neither_moves_nor_closes() {
+        for system in [System::Windows, System::Linux] {
+            let centre = pos2(
+                size::WINDOW_WIDTH - space::X2 - size::BUTTON_SMALL / 2.0,
+                size::TOPBAR / 2.0,
+            );
+            let left = centre - vec2(20.0, 0.0);
+            let steps = vec![
+                vec![egui::Event::PointerMoved(centre)],
+                vec![press(centre, true)],
+                vec![egui::Event::PointerMoved(left)],
+                vec![press(left, false)],
+            ];
+            let (sent, closed) = bar_and_zones(system, steps);
+            assert!(!closed, "{system:?}");
+            assert!(!sent.iter().any(moves), "{system:?}: {sent:?}");
+        }
     }
 }
