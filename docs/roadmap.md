@@ -1478,3 +1478,6 @@ Added to later tasks by the work so far:
   itself: the next attempt comes when the window is shown again. Its
   first child process on Linux must not inherit ADR-0010's corrected
   environment unchanged.
+- **Accepted by the maintainer on 2026-12-02**: ADR-0020 and the
+  wording of the state rows and of the per-system permission panel
+  added to `ui-spec.md` that day.

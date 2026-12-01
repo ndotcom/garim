@@ -121,7 +121,7 @@ The window in each state (the controls stay usable in all of them):
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
 | Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
-| Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system (wording: draft, the maintainer reads it). macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기. Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
+| Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기. Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
