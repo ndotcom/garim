@@ -61,6 +61,26 @@ registry and checks the factory, the pin category and `DllCanUnloadNow`.
 Style: `clang-format` with the repository's `.clang-format` (LLVM style, no
 overrides); CI pins clang-format 19.1.5, the version Visual Studio 17.14 ships.
 
+## The transport header
+
+`src/garim_transport.h` is the layout of the transport of ADR-0021 (the
+frames section, its slots, the readers table, their constants and the
+objects' names), generated from `crates/garim-vcam/src/windows/layout.rs`
+and checked in; do not edit it. After a change to that file, run
+`scripts/generate_header.sh` (bash, from any directory) and commit the
+result; CI regenerates it and fails when it differs. The header asserts its
+sizes and offsets with `static_assert` when compiled as C++, and
+`tests/transport_layout_test.cpp` compiles it in every tree. The filter does
+not read the section yet.
+
+The script refuses to run without the two pinned tools, so every developer
+produces the same bytes:
+
+```sh
+cargo install --locked cbindgen@0.29.4
+python -m pip install clang-format==19.1.5
+```
+
 ## Register and remove
 
 In an elevated shell (the keys are in HKLM):

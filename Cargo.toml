@@ -80,6 +80,10 @@ gungraun = "0.20"
 
 [workspace.lints.rust]
 missing_docs = "deny"
+# `cargo fuzz` builds every crate with `--cfg fuzzing`; garim-vcam exports
+# its fuzzed codecs only under it (ADR-0014). Declared so rustc knows the
+# name, as image-png's Cargo.toml does; the level stays rustc's default.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
