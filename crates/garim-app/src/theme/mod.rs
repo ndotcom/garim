@@ -3,26 +3,27 @@
 //! which installs both into a context.
 //!
 //! Invariants: both themes are installed together and follow the system's
-//! theme; when the system reports none (winit 0.30 on Linux), the window is
-//! light. Widgets take Garim's own colours from
-//! [`tokens::palette`]`(ctx.theme())` each pass.
+//! theme; when the system reports none (winit 0.30 on Linux), the window
+//! uses the fallback theme its opener passes to [`apply`]. Widgets take
+//! Garim's own colours from [`tokens::palette`]`(ctx.theme())` each pass.
 
 pub mod fonts;
 pub mod tokens;
 
 use egui::{Shadow, Style, TextStyle, Theme, ThemePreference};
 
-/// Installs Garim's fonts and its light and dark styles into `ctx`, and makes
-/// light the theme used when the system reports none (egui's own fallback is
-/// dark). Call once, before the first pass.
-pub fn apply(ctx: &egui::Context) {
+/// Installs Garim's fonts and its light and dark styles into `ctx`, keeps
+/// following the system's theme, and makes `without_system_theme` the theme
+/// used when the system reports none (egui's own fallback is dark). Call
+/// once, before the first pass.
+pub fn apply(ctx: &egui::Context, without_system_theme: Theme) {
     ctx.set_fonts(fonts::definitions());
     for theme in [Theme::Light, Theme::Dark] {
         ctx.set_style_of(theme, style(theme));
     }
     ctx.options_mut(|options| {
         options.theme_preference = ThemePreference::System;
-        options.fallback_theme = Theme::Light;
+        options.fallback_theme = without_system_theme;
     });
 }
 
@@ -62,9 +63,25 @@ mod tests {
     use super::*;
 
     fn applied() -> egui::Context {
+        applied_with(Theme::Light)
+    }
+
+    fn applied_with(without_system_theme: Theme) -> egui::Context {
         let ctx = egui::Context::default();
-        apply(&ctx);
+        apply(&ctx, without_system_theme);
         ctx
+    }
+
+    /// One pass in which the system reports `system_theme`.
+    fn reported(ctx: &egui::Context, system_theme: Theme) {
+        let input = egui::RawInput {
+            system_theme: Some(system_theme),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |_| {});
+        // No renderer takes the font atlas here; egui asserts in debug
+        // builds that an unhandled texture update is cleared, not dropped.
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -83,24 +100,30 @@ mod tests {
     }
 
     #[test]
-    fn without_a_system_theme_the_window_is_light() {
-        let ctx = applied();
-        assert_eq!(ctx.options(|o| o.fallback_theme), Theme::Light);
-        assert_eq!(ctx.system_theme(), None);
-        assert_eq!(ctx.theme(), Theme::Light);
+    fn without_a_system_theme_the_window_uses_the_fallback_it_was_given() {
+        for fallback in [Theme::Light, Theme::Dark] {
+            let ctx = applied_with(fallback);
+            let preference = ctx.options(|o| o.theme_preference);
+            assert_eq!(preference, ThemePreference::System, "{fallback:?}");
+            assert_eq!(ctx.options(|o| o.fallback_theme), fallback);
+            assert_eq!(ctx.system_theme(), None);
+            assert_eq!(ctx.theme(), fallback);
+        }
+    }
+
+    #[test]
+    fn a_reported_system_theme_wins_over_the_fallback() {
+        for (system, fallback) in [(Theme::Dark, Theme::Light), (Theme::Light, Theme::Dark)] {
+            let ctx = applied_with(fallback);
+            reported(&ctx, system);
+            assert_eq!(ctx.theme(), system, "fallback {fallback:?}");
+        }
     }
 
     #[test]
     fn a_dark_system_theme_gives_the_dark_tokens() {
         let ctx = applied();
-        let input = egui::RawInput {
-            system_theme: Some(Theme::Dark),
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |_| {});
-        // No renderer takes the font atlas here; egui asserts in debug
-        // builds that an unhandled texture update is cleared, not dropped.
-        output.textures_delta.clear();
+        reported(&ctx, Theme::Dark);
         assert_eq!(ctx.theme(), Theme::Dark);
         let panel_fill = ctx.global_style().visuals.panel_fill;
         assert_eq!(panel_fill, tokens::DARK.bg_layer_basement.color32());
