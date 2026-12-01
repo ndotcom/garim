@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The real loop source's test parts: a camera system that wraps the fake
+//! capture, scripts its device list, records each request, counts opens
+//! and closes, and shares the open camera with the test, so the test
+//! delivers frames to the loop the source started. The virtual camera is
+//! `garim-vcam`'s fake, made through `from_parts`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use garim_app::artwork;
+use garim_app::install::YUNET_SHA256;
+use garim_app::keeper::{LoopSource, Started};
+use garim_app::pipeline::{DetectorSource, Status};
+use garim_app::settings::UserSettings;
+use garim_app::source::Source;
+use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
+use garim_capture::{
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, capture_now,
+};
+use garim_core::{FrameSize, StageError};
+use garim_vcam::fake::FakeCamera as Transport;
+use garim_vision::DetectionRule;
+
+pub const GUARD: Duration = Duration::from_secs(5);
+
+/// What the test reads of the camera system after a start.
+#[derive(Clone, Default)]
+pub struct Record {
+    pub opens: Arc<AtomicU64>,
+    pub closes: Arc<AtomicU64>,
+    pub requests: Arc<Mutex<Vec<(DeviceId, CaptureRequest)>>>,
+    camera: Arc<Mutex<Option<CaptureCamera>>>,
+    delivered: Arc<AtomicU64>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Record {
+    pub fn opens(&self) -> u64 {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    pub fn closes(&self) -> u64 {
+        self.closes.load(Ordering::SeqCst)
+    }
+
+    /// Delivers `picture` now, on the capture clock the source's loop reads;
+    /// `false` when no camera is open.
+    pub fn deliver(&self, picture: &FakePicture) -> bool {
+        let mut camera = lock(&self.camera);
+        let Some(camera) = camera.as_mut() else {
+            return false;
+        };
+        camera.deliver(&picture.picture(), capture_now());
+        self.delivered.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::SeqCst)
+    }
+}
+
+/// A device list the test may change between two starts.
+pub type Devices = Arc<Mutex<Result<Vec<Device>, StageError>>>;
+
+pub fn devices(list: Result<Vec<Device>, StageError>) -> Devices {
+    Arc::new(Mutex::new(list))
+}
+
+pub fn device(id: &str) -> Device {
+    Device {
+        id: DeviceId(String::from(id)),
+        name: String::from(id),
+    }
+}
+
+/// A camera system over [`FakeCapture`] with a scripted device list. Every
+/// device listed opens the fake's one device; the id asked for is recorded.
+pub struct TestCapture {
+    pub inner: FakeCapture,
+    pub devices: Devices,
+    /// `open` hands back the camera and no receiver.
+    pub no_receiver: bool,
+    pub record: Record,
+}
+
+/// Holds the shared camera open; its drop closes it and counts the close.
+pub struct Held(Record);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let camera = lock(&self.0.camera).take();
+        drop(camera);
+        self.0.closes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Capture for TestCapture {
+    type Camera = Held;
+
+    fn devices(&self) -> Result<Vec<Device>, StageError> {
+        lock(&self.devices).clone()
+    }
+
+    fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+        self.inner.formats(device)
+    }
+
+    fn open(
+        &self,
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(Held, Vec<FrameReceiver>), StageError> {
+        self.record.opens.fetch_add(1, Ordering::SeqCst);
+        lock(&self.record.requests).push((device.clone(), request));
+        let (camera, receivers) = self.inner.open(&FakeCapture::device(), request)?;
+        *lock(&self.record.camera) = Some(camera);
+        let held = Held(self.record.clone());
+        if self.no_receiver {
+            return Ok((held, Vec::new()));
+        }
+        Ok((held, receivers))
+    }
+}
+
+/// A system that lists the fake's one device and opens it.
+pub fn capture() -> TestCapture {
+    TestCapture {
+        inner: FakeCapture::new(),
+        devices: devices(Ok(vec![Device {
+            id: FakeCapture::device(),
+            name: String::from("Fake camera"),
+        }])),
+        no_receiver: false,
+        record: Record::default(),
+    }
+}
+
+pub fn repository_file(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
+}
+
+pub fn bundled_model() -> PathBuf {
+    repository_file("models/yunet/face_detection_yunet_2023mar.onnx")
+}
+
+pub fn detector(runtime_library: PathBuf, model: PathBuf) -> DetectorSource {
+    DetectorSource {
+        runtime_library,
+        model,
+        model_sha256: YUNET_SHA256,
+        rule: DetectionRule::default(),
+    }
+}
+
+/// A transport maker that runs `script` on each fake transport it makes.
+pub fn transport(
+    script: impl Fn(&mut Transport) + Send + Sync + 'static,
+) -> impl Fn(FrameSize) -> Result<Transport, StageError> + Send + Clone + 'static {
+    let script = Arc::new(script);
+    move |size| {
+        let mut camera = Transport::new(size).expect("a staging buffer");
+        script(&mut camera);
+        Ok(camera)
+    }
+}
+
+/// A source of `capture`, `detector` and the bundled pictures.
+pub fn source<M>(
+    capture: TestCapture,
+    detector: Result<DetectorSource, StageError>,
+    make: M,
+) -> Source<TestCapture, M> {
+    Source::from_parts(capture, detector, artwork::load(), make)
+}
+
+pub fn start(source: &mut impl LoopSource) -> Result<Started, StageError> {
+    source.start(UserSettings::default().pipeline())
+}
+
+/// The picture of a camera frame at the source's size.
+pub fn camera_picture() -> FakePicture {
+    FakePicture::marker(Layout::Bgra, FrameSize::new(1280, 720).unwrap())
+}
+
+/// Waits for the first status that `until` holds for, at most `GUARD` per
+/// status change and `changes` changes.
+pub fn wait(started: &Started, until: impl FnMut(&Status) -> bool, changes: u64) -> Option<Status> {
+    started.pipeline.wait_for_status(until, GUARD, changes)
+}

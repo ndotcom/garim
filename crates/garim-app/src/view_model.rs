@@ -1574,6 +1574,60 @@ mod tests {
         assert_eq!(view(&input), expected);
     }
 
+    /// The real source's first frames: the camera warms up for longer than
+    /// the capture timeout, so the running loop's status carries a capture
+    /// `Timeout` until the first frame, with nothing composed yet or only
+    /// neutral frames. Under every session and reader value a start can
+    /// show, the row is neither a capture error's row nor "face covered".
+    #[test]
+    fn no_capture_error_row_and_no_face_covered_before_the_first_frame() {
+        use crate::pipeline::InferenceState;
+        for composed in [None, Some(PolicyOutput::Neutral)] {
+            let status = Status {
+                published: None,
+                fallback: None,
+                capture: Some(garim_core::StageError::capture(CaptureErrorKind::Timeout)),
+                inference: InferenceState::Unavailable,
+                output: None,
+                running: true,
+                sent: 0,
+                neutral_sent: 0,
+                not_sent: 0,
+                dropped_pairs: 0,
+                late: 0,
+                composed,
+                composed_frames: u64::from(composed.is_some()),
+                transport_start: None,
+            };
+            let live = liveness(Some(&status), Duration::ZERO);
+            assert_eq!(live, Liveness::Live);
+            for session in [
+                SessionState::NotStarted,
+                SessionState::NotFeeding,
+                SessionState::DriverAbsent,
+                SessionState::Unknown,
+                SessionState::Owner,
+            ] {
+                for readers in READERS {
+                    let input = Facts {
+                        liveness: live,
+                        picture: composed,
+                        composed,
+                        published: None,
+                        readers,
+                        session,
+                        capture_error: Some(CaptureErrorKind::Timeout),
+                        ..facts()
+                    };
+                    let row = window_row(&input);
+                    let case = format!("{composed:?} {session:?} {readers:?}");
+                    assert_ne!(row, Row::CameraPermissionOff, "{case}");
+                    assert_ne!(row, Row::FaceCovered, "{case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_normal_camera_notice_of_a_stopped_loop_has_no_picture() {
         for (liveness, start_failed) in [(Liveness::Stopped, false), (Liveness::Live, true)] {
