@@ -747,8 +747,6 @@ Added to later tasks by the work so far:
   changes; the preview is derived from the output frame.
 - **Phase 5**: the release workflow runs the model licence checker; a
   Linux package that bundles GTK carries its licence texts.
-- **The next change under `platform/macos`**: `README.md` cites ADR-0009
-  for "macOS 13 or later", but ADR-0013 is the ADR that states it.
 - **The shared types are frozen** (2026-11-30, after ADR-0017). From here
   a type in `garim-core`'s public surface changes only through a serial
   task. What the freeze settled: one working format after capture (BGRA,
