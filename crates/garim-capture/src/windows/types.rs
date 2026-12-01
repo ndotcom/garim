@@ -23,6 +23,16 @@ pub(crate) enum Packing {
     Yuy2,
 }
 
+impl Packing {
+    /// The packing's four-character code, as `Diagnostics` reports codes.
+    pub(crate) fn code(self) -> [u8; 4] {
+        match self {
+            Packing::Nv12 => *b"NV12",
+            Packing::Yuy2 => *b"YUY2",
+        }
+    }
+}
+
 /// What the frame path needs to read a sample of the current type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SampleLayout {

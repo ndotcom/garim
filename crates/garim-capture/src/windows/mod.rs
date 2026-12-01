@@ -214,16 +214,23 @@ impl Drop for MediaFoundationCamera {
 }
 
 /// What `camera` has seen so far: always `Some` on Windows. Reads only
-/// values stored at open and by the callback (the publisher's lock is
-/// taken briefly); calls no Media Foundation object. Never fails.
-/// `flagged` and `undecoded` are always 0 here: `out_of_bounds` is the one
-/// count of every refused sample.
+/// values stored at open and by the callback (the publisher's lock and
+/// the layout's lock are each taken briefly, one after the other); calls
+/// no Media Foundation object. Never fails.
+///
+/// `last_buffer_code` and `last_matrix` are the code and the stated matrix
+/// of the type the reader's samples are read by, once a sample has
+/// arrived (`None` before). The buffer is the one handed to Garim, decoded
+/// for a Motion-JPEG camera, so the code equals `requested_code` until the
+/// type changes. `flagged` and `undecoded` are always 0 here:
+/// `out_of_bounds` is the one count of every refused sample.
 pub fn camera_diagnostics(camera: &MediaFoundationCamera) -> Option<Diagnostics> {
+    let last = camera.shared.last_layout();
     Some(Diagnostics {
         active: camera.configured.active,
         requested_code: camera.configured.requested_code,
-        last_buffer_code: None,
-        last_matrix: None,
+        last_buffer_code: last.map(|layout| layout.packing.code()),
+        last_matrix: last.and_then(|layout| layout.matrix),
         pool_drops: camera.shared.pool_drops(),
         late_drops: 0,
         unknown_code: 0,
