@@ -49,7 +49,9 @@ pub struct CoverPicture {
 
 impl CoverPicture {
     /// Takes `bgra`, `width` by `height` pixels. Returns `None` when a side
-    /// is zero or `bgra.len()` is not `width * height * 4`.
+    /// is zero or `bgra.len()` is not `width * height * 4`. It sets no limit
+    /// on the picture's size: the caller's decoder bounds it, and
+    /// [`FittedPicture::fit`]'s cost grows with the picture.
     pub fn new(width: u32, height: u32, bgra: Arc<[u8]>) -> Option<CoverPicture> {
         let len = usize::try_from(width)
             .ok()?

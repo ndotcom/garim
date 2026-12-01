@@ -7,6 +7,7 @@ use garim_core::{
     FaceLostSetting, FrameBuffer, FrameMut, FrameSize, PixelFormat, PolicyOutput, WholeFrameFill,
 };
 use garim_render::{CoverPicture, FittedPicture};
+use proptest::prelude::*;
 
 use crate::common::*;
 
@@ -185,4 +186,38 @@ fn a_picture_of_the_frame_size_is_drawn_as_it_is() {
     assert_eq!(rows(&drawn(&picture, size(7, 5))), expected);
     // `fit` accepts a picture of any shape for any frame size.
     assert!(FittedPicture::fit(&picture, size(1, 1)).is_ok());
+}
+
+const UNIFORM: [u8; 4] = [0x3C, 0x8A, 0xD2, 0x40];
+
+/// Every pixel of a uniform picture fitted to `frame` is its colour, alpha
+/// opaque: the weights of every reduction, enlargement and crop sum to one.
+fn assert_uniform_fit(picture: (u32, u32), frame: (u32, u32)) {
+    let picture = cover_picture(picture.0, picture.1, |_, _| UNIFORM);
+    let out = drawn(&picture, size(frame.0, frame.1));
+    assert_all(&out, whole(&out), opaque(UNIFORM));
+}
+
+proptest! {
+    #[test]
+    fn a_uniform_picture_fits_to_the_same_colour_at_every_size(
+        pw in 1_u32..=64, ph in 1_u32..=64, fw in 1_u32..=64, fh in 1_u32..=64,
+    ) {
+        assert_uniform_fit((pw, ph), (fw, fh));
+    }
+}
+
+#[test]
+fn a_uniform_picture_fits_to_the_same_colour_at_the_edge_sizes() {
+    for (picture, frame) in [
+        ((1, 1), (1, 1)),
+        ((1, 1), (1280, 720)),
+        ((1, 37), (5, 3)),
+        ((40, 1), (1, 40)),
+        ((3, 2), (1280, 720)),
+        ((4096, 4), (2, 2)),
+        ((1280, 721), (1280, 720)),
+    ] {
+        assert_uniform_fit(picture, frame);
+    }
 }
