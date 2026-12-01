@@ -649,6 +649,7 @@ impl Harness {
     pub fn wait_status(&self, until: impl FnMut(&Status) -> bool) -> Status {
         self.pipeline()
             .wait_for_status(until, GUARD, 400)
+            .ok_or_else(|| self.status_now())
             .expect("the status never got there")
     }
 

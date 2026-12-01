@@ -36,7 +36,7 @@ pub(crate) struct NativeType {
 }
 
 impl Subtype {
-    fn code(self) -> [u8; 4] {
+    pub(crate) fn code(self) -> [u8; 4] {
         match self {
             Subtype::Nv12 => *b"NV12",
             Subtype::Yuy2 => *b"YUY2",
@@ -112,7 +112,7 @@ pub(crate) fn pick(types: &[NativeType], request: &CaptureRequest) -> Result<usi
 
 /// `MF_MT_FRAME_RATE` as frames per second, or `None` for a zero
 /// numerator or denominator.
-fn fps_of((numerator, denominator): (u32, u32)) -> Option<f64> {
+pub(crate) fn fps_of((numerator, denominator): (u32, u32)) -> Option<f64> {
     (numerator != 0 && denominator != 0).then(|| f64::from(numerator) / f64::from(denominator))
 }
 

@@ -19,11 +19,8 @@
 
 mod capture;
 #[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "only the macOS and Linux backends call it until step D of A6 task 3 adds Windows"
-    )
+    not(any(test, target_os = "macos", target_os = "linux", windows)),
+    expect(dead_code, reason = "only the system backends call it")
 )]
 mod choose;
 mod convert;
@@ -39,24 +36,14 @@ mod linux;
     reason = "FFI glue to AVFoundation and CoreVideo, ADR-0013"
 )]
 mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod no_backend;
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "only the macOS and Linux backends open a camera until step D of A6 task 3 adds Windows"
-    )
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    expect(dead_code, reason = "only the system backends open a camera")
 )]
 mod open_guard;
 #[cfg(windows)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "only the tests and the test hooks call it until step D of A6 task 3 adds the backend"
-    )
-)]
 #[expect(
     unsafe_code,
     reason = "FFI glue to Media Foundation and the library loader, ADR-0013, ADR-0016"
@@ -64,7 +51,7 @@ mod open_guard;
 mod windows;
 // Test hooks for `tests/delay_load.rs` (test-only feature `fake`).
 #[cfg(all(windows, feature = "fake"))]
-pub use windows::{media_foundation_is_loaded, media_foundation_starts_if_available};
+pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
     ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
@@ -82,9 +69,14 @@ pub use macos::{
     AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
     serve_main_thread_until,
 };
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_backend::{
     NoBackend, NoBackend as SystemCapture, camera_diagnostics, serve_main_thread_until,
+};
+#[cfg(windows)]
+pub use windows::{
+    MediaFoundation, MediaFoundation as SystemCapture, MediaFoundationCamera, camera_diagnostics,
+    serve_main_thread_until,
 };
 
 // Linked now so every CI system builds the dependency tree ADR-0007 approved; the line goes when the crate first uses the dependency.

@@ -13,9 +13,7 @@
 
 use std::sync::OnceLock;
 
-use ::windows::Win32::System::LibraryLoader::{
-    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
+use ::windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use ::windows::core::{PCWSTR, w};
 
 /// The libraries this module loads or looks up. Their names are literals
@@ -66,11 +64,17 @@ pub(crate) fn ready() -> Option<Ready> {
         .then_some(Ready(()))
 }
 
-/// Whether `mfplat.dll` is loaded in this process, without loading it.
-pub(crate) fn mfplat_is_loaded() -> bool {
-    // SAFETY: the name is a NUL-terminated UTF-16 literal with a static
-    // lifetime (`w!` in `Library::name`); the returned handle is not used.
-    unsafe { GetModuleHandleW(Library::MfPlat.name()) }.is_ok()
+/// Whether `mf.dll`, `mfplat.dll` and `mfreadwrite.dll`, in that order,
+/// are loaded in this process, without loading them.
+#[cfg(feature = "fake")]
+pub(crate) fn loaded() -> [bool; 3] {
+    use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    [Library::Mf, Library::MfPlat, Library::MfReadWrite].map(|library| {
+        // SAFETY: the name is a NUL-terminated UTF-16 literal with a static
+        // lifetime (`w!` in `Library::name`); the returned handle is not
+        // used.
+        unsafe { GetModuleHandleW(library.name()) }.is_ok()
+    })
 }
 
 /// True only when `load` succeeds for every name.

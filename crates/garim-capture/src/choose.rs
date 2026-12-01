@@ -11,13 +11,10 @@ use crate::capture::DeviceFormat;
 use crate::convert::centred_crop;
 
 #[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the Windows backend calls it from step D of A6 task 3"
-    )
+    not(any(test, windows)),
+    expect(dead_code, reason = "only the Windows backend calls it")
 )]
-mod media_foundation;
+pub(crate) mod media_foundation;
 
 /// Two rates closer than this are the same rate (Chromium's
 /// `kFrameRateEpsilon`, `video_capture_device_avfoundation_mac.mm`): a
