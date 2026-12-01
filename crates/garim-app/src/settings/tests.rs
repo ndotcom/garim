@@ -112,7 +112,7 @@ fn all_changed() -> UserSettings {
         colour: Swatch::Blue,
         mosaic: MosaicSize::Coarse,
         emoji: EmojiChoice::Panda,
-        face_lost: FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
+        face_lost: FaceLost::Cover,
         face_lost_fill: WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
     }
@@ -140,7 +140,7 @@ fn the_defaults_are_the_ones_the_spec_names() {
     assert_eq!(defaults.colour, Swatch::White);
     assert_eq!(defaults.mosaic, MosaicSize::Medium);
     assert_eq!(defaults.emoji, EmojiChoice::Grinning);
-    assert_eq!(defaults.face_lost, FaceLostSetting::StrongBlur);
+    assert_eq!(defaults.face_lost, FaceLost::Blur);
     assert_eq!(defaults.face_lost_fill, WholeFrameFill::Solid);
     assert_eq!(defaults.margin, CoverMargin::Generous);
 }
@@ -245,51 +245,94 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
-const STYLES: [CoverStyle; 4] = [
-    CoverStyle::Mask,
-    CoverStyle::WholeFace,
-    CoverStyle::Mosaic,
-    CoverStyle::Emoji,
-];
-const SWATCHES: [Swatch; 6] = [
-    Swatch::White,
-    Swatch::Beige,
-    Swatch::Pink,
-    Swatch::Blue,
-    Swatch::Sky,
-    Swatch::Black,
-];
-const MOSAICS: [MosaicSize; 3] = [MosaicSize::Fine, MosaicSize::Medium, MosaicSize::Coarse];
-const EMOJI: [EmojiChoice; 6] = [
-    EmojiChoice::Grinning,
-    EmojiChoice::Joy,
-    EmojiChoice::Sunglasses,
-    EmojiChoice::Cat,
-    EmojiChoice::Dog,
-    EmojiChoice::Panda,
-];
-const FILLS: [WholeFrameFill; 2] = [WholeFrameFill::Solid, WholeFrameFill::Image];
-const MARGINS: [CoverMargin; 3] = [
-    CoverMargin::Snug,
-    CoverMargin::Generous,
-    CoverMargin::VeryGenerous,
-];
+/// The number of variants of each type, pinned by exhaustive matches: a new
+/// variant does not compile here until its count is raised, and then
+/// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
+/// in `settings.rs` lists it too, so no variant can load as the default.
+fn variant_counts() -> [(usize, usize); 8] {
+    let style = |it: CoverStyle| match it {
+        CoverStyle::Mask | CoverStyle::WholeFace | CoverStyle::Mosaic | CoverStyle::Emoji => 4,
+    };
+    let swatch = |it: Swatch| match it {
+        Swatch::White
+        | Swatch::Beige
+        | Swatch::Pink
+        | Swatch::Blue
+        | Swatch::Sky
+        | Swatch::Black => 6,
+    };
+    let mosaic = |it: MosaicSize| match it {
+        MosaicSize::Fine | MosaicSize::Medium | MosaicSize::Coarse => 3,
+    };
+    let emoji = |it: EmojiChoice| match it {
+        EmojiChoice::Grinning
+        | EmojiChoice::Joy
+        | EmojiChoice::Sunglasses
+        | EmojiChoice::Cat
+        | EmojiChoice::Dog
+        | EmojiChoice::Panda => 6,
+    };
+    let face_lost = |it: FaceLost| match it {
+        FaceLost::Blur | FaceLost::Cover | FaceLost::AsIs => 3,
+    };
+    let fill = |it: WholeFrameFill| match it {
+        WholeFrameFill::Solid | WholeFrameFill::Image => 2,
+    };
+    let margin = |it: CoverMargin| match it {
+        CoverMargin::Snug | CoverMargin::Generous | CoverMargin::VeryGenerous => 3,
+    };
+    // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
+    // it, so a new face-lost variant in the core must be mapped there too.
+    let face_lost_setting = |it: FaceLostSetting| match it {
+        FaceLostSetting::StrongBlur
+        | FaceLostSetting::WholeFrameCover(_)
+        | FaceLostSetting::ShowAsIs => 3,
+    };
+    [
+        (style(ALL_STYLES[0]), ALL_STYLES.len()),
+        (swatch(ALL_SWATCHES[0]), ALL_SWATCHES.len()),
+        (mosaic(ALL_MOSAICS[0]), ALL_MOSAICS.len()),
+        (emoji(ALL_EMOJI[0]), ALL_EMOJI.len()),
+        (face_lost(ALL_FACE_LOST[0]), ALL_FACE_LOST.len()),
+        (fill(ALL_FILLS[0]), ALL_FILLS.len()),
+        (margin(ALL_MARGINS[0]), ALL_MARGINS.len()),
+        (
+            face_lost_setting(FaceLostSetting::StrongBlur),
+            ALL_FACE_LOST.len(),
+        ),
+    ]
+}
 
-/// Every combination of every key's values, with the face-lost cover
-/// carrying the remembered fill as `load` builds it.
+#[test]
+fn every_type_lists_all_its_variants() {
+    for (index, (count, listed)) in variant_counts().into_iter().enumerate() {
+        assert_eq!(count, listed, "type {index}");
+    }
+    // No array lists a variant twice, which would hide a missing one.
+    fn distinct<T: PartialEq>(all: &[T]) -> bool {
+        all.iter()
+            .enumerate()
+            .all(|(i, it)| all.iter().skip(i + 1).all(|other| other != it))
+    }
+    assert!(distinct(&ALL_STYLES));
+    assert!(distinct(&ALL_SWATCHES));
+    assert!(distinct(&ALL_MOSAICS));
+    assert!(distinct(&ALL_EMOJI));
+    assert!(distinct(&ALL_FACE_LOST));
+    assert!(distinct(&ALL_FILLS));
+    assert!(distinct(&ALL_MARGINS));
+}
+
+/// Every combination of every key's values.
 fn every_combination() -> Vec<UserSettings> {
     let mut all = Vec::new();
-    for style in STYLES {
-        for colour in SWATCHES {
-            for mosaic in MOSAICS {
-                for emoji in EMOJI {
-                    for face_lost_fill in FILLS {
-                        for face_lost in [
-                            FaceLostSetting::StrongBlur,
-                            FaceLostSetting::WholeFrameCover(face_lost_fill),
-                            FaceLostSetting::ShowAsIs,
-                        ] {
-                            for margin in MARGINS {
+    for style in ALL_STYLES {
+        for colour in ALL_SWATCHES {
+            for mosaic in ALL_MOSAICS {
+                for emoji in ALL_EMOJI {
+                    for face_lost in ALL_FACE_LOST {
+                        for face_lost_fill in ALL_FILLS {
+                            for margin in ALL_MARGINS {
                                 all.push(UserSettings {
                                     style,
                                     colour,
@@ -314,32 +357,26 @@ fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
     // syncs to disk, which for all 2592 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 2 * 3 * 3);
+    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 3 * 2 * 3);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
     // And every value of every key through the file itself.
     let scratch = Scratch::new("round-trip");
     for step in 0..6 {
-        let fill = FILLS[step % FILLS.len()];
         let settings = UserSettings {
-            style: STYLES[step % STYLES.len()],
-            colour: SWATCHES[step],
-            mosaic: MOSAICS[step % MOSAICS.len()],
-            emoji: EMOJI[step],
-            face_lost: [
-                FaceLostSetting::StrongBlur,
-                FaceLostSetting::WholeFrameCover(fill),
-                FaceLostSetting::ShowAsIs,
-            ][step % 3],
-            face_lost_fill: fill,
-            margin: MARGINS[step % MARGINS.len()],
+            style: ALL_STYLES[step % ALL_STYLES.len()],
+            colour: ALL_SWATCHES[step],
+            mosaic: ALL_MOSAICS[step % ALL_MOSAICS.len()],
+            emoji: ALL_EMOJI[step],
+            face_lost: ALL_FACE_LOST[step % ALL_FACE_LOST.len()],
+            face_lost_fill: ALL_FILLS[step % ALL_FILLS.len()],
+            margin: ALL_MARGINS[step % ALL_MARGINS.len()],
         };
         save(&scratch.file(), &settings).unwrap();
         assert_eq!(load(&scratch.file()), settings);
     }
 }
-
 /// The table `save` writes for `settings` into an empty file, after a trip
 /// through its text.
 fn text_form(settings: &UserSettings) -> toml::Table {
@@ -351,7 +388,7 @@ fn text_form(settings: &UserSettings) -> toml::Table {
 #[test]
 fn the_fill_survives_a_face_lost_setting_other_than_cover() {
     let scratch = Scratch::new("fill-kept");
-    for face_lost in [FaceLostSetting::StrongBlur, FaceLostSetting::ShowAsIs] {
+    for face_lost in [FaceLost::Blur, FaceLost::AsIs] {
         let settings = UserSettings {
             face_lost,
             face_lost_fill: WholeFrameFill::Image,
@@ -445,13 +482,29 @@ fn a_failed_save_leaves_the_old_file_byte_identical() {
 
 #[cfg(unix)]
 #[test]
-fn a_read_only_target_is_still_replaced() {
+fn a_read_only_target_is_replaced_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
     let scratch = Scratch::new("read-only-target");
     save(&scratch.file(), &UserSettings::default()).unwrap();
-    set_mode(&scratch.file(), 0o444);
-    save(&scratch.file(), &all_changed()).unwrap();
-    assert_eq!(load(&scratch.file()), all_changed());
+    for mode in [0o444, 0o640] {
+        set_mode(&scratch.file(), mode);
+        save(&scratch.file(), &all_changed()).unwrap();
+        assert_eq!(load(&scratch.file()), all_changed());
+        let kept = fs::metadata(scratch.file()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(kept, mode);
+        save(&scratch.file(), &UserSettings::default()).unwrap();
+    }
     assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+#[test]
+fn a_temp_file_left_by_this_process_does_not_block_a_save() {
+    let scratch = Scratch::new("own-temp");
+    let own = format!("settings.toml.{}.tmp", std::process::id());
+    fs::write(scratch.0.join(own), "left by a crashed run").unwrap();
+    save(&scratch.file(), &all_changed()).unwrap();
+    assert_eq!(scratch.names(), ["settings.toml"]);
+    assert_eq!(load(&scratch.file()), all_changed());
 }
 
 #[test]
@@ -549,18 +602,28 @@ fn pipeline_settings_follow_the_user_settings() {
             emoji: EmojiChoice::Panda,
         }
     );
-    // The cover takes its fill from `face_lost_fill`, the one source of it.
-    let mixed = UserSettings {
-        face_lost: FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
-        face_lost_fill: WholeFrameFill::Image,
-        ..UserSettings::default()
-    };
-    assert_eq!(
-        mixed.pipeline().face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
-    );
-    assert_eq!(
-        UserSettings::default().pipeline().face_lost,
-        FaceLostSetting::StrongBlur
-    );
+    for (face_lost, fill, expected) in [
+        (
+            FaceLost::Blur,
+            WholeFrameFill::Image,
+            FaceLostSetting::StrongBlur,
+        ),
+        (
+            FaceLost::Cover,
+            WholeFrameFill::Solid,
+            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+        ),
+        (
+            FaceLost::AsIs,
+            WholeFrameFill::Image,
+            FaceLostSetting::ShowAsIs,
+        ),
+    ] {
+        let settings = UserSettings {
+            face_lost,
+            face_lost_fill: fill,
+            ..UserSettings::default()
+        };
+        assert_eq!(settings.pipeline().face_lost, expected);
+    }
 }

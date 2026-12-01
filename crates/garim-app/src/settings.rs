@@ -2,9 +2,11 @@
 //! The user's settings and the file that keeps them between launches.
 //!
 //! The file is `settings.toml` in [`default_path`]'s directory. It holds the
-//! user's choices and nothing else: never a frame, a crop, a landmark, an
-//! application name or a device id (privacy invariants, "no persistence").
-//! Every key is optional and its value is a name:
+//! user's choices and nothing else: never a frame, a crop or a landmark
+//! (privacy invariants, "no persistence"). No key may ever hold a path, an
+//! application name or a device id either: an older build carries unknown
+//! keys forward unread, so such a value would outlive the build that wrote
+//! it. Every key is optional and its value is a name:
 //!
 //! | Key | Values (default first) |
 //! | --- | --- |
@@ -25,18 +27,33 @@
 //! a value of the wrong type or an unknown name gives the default and one
 //! warning naming the key, never the value (Ruffle: "Default values are used
 //! wherever an unknown or invalid value is found"). A file that is not TOML,
-//! not UTF-8, or longer than 64 KiB gives every default and one warning.
+//! not UTF-8, or longer than 64 KiB gives every default and one warning. A
+//! named pipe at the settings path would block `load`; that is not handled.
 //!
 //! Writing is atomic (cargo's `write_atomic`, Zed's `atomic_write`): the
 //! table goes to `settings.toml.<pid>.tmp` beside the target, opened with
-//! `create_new`, is synced and renamed over the target, so a crash never
-//! leaves a partial file. Keys this build does not know are kept: `save`
-//! re-reads the file's table and overwrites only its own keys, so an older
-//! build does not drop what a newer one wrote. Comments and key order are
-//! not kept; the file is not meant for hand editing. `rename` replaces a
-//! symbolic link at the target, not what it points to. `load` removes
-//! temp files other processes left behind; if it removes the temp file of
-//! another instance saving at that moment, that save fails cleanly.
+//! `create_new` after removing a file of that exact name a crashed run of
+//! this process id left, is synced and renamed over the target, so a crash
+//! never leaves a partial file. Keys this build does not know are kept:
+//! `save` re-reads the file's table and overwrites only its own keys, so an
+//! older build does not drop what a newer one wrote. Comments and key order
+//! are not kept; the file is not meant for hand editing. `rename` replaces a
+//! symbolic link at the target, not what it points to. `load` removes temp
+//! files other processes left behind; if it removes the temp file of another
+//! instance saving at that moment, that save fails cleanly. Two processes
+//! saving at once: the last rename wins.
+//!
+//! Permissions: an existing target's permissions are copied onto the new
+//! file before the rename, so a file the user made read-only or private
+//! stays so. That is cargo's choice (`crates/cargo-util/src/paths.rs`,
+//! `write_atomic`: "get the permissions of the original file", then
+//! `set_permissions` on the temp file before `persist`). Zed's
+//! `atomic_write` (`crates/fs/src/fs.rs`) copies nothing: its `tempfile`
+//! leaves the new file at mode 0600. Garim follows cargo, the closer case
+//! (replacing a user's file in place). A first file gets the system's
+//! default for a new file rather than cargo's 0600 (which comes from the
+//! `tempfile` crate): setting a mode needs Unix-only code, which this module
+//! does not have, and the file holds only the choices above.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -62,11 +79,10 @@ pub struct UserSettings {
     pub mosaic: MosaicSize,
     /// 이모지.
     pub emoji: EmojiChoice,
-    /// 영상에서 얼굴을 못 찾을 때. For a whole-frame cover only the choice
-    /// counts: its fill is always [`UserSettings::face_lost_fill`].
-    pub face_lost: FaceLostSetting,
+    /// 영상에서 얼굴을 못 찾을 때.
+    pub face_lost: FaceLost,
     /// 가릴 화면: the whole-frame cover's fill, kept while another
-    /// face-lost setting is chosen so it survives a switch away and back.
+    /// face-lost choice is made so it survives a switch away and back.
     pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
@@ -79,7 +95,7 @@ impl Default for UserSettings {
             colour: Swatch::White,
             mosaic: MosaicSize::default(),
             emoji: EmojiChoice::default(),
-            face_lost: FaceLostSetting::default(),
+            face_lost: FaceLost::Blur,
             face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
         }
@@ -87,11 +103,15 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
-    /// What the pipeline takes. A whole-frame cover gets
-    /// [`UserSettings::face_lost_fill`].
+    /// What the pipeline takes.
     pub fn pipeline(&self) -> pipeline::Settings {
+        let face_lost = match self.face_lost {
+            FaceLost::Blur => FaceLostSetting::StrongBlur,
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover(self.face_lost_fill),
+            FaceLost::AsIs => FaceLostSetting::ShowAsIs,
+        };
         pipeline::Settings {
-            face_lost: self.face_lost_with_fill(),
+            face_lost,
             margin: self.margin,
             render: RenderSettings {
                 style: self.style,
@@ -101,15 +121,18 @@ impl UserSettings {
             },
         }
     }
+}
 
-    fn face_lost_with_fill(&self) -> FaceLostSetting {
-        match self.face_lost {
-            FaceLostSetting::WholeFrameCover(_) => {
-                FaceLostSetting::WholeFrameCover(self.face_lost_fill)
-            }
-            other => other,
-        }
-    }
+/// The three choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
+/// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceLost {
+    /// 화면 전체를 강하게 흐리기, the default.
+    Blur,
+    /// 화면 전체를 가리기.
+    Cover,
+    /// 그대로 보여주기.
+    AsIs,
 }
 
 /// The six cover colours of ui-spec section 4, by name; their values are
@@ -158,41 +181,21 @@ pub fn default_path() -> Option<PathBuf> {
 /// best effort, temp files other processes left beside it.
 pub fn load(path: &Path) -> UserSettings {
     remove_stale_temp_files(path);
-    let table = match read_table(path) {
-        Ok(Some(table)) => table,
-        Ok(None) => return UserSettings::default(),
+    match read_table(path) {
+        Ok(Some(table)) => settings_from(&table),
+        Ok(None) => UserSettings::default(),
         Err(()) => {
             tracing::warn!("the settings file could not be read; using the defaults");
-            return UserSettings::default();
+            UserSettings::default()
         }
-    };
-    settings_from(&table)
-}
-
-/// Each known key of `table` read on its own (`read_key`).
-fn settings_from(table: &Table) -> UserSettings {
-    let defaults = UserSettings::default();
-    let face_lost_fill = read_key(table, "face-lost-fill", fill_from, defaults.face_lost_fill);
-    let face_lost = match read_key(table, "face-lost", face_lost_from, FaceLostKind::Blur) {
-        FaceLostKind::Blur => FaceLostSetting::StrongBlur,
-        FaceLostKind::Cover => FaceLostSetting::WholeFrameCover(face_lost_fill),
-        FaceLostKind::AsIs => FaceLostSetting::ShowAsIs,
-    };
-    UserSettings {
-        style: read_key(table, "style", style_from, defaults.style),
-        colour: read_key(table, "colour", swatch_from, defaults.colour),
-        mosaic: read_key(table, "mosaic", mosaic_from, defaults.mosaic),
-        emoji: read_key(table, "emoji", emoji_from, defaults.emoji),
-        face_lost,
-        face_lost_fill,
-        margin: read_key(table, "margin", margin_from, defaults.margin),
     }
 }
 
 /// Writes `settings` to `path` atomically, creating its directory, and
-/// keeps the keys of the existing file this build does not know. On any
-/// error the old file is left as it was, no temp file is left, and the
-/// error is returned for the caller to report.
+/// keeps the keys of the existing file this build does not know and the
+/// existing file's permissions. On any error the old file is left as it
+/// was, no temp file is left, and the error is returned for the caller to
+/// report.
 pub fn save(path: &Path, settings: &UserSettings) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -200,17 +203,25 @@ pub fn save(path: &Path, settings: &UserSettings) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut table = read_table(path).ok().flatten().unwrap_or_default();
     write_keys(&mut table, settings);
+    let permissions = fs::metadata(path).ok().map(|it| it.permissions());
     let temp = dir.join(format!(
         "{}.{}.tmp",
         name.to_string_lossy(),
         std::process::id()
     ));
+    // Only this process writes this name; a file there is from a crashed
+    // run with the same process id.
+    let _ = fs::remove_file(&temp);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)?;
     let written = file
         .write_all(table.to_string().as_bytes())
+        .and_then(|()| match permissions {
+            Some(permissions) => file.set_permissions(permissions),
+            None => Ok(()),
+        })
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&temp, path));
     if written.is_err() {
@@ -237,13 +248,49 @@ fn read_table(path: &Path) -> Result<Option<Table>, ()> {
     text.parse().map(Some).map_err(|_| ())
 }
 
-/// The value of `key` mapped by `from`; `default` when the key is missing,
-/// and with one warning naming the key when its value is not a known name.
-fn read_key<T>(table: &Table, key: &'static str, from: fn(&str) -> Option<T>, default: T) -> T {
+/// Each known key of `table` read on its own (`read_key`).
+fn settings_from(table: &Table) -> UserSettings {
+    let defaults = UserSettings::default();
+    UserSettings {
+        style: read_key(table, "style", &ALL_STYLES, style_name, defaults.style),
+        colour: read_key(table, "colour", &ALL_SWATCHES, swatch_name, defaults.colour),
+        mosaic: read_key(table, "mosaic", &ALL_MOSAICS, mosaic_name, defaults.mosaic),
+        emoji: read_key(table, "emoji", &ALL_EMOJI, emoji_name, defaults.emoji),
+        face_lost: read_key(
+            table,
+            "face-lost",
+            &ALL_FACE_LOST,
+            face_lost_name,
+            defaults.face_lost,
+        ),
+        face_lost_fill: read_key(
+            table,
+            "face-lost-fill",
+            &ALL_FILLS,
+            fill_name,
+            defaults.face_lost_fill,
+        ),
+        margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
+    }
+}
+
+/// The value of `key`: the one of `all` whose `name` it is; `default` when
+/// the key is missing, and with one warning naming the key when its value
+/// is not such a name.
+fn read_key<T: Copy>(
+    table: &Table,
+    key: &'static str,
+    all: &[T],
+    name: fn(T) -> &'static str,
+    default: T,
+) -> T {
     let Some(value) = table.get(key) else {
         return default;
     };
-    match value.as_str().and_then(from) {
+    let found = value
+        .as_str()
+        .and_then(|text| all.iter().copied().find(|it| name(*it) == text));
+    match found {
         Some(read) => read,
         None => {
             tracing::warn!(
@@ -256,17 +303,12 @@ fn read_key<T>(table: &Table, key: &'static str, from: fn(&str) -> Option<T>, de
 }
 
 fn write_keys(table: &mut Table, settings: &UserSettings) {
-    let face_lost = match settings.face_lost {
-        FaceLostSetting::StrongBlur => "blur",
-        FaceLostSetting::WholeFrameCover(_) => "cover",
-        FaceLostSetting::ShowAsIs => "as-is",
-    };
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),
         ("mosaic", mosaic_name(settings.mosaic)),
         ("emoji", emoji_name(settings.emoji)),
-        ("face-lost", face_lost),
+        ("face-lost", face_lost_name(settings.face_lost)),
         ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
     ] {
@@ -300,15 +342,18 @@ fn remove_stale_temp_files(path: &Path) {
     }
 }
 
-/// The three choices of 영상에서 얼굴을 못 찾을 때, without the fill.
-enum FaceLostKind {
-    Blur,
-    Cover,
-    AsIs,
-}
+// Each stored type's values and names. A name is read back by searching
+// `ALL_*` through the exhaustive `*_name` function, so a new variant does
+// not compile until it has a name. The test `every_type_lists_all_its_variants`
+// pins each array's length with an exhaustive match, so a variant missing
+// from its array fails that test instead of loading as the default.
 
-// Each type's names, one function each way. The `*_name` functions match
-// exhaustively, so a new variant does not compile until it has a name.
+const ALL_STYLES: [CoverStyle; 4] = [
+    CoverStyle::Mask,
+    CoverStyle::WholeFace,
+    CoverStyle::Mosaic,
+    CoverStyle::Emoji,
+];
 
 const fn style_name(style: CoverStyle) -> &'static str {
     match style {
@@ -319,15 +364,14 @@ const fn style_name(style: CoverStyle) -> &'static str {
     }
 }
 
-fn style_from(name: &str) -> Option<CoverStyle> {
-    Some(match name {
-        "mask" => CoverStyle::Mask,
-        "whole-face" => CoverStyle::WholeFace,
-        "mosaic" => CoverStyle::Mosaic,
-        "emoji" => CoverStyle::Emoji,
-        _ => return None,
-    })
-}
+const ALL_SWATCHES: [Swatch; 6] = [
+    Swatch::White,
+    Swatch::Beige,
+    Swatch::Pink,
+    Swatch::Blue,
+    Swatch::Sky,
+    Swatch::Black,
+];
 
 const fn swatch_name(swatch: Swatch) -> &'static str {
     match swatch {
@@ -340,17 +384,7 @@ const fn swatch_name(swatch: Swatch) -> &'static str {
     }
 }
 
-fn swatch_from(name: &str) -> Option<Swatch> {
-    Some(match name {
-        "white" => Swatch::White,
-        "beige" => Swatch::Beige,
-        "pink" => Swatch::Pink,
-        "blue" => Swatch::Blue,
-        "sky" => Swatch::Sky,
-        "black" => Swatch::Black,
-        _ => return None,
-    })
-}
+const ALL_MOSAICS: [MosaicSize; 3] = [MosaicSize::Fine, MosaicSize::Medium, MosaicSize::Coarse];
 
 const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     match mosaic {
@@ -360,14 +394,14 @@ const fn mosaic_name(mosaic: MosaicSize) -> &'static str {
     }
 }
 
-fn mosaic_from(name: &str) -> Option<MosaicSize> {
-    Some(match name {
-        "fine" => MosaicSize::Fine,
-        "medium" => MosaicSize::Medium,
-        "coarse" => MosaicSize::Coarse,
-        _ => return None,
-    })
-}
+const ALL_EMOJI: [EmojiChoice; 6] = [
+    EmojiChoice::Grinning,
+    EmojiChoice::Joy,
+    EmojiChoice::Sunglasses,
+    EmojiChoice::Cat,
+    EmojiChoice::Dog,
+    EmojiChoice::Panda,
+];
 
 const fn emoji_name(emoji: EmojiChoice) -> &'static str {
     match emoji {
@@ -380,26 +414,17 @@ const fn emoji_name(emoji: EmojiChoice) -> &'static str {
     }
 }
 
-fn emoji_from(name: &str) -> Option<EmojiChoice> {
-    Some(match name {
-        "grinning" => EmojiChoice::Grinning,
-        "joy" => EmojiChoice::Joy,
-        "sunglasses" => EmojiChoice::Sunglasses,
-        "cat" => EmojiChoice::Cat,
-        "dog" => EmojiChoice::Dog,
-        "panda" => EmojiChoice::Panda,
-        _ => return None,
-    })
+const ALL_FACE_LOST: [FaceLost; 3] = [FaceLost::Blur, FaceLost::Cover, FaceLost::AsIs];
+
+const fn face_lost_name(face_lost: FaceLost) -> &'static str {
+    match face_lost {
+        FaceLost::Blur => "blur",
+        FaceLost::Cover => "cover",
+        FaceLost::AsIs => "as-is",
+    }
 }
 
-fn face_lost_from(name: &str) -> Option<FaceLostKind> {
-    Some(match name {
-        "blur" => FaceLostKind::Blur,
-        "cover" => FaceLostKind::Cover,
-        "as-is" => FaceLostKind::AsIs,
-        _ => return None,
-    })
-}
+const ALL_FILLS: [WholeFrameFill; 2] = [WholeFrameFill::Solid, WholeFrameFill::Image];
 
 const fn fill_name(fill: WholeFrameFill) -> &'static str {
     match fill {
@@ -408,13 +433,11 @@ const fn fill_name(fill: WholeFrameFill) -> &'static str {
     }
 }
 
-fn fill_from(name: &str) -> Option<WholeFrameFill> {
-    Some(match name {
-        "solid" => WholeFrameFill::Solid,
-        "image" => WholeFrameFill::Image,
-        _ => return None,
-    })
-}
+const ALL_MARGINS: [CoverMargin; 3] = [
+    CoverMargin::Snug,
+    CoverMargin::Generous,
+    CoverMargin::VeryGenerous,
+];
 
 const fn margin_name(margin: CoverMargin) -> &'static str {
     match margin {
@@ -422,15 +445,6 @@ const fn margin_name(margin: CoverMargin) -> &'static str {
         CoverMargin::Generous => "generous",
         CoverMargin::VeryGenerous => "very-generous",
     }
-}
-
-fn margin_from(name: &str) -> Option<CoverMargin> {
-    Some(match name {
-        "snug" => CoverMargin::Snug,
-        "generous" => CoverMargin::Generous,
-        "very-generous" => CoverMargin::VeryGenerous,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
