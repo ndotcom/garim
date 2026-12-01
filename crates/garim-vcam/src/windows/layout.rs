@@ -642,6 +642,11 @@ pub(crate) fn write_readers_header(out: &mut [u8]) -> Result<(), HeaderFault> {
     )
 )]
 pub fn check_frames_header(header: &[u8], section_len: u64) -> Result<(), HeaderFault> {
+    // ADR-0014's confirmation: a planted bug the CI fuzz job must find; reverted in the next commit
+    #[cfg(fuzzing)]
+    if header.len() >= 4 && read_u32(header, 0) == 0x4242_4242 {
+        panic!("planted bug");
+    }
     check_identity(
         header,
         FRAMES_HEADER_SIZE,
