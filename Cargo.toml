@@ -63,7 +63,7 @@ fluent-bundle = "0.16"
 # (ADR-0007, A4 amendment).
 sys-locale = "0.3.2"
 unic-langid = "0.9.6"
-fluent-langneg = "0.13.1"
+fluent-langneg = "0.14.2"
 # The settings file (ADR-0007, A4 amendment): parsed and written as a
 # `toml::Table`, so no `serde` derive is needed.
 toml = "1.2.3"
