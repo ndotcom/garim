@@ -178,8 +178,10 @@ impl VirtualCamera for LoopbackCamera {
     /// is not granted, the image cannot be loaded, mapping, filling or
     /// queueing the buffers or starting the stream fails, or a call fails.
     /// The call that takes the device copies the placeholder (1.8 MB) once
-    /// into each of the device's buffers; while a queue keeps failing, every
-    /// call is such a take.
+    /// into each of the device's buffers: measured in the Linux test guest
+    /// on v4l2loopback 0.15.3, five takes each: 1.8 to 7.0 ms on a device
+    /// with the module's default of 2 buffers, 5.2 to 58 ms with 8. While a
+    /// fill or queue keeps failing, every call is such a take.
     fn start(&mut self) -> Result<(), StageError> {
         self.inner.start()
     }

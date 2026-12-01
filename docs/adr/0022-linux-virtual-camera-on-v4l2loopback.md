@@ -275,11 +275,18 @@ would need the user to choose devices by hand).
 
 **Minimum module version: 0.15.0.** Below 0.13 there is no usage event,
 and 0.13 differs in stream handling (OBS's workaround) and was not
-measured. 0.15.0 and 0.15.1 do not build on kernels from 6.18
-(`v4l2_fh_add` takes two arguments there) and were not run; they are
-compared with the tested builds by source, reported with the change that
-made the writer queue mapped buffers. Whether they stay admitted is with
-the maintainer. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
+measured. 0.15.0 to 0.15.2 stay admitted but are not tested with the writer that
+queues mapped buffers: on the test kernel (7.0) 0.15.0 and 0.15.1 do not
+build (`v4l2_fh_add` takes two arguments from kernel 6.18) and 0.15.2
+builds but faults in its own `vidioc_querycap` on every call. What is
+known of them is by source: `vidioc_reqbufs`, `vidioc_qbuf`,
+`vidioc_streamon`, `buffer_written` and `check_timers` are textually
+identical in the three; against 0.15.3 they differ in how the opener is
+looked up and in the output dequeue, which the writer does not use; the
+reader gate in `vidioc_streamon` is there. They matter: Debian 13
+packages 0.15.0-2 with kernel 6.12, and so do its derivatives; RPM
+Fusion for EL 8 and 9 packages 0.15.1. A measurement on such a system
+is owed. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
 0.15; Ubuntu 24.04 and Debian 12 package 0.12.7 (the user needs a newer
 module there, from backports or the module's own DKMS package: said in
 the documentation). The helper reads the version
@@ -567,7 +574,23 @@ With the product's own writer (`LoopbackCamera`) and its device tests,
 | A reader's `STREAMON` before the writer's stream starts | refused with `EIO`, with and without exclusive caps; accepted after it | the module's default |
 | A reader blocked in `DQBUF` across a take that sends nothing | the placeholder | the module's default |
 
-v0.15.2, v0.15.4 and main: to be filled by the orchestrator.
+The same device tests on v0.15.4 (0f9ee86) and on main (d4af902), built
+from the module's repository and loaded in place of the packaged one:
+all pass, as on 0.15.3 (16 rows each; the placeholder's gap after a
+writer stops 331 to 345 ms across the three builds). The row with a
+reader streaming across a hand-over, which checks every byte the reader
+got, passed 100 times of 100 on 0.15.3 (largest gap 336 to 345 ms): no
+byte that was not one of the two writers' or the placeholder's. v0.15.2
+could not be run (above).
+
+Queueing the last buffer after `STREAMON` instead of before it made no
+measured difference: a reader blocked in `DQBUF` across a take got the
+placeholder with either order (3 runs of 3 with the last queue first),
+because a reader's own wait starts the module's timer (`can_read`). The
+order is kept because it costs nothing and does not rely on the reader.
+
+One take (`start` on a free device), 0.15.3, five takes each: 1.8 to 7.0
+ms at the module's default of 2 buffers; 5.2 to 58 ms at 8 buffers.
 
 Read in the source and not measured: `QUERYBUF` gives the page-rounded
 length (`PAGE_ALIGN(sizeimage)`, L2585, L2661), so a mapped writer can
