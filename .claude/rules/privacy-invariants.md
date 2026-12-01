@@ -25,6 +25,16 @@ that weakens one needs an ADR and explicit user approval.
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
   start-up, so no frame reaches disk.
+  One more stated exception, on Linux only, accepted by the maintainer on
+  2026-12-02 (ADR-0022, "What the maintainer decided", item 7): the
+  v4l2loopback module allocates its frame buffers uncleared, so for a few
+  milliseconds when Garim takes the device a reader that starts streaming
+  at that instant can be handed memory Garim did not write, which on a
+  machine that captures can be a raw camera frame. Garim primes every
+  buffer at each take and its helper keeps the device open; the exception
+  ends when the module clears its buffers or Garim writes through mapped
+  buffers. It excuses nothing else: no path of Garim's own code may send
+  the raw frame.
 - Every detected face is covered; there is no "only my face" mode, because
   telling faces apart would be recognition.
 - Tests for every new vision/render feature include a "model returns
