@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The frame path against the real Media Foundation, with no camera opened:
-//! samples, buffers and media types built in memory (`MFCreateSample`,
-//! `MFCreateMemoryBuffer`, `MFCreate2DMediaBuffer`, `MFCreateMediaType`),
-//! and a scripted requester in the reader slot. Some tests list the
-//! system's real devices; no test activates one. The open and formats
-//! calls get only an id that no device has, so those that reach the
-//! listing find nothing (`NotFound`).
+//! samples, buffers, media types and attribute stores built in memory
+//! (`MFCreateSample`, `MFCreateMemoryBuffer`, `MFCreate2DMediaBuffer`,
+//! `MFCreateMediaType`, `MFCreateAttributes`), and a scripted requester
+//! in the reader slot. Some tests list the system's real devices; no test
+//! activates one. The open and formats calls get only an id that no device
+//! has, so those that reach the listing find nothing (`NotFound`).
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
@@ -1291,7 +1291,7 @@ fn listing_starts_and_stops_com_and_media_foundation_in_pairs() {
 /// the friendly name, each only when given.
 fn source(link: Option<PCWSTR>, name: Option<PCWSTR>) -> IMFAttributes {
     // SAFETY: the fixture started Media Foundation; a live store; the keys
-    // are static; the values are NUL-terminated literals.
+    // are static; the values are NUL-terminated and live for the call.
     unsafe {
         let mut store: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut store, 2).unwrap();
@@ -1316,14 +1316,35 @@ fn device(id: &str, name: &str) -> Device {
     }
 }
 
+/// Passes a synthetic device-interface path, longer than 128 UTF-16 units
+/// and of no real device (every id is zero), as one literal to `$with`:
+/// `w` for the wide string, `concat` for the `&str`, so the two cannot
+/// differ.
+macro_rules! with_long_link {
+    ($with:ident) => {
+        $with!(
+            r"\\?\usb#vid_0000&pid_0000&rev_0000&mi_00#0&00000000&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\{00000000-0000-0000-0000-000000000000}"
+        )
+    };
+}
+
 #[test]
 fn a_source_with_a_link_and_a_name_becomes_that_device() {
     let _mf = MediaFoundationForTest::start();
-    let listed = source(Some(w!("\\\\?\\usb#test")), Some(w!("Test camera")));
-    assert_eq!(
-        device_of(&listed),
-        Some(device("\\\\?\\usb#test", "Test camera"))
-    );
+    let link: &str = with_long_link!(concat);
+    assert!(link.encode_utf16().count() > 128, "the link is too short");
+    let listed = source(Some(with_long_link!(w)), Some(w!("Test camera")));
+    assert_eq!(device_of(&listed), Some(device(link, "Test camera")));
+}
+
+/// A lossy conversion would list the source under an id `find` never
+/// matches.
+#[test]
+fn a_source_whose_link_is_not_valid_utf16_is_skipped() {
+    let _mf = MediaFoundationForTest::start();
+    let link: [u16; 2] = [0xD800, 0];
+    let listed = source(Some(PCWSTR(link.as_ptr())), Some(w!("Test camera")));
+    assert_eq!(device_of(&listed), None);
 }
 
 #[test]
