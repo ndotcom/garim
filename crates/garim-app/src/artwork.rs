@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The bundled pictures of 마스크 and 이모지 (`assets/covers/`, ADR-0015),
+//! built into the binary and decoded once, and the cover factory that
+//! shares them with every cover it builds.
+//!
+//! A picture that does not decode is a fault of the build, which retrying
+//! cannot fix: it is `Fatal`, and every cover build then fails with it, so
+//! the loop sends the neutral frame (ADR-0004), never a plain fill that the
+//! user did not choose.
+
+use std::sync::Arc;
+
+use garim_core::{FrameSize, Recovery, Stage, StageError};
+use garim_render::{Artwork, CoverArtwork, FrameCover, RenderSettings};
+
+/// What [`load`] returns for a picture that does not decode.
+const LOAD_FAILED: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Fatal,
+};
+
+/// A bundled PNG and the fixed name logs call it by.
+struct Png {
+    name: &'static str,
+    bytes: &'static [u8],
+}
+
+const MASK: Png = Png {
+    name: "mask",
+    bytes: include_bytes!("../../../assets/covers/mask/mask.png"),
+};
+
+/// In the order of `garim_render::EmojiChoice`.
+const EMOJI: [Png; 6] = [
+    Png {
+        name: "emoji_u1f600",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f600.png"),
+    },
+    Png {
+        name: "emoji_u1f602",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f602.png"),
+    },
+    Png {
+        name: "emoji_u1f60e",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f60e.png"),
+    },
+    Png {
+        name: "emoji_u1f431",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f431.png"),
+    },
+    Png {
+        name: "emoji_u1f436",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f436.png"),
+    },
+    Png {
+        name: "emoji_u1f43c",
+        bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f43c.png"),
+    },
+];
+
+/// Decodes the bundled mask and six emoji. Call it once per process and
+/// hand the result to [`cover_factory`]. Decoding allocates about 7 MB and
+/// took 5 to 6 ms in a release build on an Apple M-series laptop
+/// (2026-12-01); an unoptimised build took about 0.4 s.
+///
+/// Fails with stage `Render`, `Fatal`, when a picture does not decode or
+/// is not a square [`Artwork::new`] accepts, after logging which one by
+/// its file name.
+pub fn load() -> Result<CoverArtwork, StageError> {
+    load_from(&MASK, &EMOJI)
+}
+
+fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
+    let [a, b, c, d, e, f] = emoji;
+    Ok(CoverArtwork {
+        mask: decode(mask)?,
+        emoji: [
+            decode(a)?,
+            decode(b)?,
+            decode(c)?,
+            decode(d)?,
+            decode(e)?,
+            decode(f)?,
+        ],
+    })
+}
+
+fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
+    let icon = eframe::icon_data::from_png_bytes(png.bytes).map_err(|error| {
+        // The decoder's error describes the format, never pixels.
+        tracing::error!(picture = png.name, error = %error, "a bundled cover picture does not decode");
+        LOAD_FAILED
+    })?;
+    let artwork = (icon.width == icon.height)
+        .then(|| Artwork::new(icon.width, icon.rgba))
+        .flatten();
+    artwork.map(Arc::new).ok_or_else(|| {
+        tracing::error!(
+            picture = png.name,
+            width = icon.width,
+            height = icon.height,
+            "a bundled cover picture is not a square the renderer accepts"
+        );
+        LOAD_FAILED
+    })
+}
+
+/// The `make_cover` for `garim_app::pipeline::Pipeline::start`: builds a
+/// [`FrameCover`] of `size` with the render settings it is given, sharing
+/// `artwork`'s pictures (no decode and no copy per build).
+///
+/// When `artwork` is an error (what [`load`] returned), every build fails
+/// with that error, so the loop sends the neutral frame. Otherwise a build
+/// fails only as [`FrameCover::new`] does.
+pub fn cover_factory(
+    artwork: Result<CoverArtwork, StageError>,
+    size: FrameSize,
+) -> impl FnMut(RenderSettings) -> Result<FrameCover, StageError> + Send + 'static {
+    move |render| FrameCover::new(size, render, artwork.clone()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use garim_core::CoverStyle;
+    use garim_render::{Bgr, EmojiChoice, MosaicSize};
+
+    use super::*;
+
+    fn pictures() -> impl Iterator<Item = &'static Png> {
+        std::iter::once(&MASK).chain(&EMOJI)
+    }
+
+    #[test]
+    fn every_bundled_picture_decodes_to_512_square() {
+        for png in pictures() {
+            let icon = eframe::icon_data::from_png_bytes(png.bytes).unwrap();
+            assert_eq!((icon.width, icon.height), (512, 512), "{}", png.name);
+        }
+        assert!(load().is_ok());
+    }
+
+    /// `garim-render` keeps a mask's shading only when every pixel's red,
+    /// green and blue are equal (`Artwork`'s doc); otherwise it draws the
+    /// silhouette in one flat colour. So the decoded mask is checked to be
+    /// grey, and to hold more than one grey where it is opaque.
+    #[test]
+    fn the_bundled_mask_is_grey_and_keeps_its_shading() {
+        let icon = eframe::icon_data::from_png_bytes(MASK.bytes).unwrap();
+        let pixels = icon.rgba.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|&[r, g, b, _]| r == g && g == b));
+        let greys: BTreeSet<u8> = pixels
+            .iter()
+            .filter(|&&[.., a]| a == 0xFF)
+            .map(|&[g, ..]| g)
+            .collect();
+        assert!(greys.len() >= 3, "{greys:?}");
+    }
+
+    #[test]
+    fn a_picture_that_does_not_decode_is_fatal() {
+        let truncated = Png {
+            name: "truncated",
+            bytes: &EMOJI[3].bytes[..EMOJI[3].bytes.len() / 2],
+        };
+        let empty = Png {
+            name: "empty",
+            bytes: &[],
+        };
+        let [a, b, c, _, e, f] = EMOJI;
+        let emoji = [a, b, c, truncated, e, f];
+        assert_eq!(load_from(&MASK, &emoji).err(), Some(LOAD_FAILED));
+        assert_eq!(load_from(&empty, &EMOJI).err(), Some(LOAD_FAILED));
+    }
+
+    #[test]
+    fn a_failed_load_fails_every_build_fatally() {
+        let size = FrameSize::new(64, 36).unwrap();
+        let mut make = cover_factory(Err(LOAD_FAILED), size);
+        for style in [CoverStyle::WholeFace, CoverStyle::Mask, CoverStyle::Emoji] {
+            assert_eq!(make(render(style)).err(), Some(LOAD_FAILED));
+        }
+    }
+
+    /// Each build holds clones of the one decode's `Arc`s, so a settings
+    /// change decodes nothing and copies no picture.
+    #[test]
+    fn covers_share_the_one_decode() {
+        let artwork = load().unwrap();
+        let mask = Arc::clone(&artwork.mask);
+        let before = Arc::strong_count(&mask);
+        let mut make = cover_factory(Ok(artwork), FrameSize::new(64, 36).unwrap());
+        let _first = make(render(CoverStyle::Mask)).unwrap();
+        let _second = make(render(CoverStyle::Emoji)).unwrap();
+        assert_eq!(Arc::strong_count(&mask), before + 2);
+    }
+
+    fn render(style: CoverStyle) -> RenderSettings {
+        RenderSettings {
+            style,
+            colour: Bgr {
+                blue: 0x20,
+                green: 0x40,
+                red: 0x60,
+            },
+            mosaic: MosaicSize::Medium,
+            emoji: EmojiChoice::Dog,
+        }
+    }
+}

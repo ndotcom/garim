@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod artwork;
 // Other systems get no calls, hence no `unsafe` to expect.
 #[cfg_attr(
     any(target_os = "linux", target_os = "macos", windows),
