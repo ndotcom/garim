@@ -84,6 +84,7 @@ mod tests {
     use garim_core::{FrameBuffer, OutputFrame, PixelFormat};
 
     use super::*;
+    use crate::camera::Written;
 
     fn camera() -> NoDriver {
         NoDriver::new(FrameSize::new(6, 4).unwrap()).unwrap()
@@ -128,12 +129,21 @@ mod tests {
     fn no_driver_says_driver_absent_and_zero_readers() {
         let mut camera = camera();
         let signals = camera.signals();
+        assert_eq!(
+            signals.take_written(),
+            [
+                Written::Session(SessionState::DriverAbsent),
+                Written::Readers(ReaderCount::Known(0)),
+            ]
+        );
         for _ in 0..2 {
             assert_eq!(signals.session(), SessionState::DriverAbsent);
             assert_eq!(signals.readers(), ReaderCount::Known(0));
             let _ = camera.start();
             camera.stop();
         }
+        // Neither start nor stop writes anything.
+        assert_eq!(signals.take_written(), []);
     }
 
     #[test]
