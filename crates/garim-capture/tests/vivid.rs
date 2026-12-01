@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The system backend against the kernel's `vivid` test driver, in a
-//! Linux test machine only (design section 5, "Guest run"). Ignored in
-//! every normal run; run by name with the node in `GARIM_VIVID_NODE`:
+//! Linux test machine only. Ignored in every normal run; run by name
+//! with the node in `GARIM_VIVID_NODE`:
 //!
 //! ```text
 //! sudo modprobe vivid

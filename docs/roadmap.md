@@ -1453,3 +1453,8 @@ Added to later tasks by the work so far:
   whether the preview may run the camera while only the window is
   open (`ui-spec.md` section 4 says yes, `CLAUDE.md` says Garim wakes
   only while an application reads the virtual camera).
+- **Decisions of 2026-12-02.** The X display is passed on as `unix/:N`
+  (ADR-0010, amendment). The camera also runs while Garim's own window
+  is shown, for the preview, and stops when the window is closed,
+  hidden or minimised (`CLAUDE.md`, `ui-spec.md` sections 1 and 4).
+  The preview is shown as it is sent, not mirrored.

@@ -4,7 +4,8 @@ Garim is a free, GPL-3.0-or-later face-covering webcam filter for Windows, macOS
 Linux. It detects the user's face, covers it (3D-shaded solid mask or blur),
 optionally replaces the background, and publishes the result as a virtual
 camera that Zoom/Meet/Teams/browsers can select. It sits in the tray, wakes
-only while some app reads the virtual camera, and sleeps afterwards.
+only while some app reads the virtual camera or the user has its window
+open (the preview), and sleeps afterwards.
 
 > 대화는 한국어로 해도 됩니다. 코드, 주석, 커밋 메시지, 문서(ADR 포함)는 영어로 씁니다.
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Open, the capture thread and teardown of a V4L2 camera, YUYV only.
+//! Open, the capture thread and teardown of a V4L2 camera, in YUYV or
+//! Motion-JPEG (decoded to BGRA by `mjpeg.rs`).
 //!
 //! [`start`] takes the process's one-camera guard, allocates the pool and
 //! the wake pipe, and spawns the capture thread, which does the whole open
@@ -15,19 +16,27 @@
 //! wake a thread that is still opening (an open that timed out, a drop).
 //!
 //! The loop `poll`s the device and the wake pipe for at most 1 s
-//! (Chromium, libwebrtc; `a6-linux-precedents.md` L4); it dequeues only
+//! (Chromium's `v4l2_capture_delegate.cc` polls 1000 ms; libwebrtc's
+//! `video_capture_v4l2.cc` selects 1 s); it dequeues only
 //! after `POLLIN`, checks every value the driver hands back (the index,
 //! the error flag, `bytesused` against the mapping, the length against
-//! `stride × height`), publishes, and only then requeues the buffer (the
-//! publisher copies). Any `DQBUF` error ends the stream at once, as
-//! Chromium treats it (L5): `ENODEV` as `NotFound`, the rest as `Other`.
+//! `stride × height` for YUYV, the whole decode at the granted size for
+//! Motion-JPEG), publishes, and only then requeues the buffer (the
+//! publisher copies). A frame that fails a check is skipped and counted,
+//! however many fail in a row: one bad frame must not end the session
+//! (OBS stops capturing after one decode failure; Garim does not), and a
+//! camera whose every frame fails reaches the receivers as their timeout,
+//! which the pipeline turns into the neutral frame. Any `DQBUF` error
+//! ends the stream at once, as Chromium treats it
+//! (`v4l2_capture_delegate.cc` L1110-1113): `ENODEV` as `NotFound`, the
+//! rest as `Other`.
 //! After the stream ends the thread tears the device down at once (so the
 //! camera is released and its light goes off) and parks on the wake pipe
 //! until the camera drops, keeping the publisher, so the receivers'
 //! timeout hook keeps reporting the error.
 //!
 //! Teardown is the drop of values the thread owns, in Chromium's order
-//! (L7): the publisher (closing every mailbox), then `STREAMOFF`, the
+//! (`v4l2_capture_delegate.cc` L1203-1218): the publisher (closing every mailbox), then `STREAMOFF`, the
 //! unmapping, `REQBUFS(0)` and `close` of the device, then the wake pipe's
 //! read end, then the guard, and last the "closed" answer the camera's
 //! drop waits at most [`Bounds::close`] for (ADR-0008) before detaching.
@@ -50,11 +59,12 @@ use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
 use super::calls::{Calls, Errno, Fd, Mapping, Ready, WakeRead, WakeWrite};
 use super::choose::{Chosen, choose_mode};
+use super::mjpeg::Decoder;
 use super::nodes::{OpenNode, open_camera};
 use super::sys::{
     BUF_FLAG_ERROR, BUF_TYPE_VIDEO_CAPTURE, Buffer, CAP_TIMEPERFRAME, COLORSPACE_BT2020,
     COLORSPACE_DCI_P3, COLORSPACE_JPEG, COLORSPACE_REC709, COLORSPACE_SMPTE240M, FIELD_ANY, Format,
-    Fract, MEMORY_MMAP, PIX_FMT_YUYV, PixFormat, QUANTIZATION_DEFAULT, QUANTIZATION_FULL_RANGE,
+    Fract, MEMORY_MMAP, PIX_FMT_MJPEG, PixFormat, QUANTIZATION_DEFAULT, QUANTIZATION_FULL_RANGE,
     RequestBuffers, StreamParm, VIDEO_MAX_FRAME, YCBCR_ENC_601, YCBCR_ENC_709, YCBCR_ENC_BT2020,
     YCBCR_ENC_DEFAULT, YCBCR_ENC_SMPTE240M, YCBCR_ENC_XV601, YCBCR_ENC_XV709, Zeroed,
 };
@@ -66,9 +76,10 @@ use crate::open_guard::OpenGuard;
 /// How long the loop's `poll` waits before waiting again; only bounds how
 /// late a close is seen if the wake pipe failed.
 const POLL_TIMEOUT: Duration = Duration::from_secs(1);
-/// Buffers asked of the driver (Chromium, libwebrtc, OBS; L4).
+/// Buffers asked of the driver (Chromium, libwebrtc and OBS ask for 4).
 const BUFFERS: u32 = 4;
-/// The fewest buffers streaming works with (OBS fails below 2; L4).
+/// The fewest buffers streaming works with (OBS fails below 2,
+/// `plugins/linux-v4l2/v4l2-helpers.c` L108-120).
 const MIN_BUFFERS: u32 = 2;
 /// Turns in a row that neither waited nor took a frame (`EAGAIN` from
 /// `poll` or from `DQBUF` after `POLLIN`) before the stream ends with
@@ -106,8 +117,9 @@ pub(crate) struct Shared {
     /// A frame has been published.
     seen: AtomicBool,
     pool_drops: AtomicU64,
-    /// Frames skipped: error-flagged, `bytesused` outside the mapping, or
-    /// shorter than `stride × height`.
+    /// Frames skipped: error-flagged, `bytesused` outside the mapping,
+    /// shorter than `stride × height` (YUYV), or not decoded whole at the
+    /// granted size (Motion-JPEG).
     skipped: AtomicU64,
 }
 
@@ -177,7 +189,7 @@ impl<C: Calls + Clone + 'static> Running<C> {
     /// neither).
     pub(crate) fn diagnostics(&self) -> Diagnostics {
         let seen = self.shared.seen.load(Relaxed);
-        let code = PIX_FMT_YUYV.to_le_bytes();
+        let code = self.opened.active.code;
         Diagnostics {
             active: self.opened.active,
             requested_code: code,
@@ -228,9 +240,10 @@ fn stop<C: Calls>(
 
 /// Opens the camera at `node` on a capture thread and starts streaming.
 /// Fails with `Busy` while another camera of this process is open (or a
-/// thread still holds one), `FormatNotOffered` when no YUYV mode crops to
-/// the output, the device's own error kind for a refused call, and `Other`
-/// when the thread does not answer within `bounds.open`.
+/// thread still holds one), `FormatNotOffered` when no YUYV or Motion-JPEG
+/// mode crops to the output, the device's own error kind for a refused
+/// call, and `Other` for buffers that cannot be allocated or when the
+/// thread does not answer within `bounds.open`.
 pub(crate) fn start<C: Calls + Clone + 'static>(
     calls: C,
     node: PathBuf,
@@ -379,13 +392,16 @@ pub(crate) struct Device<'a, C: Calls> {
     node: OpenNode<'a, C>,
     calls: &'a C,
     mappings: Vec<C::Mapping>,
+    /// The Motion-JPEG decode's buffers; `None` for YUYV.
+    decoder: Option<Decoder>,
     requested: bool,
     streaming: bool,
     granted: Granted,
     opened: Opened,
 }
 
-/// The device at `node` streaming YUYV for `request`, or why not.
+/// The device at `node` streaming YUYV or Motion-JPEG for `request`, or
+/// why not.
 pub(crate) fn open_device<'a, C: Calls>(
     calls: &'a C,
     node: &Path,
@@ -393,11 +409,6 @@ pub(crate) fn open_device<'a, C: Calls>(
 ) -> Result<Device<'a, C>, StageError> {
     let (node, modes) = open_camera(calls, node)?;
     let chosen = choose_mode(&modes, request.output_size, request.fps)?;
-    if chosen.pixel_format != PIX_FMT_YUYV {
-        // Motion-JPEG is decoded by step (c) of the Linux backend
-        // (`mjpeg.rs`); until then it is not offered.
-        return Err(StageError::capture(CaptureErrorKind::FormatNotOffered));
-    }
     let granted = set_format(calls, node.fd(), chosen)?;
     let interval = set_rate(calls, node.fd(), chosen)?;
     let fps = f64::from(interval.denominator) / f64::from(interval.numerator);
@@ -414,18 +425,27 @@ pub(crate) fn open_device<'a, C: Calls>(
         node,
         calls,
         mappings: Vec::new(),
+        decoder: None,
         requested: false,
         streaming: false,
         granted,
         opened,
     };
-    device.map_buffers()?;
+    let largest = device.map_buffers()?;
+    if chosen.pixel_format == PIX_FMT_MJPEG {
+        let decoder = Decoder::new(granted.size, largest).ok_or_else(|| {
+            tracing::warn!("the Motion-JPEG buffers could not be allocated");
+            other()
+        })?;
+        device.decoder = Some(decoder);
+    }
     device.start()?;
     Ok(device)
 }
 
-/// The error for a refused ioctl: `EBUSY` is `Busy` (GStreamer's "Device
-/// busy" on `S_FMT`, L6), a gone device `NotFound`, the rest `Other`.
+/// The error for a refused ioctl: `EBUSY` is `Busy` (GStreamer reports
+/// `EBUSY` on `S_FMT` as "Device busy"), a gone device `NotFound`, the
+/// rest `Other`.
 fn call_error(Errno(errno): Errno) -> StageError {
     tracing::warn!(errno, "a capture device refused a call");
     let kind = match errno {
@@ -468,6 +488,9 @@ fn set_format<C: Calls>(calls: &C, fd: Fd, chosen: Chosen) -> Result<Granted, St
         tracing::warn!("a capture device granted another format than the one chosen");
         return Err(StageError::capture(CaptureErrorKind::FormatNotOffered));
     }
+    if chosen.pixel_format == PIX_FMT_MJPEG {
+        return Ok(jpeg_layout(&pix, chosen.size));
+    }
     yuyv_layout(&pix, chosen.size).ok_or_else(|| {
         tracing::warn!(
             bytesperline = pix.bytesperline,
@@ -500,6 +523,22 @@ pub(crate) fn yuyv_layout(pix: &PixFormat, size: FrameSize) -> Option<Granted> {
         sizeimage: pix.sizeimage,
         colour: colour_of(pix),
     })
+}
+
+/// A Motion-JPEG frame's layout: no stride or fixed length (a frame is as
+/// long as it compresses to), each buffer holding `sizeimage`; the decoded
+/// picture is BGRA, full range, no matrix.
+fn jpeg_layout(pix: &PixFormat, size: FrameSize) -> Granted {
+    Granted {
+        size,
+        stride: 0,
+        frame_len: 0,
+        sizeimage: pix.sizeimage,
+        colour: Colour {
+            range: ColourRange::Full,
+            matrix: None,
+        },
+    }
 }
 
 /// The range and matrix the device states. `DEFAULT` values resolve by the
@@ -544,7 +583,8 @@ pub(crate) fn colour_of(pix: &PixFormat) -> Colour {
 }
 
 /// `S_PARM` with the chosen interval only when `G_PARM` reports the
-/// capability (Chromium, libwebrtc, L3); the interval the driver granted,
+/// capability (Chromium, `v4l2_capture_delegate.cc` L417-431; libwebrtc,
+/// `video_capture_v4l2.cc` L254-272); the interval the driver granted,
 /// else the chosen one. A failing `S_PARM` fails the open, as Chromium
 /// does (`v4l2_capture_delegate.cc` L424-427, "Failed to set camera
 /// framerate"); libwebrtc logs it and goes on (`video_capture_v4l2.cc`
@@ -580,8 +620,9 @@ fn buffer(index: u32) -> Buffer {
 
 impl<C: Calls> Device<'_, C> {
     /// `REQBUFS(4)`, at least 2 and at most `VIDEO_MAX_FRAME` granted;
-    /// `QUERYBUF` and `mmap` each, every buffer holding `sizeimage`.
-    fn map_buffers(&mut self) -> Result<(), StageError> {
+    /// `QUERYBUF` and `mmap` each, every buffer holding `sizeimage`; the
+    /// largest buffer's length.
+    fn map_buffers(&mut self) -> Result<u32, StageError> {
         let fd = self.node.fd();
         let mut request = RequestBuffers::zeroed();
         request.count = BUFFERS;
@@ -598,6 +639,7 @@ impl<C: Calls> Device<'_, C> {
             );
             return Err(other());
         }
+        let mut largest = 0;
         for index in 0..request.count {
             let mut queried = buffer(index);
             self.calls
@@ -614,8 +656,9 @@ impl<C: Calls> Device<'_, C> {
                 .mmap(fd, queried.length, queried.m.offset)
                 .map_err(call_error)?;
             self.mappings.push(mapping);
+            largest = largest.max(queried.length);
         }
-        Ok(())
+        Ok(largest)
     }
 
     /// Queues every buffer and starts streaming.
@@ -772,7 +815,12 @@ impl<C: Calls> Stream<'_, C> {
             tracing::warn!("a capture device returned a buffer it was never given");
             return self.end(CaptureErrorKind::Other);
         };
-        match picture(&self.device.granted, mapping, &taken) {
+        let frame = payload(mapping, &taken);
+        let picture = match &mut self.device.decoder {
+            None => frame.and_then(|bytes| yuyv_picture(&self.device.granted, bytes)),
+            Some(decoder) => frame.and_then(|bytes| decoder.decode(bytes)),
+        };
+        match picture {
             Some(picture) => {
                 self.publisher.publish(&picture, self.device.calls.now());
                 self.shared.seen.store(true, Relaxed);
@@ -792,19 +840,19 @@ impl<C: Calls> Stream<'_, C> {
     }
 }
 
-/// The YUYV picture in `mapping`, or `None` for a frame flagged as damaged
-/// (skipped and requeued, as Chromium, OBS and FFmpeg do, L5), one whose
-/// `bytesused` is zero or beyond the mapping, or one shorter than
-/// `stride × height`.
-fn picture<'m>(
-    granted: &Granted,
-    mapping: &'m impl Mapping,
-    taken: &Buffer,
-) -> Option<SourcePicture<'m>> {
+/// The frame's bytes in `mapping`, or `None` for a frame flagged as damaged
+/// (skipped and requeued, as Chromium, OBS and FFmpeg do) or one whose
+/// `bytesused` is zero or beyond the mapping.
+fn payload<'m>(mapping: &'m impl Mapping, taken: &Buffer) -> Option<&'m [u8]> {
     if taken.flags & BUF_FLAG_ERROR != 0 {
         return None;
     }
-    let bytes = mapping.bytes(taken.bytesused)?;
+    mapping.bytes(taken.bytesused)
+}
+
+/// The YUYV picture in `bytes`, or `None` when they are shorter than
+/// `stride × height`.
+fn yuyv_picture<'m>(granted: &Granted, bytes: &'m [u8]) -> Option<SourcePicture<'m>> {
     let bytes = bytes.get(..usize::try_from(granted.frame_len).ok()?)?;
     Some(SourcePicture {
         size: granted.size,
