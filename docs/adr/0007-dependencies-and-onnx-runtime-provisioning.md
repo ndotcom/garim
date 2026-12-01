@@ -338,3 +338,15 @@ GPL-3.0-or-later). Not approved here: `image` as a direct dependency
 `egui_kittest` (asked when a test needs it). `license-auditor`
 reviews the change that adds them, with every package entering
 `Cargo.lock` listed.
+
+## Amendment, 2026-12-01 (maintainer): JPEG pictures in the app
+
+The amendment above says eframe's PNG decoding covers the bundled
+pictures. It does not: the five photograph backgrounds
+(`assets/backgrounds/photos/*.jpg`) are JPEG, and eframe enables only
+`image`'s `png` feature. `garim-app` decodes JPEG pictures (those
+five, and a picture the user chooses) with `zune-jpeg` (MIT OR
+Apache-2.0 OR Zlib), which ADR-0016 already approves for the Linux
+capture backend and which is in `Cargo.lock`. `image` with its `jpeg`
+feature was the alternative; it would add a second JPEG decoder to
+the tree.
