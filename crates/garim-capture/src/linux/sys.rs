@@ -73,14 +73,17 @@ compile_error!("the V4L2 layouts in `linux/sys.rs` are those of 64-bit Linux onl
 /// `V4L2_CAP_VIDEO_CAPTURE`: single-planar capture.
 pub(crate) const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
 /// `V4L2_CAP_VIDEO_OUTPUT`: the node also takes frames (a loopback device).
+#[cfg(test)]
 pub(crate) const CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
 /// `V4L2_CAP_VIDEO_CAPTURE_MPLANE`: multi-planar capture.
+#[cfg(test)]
 pub(crate) const CAP_VIDEO_CAPTURE_MPLANE: u32 = 0x0000_1000;
 /// `V4L2_CAP_META_CAPTURE`: a metadata node (UVC's second node per camera).
 pub(crate) const CAP_META_CAPTURE: u32 = 0x0080_0000;
 /// `V4L2_CAP_STREAMING`: the streaming I/O the backend uses.
 pub(crate) const CAP_STREAMING: u32 = 0x0400_0000;
 /// `V4L2_CAP_DEVICE_CAPS`: `device_caps` is filled in.
+#[cfg(test)]
 pub(crate) const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 /// `V4L2_CAP_TIMEPERFRAME` in `v4l2_captureparm.capability`.
 pub(crate) const CAP_TIMEPERFRAME: u32 = 0x1000;
@@ -95,10 +98,12 @@ pub(crate) const FRMSIZE_TYPE_DISCRETE: u32 = 1;
 pub(crate) const FRMIVAL_TYPE_DISCRETE: u32 = 1;
 /// `V4L2_BUF_FLAG_ERROR`: the frame is damaged; requeue it.
 pub(crate) const BUF_FLAG_ERROR: u32 = 0x40;
+/// `VIDEO_MAX_FRAME`: the most buffers a queue holds (`videodev2.h` L71
+/// of the same `linux-libc-dev` 6.12.118-1), so a driver granting more is
+/// refused rather than trusted.
+pub(crate) const VIDEO_MAX_FRAME: u32 = 32;
 /// `V4L2_FIELD_ANY`.
 pub(crate) const FIELD_ANY: u32 = 0;
-/// `V4L2_FIELD_NONE`: progressive.
-pub(crate) const FIELD_NONE: u32 = 1;
 
 /// `V4L2_PIX_FMT_YUYV` (`v4l2_fourcc('Y','U','Y','V')`).
 pub(crate) const PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
@@ -106,17 +111,14 @@ pub(crate) const PIX_FMT_YUYV: u32 = u32::from_le_bytes(*b"YUYV");
 pub(crate) const PIX_FMT_MJPEG: u32 = u32::from_le_bytes(*b"MJPG");
 
 /// `enum v4l2_colorspace` values the colour mapping reads.
+#[cfg(test)]
 pub(crate) const COLORSPACE_DEFAULT: u32 = 0;
-pub(crate) const COLORSPACE_SMPTE170M: u32 = 1;
 pub(crate) const COLORSPACE_SMPTE240M: u32 = 2;
 pub(crate) const COLORSPACE_REC709: u32 = 3;
-pub(crate) const COLORSPACE_470_SYSTEM_M: u32 = 5;
-pub(crate) const COLORSPACE_470_SYSTEM_BG: u32 = 6;
 pub(crate) const COLORSPACE_JPEG: u32 = 7;
+#[cfg(test)]
 pub(crate) const COLORSPACE_SRGB: u32 = 8;
-pub(crate) const COLORSPACE_OPRGB: u32 = 9;
 pub(crate) const COLORSPACE_BT2020: u32 = 10;
-pub(crate) const COLORSPACE_RAW: u32 = 11;
 pub(crate) const COLORSPACE_DCI_P3: u32 = 12;
 
 /// `enum v4l2_ycbcr_encoding` values the colour mapping reads.
@@ -131,6 +133,7 @@ pub(crate) const YCBCR_ENC_SMPTE240M: u32 = 8;
 /// `enum v4l2_quantization`.
 pub(crate) const QUANTIZATION_DEFAULT: u32 = 0;
 pub(crate) const QUANTIZATION_FULL_RANGE: u32 = 1;
+#[cfg(test)]
 pub(crate) const QUANTIZATION_LIM_RANGE: u32 = 2;
 
 /// `struct v4l2_capability`. Its `Debug` leaves out `card` and `bus_info`,

@@ -19,10 +19,10 @@
 
 mod capture;
 #[cfg_attr(
-    not(any(test, target_os = "macos")),
+    not(any(test, target_os = "macos", target_os = "linux")),
     expect(
         dead_code,
-        reason = "only the macOS backend calls it until step D of A6 task 3 adds Windows"
+        reason = "only the macOS and Linux backends call it until step D of A6 task 3 adds Windows"
     )
 )]
 mod choose;
@@ -31,10 +31,6 @@ mod convert;
 pub mod fake;
 mod handoff;
 #[cfg(target_os = "linux")]
-#[expect(
-    dead_code,
-    reason = "listing only, not yet `SystemCapture`, until steps (b) and (c) of A6 on Linux add streaming"
-)]
 #[expect(unsafe_code, reason = "the V4L2 system calls, ADR-0013, ADR-0016")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -43,13 +39,13 @@ mod linux;
     reason = "FFI glue to AVFoundation and CoreVideo, ADR-0013"
 )]
 mod macos;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod no_backend;
 #[cfg_attr(
-    not(target_os = "macos"),
+    not(any(target_os = "macos", target_os = "linux")),
     expect(
         dead_code,
-        reason = "only the macOS backend opens a camera until step (b) of the Linux backend"
+        reason = "only the macOS and Linux backends open a camera until step D of A6 task 3 adds Windows"
     )
 )]
 mod open_guard;
@@ -77,12 +73,16 @@ pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
 // Each system exports the same names: `SystemCapture`, `camera_diagnostics`
 // and `serve_main_thread_until`, so no caller needs `cfg(target_os)`.
+#[cfg(target_os = "linux")]
+pub use linux::{
+    V4l2, V4l2 as SystemCapture, V4l2Camera, camera_diagnostics, serve_main_thread_until,
+};
 #[cfg(target_os = "macos")]
 pub use macos::{
     AvFoundation, AvFoundation as SystemCapture, AvFoundationCamera, camera_diagnostics,
     serve_main_thread_until,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use no_backend::{
     NoBackend, NoBackend as SystemCapture, camera_diagnostics, serve_main_thread_until,
 };
