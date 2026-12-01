@@ -44,6 +44,8 @@ allow = [
   "OFL-1.1",
   "Unicode-3.0",
   "Unicode-DFS-2016",
+  # ksni, the Linux tray (ADR-0007, amendment of 2026-12-01): a public-domain dedication.
+  "Unlicense",
   "Zlib",
   "LGPL-2.1-or-later",
   "LGPL-3.0-only",
