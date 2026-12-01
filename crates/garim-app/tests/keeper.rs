@@ -6,9 +6,10 @@
 //! The source starts real pipelines from the shared harness with the
 //! virtual camera made inside `make_camera`, as a real source must. Tests
 //! keep the window shown with a pass dated an hour ahead, so only the
-//! lease test depends on real time passing. The source owns each loop's
-//! fake capture and closes it in `release`, as a real source closes the
-//! camera; a test holds a stop open with a held cover or detector.
+//! lease test depends on real time passing. The source hands each loop's
+//! fake capture over in `Started::camera`, behind a guard whose drop closes
+//! it and is counted; a test holds a stop open with a held cover or
+//! detector.
 
 #![expect(
     clippy::unwrap_used,
@@ -47,18 +48,53 @@ enum Attempt {
     Panic,
     /// Waits at the gate, then fails.
     HoldThenFail(StageError),
+    /// Waits at the gate, then starts.
+    HoldThenStart,
+    /// Opens the camera, then fails.
+    FailAfterOpen(StageError),
+    /// Opens the camera, then panics.
+    PanicAfterOpen,
 }
 
 type Attempts = Arc<dyn Fn(u64) -> Attempt + Send + Sync>;
 type Setups = Arc<dyn Fn(u64) -> Setup + Send + Sync>;
 
 /// Faults the fake source and its signals are scripted with.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Faults {
-    /// `release` closes the capture, then panics.
-    release_panics: bool,
+    /// The camera's drop closes it, then panics.
+    camera_drop_panics: bool,
     /// Every signals call panics.
     signals_panic: bool,
+    /// Once the camera was made, the reader count is this instead of the
+    /// fake camera's.
+    readers: Option<Arc<Mutex<ReaderCount>>>,
+    /// `keeps_loop` waits at this gate first.
+    keeps_gate: Option<Gate>,
+}
+
+/// Counts the cameras closed and tells the test of each.
+#[derive(Clone)]
+struct Closed {
+    count: Arc<AtomicU64>,
+    each: mpsc::Sender<()>,
+}
+
+/// Holds a fake capture open; dropping it closes the capture, as dropping a
+/// `Capture::Camera` closes the camera.
+struct CameraGuard {
+    capture: CaptureCloser,
+    closed: Closed,
+    panics: bool,
+}
+
+impl Drop for CameraGuard {
+    fn drop(&mut self) {
+        self.capture.close();
+        self.closed.count.fetch_add(1, Ordering::SeqCst);
+        let _ = self.closed.each.send(());
+        assert!(!self.panics, "scripted camera drop panic");
+    }
 }
 
 struct FakeSource {
@@ -69,9 +105,17 @@ struct FakeSource {
     feeds: mpsc::Sender<Feed>,
     /// The settings each start was given.
     starts: Arc<Mutex<Vec<Settings>>>,
-    /// The capture of the loop the last `start` opened, until `release`.
-    open: Option<CaptureCloser>,
-    releases: Arc<AtomicU64>,
+    closed: Closed,
+}
+
+impl FakeSource {
+    fn guard(&self, capture: CaptureCloser) -> CameraGuard {
+        CameraGuard {
+            capture,
+            closed: self.closed.clone(),
+            panics: self.faults.camera_drop_panics,
+        }
+    }
 }
 
 impl LoopSource for FakeSource {
@@ -83,11 +127,20 @@ impl LoopSource for FakeSource {
         };
         match (self.attempts)(k) {
             Attempt::Start => {}
+            Attempt::HoldThenStart => self.gate.wait(),
             Attempt::Fail(error) => return Err(error),
             Attempt::Panic => panic!("scripted source panic"),
             Attempt::HoldThenFail(error) => {
                 self.gate.wait();
                 return Err(error);
+            }
+            Attempt::FailAfterOpen(error) => {
+                let _camera = self.guard(CaptureCloser::opened());
+                return Err(error);
+            }
+            Attempt::PanicAfterOpen => {
+                let _camera = self.guard(CaptureCloser::opened());
+                panic!("scripted source panic with the camera open");
             }
         }
         let setup = Setup {
@@ -95,21 +148,19 @@ impl LoopSource for FakeSource {
             ..(self.setups)(k)
         };
         let (pipeline, feed) = setup.start_loop()?;
+        let camera = self.guard(feed.closer());
         let signals = Arc::new(FakeSignals {
             made: Arc::clone(&feed.made),
             panics: self.faults.signals_panic,
+            readers: self.faults.readers.clone(),
+            keeps_gate: self.faults.keeps_gate.clone(),
         });
-        self.open = Some(feed.closer());
         self.feeds.send(feed).unwrap();
-        Ok(Started { pipeline, signals })
-    }
-
-    fn release(&mut self) {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        if let Some(capture) = self.open.take() {
-            capture.close();
-        }
-        assert!(!self.faults.release_panics, "scripted release panic");
+        Ok(Started {
+            pipeline,
+            signals,
+            camera: Box::new(camera),
+        })
     }
 }
 
@@ -118,14 +169,19 @@ impl LoopSource for FakeSource {
 struct FakeSignals {
     made: Made,
     panics: bool,
+    readers: Option<Arc<Mutex<ReaderCount>>>,
+    keeps_gate: Option<Gate>,
 }
 
 impl LoopSignals for FakeSignals {
     fn readers(&self) -> ReaderCount {
         assert!(!self.panics, "scripted signals panic");
-        self.made
-            .get()
-            .map_or(ReaderCount::Unknown, |(signals, _)| signals.readers())
+        let Some((signals, _)) = self.made.get() else {
+            return ReaderCount::Unknown;
+        };
+        self.readers
+            .as_ref()
+            .map_or_else(|| signals.readers(), |readers| *readers.lock().unwrap())
     }
 
     fn session(&self) -> SessionState {
@@ -136,6 +192,9 @@ impl LoopSignals for FakeSignals {
     }
 
     fn keeps_loop(&self) -> bool {
+        if let Some(gate) = &self.keeps_gate {
+            gate.wait();
+        }
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
     }
 }
@@ -146,8 +205,11 @@ struct Rig {
     /// Every loop's feed, closed when the rig drops.
     taken: Vec<Feed>,
     starts: Arc<Mutex<Vec<Settings>>>,
-    releases: Arc<AtomicU64>,
+    closed: Arc<AtomicU64>,
+    /// One message for every camera closed.
+    each_closed: mpsc::Receiver<()>,
     gate: Gate,
+    faults: Faults,
 }
 
 fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
@@ -157,17 +219,20 @@ fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
 fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Faults) -> Rig {
     let (feeds, received) = mpsc::channel();
     let starts = Arc::new(Mutex::new(Vec::new()));
-    let releases = Arc::new(AtomicU64::new(0));
+    let (each, each_closed) = mpsc::channel();
+    let closed = Closed {
+        count: Arc::new(AtomicU64::new(0)),
+        each,
+    };
     let gate = Gate::default();
     let source = FakeSource {
         attempts,
         setups,
-        faults,
+        faults: faults.clone(),
         gate: gate.clone(),
         feeds,
         starts: Arc::clone(&starts),
-        open: None,
-        releases: Arc::clone(&releases),
+        closed: closed.clone(),
     };
     let keeper = Keeper::spawn(Box::new(source), initial).unwrap();
     Rig {
@@ -175,8 +240,10 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         feeds: received,
         taken: Vec::new(),
         starts,
-        releases,
+        closed: closed.count,
+        each_closed,
         gate,
+        faults,
     }
 }
 
@@ -268,9 +335,16 @@ impl Rig {
         self.starts.lock().unwrap().len()
     }
 
-    /// Calls of the source's `release` so far.
-    fn releases(&self) -> u64 {
-        self.releases.load(Ordering::SeqCst)
+    /// Cameras closed so far.
+    fn closed(&self) -> u64 {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Waits up to `within` until one more camera was closed.
+    fn wait_closed(&self, within: Duration) {
+        self.each_closed
+            .recv_timeout(within)
+            .expect("no camera was closed");
     }
 
     /// Whether the last loop's capture was closed.
@@ -295,6 +369,9 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.gate.open();
+        if let Some(gate) = &self.faults.keeps_gate {
+            gate.open();
+        }
         for feed in &mut self.taken {
             feed.close();
         }
@@ -360,31 +437,35 @@ fn not_shown_stops_the_camera_at_once() {
     rig.stopped();
     let view = rig.view();
     assert_eq!(view.status, None);
-    assert_eq!(rig.releases(), 1, "the camera was not released");
+    assert_eq!(rig.closed(), 1, "the camera was not closed");
     assert!(rig.capture_closed());
     assert_eq!(rig.last_feed().detector.alive(), 0, "inference outlived it");
 }
 
 #[test]
-fn stopping_releases_the_camera_before_the_loop_is_joined() {
+fn stopping_closes_the_camera_before_the_loop_is_joined() {
     let rig = stuck_rig();
-    assert_eq!(rig.releases(), 0);
+    assert_eq!(rig.closed(), 0);
     rig.keeper().not_shown();
-    rig.answers(|keeper| keeper.wait_for_view(|view| view.phase == Phase::Stopping, LOOKS))
-        .expect("the keeper never began the stop");
+    // Within the short bound: the hold below outlasts it, so a close that
+    // waits for the join fails here.
+    rig.wait_closed(BOUND);
     // The output thread is still held inside frame 1's cover, so the join
     // has not returned.
-    assert_eq!(rig.releases(), 1, "the camera waited for the join");
     assert!(rig.capture_closed());
     assert_eq!(rig.answers(Keeper::view).phase, Phase::Stopping);
 }
 
 #[test]
-fn release_is_called_once_per_started_loop() {
+fn the_camera_is_closed_once_per_started_loop() {
     let mut rig = rig_attempting(failing_once());
     rig.show();
     rig.wait(|view| view.start_error.is_some());
-    assert_eq!(rig.releases(), 0, "a failed start was released");
+    assert_eq!(
+        rig.closed(),
+        0,
+        "a start that opened nothing closed a camera"
+    );
     for generation in 1..=2 {
         rig.keeper().not_shown();
         rig.show();
@@ -392,14 +473,14 @@ fn release_is_called_once_per_started_loop() {
         rig.feed();
         rig.keeper().not_shown();
         rig.stopped();
-        assert_eq!(rig.releases(), generation);
+        assert_eq!(rig.closed(), generation);
         assert!(rig.capture_closed());
     }
     assert_eq!(rig.starts(), 3);
 }
 
 #[test]
-fn a_loop_that_died_releases_its_camera() {
+fn a_loop_that_died_closes_its_camera() {
     let mut rig = rig_of(Arc::new(|_| Setup {
         camera_fails: Some(OUTPUT_FATAL),
         ..Setup::default()
@@ -407,14 +488,39 @@ fn a_loop_that_died_releases_its_camera() {
     rig.show();
     rig.feed();
     rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
-    assert_eq!(rig.releases(), 1);
+    assert_eq!(rig.closed(), 1);
     assert!(rig.capture_closed());
 }
 
+/// Pins the contract of `LoopSource::start` as the fake source honours it
+/// (a camera opened before an `Err` is closed by the source), and that the
+/// keeper reports the error; the keeper itself cannot enforce the close.
 #[test]
-fn a_panicking_release_does_not_stop_the_stop() {
+fn a_start_that_fails_after_opening_the_camera_leaves_it_closed() {
+    let rig = rig_attempting(Arc::new(|_| Attempt::FailAfterOpen(ABSENT)));
+    rig.show();
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!((view.phase, view.start_error), (Phase::Idle, Some(ABSENT)));
+    assert_eq!(rig.closed(), 1);
+}
+
+/// Pins the contract of `LoopSource::start` as the fake source honours it
+/// (a camera opened before a panic is closed by the unwinding), and that the
+/// keeper survives the panic and reports it; the keeper itself cannot
+/// enforce the close.
+#[test]
+fn a_start_that_panics_after_opening_the_camera_leaves_it_closed() {
+    let rig = rig_attempting(Arc::new(|_| Attempt::PanicAfterOpen));
+    rig.show();
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.start_error, Some(OUTPUT_FATAL));
+    assert_eq!(rig.closed(), 1);
+}
+
+#[test]
+fn a_camera_whose_drop_panics_does_not_stop_the_stop() {
     let faults = Faults {
-        release_panics: true,
+        camera_drop_panics: true,
         ..Faults::default()
     };
     let mut rig = rig_faulty(
@@ -429,8 +535,7 @@ fn a_panicking_release_does_not_stop_the_stop() {
     rig.keeper().not_shown();
     let view = rig.wait(|view| view.phase == Phase::Idle);
     assert_eq!(view.status, None, "the loop was not stopped");
-    assert_eq!(view.start_error, Some(OUTPUT_FATAL));
-    assert_eq!(rig.releases(), 1);
+    assert!(rig.capture_closed());
     rig.show();
     rig.running(2);
 }
@@ -454,13 +559,153 @@ fn a_panicking_signals_call_reads_as_unknown() {
     rig.running(1);
     rig.feed();
     rig.wait_sent(1);
+    // `keeps_loop` panics on every turn; the loop must keep its phase and
+    // nothing may claim it failed.
+    rig.wait_turn();
+    rig.wait_turn();
     // On the test thread, as the window calls it: a panic would fail here.
     let view = rig.view();
     assert_eq!(view.readers, ReaderCount::Unknown);
     assert_eq!(view.session, SessionState::Unknown);
     assert_eq!(view.phase, Phase::Running);
+    assert_eq!(view.start_error, None);
 }
 
+#[test]
+fn a_reader_leaving_while_hidden_stops_the_camera() {
+    let readers = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let faults = Faults {
+        readers: Some(Arc::clone(&readers)),
+        ..Faults::default()
+    };
+    let mut rig = rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        faults,
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.wait_turn();
+    assert_eq!(rig.view().phase, Phase::Running, "a reader's loop stopped");
+    assert_eq!(rig.closed(), 0);
+    *readers.lock().unwrap() = ReaderCount::Known(0);
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    assert!(rig.capture_closed());
+}
+
+#[test]
+fn quit_during_a_start_closes_the_loop_it_started() {
+    let mut rig = rig_attempting(Arc::new(|_| Attempt::HoldThenStart));
+    rig.show();
+    rig.gate.wait_entered();
+    let keeper = rig.keeper.take().unwrap();
+    let (done, dropped) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        drop(keeper);
+        let _ = done.send(());
+    });
+    let returned = dropped.recv_timeout(BOUND);
+    rig.gate.open();
+    assert!(returned.is_ok(), "dropping the keeper waited for the start");
+    rig.feed();
+    // The keeper closes the camera only on its way to stopping the loop.
+    rig.wait_closed(GUARD);
+    assert!(rig.capture_closed());
+}
+
+#[test]
+fn a_hide_and_show_between_two_turns_keeps_the_running_loop() {
+    let gate = Gate::default();
+    let faults = Faults {
+        keeps_gate: Some(gate.clone()),
+        ..Faults::default()
+    };
+    let rig = rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        faults,
+    );
+    rig.show();
+    rig.running(1);
+    // The keeper thread is inside a running turn, past its look: no turn
+    // can see the hide alone.
+    gate.wait_entered();
+    rig.answers(Keeper::not_shown);
+    rig.show();
+    gate.open();
+    rig.wait_turn();
+    rig.wait_turn();
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.closed(), 0, "the camera went off and on");
+}
+
+#[test]
+fn a_setting_changed_during_a_start_reaches_the_loop_in_that_turn() {
+    let keeps_gate = Gate::default();
+    let faults = Faults {
+        keeps_gate: Some(keeps_gate.clone()),
+        ..Faults::default()
+    };
+    let mut rig = rig_faulty(
+        Arc::new(|_| Attempt::HoldThenStart),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        faults,
+    );
+    rig.show();
+    rig.gate.wait_entered();
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render = render(OTHER_COLOUR);
+    rig.answers(move |keeper| keeper.set_settings(changed));
+    rig.gate.open();
+    rig.running(1);
+    // B reaches the loop before the next turn asks the signals: that turn
+    // is held inside `keeps_loop` while the frame is drawn.
+    keeps_gate.wait_entered();
+    rig.feed();
+    rig.wait_sent(1);
+    let observer = rig.last_feed().observer();
+    rig.last_feed().deliver(1, 0);
+    observer.wait_for(2, GUARD).unwrap();
+    assert!(
+        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        "the change waited for a later turn"
+    );
+}
+
+#[test]
+fn a_setting_changed_while_a_start_runs_wins() {
+    let mut rig = rig_attempting(Arc::new(|_| Attempt::HoldThenStart));
+    rig.show();
+    rig.gate.wait_entered();
+    let mut changed = settings(FaceLostSetting::StrongBlur);
+    changed.render = render(OTHER_COLOUR);
+    rig.answers(move |keeper| keeper.set_settings(changed));
+    rig.gate.open();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait_turn();
+    let observer = rig.last_feed().observer();
+    rig.last_feed().deliver(1, 0);
+    observer.wait_for(2, GUARD).unwrap();
+    assert!(
+        filled(&observer.record(1).unwrap(), face_a(), OTHER_COLOUR),
+        "the loop runs with the older setting"
+    );
+}
+
+/// Takes about `PASS_LEASE + TICK` of real time: the keeper thread reads
+/// the clock itself. The decision is pinned without time by the pure tests
+/// in `keeper.rs`.
 #[test]
 fn the_lease_lapsing_stops_the_camera() {
     let mut rig = rig();

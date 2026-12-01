@@ -26,30 +26,44 @@
 //! is added on top (ADR-0012 rule 3). A user interface that runs no pass for
 //! a second for its own reasons (a modal move or resize loop, a menu, a file
 //! dialog) also ends the demand; the loop starts again on the next pass. A
-//! hung user interface thread releases the camera as a side effect.
+//! hung user interface thread releases the camera as a side effect. The
+//! lease works only if the window runs a full pass at least once per
+//! `PASS_LEASE` while it is shown; the window asks for a repaint about every
+//! 33 ms while shown. A visible window that went idle without passes would
+//! stop the camera, and each pass after that would re-arm a failed start.
 //!
-//! Who closes the camera: the [`LoopSource`] that opened it, in
-//! [`LoopSource::release`], not a handle in [`Started`]. A capture handle
-//! need not be `Send` (a platform camera session may be tied to the thread
-//! that made it), and `start` and `release` both run on the keeper thread,
-//! so the handle never crosses a thread. The keeper calls `release` before
-//! it stops the loop: the camera goes off at once, while the loop's threads
-//! may still take a while to end.
+//! Who closes the camera: the loop's owner holds the camera handle by value
+//! ([`Started::camera`]) and closing it is its drop. That is
+//! `garim-capture`'s contract for `Capture::Camera` (`Send`; "when the drop
+//! returns, capture has stopped", ADR-0008). LinuxBroadcast
+//! (<https://github.com/Pedrojok01/linux-broadcast>,
+//! `crates/pipeline/src/lazy.rs`) does the same: its feeder thread owns its
+//! source, starts it itself when it engages (`start_source`) and takes it
+//! down itself (`stop_source`, `self.source.take()`). The keeper drops the
+//! camera before it joins the loop, so the camera goes off at once
+//! (ADR-0012 rule 3) while the loop's threads may take longer. Frames
+//! already inside the loop are still composed and sent under their own
+//! policy (never the raw picture); after them the loop sends the neutral
+//! frame. Settings set while a loop is being stopped, or in the turn that
+//! decides the stop, go to the next loop; the frames still inside the
+//! stopping loop (at most the one in inference and the one in the mailbox)
+//! are composed under the settings they were planned with.
 //!
 //! Invariants:
 //! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
 //!   [`Keeper::set_settings`], [`Keeper::view`], [`Keeper::take_preview`]
 //!   and dropping the keeper) never wait behind a start, a stop or a join:
 //!   the state's one lock is held only to copy or move small values, never
-//!   across [`LoopSource::start`], [`Pipeline::stop`], a status read, a
-//!   [`LoopSignals`] call, [`PreviewStop::stop`], or the drop of a reader or
-//!   of the signals;
+//!   across [`LoopSource::start`], [`Pipeline::stop`],
+//!   [`Pipeline::set_settings`], a status read, a [`LoopSignals`] call,
+//!   [`PreviewStop::stop`], or the drop of a reader or of the signals;
 //! - a start that failed is not tried again until the window's demand ended
 //!   and returned ([`may_start`]);
-//! - the policy of the last frame a reader took stays known after its loop
-//!   is gone, until a newer loop sends a frame ([`LoopView::published`]), so
+//! - the policy of the last frame the transport accepted (handed to the
+//!   driver, which a reader may still hold) stays known after its loop is
+//!   gone, until a newer loop sends a frame ([`LoopView::published`]), so
 //!   the window can keep saying that a bare "show as is" frame may be shown
-//!   (ADR-0004);
+//!   (ADR-0004); it is not proof that a reader exists;
 //! - nothing here logs a pixel, a rect, a device id or a path.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -75,7 +89,7 @@ pub const PASS_LEASE: Duration = Duration::from_secs(1);
 pub const TICK: Duration = Duration::from_millis(100);
 
 /// The error for a keeper thread that cannot be spawned, a loop that ended
-/// without saying why, and a source or signals that panicked.
+/// without saying why, and a start that panicked.
 const KEEPER_FATAL: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Fatal,
@@ -95,17 +109,17 @@ pub trait LoopSource: Send {
     /// permission prompt); the keeper calls it on its own thread only. An
     /// `Err` is reported in [`LoopView::start_error`]; a panic is caught and
     /// reported as stage `Output`, `Fatal`.
+    ///
+    /// On `Err`, and when it unwinds, it has closed anything it opened:
+    /// holding the camera in a local until it is moved into
+    /// [`Started::camera`] gives that for free. A start that may wait
+    /// without bound must not hold the camera open while it waits (a
+    /// permission prompt is the system's, before the device opens).
+    ///
+    /// It returns promptly once [`Pipeline::start`] has returned: the loop
+    /// already sends frames under the settings read before the start, and
+    /// newer settings reach it only when `start` returns.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError>;
-
-    /// Closes the physical camera the last `start` opened, at once. The
-    /// keeper calls it on its own thread, the thread `start` ran on, when the
-    /// loop is no longer wanted or has died, before it stops the loop, so
-    /// the camera is released without waiting for the loop's threads
-    /// (ADR-0012 rule 3). After it the loop receives no frame; what it still
-    /// sends is the neutral frame. Called once per successful `start`; must
-    /// not block on the loop and must not panic (a panic is caught, reported
-    /// as stage `Output`, `Fatal`, and the stop goes on).
-    fn release(&mut self);
 }
 
 /// A loop a [`LoopSource`] started.
@@ -114,9 +128,17 @@ pub struct Started {
     pub pipeline: Pipeline,
     /// What the loop's transport reports.
     pub signals: Arc<dyn LoopSignals>,
+    /// Whatever keeps the physical camera open; dropping it closes the
+    /// camera (the capture trait's contract for `Capture::Camera`). The
+    /// source moves its `Capture::Camera` here and keeps no other handle on
+    /// it; the keeper cannot check that, so a source's own tests assert the
+    /// close.
+    pub camera: Box<dyn Send>,
 }
 
-/// What the running loop's transport reports. None of the three blocks.
+/// What the running loop's transport reports. None of the three blocks, and
+/// an implementation is cheap to drop: the window's thread may drop the last
+/// reference.
 pub trait LoopSignals: Send + Sync {
     /// How many programs read Garim Camera, for the window's warnings.
     fn readers(&self) -> ReaderCount;
@@ -155,8 +177,10 @@ pub struct LoopView {
     pub readers: ReaderCount,
     /// The loop's session state; `Unknown` without a loop.
     pub session: SessionState,
-    /// The policy of the last frame a reader took, of this loop or an
-    /// earlier one; `None` before any frame was taken.
+    /// The policy of the last frame the transport accepted
+    /// (`SendOutcome::Sent`, handed to the driver), of this loop or an
+    /// earlier one: what a reader may hold. Not proof that a reader exists.
+    /// `None` before any frame was accepted.
     pub published: Option<PolicyOutput>,
     /// Why the last start failed or the last loop ended by itself; cleared
     /// when a start begins.
@@ -287,7 +311,9 @@ impl Keeper {
     }
 
     /// The window knows it is not visible: ends its demand at once, without
-    /// waiting for the lease.
+    /// waiting for the lease. A [`Keeper::shown`] before the keeper's next
+    /// turn coalesces with it: a running loop keeps running and its camera
+    /// stays open, while a failed start is still re-armed.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
         state.last_pass = None;
@@ -464,6 +490,9 @@ impl Shared {
 
 /// The loop the keeper thread owns, with its thread's own handles.
 struct Current {
+    // Fields drop in declaration order and `Pipeline`'s drop joins: if this
+    // thread ever unwinds, the camera must close before the join.
+    camera: Box<dyn Send>,
     pipeline: Pipeline,
     handle: StatusHandle,
     stopper: Option<PreviewStop>,
@@ -475,7 +504,6 @@ struct Look {
     shown: bool,
     demand_epoch: u64,
     failed_in_epoch: Option<u64>,
-    settings: Option<pipeline::Settings>,
     quit: bool,
 }
 
@@ -487,7 +515,7 @@ fn run(shared: &Shared, mut source: Box<dyn LoopSource>) {
         let look = look(shared, &mut was_shown);
         if look.quit {
             if let Some(running) = current.take() {
-                stop(shared, source.as_mut(), running);
+                stop(shared, running);
             }
             return;
         }
@@ -513,13 +541,10 @@ fn look(shared: &Shared, was_shown: &mut bool) -> Look {
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
     }
     *was_shown = shown;
-    let settings = state.settings_dirty.then_some(state.settings);
-    state.settings_dirty = false;
     Look {
         shown,
         demand_epoch: state.demand_epoch,
         failed_in_epoch: state.failed_in_epoch,
-        settings,
         quit: state.quit,
     }
 }
@@ -535,18 +560,19 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, current: &mut Option<Curre
             *current = Some(running);
         } else {
             tracing::warn!("the frame loop ended by itself");
-            stop(shared, source, running);
+            stop(shared, running);
             failed(shared, died_because(&status), look.demand_epoch);
             failed_in_epoch = Some(look.demand_epoch);
         }
     }
     let allowed = may_start(failed_in_epoch, look.demand_epoch);
     let wanted = loop_wanted(look.shown, kept);
-    match step(wanted, look.shown, current.is_some(), allowed) {
+    let step = step(wanted, look.shown, current.is_some(), allowed);
+    match step {
         Step::Start => *current = start(shared, source, look.demand_epoch),
         Step::Stop => {
             if let Some(running) = current.take() {
-                stop(shared, source, running);
+                stop(shared, running);
             }
         }
         Step::EndPreviewDemand => {
@@ -556,7 +582,24 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, current: &mut Option<Curre
         }
         Step::Nothing => {}
     }
-    if let (Some(running), Some(settings)) = (current.as_ref(), look.settings) {
+    if let Some(running) = current.as_ref() {
+        apply_pending_settings(shared, running);
+    }
+}
+
+/// Hands `running` the newest settings if they changed since a loop last
+/// got them: taken and marked clean in one critical section, applied after
+/// it. Only the keeper thread applies settings, and always the newest, so
+/// an older value can never follow a newer one; a change made during
+/// `LoopSource::start` reaches the loop at the end of that same turn.
+fn apply_pending_settings(shared: &Shared, running: &Current) {
+    let pending = {
+        let mut state = shared.lock();
+        let pending = state.settings_dirty.then_some(state.settings);
+        state.settings_dirty = false;
+        pending
+    };
+    if let Some(settings) = pending {
         running.pipeline.set_settings(settings);
     }
 }
@@ -589,6 +632,7 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
     let Started {
         mut pipeline,
         signals,
+        camera,
     } = started;
     shared.signals_panic_logged.store(false, Ordering::Relaxed);
     let reader = pipeline.take_preview();
@@ -603,6 +647,7 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
     state.phase = Phase::Running;
     shared.announce(state);
     Some(Current {
+        camera,
         pipeline,
         handle,
         stopper,
@@ -610,20 +655,18 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
     })
 }
 
-/// Stops `running` on this thread: ends the preview's copies, releases the
-/// camera, then joins the loop. The window sees `Stopping` with the status
-/// still readable while the join runs, then `Idle`.
-fn stop(shared: &Shared, source: &mut dyn LoopSource, running: Current) {
+/// Stops `running` on this thread. The window sees `Stopping` first; then
+/// the preview's copies end, the camera is closed, and only then is the loop
+/// joined, so the camera goes off without waiting for the loop's threads.
+/// The status stays readable while the join runs; then `Idle`.
+fn stop(shared: &Shared, running: Current) {
     let Current {
+        camera,
         pipeline,
         handle,
         stopper,
         signals,
     } = running;
-    if let Some(stopper) = &stopper {
-        stopper.stop();
-    }
-    release(shared, source);
     let (reader, kept_stopper, kept_signals) = {
         let mut state = shared.lock();
         state.phase = Phase::Stopping;
@@ -635,6 +678,10 @@ fn stop(shared: &Shared, source: &mut dyn LoopSource, running: Current) {
         shared.announce(state);
         taken
     };
+    if let Some(stopper) = &stopper {
+        stopper.stop();
+    }
+    close_camera(camera);
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     pipeline.stop();
     let last = handle.status();
@@ -649,6 +696,14 @@ fn stop(shared: &Shared, source: &mut dyn LoopSource, running: Current) {
         taken
     };
     drop((kept_handle, handle));
+}
+
+/// Drops the camera, which closes it; a panic in that drop is logged (no
+/// payload) and the stop goes on.
+fn close_camera(camera: Box<dyn Send>) {
+    if catch_unwind(AssertUnwindSafe(move || drop(camera))).is_err() {
+        tracing::error!("closing the camera panicked");
+    }
 }
 
 /// Records a failed start, or a loop that ended by itself, in `epoch`.
@@ -667,22 +722,10 @@ fn remember_published(shared: &Shared, status: &Status) {
     }
 }
 
-/// Closes the camera through the source; a panic is reported and the stop
-/// goes on.
-fn release(shared: &Shared, source: &mut dyn LoopSource) {
-    if catch_unwind(AssertUnwindSafe(|| source.release())).is_err() {
-        tracing::error!("releasing the camera panicked");
-        shared.lock().start_error = Some(KEEPER_FATAL);
-    }
-}
-
-/// Asks the signals whether a reader keeps the loop; a panic counts as no,
-/// and is reported.
+/// Asks the signals whether a reader keeps the loop; a panic counts as no
+/// and is logged once. It is not a start error: the loop itself runs.
 fn keeps_loop(shared: &Shared, signals: &dyn LoopSignals) -> bool {
-    shared.ask(|| signals.keeps_loop()).unwrap_or_else(|| {
-        shared.lock().start_error = Some(KEEPER_FATAL);
-        false
-    })
+    shared.ask(|| signals.keeps_loop()).unwrap_or(false)
 }
 
 /// Why a loop that ended by itself ended: its output error, else its

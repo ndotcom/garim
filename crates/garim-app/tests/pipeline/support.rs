@@ -669,6 +669,14 @@ impl CaptureCloser {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A fake capture camera opened with no loop reading it, as a source
+    /// holds one before its loop exists.
+    pub fn opened() -> CaptureCloser {
+        let capture = FakeCapture::new();
+        let (camera, _receivers) = open_fake(&capture, size(), NonZeroU8::MIN).unwrap();
+        CaptureCloser(Arc::new(Mutex::new(Some(camera))))
+    }
+
     /// Closes the capture; its receiver reports the camera closed. The
     /// camera is dropped after the lock.
     pub fn close(&self) {
