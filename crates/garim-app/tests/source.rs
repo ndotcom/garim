@@ -6,7 +6,8 @@
 //! process's reader watch.
 //!
 //! The runtime library here is a file that is not a library, so no test of
-//! this binary loads ONNX Runtime; the real detector's test is in
+//! this binary loads ONNX Runtime: a load is tried and fails, and a failed
+//! load is not remembered for the process. The real detector's test is in
 //! `source_yunet.rs`, since `onnx_runtime` keeps a loaded runtime for the
 //! process whatever path is asked next.
 
@@ -199,6 +200,23 @@ fn the_detector_is_checked_after_the_files_and_before_the_camera() {
     .with_detector_check(counted_check);
     assert_eq!(start(&mut files).err(), Some(DEVICE_LIST_ASKED));
     assert_eq!(CHECKS.load(Ordering::SeqCst), 1);
+}
+
+/// Built without the helper, so the check is the one `from_parts`
+/// installs: the library does not load, so the start fails before the
+/// device list is asked for.
+#[test]
+fn a_source_from_parts_checks_the_real_detector() {
+    let capture = capture_that_reports_the_device_list();
+    let record = capture.record.clone();
+    let mut source = garim_app::source::Source::from_parts(
+        capture,
+        Ok(files_that_do_not_load()),
+        garim_app::artwork::load(),
+        plain_transport(),
+    );
+    assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
+    assert_eq!(record.opens(), 0);
 }
 
 /// The helpers' sources have no check, so files that do not load reach
