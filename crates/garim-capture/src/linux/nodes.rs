@@ -22,7 +22,7 @@
 //! the device can take the image-loading role from the writer. After
 //! `QUERYCAP` a node whose driver is `v4l2 loopback` and whose card is the
 //! label is refused too. Other loopback devices (OBS's, a user's own) stay
-//! listed. Accepted: a node whose name cannot be read is opened once and
+//! listed. Accepted: a node whose name cannot be read is opened and
 //! judged by driver and card, since refusing it would hide every camera
 //! where `/sys` is missing; in a container that numbers devices
 //! differently in `/dev` and `/sys` the name read is another device's, so
@@ -358,9 +358,17 @@ mod label {
     /// checks its camera's id against the Swift source (`macos/choose.rs`):
     /// the two crates share no constant.
     #[test]
-    fn the_label_is_the_writers() {
+    fn the_label_and_the_driver_are_the_writers() {
         let writer = include_str!("../../../garim-vcam/src/linux/take.rs");
         let label = format!("const LABEL: &str = {:?};", super::GARIM_CAMERA);
         assert!(writer.contains(&label), "garim-vcam's LABEL is not {label}");
+        let driver = format!(
+            "const LOOPBACK_DRIVER: &str = {:?};",
+            super::LOOPBACK_DRIVER
+        );
+        assert!(
+            writer.contains(&driver),
+            "garim-vcam's driver is not {driver}"
+        );
     }
 }

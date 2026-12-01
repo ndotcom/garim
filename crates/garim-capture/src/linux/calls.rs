@@ -121,8 +121,8 @@ pub(crate) trait Calls: Send + Sync {
     fn close_wake(&self, end: WakeWrite) -> CallResult<()>;
     /// `CLOCK_BOOTTIME`, the capture clock on Linux (ADR-0017).
     fn now(&self) -> CaptureTime;
-    /// The node's published name, as read from [`sysfs_name`]'s path;
-    /// `None` when it cannot be read or is not UTF-8. Allocates: for
+    /// The node's published name, as [`read_name`] reads it under
+    /// `/sys/class/video4linux`; `None` when it cannot be read or is not UTF-8. Allocates: for
     /// opening a node, never for a frame.
     fn node_name(&self, node: &Path) -> Option<String>;
 }
@@ -130,18 +130,20 @@ pub(crate) trait Calls: Send + Sync {
 /// Where the kernel publishes one directory per video node.
 const SYSFS_VIDEO4LINUX: &str = "/sys/class/video4linux";
 
-/// `/sys/class/video4linux/<the node's file name>/name`, the attribute the
-/// kernel prints the device's name into (`name_show`,
+/// `<root>/<the node's file name>/name`; under `/sys/class/video4linux`
+/// the attribute the kernel prints the device's name into (`name_show`,
 /// `drivers/media/v4l2-core/v4l2-dev.c`); `None` for a path with no file
 /// name. Built from the file name alone: the backend opens only the
 /// `/dev/video<N>` paths its own listing returns, and the kernel names the
 /// sysfs entry as the `/dev` one.
-fn sysfs_name(node: &Path) -> Option<PathBuf> {
-    Some(
-        Path::new(SYSFS_VIDEO4LINUX)
-            .join(node.file_name()?)
-            .join("name"),
-    )
+fn sysfs_name(root: &Path, node: &Path) -> Option<PathBuf> {
+    Some(root.join(node.file_name()?).join("name"))
+}
+
+/// The contents of [`sysfs_name`]'s file; `None` when it cannot be read or
+/// is not UTF-8. The root is a parameter so a test can read a scratch tree.
+pub(super) fn read_name(root: &Path, node: &Path) -> Option<String> {
+    std::fs::read_to_string(sysfs_name(root, node)?).ok()
 }
 
 /// The calls on the running kernel.
@@ -333,7 +335,7 @@ impl Calls for Real {
     }
 
     fn node_name(&self, node: &Path) -> Option<String> {
-        std::fs::read_to_string(sysfs_name(node)?).ok()
+        read_name(Path::new(SYSFS_VIDEO4LINUX), node)
     }
 
     fn now(&self) -> CaptureTime {
@@ -443,10 +445,11 @@ mod tests {
 
     #[test]
     fn the_sysfs_path_is_built_from_the_nodes_file_name() {
-        let path = sysfs_name(Path::new("/dev/video12"));
+        let root = Path::new(SYSFS_VIDEO4LINUX);
+        let path = sysfs_name(root, Path::new("/dev/video12"));
         let expected = Path::new("/sys/class/video4linux/video12/name");
         assert_eq!(path.as_deref(), Some(expected));
-        assert_eq!(sysfs_name(Path::new("/")), None);
+        assert_eq!(sysfs_name(root, Path::new("/")), None);
     }
 
     #[test]

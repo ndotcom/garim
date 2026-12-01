@@ -9,7 +9,8 @@
 //! `zune-jpeg` (`mjpeg.rs`).
 //!
 //! Invariants: `unsafe` stays in `calls.rs`; only `/dev/video*` entries are
-//! ever opened; no pixel, card name, bus or path is logged. The wake pipe
+//! ever opened as devices, and each one's sysfs name
+//! (`/sys/class/video4linux/video<N>/name`) is read first; no pixel, card name, bus or path is logged. The wake pipe
 //! (`Calls::wake_pipe`) is made with `pipe2(O_CLOEXEC | O_NONBLOCK)`, has
 //! both ends in this process, is never inherited and carries one byte and
 //! no frame data: an in-process wake-up, not inter-process communication
