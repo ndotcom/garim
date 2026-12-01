@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-02
 decision-makers: [project owner]
 consulted: [spike of track B3 (#106), ADR-0002, ADR-0004, ADR-0010, ADR-0012, ADR-0016, ADR-0017, .claude/rules/linux-vcam.md]
@@ -139,8 +139,9 @@ suspend and resume (the guest has no wake alarm), Secure Boot.
 
 ## Decision Outcome
 
-Proposed: option 2, with these parts. Each **hard call** names its
-precedents.
+Chosen option: 2, with these parts (accepted by the maintainer on
+2026-12-02, all six questions below as recommended). Each **hard call**
+names its precedents.
 
 **Transport.** The host opens the device read-write and writes one whole
 frame per `write`, after `S_FMT` on the output side and `S_PARM`, with
@@ -290,24 +291,33 @@ after the placeholder appears; the format a reader gets is the fixed
 one whatever it asks. They need the module: in the Linux test guest,
 and in CI on a hosted runner that builds the module from an upstream
 0.15 tag through DKMS (the packaged 0.12.7 loads there but lacks the
-event; measurement 11). If the maintainer prefers no module build in
-CI, these tests run in the guest only and the roadmap's "each with a CI
-job" is waived for Linux: **the maintainer's decision.** Pure parts
+event; measurement 11). The maintainer chose the hosted job (2026-12-02). Pure parts
 (format negotiation, the event's decoding, the hand-over state machine)
 are unit-tested on scripted devices on every system. Wake from suspend
 is checked by hand.
 
-## Questions for the maintainer
+## What the maintainer decided (2026-12-02)
 
-1. One consumer at a time on Linux: accepted?
-2. `timeout` 333 ms (a stalled host shows the placeholder) or a longer
-   value such as 1000 ms (up to a second of stale picture)?
-3. The helper, and "always listed" meaning "while the helper runs":
-   accepted, or option 1 (no camera unless the app runs)?
-4. Minimum module 0.15.0, with Ubuntu 24.04 and Debian 12 needing a
-   newer module: accepted?
-5. CI: build the module in a hosted job, or guest only?
-6. `pkexec modprobe` on the user's click, or the shown command only?
+Each was put as a question with its alternative; the maintainer
+accepted all six as recommended.
+
+1. **One consumer at a time on Linux** is accepted and said in the
+   user's documentation. Not taken: a second device per consumer.
+2. **`timeout` is 333 ms.** Not taken: 1000 ms (up to a second of stale
+   picture when the host stalls, against a placeholder shown for a
+   stall longer than a third of a second).
+3. **The per-user helper** holds the device when the host is not
+   running and starts the host on the usage event; "always listed"
+   (ADR-0012) means "while the helper runs" on Linux. Not taken:
+   option 1, no camera unless the app runs.
+4. **The minimum module is 0.15.0**; there is no `inotify` or
+   `/proc/*/fd` fallback for wake-up. Ubuntu 24.04 and Debian 12 need a
+   newer module than they package. Not taken: supporting 0.12, which
+   has no usage event.
+5. **CI**: a hosted job builds the module from an upstream 0.15 tag and
+   runs the device tests. Not taken: the guest only.
+6. **Loading the module**: the command is shown, and `pkexec modprobe`
+   is offered on the user's click. Not taken: the shown command only.
 
 ## More Information
 
