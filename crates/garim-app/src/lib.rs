@@ -17,6 +17,7 @@ pub mod i18n;
 pub mod install;
 pub mod linux_env;
 pub mod pipeline;
+pub mod platform;
 pub mod settings;
 pub mod start;
 pub mod theme;

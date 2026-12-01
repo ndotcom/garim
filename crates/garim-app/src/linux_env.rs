@@ -6,11 +6,13 @@
 //! Pure: what the process was started with and what exists on disk come in
 //! as parameters. Nothing here reads the environment, touches the file
 //! system or logs; an address names a local path, so the caller logs only
-//! the decision's kind, never a value. How the decisions reach the
-//! libraries (a corrected environment for a re-executed process) is not
-//! decided here. The module is compiled and tested on every system.
+//! the decision's kind, never a value. [`written`] turns the decisions into
+//! the environment the program is started again with, and [`is_settled`]
+//! checks that a process holds exactly that environment; starting the
+//! program again is `crate::platform`'s job. The module is compiled and
+//! tested on every system.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 /// What the process was started with, and what was found on disk.
@@ -76,7 +78,8 @@ impl fmt::Debug for Display {
 pub enum DisplayReason {
     /// `DISPLAY` is not set.
     Unset,
-    /// The value names a host or a transport: not `:N` or `unix:N`.
+    /// The value names a host or a transport: not `:N`, `unix:N` or
+    /// `unix/:N`.
     NotLocal,
     /// A local display whose socket `/tmp/.X11-unix/XN` does not exist.
     NoSocket,
@@ -141,6 +144,9 @@ pub enum Start {
         system_bus: Bus,
         /// `DBUS_STARTER_ADDRESS`.
         starter_bus: Bus,
+        /// Whether a Wayland display is present (`WAYLAND_DISPLAY` or
+        /// `WAYLAND_SOCKET` set and not empty).
+        wayland: bool,
     },
     /// Neither a local X display nor a Wayland display: Garim exits with a
     /// message.
@@ -163,13 +169,16 @@ pub fn decide(found: &Found<'_>) -> Start {
         session_bus: session_bus_for(found),
         system_bus: bus_for(found.system_bus),
         starter_bus: bus_for(found.starter_bus),
+        wayland,
     }
 }
 
-/// Local only as `:N` or `unix:N`, each with an optional `.S`, and only
-/// when the socket exists (ADR-0010; the same parse as Flatpak's
-/// `flatpak-run-x11.c`). `u32`'s parser accepts a leading `+`, so `:+0` is
-/// decided as display 0: the same display, harmless.
+/// Local only as `unix/:N`, `unix:N` or `:N`, each with an optional `.S`,
+/// and only when the socket exists (ADR-0010; the same parse as Flatpak's
+/// `flatpak-run-x11.c`). `unix/:N` is the form [`written`] passes on, so a
+/// process started with it must read it as local. `u32`'s parser accepts a
+/// leading `+`, so `:+0` is decided as display 0: the same display,
+/// harmless.
 fn display_for(value: Option<&OsStr>, socket_exists: &dyn Fn(u32) -> bool) -> Display {
     let Some(value) = value else {
         return Display::Withheld(DisplayReason::Unset);
@@ -178,7 +187,8 @@ fn display_for(value: Option<&OsStr>, socket_exists: &dyn Fn(u32) -> bool) -> Di
         return Display::Withheld(DisplayReason::Malformed);
     };
     let Some(rest) = value
-        .strip_prefix("unix:")
+        .strip_prefix("unix/:")
+        .or_else(|| value.strip_prefix("unix:"))
         .or_else(|| value.strip_prefix(':'))
     else {
         return Display::Withheld(DisplayReason::NotLocal);
@@ -343,6 +353,243 @@ pub fn decide_a11y(answer: A11yAnswer<'_>, session_bus: &Bus) -> A11y {
     }
 }
 
+/// Every variable [`found`], [`is_settled`] and [`written`] read or write.
+/// A caller that copies the environment for [`Seen`] copies these; a name
+/// missing here would read as unset.
+pub const VARIABLES: [&str; 13] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "DBUS_STARTER_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "AT_SPI_BUS_ADDRESS",
+    "NO_AT_BRIDGE",
+    "GDK_BACKEND",
+    "BROADWAY_DISPLAY",
+    "IBUS_ADDRESS",
+    "IBUS_ADDRESS_FILE",
+];
+
+/// "No bus" and "no accessibility bus", written as a well-formed address
+/// whose transport no library knows. libdbus, GDBus and zbus each fail it
+/// ("Unknown address type", "Unknown or unsupported transport",
+/// "unsupported transport") without looking an address up themselves, as
+/// they do for an unset (and libdbus for an empty) variable. Chromium
+/// writes the same value for the same reason (`content/app/content_main.cc`
+/// at a8bc004b, "Auto-launch is dangerous").
+const DISABLED: &str = "disabled:";
+
+/// One variable of the environment the program is started again with.
+/// `Debug` prints the kind and the name only: a value may be an address.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Set the variable to this value, never empty.
+    Set(&'static str, OsString),
+    /// Remove the variable.
+    Remove(&'static str),
+}
+
+impl Change {
+    /// The variable's name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Set(name, _) | Self::Remove(name) => name,
+        }
+    }
+}
+
+impl fmt::Debug for Change {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Set(name, _) => write!(f, "Set({name})"),
+            Self::Remove(name) => write!(f, "Remove({name})"),
+        }
+    }
+}
+
+/// The governed variables as they must stand for `start` and `a11y`.
+/// `gdk_backend` is the inherited `GDK_BACKEND`.
+///
+/// `DISPLAY` is `unix/:N[.S]` for a local display, which libxcb and x11rb
+/// open over the socket only (ADR-0010's amendment), and is removed when
+/// withheld. A session bus that is not used is `disabled:`; a system or
+/// starter bus is named only when it was set, since unset they follow the
+/// session value or a fixed local path. Accessibility off writes
+/// `AT_SPI_BUS_ADDRESS=disabled:` and `NO_AT_BRIDGE=1`: GTK's bridge
+/// otherwise finds the bus through the X root window, and at-spi2-core's
+/// `atk-adaptor/bridge.c` stops on `NO_AT_BRIDGE=1` alone. `GDK_BACKEND`
+/// keeps only the displays kept, in the user's order where it named them,
+/// `BROADWAY_DISPLAY` is removed (GDK's broadway backend connects over
+/// TCP), `IBUS_ADDRESS` is `disabled:` (unset, IBus reads an address from
+/// a file and hands it to GDBus unchecked; set, it reads no file and makes
+/// no other attempt) and `IBUS_ADDRESS_FILE` is removed (IBus still places
+/// a file monitor with it).
+///
+/// `None` for [`Start::NoLocalDisplay`], and for a `Go` with neither a
+/// local display nor Wayland, which [`decide`] never returns. Never writes
+/// an empty value.
+pub fn written(start: &Start, a11y: &A11y, gdk_backend: Option<&OsStr>) -> Option<Vec<Change>> {
+    let Start::Go {
+        display,
+        session_bus,
+        system_bus,
+        starter_bus,
+        wayland,
+    } = start
+    else {
+        return None;
+    };
+    let x11 = matches!(display, Display::Local { .. });
+    if !x11 && !wayland {
+        return None;
+    }
+    let mut changes = vec![display_change(display)];
+    changes.push(Change::Set(
+        "DBUS_SESSION_BUS_ADDRESS",
+        bus_value(session_bus),
+    ));
+    for (name, bus) in [
+        ("DBUS_SYSTEM_BUS_ADDRESS", system_bus),
+        ("DBUS_STARTER_ADDRESS", starter_bus),
+    ] {
+        if *bus != Bus::None(BusReason::Unset) {
+            changes.push(Change::Set(name, bus_value(bus)));
+        }
+    }
+    match a11y {
+        A11y::Use(address) => changes.push(Change::Set("AT_SPI_BUS_ADDRESS", address.into())),
+        A11y::Off => changes.extend([
+            Change::Set("AT_SPI_BUS_ADDRESS", DISABLED.into()),
+            Change::Set("NO_AT_BRIDGE", "1".into()),
+        ]),
+    }
+    changes.extend([
+        Change::Set(
+            "GDK_BACKEND",
+            gdk_backend_value(gdk_backend, *wayland, x11).into(),
+        ),
+        Change::Remove("BROADWAY_DISPLAY"),
+        Change::Set("IBUS_ADDRESS", DISABLED.into()),
+        Change::Remove("IBUS_ADDRESS_FILE"),
+    ]);
+    Some(changes)
+}
+
+fn display_change(display: &Display) -> Change {
+    match display {
+        Display::Local {
+            number,
+            screen: Some(screen),
+        } => Change::Set("DISPLAY", format!("unix/:{number}.{screen}").into()),
+        Display::Local {
+            number,
+            screen: None,
+        } => Change::Set("DISPLAY", format!("unix/:{number}").into()),
+        Display::Withheld(_) => Change::Remove("DISPLAY"),
+    }
+}
+
+/// A `Use` address is never empty: [`checked`] refuses a value with no
+/// entry.
+fn bus_value(bus: &Bus) -> OsString {
+    match bus {
+        Bus::Use(address) => address.into(),
+        Bus::None(_) => DISABLED.into(),
+    }
+}
+
+/// The inherited `GDK_BACKEND`, keeping in the user's order and once each
+/// the entries that are exactly `wayland` (with a Wayland display) or
+/// exactly `x11` (with a local X display). GDK splits the value on `,` and
+/// compares each entry exactly (`g_strsplit`, `g_str_equal`,
+/// `gdk/gdkdisplaymanager.c` L443, L459 at 3.24.52), so no trimming and no
+/// case folding here either. Chromium likewise lets GDK honour the user's
+/// list inside the backends it allows (`gdk_set_allowed_backends`,
+/// `ui/gtk/x/gtk_ui_platform_x11.cc` L25 at a8bc004b). Where nothing is
+/// left, GDK's own default order among the kept displays
+/// (`gdkdisplaymanager.c` L259-276), so a stray value cannot leave GDK
+/// with no backend. Empty only when neither display is kept.
+fn gdk_backend_value(inherited: Option<&OsStr>, wayland: bool, x11: bool) -> String {
+    let allowed = |entry: &str| (wayland && entry == "wayland") || (x11 && entry == "x11");
+    let mut kept: Vec<&str> = Vec::new();
+    for entry in inherited.and_then(OsStr::to_str).unwrap_or("").split(',') {
+        if allowed(entry) && !kept.contains(&entry) {
+            kept.push(entry);
+        }
+    }
+    if kept.is_empty() {
+        kept = [wayland.then_some("wayland"), x11.then_some("x11")]
+            .into_iter()
+            .flatten()
+            .collect();
+    }
+    kept.join(",")
+}
+
+/// Where [`decide`]'s inputs come from: a lookup of variables by name and
+/// the two facts on disk. Values are borrowed from the caller's copy of
+/// the environment.
+pub struct Seen<'e> {
+    /// The value of a variable, `None` when unset.
+    pub var: &'e dyn Fn(&str) -> Option<&'e OsStr>,
+    /// Whether `/tmp/.X11-unix/X<n>` exists.
+    pub x11_socket_exists: &'e dyn Fn(u32) -> bool,
+    /// Whether `<dir>/bus` exists, asked with `XDG_RUNTIME_DIR`'s value.
+    pub runtime_bus_exists: &'e dyn Fn(&OsStr) -> bool,
+}
+
+/// [`Found`] built from `seen`: the one way both the deciding and the
+/// checking process read the environment, so the decision and the check
+/// cannot use two sources. Asks `runtime_bus_exists` only when
+/// `XDG_RUNTIME_DIR` is set.
+pub fn found<'e>(seen: &Seen<'e>) -> Found<'e> {
+    let var = seen.var;
+    let runtime_dir = var("XDG_RUNTIME_DIR");
+    Found {
+        display: var("DISPLAY"),
+        wayland_display: var("WAYLAND_DISPLAY"),
+        wayland_socket: var("WAYLAND_SOCKET"),
+        session_bus: var("DBUS_SESSION_BUS_ADDRESS"),
+        system_bus: var("DBUS_SYSTEM_BUS_ADDRESS"),
+        starter_bus: var("DBUS_STARTER_ADDRESS"),
+        runtime_dir,
+        x11_socket_exists: seen.x11_socket_exists,
+        runtime_bus_exists: runtime_dir.is_some_and(|dir| (seen.runtime_bus_exists)(dir)),
+    }
+}
+
+/// Whether the environment in `seen` is exactly what [`written`] produces
+/// for it: [`decide`] gives `Go`; the accessibility decision is taken with
+/// `AT_SPI_BUS_ADDRESS` as the answer (unset, empty or not UTF-8: no
+/// answer); and every [`Change`] already holds byte for byte (`Set`:
+/// present and equal; `Remove`: absent). `false` for
+/// [`Start::NoLocalDisplay`].
+///
+/// A process started with the written environment passes, unless the
+/// world changed in between (an X socket gone); then it fails, and the
+/// caller does not go on.
+pub fn is_settled(seen: &Seen<'_>) -> bool {
+    let var = seen.var;
+    let start = decide(&found(seen));
+    let Start::Go { session_bus, .. } = &start else {
+        return false;
+    };
+    let answer = var("AT_SPI_BUS_ADDRESS")
+        .and_then(OsStr::to_str)
+        .filter(|address| !address.is_empty())
+        .map_or(A11yAnswer::NoAnswer, A11yAnswer::Address);
+    let a11y = decide_a11y(answer, session_bus);
+    let Some(changes) = written(&start, &a11y, var("GDK_BACKEND")) else {
+        return false;
+    };
+    changes.iter().all(|change| match change {
+        Change::Set(name, value) => var(name) == Some(value.as_os_str()),
+        Change::Remove(name) => var(name).is_none(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,7 +731,7 @@ mod tests {
         assert_eq!(
             printed,
             "Go { display: Local(..), session_bus: Use(..), system_bus: None(Unset), \
-             starter_bus: None(Unset) } Use(..) Address(..)"
+             starter_bus: None(Unset), wayland: false } Use(..) Address(..)"
         );
     }
 
@@ -878,6 +1125,7 @@ mod tests {
             "",
             ":",
             "unix:",
+            "unix/:",
             "tcp/",
             "localhost:",
             "host/unix:",
@@ -943,9 +1191,11 @@ mod tests {
                 x11_socket_exists: &every_socket,
                 runtime_bus_exists,
             };
-            if let Start::Go { display, session_bus, system_bus, starter_bus } = decide(&found) {
+            if let Start::Go { display, session_bus, system_bus, starter_bus, wayland: _ } = decide(&found) {
                 if let Display::Local { .. } = display {
-                    prop_assert!(given.starts_with(':') || given.starts_with("unix:"));
+                    prop_assert!(
+                        given.starts_with(':') || given.starts_with("unix:") || given.starts_with("unix/:")
+                    );
                 }
                 for bus in [&session_bus, &system_bus, &starter_bus] {
                     if let Bus::Use(address) = bus {
@@ -976,6 +1226,786 @@ mod tests {
                 prop_assert!(dir.starts_with('/'));
                 prop_assert!(dir.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_/.*".contains(&b)));
             }
+        }
+    }
+
+    // ---- The written environment and the settled check. ----
+
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+
+    /// Variables by name, as a process would hold them.
+    #[derive(Clone, Debug, Default)]
+    struct Env(Vec<(&'static str, OsString)>);
+
+    impl Env {
+        fn with(mut self, name: &'static str, value: impl Into<OsString>) -> Env {
+            self.0.retain(|(n, _)| *n != name);
+            self.0.push((name, value.into()));
+            self
+        }
+
+        fn without(mut self, name: &str) -> Env {
+            self.0.retain(|(n, _)| *n != name);
+            self
+        }
+
+        fn get(&self, name: &str) -> Option<&OsStr> {
+            self.0
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, value)| value.as_os_str())
+        }
+
+        fn applied(mut self, changes: &[Change]) -> Env {
+            for change in changes {
+                self = match change {
+                    Change::Set(name, value) => self.with(name, value.clone()),
+                    Change::Remove(name) => self.without(name),
+                };
+            }
+            self
+        }
+    }
+
+    /// Runs `body` with a `Seen` over `env`; `sockets` answers for every X
+    /// socket and `runtime_bus` for `<dir>/bus`.
+    fn with_seen<R>(
+        env: &Env,
+        sockets: bool,
+        runtime_bus: bool,
+        body: impl FnOnce(&Seen<'_>) -> R,
+    ) -> R {
+        let var = |name: &str| env.get(name);
+        let x11 = move |_: u32| sockets;
+        let bus = move |_: &OsStr| runtime_bus;
+        body(&Seen {
+            var: &var,
+            x11_socket_exists: &x11,
+            runtime_bus_exists: &bus,
+        })
+    }
+
+    fn settled(env: &Env, sockets: bool, runtime_bus: bool) -> bool {
+        with_seen(env, sockets, runtime_bus, is_settled)
+    }
+
+    /// `decide`, then `decide_a11y` with `answer`, then `written`.
+    fn carried(
+        found: &Found<'_>,
+        answer: A11yAnswer<'_>,
+        gdk: Option<&OsStr>,
+    ) -> Option<Vec<Change>> {
+        let start = decide(found);
+        let a11y = match &start {
+            Start::Go { session_bus, .. } => decide_a11y(answer, session_bus),
+            Start::NoLocalDisplay => A11y::Off,
+        };
+        written(&start, &a11y, gdk)
+    }
+
+    /// What `changes` does to `name`: `Some(Some(value))` sets it,
+    /// `Some(None)` removes it, `None` leaves it alone.
+    fn change_of(changes: &[Change], name: &str) -> Option<Option<String>> {
+        let found: Vec<_> = changes.iter().filter(|c| c.name() == name).collect();
+        assert!(found.len() <= 1, "{name} named twice: {changes:?}");
+        found.first().map(|change| match change {
+            Change::Set(_, value) => Some(value.to_str().unwrap().to_owned()),
+            Change::Remove(_) => None,
+        })
+    }
+
+    fn set(value: &str) -> Option<Option<String>> {
+        Some(Some(value.to_owned()))
+    }
+
+    const REMOVED: Option<Option<String>> = Some(None);
+
+    fn go(display: Display, session_bus: Bus, wayland: bool) -> Start {
+        Start::Go {
+            display,
+            session_bus,
+            system_bus: Bus::None(BusReason::Unset),
+            starter_bus: Bus::None(BusReason::Unset),
+            wayland,
+        }
+    }
+
+    fn local(number: u32, screen: Option<u32>) -> Display {
+        Display::Local { number, screen }
+    }
+
+    fn written_for(display: Display, session_bus: Bus, a11y: A11y) -> Vec<Change> {
+        written(&go(display, session_bus, true), &a11y, None).unwrap()
+    }
+
+    fn gdk_for(inherited: Option<&OsStr>, display: Display, wayland: bool) -> String {
+        let changes = written(
+            &go(display, a_session_bus(), wayland),
+            &A11y::Off,
+            inherited,
+        )
+        .unwrap();
+        change_of(&changes, "GDK_BACKEND").unwrap().unwrap()
+    }
+
+    #[test]
+    fn unix_slash_colon_n_is_read_as_local() {
+        for (given, expected) in [
+            ("unix/:0", local(0, None)),
+            ("unix/:7.1", local(7, Some(1))),
+        ] {
+            let found = Found {
+                display: os(given),
+                ..nothing()
+            };
+            assert_eq!(display_of(&found), expected, "{given}");
+        }
+        for given in ["unix/", "unix/host:0", "unix//:0", "unix/tcp/:0", "UNIX/:0"] {
+            let found = Found {
+                display: os(given),
+                ..on_wayland()
+            };
+            assert_eq!(
+                display_of(&found),
+                Display::Withheld(DisplayReason::NotLocal),
+                "{given}"
+            );
+        }
+        for given in ["unix/:", "unix/::0"] {
+            let found = Found {
+                display: os(given),
+                ..on_wayland()
+            };
+            assert_eq!(
+                display_of(&found),
+                Display::Withheld(DisplayReason::Malformed),
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_display_is_written_as_unix_slash_colon_n() {
+        for (given, expected) in [
+            (":0.0", "unix/:0.0"),
+            ("unix:1", "unix/:1"),
+            (":+0", "unix/:0"),
+        ] {
+            let found = Found {
+                display: os(given),
+                ..nothing()
+            };
+            let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+            assert_eq!(change_of(&changes, "DISPLAY"), set(expected), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_withheld_display_is_removed() {
+        let changes = written_for(
+            Display::Withheld(DisplayReason::NotLocal),
+            a_session_bus(),
+            A11y::Off,
+        );
+        assert_eq!(change_of(&changes, "DISPLAY"), REMOVED);
+    }
+
+    #[test]
+    fn no_session_bus_is_written_as_disabled() {
+        for reason in [
+            BusReason::Unset,
+            BusReason::Empty,
+            BusReason::NotLocal,
+            BusReason::RuntimeDirUnusable,
+        ] {
+            let changes = written_for(local(0, None), Bus::None(reason), A11y::Off);
+            assert_eq!(
+                change_of(&changes, "DBUS_SESSION_BUS_ADDRESS"),
+                set("disabled:"),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_bus_is_written_as_given() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(
+            change_of(&changes, "DBUS_SESSION_BUS_ADDRESS"),
+            set("unix:path=/run/user/1000/bus")
+        );
+    }
+
+    #[test]
+    fn an_unset_system_or_starter_bus_is_not_named() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(change_of(&changes, "DBUS_SYSTEM_BUS_ADDRESS"), None);
+        assert_eq!(change_of(&changes, "DBUS_STARTER_ADDRESS"), None);
+    }
+
+    #[test]
+    fn a_refused_system_or_starter_bus_is_written_as_disabled() {
+        for reason in [BusReason::Empty, BusReason::NotLocal] {
+            let start = Start::Go {
+                display: local(0, None),
+                session_bus: a_session_bus(),
+                system_bus: Bus::None(reason),
+                starter_bus: Bus::None(reason),
+                wayland: false,
+            };
+            let changes = written(&start, &A11y::Off, None).unwrap();
+            assert_eq!(
+                change_of(&changes, "DBUS_SYSTEM_BUS_ADDRESS"),
+                set("disabled:")
+            );
+            assert_eq!(
+                change_of(&changes, "DBUS_STARTER_ADDRESS"),
+                set("disabled:")
+            );
+        }
+        let start = Start::Go {
+            display: local(0, None),
+            session_bus: a_session_bus(),
+            system_bus: use_bus("unix:path=/run/dbus/system_bus_socket"),
+            starter_bus: use_bus("unix:path=/s"),
+            wayland: false,
+        };
+        let changes = written(&start, &A11y::Off, None).unwrap();
+        assert_eq!(
+            change_of(&changes, "DBUS_SYSTEM_BUS_ADDRESS"),
+            set("unix:path=/run/dbus/system_bus_socket")
+        );
+        assert_eq!(
+            change_of(&changes, "DBUS_STARTER_ADDRESS"),
+            set("unix:path=/s")
+        );
+    }
+
+    #[test]
+    fn accessibility_off_writes_both_switches() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(change_of(&changes, "AT_SPI_BUS_ADDRESS"), set("disabled:"));
+        assert_eq!(change_of(&changes, "NO_AT_BRIDGE"), set("1"));
+    }
+
+    #[test]
+    fn accessibility_on_writes_the_address_and_does_not_name_no_at_bridge() {
+        let a11y = A11y::Use("unix:path=/run/user/1000/at-spi/bus".to_owned());
+        let changes = written_for(local(0, None), a_session_bus(), a11y);
+        assert_eq!(
+            change_of(&changes, "AT_SPI_BUS_ADDRESS"),
+            set("unix:path=/run/user/1000/at-spi/bus")
+        );
+        assert_eq!(change_of(&changes, "NO_AT_BRIDGE"), None);
+    }
+
+    #[test]
+    fn broadway_display_is_removed() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(change_of(&changes, "BROADWAY_DISPLAY"), REMOVED);
+    }
+
+    #[test]
+    fn ibus_address_is_written_as_disabled() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(change_of(&changes, "IBUS_ADDRESS"), set("disabled:"));
+    }
+
+    #[test]
+    fn the_ibus_address_file_is_removed() {
+        let changes = written_for(local(0, None), a_session_bus(), A11y::Off);
+        assert_eq!(change_of(&changes, "IBUS_ADDRESS_FILE"), REMOVED);
+    }
+
+    #[test]
+    fn gdk_backend_keeps_the_users_choice_among_the_displays_kept() {
+        let withheld = || Display::Withheld(DisplayReason::NotLocal);
+        for (given, display, wayland, expected) in [
+            ("x11", local(0, None), true, "x11"),
+            ("x11,wayland", local(0, None), true, "x11,wayland"),
+            ("wayland,x11,wayland", local(0, None), true, "wayland,x11"),
+            ("broadway,x11", local(0, None), true, "x11"),
+            ("x11", withheld(), true, "wayland"),
+        ] {
+            assert_eq!(gdk_for(os(given), display, wayland), expected, "{given}");
+        }
+    }
+
+    #[test]
+    fn gdk_backend_falls_back_to_the_default() {
+        for given in [None, os(""), os("*"), os("help"), os("broadway")] {
+            assert_eq!(
+                gdk_for(given, local(0, None), true),
+                "wayland,x11",
+                "{given:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = Some(OsStr::from_bytes(b"x11\xff"));
+            assert_eq!(gdk_for(bad, local(0, None), true), "wayland,x11");
+        }
+        let withheld = Display::Withheld(DisplayReason::Unset);
+        assert_eq!(gdk_for(None, withheld, true), "wayland");
+        assert_eq!(gdk_for(None, local(0, None), false), "x11");
+    }
+
+    #[test]
+    fn gdk_backend_keeps_entries_only_by_exact_name() {
+        // `X11` alone falls back to the default, which is `x11` here, so
+        // `X11,wayland` beside both displays is what tells an exact match
+        // from a case-folded one.
+        for (given, wayland, expected) in [
+            ("X11", false, "x11"),
+            ("X11,wayland", true, "wayland"),
+            ("wayland, x11", true, "wayland"),
+            ("x11,,wayland", true, "x11,wayland"),
+            ("wayland,*", true, "wayland"),
+        ] {
+            assert_eq!(
+                gdk_for(os(given), local(0, None), wayland),
+                expected,
+                "{given}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_wayland_display_is_no_wayland_for_gdk() {
+        let found = Found {
+            display: os(":0"),
+            wayland_display: os(""),
+            ..nothing()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, os("wayland,x11")).unwrap();
+        assert_eq!(change_of(&changes, "GDK_BACKEND"), set("x11"));
+    }
+
+    #[test]
+    fn wayland_socket_alone_is_wayland_for_gdk() {
+        let found = Found {
+            wayland_socket: os("3"),
+            ..nothing()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+        assert_eq!(change_of(&changes, "GDK_BACKEND"), set("wayland"));
+        assert_eq!(change_of(&changes, "DISPLAY"), REMOVED);
+    }
+
+    // ADR-0010's cases, each from what the process found to what it writes.
+
+    #[test]
+    fn adr_case_a_local_display_is_passed_on_as_unix_slash() {
+        let found = Found {
+            display: os(":0.0"),
+            ..nothing()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+        assert_eq!(change_of(&changes, "DISPLAY"), set("unix/:0.0"));
+    }
+
+    #[test]
+    fn adr_case_a_display_without_its_socket_beside_wayland_is_removed() {
+        let found = Found {
+            display: os(":0"),
+            x11_socket_exists: &no_socket,
+            ..on_wayland()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+        assert_eq!(change_of(&changes, "DISPLAY"), REMOVED);
+    }
+
+    #[test]
+    fn adr_case_a_remote_display_beside_wayland_is_removed() {
+        let found = Found {
+            display: os("remote.example:10.0"),
+            ..on_wayland()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+        assert_eq!(change_of(&changes, "DISPLAY"), REMOVED);
+    }
+
+    #[test]
+    fn adr_case_no_local_display_and_no_wayland_writes_nothing() {
+        let found = Found {
+            display: os("remote.example:10.0"),
+            ..nothing()
+        };
+        assert_eq!(carried(&found, A11yAnswer::NoAnswer, None), None);
+    }
+
+    #[test]
+    fn adr_case_a_bus_with_a_tcp_entry_is_written_as_disabled() {
+        let found = Found {
+            session_bus: os("unix:path=/x;tcp:host=h"),
+            system_bus: os("tcp:host=h"),
+            ..on_wayland()
+        };
+        let changes = carried(&found, A11yAnswer::Address("unix:path=/a"), None).unwrap();
+        assert_eq!(
+            change_of(&changes, "DBUS_SESSION_BUS_ADDRESS"),
+            set("disabled:")
+        );
+        assert_eq!(
+            change_of(&changes, "DBUS_SYSTEM_BUS_ADDRESS"),
+            set("disabled:")
+        );
+    }
+
+    #[test]
+    fn adr_case_an_unset_session_bus_is_written_as_the_runtime_socket() {
+        let found = Found {
+            runtime_dir: os("/run/user/1000"),
+            runtime_bus_exists: true,
+            ..on_wayland()
+        };
+        let changes = carried(&found, A11yAnswer::NoAnswer, None).unwrap();
+        assert_eq!(
+            change_of(&changes, "DBUS_SESSION_BUS_ADDRESS"),
+            set("unix:path=/run/user/1000/bus")
+        );
+    }
+
+    #[test]
+    fn adr_case_a_unix_accessibility_answer_is_passed_on() {
+        let found = Found {
+            session_bus: os("unix:path=/run/user/1000/bus"),
+            ..on_wayland()
+        };
+        let changes = carried(&found, A11yAnswer::Address("unix:path=/a11y"), None).unwrap();
+        assert_eq!(
+            change_of(&changes, "AT_SPI_BUS_ADDRESS"),
+            set("unix:path=/a11y")
+        );
+        assert_eq!(change_of(&changes, "NO_AT_BRIDGE"), None);
+    }
+
+    #[test]
+    fn adr_case_an_accessibility_answer_not_unix_or_missing_switches_both_off() {
+        let found = Found {
+            session_bus: os("unix:path=/run/user/1000/bus"),
+            ..on_wayland()
+        };
+        for answer in [
+            A11yAnswer::Address("tcp:host=h,port=1"),
+            A11yAnswer::NoAnswer,
+        ] {
+            let changes = carried(&found, answer, None).unwrap();
+            assert_eq!(
+                change_of(&changes, "AT_SPI_BUS_ADDRESS"),
+                set("disabled:"),
+                "{answer:?}"
+            );
+            assert_eq!(change_of(&changes, "NO_AT_BRIDGE"), set("1"), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn adr_case_no_session_bus_switches_accessibility_off_whatever_the_answer() {
+        let found = on_wayland();
+        let changes = carried(&found, A11yAnswer::Address("unix:path=/a11y"), None).unwrap();
+        assert_eq!(change_of(&changes, "AT_SPI_BUS_ADDRESS"), set("disabled:"));
+        assert_eq!(change_of(&changes, "NO_AT_BRIDGE"), set("1"));
+    }
+
+    #[test]
+    fn nothing_is_written_for_no_local_display() {
+        assert_eq!(written(&Start::NoLocalDisplay, &A11y::Off, None), None);
+        // A `Go` built by hand with no display at all is refused too, so
+        // `GDK_BACKEND` is never written empty.
+        let start = go(
+            Display::Withheld(DisplayReason::Unset),
+            a_session_bus(),
+            false,
+        );
+        assert_eq!(written(&start, &A11y::Off, None), None);
+    }
+
+    #[test]
+    fn change_debug_prints_the_kind_and_name_only() {
+        let printed = format!(
+            "{:?} {:?}",
+            Change::Set("DISPLAY", OsString::from("unix/:0")),
+            Change::Remove("BROADWAY_DISPLAY")
+        );
+        assert_eq!(printed, "Set(DISPLAY) Remove(BROADWAY_DISPLAY)");
+    }
+
+    #[test]
+    fn every_variable_read_or_written_is_listed() {
+        let env = settled_env(true, true, true).with("XDG_RUNTIME_DIR", "/run/user/1000");
+        let asked = RefCell::new(Vec::new());
+        let var = |name: &str| {
+            asked.borrow_mut().push(name.to_owned());
+            env.get(name)
+        };
+        let seen = Seen {
+            var: &var,
+            x11_socket_exists: &every_socket,
+            runtime_bus_exists: &|_| true,
+        };
+        assert!(is_settled(&seen));
+        let changes = carried(&found(&seen), A11yAnswer::NoAnswer, None).unwrap();
+        let named = changes.iter().map(|change| change.name().to_owned());
+        for name in asked.borrow().iter().cloned().chain(named) {
+            assert!(
+                VARIABLES.contains(&name.as_str()),
+                "{name} is not in VARIABLES"
+            );
+        }
+    }
+
+    // `is_settled`.
+
+    /// An environment as `written` leaves it: a local display (or none,
+    /// beside Wayland), a session bus or `disabled:`, accessibility on or
+    /// off.
+    fn settled_env(local_display: bool, session: bool, a11y: bool) -> Env {
+        let mut env = Env::default().with("IBUS_ADDRESS", "disabled:").with(
+            "DBUS_SESSION_BUS_ADDRESS",
+            if session {
+                "unix:path=/run/user/1000/bus"
+            } else {
+                "disabled:"
+            },
+        );
+        env = if local_display {
+            env.with("DISPLAY", "unix/:0").with("GDK_BACKEND", "x11")
+        } else {
+            env.with("WAYLAND_DISPLAY", "wayland-0")
+                .with("GDK_BACKEND", "wayland")
+        };
+        if a11y {
+            env.with("AT_SPI_BUS_ADDRESS", "unix:path=/run/user/1000/at-spi/bus")
+        } else {
+            env.with("AT_SPI_BUS_ADDRESS", "disabled:")
+                .with("NO_AT_BRIDGE", "1")
+        }
+    }
+
+    #[test]
+    fn a_settled_environment_is_accepted() {
+        for local_display in [true, false] {
+            for (session, a11y) in [(true, true), (true, false), (false, false)] {
+                let env = settled_env(local_display, session, a11y);
+                assert!(settled(&env, true, false), "{env:?}");
+            }
+        }
+        let inherited_switch = settled_env(true, true, true).with("NO_AT_BRIDGE", "1");
+        assert!(settled(&inherited_switch, true, false));
+        let both = settled_env(true, true, true)
+            .with("WAYLAND_DISPLAY", "wayland-0")
+            .with("GDK_BACKEND", "x11,wayland");
+        assert!(settled(&both, true, false));
+    }
+
+    #[test]
+    fn an_unset_session_bus_is_not_settled() {
+        let env = settled_env(true, true, false).without("DBUS_SESSION_BUS_ADDRESS");
+        assert!(!settled(&env, true, false));
+        let with_runtime = env.with("XDG_RUNTIME_DIR", "/run/user/1000");
+        assert!(!settled(&with_runtime, true, true));
+    }
+
+    #[test]
+    fn a_display_not_in_the_written_form_is_not_settled() {
+        for display in [":0", "unix:0", "unix/:+0", "unix/:00"] {
+            let env = settled_env(true, true, true).with("DISPLAY", display);
+            assert!(!settled(&env, true, false), "{display}");
+        }
+    }
+
+    #[test]
+    fn an_accessibility_address_without_a_session_bus_is_not_settled() {
+        let env = settled_env(true, false, false)
+            .with("AT_SPI_BUS_ADDRESS", "unix:path=/x")
+            .without("NO_AT_BRIDGE");
+        assert!(!settled(&env, true, false));
+    }
+
+    #[test]
+    fn a_missing_or_empty_accessibility_address_is_not_settled() {
+        let env = settled_env(true, true, true);
+        assert!(!settled(
+            &env.clone().without("AT_SPI_BUS_ADDRESS"),
+            true,
+            false
+        ));
+        assert!(!settled(
+            &env.clone().with("AT_SPI_BUS_ADDRESS", ""),
+            true,
+            false
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = OsStr::from_bytes(b"unix:path=/\xff");
+            assert!(!settled(&env.with("AT_SPI_BUS_ADDRESS", bad), true, false));
+        }
+    }
+
+    #[test]
+    fn accessibility_off_without_its_switch_is_not_settled() {
+        let env = settled_env(true, true, false);
+        assert!(!settled(&env.clone().without("NO_AT_BRIDGE"), true, false));
+        assert!(!settled(&env.with("NO_AT_BRIDGE", "0"), true, false));
+    }
+
+    #[test]
+    fn a_gdk_backend_not_as_written_is_not_settled() {
+        let env = settled_env(true, true, true);
+        assert!(!settled(&env.clone().without("GDK_BACKEND"), true, false));
+        for value in ["broadway", "x11,x11", "wayland"] {
+            assert!(
+                !settled(&env.clone().with("GDK_BACKEND", value), true, false),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broadway_display_is_not_settled() {
+        let env = settled_env(true, true, true).with("BROADWAY_DISPLAY", ":5");
+        assert!(!settled(&env, true, false));
+    }
+
+    #[test]
+    fn an_ibus_address_not_disabled_is_not_settled() {
+        let env = settled_env(true, true, true);
+        assert!(!settled(&env.clone().without("IBUS_ADDRESS"), true, false));
+        assert!(!settled(
+            &env.with("IBUS_ADDRESS", "unix:path=/x"),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn an_ibus_address_file_is_not_settled() {
+        let env = settled_env(true, true, true).with("IBUS_ADDRESS_FILE", "/x");
+        assert!(!settled(&env, true, false));
+    }
+
+    #[test]
+    fn a_tcp_system_bus_is_not_settled() {
+        let env = settled_env(true, true, true).with("DBUS_SYSTEM_BUS_ADDRESS", "tcp:host=h");
+        assert!(!settled(&env, true, false));
+    }
+
+    #[test]
+    fn a_display_whose_socket_is_gone_is_not_settled() {
+        let alone = settled_env(true, true, true);
+        assert!(!settled(&alone, false, false));
+        let beside_wayland = alone.with("WAYLAND_DISPLAY", "wayland-0");
+        assert!(!settled(&beside_wayland, false, false));
+    }
+
+    fn maybe(values: Vec<&'static str>) -> impl Strategy<Value = Option<&'static str>> {
+        prop::option::of(prop::sample::select(values))
+    }
+
+    /// Inherited values for every variable `found` and `written` use.
+    fn inherited() -> impl Strategy<Value = Env> {
+        let first = (
+            prop::option::of(display_text()),
+            maybe(vec!["", "wayland-0"]),
+            maybe(vec!["", "3"]),
+            prop::option::of(bus_text()),
+            prop::option::of(bus_text()),
+            prop::option::of(bus_text()),
+            maybe(vec!["/run/user/1000", "run", "/run/a b"]),
+        );
+        let second = (
+            prop::option::of(bus_text()),
+            maybe(vec!["1", "0", ""]),
+            maybe(vec![
+                "",
+                "x11",
+                "wayland",
+                "x11,wayland",
+                "broadway",
+                "X11,wayland,x11",
+                "*",
+            ]),
+            maybe(vec![":5", "", ":tcp"]),
+            prop::option::of(bus_text()),
+            maybe(vec!["/x", ""]),
+        );
+        (first, second).prop_map(
+            |((d, wd, ws, session, system, starter, run), (at, nab, gdk, bw, ib, ibf))| {
+                let pairs: [(&'static str, Option<String>); 13] = [
+                    ("DISPLAY", d),
+                    ("WAYLAND_DISPLAY", wd.map(str::to_owned)),
+                    ("WAYLAND_SOCKET", ws.map(str::to_owned)),
+                    ("DBUS_SESSION_BUS_ADDRESS", session),
+                    ("DBUS_SYSTEM_BUS_ADDRESS", system),
+                    ("DBUS_STARTER_ADDRESS", starter),
+                    ("XDG_RUNTIME_DIR", run.map(str::to_owned)),
+                    ("AT_SPI_BUS_ADDRESS", at),
+                    ("NO_AT_BRIDGE", nab.map(str::to_owned)),
+                    ("GDK_BACKEND", gdk.map(str::to_owned)),
+                    ("BROADWAY_DISPLAY", bw.map(str::to_owned)),
+                    ("IBUS_ADDRESS", ib),
+                    ("IBUS_ADDRESS_FILE", ibf.map(str::to_owned)),
+                ];
+                Env(pairs
+                    .into_iter()
+                    .filter_map(|(name, value)| value.map(|value| (name, OsString::from(value))))
+                    .collect())
+            },
+        )
+    }
+
+    /// What the first image writes for `env`, given the accessibility
+    /// bus's `answer`.
+    fn first_written(
+        env: &Env,
+        sockets: bool,
+        runtime_bus: bool,
+        answer: Option<&str>,
+    ) -> Option<Vec<Change>> {
+        with_seen(env, sockets, runtime_bus, |seen| {
+            let answer = answer.map_or(A11yAnswer::NoAnswer, A11yAnswer::Address);
+            carried(&found(seen), answer, (seen.var)("GDK_BACKEND"))
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn an_empty_value_is_never_written(
+            env in inherited(),
+            sockets in any::<bool>(),
+            runtime_bus in any::<bool>(),
+            answer in prop::option::of(bus_text()),
+        ) {
+            for change in first_written(&env, sockets, runtime_bus, answer.as_deref()).unwrap_or_default() {
+                if let Change::Set(name, value) = change {
+                    prop_assert!(!value.is_empty(), "{name} written empty");
+                }
+            }
+        }
+
+        #[test]
+        fn the_written_environment_is_settled(
+            env in inherited(),
+            sockets in any::<bool>(),
+            runtime_bus in any::<bool>(),
+            answer in prop::option::of(bus_text()),
+        ) {
+            let Some(changes) = first_written(&env, sockets, runtime_bus, answer.as_deref()) else {
+                return Ok(());
+            };
+            let after = env.applied(&changes);
+            prop_assert!(settled(&after, sockets, runtime_bus), "{after:?}");
+            let again = with_seen(&after, sockets, runtime_bus, |seen| {
+                let answer = (seen.var)("AT_SPI_BUS_ADDRESS")
+                    .and_then(OsStr::to_str)
+                    .map_or(A11yAnswer::NoAnswer, A11yAnswer::Address);
+                carried(&found(seen), answer, (seen.var)("GDK_BACKEND"))
+            });
+            prop_assert_eq!(again, Some(changes));
         }
     }
 }

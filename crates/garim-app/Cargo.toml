@@ -35,6 +35,11 @@ dirs.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true
 
+# The accessibility bus's address, asked at start-up (ADR-0010,
+# `platform::linux`).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }
 

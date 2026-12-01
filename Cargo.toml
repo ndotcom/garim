@@ -68,6 +68,10 @@ fluent-langneg = "0.13.1"
 # `toml::Table`, so no `serde` derive is needed.
 toml = "1.2.3"
 dirs = "7.0.0"
+# The accessibility bus's address, asked over the validated session bus at
+# start-up on Linux (ADR-0007, A4 amendment; ADR-0010). Only `async-io`,
+# the feature the lock already builds through `accesskit_unix`.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 serde_json = "1.0.154"
 proptest = "1"
 insta = "1"

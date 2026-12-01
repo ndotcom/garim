@@ -38,10 +38,15 @@ fn main() -> ExitCode {
     let hardened = garim_app::harden::harden();
     garim_app::start::logging();
     garim_app::start::report(&hardened);
+    // ADR-0010: on Linux the first process image ends inside this call and
+    // the program starts again from the top with a corrected environment,
+    // so nothing that must happen once per start may come before it.
+    let environment = garim_app::platform::settle_start_environment();
     garim_app::start::run(
         std::env::args_os().skip(1),
         cfg!(debug_assertions),
         &hardened,
+        &environment,
     )
 }
 
@@ -82,5 +87,35 @@ mod tests {
         let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
         let expected = "start::run(std::env::args_os().skip(1),cfg!(debug_assertions),&hardened";
         assert!(main_only.contains(expected), "main is: {main_only}");
+    }
+
+    /// ADR-0010: the environment is settled after `harden` (which must run
+    /// before any thread, and the settling starts one) and its report, and
+    /// before the mode runs, since the first process image ends there.
+    #[test]
+    fn main_settles_the_environment_after_hardening_and_before_run() {
+        let body = mains_body();
+        let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
+        let positions: Vec<Option<usize>> = [
+            "harden::harden()",
+            "start::report(",
+            "platform::settle_start_environment()",
+            "start::run(",
+        ]
+        .iter()
+        .map(|call| main_only.find(call))
+        .collect();
+        assert!(
+            positions.iter().all(Option::is_some),
+            "main is: {main_only}"
+        );
+        assert!(positions.is_sorted(), "main is: {main_only}");
+        // `&environment` is `start::run`'s last argument (rustfmt may add a
+        // trailing comma).
+        let call = main_only.replace(",)", ")");
+        assert!(
+            call.contains(",&hardened,&environment)"),
+            "main is: {main_only}"
+        );
     }
 }
