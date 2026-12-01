@@ -151,7 +151,34 @@ below as Garim's own) has a precedent.
   claims again when it lost it. The host counts the records whose
   heartbeat changed within the last second on the host's own clock
   (LGMP's client timeout) and frees the others by compare-and-swap on
-  the token it saw; that is ADR-0012's reader count. The filter sets `Wake` after claiming;
+  the token it saw; that is ADR-0012's reader count.
+  A record is counted from the scan that first sees its token. A scan that
+  comes more than two seconds after the one before it (the host slept or
+  stood still, and the readers very likely with it) frees nothing and
+  gives every record a further second. It applies to one scan: the scan
+  after it frees again, whatever its lateness, so a dead reader cannot
+  stay counted.
+
+  Two projects read time out a peer, and neither has a rule for an
+  observer that itself stood still. LGMP marks a subscriber that missed
+  the queue's message timeout and collects it only after a further period
+  (`lgmp/src/host.c` L355-405 at e38c140c), judged on the host's clock;
+  that further period is the nearest in spirit. softcam's monitor declares
+  the peer dead on its first read after its own stall
+  (`src/softcamcore/Watchdog.cpp` L46-83 at fa38d892), and heals because
+  its "alive" is a flag, where Garim's free is not. The other projects
+  read for this ADR keep no record of readers (OBS's queue, Unity Capture,
+  obs-virtual-cam, Spout), or know them by a connection (akvirtualcamera)
+  or an abandoned mutex (Looking Glass's IDD helper), with no timing. The
+  two-second threshold is therefore Garim's own, from the arithmetic: the
+  host scans when its one-second wait ends, so scans are 1000 ms apart
+  plus lateness; a threshold at 1000 ms would call every scan late and
+  free nobody; 2000 ms allows a full second of lateness on a loaded
+  machine. A suspend shorter than two seconds is not treated as one: the
+  readers are then freed once and claim again within a tick, as without
+  the rule.
+  (This rule added 2026-12-02, approved by the maintainer.)
+  The filter sets `Wake` after claiming;
   the host waits on `Wake` with a one-second timeout. A filter that finds
   no `Readers` starts the host and opens it on a later tick. With all 32
   records alive a further reader is not counted and still reads frames.

@@ -55,6 +55,15 @@ Behaviour by situation:
 | Nobody in the picture | Pass the scene through (with the background effect) |
 | Start-up, device or resolution change, pipeline error | Neutral frame until the first processed frame; an error never falls through to the raw frame |
 
+After an error of the tracker (it has dropped every track: more faces
+than its limit, or more held and new tracks together than the limit),
+neutral frames continue for one grace period, as after a frame refused
+for too many tracks: with its tracks gone, a face seen just before can no
+longer be held and covered. A tracker error with a capture time earlier
+than the last one, or on a new capture generation, is first handled as
+such a frame is. Other pipeline errors keep the rule of the table
+(maintainer, 2026-12-02; issue #112).
+
 "Strong blur" blurs the whole frame strongly, so no part of the picture is
 recognisable in detail while the call still looks alive.
 

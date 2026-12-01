@@ -117,6 +117,42 @@ allow, and the trait keeps the cost of being wrong to one crate.
   "never camera video outside S3"), the phase 0 exit ("all spikes"), A6
   (its ADR), phase 2 (dumps off) and §6 (this list).
 
+**The diagnostic record beside the trait.** `camera_diagnostics` returns
+`Diagnostics`: what an open camera has seen, for a person checking a
+backend. It is not part of the capture trait. Product code does not
+read it; the `spike_s3` example prints it and tests read it. It holds
+the format and rate in use, the format asked for, the pixel format and
+colour matrix the last buffer carried, and counts: never a pixel, a
+buffer, or any value computed from picture content. Its counts are
+`pool_drops`, `late_drops`, `unknown_code`, `out_of_bounds` (a buffer of
+a known format whose length, planes or lock did not hold the picture),
+`flagged` (buffers the system marked as damaged) and `undecoded` (compressed
+frames the decoder refused). `flagged` and `undecoded` are filled only
+by a backend that reads the system's damage mark or runs Garim's own
+decoder: Linux today. Elsewhere they read 0, which says nothing. On
+Windows `out_of_bounds` is one combined count of every sample it could
+not read. Each backend's `camera_diagnostics` doc says whether it fills
+`flagged` and `undecoded`.
+
+The source's verdict and the decoder's are kept apart, as FFmpeg's data
+model keeps `AV_PKT_FLAG_CORRUPT` apart from `AV_FRAME_FLAG_CORRUPT` and
+`decode_error_flags` (`libavcodec/packet.h` L658, `libavutil/frame.h`
+L687-690, L769, at f45a79f6). The kernel marks the source's side alone
+(`V4L2_BUF_FLAG_ERROR`,
+`Documentation/userspace-api/media/v4l/buffer.rst` L499-505 at
+19cc08c1). FFmpeg's own V4L2 input disagrees: it turns a flagged buffer
+into an empty one (`libavdevice/v4l2.c` L584-589 at f45a79f6). Garim
+does not, because one merged count could not say which side refused the
+frames on the C922 in the Linux guest on 2026-12-02: 33 to 98 of about
+350 frames per run were refused by the decoder; in a separate run of the system's reader (`v4l2-ctl
+--stream-mmap --verbose`), none of 150 Motion-JPEG buffers carried the
+error flag; and it took a second tool to find that out (issue #127).
+
+A field is added to, removed from or given another meaning in
+`Diagnostics` only with a line here, and none may hold picture content.
+Relates to ADR-0013 and ADR-0016.
+(Added 2026-12-02, approved by the maintainer.)
+
 ### Consequences
 
 - Good, because tracks A2 and A6 start on synthetic frames whatever S3

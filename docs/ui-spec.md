@@ -49,6 +49,12 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No app reads Garim Camera; camera off |
 
+While a bare face is being sent (the setting "show as is" with the face
+lost and an application reading, or the last frame sent that way), the
+tray shows the Camera glyph, never a mask: it already means "your face is
+going out". The tooltip and the menu's first line carry the bare-face
+warning first (maintainer, 2026-12-02).
+
 In the main window the state is a badge at the top left of the preview, with
 the app name when known ("얼굴 가리는 중 · Zoom"). The badge is solid so it
 reads on any video: green for face covered, yellow for setup needed and
