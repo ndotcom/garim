@@ -24,6 +24,8 @@ use garim_vcam::SessionState;
 
 use crate::pipeline::Status;
 
+pub mod tray;
+
 /// Every Fluent identifier this module returns, and only those, so the files
 /// that hold the strings can be checked against it. The identifiers ending in
 /// `-with-app`, and `state-strip-normal-camera`, take the argument `$app`;

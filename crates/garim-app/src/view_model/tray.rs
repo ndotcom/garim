@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the tray shows for the pipeline's state (ui-spec sections 3 and 5),
+//! whether its Quit goes ahead, and what closing the window does.
+//!
+//! Invariants:
+//! - Pure, as the rest of [`crate::view_model`]: the caller passes the facts
+//!   in and draws the result.
+//! - The tray reads the same row as the window ([`window_view`]); its one
+//!   state of its own is the resting rule (rule 3 of [`tray_view`]).
+//! - A bare face that is sent, may be held by a reader, or is shown never
+//!   gets a mask glyph, and its sentence is the window's bare-face warning.
+
+use garim_core::CaptureErrorKind;
+
+use super::{Facts, Liveness, Message, Readers, Row, badge_for, window_view};
+
+/// The tray's four glyphs (ui-spec section 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Glyph {
+    /// A meeting app uses the normal camera, or a bare face goes out or is
+    /// shown: the user's face may be seen uncovered.
+    Camera,
+    /// Something needs the user: setup, a stopped loop, another feeder, or
+    /// face covering that could not start.
+    MaskWithDot,
+    /// A face is covered, or the frame stands in for it.
+    SolidMask,
+    /// Resting or getting ready.
+    HollowMask,
+}
+
+/// What the tray shows: the glyph, and the sentence that is both the
+/// tooltip and the menu's first, disabled item. It can carry an
+/// application's name in its sentence, so it is never logged, not with
+/// `{:?}` either.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TrayView {
+    /// The icon.
+    pub glyph: Glyph,
+    /// The state sentence; one of [`super::STATE_IDS`], with `$app` set
+    /// exactly when the identifier takes it.
+    pub sentence: Message,
+}
+
+/// The tray's glyph and sentence for `facts`. `wanted`: whether anything
+/// asks for a loop now: the window is shown (later also: a reader keeps the
+/// loop). Total; the first matching rule wins:
+///
+/// 1. A bare-face row ([`Row::BareFaceSent`], [`Row::BareFaceLastSent`],
+///    [`Row::BareFaceShownHere`]): [`Glyph::Camera`], and the window's
+///    [`super::StateView::bare_output_warning`] as the sentence.
+/// 2. [`Row::NormalCameraInUse`]: [`Glyph::Camera`], with the window's
+///    strip as the sentence (ui-spec section 6: the tooltip carries the
+///    same sentence), or its badge when no app name is known.
+/// 3. Resting by rule: nothing wants a loop, the loop is not live, no
+///    camera-permission error is kept and no app is known to read the Garim
+///    Camera: [`Glyph::HollowMask`] with the resting badge.
+/// 4. Otherwise the row's glyph, with the window's badge as the sentence.
+///
+/// Why rule 3 exists: with no loop, the keeper reports an unknown reader
+/// count and either "not started" or a start error it kept, which the
+/// window's table reads as starting or stopped. That is right for a window
+/// that asks for a picture and wrong for the tray, whose normal state is
+/// that nothing is wanted. An unknown reader count rests here, a deliberate
+/// exception to [`Readers::Unknown`]'s "never treated as no reader": it is
+/// safe because rule 1 counts an unknown count as a possible reader, so a
+/// bare face that may be held is said before rule 3 is reached.
+///
+/// A bare-face row never gets a mask glyph and never reads covered or
+/// resting: with the window hidden, the tray is the status line that
+/// `privacy-invariants.md` asks for while a bare face goes out.
+pub fn tray_view(facts: &Facts, wanted: bool) -> TrayView {
+    let view = window_view(facts);
+    let (glyph, sentence) = match view.row {
+        Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => {
+            // `window_view` always gives these rows their warning; the
+            // badge only keeps the function total.
+            let warning = view.bare_output_warning().unwrap_or(&view.badge);
+            (Glyph::Camera, warning.clone())
+        }
+        Row::NormalCameraInUse => (Glyph::Camera, view.strip().unwrap_or(&view.badge).clone()),
+        _ if resting_by_rule(facts, wanted) => (Glyph::HollowMask, badge_for(Row::Resting, facts)),
+        row => (glyph_for(row), view.badge),
+    };
+    TrayView { glyph, sentence }
+}
+
+/// Rule 3 of [`tray_view`].
+fn resting_by_rule(facts: &Facts, wanted: bool) -> bool {
+    !wanted
+        && facts.liveness != Liveness::Live
+        && facts.capture_error != Some(CaptureErrorKind::Permission)
+        && facts.readers != Readers::Reading
+}
+
+/// The glyph of each row (ui-spec section 3). No wildcard, so a new row
+/// must be given one.
+fn glyph_for(row: Row) -> Glyph {
+    match row {
+        Row::NormalCameraInUse
+        | Row::BareFaceSent
+        | Row::BareFaceLastSent
+        | Row::BareFaceShownHere => Glyph::Camera,
+        Row::CameraPermissionOff
+        | Row::GarimCameraMissing
+        | Row::Stopped
+        | Row::OtherFeeder
+        | Row::InferenceUnavailable => Glyph::MaskWithDot,
+        Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
+        Row::FaceCovered
+        | Row::FaceNotFoundBlurred
+        | Row::FaceNotFoundSolid
+        | Row::FaceNotFoundImage
+        | Row::NoPerson => Glyph::SolidMask,
+    }
+}
+
+/// Whether the tray's Quit goes ahead: refused only while an app is known
+/// to read the Garim Camera ([`Readers::Reading`]; ui-spec section 5).
+///
+/// An unknown count lets Quit go ahead, a deliberate exception to
+/// [`Readers::Unknown`]'s "never treated as no reader": a refusal would make
+/// the tray's Quit dead on systems that give no count, and a quit is safe,
+/// since the driver then shows its "not running" frame (ADR-0012 rule 1).
+/// That reason holds where ADR-0012 rule 1 holds: settled for macOS and
+/// Windows, while Linux's frame is still to be settled in that ADR. On a
+/// system without that frame this rule is revisited with it.
+pub fn quit_allowed(readers: Readers) -> bool {
+    readers != Readers::Reading
+}
+
+/// Whether a tray is known to be there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayPresence {
+    /// A tray icon is shown.
+    Present,
+    /// The system has no tray host.
+    Absent,
+    /// Garim cannot tell.
+    Unknown,
+}
+
+/// What closing the window does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseAction {
+    /// The window is hidden; the tray brings it back.
+    Hide,
+    /// Garim quits.
+    Quit,
+}
+
+/// What closing the window does with `tray`: the window is hidden only when
+/// a tray is known to be there to bring it back, so it is never left
+/// unreachable.
+pub fn close_action(tray: TrayPresence) -> CloseAction {
+    match tray {
+        TrayPresence::Present => CloseAction::Hide,
+        TrayPresence::Absent | TrayPresence::Unknown => CloseAction::Quit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view_model::{AppName, StateView, window_row};
+    use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use garim_vcam::SessionState;
+
+    const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+    const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    const SOLID: PolicyOutput =
+        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    const IMAGE: PolicyOutput =
+        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
+    const READERS: [Readers; 3] = [Readers::NoReader, Readers::Reading, Readers::Unknown];
+    const LIVENESS: [Liveness; 3] = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
+    const BARE_ROWS: [Row; 3] = [
+        Row::BareFaceSent,
+        Row::BareFaceLastSent,
+        Row::BareFaceShownHere,
+    ];
+    const RESTING: &str = "state-badge-resting";
+
+    fn app(name: &str) -> AppName {
+        AppName(name.to_owned())
+    }
+
+    /// A live loop whose covered picture an app reads, and nothing else
+    /// going on.
+    fn facts() -> Facts {
+        Facts {
+            liveness: Liveness::Live,
+            picture: COVERED,
+            composed: COVERED,
+            published: COVERED,
+            readers: Readers::Reading,
+            session: SessionState::Owner,
+            capture_error: None,
+            inference_failed: false,
+            start_failed: false,
+            normal_camera_in_use: false,
+            garim_camera_app: Some(app("Zoom")),
+            normal_camera_app: None,
+        }
+    }
+
+    fn showing(policy: PolicyOutput) -> Facts {
+        Facts {
+            picture: Some(policy),
+            composed: Some(policy),
+            ..facts()
+        }
+    }
+
+    /// No loop, nothing known of readers, nothing composed or sent: the
+    /// keeper's report while nothing wants a loop.
+    fn idle() -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            composed: None,
+            published: None,
+            readers: Readers::Unknown,
+            // No loop runs, so the session is unknown.
+            session: SessionState::Unknown,
+            garim_camera_app: None,
+            ..facts()
+        }
+    }
+
+    const ALL_ROWS: [Row; 17] = [
+        Row::BareFaceSent,
+        Row::BareFaceLastSent,
+        Row::BareFaceShownHere,
+        Row::NormalCameraInUse,
+        Row::CameraPermissionOff,
+        Row::Stopped,
+        Row::Starting,
+        Row::GarimCameraMissing,
+        Row::OtherFeeder,
+        Row::InferenceUnavailable,
+        Row::Resting,
+        Row::FaceCovered,
+        Row::FaceNotFoundBlurred,
+        Row::FaceNotFoundSolid,
+        Row::FaceNotFoundImage,
+        Row::NoPerson,
+        Row::Preparing,
+    ];
+
+    /// No wildcard: a new row breaks the build here until it is listed.
+    fn index(row: Row) -> usize {
+        match row {
+            Row::BareFaceSent => 0,
+            Row::BareFaceLastSent => 1,
+            Row::BareFaceShownHere => 2,
+            Row::NormalCameraInUse => 3,
+            Row::CameraPermissionOff => 4,
+            Row::Stopped => 5,
+            Row::Starting => 6,
+            Row::GarimCameraMissing => 7,
+            Row::OtherFeeder => 8,
+            Row::InferenceUnavailable => 9,
+            Row::Resting => 10,
+            Row::FaceCovered => 11,
+            Row::FaceNotFoundBlurred => 12,
+            Row::FaceNotFoundSolid => 13,
+            Row::FaceNotFoundImage => 14,
+            Row::NoPerson => 15,
+            Row::Preparing => 16,
+        }
+    }
+
+    #[test]
+    fn every_row_is_listed_once() {
+        for (position, row) in ALL_ROWS.iter().enumerate() {
+            assert_eq!(index(*row), position, "{row:?}");
+        }
+    }
+
+    /// Facts that `window_row` maps to `row`, with a live loop where the
+    /// row allows one.
+    fn facts_for(row: Row) -> Facts {
+        match row {
+            Row::BareFaceSent => Facts {
+                published: Some(AS_IS),
+                ..facts()
+            },
+            Row::BareFaceLastSent => Facts {
+                liveness: Liveness::Stopped,
+                published: Some(AS_IS),
+                ..facts()
+            },
+            Row::BareFaceShownHere => showing(AS_IS),
+            Row::NormalCameraInUse => Facts {
+                normal_camera_in_use: true,
+                ..facts()
+            },
+            Row::CameraPermissionOff => Facts {
+                capture_error: Some(CaptureErrorKind::Permission),
+                ..facts()
+            },
+            Row::Stopped => Facts {
+                liveness: Liveness::Stopped,
+                ..facts()
+            },
+            Row::Starting => Facts {
+                liveness: Liveness::NotStarted,
+                ..facts()
+            },
+            Row::GarimCameraMissing => Facts {
+                session: SessionState::DriverAbsent,
+                ..facts()
+            },
+            Row::OtherFeeder => Facts {
+                session: SessionState::NotOwner,
+                ..facts()
+            },
+            Row::InferenceUnavailable => Facts {
+                inference_failed: true,
+                ..facts()
+            },
+            Row::Resting => Facts {
+                readers: Readers::NoReader,
+                ..facts()
+            },
+            Row::FaceCovered => facts(),
+            Row::FaceNotFoundBlurred => showing(BLUR),
+            Row::FaceNotFoundSolid => showing(SOLID),
+            Row::FaceNotFoundImage => showing(IMAGE),
+            Row::NoPerson => showing(PolicyOutput::NoPerson),
+            Row::Preparing => showing(PolicyOutput::Neutral),
+        }
+    }
+
+    /// ui-spec section 3's table, written out again.
+    fn expected_glyph(row: Row) -> Glyph {
+        match row {
+            Row::BareFaceSent
+            | Row::BareFaceLastSent
+            | Row::BareFaceShownHere
+            | Row::NormalCameraInUse => Glyph::Camera,
+            Row::CameraPermissionOff
+            | Row::GarimCameraMissing
+            | Row::Stopped
+            | Row::OtherFeeder
+            | Row::InferenceUnavailable => Glyph::MaskWithDot,
+            Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
+            Row::FaceCovered
+            | Row::FaceNotFoundBlurred
+            | Row::FaceNotFoundSolid
+            | Row::FaceNotFoundImage
+            | Row::NoPerson => Glyph::SolidMask,
+        }
+    }
+
+    fn is_covered_row(row: Row) -> bool {
+        matches!(
+            row,
+            Row::FaceCovered
+                | Row::FaceNotFoundBlurred
+                | Row::FaceNotFoundSolid
+                | Row::FaceNotFoundImage
+                | Row::NoPerson
+        )
+    }
+
+    #[test]
+    fn every_row_has_its_glyph() {
+        for row in ALL_ROWS {
+            let input = facts_for(row);
+            assert_eq!(window_row(&input), row);
+            let shown = tray_view(&input, true);
+            assert_eq!(shown.glyph, expected_glyph(row), "{row:?}");
+        }
+    }
+
+    /// Picks the next option of a mixed-radix index.
+    fn pick<T: Clone>(options: &[T], index: &mut usize) -> T {
+        let chosen = options[*index % options.len()].clone();
+        *index /= options.len();
+        chosen
+    }
+
+    /// Every combination of the facts that move a row, and of `wanted`.
+    fn every_input() -> impl Iterator<Item = (Facts, bool)> {
+        let pictures = [
+            None,
+            COVERED,
+            Some(BLUR),
+            Some(SOLID),
+            Some(IMAGE),
+            Some(AS_IS),
+            Some(PolicyOutput::NoPerson),
+            Some(PolicyOutput::Neutral),
+        ];
+        let composed = [None, Some(AS_IS)];
+        let published = [None, COVERED, Some(AS_IS)];
+        let sessions = [
+            SessionState::Owner,
+            SessionState::NotOwner,
+            SessionState::DriverAbsent,
+            SessionState::Unknown,
+        ];
+        let errors = [
+            None,
+            Some(CaptureErrorKind::Permission),
+            Some(CaptureErrorKind::Busy),
+        ];
+        let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
+        let count = 3 * 8 * 2 * 3 * 3 * 4 * 3 * 2 * 2 * 2 * 2 * 2;
+        (0..count).map(move |mut i| {
+            let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
+            let facts = Facts {
+                liveness: pick(&LIVENESS, &mut i),
+                picture: pick(&pictures, &mut i),
+                composed: pick(&composed, &mut i),
+                published: pick(&published, &mut i),
+                readers: pick(&READERS, &mut i),
+                session: pick(&sessions, &mut i),
+                capture_error: pick(&errors, &mut i),
+                inference_failed: pick(&[false, true], &mut i),
+                start_failed: pick(&[false, true], &mut i),
+                normal_camera_in_use: pick(&[false, true], &mut i),
+                garim_camera_app,
+                normal_camera_app,
+            };
+            (facts, pick(&[false, true], &mut i))
+        })
+    }
+
+    #[test]
+    fn only_covered_rows_get_the_solid_mask() {
+        let mut seen = 0;
+        for (input, wanted) in every_input() {
+            let live = input.liveness == Liveness::Live && !input.start_failed;
+            if !wanted || !live || input.capture_error.is_some() {
+                continue;
+            }
+            let row = window_row(&input);
+            let solid = tray_view(&input, wanted).glyph == Glyph::SolidMask;
+            assert_eq!(solid, is_covered_row(row), "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn hidden_and_idle_reads_resting() {
+        for readers in [Readers::Unknown, Readers::NoReader] {
+            let input = Facts { readers, ..idle() };
+            assert_eq!(window_row(&input), Row::Starting);
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{readers:?}");
+            assert_eq!(shown.sentence, Message::plain(RESTING));
+        }
+    }
+
+    #[test]
+    fn a_failed_start_while_hidden_does_not_turn_the_tray_yellow_once_demand_ended() {
+        for liveness in [Liveness::NotStarted, Liveness::Stopped] {
+            let input = Facts {
+                liveness,
+                start_failed: true,
+                capture_error: Some(CaptureErrorKind::Busy),
+                ..idle()
+            };
+            assert_eq!(window_row(&input), Row::Stopped);
+            assert_eq!(tray_view(&input, true).glyph, Glyph::MaskWithDot);
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{liveness:?}");
+            assert_eq!(shown.sentence, Message::plain(RESTING));
+        }
+    }
+
+    #[test]
+    fn the_resting_rule_holds_for_stopped_and_starting_without_a_known_reader() {
+        for (row, liveness) in [
+            (Row::Stopped, Liveness::Stopped),
+            (Row::Starting, Liveness::NotStarted),
+        ] {
+            for readers in [Readers::NoReader, Readers::Unknown] {
+                let input = Facts {
+                    liveness,
+                    readers,
+                    capture_error: None,
+                    ..facts()
+                };
+                assert_eq!(window_row(&input), row);
+                let shown = tray_view(&input, false);
+                assert_eq!(shown.glyph, Glyph::HollowMask, "{row:?} {readers:?}");
+                assert_eq!(shown.sentence, Message::plain(RESTING));
+            }
+        }
+    }
+
+    #[test]
+    fn the_resting_rule_overrides_every_other_row_when_hidden_and_unwanted() {
+        let mut seen = 0;
+        for (input, wanted) in every_input() {
+            let row = window_row(&input);
+            let applies = !wanted
+                && input.liveness != Liveness::Live
+                && input.capture_error != Some(CaptureErrorKind::Permission)
+                && input.readers != Readers::Reading
+                && !BARE_ROWS.contains(&row)
+                && row != Row::NormalCameraInUse;
+            if !applies {
+                continue;
+            }
+            let shown = tray_view(&input, wanted);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{input:?}");
+            assert_eq!(shown.sentence, Message::plain(RESTING), "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn a_known_reader_while_hidden_never_reads_resting() {
+        for (input, wanted) in every_input() {
+            if input.readers == Readers::Reading {
+                let shown = tray_view(&input, wanted);
+                assert_ne!(shown.sentence.id(), RESTING, "{input:?} {wanted}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_permission_error_kept_from_a_failed_start_shows_setup_needed_while_hidden() {
+        let input = Facts {
+            start_failed: true,
+            capture_error: Some(CaptureErrorKind::Permission),
+            ..idle()
+        };
+        let shown = tray_view(&input, false);
+        assert_eq!(shown.glyph, Glyph::MaskWithDot);
+        assert_eq!(shown.sentence, Message::plain("state-badge-setup-needed"));
+    }
+
+    #[test]
+    fn a_known_reader_with_a_stopped_loop_while_hidden_shows_the_dot_and_stopped() {
+        let stopped = Facts {
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        let failed = Facts {
+            liveness: Liveness::NotStarted,
+            start_failed: true,
+            ..facts()
+        };
+        for input in [stopped, failed] {
+            assert_eq!(input.readers, Readers::Reading);
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
+            assert_eq!(shown.sentence.id(), "state-badge-stopped");
+        }
+    }
+
+    #[test]
+    fn a_live_loop_while_hidden_is_shown_as_it_is() {
+        for input in [facts(), showing(BLUR), showing(PolicyOutput::NoPerson)] {
+            let shown = tray_view(&input, false);
+            assert_eq!(shown, tray_view(&input, true));
+            assert_eq!(shown.glyph, Glyph::SolidMask, "{input:?}");
+            assert_eq!(shown.sentence, window_view(&input).badge);
+        }
+    }
+
+    fn normal_camera(liveness: Liveness, name: Option<AppName>) -> Facts {
+        Facts {
+            liveness,
+            normal_camera_in_use: true,
+            normal_camera_app: name,
+            ..idle()
+        }
+    }
+
+    #[test]
+    fn the_normal_camera_in_use_while_hidden_and_idle_shows_the_camera_glyph() {
+        for liveness in LIVENESS {
+            for name in [None, Some(app("Teams"))] {
+                let input = normal_camera(liveness, name);
+                let shown = tray_view(&input, false);
+                assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_normal_camera_tooltip_is_the_strip_sentence() {
+        let input = normal_camera(Liveness::Live, Some(app("Teams")));
+        let strip = window_view(&input).strip().cloned();
+        assert_eq!(
+            strip,
+            Some(Message::with_app(
+                "state-strip-normal-camera",
+                &app("Teams")
+            ))
+        );
+        assert_eq!(Some(tray_view(&input, true).sentence), strip);
+        // No name known: ui-spec gives no nameless strip, so the badge.
+        let nameless = normal_camera(Liveness::Live, None);
+        assert_eq!(
+            tray_view(&nameless, true).sentence,
+            Message::plain("state-badge-normal-camera")
+        );
+    }
+
+    #[test]
+    fn the_normal_camera_sentence_keeps_the_app_name_while_hidden_and_not_live() {
+        for liveness in [Liveness::NotStarted, Liveness::Stopped] {
+            let input = normal_camera(liveness, Some(app("Teams")));
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.sentence.id(), "state-strip-normal-camera");
+            assert_eq!(shown.sentence.app(), Some(&app("Teams")), "{liveness:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_face_row_puts_its_warning_in_the_sentence() {
+        let expected = [
+            "state-strip-face-lost-as-is",
+            "state-strip-as-is-last-sent",
+            "state-strip-as-is-not-sent",
+        ];
+        for (row, id) in BARE_ROWS.into_iter().zip(expected) {
+            let input = facts_for(row);
+            let shown = tray_view(&input, true);
+            assert_eq!(
+                Some(&shown.sentence),
+                window_view(&input).bare_output_warning()
+            );
+            assert_eq!(shown.sentence.id(), id, "{row:?}");
+        }
+    }
+
+    /// The bare-face rows of every input, with the window's view and the
+    /// tray's.
+    fn bare_face_inputs() -> impl Iterator<Item = (Facts, StateView, TrayView)> {
+        every_input().filter_map(|(input, wanted)| {
+            let view = window_view(&input);
+            BARE_ROWS.contains(&view.row).then(|| {
+                let shown = tray_view(&input, wanted);
+                (input, view, shown)
+            })
+        })
+    }
+
+    #[test]
+    fn a_bare_face_row_never_has_a_mask_glyph() {
+        let mut seen = [false; 3];
+        for (input, view, shown) in bare_face_inputs() {
+            assert_eq!(shown.glyph, Glyph::Camera, "{input:?}");
+            seen[index(view.row)] = true;
+        }
+        assert_eq!(seen, [true; 3]);
+    }
+
+    #[test]
+    fn a_bare_face_row_never_reads_covered_or_resting() {
+        let forbidden = [
+            "state-badge-face-covered",
+            "state-badge-face-covered-with-app",
+            RESTING,
+            "state-badge-looking-for-face",
+            "state-badge-looking-for-face-with-app",
+        ];
+        for (input, view, shown) in bare_face_inputs() {
+            let warning = view.bare_output_warning();
+            assert!(warning.is_some(), "{input:?}");
+            assert_eq!(Some(&shown.sentence), warning, "{input:?}");
+            assert!(!forbidden.contains(&shown.sentence.id()), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn a_show_as_is_frame_keeps_the_bare_face_warning_while_hidden() {
+        let input = Facts {
+            liveness: Liveness::Stopped,
+            published: Some(AS_IS),
+            ..idle()
+        };
+        let shown = tray_view(&input, false);
+        assert_eq!(shown.glyph, Glyph::Camera);
+        assert_eq!(
+            shown.sentence,
+            Message::plain("state-strip-as-is-last-sent")
+        );
+    }
+
+    #[test]
+    fn quit_is_refused_with_a_known_reader() {
+        assert!(!quit_allowed(Readers::Reading));
+    }
+
+    #[test]
+    fn quit_with_unknown_readers_is_allowed() {
+        assert!(quit_allowed(Readers::Unknown));
+    }
+
+    #[test]
+    fn quit_with_no_reader_is_allowed() {
+        assert!(quit_allowed(Readers::NoReader));
+    }
+
+    #[test]
+    fn close_hides_only_with_a_known_tray() {
+        assert_eq!(close_action(TrayPresence::Present), CloseAction::Hide);
+        assert_eq!(close_action(TrayPresence::Absent), CloseAction::Quit);
+        assert_eq!(close_action(TrayPresence::Unknown), CloseAction::Quit);
+    }
+}
