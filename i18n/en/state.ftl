@@ -22,7 +22,7 @@ state-badge-looking-for-face-with-app = Looking for a face · { $app }
 ## Strips
 
 # draft (M6): not yet confirmed by the maintainer
-state-strip-normal-camera = { $app } is showing your face uncovered
+state-strip-normal-camera = Your face shows uncovered in { $app }
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-blurred = No face found, so the picture is blurred
 # draft (M6): not yet confirmed by the maintainer
@@ -36,6 +36,7 @@ state-strip-face-lost-as-is = No face found, so the picture is going out as it i
 
 # draft (M6): not yet confirmed by the maintainer
 state-panel-permission-title = Camera access is off
+# macOS wording; per-system text is decided with the window task (Firefox selects with PLATFORM(), Chromium keeps per-system strings)
 # draft (M6): not yet confirmed by the maintainer
 state-panel-permission-body = Turn on camera access for Garim in System Settings
 

@@ -25,6 +25,7 @@ state-strip-face-lost-as-is = 얼굴을 못 찾아서 화면이 그대로 나가
 ## Camera permission panel
 
 state-panel-permission-title = 카메라 권한이 꺼져 있어요
+# macOS wording; per-system text is decided with the window task (Firefox selects with PLATFORM(), Chromium keeps per-system strings)
 state-panel-permission-body = 시스템 설정에서 가림의 카메라 사용을 켜 주세요
 
 ## Actions

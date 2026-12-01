@@ -13,6 +13,8 @@
 //! - Called by the UI thread, never on the frame path; it allocates.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
@@ -99,6 +101,8 @@ pub struct Strings {
     pseudo: bool,
     chosen: FluentBundle<FluentResource>,
     english: FluentBundle<FluentResource>,
+    /// The ids already logged as missing.
+    missed: RefCell<HashSet<String>>,
 }
 
 impl Strings {
@@ -138,6 +142,7 @@ impl Strings {
             pseudo,
             chosen: bundle_for(tag, chosen, pseudo),
             english: bundle_for("en", english, false),
+            missed: RefCell::default(),
         }
     }
 
@@ -145,7 +150,10 @@ impl Strings {
         let text = format_in(&self.chosen, id, app)
             .or_else(|| format_in(&self.english, id, app))
             .unwrap_or_else(|| {
-                tracing::debug!(id, "message missing; showing its identifier");
+                // Once per id: the window formats every frame it repaints.
+                if self.missed.borrow_mut().insert(id.to_owned()) {
+                    tracing::debug!(id, "message missing; showing its identifier");
+                }
                 id.to_owned()
             });
         // The transform sees one text element at a time, so the brackets
@@ -193,6 +201,12 @@ fn bundle_for(tag: &str, source: &str, pseudo: bool) -> FluentBundle<FluentResou
     bundle
 }
 
+// The look-alike letters follow fluent-pseudo 0.3.3's `TRANSFORM_SMALL_MAP`
+// and `TRANSFORM_CAPS_MAP` (`fluent-pseudo/src/lib.rs`,
+// https://github.com/projectfluent/fluent-rs @
+// 0f87afbbc3fe7d20c61a3fc75cb5d0e123aefdda; Apache-2.0 OR MIT, Copyright
+// 2017 Mozilla), with accented vowels and `ż`/`Ż` in place of `ẑ`/`Ẑ`.
+// Listed in `THIRD_PARTY.md`.
 const ACCENTED_LOWER: [char; 26] = [
     'ȧ', 'ƀ', 'ƈ', 'ḓ', 'ḗ', 'ƒ', 'ɠ', 'ħ', 'ī', 'ĵ', 'ķ', 'ŀ', 'ḿ', 'ƞ', 'ǿ', 'ƥ', 'ɋ', 'ř', 'ş',
     'ŧ', 'ŭ', 'ṽ', 'ẇ', 'ẋ', 'ẏ', 'ż',
@@ -238,10 +252,12 @@ fn pseudo_transform(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::{AppName, PipelineStatus, Readers, STATE_IDS, StateView, state_view};
+    use crate::view_model::{
+        AppName, Picture, PipelineStatus, Readers, STATE_IDS, StateView, state_view,
+    };
     use garim_core::PolicyOutput;
     use proptest::prelude::*;
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const FILES: [(&str, &str); 2] = [("en", EN_STATE), ("ko", KO_STATE)];
 
@@ -252,18 +268,18 @@ mod tests {
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
     /// `id=...`); the files use no terms and no attributes.
     fn ids_in(source: &str) -> BTreeSet<&str> {
-        source
-            .lines()
-            .filter_map(|line| {
-                let (head, _) = line.split_once('=')?;
-                let id = head.trim_end();
-                let well_formed = id.starts_with(|c: char| c.is_ascii_lowercase())
-                    && id
-                        .chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-                well_formed.then_some(id)
-            })
-            .collect()
+        source.lines().filter_map(scanned_id).collect()
+    }
+
+    /// The id a line defines, if it is `^[a-z][a-z0-9-]*\s*=`.
+    fn scanned_id(line: &str) -> Option<&str> {
+        let (head, _) = line.split_once('=')?;
+        let id = head.trim_end();
+        let well_formed = id.starts_with(|c: char| c.is_ascii_lowercase())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        well_formed.then_some(id)
     }
 
     fn listed() -> BTreeSet<&'static str> {
@@ -342,6 +358,20 @@ mod tests {
         }
     }
 
+    /// Every line that starts an entry is one the id scan reads, so an id
+    /// spelt `stateBadge` or `state_badge` cannot hide from the checks.
+    #[test]
+    fn every_entry_line_is_matched_by_the_id_scan() {
+        for (name, source) in FILES {
+            for line in source.lines() {
+                let starts_entry = !line.trim().is_empty() && !line.starts_with(['#', ' ', '\t']);
+                if starts_entry {
+                    assert!(scanned_id(line).is_some(), "{name}: {line}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
         for (name, source) in FILES {
@@ -356,10 +386,31 @@ mod tests {
     }
 
     /// No Korean particle that depends on the name's final consonant
-    /// (이/가, 은/는, 을/를, 과/와, 으로/로) follows `{ $app }` directly.
+    /// (이/가, 은/는, 을/를, 과/와, 으로/로, 이랑/랑, 이나/나, 이야/야,
+    /// 이에요/예요, 아) follows `{ $app }` directly.
     #[test]
     fn no_korean_particle_follows_the_app_name() {
-        let particles = ["이", "가", "은", "는", "을", "를", "과", "와", "으로", "로"];
+        let particles = [
+            "이",
+            "가",
+            "은",
+            "는",
+            "을",
+            "를",
+            "과",
+            "와",
+            "으로",
+            "로",
+            "랑",
+            "이랑",
+            "나",
+            "이나",
+            "야",
+            "이야",
+            "예요",
+            "이에요",
+            "아",
+        ];
         for line in KO_STATE.lines() {
             let mut rest = line;
             while let Some(start) = rest.find('{') {
@@ -467,7 +518,17 @@ mod tests {
 
     #[test]
     fn a_missing_id_shows_the_id() {
-        assert_eq!(Strings::new(Locale::En).label("no-such-id"), "no-such-id");
+        let strings = Strings::new(Locale::En);
+        assert_eq!(strings.label("no-such-id"), "no-such-id");
+        assert_eq!(strings.label("no-such-id"), "no-such-id");
+        assert_eq!(strings.missed.borrow().len(), 1, "logged once per id");
+    }
+
+    #[test]
+    fn korean_strings_fall_back_to_the_english_file() {
+        let korean = Strings::new(Locale::Ko);
+        let fallback = format_in(&korean.english, "state-badge-resting", None);
+        assert_eq!(fallback.as_deref(), Some("Resting"));
     }
 
     #[test]
@@ -495,16 +556,64 @@ mod tests {
 
     // The pseudo-locale (Android's checks, P5).
 
-    /// Every state message as the window would format it, with `Zoom` as
-    /// the application where one is taken.
-    fn every_state_text(strings: &Strings) -> Vec<(&'static str, String)> {
-        STATE_IDS
-            .iter()
-            .map(|id| {
-                let app = takes_app(id).then_some("Zoom");
-                (*id, strings.format(id, app))
-            })
-            .collect()
+    /// Views for every decided row, with and without an app's name (`Zoom`).
+    fn every_view() -> Vec<StateView> {
+        use garim_core::{CaptureErrorKind, FaceLostSetting, WholeFrameFill};
+        let lost = |setting| PolicyOutput::FaceNotFound(setting);
+        let policies = [
+            PolicyOutput::Covered,
+            lost(FaceLostSetting::StrongBlur),
+            lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)),
+            lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
+            lost(FaceLostSetting::ShowAsIs),
+        ];
+        let mut views = Vec::new();
+        for app in [None, Some("Zoom")] {
+            let base = status_with_app(PolicyOutput::Covered, app);
+            let mut extra = vec![
+                PipelineStatus {
+                    readers: Readers::NoReader,
+                    ..base.clone()
+                },
+                PipelineStatus {
+                    capture_error: Some(CaptureErrorKind::Permission),
+                    ..base.clone()
+                },
+                PipelineStatus {
+                    normal_camera_in_use: true,
+                    normal_camera_app: base.garim_camera_app.clone(),
+                    ..base.clone()
+                },
+            ];
+            extra.extend(policies.map(|policy| status_with_app(policy, app)));
+            views.extend(extra.iter().filter_map(state_view));
+        }
+        views
+    }
+
+    /// Every state message as the window formats it, through `text` and
+    /// `label`, keyed by id; panics unless every id of `STATE_IDS` is seen.
+    fn every_state_text(strings: &Strings) -> BTreeMap<&'static str, String> {
+        let mut texts = BTreeMap::new();
+        for view in every_view() {
+            texts.insert(view.badge.id(), strings.text(&view.badge));
+            match view.picture {
+                Picture::Preview { strip } => {
+                    if let Some(strip) = strip {
+                        texts.insert(strip.id(), strings.text(&strip));
+                    }
+                }
+                Picture::Panel { title, body } => {
+                    texts.insert(title, strings.label(title));
+                    texts.insert(body, strings.label(body));
+                }
+            }
+            if let Some(action) = view.action {
+                texts.insert(action.label_id(), strings.label(action.label_id()));
+            }
+        }
+        assert_eq!(texts.keys().copied().collect::<BTreeSet<_>>(), listed());
+        texts
     }
 
     #[test]
@@ -535,6 +644,8 @@ mod tests {
         let pseudo = Strings::new(Locale::Pseudo);
         let text = pseudo.text(&view_with_app(Some("Zoom")).badge);
         assert!(text.contains("Zoom"), "{text}");
+        assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
+        assert_eq!(text.matches(['[', ']']).count(), 2, "{text}");
         assert_eq!(
             text.chars().filter(|c| c.is_ascii_alphabetic()).count(),
             4,
