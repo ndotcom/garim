@@ -224,3 +224,15 @@ for one that is updated.
   nothing is disturbed) is a design still to be made and brought to the
   maintainer; until then the window's "Garim Camera missing" state
   stands until Garim is restarted.
+
+## Note, 2026-12-02: Windows has its watch
+
+The amendment above says that Windows gets its reader watch with its
+host-start task and that `system_reader_watch()` answers none there
+until then. Since pull request #193 (ADR-0021, amendment of 2026-12-02)
+Windows has one: made once per process, it owns the readers table and
+the wake event for the life of the process and is the one source of the
+count there too; it answers "unknown" while another program holds those
+names, before its first scan and when its last scan is over two seconds
+old. Its stated bound is ADR-0021's (about three seconds with no reader
+at worst). Linux still has none.
