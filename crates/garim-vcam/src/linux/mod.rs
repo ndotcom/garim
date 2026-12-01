@@ -1,32 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Linux transport (ADR-0022): the host writes Garim Camera's
-//! v4l2loopback device, one whole YUYV frame per `write`.
+//! v4l2loopback device through its mapped output buffers, one whole YUYV
+//! frame per buffer, queued by index in a cycle.
 //!
 //! Each frame is composed into the private staging buffer, converted from
-//! the proof's bytes into a YUYV buffer of this transport, and written only
-//! after a whole conversion. Before the first frame the take sets the
-//! module's `timeout`, loads the neutral frame as its timeout image and
-//! writes it into every frame buffer, so a killed, hung or stalled host is
-//! replaced by that image within 333 ms by the kernel module itself. The
-//! reader count comes from the module's usage event, read on every send;
-//! there is no thread.
+//! the proof's bytes into a YUYV buffer of this transport, and copied into
+//! the next output buffer and queued only after a whole conversion. Before
+//! the first frame the take sets the module's `timeout`, loads the neutral
+//! frame as its timeout image, writes it into every output buffer and only
+//! then starts the output stream, so no reader can stream a buffer Garim
+//! did not write, and a killed, hung or stalled host is replaced by that
+//! image within 333 ms by the kernel module itself. The reader count comes
+//! from the module's usage event, read on every send; there is no thread.
 //!
-//! Invariants: `unsafe` stays in `device` and `sys`; no frame byte, buffer
-//! address or path is logged, only call names, `errno` values, counts and
-//! the node's number; a send allocates nothing in any state.
+//! Invariants: `unsafe` stays in `device` and `sys`; the only bytes written
+//! into the device's buffers are the placeholder and a published proof's
+//! conversion, and a buffer is never queued without being written first;
+//! every failed fill or queue closes the device (its maps first); no frame
+//! byte, buffer address or path is logged, only call names, `errno`
+//! values, counts and the node's number; a send allocates nothing in any
+//! state.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod device;
+#[cfg(test)]
+mod device_tests;
 mod sys;
 mod take;
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU32;
+
 use garim_core::{FrameSize, OutputFrame, OutputLoan, Published, Recovery, Stage, StageError};
 
 use self::device::{Errno, Node, Nodes, RealNodes};
-use self::take::{Cause, Refused, TakeOutcome, take};
+use self::take::{Cause, Hold, Refused, TakeOutcome, take};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::sealed::Sealed;
 use crate::yuyv::{self, HEIGHT, WIDTH, YUYV_LEN};
@@ -88,36 +98,28 @@ pub fn system_camera(size: FrameSize) -> Result<LoopbackCamera, StageError> {
 /// module serves one reader at a time) and `Unknown` until the module first
 /// reports them after a take.
 ///
-/// Taking the device writes the neutral frame 32 times, once into each of
-/// up to 32 frame buffers (the module's maximum), because the module does
-/// not clear the buffers it allocates. What is left, at every take of the
-/// device by this camera:
+/// Taking the device maps every output buffer the module grants, writes
+/// the neutral frame into each (zeroing the page-rounded bytes after the
+/// picture), and starts the output stream only then: the module allocates
+/// its buffers without clearing them, and while `keep_format` is 0 it lets
+/// no reader stream before a writer has started its stream. What is left
+/// (ADR-0022, "The writer queues mapped buffers"):
 ///
-/// - The device becomes readable when the first of those writes begins,
-///   so for that copy and until as many of them have landed as the device
-///   has buffers, a reader that starts streaming at that instant can be
-///   handed one or more frames (at most the device's buffer count less
-///   one) the module allocated without clearing. During that window a
-///   program that maps the device's buffers itself, with no stream, can
-///   read all of them.
-/// - A take that fails partway through its priming leaves the same
-///   exposure for the buffers it had not reached.
-/// - A device left with `keep_format` set at Garim's own format keeps its
-///   earlier writer's buffers through the take (the module keeps buffers of
-///   an unchanged size), so until the priming has overwritten them a
-///   reader can be handed that writer's last frames.
-/// - On a kernel whose pages are larger than 4 KiB the module rounds each
-///   buffer up to whole pages, and the bytes after the picture (8 KiB per
-///   buffer with 16 KiB pages, 56 KiB with 64 KiB pages) are never written
-///   by a `write`, so a reader that maps the buffers can read what the
-///   allocation held there for as long as the device is held.
+/// - A device another program left with `keep_format` set lets a reader
+///   stream what that program left (its last frames, or uncleared memory
+///   if it left no buffers) until the take has cleared the control.
+/// - A program that itself requests, maps or dequeues the device's buffers
+///   without a stream, in the milliseconds between the take's format
+///   request and its fill, can read memory the module did not clear.
+/// - A reader that lags the whole ring of buffers, or copies one while it
+///   is written, can get a frame torn between two of Garim's pictures, or
+///   a picture and the placeholder; likelier with 1 or 2 buffers.
 ///
-/// The uncleared memory is zeros (dark green in YUYV) on a kernel that
-/// zeroes new allocations; otherwise whatever those pages held before,
-/// which can be another program's data or a camera frame that was never
-/// covered. Only the module clearing its buffers removes it (reported:
-/// v4l2loopback issue 678). A module built with more than 32 buffers is
-/// not covered.
+/// Uncleared memory is zeros (dark green in YUYV) on a kernel that zeroes
+/// new allocations; otherwise whatever those pages held before, which can
+/// be another program's data or a camera frame that was never covered.
+/// Only the module clearing its buffers removes it (reported: v4l2loopback
+/// issue 678).
 pub struct LoopbackCamera {
     inner: Camera<RealNodes>,
 }
@@ -138,15 +140,15 @@ impl LoopbackCamera {
 impl Sealed for LoopbackCamera {}
 
 impl VirtualCamera for LoopbackCamera {
-    /// As the trait says, with `Dropped` never returned (a write replaces
-    /// the module's frame). While stopped: `NotFeeding`, and nothing is
-    /// tried (taking the device is `start`'s). Feeding: the first whole
-    /// frame written sets the session `Owner`; `Retry` when the conversion
-    /// fails (nothing written), when the write fails or is short (the next
-    /// frame writes again), or when the device says another descriptor
-    /// writes (the camera stops, session `NotFeeding`, readers `Unknown`,
-    /// and the next `start` tries again); `WaitForDevice` when the device
-    /// went (session `DriverAbsent`, readers `Known(0)`).
+    /// As the trait says, with `Dropped` never returned (each frame goes to
+    /// the next buffer of the module's ring). While stopped: `NotFeeding`,
+    /// and nothing is tried (taking the device is `start`'s). Feeding: the
+    /// first frame queued sets the session `Owner`; `Retry` when the
+    /// conversion fails (nothing written or queued), or when the copy into
+    /// the buffer or its queue fails (the camera closes the device, session
+    /// `NotFeeding`, readers `Unknown`, and the next `start` takes it
+    /// again); `WaitForDevice` when the device went (session
+    /// `DriverAbsent`, readers `Known(0)`).
     fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
@@ -156,20 +158,22 @@ impl VirtualCamera for LoopbackCamera {
 
     /// Takes the device: finds the one node with the label, sets the
     /// format, the module's controls and timeout image, subscribes to the
-    /// usage event and writes the neutral frame into every frame buffer.
-    /// `Ok` at once while feeding; otherwise it writes the session
-    /// `NotFeeding` and tries, and `Ok` only when it now feeds (the session
-    /// stays `NotFeeding` until the first whole frame is written).
-    /// `WaitForDevice` with session `NotFeeding` when another writer holds
-    /// the device, on every call until it lets go; `WaitForDevice` with
+    /// usage event, maps the output buffers, writes the neutral frame into
+    /// every one and starts the output stream. `Ok` at once while feeding;
+    /// otherwise it writes the session `NotFeeding` and tries, and `Ok` only
+    /// when it now feeds (the session stays `NotFeeding` until the first
+    /// frame is queued). `WaitForDevice` with session `NotFeeding` when
+    /// another writer holds the device, or another program has its frame
+    /// memory mapped, on every call until it lets go; `WaitForDevice` with
     /// session `DriverAbsent` and readers `Known(0)` when no node carries
     /// the label, it is not the module's, the module has no usage event, or
     /// the device went; `Restart` (session `NotFeeding`) when two nodes
     /// carry it, the device was made without `exclusive_caps`, the format
-    /// is not granted, the image cannot be loaded, a priming write fails or
-    /// is short, or a call fails. The call that takes the device writes 32
-    /// placeholder frames (about 59 MB of kernel copies; 3 to 7 ms measured
-    /// on the test guest).
+    /// is not granted, the image cannot be loaded, mapping, filling or
+    /// queueing the buffers or starting the stream fails, or a call fails.
+    /// The call that takes the device copies the placeholder (1.8 MB) once
+    /// into each of the device's buffers; while a queue keeps failing, every
+    /// call is such a take.
     fn start(&mut self) -> Result<(), StageError> {
         self.inner.start()
     }
@@ -188,7 +192,12 @@ impl VirtualCamera for LoopbackCamera {
 /// Where the camera is.
 enum State<D> {
     Stopped,
-    Feeding { node: D },
+    /// `next` is the buffer the next frame goes to, below `buffers`.
+    Feeding {
+        node: D,
+        buffers: NonZeroU32,
+        next: u32,
+    },
 }
 
 /// The transport over any [`Nodes`]: real ones in [`LoopbackCamera`],
@@ -204,22 +213,16 @@ struct Camera<N: Nodes> {
     state: State<N::Node>,
     /// Whether the session `Owner` was written since the take.
     owner_written: bool,
-    /// Whether the last try found the device held, so that state is logged
-    /// when it begins and when it ends, not on every pass.
-    held: bool,
+    /// Why the last try found the device held, so that state is logged
+    /// when it begins, changes and ends, not on every pass.
+    held: Option<Hold>,
     /// The cause of the last refusal logged, so a repeated one is not
     /// logged again; cleared when the device is taken and on `stop`.
     last_refusal: Option<Cause>,
-    /// The last failed write logged, so a repeated one is not logged
-    /// again; cleared by a whole write, a new take and `stop`.
-    write_trouble: Option<WriteTrouble>,
-}
-
-/// How a write failed, compared to log a new kind once.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum WriteTrouble {
-    Short,
-    Failed(i32),
+    /// The `errno` of the last failed fill or queue warned, so a repeated
+    /// one is not warned again; cleared by a frame sent and by `stop`, not
+    /// by a take, which follows every failure.
+    queue_trouble: Option<i32>,
 }
 
 /// `len` zero bytes, or `Fatal` when they cannot be allocated (an abort
@@ -257,9 +260,9 @@ impl<N: Nodes> Camera<N> {
             signals: Signals::new(),
             state: State::Stopped,
             owner_written: false,
-            held: false,
+            held: None,
             last_refusal: None,
-            write_trouble: None,
+            queue_trouble: None,
         })
     }
 
@@ -269,17 +272,23 @@ impl<N: Nodes> Camera<N> {
         }
         self.signals.set_session(SessionState::NotFeeding);
         let outcome = take(&mut self.nodes, &self.placeholder);
-        self.note_held(matches!(outcome, Ok(TakeOutcome::Held)));
+        self.note_held(match outcome {
+            Ok(TakeOutcome::Held(hold)) => Some(hold),
+            _ => None,
+        });
         match outcome {
-            Ok(TakeOutcome::Owner { node }) => {
-                self.state = State::Feeding { node };
+            Ok(TakeOutcome::Owner { node, buffers }) => {
+                self.state = State::Feeding {
+                    node,
+                    buffers,
+                    next: 0,
+                };
                 self.owner_written = false;
                 self.last_refusal = None;
-                self.write_trouble = None;
                 self.signals.set_readers(ReaderCount::Unknown);
                 Ok(())
             }
-            Ok(TakeOutcome::Held) => {
+            Ok(TakeOutcome::Held(_)) => {
                 self.signals.set_readers(ReaderCount::Unknown);
                 Err(WAIT_FOR_DEVICE)
             }
@@ -303,17 +312,35 @@ impl<N: Nodes> Camera<N> {
         let Some(proof) = self.staging.lend_and_check(make)? else {
             return Ok(SendOutcome::NothingToSend);
         };
-        let State::Feeding { node } = &self.state else {
+        let State::Feeding {
+            node,
+            buffers,
+            next,
+        } = &mut self.state
+        else {
             return Ok(SendOutcome::NotFeeding);
         };
         drain_events(node, &self.signals);
         if !yuyv::convert(proof.bytes(), &mut self.yuyv) {
             // The buffer still holds an older frame, which must not go out;
-            // nothing is written, as for any failed hand-off.
+            // nothing is written or queued, as for any failed hand-off.
             return Err(RETRY);
         }
-        let written = node.write(&self.yuyv);
-        self.after_write(written)
+        // Converted into the camera's own buffer and copied, as Webcamoid
+        // does (`VCam::write`, `src/vcam.cpp` L173-193, then `writeFrame`,
+        // `v4l2lb/src/vcamv4l2lb.cpp` L912-928 at 0e242328), not in place as
+        // `v4l2-ctl` and libcamera do: no slice over a mapping exists, and a
+        // reader lagging the whole ring sees a buffer change for the length
+        // of a copy, not of a conversion.
+        let queued = node
+            .fill(*next, &self.yuyv)
+            .and_then(|()| node.queue(*next));
+        if queued.is_ok() {
+            // `next` is below `buffers`, so the sum cannot overflow, and
+            // `buffers` is never 0.
+            *next = (*next + 1) % buffers.get();
+        }
+        self.after_queue(queued)
     }
 
     fn stop(&mut self) {
@@ -321,7 +348,7 @@ impl<N: Nodes> Camera<N> {
         self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
         self.last_refusal = None;
-        self.write_trouble = None;
+        self.queue_trouble = None;
     }
 
     fn signals(&self) -> Signals {
@@ -330,11 +357,17 @@ impl<N: Nodes> Camera<N> {
 
     /// Logs a held device when that state begins and when it ends: the
     /// host tries on every pass, about thirty times a second.
-    fn note_held(&mut self, held: bool) {
-        if held && !self.held {
-            tracing::info!("another writer holds Garim Camera's device; it is tried on every pass");
-        } else if !held && self.held {
-            tracing::info!("Garim Camera's device is no longer held by another writer");
+    fn note_held(&mut self, held: Option<Hold>) {
+        if held != self.held {
+            match held {
+                Some(Hold::Writer) => tracing::info!(
+                    "another writer holds Garim Camera's device; it is tried on every pass"
+                ),
+                Some(Hold::MappedMemory) => tracing::info!(
+                    "another program has Garim Camera's frame memory mapped; it is tried on every pass"
+                ),
+                None => tracing::info!("Garim Camera's device is no longer held"),
+            }
         }
         self.held = held;
     }
@@ -350,48 +383,51 @@ impl<N: Nodes> Camera<N> {
         self.last_refusal = Some(refused.cause);
     }
 
-    fn after_write(&mut self, written: Result<usize, Errno>) -> Result<SendOutcome, StageError> {
-        let trouble = match written {
-            Ok(YUYV_LEN) => {
-                self.write_trouble = None;
+    /// A frame filled and queued sets the session `Owner` once. Any error
+    /// loses the device, so the host's next `start` takes it again: the one
+    /// error a queue can realistically meet, `EINVAL`, means Garim's own
+    /// buffer state is wrong, and a take resets it. pyvirtualcam
+    /// (`virtual_output.h` L225-229 at 54f28813) and OBS (`v4l2-output.c`
+    /// L307-314 at 33.0.3) retry a failed `write` on every frame with no
+    /// back-off; the host's every-pass `start` is the same shape, with a
+    /// take in place of their `write`.
+    fn after_queue(&mut self, queued: Result<(), Errno>) -> Result<SendOutcome, StageError> {
+        match queued {
+            Ok(()) => {
+                self.queue_trouble = None;
                 if !self.owner_written {
                     self.signals.set_session(SessionState::Owner);
                     self.owner_written = true;
                 }
-                return Ok(SendOutcome::Sent);
-            }
-            // Cannot happen: the module shortens only a count above its
-            // buffer, which is the image size rounded up to pages
-            // (`v4l2_loopback_write`). Handled as any failed write.
-            Ok(_) => WriteTrouble::Short,
-            // The descriptor is not the writer (`start_fileio` refuses the
-            // output side): someone else writes now. The camera stops and
-            // the host's next `start` tries again.
-            Err(Errno(libc::EBUSY)) => {
-                tracing::info!("another writer took Garim Camera's device");
-                self.lose_device(SessionState::NotFeeding, ReaderCount::Unknown);
-                return Err(RETRY);
+                Ok(SendOutcome::Sent)
             }
             // The module refuses removal while the device is open, so this
             // is not expected; it is mapped as any device that went.
             Err(Errno(libc::ENODEV | libc::ENXIO)) => {
                 self.lose_device(SessionState::DriverAbsent, ReaderCount::Known(0));
-                return Err(WAIT_FOR_DEVICE);
+                Err(WAIT_FOR_DEVICE)
             }
-            Err(errno) => WriteTrouble::Failed(errno.0),
-        };
-        // Kept feeding, as pyvirtualcam (`virtual_output.h` L225-229 at
-        // 54f28813) and OBS (`v4l2-output.c` L307-314 at 33.0.3) do; the
-        // module's timeout covers the gap. Logged when it first appears and
-        // when it changes, not on every frame.
-        if self.write_trouble != Some(trouble) {
-            tracing::warn!(
-                ?trouble,
-                "writing a frame failed; the next one is written again"
-            );
-            self.write_trouble = Some(trouble);
+            Err(errno) => {
+                self.log_queue_trouble(errno);
+                self.lose_device(SessionState::NotFeeding, ReaderCount::Unknown);
+                Err(RETRY)
+            }
         }
-        Err(RETRY)
+    }
+
+    /// Warned when the `errno` differs from the last one warned: while a
+    /// queue fails on every frame the host takes the device again on every
+    /// pass, about thirty times a second.
+    fn log_queue_trouble(&mut self, errno: Errno) {
+        if self.queue_trouble == Some(errno.0) {
+            tracing::debug!(errno = errno.0, "queueing a frame failed again");
+        } else {
+            tracing::warn!(
+                errno = errno.0,
+                "queueing a frame failed; Garim Camera's device is taken again"
+            );
+            self.queue_trouble = Some(errno.0);
+        }
     }
 
     /// The node is closed (dropped with the state) and the signals follow.
@@ -399,7 +435,6 @@ impl<N: Nodes> Camera<N> {
         self.state = State::Stopped;
         self.signals.set_session(session);
         self.signals.set_readers(readers);
-        self.write_trouble = None;
     }
 }
 

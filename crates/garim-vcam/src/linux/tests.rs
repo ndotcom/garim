@@ -7,6 +7,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,8 +27,8 @@ use super::sys::{
     CID_KEEP_FORMAT, CID_SUSTAIN_FRAMERATE, CID_TIMEOUT, CID_TIMEOUT_IMAGE_IO, USAGE_UBUNTU,
     USAGE_UPSTREAM,
 };
-use super::take::{ASKED, LABEL, PRIMING_WRITES};
-use super::{Camera, FATAL, LoopbackCamera, RETRY, WAIT_FOR_DEVICE, system_camera};
+use super::take::{ASKED, LABEL};
+use super::{Camera, FATAL, LoopbackCamera, RETRY, State, WAIT_FOR_DEVICE, system_camera};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, VirtualCamera, Written};
 use crate::yuyv::{self, HEIGHT, WIDTH, YUYV_LEN};
 
@@ -207,8 +208,13 @@ enum Call {
     Interval(usize, u32, u32),
     Subscribe(usize, u32),
     NextEvent(usize),
-    /// The node, the length and a checksum of the bytes written.
-    Write(usize, usize, u64),
+    MapBuffers(usize),
+    /// The node, the buffer, the length and a checksum of the bytes
+    /// filled.
+    Fill(usize, u32, usize, u64),
+    /// The node and the buffer.
+    Queue(usize, u32),
+    StartStream(usize),
     Close(usize),
 }
 
@@ -218,7 +224,7 @@ struct Shared {
     log: RefCell<Vec<Call>>,
     /// The bytes the last `load_image` got.
     image: RefCell<Vec<u8>>,
-    /// The bytes the last `write` got.
+    /// The bytes the last `fill` that succeeded got.
     written: RefCell<Vec<u8>>,
     /// Nodes opened and not yet dropped.
     open: Cell<usize>,
@@ -237,12 +243,34 @@ impl Shared {
         self.log.borrow_mut().clear();
     }
 
+    /// The calls that write to the device's frame buffers or start its
+    /// stream: fills, queues and stream starts.
     fn writes(&self) -> usize {
-        self.log
-            .borrow()
+        self.count(|call| {
+            matches!(
+                call,
+                Call::Fill(..) | Call::Queue(..) | Call::StartStream(_)
+            )
+        })
+    }
+
+    /// The buffers queued, in order.
+    fn queued(&self) -> Vec<u32> {
+        let log = self.log.borrow();
+        let queued = log.iter().filter_map(|call| match call {
+            Call::Queue(_, index) => Some(*index),
+            _ => None,
+        });
+        queued.collect()
+    }
+
+    /// The log without the usage-event reads, which every send makes.
+    fn frame_calls(&self) -> Vec<Call> {
+        let log = self.log.borrow();
+        let calls = log
             .iter()
-            .filter(|call| matches!(call, Call::Write(..)))
-            .count()
+            .filter(|call| !matches!(call, Call::NextEvent(_)));
+        calls.copied().collect()
     }
 
     fn count(&self, wanted: fn(&Call) -> bool) -> usize {
@@ -301,8 +329,15 @@ struct Answers {
     interval: Option<Errno>,
     subscribe: Vec<(u32, Errno)>,
     events: VecDeque<Result<Option<Event>, Errno>>,
-    writes: VecDeque<Result<usize, Errno>>,
+    /// `map_buffers`'s answer; `None` grants the module's default count.
+    grant: Option<Result<NonZeroU32, Errno>>,
+    fills: VecDeque<Result<(), Errno>>,
+    queues: VecDeque<Result<(), Errno>>,
+    start_stream: Option<Errno>,
 }
+
+/// The module's default buffer count, `v4l2loopback-ctl add` without `-b`.
+const DEFAULT_GRANT: u32 = 2;
 
 impl Answers {
     fn set_format(mut self, answer: Result<PixFormat, Errno>) -> Answers {
@@ -330,12 +365,22 @@ impl Answers {
         self.subscribe.push((event, Errno(errno)));
         self
     }
+
+    /// `map_buffers` grants `count` buffers (from 1).
+    fn grant(mut self, count: u32) -> Answers {
+        self.grant = Some(Ok(NonZeroU32::new(count).unwrap()));
+        self
+    }
 }
 
 struct ScriptedNode {
     id: usize,
     answers: RefCell<Answers>,
     shared: Rc<Shared>,
+    /// The buffers `map_buffers` granted; `fill` and `queue` refuse an
+    /// index at or above it with `EINVAL`, as the real node and the module
+    /// do.
+    granted: Cell<u32>,
 }
 
 impl Drop for ScriptedNode {
@@ -420,14 +465,44 @@ impl Node for ScriptedNode {
             .unwrap_or(Ok(None))
     }
 
-    fn write(&self, frame: &[u8]) -> Result<usize, Errno> {
-        self.shared
-            .record(Call::Write(self.id, frame.len(), checksum(frame)));
-        let answer = self.answers.borrow_mut().writes.pop_front();
-        let mut written = self.shared.written.borrow_mut();
-        written.clear();
-        written.extend_from_slice(frame);
-        answer.unwrap_or(Ok(frame.len()))
+    fn map_buffers(&mut self) -> Result<NonZeroU32, Errno> {
+        self.shared.record(Call::MapBuffers(self.id));
+        let default = NonZeroU32::new(DEFAULT_GRANT).unwrap();
+        let answer = self.answers.borrow().grant.unwrap_or(Ok(default));
+        if let Ok(count) = answer {
+            self.granted.set(count.get());
+        }
+        answer
+    }
+
+    fn fill(&self, index: u32, picture: &[u8]) -> Result<(), Errno> {
+        let call = Call::Fill(self.id, index, picture.len(), checksum(picture));
+        self.shared.record(call);
+        if index >= self.granted.get() {
+            return Err(Errno(libc::EINVAL));
+        }
+        let answer = self.answers.borrow_mut().fills.pop_front();
+        let answer = answer.unwrap_or(Ok(()));
+        if answer.is_ok() {
+            let mut written = self.shared.written.borrow_mut();
+            written.clear();
+            written.extend_from_slice(picture);
+        }
+        answer
+    }
+
+    fn queue(&self, index: u32) -> Result<(), Errno> {
+        self.shared.record(Call::Queue(self.id, index));
+        if index >= self.granted.get() {
+            return Err(Errno(libc::EINVAL));
+        }
+        let answer = self.answers.borrow_mut().queues.pop_front();
+        answer.unwrap_or(Ok(()))
+    }
+
+    fn start_stream(&self) -> Result<(), Errno> {
+        self.shared.record(Call::StartStream(self.id));
+        self.answers.borrow().start_stream.map_or(Ok(()), Err)
     }
 }
 
@@ -473,6 +548,7 @@ impl Nodes for Scripted {
             id,
             answers: RefCell::new(answers),
             shared: Rc::clone(&self.shared),
+            granted: Cell::new(0),
         })
     }
 }
@@ -520,7 +596,7 @@ fn feeding_with(answers: Answers) -> (Camera<Scripted>, Rc<Shared>) {
 /// The answers of the node that feeds, set after the take.
 fn with_answers(camera: &Camera<Scripted>, change: impl FnOnce(&mut Answers)) {
     match &camera.state {
-        super::State::Feeding { node } => change(&mut node.answers.borrow_mut()),
+        State::Feeding { node, .. } => change(&mut node.answers.borrow_mut()),
         _ => panic!("not feeding"),
     }
 }
@@ -548,7 +624,7 @@ impl Cover for Fill {
 
 /// A camera picture and a plan made before a send, so the send is all an
 /// allocation count sees.
-struct Picture {
+pub(super) struct Picture {
     input: FrameBuffer,
     plan: CoverPlan,
     cover: Fill,
@@ -558,7 +634,7 @@ fn zero() -> CaptureTime {
     CaptureTime::from_duration(Duration::ZERO)
 }
 
-fn picture(pixel: [u8; 4]) -> Picture {
+pub(super) fn picture(pixel: [u8; 4]) -> Picture {
     let size = FrameSize::new(WIDTH as u32, HEIGHT as u32).unwrap();
     let input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let stamp = input.frame(fixed_generation(1), 0, zero()).stamp();
@@ -569,8 +645,8 @@ fn picture(pixel: [u8; 4]) -> Picture {
     }
 }
 
-fn send_picture(
-    camera: &mut Camera<Scripted>,
+pub(super) fn send_picture<N: Nodes>(
+    camera: &mut Camera<N>,
     picture: &mut Picture,
 ) -> Result<SendOutcome, StageError> {
     let config = PolicyConfig::default();
@@ -584,7 +660,7 @@ fn send_picture(
 }
 
 /// The YUYV of a whole frame of `pixel`, by the conversion under test.
-fn converted(pixel: [u8; 4]) -> Vec<u8> {
+pub(super) fn converted(pixel: [u8; 4]) -> Vec<u8> {
     let mut yuyv = vec![0; YUYV_LEN];
     assert!(yuyv::convert(&pixel.repeat(WIDTH * HEIGHT), &mut yuyv));
     yuyv
@@ -722,7 +798,7 @@ fn the_take_calls_in_order() {
     assert_eq!(camera.start(), Ok(()));
     let placeholder = checksum(&shared.image.borrow());
     let log = shared.log();
-    let (setup, priming) = log.split_at(log.len() - PRIMING_WRITES);
+    let (setup, priming) = log.split_at(16);
     assert_eq!(
         setup,
         [
@@ -744,73 +820,186 @@ fn the_take_calls_in_order() {
             Call::Subscribe(0, USAGE_UBUNTU),
         ]
     );
-    let primed = Call::Write(0, YUYV_LEN, placeholder);
-    assert!(priming.iter().all(|call| *call == primed), "{priming:?}");
+    assert_eq!(
+        priming,
+        [
+            Call::MapBuffers(0),
+            Call::Fill(0, 0, YUYV_LEN, placeholder),
+            Call::Fill(0, 1, YUYV_LEN, placeholder),
+            Call::Queue(0, 0),
+            Call::StartStream(0),
+            Call::Queue(0, 1),
+        ]
+    );
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
     assert_eq!(shared.open.get(), 1);
 }
 
-#[test]
-fn the_take_primes_before_it_owns() {
-    let (mut camera, shared) = camera(device());
-    let signals = camera.signals();
+/// The priming calls of a take on a device that grants `grant` buffers:
+/// the log from `MapBuffers` on, and the placeholder's checksum.
+fn priming_with(grant: u32) -> (Vec<Call>, u64) {
+    let script = device().open_then(Ok(Answers::default().grant(grant)));
+    let (mut camera, shared) = camera(script);
     assert_eq!(camera.start(), Ok(()));
     let log = shared.log();
-    let at = |wanted: Call| log.iter().position(|call| *call == wanted);
-    let keep = at(Call::Control(0, CID_KEEP_FORMAT, 0));
-    let format = at(Call::SetFormat(0));
-    let proof = at(Call::CaptureFormat(0));
-    assert!(
-        keep.is_some() && format < proof && proof < keep,
-        "keep_format 0 once the format is asked for and the role proven: {log:?}"
-    );
-    let last_subscribe = log
-        .iter()
-        .rposition(|call| matches!(call, Call::Subscribe(..)))
-        .unwrap();
-    let placeholder = checksum(&shared.image.borrow());
+    let map = log.iter().position(|call| *call == Call::MapBuffers(0));
+    (
+        log[map.unwrap()..].to_vec(),
+        checksum(&shared.image.borrow()),
+    )
+}
+
+#[test]
+fn the_take_fills_every_buffer_then_queues_all_but_the_last_starts_and_queues_the_last() {
+    let (priming, placeholder) = priming_with(4);
     assert_ne!(
         placeholder,
         checksum(&vec![0; YUYV_LEN]),
         "the checksum tells them apart"
     );
-    let after: Vec<Call> = log[last_subscribe + 1..].to_vec();
-    assert_eq!(after, vec![Call::Write(0, YUYV_LEN, placeholder); 32]);
-    assert_eq!(PRIMING_WRITES, 32);
-    assert_eq!(signals.session(), SessionState::NotFeeding);
+    let fill = |index| Call::Fill(0, index, YUYV_LEN, placeholder);
+    assert_eq!(
+        priming,
+        [
+            Call::MapBuffers(0),
+            fill(0),
+            fill(1),
+            fill(2),
+            fill(3),
+            Call::Queue(0, 0),
+            Call::Queue(0, 1),
+            Call::Queue(0, 2),
+            Call::StartStream(0),
+            Call::Queue(0, 3),
+        ]
+    );
 }
 
 #[test]
-fn a_failed_priming_write_refuses_the_take() {
+fn a_take_with_one_buffer_fills_starts_and_queues() {
+    let (priming, placeholder) = priming_with(1);
+    assert_eq!(
+        priming,
+        [
+            Call::MapBuffers(0),
+            Call::Fill(0, 0, YUYV_LEN, placeholder),
+            Call::StartStream(0),
+            Call::Queue(0, 0),
+        ]
+    );
+}
+
+#[test]
+fn a_take_with_the_modules_default_of_two_buffers() {
+    let (priming, placeholder) = priming_with(DEFAULT_GRANT);
+    assert_eq!(
+        priming,
+        [
+            Call::MapBuffers(0),
+            Call::Fill(0, 0, YUYV_LEN, placeholder),
+            Call::Fill(0, 1, YUYV_LEN, placeholder),
+            Call::Queue(0, 0),
+            Call::StartStream(0),
+            Call::Queue(0, 1),
+        ]
+    );
+}
+
+/// Another program has the frame memory mapped: `REQBUFS` is refused as
+/// busy, the take is held, and the state is logged once when it begins.
+#[test]
+fn busy_buffers_leave_the_device_held() {
+    let busy = || {
+        Ok(Answers {
+            grant: Some(Err(Errno(libc::EBUSY))),
+            ..Answers::default()
+        })
+    };
+    // Each take opens the writer, then the image's descriptor.
+    let image = || Ok(Answers::default());
+    let script = device()
+        .open_then(busy())
+        .open_then(image())
+        .open_then(busy())
+        .open_then(image());
+    let (mut camera, shared) = camera(script);
+    let ((), logged) = count_logs(|| {
+        for _ in 0..2 {
+            assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+            assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+            assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+            assert_nothing_written_and_closed(&shared);
+        }
+    });
+    assert_eq!(logged.infos, 1, "one line when the held state begins");
+    assert_eq!(logged.warnings, 0);
+    assert_eq!(shared.count(|call| matches!(call, Call::MapBuffers(_))), 2);
+}
+
+/// `map_buffers` refuses a grant of 0 with `EINVAL` (the type it returns
+/// cannot hold 0): the take is refused, nothing filled.
+#[test]
+fn a_grant_of_zero_refuses_the_take() {
+    let answers = Answers {
+        grant: Some(Err(Errno(libc::EINVAL))),
+        ..Answers::default()
+    };
+    let shared = assert_refused(
+        device().open_then(Ok(answers)),
+        RESTART,
+        SessionState::NotFeeding,
+    );
+    assert_eq!(shared.count(|call| matches!(call, Call::MapBuffers(_))), 1);
+}
+
+/// One way a priming call fails, on a device that grants 3 buffers.
+fn priming_failure(at: &str, errno: Errno) -> Answers {
+    let mut answers = Answers::default().grant(3);
+    match at {
+        "map" => answers.grant = Some(Err(errno)),
+        "fill 0" => answers.fills = VecDeque::from([Err(errno)]),
+        "fill 2" => answers.fills = VecDeque::from([Ok(()), Ok(()), Err(errno)]),
+        "queue 0" => answers.queues = VecDeque::from([Err(errno)]),
+        "queue 1" => answers.queues = VecDeque::from([Ok(()), Err(errno)]),
+        "start" => answers.start_stream = Some(errno),
+        "queue 2" => answers.queues = VecDeque::from([Ok(()), Ok(()), Err(errno)]),
+        _ => panic!("{at}"),
+    }
+    answers
+}
+
+#[test]
+fn a_failure_at_each_priming_call_refuses_the_take_and_closes() {
     let cases = [
-        (Ok(YUYV_LEN - 1), RESTART, SessionState::NotFeeding),
-        (
-            Err(Errno(libc::ENODEV)),
-            WAIT_FOR_DEVICE,
-            SessionState::DriverAbsent,
-        ),
-        (
-            Err(Errno(libc::ENXIO)),
-            WAIT_FOR_DEVICE,
-            SessionState::DriverAbsent,
-        ),
-        (Err(Errno(libc::EINVAL)), RESTART, SessionState::NotFeeding),
-        (Err(Errno(libc::EFAULT)), RESTART, SessionState::NotFeeding),
+        (libc::EIO, RESTART, SessionState::NotFeeding),
+        (libc::EINVAL, RESTART, SessionState::NotFeeding),
+        (libc::ENODEV, WAIT_FOR_DEVICE, SessionState::DriverAbsent),
+        (libc::ENXIO, WAIT_FOR_DEVICE, SessionState::DriverAbsent),
     ];
-    for (failure, error, session) in cases {
-        for at in [1, 17] {
-            let mut writes = VecDeque::from(vec![Ok(YUYV_LEN); at - 1]);
-            writes.push_back(failure);
-            let answers = Answers {
-                writes,
-                ..Answers::default()
-            };
+    let steps = [
+        "map", "fill 0", "fill 2", "queue 0", "queue 1", "start", "queue 2",
+    ];
+    for (errno, error, session) in cases {
+        for at in steps {
+            let answers = priming_failure(at, Errno(errno));
             let (mut camera, shared) = camera(device().open_then(Ok(answers)));
-            assert_eq!(camera.start(), Err(error), "{failure:?} at {at}");
-            assert_eq!(camera.signals().session(), session, "{failure:?} at {at}");
+            assert_eq!(camera.start(), Err(error), "{errno} at {at}");
+            assert_eq!(camera.signals().session(), session, "{errno} at {at}");
             assert_eq!(shared.open.get(), 0, "the node is dropped");
-            assert_eq!(shared.writes(), at, "{failure:?} at {at}");
+            let log = shared.log();
+            assert_eq!(log.last(), Some(&Call::Close(0)), "{at}: {log:?}");
+            let failing = &log[log.len() - 2];
+            let expected = match at {
+                "map" => matches!(failing, Call::MapBuffers(0)),
+                "fill 0" => matches!(failing, Call::Fill(0, 0, ..)),
+                "fill 2" => matches!(failing, Call::Fill(0, 2, ..)),
+                "queue 0" => *failing == Call::Queue(0, 0),
+                "queue 1" => *failing == Call::Queue(0, 1),
+                "start" => *failing == Call::StartStream(0),
+                _ => *failing == Call::Queue(0, 2),
+            };
+            assert!(expected, "nothing after the failing call at {at}: {log:?}");
             assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::NotFeeding));
         }
     }
@@ -992,7 +1181,7 @@ fn a_held_device_is_taken_by_a_later_start() {
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     assert_eq!(camera.signals().session(), SessionState::Owner);
-    assert_eq!(shared.writes(), PRIMING_WRITES + 1);
+    assert_eq!(shared.queued(), [0, 1, 0], "primed, then the first frame");
 }
 
 #[test]
@@ -1380,14 +1569,12 @@ fn a_send_while_stopped_tries_nothing() {
 fn a_start_that_succeeds_leaves_not_feeding_until_a_frame_is_sent() {
     let (mut camera, _shared) = started(device());
     with_answers(&camera, |answers| {
-        answers
-            .writes
-            .extend([Ok(YUYV_LEN - 1), Err(Errno(libc::EIO))]);
+        answers.queues.push_back(Err(Errno(libc::EIO)));
     });
-    for _ in 0..2 {
-        assert_eq!(send_neutral(&mut camera), Err(RETRY));
-        assert_eq!(camera.signals().session(), SessionState::NotFeeding);
-    }
+    assert_eq!(send_neutral(&mut camera), Err(RETRY));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     assert_eq!(camera.signals().session(), SessionState::Owner);
 }
@@ -1438,7 +1625,7 @@ fn the_second_frame_written_is_the_second_frames_conversion() {
 }
 
 #[test]
-fn a_failed_conversion_writes_nothing() {
+fn a_frame_that_does_not_convert_writes_and_queues_nothing() {
     let (mut camera, shared) = started(device());
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     // A buffer of the wrong size makes the conversion refuse; it still
@@ -1458,36 +1645,40 @@ fn a_panicking_make_writes_nothing_and_the_next_frame_is_sent() {
     assert!(panicked.is_err());
     assert_eq!(shared.writes(), 0);
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(shared.writes(), 1);
+    assert_eq!(shared.queued(), [0]);
 }
 
-#[test]
-fn a_write_error_is_retry_and_the_next_frame_is_written() {
-    let (mut camera, shared) = started(device());
-    with_answers(&camera, |answers| {
-        answers.writes.push_back(Err(Errno(libc::EIO)))
-    });
-    assert_eq!(send_neutral(&mut camera), Err(RETRY));
-    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(shared.writes(), 2);
-}
+/// The colours of five frames, each telling its conversion apart.
+const FIVE: [[u8; 4]; 5] = [
+    [0, 0, 255, 255],
+    [0, 255, 0, 255],
+    [255, 0, 0, 255],
+    [255, 255, 0, 255],
+    [0, 255, 255, 255],
+];
 
 #[test]
-fn a_short_write_is_retry_and_the_next_frame_is_written() {
-    let (mut camera, shared) = started(device());
-    with_answers(&camera, |answers| {
-        answers.writes.push_back(Ok(YUYV_LEN - 1))
-    });
-    assert_eq!(send_neutral(&mut camera), Err(RETRY));
-    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(shared.writes(), 2);
+fn frames_go_to_the_buffers_in_a_cycle_each_filled_before_it_is_queued() {
+    let (mut camera, shared) = feeding_with(Answers::default().grant(3));
+    let mut expected = Vec::new();
+    for (sent, pixel) in FIVE.into_iter().enumerate() {
+        let mut frame = picture(pixel);
+        assert_eq!(send_picture(&mut camera, &mut frame), Ok(SendOutcome::Sent));
+        let index = u32::try_from(sent % 3).unwrap();
+        let bytes = converted(pixel);
+        expected.push(Call::Fill(0, index, YUYV_LEN, checksum(&bytes)));
+        expected.push(Call::Queue(0, index));
+    }
+    assert_eq!(shared.frame_calls(), expected);
 }
 
+/// A queue error means Garim's own buffer state is wrong; a new take
+/// resets it.
 #[test]
-fn a_write_ebusy_stops_and_the_next_start_takes_again() {
+fn a_queue_error_loses_the_device_and_the_next_start_takes_again() {
     let (mut camera, shared) = started(device());
     with_answers(&camera, |answers| {
-        answers.writes.push_back(Err(Errno(libc::EBUSY)))
+        answers.queues.push_back(Err(Errno(libc::EINVAL)));
     });
     assert_eq!(send_neutral(&mut camera), Err(RETRY));
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
@@ -1498,27 +1689,50 @@ fn a_write_ebusy_stops_and_the_next_start_takes_again() {
     assert!(shared.log().is_empty(), "no take inside a send");
     assert_eq!(camera.start(), Ok(()));
     assert_eq!(shared.log()[..2], [Call::Labelled, Call::Open(10)]);
+    // Node 1 was the first take's image descriptor.
+    assert!(shared.log().contains(&Call::StartStream(2)), "a full take");
+    shared.clear();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(shared.queued(), [0]);
 }
 
 #[test]
-fn a_write_ebusy_then_a_held_device_is_wait_for_device_not_absent() {
-    let (mut camera, _shared) = started(device());
+fn a_fill_error_loses_the_device() {
+    let (mut camera, shared) = started(device());
     with_answers(&camera, |answers| {
-        answers.writes.push_back(Err(Errno(libc::EBUSY)))
+        answers.fills.push_back(Err(Errno(libc::EIO)));
     });
     assert_eq!(send_neutral(&mut camera), Err(RETRY));
-    camera.nodes.opens.push_back(held());
-    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
-    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+    assert_eq!(shared.open.get(), 0, "the descriptor is closed");
+    assert!(shared.queued().is_empty(), "{:?}", shared.log());
 }
 
 #[test]
-fn a_write_to_a_device_that_went_is_driver_absent() {
+fn a_new_take_with_fewer_buffers_starts_again_at_buffer_zero() {
+    let script = device()
+        .open_then(Ok(Answers::default().grant(8)))
+        .open_then(Ok(Answers::default().grant(2)));
+    let (mut camera, shared) = started(script);
+    for _ in 0..5 {
+        assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    }
+    with_answers(&camera, |answers| {
+        answers.queues.push_back(Err(Errno(libc::EIO)));
+    });
+    assert_eq!(send_neutral(&mut camera), Err(RETRY));
+    assert_eq!(camera.start(), Ok(()));
+    shared.clear();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(shared.queued(), [0], "{:?}", shared.log());
+}
+
+#[test]
+fn a_device_that_went_is_driver_absent() {
     for errno in [libc::ENODEV, libc::ENXIO] {
         let (mut camera, shared) = started(device());
         with_answers(&camera, |answers| {
-            answers.writes.push_back(Err(Errno(errno)))
+            answers.queues.push_back(Err(Errno(errno)))
         });
         assert_eq!(send_neutral(&mut camera), Err(WAIT_FOR_DEVICE));
         assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
@@ -1592,19 +1806,19 @@ fn signals_are_written_in_order() {
     send_neutral(&mut camera).unwrap();
     assert_eq!(signals.take_written(), [Readers(Known(1))], "usage event");
     with_answers(&camera, |answers| {
-        answers.writes.push_back(Err(Errno(libc::EBUSY)))
+        answers.queues.push_back(Err(Errno(libc::EINVAL)))
     });
     assert_eq!(send_neutral(&mut camera), Err(RETRY));
-    assert_eq!(signals.take_written(), tried, "write EBUSY");
+    assert_eq!(signals.take_written(), tried, "queue EINVAL");
     assert_eq!(camera.start(), Ok(()));
     send_neutral(&mut camera).unwrap();
     assert_eq!(signals.take_written(), [tried[0], tried[1], Session(Owner)]);
     with_answers(&camera, |answers| {
-        answers.writes.push_back(Err(Errno(libc::ENODEV)))
+        answers.queues.push_back(Err(Errno(libc::ENODEV)))
     });
     assert_eq!(send_neutral(&mut camera), Err(WAIT_FOR_DEVICE));
     let gone = [Session(DriverAbsent), Readers(Known(0))];
-    assert_eq!(signals.take_written(), gone, "write ENODEV");
+    assert_eq!(signals.take_written(), gone, "queue ENODEV");
     camera.stop();
     assert_eq!(signals.take_written(), tried, "stop");
 }
@@ -1759,7 +1973,7 @@ fn a_refusal_after_a_take_is_warned_again() {
         camera.nodes.names = vec![(10, b"Garim Camera\n")];
         assert_eq!(camera.start(), Ok(()));
         with_answers(&camera, |answers| {
-            answers.writes.push_back(Err(Errno(libc::ENODEV)))
+            answers.queues.push_back(Err(Errno(libc::ENODEV)))
         });
         assert_eq!(send_neutral(&mut camera), Err(WAIT_FOR_DEVICE));
         camera.nodes.names.clear();
@@ -1768,19 +1982,39 @@ fn a_refusal_after_a_take_is_warned_again() {
     assert_eq!(warnings, 2);
 }
 
+/// The host takes again on every pass while a queue fails: the same
+/// `errno` is warned once, until a frame is sent; neither the loss nor the
+/// take clears it.
 #[test]
-fn a_repeated_write_failure_is_warned_once_per_kind() {
+fn a_repeated_queue_error_is_warned_once() {
+    /// One frame whose queue fails with `errno`, then the host's next take.
+    fn fail_next(camera: &mut Camera<Scripted>, errno: i32) {
+        with_answers(camera, |answers| {
+            answers.queues.push_back(Err(Errno(errno)));
+        });
+        assert_eq!(send_neutral(camera), Err(RETRY));
+        assert_eq!(camera.start(), Ok(()));
+    }
     let (mut camera, _shared) = started(device());
-    with_answers(&camera, |answers| {
-        let eio = Err(Errno(libc::EIO));
-        answers.writes.extend([eio, eio, Ok(1), Ok(1), eio]);
-    });
     let ((), warnings) = count_warnings(|| {
-        for _ in 0..5 {
-            assert_eq!(send_neutral(&mut camera), Err(RETRY));
+        for _ in 0..3 {
+            fail_next(&mut camera, libc::EIO);
         }
     });
-    assert_eq!(warnings, 3);
+    assert_eq!(warnings, 1, "the same errno, warned once");
+    let ((), warnings) = count_warnings(|| fail_next(&mut camera, libc::EINVAL));
+    assert_eq!(warnings, 1, "another errno");
+    let ((), warnings) = count_warnings(|| {
+        assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+        fail_next(&mut camera, libc::EINVAL);
+    });
+    assert_eq!(warnings, 1, "after a frame was sent");
+    let ((), warnings) = count_warnings(|| {
+        camera.stop();
+        assert_eq!(camera.start(), Ok(()));
+        fail_next(&mut camera, libc::EINVAL);
+    });
+    assert_eq!(warnings, 1, "after a stop");
 }
 
 #[test]

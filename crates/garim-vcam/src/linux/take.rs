@@ -2,11 +2,15 @@
 //! Taking Garim Camera's v4l2loopback device as its writer: finding it by
 //! its label, opening it, proving the descriptor's role, setting the
 //! controls and the timeout image, subscribing to the usage event
-//! (ADR-0022), and priming every frame buffer with the placeholder. Plain
-//! functions over the seam of `device`; no `unsafe`.
+//! (ADR-0022), and priming every output buffer with the placeholder before
+//! the output stream starts. Plain functions over the seam of `device`; no
+//! `unsafe`.
 //!
-//! Invariants: the only frame written here is the placeholder, and only by
-//! a take that ends as the owner; a refused or held take writes no frame.
+//! Invariants: the only picture written here is the placeholder. A held
+//! take queues no frame; a take held at its buffers (another program has
+//! the frame memory mapped) has loaded the placeholder as the timeout
+//! image on a device whose role it proved. A take refused while priming
+//! may have filled and queued buffers with the placeholder, nothing else.
 //! What a try that ends `Held` may have done to a device that is not
 //! ours: nothing, when the first `S_FMT` is refused; when the device is at
 //! another size and a reader holds it, `keep_format` written to 0 and the
@@ -23,6 +27,8 @@
 #![forbid(unsafe_code)]
 
 use garim_core::{Recovery, Stage, StageError};
+
+use std::num::NonZeroU32;
 
 use super::device::{Errno, Node, NodeNumbers, Nodes, PixFormat};
 use super::sys;
@@ -44,33 +50,6 @@ pub(super) const ASKED: PixFormat = PixFormat {
     bytes_per_line: (crate::yuyv::WIDTH * 2) as u32,
     size_image: crate::yuyv::YUYV_LEN as u32,
 };
-/// How many times a take writes the placeholder before it owns the device.
-/// The frame buffers a writer's `S_FMT` allocates are not cleared
-/// (`allocate_buffers`), and positions written before the take map onto
-/// them, so a new reader could be handed one Garim never wrote. Each
-/// `write` goes to the next buffer in turn (`v4l2_loopback_write`,
-/// `buffer_written`), and a device's buffer count is capped at the
-/// module's `MAX_BUFFERS`, 32, when it is made (`v4l2_loopback_add`), so
-/// 32 writes reach every buffer. The device's own count is not read: its
-/// `buffers` attribute reads 0 until the first write. A module built with
-/// a larger `MAX_BUFFERS` is not covered.
-///
-/// What priming leaves, as `LoopbackCamera`'s documentation states: a
-/// reader that starts streaming while the priming writes land can be
-/// handed one or more frames (at most the buffer count less one) the
-/// module never cleared; a take that fails partway through its priming
-/// leaves the same for the buffers it had not reached; and with pages
-/// larger than 4 KiB the bytes after the picture in each page-rounded
-/// buffer are never written, so a reader that maps the buffers can read
-/// them. A device left with `keep_format` set at Garim's own format keeps
-/// its earlier writer's buffers through the take, so until the priming has
-/// overwritten them a reader can be handed that writer's last frames. That
-/// memory is zeros on a kernel that zeroes new allocations,
-/// otherwise whatever those pages held before, which can be another
-/// program's data or a camera frame that was never covered. Only the
-/// module clearing its buffers removes it (reported: v4l2loopback
-/// issue 678).
-pub(super) const PRIMING_WRITES: usize = 32;
 /// Ten frame intervals, the figure the maintainer chose (ADR-0022).
 pub(super) const TIMEOUT_MS: i32 = 333;
 /// 1/30 s (ADR-0022, measurement 1).
@@ -78,10 +57,21 @@ pub(super) const FRAME_INTERVAL: (u32, u32) = (1, 30);
 
 /// What a take ended in when it did not fail.
 pub(super) enum TakeOutcome<D> {
-    /// This descriptor is the writer, set up, subscribed and primed.
-    Owner { node: D },
-    /// Another writer holds the device; nothing of ours is open.
-    Held,
+    /// This descriptor is the writer, set up, subscribed, primed and
+    /// streaming, with `buffers` output buffers mapped.
+    Owner { node: D, buffers: NonZeroU32 },
+    /// The device is not ours to write now; nothing of ours is open.
+    Held(Hold),
+}
+
+/// Why a take was held; compared to log a change once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Hold {
+    /// Another writer holds the device, or its format.
+    Writer,
+    /// Another program has the frame memory mapped: the output buffers
+    /// cannot be requested (`vidioc_reqbufs` answers `EBUSY`).
+    MappedMemory,
 }
 
 /// A take that failed: why, what `start` returns, and the session it
@@ -117,7 +107,8 @@ pub(super) enum Cause {
     Subscribe,
     /// The device went (`ENODEV`, `ENXIO`).
     Gone,
-    /// A priming write failed or was short.
+    /// Mapping, filling or queueing the output buffers, or starting the
+    /// output stream, failed.
     Prime,
     /// Any other call failed.
     Call,
@@ -163,9 +154,9 @@ fn failed(call: &'static str, errno: Errno) -> Refused {
 /// Finds the one node with the label (reading the sysfs directory) and
 /// takes it: opens a writer, arms it, subscribes and primes it. No node:
 /// `WaitForDevice`; two or more: `Restart`, none opened. Writes only the
-/// placeholder, [`PRIMING_WRITES`] times, and only when it takes the
-/// device; a refused or held take writes no frame. Every node it opened and
-/// does not return is closed before it returns.
+/// placeholder, into every output buffer, before it starts the stream; a
+/// held take queues no frame. Every node it opened and does not return is
+/// closed (its maps unmapped first) before it returns.
 pub(super) fn take<N: Nodes>(
     nodes: &mut N,
     placeholder: &[u8],
@@ -182,14 +173,16 @@ pub(super) fn take<N: Nodes>(
             return Err(Cause::TwoNodes.refused());
         }
     };
-    let Some(node) = open_writer(nodes, number)? else {
-        return Ok(TakeOutcome::Held);
+    let Some(mut node) = open_writer(nodes, number)? else {
+        return Ok(TakeOutcome::Held(Hold::Writer));
     };
     arm(nodes, &node, number, placeholder)?;
     listen(&node)?;
-    prime(&node, placeholder)?;
-    tracing::debug!(number, "the device is taken");
-    Ok(TakeOutcome::Owner { node })
+    let Some(buffers) = prime(&mut node, placeholder)? else {
+        return Ok(TakeOutcome::Held(Hold::MappedMemory));
+    };
+    tracing::debug!(number, buffers = buffers.get(), "the device is taken");
+    Ok(TakeOutcome::Owner { node, buffers })
 }
 
 /// Opens `video<number>`, checks it, asks for the format and proves the
@@ -423,24 +416,67 @@ fn listen(node: &impl Node) -> Result<(), Refused> {
     }
 }
 
-/// Writes the placeholder [`PRIMING_WRITES`] times, so every frame buffer
-/// holds it before the camera owns the device. A short or failed write
-/// refuses the take; the node is then dropped by the caller.
-fn prime(node: &impl Node, placeholder: &[u8]) -> Result<(), Refused> {
-    for _ in 0..PRIMING_WRITES {
-        match node.write(placeholder) {
-            Ok(count) if count == placeholder.len() => {}
-            Ok(count) => {
-                tracing::debug!(count, "a short priming write");
-                return Err(Cause::Prime.refused());
-            }
-            Err(errno) => {
-                return Err(match failed("prime", errno).cause {
-                    Cause::Gone => Cause::Gone.refused(),
-                    _ => Cause::Prime.refused(),
-                });
-            }
-        }
+/// Maps the output buffers, writes the placeholder into every one, queues
+/// all but the last, starts the output stream and queues the last; the
+/// count of buffers, or `None` when another program has the frame memory
+/// mapped (`EBUSY`). Any other failure refuses the take (`Prime`, or `Gone`
+/// for a device that went); the caller then drops the node, maps first.
+///
+/// No reader can stream before the start: while `keep_format` is 0 the
+/// module refuses a reader's `STREAMON` with `EIO` until a writer holds the
+/// output stream (`vidioc_streamon`), and this writer takes it only in its
+/// own `STREAMON`, once every buffer holds the placeholder. Every buffer is
+/// filled before any is queued. The last queue comes after the start
+/// because a queue stops the module's timers and they restart only while a
+/// writer holds the stream (`buffer_written`, `check_timers`): queued last,
+/// it starts the timeout timer, so the placeholder follows by itself, and
+/// it wakes a reader already waiting. A take that fails between its first
+/// queue and its last leaves those timers stopped until the next take's
+/// last queue; a reader streaming across it stays on the placeholder just
+/// queued. This follows `v4l2-ctl --stream-out-mmap`, which fills and
+/// queues its buffers before it starts the stream
+/// (`utils/v4l2-ctl/v4l2-ctl-streaming.cpp` at 95ad25f6, v4l-utils).
+///
+/// What is left (ADR-0022, "The writer queues mapped buffers"):
+/// - A device another program left with `keep_format` set lets a reader
+///   stream what that program left (its last frames, or memory the module
+///   allocated without clearing it if it left no buffers) until the take
+///   clears the control, which it does only once it has proven its role.
+/// - A program that itself requests, maps or dequeues the device's buffers
+///   without a stream, between the take's `S_FMT` and this fill, can read
+///   memory the module allocated without clearing it (`vidioc_dqbuf` checks
+///   no stream; v4l2loopback issue 678), which on a machine that captures
+///   can be a raw camera frame.
+/// - A reader that lags the whole ring, or copies while the module or this
+///   writer writes a buffer, can get a frame torn between two of Garim's
+///   pictures or a picture and the placeholder; every row is covered or
+///   placeholder.
+fn prime(node: &mut impl Node, placeholder: &[u8]) -> Result<Option<NonZeroU32>, Refused> {
+    let buffers = match node.map_buffers() {
+        Ok(buffers) => buffers,
+        Err(Errno(libc::EBUSY)) => return Ok(None),
+        Err(errno) => return Err(priming_failed("reqbufs", errno)),
+    };
+    let last = buffers.get() - 1;
+    for index in 0..buffers.get() {
+        node.fill(index, placeholder)
+            .map_err(|errno| priming_failed("fill", errno))?;
     }
-    Ok(())
+    for index in 0..last {
+        node.queue(index)
+            .map_err(|errno| priming_failed("qbuf", errno))?;
+    }
+    node.start_stream()
+        .map_err(|errno| priming_failed("streamon", errno))?;
+    node.queue(last)
+        .map_err(|errno| priming_failed("qbuf", errno))?;
+    Ok(Some(buffers))
+}
+
+/// A priming call failed: `Gone` for a device that went, `Prime` otherwise.
+fn priming_failed(call: &'static str, errno: Errno) -> Refused {
+    match failed(call, errno).cause {
+        Cause::Gone => Cause::Gone.refused(),
+        _ => Cause::Prime.refused(),
+    }
 }

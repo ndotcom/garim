@@ -495,6 +495,24 @@ impl Reader {
         }
     }
 
+    /// Every frame until `deadline`, or until the stream ends or none
+    /// comes for `PATIENCE`; then the reader is ended.
+    fn until(mut self, deadline: Instant) -> Vec<Timed> {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.frames.recv_timeout(left.min(PATIENCE)) {
+                Ok(frame) => self.got.push(frame),
+                Err(_) => break,
+            }
+        }
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
+        self.got
+    }
+
     /// Every frame of the stream, until it ends or none comes for
     /// `PATIENCE`.
     fn finish(mut self) -> Vec<Timed> {
@@ -760,12 +778,14 @@ fn write_and_close(device: &Device, frames: usize) {
 }
 
 /// After a hand-over the module's new frame buffers are not cleared and a
-/// new reader starts at a position written before the take, so without
-/// priming it is handed a buffer nobody wrote since. With 8 buffers and an
-/// earlier writer's 3 frames, a reader that starts once the take is done
-/// gets the newest primed frame and then the timeout image: three neutral
-/// frames. A take that primes fewer than 6 times leaves the reader an
-/// unwritten buffer, one that does not prime leaves no stream at all.
+/// new reader starts at a position written before the take, so a reader
+/// can be handed a buffer nobody wrote since unless every buffer is written
+/// before any reader can stream. With an earlier writer's 3 frames, a
+/// reader that starts once the take is done gets the newest primed frame
+/// and then the timeout image: three neutral frames. A take that starts its
+/// stream before every buffer is filled, or queues one unfilled, leaves the
+/// reader an unwritten buffer; one that does not prime leaves no stream at
+/// all.
 ///
 /// The row decides only if the reader's first frame comes soon after the
 /// priming: once the module's 333 ms timeout has fired it copies the
@@ -777,11 +797,9 @@ fn write_and_close(device: &Device, frames: usize) {
 /// `INCONCLUSIVE_AFTER_US` later (the 333 ms timeout less 33 ms for the
 /// frame's way to the test). A slow guest gets "inconclusive", the honest
 /// result.
-#[test]
-#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
-fn no_unwritten_frame_after_a_hand_over() {
+fn no_unwritten_frame_after_a_hand_over_with(buffers: Option<u32>) {
     const INCONCLUSIVE_AFTER_US: u64 = 300_000;
-    let device = Device::add(true, Some(8));
+    let device = Device::add(true, buffers);
     write_and_close(&device, 3);
     let feeder = Feeder::start("red", &["--hold"]);
     let primed: u64 = feeder
@@ -798,7 +816,130 @@ fn no_unwritten_frame_after_a_hand_over() {
     );
     assert!(
         frames.iter().all(|frame| frame.counts.whole(NEUTRAL)),
-        "{:?}",
+        "buffers {buffers:?}: {:?}",
         frames.iter().map(|frame| frame.counts).collect::<Vec<_>>()
     );
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn no_unwritten_frame_after_a_hand_over() {
+    no_unwritten_frame_after_a_hand_over_with(Some(8));
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn no_unwritten_frame_after_a_hand_over_at_the_modules_default_buffers() {
+    no_unwritten_frame_after_a_hand_over_with(None);
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn no_unwritten_frame_after_a_hand_over_at_one_buffer() {
+    no_unwritten_frame_after_a_hand_over_with(Some(1));
+}
+
+/// Every pair of every frame is red, green or the placeholder: a frame of
+/// two of them is a tear of Garim's own pictures and passes; any other
+/// byte fails, with every frame's counts printed.
+fn assert_only_garims_bytes(frames: &[Timed]) {
+    let counts: Vec<Counts> = frames.iter().map(|frame| frame.counts).collect();
+    assert!(
+        counts.iter().all(|frame| frame.other == 0),
+        "a byte that is not Garim's: {counts:?}"
+    );
+}
+
+/// No gap of more than `PLACEHOLDER_WITHIN` between `from`, the frames
+/// that came after it, and `to`; the largest gap is printed on stderr.
+fn assert_no_gap(frames: &[Timed], from: Instant, to: Instant, row: &str) {
+    let mut moments: Vec<Instant> = vec![from];
+    moments.extend(
+        frames
+            .iter()
+            .map(|frame| frame.arrived)
+            .filter(|at| *at >= from),
+    );
+    moments.push(to);
+    let largest = moments
+        .windows(2)
+        .map(|pair| pair[1].saturating_duration_since(pair[0]))
+        .max()
+        .unwrap_or_default();
+    let _ = writeln!(
+        std::io::stderr(),
+        "largest_gap_ms={} row={row}",
+        largest.as_millis()
+    );
+    assert!(
+        largest <= PLACEHOLDER_WITHIN,
+        "a gap of {largest:?}: {}",
+        timeline(frames, RED)
+    );
+}
+
+/// A reader streams red; a second writer waits; the red writer is killed;
+/// the second takes and sends nothing for 2 s. The reader gets only red,
+/// green and placeholder pairs, with no gap above the suite's bound, and
+/// the placeholder after the take. Run 100 times in the guest when the
+/// writer changes (a frame of unknown make-up was seen once in 57 runs).
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time() {
+    const ROW: &str =
+        "a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time";
+    let device = Device::add(true, None);
+    let mut first = Feeder::start("red", &[]);
+    first.wait_for("sent");
+    let mut reader = Reader::start(&device, 100_000);
+    first.wait_for("session=Owner readers=Known(1)");
+    reader.wait_for_picture(RED);
+    let second = Feeder::start("green", &["--hold"]);
+    second.wait_for("start_error=WaitForDevice");
+    first.kill();
+    let ended = Instant::now();
+    second.wait_for_prefix("started ");
+    let taken = Instant::now();
+    let deadline = taken + Duration::from_secs(2);
+    let frames = reader.until(deadline);
+    assert_only_garims_bytes(&frames);
+    assert_no_gap(&frames, ended, deadline, ROW);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.arrived >= taken && frame.counts.whole(NEUTRAL)),
+        "no placeholder after the take: {}",
+        timeline(&frames, RED)
+    );
+}
+
+/// Another program left `keep_format` set and wrote blue: the take still
+/// succeeds and feeds. What a reader got before the take cleared the
+/// control is printed, not judged (ADR-0022 states that residue).
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn keep_format_left_set_does_not_stop_the_take() {
+    let device = Device::add(true, None);
+    run(bounded("v4l2-ctl").args(["-d", &device.path(), "-c", "keep_format=1"]));
+    write_and_close(&device, 3);
+    let before = bounded("v4l2-ctl")
+        .args([
+            "-d",
+            &device.path(),
+            "--stream-mmap",
+            "--stream-count=3",
+            "--stream-to=-",
+        ])
+        .output()
+        .unwrap();
+    let (frames, _) = before.stdout.as_chunks::<YUYV_LEN>();
+    let counts: Vec<Counts> = frames.iter().map(|frame| Counts::of(frame)).collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "before_the_take status={} frames={counts:?}",
+        before.status
+    );
+    let feeder = Feeder::start("red", &[]);
+    feeder.wait_for("sent");
+    assert_shows(&read_frames(&device, 3, &[]), RED);
 }
