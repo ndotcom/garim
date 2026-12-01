@@ -18,7 +18,11 @@
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
 //! - no frame is touched here; every frame goes through the loop's cover
-//!   policy, so no path of this module reaches the raw frame.
+//!   policy, so no path of this module reaches the raw frame;
+//! - a loop's reader count comes from the process's reader watch where
+//!   this system has one (ADR-0012, amendment of 2026-12-02), and from the
+//!   virtual camera's own signals elsewhere; the session is always the
+//!   virtual camera's.
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::{Arc, OnceLock};
@@ -27,7 +31,7 @@ use std::time::Duration;
 use garim_capture::{Capture, CaptureRequest, SystemCapture};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_render::CoverArtwork;
-use garim_vcam::{ReaderCount, SessionState, Signals, SystemCamera, VirtualCamera};
+use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
 
 use crate::artwork::{self, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
@@ -92,6 +96,8 @@ pub struct Source<C: Capture, M> {
     /// Decoded once (`artwork::load`'s doc: once per process).
     artwork: Result<CoverArtwork, StageError>,
     make_camera: M,
+    /// The process's reader watch, where this system has one.
+    watch: Option<&'static ReaderWatch>,
 }
 
 impl<C: Capture, M> Source<C, M> {
@@ -111,6 +117,21 @@ impl<C: Capture, M> Source<C, M> {
             detector,
             artwork,
             make_camera,
+            watch: None,
+        }
+    }
+
+    /// This source with `watch` as the reader count of every loop it
+    /// starts. A loop's count is then, in this order: `Unknown` until the
+    /// loop's virtual camera is made; `Known(0)` while that camera's
+    /// session is `DriverAbsent` (no driver, so nobody reads); otherwise
+    /// the watch's count, whatever the virtual camera's own signals say.
+    /// A source without a watch reads the virtual camera's count in that
+    /// last case. Cannot fail.
+    pub fn with_reader_watch(self, watch: &'static ReaderWatch) -> Self {
+        Source {
+            watch: Some(watch),
+            ..self
         }
     }
 }
@@ -125,16 +146,28 @@ impl RealSource {
     /// device and loads no library. Decodes the bundled cover pictures
     /// once. A failure to find the installation or to decode the pictures
     /// is kept and met by each start as [`LoopSource::start`] describes.
+    /// Makes the process's reader watch where this system has one
+    /// (`garim_vcam::system_reader_watch`); its loops then read their
+    /// count from it ([`Source::with_reader_watch`]). Call it once per
+    /// process: each call makes, and keeps, another watch.
     pub fn new(paths: Option<Paths>) -> RealSource {
         let detector = paths
             .map_or_else(install::installed, Ok)
             .map(install::detector_source);
-        Source::from_parts(
+        let source: RealSource = Source::from_parts(
             SystemCapture,
             detector,
             artwork::load(),
             garim_vcam::system_camera,
-        )
+        );
+        match garim_vcam::system_reader_watch() {
+            // One per process, and kept until exit by the watch's own
+            // contract, so leaking loses nothing; it also means the
+            // watch's drop, which can block behind a look, never runs on
+            // the window's or the keeper's thread.
+            Some(watch) => source.with_reader_watch(Box::leak(Box::new(watch))),
+            None => source,
+        }
     }
 }
 
@@ -189,7 +222,10 @@ where
         )?;
         Ok(Started {
             pipeline,
-            signals: Arc::new(SlotSignals(slot)),
+            signals: Arc::new(SlotSignals {
+                slot,
+                watch: self.watch,
+            }),
             camera: Box::new(camera),
         })
     }
@@ -229,18 +265,34 @@ where
     }
 }
 
-/// The loop's signals: the transport's once the output thread made it;
-/// before that (and when it was never made) `Unknown` readers and the
-/// session `NotStarted`.
-struct SlotSignals(Arc<OnceLock<Signals>>);
+/// The loop's signals. Before the output thread made the transport (and
+/// when it was never made): `Unknown` readers and the session
+/// `NotStarted`. After: the transport's session; the reader count from the
+/// process's reader watch where one was given, the one source of the count
+/// for the host's decisions (ADR-0012, amendment of 2026-12-02), else the
+/// transport's.
+struct SlotSignals {
+    slot: Arc<OnceLock<Signals>>,
+    watch: Option<&'static ReaderWatch>,
+}
 
 impl LoopSignals for SlotSignals {
     fn readers(&self) -> ReaderCount {
-        self.0.get().map_or(ReaderCount::Unknown, Signals::readers)
+        let Some(signals) = self.slot.get() else {
+            // A loop still starting is not kept by a reader.
+            return ReaderCount::Unknown;
+        };
+        if signals.session() == SessionState::DriverAbsent {
+            // No driver, so nobody reads; this keeps the window's "Garim
+            // Camera missing" row rather than reading the watch's `Unknown`.
+            return ReaderCount::Known(0);
+        }
+        self.watch
+            .map_or_else(|| signals.readers(), ReaderWatch::readers)
     }
 
     fn session(&self) -> SessionState {
-        self.0
+        self.slot
             .get()
             .map_or(SessionState::NotStarted, Signals::session)
     }
@@ -251,7 +303,11 @@ impl LoopSignals for SlotSignals {
     /// Consequence: with the window hidden, one `Unknown` reading stops the
     /// loop, and nothing starts it again until the window is shown, since a
     /// stopped loop has no signals and `garim-app` does not watch the
-    /// camera's use yet.
+    /// camera's use yet. On macOS the count comes from the reader watch, so
+    /// it also turns `Unknown` when the watch's queue stalls (two looks
+    /// missed, 10 s) or a look runs past 5 s; a hidden-window loop then
+    /// stops while a meeting may still read, until the keeper reads the
+    /// watch itself (ADR-0012: "Not decided here").
     fn keeps_loop(&self) -> bool {
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
     }

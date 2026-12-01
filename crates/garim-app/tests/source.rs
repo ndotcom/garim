@@ -2,7 +2,8 @@
 //! The real loop source on fakes: the file check before any camera opens,
 //! which camera it opens and how, that frames reach the loop, that it
 //! closes what it opened when a start fails, and what its signals say
-//! before and after the virtual camera exists.
+//! before and after the virtual camera exists, with and without the
+//! process's reader watch.
 //!
 //! The runtime library here is a file that is not a library, so no test of
 //! this binary loads ONNX Runtime; the real detector's test is in
@@ -26,7 +27,8 @@ use garim_app::pipeline::InferenceState;
 use garim_capture::fake::FakeCapture;
 use garim_capture::{CaptureRequest, Device, DeviceId};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
-use garim_vcam::{ReaderCount, SessionState};
+use garim_vcam::fake::FakeReaders;
+use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
 use support::*;
 
 const DETECT_FATAL: StageError = StageError {
@@ -61,6 +63,22 @@ where
     let mut source = source(capture, Ok(files_that_do_not_load()), make);
     let started = start(&mut source).expect("the source started");
     (started, record)
+}
+
+/// A fake reader watch kept until the process exits, as `RealSource::new`
+/// keeps the system's; one small allocation per test.
+fn leaked_watch() -> (&'static ReaderWatch, FakeReaders) {
+    let (watch, readers) = garim_vcam::fake::reader_watch();
+    (Box::leak(Box::new(watch)), readers)
+}
+
+/// [`started`], with `watch` given to the source.
+fn started_with_watch<M>(make: M, watch: &'static ReaderWatch) -> Started
+where
+    M: Fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> + Send + Clone + 'static,
+{
+    let mut source = source(capture(), Ok(files_that_do_not_load()), make).with_reader_watch(watch);
+    start(&mut source).expect("the source started")
 }
 
 #[test]
@@ -348,4 +366,111 @@ fn each_start_asks_for_the_default_device_again() {
         .map(|(id, _)| id.clone())
         .collect();
     assert_eq!(asked, [device("first").id, device("plugged-in").id]);
+}
+
+#[test]
+fn before_the_transport_exists_the_count_is_unknown_even_with_a_watch() {
+    let (watch, readers) = leaked_watch();
+    readers.set(ReaderCount::Known(1));
+    let (entered, made_waits) = mpsc::channel::<()>();
+    let (release, gate) = mpsc::channel::<()>();
+    let make = {
+        let gate = Arc::new(Mutex::new(gate));
+        let entered = Arc::new(Mutex::new(entered));
+        move |size| {
+            let _ = entered.lock().unwrap().send(());
+            // Opened by a send, or by the sender's drop.
+            let _ = gate.lock().unwrap().recv();
+            garim_vcam::fake::FakeCamera::new(size).map_err(|_| OUTPUT_FATAL)
+        }
+    };
+    let started = started_with_watch(make, watch);
+    // Declared after `started`, so it drops first and opens the gate.
+    let release = release;
+    made_waits.recv_timeout(GUARD).expect("make was not called");
+    assert_eq!(started.signals.readers(), ReaderCount::Unknown);
+    assert_eq!(started.signals.session(), SessionState::NotStarted);
+    assert!(!started.signals.keeps_loop());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn a_loops_reader_count_is_the_watchs_where_one_exists() {
+    let (watch, readers) = leaked_watch();
+    readers.set(ReaderCount::Known(3));
+    let started = started_with_watch(
+        transport(|camera| camera.set_readers(ReaderCount::Known(0))),
+        watch,
+    );
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.readers(), ReaderCount::Known(3));
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(started.signals.readers(), ReaderCount::Known(1));
+}
+
+#[test]
+fn an_unknown_watch_reads_unknown_whatever_the_transport_says() {
+    let (watch, _readers) = leaked_watch();
+    let started = started_with_watch(
+        transport(|camera| camera.set_readers(ReaderCount::Known(2))),
+        watch,
+    );
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_missing_driver_reads_zero_readers_whatever_the_watch_says() {
+    let (watch, readers) = leaked_watch();
+    let started = started_with_watch(
+        transport(|camera| camera.set_session(SessionState::DriverAbsent)),
+        watch,
+    );
+    // The fake's session is what a send judges.
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.session(), SessionState::DriverAbsent);
+    assert_eq!(started.signals.readers(), ReaderCount::Known(0));
+    readers.set(ReaderCount::Known(2));
+    assert_eq!(started.signals.readers(), ReaderCount::Known(0));
+    assert!(!started.signals.keeps_loop());
+}
+
+#[test]
+fn with_no_watch_the_transports_count_is_read() {
+    let (started, _record) = started(transport(|camera| {
+        camera.set_readers(ReaderCount::Known(4));
+    }));
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.readers(), ReaderCount::Known(4));
+}
+
+#[test]
+fn keeps_loop_follows_the_watch() {
+    let (watch, readers) = leaked_watch();
+    // A transport count that would keep the loop, so only the watch decides.
+    let started = started_with_watch(
+        transport(|camera| camera.set_readers(ReaderCount::Known(5))),
+        watch,
+    );
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    for (count, kept) in [
+        (ReaderCount::Known(1), true),
+        (ReaderCount::Known(0), false),
+        (ReaderCount::Unknown, false),
+    ] {
+        readers.set(count);
+        assert_eq!(started.signals.keeps_loop(), kept, "{count:?}");
+    }
+}
+
+#[test]
+fn the_session_is_still_the_transports() {
+    let (watch, readers) = leaked_watch();
+    readers.set(ReaderCount::Known(1));
+    let started = started_with_watch(
+        transport(|camera| camera.set_session(SessionState::Owner)),
+        watch,
+    );
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.session(), SessionState::Owner);
 }
