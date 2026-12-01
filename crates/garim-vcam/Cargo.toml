@@ -38,6 +38,16 @@ garim-vcam = { workspace = true, features = ["fake"] }
 proptest.workspace = true
 criterion.workspace = true
 
+# Track B3's spike tool, `examples/spike_b3.rs`: its own V4L2 calls on the
+# crates ADR-0016 names for that, for the example alone.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+uoctl.workspace = true
+libc.workspace = true
+
+[[example]]
+name = "spike_b3"
+test = true
+
 [[bench]]
 name = "copy"
 harness = false

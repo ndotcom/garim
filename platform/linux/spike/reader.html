@@ -1,0 +1,365 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!--
+  Track B3's spike page (not product code; README.md beside it). It reads
+  the camera labelled exactly `label=` and reports numbers only, as
+  console lines `GARIM_B3 <json>`; it shows nothing and keeps no pixel.
+  No library and no network: the policy below forbids every fetch.
+  Query: mode=read|enumerate, selftest=1, label=, seconds=, and optionally
+  width=, height=, fps= (constraints for the second open).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<title>B3 reader</title>
+</head>
+<body>
+<script>
+'use strict';
+
+const CHANGE_LOG_CAP = 2000;
+const LOG_RECORD_SIZE = 100;
+const POSITIONS = 56;
+const DARK = 60;
+
+function log(record) {
+  console.log('GARIM_B3 ' + JSON.stringify({ ...record, epoch_ms: Date.now() }));
+}
+
+function errorText(error) {
+  return error && error.name ? `${error.name}: ${error.message}` : String(error);
+}
+
+window.onerror = (message) => { log({ error: 'page', message: String(message) }); };
+window.addEventListener('unhandledrejection', (event) => {
+  log({ error: 'page', message: errorText(event.reason) });
+});
+
+// The block's position in one RGBA row (`row`, `width` pixels): the left
+// edge of the first run of at least width/16 pixels with every channel
+// below 60, in steps of width/64, rounded; null when there is no such
+// run. `barPixels` are the eight bar-centre RGBA pixels, returned as RGB.
+function analyse(row, barPixels, width) {
+  const minimum = width / 16;
+  let start = -1;
+  let blockIndex = null;
+  for (let x = 0; x < width; x++) {
+    const i = x * 4;
+    const dark = row[i] < DARK && row[i + 1] < DARK && row[i + 2] < DARK;
+    if (!dark) {
+      start = -1;
+      continue;
+    }
+    if (start < 0) start = x;
+    if (x - start + 1 >= minimum) {
+      blockIndex = Math.round(start / (width / 64));
+      break;
+    }
+  }
+  const bars = barPixels.map((p) => [p[0], p[1], p[2]]);
+  return { block_index: blockIndex, bars };
+}
+
+// What a change of block index from `last` to `index` was: 'skipped'
+// (forward distance mod 56 in 2..28), 'went_back' (29..55), or null (the
+// next position, or a change to or from null, which counts in neither).
+function classifyStep(last, index) {
+  if (index === null || last === null || last === undefined) return null;
+  const forward = (((index - last) % POSITIONS) + POSITIONS) % POSITIONS;
+  if (forward >= 29) return 'went_back';
+  if (forward >= 2) return 'skipped';
+  return null;
+}
+
+// The counts over a sequence of per-frame indices, as the tracker makes them.
+function countSteps(indices) {
+  const counts = { skipped: 0, went_back: 0 };
+  let last;
+  for (const index of indices) {
+    if (index === last) continue;
+    const step = classifyStep(last, index);
+    if (step) counts[step] += 1;
+    last = index;
+  }
+  return counts;
+}
+
+// The one device the page reads: its label is `label`, or `label` plus the
+// ` (vid:pid)` Chromium appends to some labels. Nothing looser.
+function labelMatches(deviceLabel, label) {
+  return deviceLabel === label || deviceLabel.startsWith(label + ' (');
+}
+
+// A synthetic row as the tool draws it, in RGB: grey with an optional
+// dark run.
+function syntheticRow(width, runStart, runLength, fill) {
+  const row = new Uint8ClampedArray(width * 4);
+  for (let x = 0; x < width; x++) {
+    const inRun = runStart !== null && x >= runStart && x < runStart + runLength;
+    const [r, g, b] = inRun ? [16, 16, 16] : fill;
+    row.set([r, g, b, 255], x * 4);
+  }
+  return row;
+}
+
+function selftest() {
+  const width = 1280;
+  const step = width / 64;
+  const grey = [126, 126, 126];
+  const bars = Array.from({ length: 8 }, (_, i) => [i, i, i, 255]);
+  const cases = [
+    ['block_at_0', syntheticRow(width, 0, width / 8, grey), 0],
+    ['block_at_55', syntheticRow(width, 55 * step, width / 8, grey), 55],
+    ['block_absent', syntheticRow(width, null, 0, grey), null],
+    ['flat_bright_row', syntheticRow(width, null, 0, [242, 180, 114]), null],
+    ['dark_run_of_one_pixel', syntheticRow(width, 640, 1, grey), null],
+  ];
+  let failed = 0;
+  for (const [name, row, expected] of cases) {
+    const got = analyse(row, bars, width).block_index;
+    const pass = got === expected;
+    failed += pass ? 0 : 1;
+    log({ selftest: name, pass, got, expected });
+  }
+  const checks = [
+    ['bars_returned_as_rgb',
+      analyse(cases[0][1], bars, width).bars, bars.map((p) => p.slice(0, 3))],
+    ['steps_of_0_1_3_2_null_5_55_0',
+      countSteps([0, 1, 3, 2, null, 5, 55, 0]), { skipped: 1, went_back: 2 }],
+    ['label_exact', labelMatches('Garim spike', 'Garim spike'), true],
+    ['label_with_vid_pid', labelMatches('Garim spike (1d6b:0104)', 'Garim spike'), true],
+    ['label_longer_name', labelMatches('Garim spike 2', 'Garim spike'), false],
+    ['label_prefix_only', labelMatches('Garim spike', 'Garim'), false],
+  ];
+  for (const [name, got, expected] of checks) {
+    const pass = JSON.stringify(got) === JSON.stringify(expected);
+    failed += pass ? 0 : 1;
+    log({ selftest: name, pass, got, expected });
+  }
+  log({ selftest: 'summary', cases: cases.length + checks.length, failed });
+  log({ done: true });
+}
+
+async function enumerate() {
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const inputs = devices.filter((d) => d.kind === 'videoinput');
+  log({ videoinputs: inputs.length, labels: inputs.map((d) => d.label) });
+  log({ done: true });
+}
+
+// Step 1: one open of any camera, so the labels are given out, then the list.
+async function listedInputs() {
+  let first = null;
+  try {
+    first = await navigator.mediaDevices.getUserMedia({ video: true });
+    log({ step: 'first', label: first.getVideoTracks()[0].label });
+  } catch (error) {
+    log({ step: 'first', error: errorText(error) });
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  if (first) first.getTracks().forEach((t) => t.stop());
+  return devices.filter((d) => d.kind === 'videoinput');
+}
+
+function constraintsFrom(query) {
+  const video = {};
+  if (query.has('width')) video.width = Number(query.get('width'));
+  if (query.has('height')) video.height = Number(query.get('height'));
+  if (query.has('fps')) video.frameRate = Number(query.get('fps'));
+  return video;
+}
+
+function median(sorted) {
+  if (sorted.length === 0) return null;
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+// Counts what happens between frames: the change log, and the forward
+// distances of the block (1 is the next position).
+class Tracker {
+  constructor() {
+    this.frames = 0;
+    this.times = [];
+    this.changes = [];
+    this.changeCount = 0;
+    this.distinct = new Set();
+    this.wentBack = 0;
+    this.skipped = 0;
+    this.last = undefined;
+    this.lastBars = null;
+    this.lastFrameEpoch = null;
+    this.lastChangeEpoch = null;
+    this.framesAfterLastChange = 0;
+  }
+
+  frame(now, result) {
+    const epoch = Date.now();
+    this.frames += 1;
+    this.times.push(now);
+    this.lastFrameEpoch = epoch;
+    if (!result) return;
+    this.lastBars = result.bars;
+    const index = result.block_index;
+    if (index !== null) this.distinct.add(index);
+    if (index === this.last) {
+      this.framesAfterLastChange += 1;
+      return;
+    }
+    const step = classifyStep(this.last, index);
+    if (step === 'went_back') this.wentBack += 1;
+    if (step === 'skipped') this.skipped += 1;
+    this.last = index;
+    this.changeCount += 1;
+    this.lastChangeEpoch = epoch;
+    this.framesAfterLastChange = 0;
+    if (this.changes.length < CHANGE_LOG_CAP) this.changes.push([epoch, index]);
+  }
+
+  summary(endEpoch, analysed) {
+    const intervals = [];
+    for (let i = 1; i < this.times.length; i++) intervals.push(this.times[i] - this.times[i - 1]);
+    intervals.sort((a, b) => a - b);
+    const record = {
+      summary: true,
+      frames: this.frames,
+      interval_median_ms: median(intervals),
+      interval_worst_ms: intervals.length ? intervals[intervals.length - 1] : null,
+      last_frame_epoch_ms: this.lastFrameEpoch,
+    };
+    if (!analysed) return { ...record, analysis: 'off' };
+    return {
+      ...record,
+      bars: this.lastBars,
+      distinct: this.distinct.size,
+      went_back: this.wentBack,
+      skipped: this.skipped,
+      last_change_epoch_ms: this.lastChangeEpoch,
+      trailing_stale_ms: this.lastChangeEpoch === null ? null : endEpoch - this.lastChangeEpoch,
+      frames_after_last_change: this.framesAfterLastChange,
+      changes: this.changeCount,
+    };
+  }
+}
+
+// The frame's block row (3/4 height) and the eight bar centres (1/4 height).
+function sample(context, video) {
+  const width = video.videoWidth;
+  const height = video.videoHeight;
+  if (!width || !height) return null;
+  if (context.canvas.width !== width || context.canvas.height !== height) {
+    context.canvas.width = width;
+    context.canvas.height = height;
+  }
+  context.drawImage(video, 0, 0, width, height);
+  const row = context.getImageData(0, Math.floor(height * 3 / 4), width, 1).data;
+  const barRow = context.getImageData(0, Math.floor(height / 4), width, 1).data;
+  const barPixels = Array.from({ length: 8 }, (_, i) => {
+    const x = Math.floor((i + 0.5) * width / 8) * 4;
+    return barRow.slice(x, x + 4);
+  });
+  return analyse(row, barPixels, width);
+}
+
+// Calls `callback` once per presented frame. Only
+// `requestVideoFrameCallback` counts frames; without it the run fails.
+function onEachFrame(video, callback) {
+  const next = (now) => {
+    callback(now);
+    video.requestVideoFrameCallback(next);
+  };
+  video.requestVideoFrameCallback(next);
+}
+
+async function openLabelled(query) {
+  const label = query.get('label');
+  if (!label) {
+    log({ error: 'no_label' });
+    return null;
+  }
+  const inputs = await listedInputs();
+  const labels = inputs.map((d) => d.label);
+  const matching = inputs.filter((d) => labelMatches(d.label, label));
+  if (matching.length !== 1) {
+    log({ error: matching.length === 0 ? 'not_listed' : 'ambiguous', labels });
+    return null;
+  }
+  try {
+    const video = { deviceId: { exact: matching[0].deviceId }, ...constraintsFrom(query) };
+    return await navigator.mediaDevices.getUserMedia({ video });
+  } catch (error) {
+    log({ step: 'open', error: errorText(error) });
+    return null;
+  }
+}
+
+function logChangeLog(changes) {
+  const of = Math.ceil(changes.length / LOG_RECORD_SIZE);
+  for (let n = 0; n < of; n++) {
+    const entries = changes.slice(n * LOG_RECORD_SIZE, (n + 1) * LOG_RECORD_SIZE);
+    log({ log: n + 1, of, entries });
+  }
+}
+
+async function read(query) {
+  const seconds = Number(query.get('seconds'));
+  if (!query.get('seconds') || !Number.isFinite(seconds) || seconds <= 0) {
+    log({ error: 'bad_seconds' });
+    return;
+  }
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) {
+    log({ error: 'no_rvfc' });
+    return;
+  }
+  const stream = await openLabelled(query);
+  if (!stream) return;
+  const track = stream.getVideoTracks()[0];
+  log({ settings: track.getSettings() });
+  let endedEpoch = null;
+  track.addEventListener('mute', () => log({ track: 'mute' }));
+  track.addEventListener('unmute', () => log({ track: 'unmute' }));
+  track.addEventListener('ended', () => {
+    endedEpoch = Date.now();
+    log({ track: 'ended' });
+  });
+
+  // Asking for another size (Q9) may crop or scale the fed picture, so the
+  // block and bar positions would not hold: then only frames are counted.
+  const analysed = !query.has('width') && !query.has('height');
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.width = 160;
+  video.height = 90;
+  video.srcObject = stream;
+  document.body.append(video);
+  const context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const tracker = new Tracker();
+  onEachFrame(video, (now) => {
+    tracker.frame(now, analysed ? sample(context, video) : null);
+  });
+  await video.play();
+
+  await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  const summary = tracker.summary(endedEpoch ?? Date.now(), analysed);
+  stream.getTracks().forEach((t) => t.stop());
+  log(summary);
+  logChangeLog(tracker.changes);
+  log({ done: true });
+  window.close();
+}
+
+async function main() {
+  const query = new URLSearchParams(location.search);
+  if (query.get('selftest') === '1') return selftest();
+  const mode = query.get('mode');
+  if (mode === 'enumerate') return enumerate();
+  if (mode === 'read') return read(query);
+  log({ error: 'unknown_mode', mode });
+}
+
+main().catch((error) => log({ error: 'page', message: errorText(error) }));
+</script>
+</body>
+</html>
