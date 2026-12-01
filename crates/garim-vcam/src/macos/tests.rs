@@ -1408,7 +1408,7 @@ fn the_watch_reads_garim_cameras_count_with_no_feed() {
 }
 
 #[test]
-fn dropping_the_watch_while_its_first_look_is_queued_is_clean() {
+fn dropping_the_watch_right_after_start_is_clean() {
     let device = alive(true);
     let (follow, script) = scripted(vec![Answer::Device(
         ReaderCount::Known(2),
@@ -1457,10 +1457,44 @@ fn a_fresh_look_makes_the_count_known_again() {
 #[test]
 fn the_count_is_unknown_before_the_first_look_completes() {
     let (follow, _) = scripted(vec![Answer::Device(ReaderCount::Known(2), alive(true))]);
-    // Built without `start`, so no look is queued.
+    // Built without `start`, so no look is queued; followed and counted by
+    // hand, so only the missing look can make the answer `Unknown`.
     let watch = Supervisor {
         shared: Arc::new(Shared::new(follow)),
     };
+    watch.shared.present.store(true, Ordering::Release);
+    watch.shared.signals.set_readers(ReaderCount::Known(2));
     assert!(watch.shared.last_look().is_none());
     assert_eq!(watch.readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn a_look_refreshes_the_followed_count() {
+    // The product's `alive` re-reads the count through its watch; this
+    // `Following`'s `alive` stands in for it by writing a count, which
+    // shows each look's liveness check reaches the watch's signals.
+    let reads = Arc::new(AtomicUsize::new(0));
+    let for_follow = Arc::clone(&reads);
+    let follow: Follow = Arc::new(move |signals: &Signals| {
+        let watch = Arc::new(Watch::new(signals.clone(), None));
+        let devices = [(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices)];
+        let listening = Listening::over(&watch, &devices).unwrap();
+        let (signals, reads) = (signals.clone(), Arc::clone(&for_follow));
+        let alive = move || {
+            let n = reads.fetch_add(1, Ordering::AcqRel) + 1;
+            signals.set_readers(ReaderCount::Known(u32::try_from(n).unwrap()));
+            true
+        };
+        Ok(Some(Following::new(Box::new(alive), listening)))
+    });
+    let watch = Supervisor::start(follow);
+    drain(&watch);
+    let after_start = reads.load(Ordering::Acquire);
+    look(&watch);
+    let after_look = reads.load(Ordering::Acquire);
+    assert!(after_look > after_start);
+    assert_eq!(
+        watch.readers(),
+        ReaderCount::Known(u32::try_from(after_look).unwrap())
+    );
 }

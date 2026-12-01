@@ -47,7 +47,10 @@ impl ReaderWatch {
     /// Camera is absent, not alive, or its count could not be read, and
     /// until the watch's first look has run. A count is never older than
     /// 10 s: 5 s between looks, and unknown once two looks were missed.
-    /// Any thread; never blocks.
+    /// The 10 s count the time the computer is awake: the count from before
+    /// a sleep stands until the first look after wake. A look that takes
+    /// longer than 5 s makes the count `Unknown` for that gap, so the camera
+    /// is not opened on it. Any thread; never blocks.
     pub fn readers(&self) -> ReaderCount {
         match self.inner {
             #[cfg(target_os = "macos")]

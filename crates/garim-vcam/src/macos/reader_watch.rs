@@ -13,10 +13,15 @@
 //! Invariants: the count reads `Unknown` while Garim Camera is not
 //! followed (absent, not alive, before the first look, after a panic), so
 //! a count that cannot be read never opens the camera; a count is never
-//! older than 10 s: 5 s between looks, and unknown once two looks were
-//! missed, even if `work` stalls in a system call or no tick can be
-//! scheduled; after the watch is dropped no look touches Core Media I/O or
-//! the count; no device name, UID or id is logged.
+//! older than 10 s: 5 s between looks, each of which reads the count
+//! itself, and unknown once two looks were missed, even if `work` or the
+//! listening's queue stalls in a system call or no tick can be scheduled.
+//! The 10 s count the time the Mac is awake: `Instant` and dispatch timers
+//! both stop during sleep, so the count from before a sleep stands until
+//! the first look after wake. A look that itself takes longer than 5 s
+//! makes the count read `Unknown` for that gap, the safe direction: the
+//! camera is not opened. After the watch is dropped no look touches Core
+//! Media I/O or the count; no device name, UID or id is logged.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,9 +75,9 @@ pub(crate) struct Supervisor {
 
 pub(super) struct Shared {
     /// The watch's own: never a transport's, whose stop writes `Unknown`.
-    signals: Signals,
+    pub(super) signals: Signals,
     /// A device is followed and was alive at the last look.
-    present: AtomicBool,
+    pub(super) present: AtomicBool,
     pub(super) closed: AtomicBool,
     /// The device-list listener, once registered. Its block holds an
     /// `Arc<Shared>`; the drop takes it out, which breaks that cycle.
@@ -361,13 +366,20 @@ impl Drop for DeviceListListener {
 
 /// The product's [`Follow`]: Garim Camera by its UID, its count and
 /// liveness listened to as the feed's are. Liveness is checked by the
-/// look, after the listeners are up, as `Feed::open` checks it.
+/// look, after the listeners are up, as `Feed::open` checks it, and that
+/// check reads the count again on `work`: so every completed look has read
+/// the count itself, and the 10 s bound holds even if the listening's own
+/// queue stalls.
 pub(super) fn follow_garim_camera(signals: &Signals) -> Result<Option<Following>, Failed> {
     let Some(device) = device::find_device(GARIM_CAMERA_UID)? else {
         return Ok(None);
     };
     let watch = Arc::new(Watch::new(signals.clone(), Some(device)));
     let listening = Listening::start(&watch, device)?;
-    let alive = move || device::is_listed(device) && device::is_alive(device);
+    let for_look = Arc::clone(&watch);
+    let alive = move || {
+        for_look.refresh();
+        for_look.present()
+    };
     Ok(Some(Following::new(Box::new(alive), listening)))
 }

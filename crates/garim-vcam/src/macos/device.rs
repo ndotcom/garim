@@ -380,8 +380,10 @@ impl Watch {
 
     /// Reads everything again, never trusting which property fired. Called
     /// from system frames, which an unwind must not cross: a panic stores
-    /// `Unknown` readers.
-    fn refresh(&self) {
+    /// `Unknown` readers. The listening's queue and the reader watch's
+    /// `work` queue may run it at once; it only reads properties and stores
+    /// atomics, so the last store wins and each is a value just read.
+    pub(super) fn refresh(&self) {
         let read = catch_unwind(AssertUnwindSafe(|| {
             if self.closed.load(Ordering::Acquire) {
                 return;
