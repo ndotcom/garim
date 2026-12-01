@@ -13,6 +13,7 @@ pub mod artwork;
     expect(unsafe_code, reason = "the system calls of ADR-0018")
 )]
 pub mod harden;
+pub mod i18n;
 pub mod install;
 pub mod pipeline;
 pub mod view_model;
