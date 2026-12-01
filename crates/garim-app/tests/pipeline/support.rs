@@ -349,7 +349,7 @@ pub struct ScriptedDetector {
     out: Vec<Detection>,
 }
 
-fn detection(face: PixelRect) -> Detection {
+pub fn detection(face: PixelRect) -> Detection {
     let centre = LandmarkPoint {
         x: face.x + face.width as i32 / 2,
         y: face.y + face.height as i32 / 2,
@@ -549,6 +549,18 @@ impl Setup {
             Arc::clone(&self.cover_builds),
             self.size,
         );
+        self.launch(detector, make_detector, cover, make_cover)
+    }
+
+    /// Starts with both `make_detector` and `make_cover` in place of the
+    /// scripted stages; their scripts, build scripts and probes go unused.
+    pub fn start_with<D: Detect + 'static, C: Cover + 'static>(
+        self,
+        make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+    ) -> Harness {
+        let detector = Probe::new(self.counter);
+        let cover = Probe::new(self.counter);
         self.launch(detector, make_detector, cover, make_cover)
     }
 

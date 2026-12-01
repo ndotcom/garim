@@ -629,6 +629,9 @@ under_each_setting_and_margin! {
     time_stalls_and_steps_back_never_uncover_a_face => time_stalls;
     a_neighbour_detected_over_a_remembered_region_ends_it => neighbour_past_the_grace;
     a_neighbour_detected_over_a_held_region_within_the_grace_does_not_end_it => neighbour_within_the_grace;
+    a_face_in_profile_is_held_then_follows_the_setting_then_is_covered_again => profile;
+    a_face_missed_on_every_third_frame_in_low_light_is_never_shown => low_light;
+    a_face_too_fast_for_its_boxes_to_overlap_stays_covered => fast_motion;
 }
 
 fn sitting_still(s: FaceLostSetting, m: CoverMargin) {
@@ -746,6 +749,27 @@ fn neighbour_within_the_grace(s: FaceLostSetting, m: CoverMargin) {
     let outcome = passes(&within, s, m);
     assert!(outcome.excuses_used.is_empty());
     assert!(outcome.reaches(PolicyOutput::Holding));
+}
+
+fn profile(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::profile, s, m);
+    assert!(outcome.reaches(PolicyOutput::Holding));
+    assert_eq!(face_not_found(&outcome), [PolicyOutput::FaceNotFound(s)]);
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
+}
+
+fn low_light(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::low_light, s, m);
+    let mut states = outcome.outputs.iter().map(|(_, state)| *state);
+    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    assert!(outcome.reaches(PolicyOutput::Holding));
+}
+
+fn fast_motion(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::fast_motion, s, m);
+    let mut states = outcome.outputs.iter().map(|(_, state)| *state);
+    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
 }
 
 /// `sequence` cut after its first grace period: enough to see whether a run

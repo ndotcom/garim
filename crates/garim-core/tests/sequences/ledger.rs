@@ -68,10 +68,23 @@ pub struct Observed<'a> {
 impl<'a> Observed<'a> {
     /// What `output` carries.
     pub fn of(output: &'a OutputFrame<'_>) -> Observed<'a> {
+        let (bytes, stride) = output.plane();
+        Observed::from_parts(output.policy(), bytes, stride, output.size())
+    }
+
+    /// A frame carrying `policy` whose BGRA rows of `size` lie `stride`
+    /// bytes apart in `bytes`: a frame the whole loop sent, judged as one
+    /// `compose` returned.
+    pub fn from_parts(
+        policy: PolicyOutput,
+        bytes: &'a [u8],
+        stride: usize,
+        size: FrameSize,
+    ) -> Observed<'a> {
         Observed {
-            policy: output.policy(),
-            plane: output.plane(),
-            size: output.size(),
+            policy,
+            plane: (bytes, stride),
+            size,
         }
     }
 
