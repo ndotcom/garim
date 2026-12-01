@@ -40,6 +40,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod access;
 mod choose;
 mod delegate;
 mod session;
@@ -57,20 +58,24 @@ use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
 use objc2_av_foundation::{
-    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat, AVCaptureDeviceInput,
-    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSession,
-    AVCaptureVideoDataOutput, AVMediaTypeVideo,
+    AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
+    AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
+    AVCaptureSession, AVCaptureVideoDataOutput, AVMediaTypeVideo,
 };
 use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
-use self::choose::{FrameDuration, choose_format, permission_for_status, requested_code};
+use self::access::{OnAnswer, Waiters};
+use self::choose::{
+    FrameDuration, access_for_status, choose_format, permission_for_status, requested_code,
+};
 use self::delegate::Shared;
 pub use self::delegate::capture_now;
 use self::session::{SessionParts, find_device, observe, set_delegate, timeout_hook};
 use crate::capture::{
-    ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, RateRange,
+    Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
+    RateRange,
 };
 use crate::handoff::{FrameReceiver, hand_off};
 use crate::open_guard::OpenGuard;
@@ -114,9 +119,9 @@ impl Capture for AvFoundation {
     /// Opens `device`. Fails, before anything is started, with `Busy` while
     /// another camera of this process is open or AVFoundation refuses the
     /// input; `NotFound` for an unknown id or Garim Camera (checked before
-    /// permission, so no prompt); `Permission` unless access is granted
-    /// (when undecided, the system's prompt is started and not waited
-    /// for); `FormatNotOffered` when no format crops to the output size,
+    /// permission); `Permission` unless access is granted (the status is
+    /// read, never requested: [`Capture::request_access`] asks);
+    /// `FormatNotOffered` when no format crops to the output size,
     /// or when the started camera runs in a format that does not (the
     /// session is then torn down);
     /// `Other` for an exception or a session that does not start.
@@ -126,6 +131,23 @@ impl Capture for AvFoundation {
         request: CaptureRequest,
     ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
         autoreleasepool(|_| open(device, request))
+    }
+
+    /// The video authorisation status: authorized is `Granted`, not
+    /// determined `Pending`, anything else (or no media type) `Refused`.
+    fn access_status(&self) -> Access {
+        read_access()
+    }
+
+    /// When undecided, `on_answer` joins the process's one request,
+    /// started here if none is in flight; every waiter of it gets the
+    /// system's answer on an arbitrary queue.
+    fn request_access(&self, on_answer: OnAnswer) -> Access {
+        let (access, start) = WAITERS.join(read_access, on_answer);
+        if start {
+            start_request();
+        }
+        access
     }
 }
 
@@ -212,22 +234,45 @@ fn describe(format: &AVCaptureDeviceFormat) -> Option<DeviceFormat> {
     Some(DeviceFormat { size, code, rates })
 }
 
-/// `Ok` when camera access is granted. When undecided, starts the
-/// system's request with a handler that does nothing and returns
-/// `Permission` at once: the host reopens after the user acts
-/// (`WaitForUser`); this backend never waits for the answer.
-fn check_permission() -> Result<(), StageError> {
+/// The process's one access request and its waiters.
+static WAITERS: Waiters = Waiters::new();
+
+/// The video authorisation status; `None` when AVFoundation's media type
+/// constant is missing. Reads only: never prompts.
+fn video_status() -> Option<AVAuthorizationStatus> {
     // SAFETY: AVFoundation's constant string.
-    let video = unsafe { AVMediaTypeVideo }.ok_or(capture(CaptureErrorKind::Other))?;
+    let video = unsafe { AVMediaTypeVideo }?;
     // SAFETY: a class method with a live media type.
-    let status = unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) };
-    if status == objc2_av_foundation::AVAuthorizationStatus::NotDetermined {
-        let ignore = RcBlock::new(|_granted: Bool| {});
-        // SAFETY: a class method with a live media type and a block that
-        // captures nothing and may run on any thread.
-        unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &ignore) };
-    }
-    permission_for_status(status)
+    Some(unsafe { AVCaptureDevice::authorizationStatusForMediaType(video) })
+}
+
+fn read_access() -> Access {
+    video_status().map_or(Access::Refused, access_for_status)
+}
+
+/// Starts the system's request; its handler answers every waiter. Without
+/// the media type there is nothing to ask, so the waiters are answered
+/// `false` at once rather than left waiting.
+fn start_request() {
+    // SAFETY: AVFoundation's constant string.
+    let Some(video) = (unsafe { AVMediaTypeVideo }) else {
+        WAITERS.answer(false);
+        return;
+    };
+    let handler = RcBlock::new(|granted: Bool| {
+        // A panic must not unwind into the system's queue; a waiter that
+        // panicked has lost its answer, which costs one retry.
+        let answered = std::panic::catch_unwind(|| WAITERS.answer(granted.as_bool()));
+        if answered.is_err() {
+            tracing::warn!("a camera access waiter panicked");
+        }
+    });
+    // SAFETY: a class method with a live media type. The block captures
+    // nothing and reaches only the process-wide `WAITERS`, which is
+    // `Sync`: the handler "is called on an arbitrary dispatch queue"
+    // (`AVCaptureDevice.h`), at most at the same time as a `join` on the
+    // keeper's thread, and the lock orders the two.
+    unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &handler) };
 }
 
 fn open(
@@ -236,7 +281,8 @@ fn open(
 ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
     let guard = OpenGuard::acquire()?;
     let device = find_device(&id.0).ok_or(capture(CaptureErrorKind::NotFound))?;
-    check_permission()?;
+    // Read, never requested: a prompt here would have no one to answer.
+    permission_for_status(video_status().ok_or(capture(CaptureErrorKind::Other))?)?;
     let formats = formats_of(&device);
     let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
     let choice = choose_format(&described, request.output_size, request.fps)?;

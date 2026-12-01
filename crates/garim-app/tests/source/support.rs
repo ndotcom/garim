@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real loop source's test parts: a camera system that wraps the fake
-//! capture, scripts its device list, records each request, counts opens
-//! and closes, and shares the open camera with the test, so the test
-//! delivers frames to the loop the source started. The virtual camera is
+//! capture, scripts its device list, records each request, counts lists,
+//! opens and closes, forwards camera access to the fake, and shares the
+//! open camera with the test, so the test delivers frames to the loop the
+//! source started. The virtual camera is
 //! `garim-vcam`'s fake, made through `from_parts`.
 
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
 use garim_capture::{
-    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, capture_now,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, capture_now,
 };
 use garim_core::{FrameSize, StageError};
 use garim_vcam::fake::FakeCamera as Transport;
@@ -30,6 +31,8 @@ pub const GUARD: Duration = Duration::from_secs(5);
 #[derive(Clone, Default)]
 pub struct Record {
     pub opens: Arc<AtomicU64>,
+    /// Calls of `devices` (and so of `default_device`).
+    pub lists: Arc<AtomicU64>,
     pub closes: Arc<AtomicU64>,
     pub requests: Arc<Mutex<Vec<(DeviceId, CaptureRequest)>>>,
     camera: Arc<Mutex<Option<CaptureCamera>>>,
@@ -43,6 +46,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Record {
     pub fn opens(&self) -> u64 {
         self.opens.load(Ordering::SeqCst)
+    }
+
+    pub fn lists(&self) -> u64 {
+        self.lists.load(Ordering::SeqCst)
     }
 
     pub fn closes(&self) -> u64 {
@@ -105,6 +112,7 @@ impl Capture for TestCapture {
     type Camera = Held;
 
     fn devices(&self) -> Result<Vec<Device>, StageError> {
+        self.record.lists.fetch_add(1, Ordering::SeqCst);
         lock(&self.devices).clone()
     }
 
@@ -126,6 +134,14 @@ impl Capture for TestCapture {
             return Ok((held, Vec::new()));
         }
         Ok((held, receivers))
+    }
+
+    fn access_status(&self) -> Access {
+        self.inner.access_status()
+    }
+
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        self.inner.request_access(on_answer)
     }
 }
 

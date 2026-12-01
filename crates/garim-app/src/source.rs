@@ -17,6 +17,9 @@
 //!   build. A detector that fails during a run is still the pipeline's:
 //!   the camera stays open and the loop sends neutral frames with the
 //!   detector reported `Failed` (issue #133);
+//! - every start asks the camera system for access after the detector
+//!   check and before any device is listed; only `Granted` goes on, so a
+//!   pending or refused answer lists no device and opens no camera;
 //! - on every `Err` of `start` the camera, if it was opened, is closed
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
@@ -29,10 +32,11 @@
 //!   session is always the virtual camera's.
 
 use std::num::{NonZeroU8, NonZeroU32};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use garim_capture::{Capture, CaptureRequest, SystemCapture};
+use garim_capture::{Access, Capture, CaptureRequest, SystemCapture};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_render::CoverArtwork;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
@@ -105,6 +109,31 @@ pub struct Source<C: Capture, M> {
     /// Run on each start after the file check and before any camera is
     /// asked for.
     check_detector: fn(&DetectorSource) -> Result<(), StageError>,
+    /// The last word on camera access, as [`access_code`] writes it; also
+    /// written by the answer's callback on the system's queue.
+    access: Arc<AtomicU8>,
+    /// Called after each answer to a pending access question.
+    answered: AnsweredHook,
+}
+
+/// What [`Source::on_access_answered`] keeps.
+type AnsweredHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+/// [`Source::access_state`] before the first start asked.
+const ACCESS_UNKNOWN: u8 = 0;
+
+fn access_code(access: Access) -> u8 {
+    match access {
+        Access::Granted => 1,
+        Access::Pending => 2,
+        Access::Refused => 3,
+    }
+}
+
+fn access_of(code: u8) -> Option<Access> {
+    [Access::Granted, Access::Pending, Access::Refused]
+        .into_iter()
+        .find(|&access| access_code(access) == code)
 }
 
 impl<C: Capture, M> Source<C, M> {
@@ -129,6 +158,64 @@ impl<C: Capture, M> Source<C, M> {
             make_camera,
             watch: None,
             check_detector: detector_builds,
+            access: Arc::new(AtomicU8::new(ACCESS_UNKNOWN)),
+            answered: Arc::default(),
+        }
+    }
+
+    /// The last word on camera access: `None` before the first start
+    /// asked; `Pending` from the moment a start asks until the system's
+    /// answer arrives; then `Granted` or `Refused`, as the answer, or as a
+    /// start read it, says. Never fails.
+    pub fn access_state(&self) -> Option<Access> {
+        access_of(self.access.load(Ordering::SeqCst))
+    }
+
+    /// Calls `hook` after each answer to an access question that a start
+    /// left pending, once per start that asked it, on the system's queue
+    /// with no lock of this source held; never for a state a start read
+    /// itself. It must not block. Replaces an earlier hook. Never fails.
+    pub fn on_access_answered(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Asks the camera system for access, on every start, before any device
+    /// is listed. `Ok` only when it is granted now; a pending question
+    /// fails this start and its answer reaches [`Source::access_state`] and
+    /// the hook.
+    fn ask_access(&self) -> Result<(), StageError> {
+        // Stored before the call, so an answer that arrives inside it is
+        // the last write.
+        self.access
+            .store(access_code(Access::Pending), Ordering::SeqCst);
+        let state = Arc::clone(&self.access);
+        let answered = Arc::clone(&self.answered);
+        let access = self.capture.request_access(Box::new(move |granted| {
+            let answer = if granted {
+                Access::Granted
+            } else {
+                Access::Refused
+            };
+            state.store(access_code(answer), Ordering::SeqCst);
+            // Cloned out, so the hook runs with the lock released.
+            let hook = answered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }));
+        match access {
+            Access::Granted => {
+                self.access.store(access_code(access), Ordering::SeqCst);
+                Ok(())
+            }
+            Access::Refused => {
+                self.access.store(access_code(access), Ordering::SeqCst);
+                Err(StageError::capture(CaptureErrorKind::Permission))
+            }
+            Access::Pending => Err(StageError::capture(CaptureErrorKind::Permission)),
         }
     }
 
@@ -209,23 +296,26 @@ where
     V: VirtualCamera + 'static,
     M: Fn(FrameSize) -> Result<V, StageError> + Send + Clone + 'static,
 {
-    /// Checks the detector's files, runs the source's detector check,
-    /// opens the default camera with one consumer at 1280x720 and 30 fps,
-    /// and starts the loop with the preview on.
+    /// Checks the detector's files, runs the source's detector check, asks
+    /// for camera access, opens the default camera with one consumer at
+    /// 1280x720 and 30 fps, and starts the loop with the preview on.
     ///
     /// # Errors
     ///
     /// Before any camera opens: the detector source's error, or stage
     /// `Detect`, `Fatal`, when the runtime library or the model is not a
     /// file or the library's path is not absolute; the detector check's
-    /// error; the device list's error; capture `NotFound` when no camera is
-    /// listed. After: the camera's `open` error; capture `Other`, `Fatal`,
+    /// error; capture `Permission` (`WaitForUser`) when camera access is
+    /// pending or refused, before any device is listed
+    /// ([`Source::access_state`]); the device list's error; capture
+    /// `NotFound` when no camera is listed. After: the camera's `open` error; capture `Other`, `Fatal`,
     /// when the backend hands back no receiver; `Pipeline::start`'s error.
     /// The camera opened is closed before an error is returned.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
         let detector = self.detector.clone()?;
         check_files(&detector)?;
         (self.check_detector)(&detector)?;
+        self.ask_access()?;
         let size = FrameSize::new(WIDTH, HEIGHT).map_err(|_| SIZE_REFUSED)?;
         let device = self
             .capture

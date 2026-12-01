@@ -10,12 +10,12 @@
 //! freely; they are never on the frame path of a shipped build.
 
 use std::num::NonZeroU8;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
-use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange};
+use crate::capture::{Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange};
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, Publisher, hand_off};
@@ -29,9 +29,116 @@ const DEVICE: &str = "fake-camera";
 pub struct FakeCapture {
     open_error: Option<StageError>,
     in_use: Arc<AtomicBool>,
+    access: FakeAccess,
+}
+
+/// The fake system's camera access, shared by every clone: what it says,
+/// the `on_answer`s it keeps while `Pending`, and how often it was read
+/// and asked. `Granted` until [`FakeAccess::set`].
+#[derive(Clone, Default)]
+pub struct FakeAccess(Arc<Mutex<AccessScript>>);
+
+#[derive(Default)]
+struct AccessScript {
+    status: Option<Access>,
+    answer_inside: Option<bool>,
+    waiting: Vec<Box<dyn FnOnce(bool) + Send>>,
+    requests: u64,
+    status_reads: u64,
+}
+
+impl FakeAccess {
+    fn lock(&self) -> MutexGuard<'_, AccessScript> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the system says from now on.
+    pub fn set(&self, access: Access) {
+        self.lock().status = Some(access);
+    }
+
+    /// From now on a request that finds `Pending` calls its `on_answer`
+    /// with `granted` before it returns `Pending`, as the trait allows,
+    /// and the status becomes the answer.
+    pub fn answer_inside_the_request(&self, granted: bool) {
+        self.lock().answer_inside = Some(granted);
+    }
+
+    /// The user's answer: the status becomes `Granted` or `Refused`, and
+    /// every kept `on_answer` is called once with `granted`, with no lock
+    /// held. A second answer finds none kept.
+    pub fn answer(&self, granted: bool) {
+        let waiting = {
+            let mut script = self.lock();
+            script.status = Some(decided(granted));
+            std::mem::take(&mut script.waiting)
+        };
+        for on_answer in waiting {
+            on_answer(granted);
+        }
+    }
+
+    /// Calls of `request_access` so far.
+    pub fn requests(&self) -> u64 {
+        self.lock().requests
+    }
+
+    /// Calls of `access_status` so far.
+    pub fn status_reads(&self) -> u64 {
+        self.lock().status_reads
+    }
+
+    fn status(&self) -> Access {
+        let mut script = self.lock();
+        script.status_reads += 1;
+        script.status.unwrap_or(Access::Granted)
+    }
+
+    fn request(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        let mut script = self.lock();
+        script.requests += 1;
+        let status = script.status.unwrap_or(Access::Granted);
+        if status != Access::Pending {
+            return status;
+        }
+        match script.answer_inside {
+            Some(granted) => {
+                script.status = Some(decided(granted));
+                drop(script);
+                on_answer(granted);
+            }
+            None => script.waiting.push(on_answer),
+        }
+        Access::Pending
+    }
+}
+
+fn decided(granted: bool) -> Access {
+    if granted {
+        Access::Granted
+    } else {
+        Access::Refused
+    }
+}
+
+/// Prints the status and the counts, not the kept callbacks.
+impl std::fmt::Debug for FakeAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let script = self.lock();
+        f.debug_struct("FakeAccess")
+            .field("status", &script.status)
+            .field("waiting", &script.waiting.len())
+            .field("requests", &script.requests)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FakeCapture {
+    /// This system's access, to script and to read its counts.
+    pub fn access(&self) -> FakeAccess {
+        self.access.clone()
+    }
+
     /// A system whose device opens.
     pub fn new() -> FakeCapture {
         FakeCapture::default()
@@ -109,6 +216,17 @@ impl Capture for FakeCapture {
                 Err(error)
             }
         }
+    }
+
+    /// The scripted status; counted.
+    fn access_status(&self) -> Access {
+        self.access.status()
+    }
+
+    /// The scripted status; counted. While `Pending`, `on_answer` is kept
+    /// for [`FakeAccess::answer`], or called at once when the script says so.
+    fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
+        self.access.request(on_answer)
     }
 }
 
@@ -301,4 +419,18 @@ pub fn open_fake(
         consumers,
     };
     capture.open(&FakeCapture::device(), request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_status_never_asks() {
+        let capture = FakeCapture::new();
+        let access = capture.access();
+        access.set(Access::Pending);
+        assert_eq!(capture.access_status(), Access::Pending);
+        assert_eq!((access.requests(), access.status_reads()), (0, 1));
+    }
 }

@@ -30,7 +30,7 @@
 //!
 //! Exit status: 0 done; 1 output failed; 2 usage, or
 //! `open`/`watch` without the variable; 3 no camera permission
-//! after 30 s of retries; 5 a capture error (`error_step=` names the step,
+//! (refused, or no answer to the prompt within 30 s); 5 a capture error (`error_step=` names the step,
 //! `error=` the kind and recovery); 6 excluded or unknown device; 7 this
 //! system has no capture backend.
 
@@ -42,17 +42,17 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use garim_capture::{
-    Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture,
+    Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture,
     camera_diagnostics, serve_main_thread_until,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, FrameSize, Recovery, StageError};
 
 /// Frames read after the first one; spike S1 part 2 used the same sample.
 const FRAMES: usize = 300;
-/// How long `open` is retried while the answer to the camera prompt is
-/// pending.
+/// How long the answer to the camera prompt is waited for.
 const PERMISSION_WAIT: Duration = Duration::from_secs(30);
-/// Between retries of `open`, and between polls of the device list.
+/// Between polls of the device list, and the frame wait between two
+/// looks at stdin in `watch`.
 const POLL: Duration = Duration::from_millis(250);
 /// The longest wait for one frame.
 const FRAME_WAIT: Duration = Duration::from_secs(2);
@@ -326,27 +326,44 @@ struct Tool<S: Capture> {
 
 type Opened<C> = (C, Vec<FrameReceiver>);
 
-/// Opens, retrying every 250 ms for up to 30 s while the answer to the
-/// camera prompt is pending.
+/// Asks for camera access, waits up to 30 s for the answer to the prompt,
+/// then opens once; a refusal, no answer in time, or `open`'s own
+/// `Permission` is [`Failure::Permission`].
 fn open_camera<S: Capture>(
     out: &mut impl Write,
     tool: &Tool<S>,
     id: &DeviceId,
     request: CaptureRequest,
 ) -> Result<Opened<S::Camera>, Failure> {
-    let began = Instant::now();
-    loop {
-        match step(out, "open", || tool.capture.open(id, request)) {
-            Err(Failure::Capture { error, .. })
-                if error == StageError::capture(CaptureErrorKind::Permission) =>
-            {
-                if began.elapsed() >= PERMISSION_WAIT {
-                    return Err(Failure::Permission);
-                }
-                std::thread::sleep(POLL);
-            }
-            other => return other,
+    wait_for_access(&tool.capture)?;
+    match step(out, "open", || tool.capture.open(id, request)) {
+        Err(Failure::Capture { error, .. })
+            if error == StageError::capture(CaptureErrorKind::Permission) =>
+        {
+            Err(Failure::Permission)
         }
+        other => other,
+    }
+}
+
+/// `Ok` once access is granted, waiting at most [`PERMISSION_WAIT`] for
+/// the answer when the system is asking the user. The answer comes on a
+/// system queue; the main thread keeps serving its run loop meanwhile.
+fn wait_for_access(capture: &impl Capture) -> Result<(), Failure> {
+    let (sender, answers) = mpsc::channel();
+    let access = capture.request_access(Box::new(move |granted| {
+        // The receiver is gone only after the wait gave up.
+        let _ = sender.send(granted);
+    }));
+    let granted = match access {
+        Access::Granted => true,
+        Access::Refused => false,
+        Access::Pending => answers.recv_timeout(PERMISSION_WAIT).unwrap_or(false),
+    };
+    if granted {
+        Ok(())
+    } else {
+        Err(Failure::Permission)
     }
 }
 

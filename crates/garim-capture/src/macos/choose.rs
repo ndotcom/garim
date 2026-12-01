@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2_av_foundation::AVAuthorizationStatus;
 
-use crate::capture::{Device, DeviceFormat, DeviceId, RateRange};
+use crate::capture::{Access, Device, DeviceFormat, DeviceId, RateRange};
 use crate::choose::{Choice, RATE_EPSILON};
 use crate::convert::{ColourRange, Layout, centred_crop};
 
@@ -160,6 +160,21 @@ pub(crate) fn permission_for_status(status: AVAuthorizationStatus) -> Result<(),
     }
 }
 
+/// The trait's access for an authorisation status: the three states
+/// `AVAuthorizationStatus` itself has, as Chromium treats them
+/// (`chrome/browser/media/webrtc/permission_bubble_media_access_handler.cc`
+/// `:479-494`: not determined starts the request, denied or restricted is
+/// "denied by system"): authorized is `Granted`, not determined is
+/// `Pending`, and denied, restricted or a status this code does not know
+/// is `Refused`.
+pub(crate) fn access_for_status(status: AVAuthorizationStatus) -> Access {
+    match status {
+        AVAuthorizationStatus::Authorized => Access::Granted,
+        AVAuthorizationStatus::NotDetermined => Access::Pending,
+        _ => Access::Refused,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use garim_core::Recovery;
@@ -270,6 +285,33 @@ mod tests {
             let error = permission_for_status(status).unwrap_err();
             assert_eq!(error, StageError::capture(CaptureErrorKind::Permission));
             assert_eq!(error.recovery, Recovery::WaitForUser);
+        }
+    }
+
+    #[test]
+    fn authorized_is_granted() {
+        assert_eq!(
+            access_for_status(AVAuthorizationStatus::Authorized),
+            Access::Granted
+        );
+    }
+
+    #[test]
+    fn undecided_is_pending() {
+        assert_eq!(
+            access_for_status(AVAuthorizationStatus::NotDetermined),
+            Access::Pending
+        );
+    }
+
+    #[test]
+    fn denied_and_restricted_are_refused() {
+        for status in [
+            AVAuthorizationStatus::Denied,
+            AVAuthorizationStatus::Restricted,
+            AVAuthorizationStatus(99),
+        ] {
+            assert_eq!(access_for_status(status), Access::Refused, "{status:?}");
         }
     }
 
