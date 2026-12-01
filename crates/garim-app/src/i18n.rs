@@ -65,6 +65,7 @@ const KO_FILES: [&str; 7] = [
 #[cfg(test)]
 pub(crate) const TRAY_IDS: &[&str] = &[
     "tray-open",
+    "tray-settings",
     "tray-quit",
     "tray-quit-refused",
     "tray-quit-refused-no-app",

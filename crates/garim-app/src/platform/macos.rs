@@ -25,6 +25,7 @@ use crate::view_model::tray::Glyph;
 use crate::window::tray::{Shown, TrayEvent, TrayHandle};
 
 const OPEN_ID: &str = "garim-tray-open";
+const SETTINGS_ID: &str = "garim-tray-settings";
 const QUIT_ID: &str = "garim-tray-quit";
 
 /// The side of the renders used, in pixels.
@@ -85,11 +86,26 @@ impl Icons {
 fn event_for(id: &MenuId) -> Option<TrayEvent> {
     if id == OPEN_ID {
         Some(TrayEvent::Open)
+    } else if id == SETTINGS_ID {
+        Some(TrayEvent::Settings)
     } else if id == QUIT_ID {
         Some(TrayEvent::Quit)
     } else {
         None
     }
+}
+
+/// The menu's items under the state line and its separator, in
+/// `docs/ui-spec.md` section 5's order, leaving out the items not built
+/// yet: 가림 열기, 설정, 가림 종료. Making them needs no main thread; only
+/// adding them to a menu does (muda 0.22 creates the native item then).
+fn actions(labels: &TrayLabels) -> [MenuItem; 3] {
+    [
+        (OPEN_ID, &labels.open),
+        (SETTINGS_ID, &labels.settings),
+        (QUIT_ID, &labels.quit),
+    ]
+    .map(|(id, text)| MenuItem::with_id(id, menu_text(text), true, None))
 }
 
 /// The status item, its state line and its icons.
@@ -119,10 +135,10 @@ fn build(
     let icons = Icons::decode().ok_or(NoTray::Failed)?;
     let events = listen(wake);
     let state = MenuItem::new("", false, None);
-    let open = MenuItem::with_id(OPEN_ID, menu_text(&labels.open), true, None);
-    let quit = MenuItem::with_id(QUIT_ID, menu_text(&labels.quit), true, None);
+    let [open, settings, quit] = actions(labels);
     let menu = Menu::new();
-    menu.append_items(&[&state, &PredefinedMenuItem::separator(), &open, &quit])
+    let separator = PredefinedMenuItem::separator();
+    menu.append_items(&[&state, &separator, &open, &settings, &quit])
         .map_err(|_| NoTray::Failed)?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -225,8 +241,29 @@ mod tests {
     #[test]
     fn the_menu_ids_map_to_their_events() {
         assert_eq!(event_for(&MenuId::new(OPEN_ID)), Some(TrayEvent::Open));
+        assert_eq!(
+            event_for(&MenuId::new(SETTINGS_ID)),
+            Some(TrayEvent::Settings)
+        );
         assert_eq!(event_for(&MenuId::new(QUIT_ID)), Some(TrayEvent::Quit));
         assert_eq!(event_for(&MenuId::new("1")), None);
+    }
+
+    #[test]
+    fn the_menu_lists_open_then_settings_then_quit() {
+        let labels = TrayLabels {
+            open: "open".to_owned(),
+            settings: "settings".to_owned(),
+            quit: "quit".to_owned(),
+        };
+        let items =
+            actions(&labels).map(|item| (item.id().clone(), item.text(), item.is_enabled()));
+        let expected = [
+            (MenuId::new(OPEN_ID), "open".to_owned(), true),
+            (MenuId::new(SETTINGS_ID), "settings".to_owned(), true),
+            (MenuId::new(QUIT_ID), "quit".to_owned(), true),
+        ];
+        assert_eq!(items, expected);
     }
 
     #[test]

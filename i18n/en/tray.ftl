@@ -7,6 +7,8 @@
 
 # draft (M6): not yet confirmed by the maintainer
 tray-open = Open Garim
+# draft (A4-6): not yet confirmed by the maintainer
+tray-settings = Settings
 # draft (M6): not yet confirmed by the maintainer
 tray-quit = Quit Garim
 # draft (M6): not yet confirmed by the maintainer
