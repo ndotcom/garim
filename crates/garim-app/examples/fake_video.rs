@@ -13,7 +13,8 @@
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
 //! variable, so the ONNX Runtime switches of `main` do not matter here: no
-//! runtime is loaded.
+//! runtime is loaded. It asks nothing of the desktop: where the system
+//! reports no theme, the window is light.
 
 #![expect(
     clippy::unwrap_used,
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
         )),
         source: Box::new(source),
         settings: UserSettings::default().pipeline(),
+        fallback_theme: egui::Theme::Light,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,

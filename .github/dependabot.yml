@@ -9,6 +9,13 @@ updates:
     # advisories still reach CI through `cargo deny`.
     ignore:
       - dependency-name: ort
+  # ADR-0014's fuzz workspace has its own lock file, which CI builds with
+  # `--locked` and checks with `cargo deny`.
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule: { interval: weekly }
+    groups:
+      minor-and-patch: { update-types: [minor, patch] }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }

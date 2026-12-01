@@ -12,7 +12,7 @@ use crate::theme::{self, tokens};
 /// A context with Garim's theme and fonts, as the window installs them.
 pub(crate) fn themed() -> egui::Context {
     let ctx = egui::Context::default();
-    theme::apply(&ctx);
+    theme::apply(&ctx, egui::Theme::Light);
     ctx.enable_accesskit();
     ctx
 }

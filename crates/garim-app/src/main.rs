@@ -6,7 +6,6 @@
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use eframe as _;
-use egui as _;
 use fluent_bundle as _;
 use garim_capture as _;
 use garim_render as _;
@@ -65,6 +64,10 @@ fn open_window(settled: &garim_app::platform::Settled) -> ExitCode {
         )),
         source: Box::new(NoCameraYet),
         settings: user.pipeline(),
+        // Asked here, once, before the window opens: on Linux the read may
+        // wait for the portal up to its bound, and a read that ran out of
+        // time leaves its thread behind (ADR-0010's amendment).
+        fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
     };
     match garim_app::window::run(settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
@@ -74,6 +77,15 @@ fn open_window(settled: &garim_app::platform::Settled) -> ExitCode {
             tracing::error!(%error, "the window could not be opened");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The window's theme for when the system reports none, from the system's
+/// colour scheme.
+fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
+    match scheme {
+        garim_app::platform::Scheme::Dark => egui::Theme::Dark,
+        garim_app::platform::Scheme::Light => egui::Theme::Light,
     }
 }
 
@@ -169,6 +181,13 @@ mod tests {
             main_only.contains(",&hardened,&environment,"),
             "main is: {main_only}"
         );
+    }
+
+    #[test]
+    fn the_systems_scheme_becomes_the_windows_fallback_theme() {
+        use garim_app::platform::Scheme;
+        assert_eq!(super::fallback_theme_for(Scheme::Dark), egui::Theme::Dark);
+        assert_eq!(super::fallback_theme_for(Scheme::Light), egui::Theme::Light);
     }
 
     /// The start lines go to standard error, the one place a user can read

@@ -130,6 +130,13 @@ pub struct Diagnostics {
     /// Buffers refused because their pixel format has no layout.
     pub unknown_code: u64,
     /// Buffers of a known code refused: a plane outside the buffer's data,
-    /// a plane count unlike the layout's, or a buffer that would not lock.
+    /// a plane count unlike the layout's, or a buffer that would not lock;
+    /// on Linux also a buffer whose length is zero or beyond its mapping,
+    /// or a YUYV frame shorter than its picture.
     pub out_of_bounds: u64,
+    /// Buffers the system marked as damaged.
+    pub flagged: u64,
+    /// Compressed frames the decoder refused: unreadable, cut short where
+    /// it can tell, larger than its marker buffer, or stating another size.
+    pub undecoded: u64,
 }

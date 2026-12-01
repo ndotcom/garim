@@ -30,10 +30,23 @@ const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
 const KO_START: &str = include_str!("../../../i18n/ko/start.ftl");
 const EN_WINDOW: &str = include_str!("../../../i18n/en/window.ftl");
 const KO_WINDOW: &str = include_str!("../../../i18n/ko/window.ftl");
+const EN_TRAY: &str = include_str!("../../../i18n/en/tray.ftl");
+const KO_TRAY: &str = include_str!("../../../i18n/ko/tray.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 3] = [EN_STATE, EN_START, EN_WINDOW];
-const KO_FILES: [&str; 3] = [KO_STATE, KO_START, KO_WINDOW];
+const EN_FILES: [&str; 4] = [EN_STATE, EN_START, EN_WINDOW, EN_TRAY];
+const KO_FILES: [&str; 4] = [KO_STATE, KO_START, KO_WINDOW, KO_TRAY];
+
+/// The identifiers of `tray.ftl`, for the tests that hold the files to the
+/// same list. `tray-quit-refused` takes `$app`; the others take no
+/// argument.
+#[cfg(test)]
+pub(crate) const TRAY_IDS: &[&str] = &[
+    "tray-open",
+    "tray-quit",
+    "tray-quit-refused",
+    "tray-quit-refused-no-app",
+];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,6 +162,14 @@ impl Strings {
     /// does.
     pub fn label(&self, id: &str) -> String {
         self.format(id, None)
+    }
+
+    /// `id` formatted with `$app` set to `app`, for the tests outside this
+    /// module that check every shipped string (`theme::fonts`); a message
+    /// that does not use `$app` ignores it.
+    #[cfg(test)]
+    pub(crate) fn text_with_app(&self, id: &str, app: &str) -> String {
+        self.format(id, Some(app))
     }
 
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
@@ -307,19 +328,22 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 6] = [
+    const FILES: [(&str, &str, &[&str]); 8] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
         ("ko/start", KO_START, START_IDS),
         ("en/window", EN_WINDOW, WINDOW_IDS),
         ("ko/window", KO_WINDOW, WINDOW_IDS),
+        ("en/tray", EN_TRAY, TRAY_IDS),
+        ("ko/tray", KO_TRAY, TRAY_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     fn takes_app(id: &str) -> bool {
-        id.ends_with("-with-app") || id == "state-strip-normal-camera"
+        id.ends_with("-with-app")
+            || ["state-strip-normal-camera", "tray-quit-refused"].contains(&id)
     }
 
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
@@ -421,10 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn every_tray_id_exists_in_en_and_ko() {
+        assert_every_id_exists(TRAY_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
         assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
+        assert_eq!(ids_in(EN_TRAY), ids_in(KO_TRAY));
     }
 
     #[test]
@@ -541,7 +571,8 @@ mod tests {
                 .iter()
                 .map(|&system| Strings::for_system(locale, system))
                 .collect();
-            for id in STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS) {
+            let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
+            for id in ids.chain(TRAY_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -585,7 +616,7 @@ mod tests {
             "이에요",
             "아",
         ];
-        for line in KO_STATE.lines() {
+        for line in KO_STATE.lines().chain(KO_TRAY.lines()) {
             let mut rest = line;
             while let Some(start) = rest.find('{') {
                 let Some(end) = rest[start..].find('}') else {
@@ -626,6 +657,9 @@ mod tests {
             korean.label("state-strip-face-lost-image"),
             "얼굴을 못 찾아서 고른 이미지를 보내고 있어요"
         );
+        // ui-spec section 5's menu items.
+        assert_eq!(korean.label("tray-open"), "가림 열기");
+        assert_eq!(korean.label("tray-quit"), "가림 종료");
     }
 
     // Choosing the locale.
@@ -819,6 +853,18 @@ mod tests {
             let source = english.label(id);
             assert_ne!(source, *id, "{id} is missing in en");
             assert_one_pseudo_unit(id, &pseudo.label(id), &source);
+        }
+    }
+
+    #[test]
+    fn every_tray_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in TRAY_IDS {
+            let app = takes_app(id).then_some("Zoom");
+            let source = english.format(id, app);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.format(id, app), &source);
         }
     }
 

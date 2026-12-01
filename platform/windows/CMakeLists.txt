@@ -85,7 +85,7 @@ target_link_libraries(load_dll PRIVATE ${GARIM_SYSTEM_LIBS})
 garim_flags(load_dll)
 
 enable_testing()
-foreach(name media_types pin test_picture connect registration)
+foreach(name media_types pin test_picture connect registration transport_layout)
   add_executable(${name}_test tests/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core ${GARIM_SYSTEM_LIBS})
   garim_flags(${name}_test)

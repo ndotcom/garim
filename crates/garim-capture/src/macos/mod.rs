@@ -465,7 +465,8 @@ impl std::fmt::Debug for AvFoundationCamera {
 unsafe impl Send for AvFoundationCamera {}
 
 /// What `camera` has seen so far: always `Some` on macOS. Takes the
-/// publisher's lock briefly; never fails.
+/// publisher's lock briefly; never fails. `flagged` and `undecoded` are
+/// always 0 here.
 pub fn camera_diagnostics(camera: &AvFoundationCamera) -> Option<Diagnostics> {
     use std::sync::atomic::Ordering::Relaxed;
     let shared = &camera.parts.shared;
@@ -478,6 +479,8 @@ pub fn camera_diagnostics(camera: &AvFoundationCamera) -> Option<Diagnostics> {
         late_drops: shared.late.load(Relaxed),
         unknown_code: shared.unknown_code.load(Relaxed),
         out_of_bounds: shared.out_of_bounds.load(Relaxed),
+        flagged: 0,
+        undecoded: 0,
     })
 }
 
