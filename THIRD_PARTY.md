@@ -6,7 +6,7 @@ dependencies are listed separately in the generated `THIRD_PARTY_LICENSES.html`
 
 | Path in Garim | Origin (URL @ commit) | License | What was taken |
 | --- | --- | --- | --- |
-| `design/tokens.json`, `design/components.css` | SEED Design 3.5.0, https://github.com/daangn/seed-design | Apache-2.0 | Token values (colour roles, type, spacing and radius scales) and component metrics; no code, logo or brand asset |
+| `design/tokens.json`, `design/components.css`, `crates/garim-app/src/theme/tokens.rs` (the same values as Rust constants) | SEED Design 3.5.0, https://github.com/daangn/seed-design | Apache-2.0 | Token values (colour roles, type, spacing and radius scales) and component metrics; no code, logo or brand asset |
 | `assets/fonts/pretendard/*.otf` | Pretendard 1.3.9, https://github.com/orioncactus/pretendard | OFL-1.1 (Reserved Font Name "Pretendard"), text in `assets/fonts/pretendard/OFL.txt` | Regular, Medium and Bold static OTF files, unmodified |
 | `assets/backgrounds/photos/*.jpg` | Wikimedia Commons, five files; pages, authors and hashes in `assets/backgrounds/photos/SOURCES.md` | CC0 1.0 | Photographs, cropped to 16:9 and re-encoded |
 | `assets/covers/emoji/*.svg`, `assets/covers/emoji/*.png` | Noto Emoji, `2D/svg/`, https://github.com/googlefonts/noto-emoji @ 99701e07d3d1fe1bdbcdb14964547f0fd592966f | Apache-2.0, Copyright 2013 Google, Inc.; the folder's notice in `assets/covers/emoji/LICENSE`, full text in `assets/covers/emoji/LICENSE-2.0.txt` | Six emoji SVG files, unmodified, and a 512×512 PNG rendered from each; files and hashes in `assets/covers/SOURCES.md` |
