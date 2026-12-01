@@ -45,7 +45,9 @@ impl ReaderWatch {
 
     /// `Known(n)` as the driver last published it; `Unknown` while Garim
     /// Camera is absent, not alive, or its count could not be read, and
-    /// until the watch's first look has run. Any thread; never blocks.
+    /// until the watch's first look has run. A count is never older than
+    /// 10 s: 5 s between looks, and unknown once two looks were missed.
+    /// Any thread; never blocks.
     pub fn readers(&self) -> ReaderCount {
         match self.inner {
             #[cfg(target_os = "macos")]

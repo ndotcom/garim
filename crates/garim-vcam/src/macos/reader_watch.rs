@@ -12,13 +12,16 @@
 //!
 //! Invariants: the count reads `Unknown` while Garim Camera is not
 //! followed (absent, not alive, before the first look, after a panic), so
-//! a count that cannot be read never opens the camera; after the watch is
-//! dropped no look touches Core Media I/O or the count; no device name,
-//! UID or id is logged.
+//! a count that cannot be read never opens the camera; a count is never
+//! older than 10 s: 5 s between looks, and unknown once two looks were
+//! missed, even if `work` stalls in a system call or no tick can be
+//! scheduled; after the watch is dropped no look touches Core Media I/O or
+//! the count; no device name, UID or id is logged.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchRetained, DispatchTime};
@@ -28,21 +31,29 @@ use objc2_core_media_io::{
 };
 
 use super::GARIM_CAMERA_UID;
-use super::device::{self, BACKSTOP, ListenerBlock, Listening, Watch};
+use super::device::{self, BACKSTOP, Failed, ListenerBlock, Listening, Watch};
 use crate::camera::{ReaderCount, Signals};
 use crate::reader_watch::ReaderWatch;
 
+/// How old the last completed look may be before the count is `Unknown`:
+/// two missed looks.
+const STALE_AFTER: Duration = BACKSTOP.saturating_mul(2);
+
+/// `Shared::looked` before any look has completed.
+const NEVER: u64 = u64::MAX;
+
 /// Looks Garim Camera up and starts following it, writing its count into
-/// the signals given; `None` when there is nothing to follow. A seam: the
-/// tests give their own.
-pub(super) type Follow = Arc<dyn Fn(&Signals) -> Option<Following> + Send + Sync>;
+/// the signals given; `Ok(None)` when there is nothing to follow, `Err`
+/// when a system call failed. A seam: the tests give their own.
+pub(super) type Follow = Arc<dyn Fn(&Signals) -> Result<Option<Following>, Failed> + Send + Sync>;
 
 /// This system's reader watch, always `Some` on macOS: it returns at once,
 /// having made two queues and enqueued the first look; the lookup and the
 /// listener registrations (the process's first Core Media I/O call, about
 /// 57-174 ms, ADR-0023) run on the watch's own queue, never on the
 /// caller's thread. Until that look has run, and whenever Garim Camera is
-/// absent or not alive, [`ReaderWatch::readers`] is `Unknown`. A device-list
+/// absent or not alive, or no look has completed for 10 s,
+/// [`ReaderWatch::readers`] is `Unknown`. A device-list
 /// listener that cannot be registered is logged once and tried again every
 /// 5 s; meanwhile the 5 s look still finds a device that appears.
 pub fn system_reader_watch() -> Option<ReaderWatch> {
@@ -73,6 +84,12 @@ pub(super) struct Shared {
     notify: DispatchRetained<DispatchQueue>,
     /// A failed device-list registration was logged.
     registration_logged: AtomicBool,
+    /// A failed follow was logged since the last one that succeeded.
+    follow_logged: AtomicBool,
+    /// What `looked` counts from.
+    born: Instant,
+    /// Nanoseconds from `born` to the end of the last look, or [`NEVER`].
+    looked: AtomicU64,
 }
 
 /// A device being followed: its `Listening` keeps the count current, and
@@ -83,11 +100,12 @@ pub(super) struct Following {
 }
 
 // SAFETY: `Listening` is not `Send` only because `block2` cannot express
-// a thread-safe block: its block captures only an `Arc<Watch>` (`Send +
-// Sync`), Rust never calls it, and the block runtime's retain and release
-// are atomic. Its queue is `Send + Sync`, the rest plain data. A
-// `Following` is made, kept and dropped on `work` only, so moving it there
-// from the closure that made it is sound.
+// a thread-safe block. Its block captures only an `Arc<Watch>` (`Send +
+// Sync`); Rust never calls it (Core Media I/O does, on the listening's own
+// queue); the block runtime's retain and release are atomic, so the block
+// may be released on any thread. Its queue is `Send + Sync`, the rest
+// plain data, and `alive` is `Send`. Every access to a `Following` goes
+// through `Shared::current`'s mutex, so none is concurrent.
 unsafe impl Send for Following {}
 
 impl Following {
@@ -117,15 +135,49 @@ impl Shared {
             work: DispatchQueue::new("me.netwalk.garim.vcam.reader-watch", None),
             notify: DispatchQueue::new("me.netwalk.garim.vcam.reader-watch.devices", None),
             registration_logged: AtomicBool::new(false),
+            follow_logged: AtomicBool::new(false),
+            born: Instant::now(),
+            looked: AtomicU64::new(NEVER),
         }
     }
 
     /// Runs on `work` only (tests aside). Called from dispatch blocks, which
     /// an unwind must not cross: a panic leaves nothing followed and the
-    /// count `Unknown`, and the next look starts clean.
+    /// count `Unknown`, and the next look starts clean. Every look, a
+    /// panicking one too, records when it completed.
     pub(super) fn look(self: &Arc<Shared>) {
         if catch_unwind(AssertUnwindSafe(|| self.look_once())).is_err() {
             self.lose(lock(&self.current).take());
+        }
+        let since = Instant::now().saturating_duration_since(self.born);
+        let nanos = u64::try_from(since.as_nanos()).unwrap_or(NEVER - 1);
+        self.looked.store(nanos, Ordering::Release);
+    }
+
+    /// When the last look completed; `None` before the first.
+    pub(super) fn last_look(&self) -> Option<Instant> {
+        match self.looked.load(Ordering::Acquire) {
+            NEVER => None,
+            nanos => Some(self.born + Duration::from_nanos(nanos)),
+        }
+    }
+
+    /// The device `follow` gave, or `None`; a failure is logged once until
+    /// a follow succeeds again, with its status and fixed text only.
+    fn follow_now(&self) -> Option<Following> {
+        match (self.follow)(&self.signals) {
+            Ok(following) => {
+                if following.is_some() {
+                    self.follow_logged.store(false, Ordering::Release);
+                }
+                following
+            }
+            Err(failed) => {
+                if !self.follow_logged.swap(true, Ordering::AcqRel) {
+                    tracing::warn!(status = failed.status, "{}", failed.what);
+                }
+                None
+            }
         }
     }
 
@@ -146,7 +198,7 @@ impl Shared {
         // Dropped before `follow` runs, so the old `Listening` is closed
         // and cannot write over the new device's count.
         self.lose(current.take());
-        *current = (self.follow)(&self.signals).filter(|following| (following.alive)());
+        *current = self.follow_now().filter(|following| (following.alive)());
         self.present.store(current.is_some(), Ordering::Release);
     }
 
@@ -186,8 +238,19 @@ impl Supervisor {
     }
 
     pub(crate) fn readers(&self) -> ReaderCount {
-        if self.shared.present.load(Ordering::Acquire) {
-            self.shared.signals.readers()
+        self.readers_at(Instant::now())
+    }
+
+    /// [`Supervisor::readers`] as at `now`: `Unknown` when nothing is
+    /// followed or the last completed look is older than [`STALE_AFTER`],
+    /// so the bound holds even when `work` has stalled.
+    pub(super) fn readers_at(&self, now: Instant) -> ReaderCount {
+        let shared = &self.shared;
+        let fresh = shared
+            .last_look()
+            .is_some_and(|looked| now.saturating_duration_since(looked) <= STALE_AFTER);
+        if fresh && shared.present.load(Ordering::Acquire) {
+            shared.signals.readers()
         } else {
             ReaderCount::Unknown
         }
@@ -236,10 +299,12 @@ pub(super) struct DeviceListListener {
     pub(super) block: ListenerBlock,
 }
 
-// SAFETY: as for `Following`: the block captures only an `Arc<Shared>`
-// (`Send + Sync`), Rust never calls it outside tests, and block retain and
-// release are atomic; the queue is `Send + Sync`. It is made, kept and
-// dropped on `work`.
+// SAFETY: as for `Following`. The block captures only an `Arc<Shared>`
+// (`Send + Sync`); Rust does not call it outside tests (Core Media I/O
+// does, on `notify`); the block runtime's retain and release are atomic,
+// so it may be retained or released on any thread; the queue is `Send +
+// Sync`. Every access to a listener goes through `Shared::devices`'
+// mutex, so none is concurrent.
 unsafe impl Send for DeviceListListener {}
 
 impl DeviceListListener {
@@ -297,16 +362,12 @@ impl Drop for DeviceListListener {
 /// The product's [`Follow`]: Garim Camera by its UID, its count and
 /// liveness listened to as the feed's are. Liveness is checked by the
 /// look, after the listeners are up, as `Feed::open` checks it.
-pub(super) fn follow_garim_camera(signals: &Signals) -> Option<Following> {
-    let device = device::find_device(GARIM_CAMERA_UID).ok()??;
-    let watch = Arc::new(Watch::new(signals.clone(), Some(device)));
-    let listening = match Listening::start(&watch, device) {
-        Ok(listening) => listening,
-        Err(failed) => {
-            tracing::debug!(status = failed.status, "{}", failed.what);
-            return None;
-        }
+pub(super) fn follow_garim_camera(signals: &Signals) -> Result<Option<Following>, Failed> {
+    let Some(device) = device::find_device(GARIM_CAMERA_UID)? else {
+        return Ok(None);
     };
+    let watch = Arc::new(Watch::new(signals.clone(), Some(device)));
+    let listening = Listening::start(&watch, device)?;
     let alive = move || device::is_listed(device) && device::is_alive(device);
-    Some(Following::new(Box::new(alive), listening))
+    Ok(Some(Following::new(Box::new(alive), listening)))
 }

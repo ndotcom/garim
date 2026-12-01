@@ -1209,6 +1209,12 @@ mod tests {
     }
 
     #[test]
+    fn the_reader_watch_is_send_and_sync() {
+        fn assert<T: Send + Sync>() {}
+        assert::<ReaderWatch>();
+    }
+
+    #[test]
     fn the_fake_watch_reports_what_it_is_set_to() {
         let (watch, readers) = reader_watch();
         assert_eq!(watch.readers(), ReaderCount::Unknown);
