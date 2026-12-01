@@ -1481,3 +1481,11 @@ Added to later tasks by the work so far:
 - **Accepted by the maintainer on 2026-12-02**: ADR-0020 and the
   wording of the state rows and of the per-system permission panel
   added to `ui-spec.md` that day.
+- **Decisions of 2026-12-02, housekeeping.** A session may remove the
+  `target` directory of its own merged or abandoned worktree
+  (`orchestration.md`, "Lanes"). `scripts/run_spike_s3_linux.sh` may
+  require its crash-report flag only while `core_pattern` pipes to
+  apport: with a plain file pattern and the core limit at 0 it goes on
+  and says that no collector is set; a pipe to any other program is
+  still refused (the Linux lane makes the change, with
+  `privacy-reviewer`).
