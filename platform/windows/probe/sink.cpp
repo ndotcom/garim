@@ -2,6 +2,7 @@
 
 #include "sink.h"
 
+#include "convert.h"
 #include "enums.h"
 
 #include <uuids.h>
@@ -215,12 +216,140 @@ private:
   ComPtr<FaultySample> sample_;
 };
 
+// A memory allocator whose every sample carries a new media type of
+// another format than the connection's (SinkOptions::attach_media_type).
+class TypingAllocator final : public IMemAllocator {
+public:
+  TypingAllocator(IMemAllocator *inner, Format connected) noexcept
+      : inner_(inner) {
+    fill_media_type(connected == Format::YUY2 ? Format::I420 : Format::YUY2,
+                    kDefaultInterval, type_, header_);
+  }
+
+  STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override {
+    if (out == nullptr) {
+      return E_POINTER;
+    }
+    if (iid == IID_IUnknown || iid == IID_IMemAllocator) {
+      *out = static_cast<IMemAllocator *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() noexcept override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() noexcept override {
+    const ULONG left = --refs_;
+    if (left == 0) {
+      delete this;
+    }
+    return left;
+  }
+  STDMETHODIMP SetProperties(ALLOCATOR_PROPERTIES *request,
+                             ALLOCATOR_PROPERTIES *actual) noexcept override {
+    return inner_->SetProperties(request, actual);
+  }
+  STDMETHODIMP GetProperties(ALLOCATOR_PROPERTIES *props) noexcept override {
+    return inner_->GetProperties(props);
+  }
+  STDMETHODIMP Commit() noexcept override { return inner_->Commit(); }
+  STDMETHODIMP Decommit() noexcept override { return inner_->Decommit(); }
+  STDMETHODIMP GetBuffer(IMediaSample **sample, REFERENCE_TIME *start,
+                         REFERENCE_TIME *end, DWORD flags) noexcept override {
+    const HRESULT hr = inner_->GetBuffer(sample, start, end, flags);
+    if (SUCCEEDED(hr)) {
+      (*sample)->SetMediaType(&type_);
+    }
+    return hr;
+  }
+  STDMETHODIMP ReleaseBuffer(IMediaSample *sample) noexcept override {
+    return inner_->ReleaseBuffer(sample);
+  }
+
+private:
+  std::atomic<ULONG> refs_{1};
+  ComPtr<IMemAllocator> inner_;
+  AM_MEDIA_TYPE type_{};
+  VIDEOINFOHEADER header_{};
+};
+
+size_t luma_offset(Format format, int x, int y) noexcept {
+  if (format == Format::YUY2) {
+    return static_cast<size_t>(y) * kWidth * 2 + static_cast<size_t>(x) * 2;
+  }
+  return static_cast<size_t>(y) * kWidth + static_cast<size_t>(x);
+}
+
+void chroma_at(Format format, const uint8_t *src, int x, int y, uint8_t &cb,
+               uint8_t &cr) noexcept {
+  const size_t luma = static_cast<size_t>(kWidth) * kHeight;
+  const size_t c = static_cast<size_t>(x / 2);
+  if (format == Format::YUY2) {
+    const size_t pair = static_cast<size_t>(y) * kWidth * 2 + c * 4;
+    cb = src[pair + 1];
+    cr = src[pair + 3];
+  } else if (format == Format::I420) {
+    const size_t plane = luma / 4;
+    const size_t at = luma + static_cast<size_t>(y / 2) * (kWidth / 2) + c;
+    cb = src[at];
+    cr = src[at + plane];
+  } else {
+    const size_t at = luma + static_cast<size_t>(y / 2) * kWidth + 2 * c;
+    cb = src[at];
+    cr = src[at + 1];
+  }
+}
+
+bool within_two(uint8_t value, uint8_t expected) noexcept {
+  return value + 2 >= expected && value <= expected + 2;
+}
+
+enum class Picture { Neutral, Host, Other };
+
+// The neutral frame when every byte equals it; the host's pattern when the
+// field has its colour within 2 at three points away from the blocks and
+// every block is black or white within 2.
+Picture classify(Format format, const uint8_t *data, const uint8_t *neutral,
+                 uint16_t &index) noexcept {
+  const size_t size = info(format).image_size;
+  if (std::memcmp(data, neutral, size) == 0) {
+    return Picture::Neutral;
+  }
+  const int r = kPatternBgra[2];
+  const int g = kPatternBgra[1];
+  const int b = kPatternBgra[0];
+  const int field[3][2] = {{640, 360}, {100, 600}, {1200, 100}};
+  for (const auto &at : field) {
+    uint8_t cb = 0;
+    uint8_t cr = 0;
+    chroma_at(format, data, at[0], at[1], cb, cr);
+    if (!within_two(data[luma_offset(format, at[0], at[1])],
+                    luma_of(r, g, b)) ||
+        !within_two(cb, cb_of(r, g, b)) || !within_two(cr, cr_of(r, g, b))) {
+      return Picture::Other;
+    }
+  }
+  index = 0;
+  for (int bit = 0; bit < kPatternBits; ++bit) {
+    const uint8_t y = data[luma_offset(
+        format, bit * kPatternBlock + kPatternBlock / 2, kPatternBlock / 2)];
+    if (within_two(y, luma_of(255, 255, 255))) {
+      index = static_cast<uint16_t>(index | (0x8000 >> bit));
+    } else if (!within_two(y, luma_of(0, 0, 0))) {
+      return Picture::Other;
+    }
+  }
+  return Picture::Host;
+}
+
 } // namespace
 
 Sink *Sink::create(const SinkOptions &options) noexcept {
   Sink *sink = new (std::nothrow) Sink(options);
-  if (sink != nullptr && (!sink->not_paused_ || !sink->held_ ||
-                          !sink->release_ || !sink->target_)) {
+  if (sink != nullptr &&
+      (!sink->not_paused_ || !sink->held_ || !sink->release_ ||
+       !sink->target_ || !sink->neutral_)) {
     sink->Release();
     return nullptr;
   }
@@ -232,7 +361,8 @@ Sink::Sink(const SinkOptions &options) noexcept
       not_paused_(CreateEventW(nullptr, TRUE, TRUE, nullptr)),
       held_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
       release_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
-      target_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+      target_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      neutral_(new(std::nothrow) uint8_t[static_cast<size_t>(kPixels) * 2]) {}
 
 // ---------------------------------------------------------------------------
 // Counters
@@ -260,7 +390,8 @@ void Sink::reset_stats() noexcept {
   ExclusiveLock lock(lock_);
   stats_ = {};
   have_previous_ = false;
-  previous_ = {};
+  have_host_ = false;
+  placeholder_after_host_ = false;
   interval_count_ = 0;
 }
 
@@ -301,15 +432,10 @@ uint64_t Sink::count(IMediaSample *sample) noexcept {
   if (length != static_cast<long>(info(format_).image_size)) {
     ++s.size_bad;
   }
-  picture::Decoded d;
-  const bool ok =
-      have_data && length > 0 &&
-      picture::decode(format_, data, static_cast<size_t>(length), d) &&
-      d.bar_x >= 0;
-  if (!ok) {
-    ++s.decode_bad;
-  } else if (!picture::chroma_matches(d)) {
-    ++s.chroma_bad;
+  if (!have_data || length != static_cast<long>(info(format_).image_size)) {
+    ++s.picture_bad;
+  } else {
+    count_picture(data);
   }
   if (sample->IsDiscontinuity() == S_OK) {
     ++s.discontinuities;
@@ -317,21 +443,18 @@ uint64_t Sink::count(IMediaSample *sample) noexcept {
   if (!media) {
     ++s.no_media_time;
   } else {
-    if (have_previous_ && media_start > previous_media_end_) {
-      s.skipped_ticks +=
-          static_cast<uint64_t>(media_start - previous_media_end_);
+    if (have_previous_) {
+      if (media_start < previous_media_end_) {
+        ++s.repeated;
+      } else if (media_start == previous_media_end_) {
+        ++s.advanced;
+      } else {
+        ++s.jumped;
+        s.skipped_ticks +=
+            static_cast<uint64_t>(media_start - previous_media_end_);
+      }
     }
     previous_media_end_ = media_end;
-  }
-  if (ok && have_previous_ && previous_.bar_x >= 0) {
-    if (d.index == static_cast<uint8_t>(previous_.index + 1) &&
-        d.bar_x == (previous_.bar_x + picture::kBarStep) % kWidth) {
-      ++s.advanced;
-    } else if (d.index == previous_.index && d.bar_x == previous_.bar_x) {
-      ++s.repeated;
-    } else {
-      ++s.jumped;
-    }
   }
   if (!timed) {
     ++s.no_time;
@@ -355,7 +478,6 @@ uint64_t Sink::count(IMediaSample *sample) noexcept {
     intervals_[interval_count_++] = arrival - previous_arrival_;
   }
   previous_arrival_ = arrival;
-  previous_ = ok ? d : picture::Decoded{};
   have_previous_ = true;
   if (frame_target_ != 0 && s.frames >= frame_target_) {
     SetEvent(target_.get());
@@ -363,10 +485,55 @@ uint64_t Sink::count(IMediaSample *sample) noexcept {
   return s.frames;
 }
 
+// Under lock_.
+void Sink::count_picture(const uint8_t *data) noexcept {
+  SinkStats &s = stats_;
+  uint16_t index = 0;
+  switch (classify(format_, data, neutral_.get(), index)) {
+  case Picture::Neutral:
+    ++s.placeholders;
+    placeholder_after_host_ = have_host_;
+    break;
+  case Picture::Host:
+    ++s.host_frames;
+    if (!have_host_ || index != last_host_index_) {
+      ++s.host_indices;
+    }
+    if (have_host_ && index < last_host_index_) {
+      ++s.host_back;
+    }
+    if (placeholder_after_host_) {
+      ++s.placeholder_between;
+      placeholder_after_host_ = false;
+    }
+    have_host_ = true;
+    last_host_index_ = index;
+    break;
+  case Picture::Other:
+    ++s.picture_bad;
+    break;
+  }
+}
+
+bool Sink::fails_as_host_frame() noexcept {
+  ExclusiveLock lock(lock_);
+  if (options_.fail_at_host_frame == 0 || failed_at_host_frame_ ||
+      stats_.host_frames < options_.fail_at_host_frame) {
+    return false;
+  }
+  failed_at_host_frame_ = true;
+  return true;
+}
+
 FaultReport Sink::fault_report() const noexcept {
   SharedLock lock(lock_);
   return faulty_ ? static_cast<FaultyAllocator *>(faulty_.Get())->report()
                  : FaultReport{};
+}
+
+void Sink::rearm_stop_in_receive() noexcept {
+  stop_returned_ = false;
+  stop_called_ = false;
 }
 
 bool Sink::stopped_in_receive(HRESULT &result) const noexcept {
@@ -570,6 +737,7 @@ Sink::InputPin::ReceiveConnection(IPin *connector,
   }
   sink_.peer_ = connector;
   sink_.format_ = *format;
+  fill_neutral(*format, sink_.neutral_.get());
   sink_.interval_ = reinterpret_cast<const VIDEOINFOHEADER *>(type->pbFormat)
                         ->AvgTimePerFrame;
   sink_.connected_ = true;
@@ -690,11 +858,21 @@ STDMETHODIMP Sink::InputPin::GetAllocator(IMemAllocator **allocator) noexcept {
     return S_OK;
   }
   if (!sink_.allocator_) {
+    ComPtr<IMemAllocator> memory;
     const HRESULT hr =
         CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
-                         IID_PPV_ARGS(&sink_.allocator_));
+                         IID_PPV_ARGS(&memory));
     if (FAILED(hr)) {
       return hr;
+    }
+    if (sink_.options_.attach_media_type) {
+      sink_.allocator_.Attach(new (std::nothrow)
+                                  TypingAllocator(memory.Get(), sink_.format_));
+      if (!sink_.allocator_) {
+        return E_OUTOFMEMORY;
+      }
+    } else {
+      sink_.allocator_ = memory;
     }
   }
   *allocator = sink_.allocator_.Get();
@@ -733,6 +911,9 @@ STDMETHODIMP Sink::InputPin::Receive(IMediaSample *sample) noexcept {
     WaitForSingleObject(sink_.release_.get(), INFINITE);
   }
   sink_.receive_return_qpc_ = qpc_now();
+  if (sink_.fails_as_host_frame()) {
+    return E_FAIL;
+  }
   if (frame <= sink_.options_.false_until) {
     return S_FALSE;
   }

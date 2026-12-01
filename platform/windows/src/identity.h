@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// What identifies the spike's camera to Windows and to applications, in one
-// place. The CLSID is for the spike only: the product filter takes a new one,
-// so a spike build left registered somewhere cannot shadow it.
+// What identifies this development camera to Windows and to applications, in
+// one place. The CLSID is a development one: the product filter takes a new
+// one, so a development build left registered somewhere cannot shadow it.
 #pragma once
 
 #include <windows.h>

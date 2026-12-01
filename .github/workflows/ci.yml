@@ -486,8 +486,11 @@ jobs:
   # with the unit tests, load_dll and the dumpbin checks. The first step
   # records what the toolchain builds, since runner images cannot pin Visual
   # Studio; what it cannot build is skipped with a warning and stays on the
-  # Windows guest. The probe is built but not run: registering and pulling
-  # frames in CI is a later task of the lane.
+  # Windows guest. Then the filter is registered (HKLM; the runner's user is
+  # an administrator) and read through DirectShow graphs by the probe in each
+  # reader kind the runner has, first while garim-vcam's section_host
+  # example writes its pattern (ADR-0021), then with no host, and
+  # unregistered in an always() step.
   windows-dshow:
     name: DirectShow filter (${{ matrix.os }})
     needs: changes
@@ -497,7 +500,8 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    # The sum of the step limits below, with room for the C++ build.
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -547,6 +551,59 @@ jobs:
         run: build/x64/Release/load_dll.exe build/arm64ec/Release/garim-camera-arm64x.dll
       - name: dumpbin checks
         run: scripts/check_binaries.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build the test host
+        working-directory: ${{ github.workspace }}
+        timeout-minutes: 20
+        run: cargo build --locked -p garim-vcam --example section_host
+      # The Arm64X DLL serves ARM64 and x64 readers on the ARM runner; else
+      # the x64 DLL. The x86 DLL serves 32-bit readers on both.
+      - name: register the filter
+        id: register
+        timeout-minutes: 2
+        run: |
+          $dlls = @('build/x86/Release/garim-camera-x86.dll')
+          $readers = @('x64', 'x86')
+          if ('${{ matrix.os }}' -eq 'windows-11-arm' -and '${{ steps.toolchain.outputs.arm64x }}' -eq 'true') {
+            $dlls += 'build/arm64ec/Release/garim-camera-arm64x.dll'
+            $readers += 'arm64'
+          } else {
+            $dlls += 'build/x64/Release/garim-camera-x64.dll'
+          }
+          "dlls=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
+          "readers=$($readers -join ',')" >> $env:GITHUB_OUTPUT
+          scripts/register.ps1 -Install -Dll $dlls
+      # Per reader the probe starts the test host itself, one short-lived
+      # host per pass, in a job object that kills them when it exits. Under
+      # --report-timing only content and state fail a pass; cadence and
+      # skipped ticks are printed. Worst case about 6 min per reader.
+      - name: graph with the test host
+        timeout-minutes: 20
+        run: |
+          $hostExe = Join-Path '${{ github.workspace }}' 'target/debug/examples/section_host.exe'
+          foreach ($reader in '${{ steps.register.outputs.readers }}' -split ',') {
+            & "build/$reader/Release/garim-camera-probe.exe" --host-frames 60 --host-exe $hostExe --report-timing
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error::probe ($reader) with the host: exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          }
+      - name: stop any test host
+        if: always()
+        timeout-minutes: 1
+        run: |
+          Get-Process section_host -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru |
+            ForEach-Object { $_.WaitForExit(30000) | Out-Null }
+      # Worst case about 6 min per reader.
+      - name: graph with no host
+        timeout-minutes: 20
+        run: |
+          foreach ($reader in '${{ steps.register.outputs.readers }}' -split ',') {
+            & "build/$reader/Release/garim-camera-probe.exe" --placeholder --report-timing
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error::probe ($reader) with no host: exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          }
+      - name: unregister the filter
+        if: always() && steps.register.outputs.dlls != ''
+        timeout-minutes: 2
+        run: scripts/register.ps1 -Remove -Dll ('${{ steps.register.outputs.dlls }}' -split ',')
 
   # clang-format over platform/windows with the repository's .clang-format,
   # the version pinned through its PyPI wheel.

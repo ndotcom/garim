@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// garim-camera-probe [--frames N] [--list]: finds "Garim Camera" among the
+// garim-camera-probe [--placeholder | --host-frames N --host-exe <exe>]
+// [--report-timing] [--frames N] [--list]: finds "Garim Camera" among the
 // video input devices as a consumer does, and pulls frames through
 // DirectShow graphs into the probe's own sink, one pass per behaviour. It
 // prints one line per pass with counters and timings only; no frame is kept.
 // This is where the real-time checks live (they need a clock and a
 // registered filter, so they are not unit tests).
 //
+// --placeholder (the default) runs the passes with no host: every sample
+// must be the neutral frame. --host-frames N starts the test host
+// (`section_host --pattern`, given by --host-exe) for each pass that needs
+// one: per format at least N of its frames, then the passes in which the
+// filter must let go of the section (the name goes when the host exits)
+// and read a new host again. --report-timing prints the checks that depend
+// on the machine's scheduling (cadence, intervals, skipped ticks, distance
+// from stream time, Stop's duration) without failing on them; content and
+// state are judged as always.
+//
 // Exit: 0 every pass ok; 1 a pass failed its checks; 2 no Garim Camera
 // device; 3 a COM or graph call failed (the call and its HRESULT are
 // printed); 64 bad arguments.
 
 #include "com_util.h"
+#include "frame_source.h"
+#include "garim_transport.h"
 #include "identity.h"
 #include "media_types.h"
 #include "sink.h"
@@ -44,6 +57,18 @@ enum class Outcome { Ok, Failed, ComError };
 
 constexpr DWORD kTimeoutMs = 20000;
 uint64_t g_frames = 300;
+// 0: no host, every sample the neutral frame. Else the host frames wanted
+// per format.
+uint64_t g_host_frames = 0;
+// The test host the probe starts in host mode (section_host.exe).
+const wchar_t *g_host_exe = nullptr;
+// Report cadence, intervals, skipped ticks and stream-time distance without
+// failing on them: the checks that depend on the machine's scheduling.
+// CI passes it; on the guest the probe runs without it.
+bool g_report_timing = false;
+
+// A timing check: holds, or is only reported under --report-timing.
+bool timing_ok(bool ok) { return ok || g_report_timing; }
 
 const char *architecture() {
 #if defined(_M_ARM64)
@@ -277,17 +302,17 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
   if (s.frames < wanted) {
     why = "too few frames in time";
   } else if (s.repeated != 0) {
-    why = "repeated frames";
-  } else if (s.size_bad + s.decode_bad + s.chroma_bad != 0) {
-    why = "wrong size, picture or chroma";
+    why = "repeated ticks";
+  } else if (s.size_bad + s.picture_bad + s.host_frames != 0) {
+    why = "wrong size, or not the neutral frame";
   } else if (s.jumped > s.skipped_ticks) {
     why = "more jumps than skipped ticks";
-  } else if (s.skipped_ticks > (s.frames + 99) / 100) {
+  } else if (!timing_ok(s.skipped_ticks <= (s.frames + 99) / 100)) {
     // Consistent bookkeeping is not enough: a steady stream skips at most
     // one tick per hundred frames (rounded up).
     why = "more than one skipped tick per hundred frames";
-  } else if (s.interval_median_ms < interval_ms * 0.9 ||
-             s.interval_median_ms > interval_ms * 1.11) {
+  } else if (!timing_ok(s.interval_median_ms >= interval_ms * 0.9 &&
+                        s.interval_median_ms <= interval_ms * 1.11)) {
     why = "median interval out of range";
   } else if (s.no_media_time != 0) {
     why = "samples without media time";
@@ -295,14 +320,15 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
     why = "samples without time";
   } else if (timed && (s.negative_time != 0 || s.not_increasing != 0)) {
     why = "negative or non-increasing start times";
-  } else if (timed && (s.lag_max > 10000000 || s.lead_max > interval)) {
+  } else if (timed &&
+             !timing_ok(s.lag_max <= 10000000 && s.lead_max <= interval)) {
     why = "start time too far from stream time";
   } else if (s.blocked_timeouts != 0) {
     why = "sink stayed blocked";
   }
   std::printf("pass %s: %llu frames, interval median %.1f ms (min %.1f, max "
               "%.1f), advanced %llu, repeated %llu, jumped %llu, skipped "
-              "ticks %llu, chroma bad %llu, ts lead max %.1f ms lag max %.1f "
+              "ticks %llu, picture bad %llu, ts lead max %.1f ms lag max %.1f "
               "ms: %s%s\n",
               name, static_cast<unsigned long long>(s.frames),
               s.interval_median_ms, s.interval_min_ms, s.interval_max_ms,
@@ -310,7 +336,7 @@ bool judge(const char *name, const SinkStats &s, uint64_t wanted,
               static_cast<unsigned long long>(s.repeated),
               static_cast<unsigned long long>(s.jumped),
               static_cast<unsigned long long>(s.skipped_ticks),
-              static_cast<unsigned long long>(s.chroma_bad),
+              static_cast<unsigned long long>(s.picture_bad),
               static_cast<double>(s.lead_max) / 10000.0,
               static_cast<double>(s.lag_max) / 10000.0, why ? "FAILED: " : "ok",
               why ? why : "");
@@ -439,7 +465,7 @@ Outcome pause_stop_pass(IMoniker *moniker) {
   QueryPerformanceFrequency(&frequency);
   const double ms = static_cast<double>(after - before) * 1000.0 /
                     static_cast<double>(frequency.QuadPart);
-  const bool ok = SUCCEEDED(hr) && ms < 1000.0;
+  const bool ok = SUCCEEDED(hr) && timing_ok(ms < 1000.0);
   std::printf("pass pause-stop: Stop 0x%08lx after %.1f ms: %s\n",
               static_cast<unsigned long>(hr), ms, ok ? "ok" : "FAILED");
   return ok ? Outcome::Ok : Outcome::Failed;
@@ -685,8 +711,8 @@ Outcome receive_fail_pass(IMoniker *moniker) {
   const double stop_ms = ms_between(before, qpc_now());
   g.control.Reset();
   tear_down(g);
-  const bool ok =
-      stalled == 10 && resumed && SUCCEEDED(stop) && stop_ms < 1000.0;
+  const bool ok = stalled == 10 && resumed && SUCCEEDED(stop) &&
+                  timing_ok(stop_ms < 1000.0);
   std::printf("pass receive-fail: %llu frames then stalled, resumed after "
               "Pause and Run %d, Stop 0x%08lx after %.1f ms: %s\n",
               static_cast<unsigned long long>(stalled), resumed,
@@ -756,7 +782,7 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   }
   const bool ok = SUCCEEDED(stop) && after_stop == 1 &&
                   state == State_Stopped && resumed && stats.repeated == 0 &&
-                  stats.jumped == 0 && unload == S_OK;
+                  timing_ok(stats.jumped == 0) && unload == S_OK;
   std::printf(
       "pass stop-in-receive: Stop 0x%08lx returned, %llu frame, "
       "state %d; after Run %llu frames, repeated %llu, jumped %llu; "
@@ -770,17 +796,403 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   return ok ? Outcome::Ok : Outcome::Failed;
 }
 
+// Waits until the sink has `wanted` host frames, or `ms`.
+bool wait_host_frames(Sink *sink, uint64_t wanted, DWORD ms = kTimeoutMs) {
+  const ULONGLONG end = GetTickCount64() + ms;
+  while (sink->stats().host_frames < wanted) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 50);
+  }
+  return true;
+}
+
+// One job for every test host the probe starts: closed by the system when
+// the probe exits, it kills them, so none outlives the probe.
+HANDLE host_job() {
+  static HANDLE job = [] {
+    HANDLE made = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (made != nullptr &&
+        !SetInformationJobObject(made, JobObjectExtendedLimitInformation,
+                                 &limits, sizeof(limits))) {
+      CloseHandle(made);
+      made = nullptr;
+    }
+    return made;
+  }();
+  return job;
+}
+
+// `section_host --pattern <frames>`, started for one or more passes and
+// killed when it goes out of scope (a host that dies without saying
+// "stopping"), if it has not exited by then.
+class TestHost {
+public:
+  explicit TestHost(uint64_t frames) {
+    wchar_t line[1024];
+    swprintf_s(line, L"\"%ls\" --pattern %llu", g_host_exe,
+               static_cast<unsigned long long>(frames));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION info{};
+    const HANDLE job = host_job();
+    if (job == nullptr ||
+        !CreateProcessW(nullptr, line, nullptr, nullptr, FALSE,
+                        CREATE_SUSPENDED, nullptr, nullptr, &startup, &info)) {
+      std::printf("  call CreateProcess(section_host) failed: %lu\n",
+                  GetLastError());
+      return;
+    }
+    process_.reset(info.hProcess);
+    UniqueHandle thread(info.hThread);
+    if (!AssignProcessToJobObject(job, info.hProcess)) {
+      TerminateProcess(info.hProcess, 1);
+      process_.reset();
+      return;
+    }
+    ResumeThread(info.hThread);
+  }
+  TestHost(const TestHost &) = delete;
+  TestHost &operator=(const TestHost &) = delete;
+  ~TestHost() {
+    if (!process_) {
+      return;
+    }
+    DWORD code = STILL_ACTIVE;
+    GetExitCodeProcess(process_.get(), &code);
+    if (code == STILL_ACTIVE) {
+      TerminateProcess(process_.get(), 1);
+      WaitForSingleObject(process_.get(), 10000);
+    } else if (code != 0) {
+      // Its own line ("section_host: send: ...") went to the console too.
+      std::printf("  section_host exited with %lu\n", code);
+    }
+  }
+  bool started() const { return static_cast<bool>(process_); }
+
+private:
+  UniqueHandle process_;
+};
+
+// Whether the frames section's name still names an object; the handle
+// opened to look is closed at once.
+bool frames_name_exists() {
+  UniqueHandle section(
+      OpenFileMappingW(kFramesAccess, FALSE, GARIM_FRAMES_NAME));
+  return static_cast<bool>(section) || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+// Host frames a short-lived host writes: about 4 s, then it exits.
+constexpr uint64_t kShortHost = 120;
+
+// Waits until the name names nothing: the host has exited and no reader
+// holds the section. False after 15 s.
+bool wait_name_gone() {
+  const ULONGLONG end = GetTickCount64() + 15000;
+  while (frames_name_exists()) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 100);
+  }
+  return true;
+}
+
+// One format while the test host writes: at least g_host_frames of its
+// frames, at least two distinct indices, never an index going back, and
+// nothing that is neither the host's pattern nor the neutral frame. A
+// placeholder between two host frames (allowed only before the first and
+// after the last) is a timing check, only printed under --report-timing.
+// The graph runs from Stopped, so the pass also shows that a first Run
+// reads the section.
+Outcome host_pass(const char *name, IMoniker *moniker, int caps_index,
+                  const SinkOptions &options = {}) {
+  Graph g;
+  if (FAILED(build_graph(moniker, options, caps_index, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  wait_host_frames(g.sink.Get(), g_host_frames);
+  const SinkStats s = g.sink->stats();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const char *why = nullptr;
+  if (s.host_frames < g_host_frames) {
+    why = "too few host frames in time";
+  } else if (s.host_indices < 2) {
+    why = "the host's index did not move";
+  } else if (s.host_back != 0) {
+    why = "the host's index went back";
+  } else if (s.size_bad + s.picture_bad + s.repeated != 0) {
+    why = "wrong size, an unknown picture, or a repeated tick";
+  } else if (!timing_ok(s.placeholder_between == 0)) {
+    why = "a placeholder between host frames";
+  }
+  std::printf("pass host %s: %llu frames, %llu host frames (%llu indices), "
+              "%llu placeholders, %llu between host frames, skipped ticks "
+              "%llu, interval median %.1f ms: %s%s\n",
+              name, static_cast<unsigned long long>(s.frames),
+              static_cast<unsigned long long>(s.host_frames),
+              static_cast<unsigned long long>(s.host_indices),
+              static_cast<unsigned long long>(s.placeholders),
+              static_cast<unsigned long long>(s.placeholder_between),
+              static_cast<unsigned long long>(s.skipped_ticks),
+              s.interval_median_ms, why ? "FAILED: " : "ok", why ? why : "");
+  return why == nullptr ? Outcome::Ok : Outcome::Failed;
+}
+
+// The three formats, then samples that carry a new media type of another
+// format, filled in the negotiated one all the same. One host for all four.
+Outcome format_passes(IMoniker *moniker) {
+  TestHost host(1200);
+  if (!host.started()) {
+    return Outcome::ComError;
+  }
+  SinkOptions typed;
+  typed.attach_media_type = true;
+  const Outcome outcomes[] = {
+      host_pass("i420", moniker, 0),
+      host_pass("yuy2", moniker, 1),
+      host_pass("nv12", moniker, 2),
+      host_pass("new-media-type", moniker, 0, typed),
+  };
+  for (const Outcome outcome : outcomes) {
+    if (outcome != Outcome::Ok) {
+      return outcome;
+    }
+  }
+  return Outcome::Ok;
+}
+
+void print_lets_go(const char *name, bool fed, bool gone) {
+  std::printf("pass %s: host frames %d, the name went with the host %d: %s\n",
+              name, fed, gone, fed && gone ? "ok" : "FAILED");
+}
+
+// Run until host frames arrive, then Pause against a sink that blocks in
+// Receive while paused. The host exits on its own; the paused filter holds
+// nothing, so the name goes with the host.
+Outcome pause_lets_go_pass(IMoniker *moniker) {
+  TestHost host(kShortHost);
+  SinkOptions options;
+  options.block_while_paused = true;
+  Graph g;
+  if (!host.started() || FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool fed = wait_host_frames(g.sink.Get(), 10);
+  if (!call("Pause", g.control->Pause())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool gone = wait_name_gone();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  print_lets_go("pause-lets-go", fed, gone);
+  return fed && gone ? Outcome::Ok : Outcome::Failed;
+}
+
+DWORD WINAPI stop_camera(void *camera) {
+  static_cast<IBaseFilter *>(camera)->Stop();
+  return 0;
+}
+
+// No graph: the sink holds a Receive, and Stop, called on another thread,
+// joins the streaming thread and so waits for that Receive. It lets go of
+// the section before it waits: the name goes with the host meanwhile.
+Outcome stop_lets_go_pass(IMoniker *moniker) {
+  TestHost host(kShortHost);
+  ComPtr<Sink> sink;
+  sink.Attach(Sink::create({}));
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  if (!host.started() || !sink ||
+      !start_direct(moniker, sink.Get(), camera, out)) {
+    return Outcome::ComError;
+  }
+  const bool fed = wait_host_frames(sink.Get(), 10);
+  sink->hold_next_receive();
+  const bool held = WaitForSingleObject(sink->held_event(), 5000) == 0;
+  UniqueHandle stopping(
+      CreateThread(nullptr, 0, stop_camera, camera.Get(), 0, nullptr));
+  const bool gone = wait_name_gone();
+  sink->release_hold();
+  const bool joined =
+      stopping && WaitForSingleObject(stopping.get(), 10000) == WAIT_OBJECT_0;
+  out->Disconnect();
+  sink->input()->Disconnect();
+  print_lets_go("stop-lets-go", fed && held && joined, gone);
+  return fed && held && joined && gone ? Outcome::Ok : Outcome::Failed;
+}
+
+// Waits until the host has created the section's name. False after 15 s.
+bool wait_name_exists() {
+  const ULONGLONG end = GetTickCount64() + 15000;
+  while (!frames_name_exists()) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 50);
+  }
+  return true;
+}
+
+// Receive fails on the fifth host frame, so the filter held the section
+// when its stream ended; the graph still runs, and the name must go with
+// the host.
+Outcome stream_ends_lets_go_pass(IMoniker *moniker) {
+  TestHost host(kShortHost);
+  SinkOptions options;
+  options.fail_at_host_frame = 5;
+  Graph g;
+  if (!host.started() || !wait_name_exists() ||
+      FAILED(build_graph(moniker, options, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool fed = wait_host_frames(g.sink.Get(), 5);
+  const bool gone = wait_name_gone();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  print_lets_go("stream-ends-lets-go", fed, gone);
+  return fed && gone ? Outcome::Ok : Outcome::Failed;
+}
+
+// Paused, the filter holds nothing, so its host can go; a new host's frames
+// are read after Run.
+Outcome run_after_pause_pass(IMoniker *moniker) {
+  Graph g;
+  bool fed = false;
+  bool gone = false;
+  {
+    TestHost first(kShortHost);
+    if (!first.started() || FAILED(build_graph(moniker, {}, -1, false, g)) ||
+        !call("Run", g.control->Run())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    fed = wait_host_frames(g.sink.Get(), 10);
+    if (!call("Pause", g.control->Pause())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    gone = wait_name_gone();
+  }
+  TestHost second(600);
+  g.sink->reset_stats();
+  if (!second.started() || !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool again = wait_host_frames(g.sink.Get(), 10);
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const bool ok = fed && gone && again;
+  std::printf("pass run-after-pause-reads-again: fed %d, the name went while "
+              "paused %d, a new host read after Run %d: %s\n",
+              fed, gone, again, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// The sink calls Stop from inside Receive; the probe calls Run on its own
+// thread as soon as that Stop has returned, ten times. Each time host
+// frames must follow: a Run right after a Stop leaves the source reading.
+Outcome stop_in_receive_then_run_pass(IMoniker *moniker) {
+  TestHost host(1200);
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  if (!host.started() || FAILED(new_camera(moniker, camera, out))) {
+    return Outcome::ComError;
+  }
+  SinkOptions options;
+  options.stop_in_receive = camera.Get();
+  ComPtr<Sink> sink;
+  sink.Attach(Sink::create(options));
+  if (!sink || !call("Connect", out->Connect(sink->input(), nullptr)) ||
+      !call("sink Run", sink->Run(0)) || !call("Run", camera->Run(0))) {
+    return Outcome::ComError;
+  }
+  int fed = 0;
+  for (int round = 0; round < 10; ++round) {
+    HRESULT stop = E_FAIL;
+    const ULONGLONG end = GetTickCount64() + 5000;
+    while (!sink->stopped_in_receive(stop) && GetTickCount64() < end) {
+      SwitchToThread();
+    }
+    if (!call("Run", camera->Run(0))) {
+      break;
+    }
+    if (wait_host_frames(sink.Get(), sink->stats().host_frames + 5, 3000)) {
+      ++fed;
+    }
+    sink->rearm_stop_in_receive();
+  }
+  camera->Stop();
+  out->Disconnect();
+  sink->input()->Disconnect();
+  std::printf("pass stop-in-receive-then-run: host frames after %d of 10 "
+              "rounds: %s\n",
+              fed, fed == 10 ? "ok" : "FAILED");
+  return fed == 10 ? Outcome::Ok : Outcome::Failed;
+}
+
+int exit_code(const Outcome *outcomes, size_t count) {
+  int code = 0;
+  for (size_t i = 0; i < count; ++i) {
+    if (outcomes[i] == Outcome::ComError) {
+      code = 3;
+    } else if (outcomes[i] == Outcome::Failed && code == 0) {
+      code = 1;
+    }
+  }
+  std::printf("garim-camera-probe: exit %d\n", code);
+  return code;
+}
+
+bool parse_count(const wchar_t *text, uint64_t &out) {
+  wchar_t *end = nullptr;
+  const unsigned long long n = wcstoull(text, &end, 10);
+  if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
+    return false;
+  }
+  out = n;
+  return true;
+}
+
 bool parse(int argc, wchar_t **argv, bool &list) {
   for (int i = 1; i < argc; ++i) {
     if (wcscmp(argv[i], L"--list") == 0) {
       list = true;
     } else if (wcscmp(argv[i], L"--frames") == 0 && i + 1 < argc) {
-      wchar_t *end = nullptr;
-      const unsigned long long n = wcstoull(argv[++i], &end, 10);
-      if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
+      if (!parse_count(argv[++i], g_frames)) {
         return false;
       }
-      g_frames = n;
+    } else if (wcscmp(argv[i], L"--host-frames") == 0 && i + 1 < argc) {
+      if (!parse_count(argv[++i], g_host_frames)) {
+        return false;
+      }
+    } else if (wcscmp(argv[i], L"--placeholder") == 0) {
+      g_host_frames = 0;
+    } else if (wcscmp(argv[i], L"--host-exe") == 0 && i + 1 < argc) {
+      g_host_exe = argv[++i];
+      // It must fit TestHost's command line with its arguments.
+      if (wcslen(g_host_exe) > 900) {
+        return false;
+      }
+    } else if (wcscmp(argv[i], L"--report-timing") == 0) {
+      g_report_timing = true;
     } else {
       return false;
     }
@@ -792,8 +1204,11 @@ bool parse(int argc, wchar_t **argv, bool &list) {
 
 int wmain(int argc, wchar_t **argv) {
   bool list = false;
-  if (!parse(argc, argv, list)) {
-    std::printf("usage: garim-camera-probe [--frames N] [--list]\n");
+  if (!parse(argc, argv, list) ||
+      (g_host_frames != 0) != (g_host_exe != nullptr)) {
+    std::printf("usage: garim-camera-probe [--placeholder | --host-frames N "
+                "--host-exe <section_host.exe>] [--report-timing] [--frames "
+                "N] [--list]\n");
     return 64;
   }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -815,6 +1230,14 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   IMoniker *m = moniker.Get();
+  if (g_host_frames != 0) {
+    const Outcome host[] = {
+        format_passes(m),        pause_lets_go_pass(m),
+        stop_lets_go_pass(m),    stream_ends_lets_go_pass(m),
+        run_after_pause_pass(m), stop_in_receive_then_run_pass(m),
+    };
+    return exit_code(host, _countof(host));
+  }
   SinkOptions own_allocator;
   own_allocator.refuse_allocator = true;
   const Outcome outcomes[] = {
@@ -834,14 +1257,5 @@ int wmain(int argc, wchar_t **argv) {
       // Last: it checks that every object of the DLL has been released.
       stop_waits_pass(m),
   };
-  int code = 0;
-  for (const Outcome outcome : outcomes) {
-    if (outcome == Outcome::ComError) {
-      code = 3;
-    } else if (outcome == Outcome::Failed && code == 0) {
-      code = 1;
-    }
-  }
-  std::printf("garim-camera-probe: exit %d\n", code);
-  return code;
+  return exit_code(outcomes, _countof(outcomes));
 }

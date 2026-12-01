@@ -99,3 +99,9 @@ switch ($PSCmdlet.ParameterSetName) {
     }
 }
 Show-Keys
+# Reached only when every regsvr32 call succeeded (a failure throws above,
+# and so does a path that does not exist). The listing is information: its
+# last reg query leaves 1 in $LASTEXITCODE for an absent key, a normal
+# answer after -Remove or on a clean machine, which must not become this
+# script's status.
+exit 0
