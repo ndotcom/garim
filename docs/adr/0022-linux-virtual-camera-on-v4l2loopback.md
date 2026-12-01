@@ -335,8 +335,8 @@ the portal (Flatpak browsers) do not see the kernel device (measurement
   picture in each buffer (8 KiB and 56 KiB), which no `write` reaches,
   at any time while the device is held. No test can hit the window
   deterministically; it is stated, not tested. The complete fix is the
-  module's (clearing at allocation; the report to its project is the
-  maintainer's to send); writing through mapped buffers (above) removes
+  module's (clearing at allocation; reported to its project on 2026-12-02,
+  <https://github.com/v4l2loopback/v4l2loopback/issues/678>); writing through mapped buffers (above) removes
   the window for readers that stream.
 - Bad: while the helper runs, it holds the device open, so the module
   cannot be unloaded and Garim's device cannot be removed (measurement
