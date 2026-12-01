@@ -7,9 +7,9 @@
 //! the preview texture, read from the pass's texture delta. Passes are dated
 //! an hour ahead, so the keeper counts the window as shown for the whole
 //! test; each pass moves both clocks by 33 ms unless a test says otherwise.
-//! The one exception is `a_hidden_window_stops_wanting`, which needs the
-//! keeper's lease to lapse in real time and waits on the keeper's turns for
-//! it. Waits are on the keeper's views and turns and the virtual camera's
+//! `a_window_that_stops_passing_loses_its_camera_without_waiting` dates one
+//! pass a lease in the past instead, so the keeper sees its lease lapsed.
+//! Waits are on the keeper's views and turns and the virtual camera's
 //! observer, each bounded by a guard; nothing sleeps.
 
 #![expect(
@@ -72,9 +72,6 @@ struct Window {
     /// Frames the current loop's camera sent so far.
     sent: u64,
     now: (Instant, SystemTime),
-    /// Passes are dated no earlier than the real monotonic clock, for the
-    /// one test that lets the keeper's lease lapse.
-    real_time: bool,
     keeper: Option<Keeper>,
 }
 
@@ -99,7 +96,6 @@ fn window_of(
             Instant::now() + Duration::from_secs(3600),
             SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
         ),
-        real_time: false,
         keeper: Some(keeper),
     }
 }
@@ -130,9 +126,6 @@ impl Window {
     fn pass(&mut self) -> Shown {
         self.now.0 += FRAME;
         self.now.1 += FRAME;
-        if self.real_time {
-            self.now.0 = self.now.0.max(Instant::now());
-        }
         self.pass_now()
     }
 
@@ -363,12 +356,10 @@ fn the_window_shows_the_state_of_the_picture_it_draws() {
     );
     // Frame 3 is covered, but its picture comes while egui still holds the
     // last upload: the window keeps the as-is picture and its state.
+    // The status is written just after the observer counts the send, so
+    // it is waited for, not read once.
     window.send(3, 700);
-    let view = window.keeper().view();
-    assert_eq!(
-        view.status.and_then(|s| s.composed),
-        Some(PolicyOutput::Covered)
-    );
+    window.wait(|view| view.status.and_then(|s| s.composed) == Some(PolicyOutput::Covered));
     let (kept, also) = window.pass_unpainted();
     assert_eq!(kept.policy, Some(AS_IS));
     assert_eq!(kept.output.view.row, Row::BareFaceShownHere);
@@ -510,14 +501,16 @@ fn idle_clears_the_picture_and_releases_the_camera() {
     window.wait(|view| view.phase == Phase::Idle);
 }
 
-/// The keeper's demand from the window lapses only when no pass renewed
-/// its lease for `PASS_LEASE` of real time, so this test dates its passes at
-/// the real clock and waits on the keeper's turns until the lease is gone.
-/// What it asserts on: the pass after the lapse holds no picture and
-/// uploads none, although frames came while the window was hidden; the
-/// reader itself lives inside `Preview` and is not reachable from here.
+/// What is asserted: the pass after the frames, dated one frame later by
+/// both clocks (so the gap rule clears nothing), asks for pictures again and
+/// finds none of the frames delivered while the window was idle; only a
+/// frame delivered after that pass reaches the window. The passes are dated
+/// an hour ahead, so the keeper never ends the copies here: only `idle` can.
+/// The keeper ending the copies when the lease lapses while a reader keeps
+/// the loop is covered by `tests/keeper.rs`
+/// (`a_reader_keeps_the_loop_when_the_window_is_not_shown_and_copies_stop`).
 #[test]
-fn a_hidden_window_stops_wanting() {
+fn idle_stops_the_preview_copies() {
     let mut window = window_of(
         |_| Setup {
             camera: Box::new(|camera| camera.set_readers(ReaderCount::Known(1))),
@@ -525,43 +518,47 @@ fn a_hidden_window_stops_wanting() {
         },
         FaceLostSetting::StrongBlur,
     );
-    window.now.0 = Instant::now();
-    window.real_time = true;
     window.start(1);
     window.send(1, 0);
     assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
     window.preview.idle(window.keeper.as_ref().unwrap(), None);
-    let lapsed = window.now.0 + PASS_LEASE + TICK;
-    while Instant::now() <= lapsed {
-        window.turn();
-    }
-    // Two more turns, so one began after the lapse and ended the preview's
-    // demand; the reader keeps the loop.
-    window.turn();
-    window.turn();
-    let view = window.keeper().view();
-    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
     window.send(2, 100);
     window.send(3, 200);
-    // One frame after the last pass by both injected clocks, so the gap
-    // rule does not clear anything: only the stopped copies keep frames 2
-    // and 3 off the screen.
-    window.real_time = false;
     let shown = window.pass();
     assert_eq!(shown.texture, None);
     assert_eq!(shown.policy, None);
     assert_eq!(shown.uploads, 0);
-    // Shown again at the real clock: the lease is renewed and a keeper turn
-    // sees it. The loop sent nothing for over a second by that clock, so
-    // the window counts it as stopped until a frame comes; the pass after
-    // that frame asks for pictures again, and the next frame reaches it.
-    window.real_time = true;
-    window.pass();
-    window.turn();
     window.send(4, 300);
-    window.pass();
-    window.send(5, 400);
     assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+}
+
+/// The keeper compares the instant of the last pass with its own clock, so
+/// a pass dated a lease and a tick in the past lapses the lease at the
+/// keeper's next turn, without waiting for time to pass. With no reader the
+/// loop is then stopped and the camera closed.
+#[test]
+fn a_window_that_stops_passing_loses_its_camera_without_waiting() {
+    let mut window = window_of(
+        |_| Setup {
+            camera: Box::new(|camera| camera.set_readers(ReaderCount::Known(0))),
+            ..Setup::default()
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window.now.0 = Instant::now()
+        .checked_sub(PASS_LEASE + TICK)
+        .expect("the monotonic clock is too young for this test");
+    window.pass_now();
+    window.turn();
+    window.turn();
+    assert_eq!(window.keeper().view().phase, Phase::Idle);
+    assert!(
+        window.feed().closer().is_closed(),
+        "the camera is still open"
+    );
 }
 
 #[test]

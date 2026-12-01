@@ -300,6 +300,7 @@ fn panel(ui: &Ui, frame: Rect, title: &str, body: &str, palette: &Palette) -> [I
 mod tests {
     use super::*;
     use crate::i18n::Locale;
+    use crate::platform::System;
     use crate::view_model::{
         Facts, Liveness, Readers, Row, StateView, one_view_per_row, window_view,
     };
@@ -313,6 +314,7 @@ mod tests {
 
     const BLUR: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
     const LOCALES: [Locale; 3] = [Locale::En, Locale::Ko, Locale::Pseudo];
+    const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     /// A live loop whose covered picture an app reads.
     fn facts() -> Facts {
@@ -651,41 +653,94 @@ mod tests {
         }
     }
 
+    /// The one laid-out text of the pass whose text is `text`.
+    fn one_galley(tree: &Tree, text: &str, case: &str) -> Arc<Galley> {
+        let mut galleys = galleys_of(tree, text);
+        assert_eq!(
+            galleys.len(),
+            1,
+            "{case}: {text:?} laid out {} times",
+            galleys.len()
+        );
+        galleys.remove(0)
+    }
+
+    /// The bounds of the node whose value is `text` (a label node).
+    fn label_bounds(tree: &Tree, text: &str, case: &str) -> Rect {
+        let node = tree.nodes.iter().find(|n| n.value() == Some(text));
+        bounds(node.unwrap_or_else(|| panic!("{case}: no node for {text:?}")))
+    }
+
+    /// Asserts that the panel's title and body of `view`, if it shows the
+    /// panel, are laid out whole, lie inside the frame and below the badge.
+    fn panel_fits(tree: &Tree, view: &StateView, strings: &Strings, case: &str) {
+        let Picture::Panel { title, body } = view.picture else {
+            return;
+        };
+        let frame = bounds(image(tree));
+        let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
+        for id in [title, body] {
+            let text = strings.label(id);
+            assert!(!one_galley(tree, &text, case).elided, "{case} {id}: cut");
+            let area = label_bounds(tree, &text, case);
+            let inside = frame.contains_rect(area);
+            assert!(inside, "{case} {id}: {area:?} outside {frame:?}");
+            let below = area.top() >= badge.bottom();
+            assert!(below, "{case} {id}: {area:?} reaches the badge {badge:?}");
+        }
+    }
+
     /// Every view with a strip, every badge (with the application name
-    /// "Zoom" or none) and the panel, in every shipped locale and the
-    /// pseudo-locale: no text is cut and the strip stays inside the frame.
-    /// The per-system wording of the permission panel is a later step;
-    /// until then every system shows the same strings, checked here once.
-    /// A very long application name may still be cut in the one-row badge,
-    /// with an ellipsis; the badge then keeps its own row.
+    /// "Zoom" or none) and the permission panel, in every shipped locale and
+    /// the pseudo-locale, worded for each of the three systems: no text is
+    /// cut, the strip and the panel stay inside the frame, and neither
+    /// reaches the badge. A very long application name may still be cut in
+    /// the one-row badge, with an ellipsis; the badge then keeps its own row.
     #[test]
     fn no_strip_text_is_ever_cut() {
-        for locale in LOCALES {
-            let strings = Strings::new(locale);
+        // One context for every pass: building one loads the fonts.
+        let ctx = themed();
+        for (locale, system) in LOCALES
+            .into_iter()
+            .flat_map(|locale| SYSTEMS.map(|system| (locale, system)))
+        {
+            let strings = Strings::for_system(locale, system);
             for view in one_view_per_row() {
-                let tree = shown(&view, &strings);
-                let frame = bounds(image(&tree));
-                let badge = strings.text(&view.badge);
-                for galley in galleys_of(&tree, &badge) {
-                    assert!(!galley.elided, "{locale:?} {:?}: badge cut", view.row);
-                    assert_eq!(galley.rows.len(), 1, "{locale:?} {:?}", view.row);
-                }
-                let Some(message) = view.strip() else {
-                    continue;
-                };
-                let sentence = strings.text(message);
-                let galleys = galleys_of(&tree, &sentence);
-                assert_eq!(galleys.len(), 1, "{locale:?} {:?}", view.row);
-                assert!(!galleys[0].elided, "{locale:?} {:?}: strip cut", view.row);
-                let node = tree
-                    .nodes
-                    .iter()
-                    .find(|node| node.value() == Some(sentence.as_str()))
-                    .expect("no strip node");
-                let inside = frame.contains_rect(bounds(node));
-                assert!(inside, "{locale:?} {:?}: strip outside the frame", view.row);
+                let case = format!("{locale:?} {system:?} {:?}", view.row);
+                let strip_shown = view.strip().is_some();
+                let shown = pass(&view, None, strip_shown);
+                let tree = draw(&ctx, Vec::new(), &shown, &strings).0;
+                strip_fits(&tree, &view, &strings, &case);
+                panel_fits(&tree, &view, &strings, &case);
             }
         }
+    }
+
+    /// Asserts that the badge of `view` is one whole row, and that its strip,
+    /// if any, is whole, inside the frame and below the badge: the strip's
+    /// fill begins `space::X3` above its text.
+    fn strip_fits(tree: &Tree, view: &StateView, strings: &Strings, case: &str) {
+        let badge_text = strings.text(&view.badge);
+        let galley = one_galley(tree, &badge_text, case);
+        assert!(!galley.elided, "{case}: badge cut");
+        assert_eq!(galley.rows.len(), 1, "{case}");
+        let Some(message) = view.strip() else {
+            return;
+        };
+        let sentence = strings.text(message);
+        assert!(
+            !one_galley(tree, &sentence, case).elided,
+            "{case}: strip cut"
+        );
+        let frame = bounds(image(tree));
+        let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
+        let text = label_bounds(tree, &sentence, case);
+        assert!(frame.contains_rect(text), "{case}: strip outside the frame");
+        let top = text.top() - space::X3;
+        assert!(
+            top >= badge.bottom(),
+            "{case}: strip at {top} reaches the badge {badge:?}"
+        );
     }
 
     /// Exactly one `[...]` unit of the pseudo-locale.
@@ -695,28 +750,20 @@ mod tests {
 
     #[test]
     fn every_rendered_string_is_one_pseudo_unit_inside_the_window() {
-        let strings = Strings::new(Locale::Pseudo);
-        for view in one_view_per_row() {
-            let tree = shown(&view, &strings);
-            for node in &tree.nodes {
-                let area = bounds(node);
-                let inside = area.left() >= 0.0 && area.right() <= size::WINDOW_WIDTH;
-                assert!(inside, "{:?} {:?} {area:?}", view.row, node.role());
-                for text in [node.label(), node.value()].into_iter().flatten() {
-                    assert!(one_unit(text), "{text:?}");
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            for view in one_view_per_row() {
+                let case = format!("{system:?} {:?}", view.row);
+                let tree = shown(&view, &strings);
+                for node in &tree.nodes {
+                    let area = bounds(node);
+                    let inside = area.left() >= 0.0 && area.right() <= size::WINDOW_WIDTH;
+                    assert!(inside, "{case} {:?} {area:?}", node.role());
+                    for text in [node.label(), node.value()].into_iter().flatten() {
+                        assert!(one_unit(text), "{case} {text:?}");
+                    }
                 }
-            }
-            if let Picture::Panel { title, body } = view.picture {
-                let frame = bounds(image(&tree));
-                for id in [title, body] {
-                    let text = strings.label(id);
-                    let node = tree.nodes.iter().find(|n| n.value() == Some(text.as_str()));
-                    let area = bounds(node.expect("no panel node"));
-                    assert!(
-                        frame.contains_rect(area),
-                        "{id}: {area:?} outside {frame:?}"
-                    );
-                }
+                panel_fits(&tree, &view, &strings, &case);
             }
         }
     }
