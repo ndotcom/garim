@@ -5,9 +5,9 @@
 # `crates/garim-capture/examples/spike_s3.rs`, or `v4l2-ctl`'s reading of
 # the same device, with the in-use probe `scripts/camera_in_use_linux.sh`
 # beside it, under the guards below. Run inside the Linux guest; bash 5, no
-# root. The example was on nokhwa's Video4Linux backend when this runner
-# measured it; it is now on the capture trait, which has no Linux backend
-# until ADR-0016's lands, so it exits 7 and the runner records `exit=7`.
+# root. `case` still passes the arguments of the nokhwa-based example this
+# runner measured (`open --index <n> ...`); the example now answers them with
+# its usage error (`exit=2`) until the runner is rewritten for the capture trait.
 #
 #   run_spike_s3_linux.sh [--crash-report-deviation-approved] <scratch dir> list
 #   run_spike_s3_linux.sh [--crash-report-deviation-approved] <scratch dir> case <n> closest <width>x<height> <YUYV|MJPEG> | highest-rate | none
@@ -91,6 +91,8 @@
 #
 # Exit status: 0 the run was measured (its own result is in `exit=`); 1
 # `list` failed; 2 usage; 3 a guard refused.
+# `case` and `system-rate` refuse unless GARIM_OPEN_REAL_CAMERA is set as
+# .claude/rules/engineering.md asks; `list` opens each node, starts no stream.
 
 set -euo pipefail
 
@@ -111,7 +113,7 @@ apport_log=/var/log/apport.log
 core_pattern_file=/proc/sys/kernel/core_pattern
 
 usage() {
-  sed -n '10,12p' "$self" | sed 's/^#   /usage: /' >&2
+  sed -n '12,14p' "$self" | sed 's/^#   /usage: /' >&2
   exit 2
 }
 
@@ -345,6 +347,15 @@ guard_pipewire() {
 print_device_state() {
   echo "--- device state before the run"
   v4l2-ctl -d "$1" --get-fmt-video --get-parm 2>&1 || echo "device_state=unknown (exit $?)"
+}
+
+# The example refuses `open` by itself; this also covers `system-rate`,
+# where v4l2-ctl opens the device (.claude/rules/engineering.md,
+# "Checks on a real camera"). The script never sets the variable.
+guard_real_camera() {
+  [ "${GARIM_OPEN_REAL_CAMERA-}" = "the-developer-is-present" ] ||
+    refuse "GARIM_OPEN_REAL_CAMERA is not set as .claude/rules/engineering.md asks: this mode opens the camera"
+  echo "real_camera_gate=set"
 }
 
 # --- crash traces ---------------------------------------------------------
@@ -591,6 +602,7 @@ mode_case() {
   shift
   check_case_words "$@"
   check_device "$path"
+  guard_real_camera
   [ -x "$example" ] || refuse "build the example first: $example"
   guard_capture "$example"
   if [ "$1" = "closest" ] && ! closest_offered "$2" "$3"; then
@@ -638,6 +650,7 @@ mode_system_rate() {
   [[ $pixel_format =~ ^[A-Z0-9]{4}$ ]] || usage
   width=${size%x*} height=${size#*x}
   check_device "$path"
+  guard_real_camera
   command -v v4l2-ctl >/dev/null || refuse "v4l2-ctl is not installed"
   guard_capture "$(command -v v4l2-ctl)"
   guard_pipewire "$path"

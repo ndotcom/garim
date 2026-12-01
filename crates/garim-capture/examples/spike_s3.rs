@@ -19,14 +19,22 @@
 //! reopens, and prints the time from the device's return to the first
 //! frame, and every generation change.
 //!
+//! `open` and `watch` refuse unless `GARIM_OPEN_REAL_CAMERA` is
+//! `the-developer-is-present` (`.claude/rules/engineering.md`, "Checks on a
+//! real camera", says who may set it and when). No script sets it. The value
+//! is in the repository: the gate stops an accidental run, not a deliberate
+//! one. `list` needs no variable: it starts no stream.
+//!
 //! Privacy: frames are converted by the backend into its pool; this tool
 //! keeps only each frame's stamp. Nothing is shown, stored or logged.
 //!
-//! Exit status: 0 done; 1 output failed; 2 usage; 3 no camera permission
+//! Exit status: 0 done; 1 output failed; 2 usage, or
+//! `open`/`watch` without the variable; 3 no camera permission
 //! after 30 s of retries; 5 a capture error (`error_step=` names the step,
 //! `error=` the kind and recovery); 6 excluded or unknown device; 7 this
 //! system has no capture backend.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::process::ExitCode;
@@ -52,6 +60,19 @@ const FRAME_WAIT: Duration = Duration::from_secs(2);
 const USAGE: &str = "usage: spike_s3 list
        spike_s3 open [--exclude <id>] <id> <width>x<height> <fps|max>
        spike_s3 watch <id> <width>x<height> <fps>";
+
+const CONSENT_VARIABLE: &str = "GARIM_OPEN_REAL_CAMERA";
+const CONSENT_VALUE: &str = "the-developer-is-present";
+/// Names the variable but not its value, so that a pasted error line is not
+/// a working command.
+const REFUSAL: &str = "open and watch need GARIM_OPEN_REAL_CAMERA; see \
+.claude/rules/engineering.md, \"Checks on a real camera\", and the top of \
+crates/garim-capture/examples/spike_s3.rs";
+
+/// Whether `consent` is exactly the value: no trimming, no case folding.
+fn consents(consent: Option<&OsStr>) -> bool {
+    consent == Some(OsStr::new(CONSENT_VALUE))
+}
 
 /// The rate an `open` asks for.
 #[derive(Debug, PartialEq)]
@@ -240,8 +261,8 @@ fn step<T>(
     result.map_err(|error| Failure::Capture { step: name, error })
 }
 
-fn list(out: &mut impl Write) -> Result<(), Failure> {
-    let devices = step(out, "devices", || SystemCapture.devices())?;
+fn list(out: &mut impl Write, capture: &impl Capture) -> Result<(), Failure> {
+    let devices = step(out, "devices", || capture.devices())?;
     for (index, device) in devices.iter().enumerate() {
         // The name goes last: it may hold spaces, tabs or `=`.
         writeln!(
@@ -254,11 +275,15 @@ fn list(out: &mut impl Write) -> Result<(), Failure> {
 }
 
 /// A listed device that is not excluded.
-fn checked_id(id: &str, exclude: Option<&str>) -> Result<DeviceId, Failure> {
+fn checked_id(
+    capture: &impl Capture,
+    id: &str,
+    exclude: Option<&str>,
+) -> Result<DeviceId, Failure> {
     if exclude == Some(id) {
         return Err(Failure::Device(format!("{id} is excluded")));
     }
-    let devices = SystemCapture.devices().map_err(|error| Failure::Capture {
+    let devices = capture.devices().map_err(|error| Failure::Capture {
         step: "devices",
         error,
     })?;
@@ -270,13 +295,15 @@ fn checked_id(id: &str, exclude: Option<&str>) -> Result<DeviceId, Failure> {
 }
 
 /// The highest whole rate a format of `size` lists, for `max`.
-fn highest_rate(id: &DeviceId, size: FrameSize) -> Result<NonZeroU32, Failure> {
-    let formats = SystemCapture
-        .formats(id)
-        .map_err(|error| Failure::Capture {
-            step: "formats",
-            error,
-        })?;
+fn highest_rate(
+    capture: &impl Capture,
+    id: &DeviceId,
+    size: FrameSize,
+) -> Result<NonZeroU32, Failure> {
+    let formats = capture.formats(id).map_err(|error| Failure::Capture {
+        step: "formats",
+        error,
+    })?;
     let highest = formats
         .iter()
         .filter(|format| format.size == size)
@@ -361,10 +388,10 @@ fn open<S: Capture>(
     size: FrameSize,
     rate: &Rate,
 ) -> Result<(), Failure> {
-    let id = checked_id(id, exclude)?;
+    let id = checked_id(&tool.capture, id, exclude)?;
     let fps = match rate {
         Rate::Fps(fps) => *fps,
-        Rate::Max => highest_rate(&id, size)?,
+        Rate::Max => highest_rate(&tool.capture, &id, size)?,
     };
     writeln!(out, "case={}x{} fps={fps}", size.width(), size.height())?;
     let (camera, mut receivers) = open_camera(out, tool, &id, request(size, fps))?;
@@ -439,9 +466,13 @@ fn stdin_lines() -> Receiver<String> {
 }
 
 /// Polls the device list every 250 ms until `id` is listed again.
-fn wait_for_device(out: &mut impl Write, id: &DeviceId) -> Result<(), Failure> {
+fn wait_for_device(
+    out: &mut impl Write,
+    capture: &impl Capture,
+    id: &DeviceId,
+) -> Result<(), Failure> {
     loop {
-        if SystemCapture
+        if capture
             .devices()
             .is_ok_and(|devices| devices.iter().any(|d| d.id == *id))
         {
@@ -497,7 +528,7 @@ impl<S: Capture> Watching<S> {
                 if error.recovery == Recovery::Fatal {
                     return Err(Failure::NoBackend);
                 }
-                wait_for_device(out, id)?;
+                wait_for_device(out, &tool.capture, id)?;
                 self.returned = Some(Instant::now());
                 self.reopen(out, tool, id, request)
             }
@@ -535,7 +566,7 @@ fn watch<S: Capture>(
     size: FrameSize,
     fps: NonZeroU32,
 ) -> Result<(), Failure> {
-    let id = checked_id(id, None)?;
+    let id = checked_id(&tool.capture, id, None)?;
     let request = request(size, fps);
     let commands = stdin_lines();
     let mut watching = Watching::<S> {
@@ -564,34 +595,45 @@ fn watch<S: Capture>(
     }
 }
 
-fn run(out: &mut impl Write) -> Result<(), Failure> {
-    if let Err(error) = SystemCapture.devices()
+/// Parses, refuses `open` and `watch` without the consent value before any
+/// call into `tool.capture`, checks that the system has a backend, then
+/// runs the command.
+fn run<S: Capture>(
+    out: &mut impl Write,
+    tool: &Tool<S>,
+    args: &[String],
+    consent: Option<&OsStr>,
+) -> Result<(), Failure> {
+    let command = parse_args(args).map_err(Failure::Usage)?;
+    if matches!(command, Command::Open { .. } | Command::Watch { .. }) && !consents(consent) {
+        return Err(Failure::Usage(REFUSAL.to_owned()));
+    }
+    if let Err(error) = tool.capture.devices()
         && error.recovery == Recovery::Fatal
     {
         return Err(Failure::NoBackend);
     }
-    let tool = Tool {
-        capture: SystemCapture,
-        diagnostics: camera_diagnostics,
-    };
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_args(&args).map_err(Failure::Usage)? {
-        Command::List => list(out),
+    match command {
+        Command::List => list(out, &tool.capture),
         Command::Open {
             exclude,
             id,
             size,
             rate,
-        } => open(out, &tool, exclude.as_deref(), &id, size, &rate),
-        Command::Watch { id, size, fps } => watch(out, &tool, &id, size, fps),
+        } => open(out, tool, exclude.as_deref(), &id, size, &rate),
+        Command::Watch { id, size, fps } => watch(out, tool, &id, size, fps),
     }
 }
 
-/// Runs the tool and returns its exit status. Every camera has been
-/// dropped, so closed, by the time this returns.
-fn run_to_status() -> u8 {
+/// Runs the tool on this system's capture and returns its exit status.
+/// Every camera has been dropped, so closed, by the time this returns.
+fn run_to_status(args: &[String], consent: Option<&OsStr>) -> u8 {
+    let tool = Tool {
+        capture: SystemCapture,
+        diagnostics: camera_diagnostics,
+    };
     let mut out = io::stdout().lock();
-    let status = match run(&mut out) {
+    let status = match run(&mut out, &tool, args, consent) {
         Ok(()) => 0,
         Err(failure) => {
             // Nothing is left to report a failure to write these.
@@ -605,9 +647,12 @@ fn run_to_status() -> u8 {
 }
 
 /// The tool runs on another thread; the main thread serves what the
-/// system's capture needs of it until the tool is done.
+/// system's capture needs of it until the tool is done. The arguments and
+/// the consent variable are read here, before that thread exists.
 fn main() -> ExitCode {
-    let tool = std::thread::spawn(run_to_status);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let consent: Option<OsString> = std::env::var_os(CONSENT_VARIABLE);
+    let tool = std::thread::spawn(move || run_to_status(&args, consent.as_deref()));
     serve_main_thread_until(|| tool.is_finished());
     // A panic in the tool is status 101, as a panic in `main` would be.
     ExitCode::from(tool.join().unwrap_or(101))
@@ -615,6 +660,11 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::convert::Infallible;
+
+    use garim_capture::{Device, DeviceFormat};
+
     use super::*;
 
     fn args(line: &str) -> Vec<String> {
@@ -749,5 +799,165 @@ mod tests {
     fn error_lines_name_the_kind_and_the_recovery() {
         let error = StageError::capture(CaptureErrorKind::NotFound);
         assert_eq!(error_line(error), "error=NotFound recovery=WaitForDevice");
+    }
+
+    /// A camera system that counts every call: it lists `devices`, offers
+    /// no format and opens nothing (`NotFound`, never `Permission`, so no
+    /// retry loop sleeps).
+    #[derive(Default)]
+    struct Counting {
+        devices: Vec<Device>,
+        device_calls: Cell<u32>,
+        format_calls: Cell<u32>,
+        open_calls: Cell<u32>,
+    }
+
+    impl Counting {
+        fn listing(id: &str) -> Self {
+            Counting {
+                devices: vec![Device {
+                    id: DeviceId(id.to_owned()),
+                    name: "Counting".to_owned(),
+                }],
+                ..Counting::default()
+            }
+        }
+
+        fn calls(&self) -> u32 {
+            self.device_calls.get() + self.format_calls.get() + self.open_calls.get()
+        }
+    }
+
+    fn count(calls: &Cell<u32>) {
+        calls.set(calls.get() + 1);
+    }
+
+    impl Capture for Counting {
+        type Camera = Infallible;
+
+        fn devices(&self) -> Result<Vec<Device>, StageError> {
+            count(&self.device_calls);
+            Ok(self.devices.clone())
+        }
+
+        fn formats(&self, _: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
+            count(&self.format_calls);
+            Ok(Vec::new())
+        }
+
+        fn open(
+            &self,
+            _: &DeviceId,
+            _: CaptureRequest,
+        ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
+            count(&self.open_calls);
+            Err(StageError::capture(CaptureErrorKind::NotFound))
+        }
+    }
+
+    fn tool(capture: Counting) -> Tool<Counting> {
+        Tool {
+            capture,
+            diagnostics: |camera| match *camera {},
+        }
+    }
+
+    fn run_with(tool: &Tool<Counting>, line: &str, consent: Option<&str>) -> Result<(), Failure> {
+        run(&mut Vec::new(), tool, &args(line), consent.map(OsStr::new))
+    }
+
+    const GATED: [&str; 4] = [
+        "open ID 1280x720 30",
+        "open ID 1280x720 max",
+        "open --exclude X ID 1280x720 30",
+        "watch ID 1280x720 30",
+    ];
+
+    #[test]
+    fn a_refused_command_makes_no_call_into_the_backend() {
+        let consents = [
+            None,
+            Some(""),
+            Some("1"),
+            Some("the-developer-is-present "),
+            Some(" the-developer-is-present"),
+            Some("The-Developer-Is-Present"),
+            Some("the-developer-is-presen"),
+            Some("the-developer-is-present\n"),
+        ];
+        for line in GATED.into_iter().chain(["frobnicate"]) {
+            for consent in consents {
+                let tool = tool(Counting::listing("ID"));
+                let failure = run_with(&tool, line, consent).unwrap_err();
+                assert_eq!(failure.exit_status(), 2, "{line:?} with {consent:?}");
+                assert_eq!(tool.capture.calls(), 0, "{line:?} with {consent:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_exact_value_reaches_the_backend() {
+        for line in ["open ID 1280x720 30", "watch ID 1280x720 30"] {
+            let tool = tool(Counting::default());
+            let failure = run_with(&tool, line, Some(CONSENT_VALUE)).unwrap_err();
+            assert_eq!(failure.exit_status(), 6, "{line:?}");
+            assert!(tool.capture.calls() >= 1, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_with_the_value_is_refused_only_by_the_injected_backend() {
+        let tool = tool(Counting::listing("ID"));
+        let failure = run_with(&tool, "open ID 1280x720 30", Some(CONSENT_VALUE)).unwrap_err();
+        assert!(matches!(failure, Failure::Capture { step: "open", .. }));
+        assert_eq!(failure.exit_status(), 5);
+        assert!(tool.capture.device_calls.get() >= 1);
+        assert_eq!(tool.capture.open_calls.get(), 1);
+    }
+
+    #[test]
+    fn open_max_with_the_value_asks_the_injected_backend_for_formats() {
+        let tool = tool(Counting::listing("ID"));
+        let failure = run_with(&tool, "open ID 1280x720 max", Some(CONSENT_VALUE)).unwrap_err();
+        assert!(matches!(failure, Failure::Device(_)));
+        assert_eq!(failure.exit_status(), 6);
+        assert_eq!(tool.capture.format_calls.get(), 1);
+    }
+
+    #[test]
+    fn list_needs_no_variable() {
+        let tool = tool(Counting::default());
+        let mut out = Vec::new();
+        assert!(run(&mut out, &tool, &args("list"), None).is_ok());
+        assert!(tool.capture.calls() >= 1);
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with("start=devices "), "{out}");
+        assert!(lines[1].starts_with("done=devices "), "{out}");
+        assert!(!out.contains("index="), "{out}");
+    }
+
+    #[test]
+    fn the_variable_and_value_are_the_ones_the_runner_checks() {
+        assert_eq!(CONSENT_VARIABLE, "GARIM_OPEN_REAL_CAMERA");
+        let runner = include_str!("../../../scripts/run_spike_s3_linux.sh");
+        let check = format!("\"${{{CONSENT_VARIABLE}-}}\" = \"{CONSENT_VALUE}\"");
+        assert!(runner.contains(&check), "the runner lacks {check}");
+    }
+
+    #[test]
+    fn the_refusal_names_the_variable_and_not_the_value() {
+        for line in GATED {
+            let tool = tool(Counting::listing("ID"));
+            let mut err = Vec::new();
+            run_with(&tool, line, None)
+                .unwrap_err()
+                .report(&mut err)
+                .unwrap();
+            let err = String::from_utf8(err).unwrap();
+            assert!(err.contains(CONSENT_VARIABLE), "{err}");
+            assert!(!err.contains(CONSENT_VALUE), "{err}");
+        }
     }
 }
