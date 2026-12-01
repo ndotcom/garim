@@ -23,6 +23,8 @@ pub mod pipeline;
 pub mod platform;
 pub mod settings;
 pub mod start;
+#[cfg(test)]
+pub(crate) mod test_log;
 pub mod theme;
 pub mod view_model;
 pub mod window;
