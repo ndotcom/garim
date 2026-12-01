@@ -71,6 +71,25 @@ accepting, on 2026-11-30.
   costs, with a number in `BUDGETS.md`; whether a new dependency is
   needed for it is asked then.
 
+**Proposed amendment (2026-12-02, not yet accepted): `garim-capture`
+exposes the capture clock and names the default device.** The sentence
+"Any crate that needs 'now' reads that clock itself, in its platform
+code" is replaced by: `garim-capture` reads the clock, in each backend,
+and exposes that one reading as `capture_now()`; another crate that
+needs "now" calls it. Reason: the readings need `unsafe`
+(`mach_continuous_time`, `clock_gettime`, `QueryPerformanceCounter`),
+which `rust.md` keeps out of `garim-app`, and a second definition could
+drift from the one that stamps frames. Considered: a reading in
+`garim-app`'s `platform` module (a new `unsafe` exception and a second
+definition). `garim-core` still only subtracts. On a system without a
+capture backend `capture_now` reads zero; no frame is stamped there.
+Also new in the crate's public surface: `Capture::default_device`, the
+first camera listed, never Garim Camera (Chromium's constraint code lets
+the first in the list win ties,
+`media_stream_constraints_util_video_device.cc` L1039 at 77587a9c); the
+system's default camera where the system names one is added by a later
+task, after a measurement on a Mac.
+
 ### Consequences
 
 - Good, because the shared frame type needs no colour field and every
