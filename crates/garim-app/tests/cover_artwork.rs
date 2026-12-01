@@ -14,8 +14,10 @@
 #[expect(dead_code, reason = "this binary uses only part of the harness")]
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 use garim_app::artwork::{cover_factory, load};
 use garim_app::pipeline::Settings;
@@ -88,29 +90,96 @@ fn each_emoji_choice_is_its_own_picture() {
     }
 }
 
-/// The byte length of each Noto Emoji source as recorded when it was
-/// fetched (its SHA-256 is in `assets/covers/SOURCES.md`). No SHA-256
-/// implementation is in the dependency tree yet, so this checks the
-/// length and that `SOURCES.md` records a hash for the file; the hash
-/// itself is checked once a SHA-256 crate is a dependency (#78).
-#[test]
-fn every_bundled_emoji_svg_has_its_recorded_length_and_a_recorded_hash() {
-    let lengths = [3153, 7425, 2416, 3625, 56726, 57652];
-    let sources = std::fs::read_to_string(covers_dir().join("SOURCES.md")).unwrap();
-    for ((_, name), length) in CHOICES.into_iter().zip(lengths) {
-        let file = format!("emoji/{name}.svg");
-        let bytes = std::fs::read(covers_dir().join(&file)).unwrap();
-        assert_eq!(bytes.len(), length, "{file}");
-        let row = sources
-            .lines()
-            .find(|line| line.starts_with(&format!("| `{file}` |")))
-            .unwrap_or_else(|| panic!("no row for {file}"));
-        let hash = row.trim_end_matches(['|', ' ', '`']).rsplit('`').next();
-        assert!(
-            hash.is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
-            "{row}"
-        );
+/// The `(path, SHA-256)` rows of a `SOURCES.md`: table rows whose first
+/// cell is a path in backticks and whose last backticked value is 64 hex
+/// digits.
+fn recorded_hashes(sources: &str) -> Vec<(String, String)> {
+    sources
+        .lines()
+        .filter_map(|line| {
+            let mut quoted = line.strip_prefix("| `")?.split('`').step_by(2);
+            let path = quoted.next()?;
+            let hash = quoted.last()?;
+            let is_hash = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            is_hash.then(|| (path.to_owned(), hash.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
+/// What is wrong in `dir` against its `SOURCES.md`: a recorded file that
+/// is missing or whose SHA-256 differs, and a file under `emoji/` or
+/// `mask/` with no row.
+fn hash_mismatches(dir: &Path) -> Vec<String> {
+    let sources = std::fs::read_to_string(dir.join("SOURCES.md")).unwrap();
+    let rows = recorded_hashes(&sources);
+    let mut wrong = Vec::new();
+    for (path, hash) in &rows {
+        match std::fs::read(dir.join(path)) {
+            Ok(bytes) => {
+                let actual: String = Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if actual != *hash {
+                    wrong.push(format!("{path}: hash differs"));
+                }
+            }
+            Err(_) => wrong.push(format!("{path}: missing")),
+        }
     }
+    for folder in ["emoji", "mask"] {
+        for entry in std::fs::read_dir(dir.join(folder)).unwrap() {
+            let path = format!("{folder}/{}", entry.unwrap().file_name().to_string_lossy());
+            if !rows.iter().any(|(recorded, _)| *recorded == path) {
+                wrong.push(format!("{path}: no row"));
+            }
+        }
+    }
+    wrong
+}
+
+#[test]
+fn every_bundled_file_matches_its_recorded_hash() {
+    let rows = recorded_hashes(&std::fs::read_to_string(covers_dir().join("SOURCES.md")).unwrap());
+    // Six SVGs and six PNGs of the emoji, two licence files, the mask's
+    // SVG and PNG.
+    assert_eq!(rows.len(), 16, "{rows:?}");
+    assert_eq!(hash_mismatches(&covers_dir()), Vec::<String>::new());
+}
+
+#[test]
+fn a_changed_byte_a_missing_file_or_a_missing_row_is_caught() {
+    let copy = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("covers-hash-check");
+    let _ = std::fs::remove_dir_all(&copy);
+    for folder in ["emoji", "mask"] {
+        std::fs::create_dir_all(copy.join(folder)).unwrap();
+        for entry in std::fs::read_dir(covers_dir().join(folder)).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), copy.join(folder).join(entry.file_name())).unwrap();
+        }
+    }
+    let sources = std::fs::read_to_string(covers_dir().join("SOURCES.md")).unwrap();
+    let without_row: String = sources
+        .lines()
+        .filter(|line| !line.starts_with("| `emoji/emoji_u1f60e.png`"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(copy.join("SOURCES.md"), without_row).unwrap();
+    let changed = copy.join("emoji/emoji_u1f431.png");
+    let mut bytes = std::fs::read(&changed).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&changed, bytes).unwrap();
+    std::fs::remove_file(copy.join("mask/mask.svg")).unwrap();
+    let mut wrong = hash_mismatches(&copy);
+    wrong.sort();
+    assert_eq!(
+        wrong,
+        [
+            "emoji/emoji_u1f431.png: hash differs",
+            "emoji/emoji_u1f60e.png: no row",
+            "mask/mask.svg: missing",
+        ]
+    );
 }
 
 /// Frame 1 with face A, drawn in the loop with the bundled pictures and
