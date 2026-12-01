@@ -26,3 +26,4 @@ the `/adr` skill.
 | [0018](0018-dumps-off-at-start-up.md) | The host switches off core dumps and error-report memory at start-up, by system calls of its own | accepted |
 | [0019](0019-where-the-host-finds-its-runtime-and-model.md) | The host finds the ONNX Runtime library and the model inside its own installation, at fixed places beside the executable | accepted |
 | [0020](0020-garims-own-top-bar-is-the-window-frame.md) | Garim's own top bar is the window frame: the system's buttons in a full-size content view on macOS, an undecorated transparent window on Windows and Linux | accepted |
+| [0021](0021-windows-transport-shared-section-polled.md) | Windows transport: a read-only shared section of three frame slots that the filter polls, and a table of readers | proposed |
