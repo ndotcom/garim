@@ -12,9 +12,10 @@
 //! which calls `get_default` in `src/dispatcher.rs`). With scoped capture,
 //! a test on another thread that reaches the same `warn!` first, with
 //! nothing set on its thread, caches "never", and the capturing test then
-//! sees nothing (tokio-rs/tracing issue 2743). With one global subscriber
-//! that is always interested at INFO, every callsite caches "enabled" and
-//! each thread keeps its own lines in its own buffer.
+//! sees nothing (tokio-rs/tracing issue 3611; issue 2874 describes the same
+//! "never" cached on the v0.1 line and never invalidated). With one global
+//! subscriber that is always interested at INFO, every callsite caches
+//! "enabled" and each thread keeps its own lines in its own buffer.
 //!
 //! Precedents: `tracing-test` (dbrgn/tracing-test, the macro's `lib.rs` and
 //! `internal.rs`) installs one subscriber for the process and ties events
@@ -149,6 +150,11 @@ mod tests {
         );
     }
 
+    /// Both captures are forced to overlap. A panic inside one capture
+    /// before a `wait` would show as a hang, not a failure; with the helper
+    /// as written the only panics before the body are the install check (no
+    /// other global subscriber exists in this binary) and the nesting check
+    /// (a fresh thread is never capturing), and `warn!` does not panic.
     #[test]
     fn a_capture_sees_only_its_own_threads_events() {
         let barrier = Arc::new(Barrier::new(2));
