@@ -40,7 +40,9 @@ paths:
   licenses` before adding; prefer rustls over openssl.
 - Platform gating with `#[cfg(target_os = "...")]` modules, never runtime
   string checks. Keep platform code behind a trait in `garim-vcam`, or
-  behind the capture trait in `garim-capture`'s backends (ADR-0013).
+  behind the capture trait in `garim-capture`'s backends (ADR-0013); the
+  exceptions are `garim-app`'s modules `harden`, `install` and
+  `platform`, as `engineering.md` names them (maintainer, 2026-12-01).
 - Tests: unit tests in the module; integration tests in `tests/`; use
   `insta` for structured snapshots and image-diff tests with a tolerance.
   Run the narrowest test first (`cargo nextest run -p <crate> -E 'test(x)'`).
