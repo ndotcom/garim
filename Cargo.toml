@@ -56,6 +56,11 @@ eframe = { version = "0.37", default-features = false, features = ["glow", "x11"
 egui = { version = "0.37", default-features = false }
 tray-icon = "0.27"
 fluent-bundle = "0.16"
+# The settings file (ADR-0007, A4 amendment): parsed and written as a
+# `toml::Table`, so no `serde` derive is needed.
+toml = "1.2.3"
+dirs = "7.0.0"
+serde_json = "1.0.154"
 proptest = "1"
 insta = "1"
 criterion = "0.8"

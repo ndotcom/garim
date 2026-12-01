@@ -1,0 +1,629 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tests of the settings file. Every file lives under a unique directory in
+//! the system's temp directory, removed by [`Scratch`]; no test touches the
+//! real configuration directory.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use proptest::prelude::*;
+
+use super::*;
+
+/// A unique directory, removed with everything in it when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "garim-settings-test-{}-{unique}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("settings.toml")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&self.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        make_writable(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn make_writable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+}
+
+fn table_of(path: &Path) -> toml::Table {
+    fs::read_to_string(path).unwrap().parse().unwrap()
+}
+
+/// The text of every warning logged on this thread while `run` runs.
+fn warnings_during<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = CaptureWarnings(Arc::clone(&seen));
+    let result = tracing::subscriber::with_default(subscriber, run);
+    let seen = seen.lock().unwrap().clone();
+    (result, seen)
+}
+
+/// Records each warning's message and fields as one line of text.
+struct CaptureWarnings(Arc<Mutex<Vec<String>>>);
+
+struct Text(String);
+
+impl tracing::field::Visit for Text {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={value:?}", field.name()));
+    }
+}
+
+impl tracing::Subscriber for CaptureWarnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Settings with every key away from its default.
+fn all_changed() -> UserSettings {
+    UserSettings {
+        style: CoverStyle::Emoji,
+        colour: Swatch::Blue,
+        mosaic: MosaicSize::Coarse,
+        emoji: EmojiChoice::Panda,
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        margin: CoverMargin::VeryGenerous,
+    }
+}
+
+#[test]
+fn missing_file_gives_defaults() {
+    let scratch = Scratch::new("missing");
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings, UserSettings::default());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn an_empty_file_gives_defaults() {
+    let scratch = Scratch::new("empty");
+    fs::write(scratch.file(), "").unwrap();
+    assert_eq!(load(&scratch.file()), UserSettings::default());
+}
+
+#[test]
+fn the_defaults_are_the_ones_the_spec_names() {
+    let defaults = UserSettings::default();
+    assert_eq!(defaults.style, CoverStyle::Mask);
+    assert_eq!(defaults.colour, Swatch::White);
+    assert_eq!(defaults.mosaic, MosaicSize::Medium);
+    assert_eq!(defaults.emoji, EmojiChoice::Grinning);
+    assert_eq!(defaults.face_lost, FaceLost::Blur);
+    assert_eq!(defaults.face_lost_fill, WholeFrameFill::Solid);
+    assert_eq!(defaults.margin, CoverMargin::Generous);
+}
+
+#[test]
+fn invalid_toml_gives_defaults_and_one_warning() {
+    let scratch = Scratch::new("invalid-toml");
+    fs::write(scratch.file(), "style = \"emoji\"\nthis is not toml [[").unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings, UserSettings::default());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn an_oversized_file_gives_defaults() {
+    let scratch = Scratch::new("oversized");
+    // Valid TOML, a valid key first, then padding past 64 KiB.
+    let text = format!("style = \"emoji\"\n# {}\n", "x".repeat(64 * 1024));
+    fs::write(scratch.file(), text).unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings, UserSettings::default());
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn invalid_value_falls_back_per_key() {
+    let scratch = Scratch::new("invalid-value");
+    fs::write(
+        scratch.file(),
+        "style = \"emoji\"\ncolour = \"chartreuse\"\nmargin = \"snug\"\n",
+    )
+    .unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.style, CoverStyle::Emoji);
+    assert_eq!(settings.colour, Swatch::White);
+    assert_eq!(settings.margin, CoverMargin::Snug);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+#[test]
+fn wrong_type_value_falls_back_per_key() {
+    let scratch = Scratch::new("wrong-type");
+    fs::write(
+        scratch.file(),
+        "colour = 3\nstyle = {}\nmosaic = \"fine\"\nemoji = [\"cat\"]\n",
+    )
+    .unwrap();
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings.colour, Swatch::White);
+    assert_eq!(settings.style, CoverStyle::Mask);
+    assert_eq!(settings.emoji, EmojiChoice::Grinning);
+    assert_eq!(settings.mosaic, MosaicSize::Fine);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+}
+
+#[test]
+fn warning_names_key_not_value() {
+    let scratch = Scratch::new("warning");
+    fs::write(scratch.file(), "colour = \"secret-value-7f3a\"\n").unwrap();
+    let (_, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("colour"), "{warnings:?}");
+    assert!(!warnings[0].contains("secret-value-7f3a"), "{warnings:?}");
+}
+
+#[test]
+fn unknown_keys_are_ignored() {
+    let scratch = Scratch::new("unknown-ignored");
+    fs::write(
+        scratch.file(),
+        "from-a-newer-build = 4\n[section]\nx = 1\nstyle = \"mosaic\"\n",
+    )
+    .unwrap();
+    // `style` above is inside `[section]`, so it is not the top-level key.
+    let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+    assert_eq!(settings, UserSettings::default());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn unknown_keys_survive_a_save() {
+    let scratch = Scratch::new("unknown-kept");
+    fs::write(
+        scratch.file(),
+        "from-a-newer-build = 4\nstyle = \"mosaic\"\n[section]\nx = 1\n",
+    )
+    .unwrap();
+    save(&scratch.file(), &all_changed()).unwrap();
+    let table = table_of(&scratch.file());
+    assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
+    assert_eq!(table["section"]["x"].as_integer(), Some(1));
+    assert_eq!(table["style"].as_str(), Some("emoji"));
+    assert_eq!(load(&scratch.file()), all_changed());
+}
+
+#[test]
+fn save_over_an_unparseable_file_writes_the_known_keys() {
+    let scratch = Scratch::new("unparseable");
+    fs::write(scratch.file(), "not toml [[").unwrap();
+    save(&scratch.file(), &all_changed()).unwrap();
+    assert_eq!(table_of(&scratch.file()).len(), 7);
+    assert_eq!(load(&scratch.file()), all_changed());
+}
+
+/// The number of variants of each type, pinned by exhaustive matches: a new
+/// variant does not compile here until its count is raised, and then
+/// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
+/// in `settings.rs` lists it too, so no variant can load as the default.
+fn variant_counts() -> [(usize, usize); 8] {
+    let style = |it: CoverStyle| match it {
+        CoverStyle::Mask | CoverStyle::WholeFace | CoverStyle::Mosaic | CoverStyle::Emoji => 4,
+    };
+    let swatch = |it: Swatch| match it {
+        Swatch::White
+        | Swatch::Beige
+        | Swatch::Pink
+        | Swatch::Blue
+        | Swatch::Sky
+        | Swatch::Black => 6,
+    };
+    let mosaic = |it: MosaicSize| match it {
+        MosaicSize::Fine | MosaicSize::Medium | MosaicSize::Coarse => 3,
+    };
+    let emoji = |it: EmojiChoice| match it {
+        EmojiChoice::Grinning
+        | EmojiChoice::Joy
+        | EmojiChoice::Sunglasses
+        | EmojiChoice::Cat
+        | EmojiChoice::Dog
+        | EmojiChoice::Panda => 6,
+    };
+    let face_lost = |it: FaceLost| match it {
+        FaceLost::Blur | FaceLost::Cover | FaceLost::AsIs => 3,
+    };
+    let fill = |it: WholeFrameFill| match it {
+        WholeFrameFill::Solid | WholeFrameFill::Image => 2,
+    };
+    let margin = |it: CoverMargin| match it {
+        CoverMargin::Snug | CoverMargin::Generous | CoverMargin::VeryGenerous => 3,
+    };
+    // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
+    // it, so a new face-lost variant in the core must be mapped there too.
+    let face_lost_setting = |it: FaceLostSetting| match it {
+        FaceLostSetting::StrongBlur
+        | FaceLostSetting::WholeFrameCover(_)
+        | FaceLostSetting::ShowAsIs => 3,
+    };
+    [
+        (style(ALL_STYLES[0]), ALL_STYLES.len()),
+        (swatch(ALL_SWATCHES[0]), ALL_SWATCHES.len()),
+        (mosaic(ALL_MOSAICS[0]), ALL_MOSAICS.len()),
+        (emoji(ALL_EMOJI[0]), ALL_EMOJI.len()),
+        (face_lost(ALL_FACE_LOST[0]), ALL_FACE_LOST.len()),
+        (fill(ALL_FILLS[0]), ALL_FILLS.len()),
+        (margin(ALL_MARGINS[0]), ALL_MARGINS.len()),
+        (
+            face_lost_setting(FaceLostSetting::StrongBlur),
+            ALL_FACE_LOST.len(),
+        ),
+    ]
+}
+
+#[test]
+fn every_type_lists_all_its_variants() {
+    for (index, (count, listed)) in variant_counts().into_iter().enumerate() {
+        assert_eq!(count, listed, "type {index}");
+    }
+    // No array lists a variant twice, which would hide a missing one.
+    fn distinct<T: PartialEq>(all: &[T]) -> bool {
+        all.iter()
+            .enumerate()
+            .all(|(i, it)| all.iter().skip(i + 1).all(|other| other != it))
+    }
+    assert!(distinct(&ALL_STYLES));
+    assert!(distinct(&ALL_SWATCHES));
+    assert!(distinct(&ALL_MOSAICS));
+    assert!(distinct(&ALL_EMOJI));
+    assert!(distinct(&ALL_FACE_LOST));
+    assert!(distinct(&ALL_FILLS));
+    assert!(distinct(&ALL_MARGINS));
+}
+
+/// Every combination of every key's values.
+fn every_combination() -> Vec<UserSettings> {
+    let mut all = Vec::new();
+    for style in ALL_STYLES {
+        for colour in ALL_SWATCHES {
+            for mosaic in ALL_MOSAICS {
+                for emoji in ALL_EMOJI {
+                    for face_lost in ALL_FACE_LOST {
+                        for face_lost_fill in ALL_FILLS {
+                            for margin in ALL_MARGINS {
+                                all.push(UserSettings {
+                                    style,
+                                    colour,
+                                    mosaic,
+                                    emoji,
+                                    face_lost,
+                                    face_lost_fill,
+                                    margin,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    all
+}
+
+#[test]
+fn every_value_round_trips() {
+    // Every combination through the file's text form, in memory: a save
+    // syncs to disk, which for all 2592 takes minutes on macOS.
+    let all = every_combination();
+    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 3 * 2 * 3);
+    for settings in all {
+        assert_eq!(settings_from(&text_form(&settings)), settings);
+    }
+    // And every value of every key through the file itself.
+    let scratch = Scratch::new("round-trip");
+    for step in 0..6 {
+        let settings = UserSettings {
+            style: ALL_STYLES[step % ALL_STYLES.len()],
+            colour: ALL_SWATCHES[step],
+            mosaic: ALL_MOSAICS[step % ALL_MOSAICS.len()],
+            emoji: ALL_EMOJI[step],
+            face_lost: ALL_FACE_LOST[step % ALL_FACE_LOST.len()],
+            face_lost_fill: ALL_FILLS[step % ALL_FILLS.len()],
+            margin: ALL_MARGINS[step % ALL_MARGINS.len()],
+        };
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(load(&scratch.file()), settings);
+    }
+}
+/// The table `save` writes for `settings` into an empty file, after a trip
+/// through its text.
+fn text_form(settings: &UserSettings) -> toml::Table {
+    let mut table = toml::Table::new();
+    write_keys(&mut table, settings);
+    table.to_string().parse().unwrap()
+}
+
+#[test]
+fn the_fill_survives_a_face_lost_setting_other_than_cover() {
+    let scratch = Scratch::new("fill-kept");
+    for face_lost in [FaceLost::Blur, FaceLost::AsIs] {
+        let settings = UserSettings {
+            face_lost,
+            face_lost_fill: WholeFrameFill::Image,
+            ..UserSettings::default()
+        };
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(load(&scratch.file()).face_lost_fill, WholeFrameFill::Image);
+    }
+}
+
+#[test]
+fn file_names_match_the_module_doc() {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for settings in every_combination() {
+        for (key, value) in text_form(&settings) {
+            let pair = (key, value.as_str().unwrap().to_owned());
+            if !seen.contains(&pair) {
+                seen.push(pair);
+            }
+        }
+    }
+    seen.sort();
+    let expected: Vec<(String, String)> = [
+        ("colour", "beige"),
+        ("colour", "black"),
+        ("colour", "blue"),
+        ("colour", "pink"),
+        ("colour", "sky"),
+        ("colour", "white"),
+        ("emoji", "cat"),
+        ("emoji", "dog"),
+        ("emoji", "grinning"),
+        ("emoji", "joy"),
+        ("emoji", "panda"),
+        ("emoji", "sunglasses"),
+        ("face-lost", "as-is"),
+        ("face-lost", "blur"),
+        ("face-lost", "cover"),
+        ("face-lost-fill", "image"),
+        ("face-lost-fill", "solid"),
+        ("margin", "generous"),
+        ("margin", "snug"),
+        ("margin", "very-generous"),
+        ("mosaic", "coarse"),
+        ("mosaic", "fine"),
+        ("mosaic", "medium"),
+        ("style", "emoji"),
+        ("style", "mask"),
+        ("style", "mosaic"),
+        ("style", "whole-face"),
+    ]
+    .iter()
+    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+    .collect();
+    assert_eq!(seen, expected);
+}
+
+proptest! {
+    #[test]
+    fn arbitrary_text_never_panics(bytes in proptest::collection::vec(any::<u8>(), 0..512)) {
+        let scratch = Scratch::new("arbitrary");
+        fs::write(scratch.file(), &bytes).unwrap();
+        let _ = load(&scratch.file());
+    }
+}
+
+#[test]
+fn write_is_atomic_and_leaves_no_temp_file() {
+    let scratch = Scratch::new("atomic");
+    save(&scratch.file(), &all_changed()).unwrap();
+    assert_eq!(scratch.names(), ["settings.toml"]);
+    save(&scratch.file(), &UserSettings::default()).unwrap();
+    assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_save_leaves_the_old_file_byte_identical() {
+    let scratch = Scratch::new("unwritable-dir");
+    save(&scratch.file(), &all_changed()).unwrap();
+    let before = fs::read(scratch.file()).unwrap();
+    // The file stays writable; only its directory is not, so an in-place
+    // write would succeed and a temp file cannot be made.
+    set_mode(&scratch.0, 0o555);
+    let result = save(&scratch.file(), &UserSettings::default());
+    make_writable(&scratch.0);
+    assert!(result.is_err());
+    assert_eq!(fs::read(scratch.file()).unwrap(), before);
+    assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_target_is_replaced_and_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new("read-only-target");
+    save(&scratch.file(), &UserSettings::default()).unwrap();
+    for mode in [0o444, 0o640] {
+        set_mode(&scratch.file(), mode);
+        save(&scratch.file(), &all_changed()).unwrap();
+        assert_eq!(load(&scratch.file()), all_changed());
+        let kept = fs::metadata(scratch.file()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(kept, mode);
+        save(&scratch.file(), &UserSettings::default()).unwrap();
+    }
+    assert_eq!(scratch.names(), ["settings.toml"]);
+}
+
+#[test]
+fn a_temp_file_left_by_this_process_does_not_block_a_save() {
+    let scratch = Scratch::new("own-temp");
+    let own = format!("settings.toml.{}.tmp", std::process::id());
+    fs::write(scratch.0.join(own), "left by a crashed run").unwrap();
+    save(&scratch.file(), &all_changed()).unwrap();
+    assert_eq!(scratch.names(), ["settings.toml"]);
+    assert_eq!(load(&scratch.file()), all_changed());
+}
+
+#[test]
+fn a_parent_that_is_a_file_fails_and_leaves_nothing_behind() {
+    let scratch = Scratch::new("parent-is-file");
+    fs::write(scratch.0.join("garim"), "a file, not a directory").unwrap();
+    let result = save(
+        &scratch.0.join("garim").join("settings.toml"),
+        &all_changed(),
+    );
+    assert!(result.is_err());
+    assert_eq!(scratch.names(), ["garim"]);
+    assert_eq!(
+        fs::read_to_string(scratch.0.join("garim")).unwrap(),
+        "a file, not a directory"
+    );
+}
+
+#[test]
+fn load_removes_stale_temp_files_but_not_this_process_own() {
+    let scratch = Scratch::new("stale");
+    let own = format!("settings.toml.{}.tmp", std::process::id());
+    fs::write(scratch.0.join("settings.toml.1.tmp"), "x").unwrap();
+    fs::write(scratch.0.join(&own), "x").unwrap();
+    fs::write(scratch.0.join("other.toml.1.tmp"), "x").unwrap();
+    let _ = load(&scratch.file());
+    let mut expected = vec!["other.toml.1.tmp".to_owned(), own];
+    expected.sort();
+    assert_eq!(scratch.names(), expected);
+}
+
+#[test]
+fn the_default_place_ends_in_garim_settings_toml() {
+    let path = default_path().unwrap();
+    let mut last_two = path.iter().rev().take(2);
+    assert_eq!(last_two.next().unwrap(), "settings.toml");
+    assert_eq!(last_two.next().unwrap(), "garim");
+}
+
+#[test]
+fn swatches_match_the_design_tokens() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/tokens.json");
+    let tokens: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let hex_of = |name: &str| -> String {
+        let token = tokens["color"]["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|token| token["name"] == name)
+            .unwrap();
+        let value = &token["value"];
+        assert_eq!(value["light"], value["dark"], "{name}");
+        value["light"].as_str().unwrap().to_owned()
+    };
+    for (swatch, token) in [
+        (Swatch::White, "mask-white"),
+        (Swatch::Beige, "mask-beige"),
+        (Swatch::Pink, "mask-pink"),
+        (Swatch::Blue, "mask-blue"),
+        (Swatch::Sky, "mask-sky"),
+        (Swatch::Black, "mask-black"),
+    ] {
+        let bgr = swatch.bgr();
+        let hex = format!("#{:02x}{:02x}{:02x}", bgr.red, bgr.green, bgr.blue);
+        assert_eq!(hex, hex_of(token), "{swatch:?}");
+    }
+    // One literal, so a swapped byte order fails even if the reading above
+    // were swapped the same way.
+    assert_eq!(
+        Swatch::Blue.bgr(),
+        Bgr {
+            blue: 0xd6,
+            green: 0x7f,
+            red: 0x4c
+        }
+    );
+}
+
+#[test]
+fn pipeline_settings_follow_the_user_settings() {
+    let settings = all_changed();
+    let pipeline = settings.pipeline();
+    assert_eq!(
+        pipeline.face_lost,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
+    );
+    assert_eq!(pipeline.margin, CoverMargin::VeryGenerous);
+    assert_eq!(
+        pipeline.render,
+        RenderSettings {
+            style: CoverStyle::Emoji,
+            colour: Swatch::Blue.bgr(),
+            mosaic: MosaicSize::Coarse,
+            emoji: EmojiChoice::Panda,
+        }
+    );
+    for (face_lost, fill, expected) in [
+        (
+            FaceLost::Blur,
+            WholeFrameFill::Image,
+            FaceLostSetting::StrongBlur,
+        ),
+        (
+            FaceLost::Cover,
+            WholeFrameFill::Solid,
+            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+        ),
+        (
+            FaceLost::AsIs,
+            WholeFrameFill::Image,
+            FaceLostSetting::ShowAsIs,
+        ),
+    ] {
+        let settings = UserSettings {
+            face_lost,
+            face_lost_fill: fill,
+            ..UserSettings::default()
+        };
+        assert_eq!(settings.pipeline().face_lost, expected);
+    }
+}

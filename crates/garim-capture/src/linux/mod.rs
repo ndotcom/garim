@@ -4,9 +4,9 @@
 //! through the [`calls::Calls`] seam so every driver value's check is
 //! tested without a device.
 //!
-//! Built in three steps (A6 on Linux). This step lists cameras and their
-//! formats; opening one fails with `Other` until step (b) adds streaming,
-//! and until then `SystemCapture` on Linux stays `NoBackend`.
+//! Built in three steps (A6 on Linux). This step lists cameras and opens
+//! one in YUYV (`stream.rs`); a camera whose chosen mode is Motion-JPEG is
+//! `FormatNotOffered` until step (c) adds the decode.
 //!
 //! Invariants: `unsafe` stays in `calls.rs`; only `/dev/video*` entries are
 //! ever opened; no pixel, card name, bus or path is logged. The wake pipe
@@ -22,15 +22,16 @@ mod choose;
 mod nodes;
 #[cfg(test)]
 mod scripted;
+mod stream;
 mod sys;
 
-use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 
 use garim_core::{CaptureErrorKind, StageError};
 
 use self::calls::Real;
-use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId};
+use self::stream::{Bounds, Running};
+use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
 use crate::handoff::FrameReceiver;
 
 /// Where the kernel's V4L2 nodes are.
@@ -49,8 +50,7 @@ fn known_node(device: &DeviceId) -> Result<PathBuf, StageError> {
 }
 
 impl Capture for V4l2 {
-    /// Never made until step (b).
-    type Camera = Infallible;
+    type Camera = V4l2Camera;
 
     /// The `/dev/video*` nodes that are cameras (`nodes.rs`); a node that
     /// does not open is left out. Fails with `Permission` only when no
@@ -69,12 +69,56 @@ impl Capture for V4l2 {
         Ok(modes.iter().map(choose::device_format).collect())
     }
 
-    /// Fails with `capture(Other)`: streaming is step (b) of the backend.
+    /// Opens `device` in YUYV on its own capture thread. Fails with `Busy`
+    /// while another camera of this process is open or the device is held
+    /// elsewhere; `NotFound` for an id that is not a camera node present
+    /// now; `Permission` when access is refused; `FormatNotOffered` when no
+    /// YUYV mode is chosen for the output (a size only Motion-JPEG reaches
+    /// included, until step (c)); `Other` for a driver value that does not
+    /// hold, or when the device has not answered within 10 s.
     fn open(
         &self,
-        _: &DeviceId,
-        _: CaptureRequest,
-    ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
-        Err(StageError::capture(CaptureErrorKind::Other))
+        device: &DeviceId,
+        request: CaptureRequest,
+    ) -> Result<(V4l2Camera, Vec<FrameReceiver>), StageError> {
+        let node = known_node(device)?;
+        let (running, receivers) = stream::start(Real, node, request, Bounds::REAL)?;
+        Ok((V4l2Camera { running }, receivers))
+    }
+}
+
+/// An open V4L2 camera. Dropping it closes it as [`Capture::Camera`]
+/// describes, waiting at most one second for the capture thread's
+/// teardown (`STREAMOFF`, unmapping, `REQBUFS(0)`, `close`); every
+/// receiver is closed before that teardown starts, and a thread still
+/// inside an ioctl after the second is detached. A capture thread stuck in
+/// an ioctl that never returns keeps the one-camera guard, so every later
+/// open in this process is `Busy` until the process restarts.
+///
+/// When capture ends with an error (an unplug, a driver error), the device
+/// is released at once, before the camera is dropped; the receivers keep
+/// reporting the error, and a new open stays `Busy` until this value drops.
+pub struct V4l2Camera {
+    running: Running<Real>,
+}
+
+impl std::fmt::Debug for V4l2Camera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("V4l2Camera").finish_non_exhaustive()
+    }
+}
+
+/// What `camera` has seen so far: always `Some` on Linux. `out_of_bounds`
+/// counts every frame skipped (flagged as damaged by the driver, or a
+/// length that does not hold the frame). Never fails.
+pub fn camera_diagnostics(camera: &V4l2Camera) -> Option<Diagnostics> {
+    Some(camera.running.diagnostics())
+}
+
+/// Sleeps in slices of 250 ms until `done` returns `true` between two
+/// slices: V4L2 needs no run loop on the main thread. Never fails.
+pub fn serve_main_thread_until(mut done: impl FnMut() -> bool) {
+    while !done() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
 }

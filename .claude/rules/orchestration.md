@@ -60,6 +60,22 @@ The built-in Explore and Plan agents ignore that variable; pass
 - Report the commands they ran with the real output, what they could not
   run and why, and anything they noticed outside their scope.
 
+## Test guests
+
+- Inside the test guests (the Linux and Windows virtual machines of
+  `docs/roadmap.md`) the orchestrator and workers use whatever privilege
+  the work needs without asking: `sudo` and elevated commands, installing
+  packages, loading and unloading kernel modules, changing the guest's
+  settings (maintainer, 2026-12-01 and again 2026-12-02). What was
+  changed in a guest is recorded where the run is reported.
+- This is for the guests only. No `sudo` on the Mac host.
+- A password is never typed, read or stored by an agent. When a guest
+  asks for one, the agent says so and names the one-time step that
+  removes the prompt (passwordless `sudo` for the guest's user); it does
+  not ask again whether the action is allowed.
+- Workers reach a guest only through the orchestrator's wrapper scripts
+  and never read the files that hold a guest's address or keys.
+
 ## Review
 
 The worker that wrote a change never signs it off. The three red teams of
