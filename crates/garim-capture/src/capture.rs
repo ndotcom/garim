@@ -23,7 +23,7 @@ use crate::handoff::FrameReceiver;
 /// (including by a second `open` here), `FormatNotOffered` when no size
 /// has one side equal to the output's (or the output size has an odd side),
 /// and `Other` for the rest, each with the kind's own recovery. A system
-/// without a backend returns `Fatal` (`NoBackend`, off macOS).
+/// without a backend returns `Fatal` (`NoBackend`).
 ///
 /// Every method runs on the host's control thread.
 pub trait Capture {

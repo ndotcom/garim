@@ -3,7 +3,7 @@
 //! locked for reading, bounded by the length the lock itself reports, and
 //! described as a [`SourcePicture`] that lives only inside a closure. The
 //! unlock runs on every path. No allocation and no copy by Garim before the
-//! publisher converts the picture into its pool (design W1, W6).
+//! publisher converts the picture into its pool.
 //!
 //! NV12's UV plane is read at `pitch × height`, right after the Y plane.
 //! A decoder that pads the height (to a multiple of 16, say) puts it

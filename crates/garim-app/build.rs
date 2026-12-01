@@ -15,11 +15,13 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if os == "windows" && env == "msvc" {
-        // Only the libraries the backend imports: `mf.dll` and
-        // `mfreadwrite.dll` join this list in the step that first imports
-        // them (A6 task 3, step D). So a linker warning LNK4199 ("/DELAYLOAD
-        // ignored; no imports found") means a misspelled or unused name.
+        // The three libraries the backend imports. A binary that does not
+        // reach the backend imports none of them, and the linker says so
+        // with LNK4199 ("/DELAYLOAD ignored; no imports found"); one that
+        // does must not.
+        println!("cargo:rustc-link-arg=/DELAYLOAD:mf.dll");
         println!("cargo:rustc-link-arg=/DELAYLOAD:mfplat.dll");
+        println!("cargo:rustc-link-arg=/DELAYLOAD:mfreadwrite.dll");
         // As a link argument: with `cargo:rustc-link-lib=delayimp`
         // instead, this package's `tests/delay_load.rs` binary was linked
         // with the `/DELAYLOAD` arguments but without `delayimp.lib`, and
