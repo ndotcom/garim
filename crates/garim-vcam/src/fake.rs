@@ -20,6 +20,8 @@ use garim_core::{
 
 #[doc(hidden)]
 pub use crate::copy::copy_rows;
+#[doc(hidden)]
+pub use crate::yuyv::convert;
 
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::sealed::Sealed;

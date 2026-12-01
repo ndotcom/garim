@@ -80,12 +80,14 @@ dependencies = [
  "block2",
  "dispatch2",
  "garim-core",
+ "libc",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-media-io",
  "objc2-core-video",
  "thiserror",
  "tracing",
+ "uoctl",
  "windows",
 ]
 
@@ -369,6 +371,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "uoctl"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82a1984060a018034bd16642b1c25a2178cf211c3930abb0099f01e995b38eeb"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "windows"

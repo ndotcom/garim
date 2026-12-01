@@ -35,6 +35,12 @@ dispatch2.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 
+# The Linux transport (ADR-0022): its own V4L2 calls on the crates ADR-0016
+# names for that; also used by track B3's spike tool, `examples/spike_b3.rs`.
+[target.'cfg(target_os = "linux")'.dependencies]
+uoctl.workspace = true
+libc.workspace = true
+
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }
 # The crate itself with `fake`, so the convention tests in `tests/` run in a
@@ -43,16 +49,17 @@ garim-vcam = { workspace = true, features = ["fake"] }
 proptest.workspace = true
 criterion.workspace = true
 
-# Track B3's spike tool, `examples/spike_b3.rs`: its own V4L2 calls on the
-# crates ADR-0016 names for that, for the example alone.
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-uoctl.workspace = true
-libc.workspace = true
-
 [[example]]
 name = "spike_b3"
 test = true
 
+[[example]]
+name = "loopback_feed"
+
 [[bench]]
 name = "copy"
+harness = false
+
+[[bench]]
+name = "yuyv"
 harness = false
