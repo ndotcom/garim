@@ -117,10 +117,13 @@ pub(crate) struct Shared {
     /// A frame has been published.
     seen: AtomicBool,
     pool_drops: AtomicU64,
-    /// Frames skipped: error-flagged, `bytesused` outside the mapping,
-    /// shorter than `stride × height` (YUYV), or not decoded whole at the
-    /// granted size (Motion-JPEG).
+    /// Frames skipped for `bytesused` zero or beyond the mapping, or
+    /// shorter than `stride × height` (YUYV).
     skipped: AtomicU64,
+    /// Frames skipped because the driver flagged them as damaged.
+    flagged: AtomicU64,
+    /// Frames skipped: a Motion-JPEG frame the decoder refuses.
+    undecoded: AtomicU64,
 }
 
 impl Shared {
@@ -184,9 +187,11 @@ pub(crate) struct Running<C: Calls + Clone + 'static> {
 }
 
 impl<C: Calls + Clone + 'static> Running<C> {
-    /// What the camera has seen. `out_of_bounds` counts every skipped
-    /// frame; `late_drops` and `unknown_code` are always 0 (V4L2 reports
-    /// neither).
+    /// What the camera has seen. Each skipped frame is counted once, by
+    /// the first check it fails: the error flag (`flagged`), then
+    /// `bytesused` and YUYV's length (`out_of_bounds`), then the
+    /// Motion-JPEG decode (`undecoded`). `late_drops` and `unknown_code`
+    /// are always 0 (V4L2 reports neither).
     pub(crate) fn diagnostics(&self) -> Diagnostics {
         let seen = self.shared.seen.load(Relaxed);
         let code = self.opened.active.code;
@@ -199,6 +204,8 @@ impl<C: Calls + Clone + 'static> Running<C> {
             late_drops: 0,
             unknown_code: 0,
             out_of_bounds: self.shared.skipped.load(Relaxed),
+            flagged: self.shared.flagged.load(Relaxed),
+            undecoded: self.shared.undecoded.load(Relaxed),
         }
     }
 }
@@ -815,20 +822,16 @@ impl<C: Calls> Stream<'_, C> {
             tracing::warn!("a capture device returned a buffer it was never given");
             return self.end(CaptureErrorKind::Other);
         };
-        let frame = payload(mapping, &taken);
-        let picture = match &mut self.device.decoder {
-            None => frame.and_then(|bytes| yuyv_picture(&self.device.granted, bytes)),
-            Some(decoder) => frame.and_then(|bytes| decoder.decode(bytes)),
-        };
-        match picture {
-            Some(picture) => {
+        let decoder = self.device.decoder.as_mut();
+        match picture_or_refusal(mapping, &taken, &self.device.granted, decoder) {
+            Ok(picture) => {
                 self.publisher.publish(&picture, self.device.calls.now());
                 self.shared.seen.store(true, Relaxed);
                 (self.shared.pool_drops).store(self.publisher.dropped_frames(), Relaxed);
             }
-            None => {
-                self.shared.skipped.fetch_add(1, Relaxed);
-            }
+            Err(Refusal::Flagged) => _ = self.shared.flagged.fetch_add(1, Relaxed),
+            Err(Refusal::OutOfBounds) => _ = self.shared.skipped.fetch_add(1, Relaxed),
+            Err(Refusal::Undecoded) => _ = self.shared.undecoded.fetch_add(1, Relaxed),
         }
         match self.device.calls.queue_buffer(fd, &mut buffer(taken.index)) {
             Ok(()) => Flow::Next,
@@ -840,14 +843,39 @@ impl<C: Calls> Stream<'_, C> {
     }
 }
 
-/// The frame's bytes in `mapping`, or `None` for a frame flagged as damaged
-/// (skipped and requeued, as Chromium, OBS and FFmpeg do) or one whose
-/// `bytesused` is zero or beyond the mapping.
-fn payload<'m>(mapping: &'m impl Mapping, taken: &Buffer) -> Option<&'m [u8]> {
+/// Why a dequeued frame is skipped; each kind has its own counter in
+/// [`Shared`].
+enum Refusal {
+    /// The driver flagged the buffer as damaged.
+    Flagged,
+    /// `bytesused` zero or beyond the mapping, or a YUYV frame shorter
+    /// than `stride × height`.
+    OutOfBounds,
+    /// The decoder refused the Motion-JPEG frame.
+    Undecoded,
+}
+
+/// The picture in `mapping`, or the first check it fails: the error flag
+/// (skipped and requeued, as OBS does: `plugins/linux-v4l2/v4l2-input.c`
+/// L249-252 and L272-276 at 33.0.3; FFmpeg's `libavdevice/v4l2.c` hands on
+/// an empty packet instead), then
+/// `bytesused`, then YUYV's length or the decoder (`Some` for
+/// Motion-JPEG). The flag comes first so a damaged buffer counts as
+/// damaged whatever its length.
+fn picture_or_refusal<'a>(
+    mapping: &'a impl Mapping,
+    taken: &Buffer,
+    granted: &'a Granted,
+    decoder: Option<&'a mut Decoder>,
+) -> Result<SourcePicture<'a>, Refusal> {
     if taken.flags & BUF_FLAG_ERROR != 0 {
-        return None;
+        return Err(Refusal::Flagged);
     }
-    mapping.bytes(taken.bytesused)
+    let bytes = mapping.bytes(taken.bytesused).ok_or(Refusal::OutOfBounds)?;
+    match decoder {
+        None => yuyv_picture(granted, bytes).ok_or(Refusal::OutOfBounds),
+        Some(decoder) => decoder.decode(bytes).ok_or(Refusal::Undecoded),
+    }
 }
 
 /// The YUYV picture in `bytes`, or `None` when they are shorter than

@@ -801,18 +801,35 @@ fn frames_are_published_with_their_lengths() {
     let diagnostics = running.diagnostics();
     assert_eq!(diagnostics.last_buffer_code, Some(*b"YUYV"));
     assert_eq!(diagnostics.last_matrix, Some(Matrix::Bt601));
-    assert_eq!(diagnostics.out_of_bounds, 0);
+    assert_eq!(refusals(&running), NONE);
 }
 
+/// The refusal counters as `[flagged, out_of_bounds, undecoded]`.
+fn refusals(running: &Running<Scripted>) -> [u64; 3] {
+    let diagnostics = running.diagnostics();
+    [
+        diagnostics.flagged,
+        diagnostics.out_of_bounds,
+        diagnostics.undecoded,
+    ]
+}
+
+/// No frame refused.
+const NONE: [u64; 3] = [0, 0, 0];
+/// One frame refused, of each kind, in the order of [`refusals`].
+const FLAGGED: [u64; 3] = [1, 0, 0];
+const OUT_OF_BOUNDS: [u64; 3] = [0, 1, 0];
+const UNDECODED: [u64; 3] = [0, 0, 1];
+
 /// Opens, plays one frame of buffer 0 with `bytesused` and `flags`, and
-/// returns whether it was published and how many were skipped.
-fn one_frame(script: &Script, bytesused: u32, flags: u32) -> (bool, u64) {
+/// returns whether it was published and the refusal counters.
+fn one_frame(script: &Script, bytesused: u32, flags: u32) -> (bool, [u64; 3]) {
     let (calls, (running, mut receivers)) = open(script, |calls| {
         push_frame(calls, 0, bytesused, flags);
     });
     wait_requeued(&calls, 0, 2);
     let published = receivers[0].next_frame(Duration::ZERO).is_ok();
-    (published, running.diagnostics().out_of_bounds)
+    (published, refusals(&running))
 }
 
 #[test]
@@ -820,32 +837,38 @@ fn an_error_flagged_frame_is_skipped_and_requeued() {
     let _one = one_at_a_time();
     assert_eq!(
         one_frame(&Script::yuyv(), FRAME, BUF_FLAG_ERROR),
-        (false, 1)
+        (false, FLAGGED)
     );
 }
 
 #[test]
 fn bytesused_of_zero_is_skipped() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), 0, 0), (false, 1));
+    assert_eq!(one_frame(&Script::yuyv(), 0, 0), (false, OUT_OF_BOUNDS));
 }
 
 #[test]
 fn bytesused_beyond_the_mapping_is_skipped() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), FRAME + 1, 0), (false, 1));
+    assert_eq!(
+        one_frame(&Script::yuyv(), FRAME + 1, 0),
+        (false, OUT_OF_BOUNDS)
+    );
 }
 
 #[test]
 fn a_short_yuyv_frame_is_skipped() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), FRAME - 1, 0), (false, 1));
+    assert_eq!(
+        one_frame(&Script::yuyv(), FRAME - 1, 0),
+        (false, OUT_OF_BOUNDS)
+    );
 }
 
 #[test]
 fn a_whole_frame_is_published() {
     let _one = one_at_a_time();
-    assert_eq!(one_frame(&Script::yuyv(), FRAME, 0), (true, 0));
+    assert_eq!(one_frame(&Script::yuyv(), FRAME, 0), (true, NONE));
 }
 
 #[test]
@@ -1294,6 +1317,8 @@ fn the_yuyv_frame_path_does_not_allocate() {
     });
     assert_eq!(counted, 0);
     assert_eq!(shared.skipped.load(Relaxed), 0);
+    assert_eq!(shared.flagged.load(Relaxed), 0);
+    assert_eq!(shared.undecoded.load(Relaxed), 0);
     assert!(shared.seen.load(Relaxed));
 }
 
@@ -1404,14 +1429,14 @@ fn a_motion_jpeg_camera_publishes_decoded_frames() {
     assert_eq!(diagnostics.requested_code, *b"MJPG");
     assert_eq!(diagnostics.last_buffer_code, Some(*b"MJPG"));
     assert_eq!(diagnostics.last_matrix, None);
-    assert_eq!(diagnostics.out_of_bounds, 0);
+    assert_eq!(refusals(&running), NONE);
 }
 
 #[test]
 fn a_motion_jpeg_frame_with_its_padding_is_published() {
     let _one = one_at_a_time();
     let whole = bands_len() + JPEG_PADDING;
-    assert_eq!(one_frame(&mjpeg_script(), whole, 0), (true, 0));
+    assert_eq!(one_frame(&mjpeg_script(), whole, 0), (true, NONE));
 }
 
 #[test]
@@ -1421,14 +1446,14 @@ fn a_truncated_motion_jpeg_frame_is_skipped_counted_and_requeued() {
     let jpeg = mjpeg_tests::without_tables(mjpeg_tests::BANDS_422_RESTART);
     let script = Script::mjpeg(&jpeg, mjpeg_tests::size(64, 16));
     let half = u32::try_from(jpeg.len() / 2).unwrap();
-    assert_eq!(one_frame(&script, half, 0), (false, 1));
+    assert_eq!(one_frame(&script, half, 0), (false, UNDECODED));
 }
 
 #[test]
 fn an_error_flagged_motion_jpeg_frame_is_skipped() {
     let _one = one_at_a_time();
     let flagged = one_frame(&mjpeg_script(), bands_len(), BUF_FLAG_ERROR);
-    assert_eq!(flagged, (false, 1));
+    assert_eq!(flagged, (false, FLAGGED));
 }
 
 #[test]
@@ -1436,7 +1461,7 @@ fn a_motion_jpeg_frame_of_another_size_is_skipped() {
     let _one = one_at_a_time();
     let other = mjpeg_tests::claiming(&bands(), 64, 8);
     let script = Script::mjpeg(&other, mjpeg_tests::size(64, 16));
-    assert_eq!(one_frame(&script, bands_len(), 0), (false, 1));
+    assert_eq!(one_frame(&script, bands_len(), 0), (false, UNDECODED));
 }
 
 #[test]
@@ -1451,7 +1476,29 @@ fn bad_motion_jpeg_frames_in_a_row_never_end_the_stream() {
     });
     let frame = receivers[0].next_frame(WAIT);
     assert!(frame.is_ok(), "{frame:?}");
-    assert_eq!(running.diagnostics().out_of_bounds, u64::from(BAD));
+    assert_eq!(refusals(&running), [0, 0, u64::from(BAD)]);
+}
+
+#[test]
+fn each_refusal_moves_only_its_own_counter() {
+    let _one = one_at_a_time();
+    let beyond = bands_len() + JPEG_PADDING + 1;
+    let (_calls, (running, mut receivers)) = open(&mjpeg_script(), |calls| {
+        // Flagged and empty: the flag is read before the length. No count
+        // is 1, so a counter set rather than added to shows.
+        push_frame(calls, 0, 0, BUF_FLAG_ERROR);
+        push_frame(calls, 1, bands_len(), BUF_FLAG_ERROR);
+        push_frame(calls, 1, 0, 0);
+        push_frame(calls, 0, 0, 0);
+        push_frame(calls, 0, beyond, 0);
+        for turn in 0..4 {
+            push_frame(calls, turn % 2, bands_len() / 2, 0);
+        }
+        push_frame(calls, 0, bands_len(), 0);
+    });
+    let frame = receivers[0].next_frame(WAIT);
+    assert!(frame.is_ok(), "{frame:?}");
+    assert_eq!(refusals(&running), [2, 3, 4]);
 }
 
 #[test]
@@ -1481,7 +1528,7 @@ fn motion_jpeg_capture_sends_neutral_frame_when_the_decoder_errors() {
     assert!(sent_as_neutral(&next));
     let diagnostics = running.diagnostics();
     assert_eq!(diagnostics.last_buffer_code, None);
-    assert_eq!(diagnostics.out_of_bounds, 3);
+    assert_eq!(refusals(&running), [0, 0, 3]);
 }
 
 /// Allocations `zune-jpeg` 0.5.15 makes decoding the 1280x720 fixture
@@ -1545,6 +1592,8 @@ fn the_motion_jpeg_frame_path_allocates_only_inside_the_decode() {
         );
     }
     assert_eq!(shared.skipped.load(Relaxed), 0);
+    assert_eq!(shared.flagged.load(Relaxed), 0);
+    assert_eq!(shared.undecoded.load(Relaxed), 0);
 }
 
 #[test]
