@@ -69,9 +69,12 @@ Chosen option: 1.
    microseconds and at most 31; the first Core Media I/O call of a
    process took 57 to 174 ms, once; a start that succeeds took a median
    of 2.3 to 2.8 ms and at most 33.6. These costs now fall on the thread
-   that composes. A try against a device that is listed but will not
-   start costs more (a queue, listeners and a failed stream start per
-   try) and is measured when it is built.
+   that composes. A try against a device that is listed but whose stream will not
+   start took a median of 12.9 to 13.9 microseconds and at most 164
+   (three runs of 200 at a load of 8 to 9; the real queue copy, the real
+   listeners and the real tear-down, no stream started; measured when it
+   was built, pull request #152). Each such try leaves one backstop
+   block that lives 5 s: about 150 alive at 30 tries a second, all freed.
    **This shows cost only.** Whether a try sees an extension that was
    approved while Garim runs is not measured; until it is, the user may
    have to show the window again or start Garim again after approving.
