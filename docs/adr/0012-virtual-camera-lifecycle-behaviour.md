@@ -117,3 +117,27 @@ and 10 and the drivers' host-absence rules.
 Precedents with repository, commit and lines where recorded:
 `research_notes/가림 캠 필터 공개코드 조사/virtual_camera_lifecycle.md`
 and `camera_in_use_auto_activation.md`. Relates to ADR-0004, 0008, 0011.
+
+## Amendment, 2026-12-02: how fast "the preview is closed" is known
+
+Rule 3 closes the camera when the reader count is zero and the preview
+is closed. The window knows at once that it is not shown where the
+toolkit reports it: minimised on Windows and X11, covered or minimised
+on macOS and X11. Where nothing reports it (Wayland; a window that
+stopped being painted for a reason no field names) the window's demand
+for the camera lapses when no full pass of its user interface has
+renewed it for one second, so the camera is released up to about 1.1 s
+after the last pass. This is how long it takes to notice, not a
+waiting time added on purpose: nothing delays the release once it is
+known. eframe 0.37 stops running an application's `ui` for a window
+that is not visible and, on Wayland, 250 ms after the compositor stops
+asking for frames (`eframe-0.37.0/src/native/run.rs` L29-36,
+`glow_integration.rs` L680-694); winit 0.30 cannot say whether a
+Wayland window is minimised
+(`winit-0.30.13/src/platform_impl/linux/wayland/window/mod.rs`
+L368-371). The second is pinned by the test
+`the_camera_stops_when_no_pass_renews_the_lease`, the immediate case by
+`not_shown_stops_the_camera_at_once` (`crates/garim-app`).
+A window that is fully covered counts as not shown where the system
+reports it (macOS, X11): eframe gives one signal for "covered" and
+"minimised" on macOS.

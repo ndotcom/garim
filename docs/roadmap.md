@@ -1464,3 +1464,20 @@ Added to later tasks by the work so far:
   window shows two controls until then (`ui-spec.md` section 4).
   Development runs in lanes, one session each, with a coordinator
   (`orchestration.md`, `docs/lanes.md`).
+- **A4-5's design (2026-12-02): shared texts.** ADR-0020 (proposed):
+  Garim's own top bar is the window frame. ADR-0012, amendment: how
+  fast "the preview is closed" is known. `ui-spec.md`: buttons arrive
+  with their screens; the permission panel is worded per system; what
+  closing the strip hides; the preview's text equivalent; nine state
+  rows whose wording is a draft the maintainer reads. The rows added
+  to section 4's table rank as section 3 orders them; the as-is row
+  ranks with the existing as-is row.
+- **For A4-7 (first run and Help).** It also owns how Garim recovers
+  from a camera that could not be opened while the window stays open
+  (a retry rule, with precedent). A4-5's loop keeper does not retry by
+  itself: the next attempt comes when the window is shown again. Its
+  first child process on Linux must not inherit ADR-0010's corrected
+  environment unchanged.
+- **Accepted by the maintainer on 2026-12-02**: ADR-0020 and the
+  wording of the state rows and of the per-system permission panel
+  added to `ui-spec.md` that day.
