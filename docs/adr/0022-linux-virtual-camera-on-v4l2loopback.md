@@ -326,7 +326,9 @@ the portal (Flatpak browsers) do not see the kernel device (measurement
   one in a row. They hold zeros (a dark green frame) on a kernel that
   zeroes new allocations (Ubuntu's default, measured; others not
   surveyed), and otherwise freed kernel memory, which on a machine that
-  captures can be a raw camera frame that was never covered. During that
+  captures can be a raw camera frame that was never covered. If another program left the device with
+  `keep_format` set at Garim's format, what is handed out in that window
+  is that program's last frames instead. During that
   window a program that maps the device's buffers itself, with no
   stream, can read all of them, not only those a reader is handed; and
   on kernels with 16 or 64 KiB pages it can read the bytes after the
