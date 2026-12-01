@@ -7,9 +7,9 @@
 //! `unsafe`.
 //!
 //! Invariants: the only picture written here is the placeholder. A held
-//! take queues no frame; a take held at its buffers (another program has
-//! the frame memory mapped) has loaded the placeholder as the timeout
-//! image on a device whose role it proved. A take refused while priming
+//! take queues no frame; a take held at its buffers (they are busy) has
+//! loaded the placeholder as the timeout image on a device whose role it
+//! proved. A take refused while priming
 //! may have filled and queued buffers with the placeholder, nothing else.
 //! What a try that ends `Held` may have done to a device that is not
 //! ours: nothing, when the first `S_FMT` is refused; when the device is at
@@ -69,9 +69,11 @@ pub(super) enum TakeOutcome<D> {
 pub(super) enum Hold {
     /// Another writer holds the device, or its format.
     Writer,
-    /// Another program has the frame memory mapped: the output buffers
-    /// cannot be requested (`vidioc_reqbufs` answers `EBUSY`).
-    MappedMemory,
+    /// The output buffers are busy: `vidioc_reqbufs` answers `EBUSY` when
+    /// another program has the frame memory mapped (L1739-1742) or another
+    /// opener holds the output stream's buffers (L1725-1728); which one is
+    /// not told apart.
+    BusyBuffers,
 }
 
 /// A take that failed: why, what `start` returns, and the session it
@@ -179,7 +181,7 @@ pub(super) fn take<N: Nodes>(
     arm(nodes, &node, number, placeholder)?;
     listen(&node)?;
     let Some(buffers) = prime(&mut node, placeholder)? else {
-        return Ok(TakeOutcome::Held(Hold::MappedMemory));
+        return Ok(TakeOutcome::Held(Hold::BusyBuffers));
     };
     tracing::debug!(number, buffers = buffers.get(), "the device is taken");
     Ok(TakeOutcome::Owner { node, buffers })
@@ -418,8 +420,8 @@ fn listen(node: &impl Node) -> Result<(), Refused> {
 
 /// Maps the output buffers, writes the placeholder into every one, queues
 /// all but the last, starts the output stream and queues the last; the
-/// count of buffers, or `None` when another program has the frame memory
-/// mapped (`EBUSY`). Any other failure refuses the take (`Prime`, or `Gone`
+/// count of buffers, or `None` when the buffers are busy (`EBUSY`: mapped
+/// by another program, or another opener holds the stream). Any other failure refuses the take (`Prime`, or `Gone`
 /// for a device that went); the caller then drops the node, maps first.
 ///
 /// No reader can stream before the start: while `keep_format` is 0 the
@@ -443,14 +445,19 @@ fn listen(node: &impl Node) -> Result<(), Refused> {
 ///   allocated without clearing it if it left no buffers) until the take
 ///   clears the control, which it does only once it has proven its role.
 /// - A program that itself requests, maps or dequeues the device's buffers
-///   without a stream, between the take's `S_FMT` and this fill, can read
-///   memory the module allocated without clearing it (`vidioc_dqbuf` checks
-///   no stream; v4l2loopback issue 678), which on a machine that captures
-///   can be a raw camera frame.
+///   without a stream can begin to do so only in the milliseconds between
+///   the take's `S_FMT` and this fill (`vidioc_dqbuf` checks no stream);
+///   one that maps in that window keeps what it mapped for as long as it
+///   holds the map, which can be memory the module allocated without
+///   clearing it (v4l2loopback issue 678), on a machine that captures a
+///   raw camera frame. Garim's takes wait (busy buffers) until it lets go.
+/// - When another opener already owns buffers the module grants their
+///   count (`vidioc_reqbufs`), which can be below the device's own; the
+///   buffers beyond the grant are never written by Garim, as with `write`.
 /// - A reader that lags the whole ring, or copies while the module or this
 ///   writer writes a buffer, can get a frame torn between two of Garim's
-///   pictures or a picture and the placeholder; every row is covered or
-///   placeholder.
+///   pictures or a picture and the placeholder; every byte comes from one
+///   of Garim's covered pictures or the placeholder.
 fn prime(node: &mut impl Node, placeholder: &[u8]) -> Result<Option<NonZeroU32>, Refused> {
     let buffers = match node.map_buffers() {
         Ok(buffers) => buffers,

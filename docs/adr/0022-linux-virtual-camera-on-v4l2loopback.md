@@ -146,9 +146,11 @@ names its precedents.
 **Transport.** The host opens the device read-write and writes one whole
 frame per `write`, after `S_FMT` on the output side and `S_PARM`, with
 Garim's own V4L2 calls on `uoctl` and `libc` (ADR-0016's method and
-crates, which this ADR extends to `garim-vcam`'s Linux side). A short
-write, or a granted format other than the asked one, is an error: the
-host stops writing, and the module's timeout shows the placeholder.
+crates, which this ADR extends to `garim-vcam`'s Linux side). A granted
+format other than the asked one is an error: the host does not write.
+A failed copy into a buffer or a failed queue is an error too: the host
+closes the device, the module's timeout shows the placeholder, and the
+next `start` takes the device again.
 Precedents: OBS sets the format and writes
 (`plugins/linux-v4l2/v4l2-output.c` L158-212, L309 at 33.0.3) and also
 probes `STREAMON` for modules 0.12 to 0.13; pyvirtualcam sets the format
@@ -273,9 +275,11 @@ would need the user to choose devices by hand).
 
 **Minimum module version: 0.15.0.** Below 0.13 there is no usage event,
 and 0.13 differs in stream handling (OBS's workaround) and was not
-measured. 0.15.0 and 0.15.1 stay admitted but are untested: they cannot
-be loaded on kernels from 6.18, where they do not build (`v4l2_fh_add`
-takes two arguments there). Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
+measured. 0.15.0 and 0.15.1 do not build on kernels from 6.18
+(`v4l2_fh_add` takes two arguments there) and were not run; they are
+compared with the tested builds by source, reported with the change that
+made the writer queue mapped buffers. Whether they stay admitted is with
+the maintainer. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
 0.15; Ubuntu 24.04 and Debian 12 package 0.12.7 (the user needs a newer
 module there, from backports or the module's own DKMS package: said in
 the documentation). The helper reads the version
@@ -343,15 +347,22 @@ the portal (Flatpak browsers) do not see the kernel device (measurement
     it earlier, because it writes no control before it has proved the
     device is its own to write.
   - A program that requests, maps or dequeues the device's buffers
-    itself, without starting a stream, between the take's `S_FMT` and its fill (milliseconds;
-    once per life of the helper while it keeps its descriptor on the
-    device) can read unwritten memory, which on a machine that
-    captures can be a raw camera frame. No ordinary camera client
-    does this.
+    itself, without starting a stream, can begin to do so only
+    between the take's `S_FMT` and its fill (milliseconds; once per
+    life of the helper while it keeps its descriptor on the device).
+    One that maps in that window keeps what it mapped, unwritten
+    memory, which on a machine that captures can be a raw camera
+    frame, for as long as it holds the map; Garim's takes wait (the
+    buffers are busy) until it lets go. No ordinary camera client does
+    this.
+  - When another opener already owns buffers, the module grants their
+    count, which can be below the device's own; the buffers beyond
+    the grant are never written by Garim, as with `write` before.
   - A reader can get a frame torn between two of Garim's own pictures
     or a picture and the placeholder (it lags a whole ring, or copies
     while the module writes the placeholder); likelier with 1 or 2
-    buffers. Every row of such a frame is covered or placeholder.
+    buffers. Every byte of such a frame comes from one of Garim's
+    covered pictures or the placeholder.
 - Bad: while the helper runs, it holds the device open, so the module
   cannot be unloaded and Garim's device cannot be removed (measurement
   9); the helper must be stopped first.
@@ -376,10 +387,19 @@ event; measurement 11). The maintainer chose the hosted job (2026-12-02). Pure p
 are unit-tested on scripted devices on every system. Wake from suspend
 is checked by hand.
 
-After a hand-over (a device of 8 buffers, another writer's 3 frames,
-every descriptor closed), the first frames a reader gets after Garim's
-take are the placeholder. The window in which a reader can be handed an
-unwritten buffer is stated under Consequences, not tested.
+After a hand-over (another writer's 3 frames, every descriptor closed),
+the first frames a reader gets after Garim's take are the placeholder,
+at 8 buffers, at the module's default and at 1
+(`no_unwritten_frame_after_a_hand_over` and its two variants). A
+reader's stream is refused until the writer's stream starts, with and
+without exclusive caps (`no_reader_streams_before_the_writers_stream_starts`),
+and a reader streaming across a hand-over gets only Garim's bytes and
+the placeholder in time
+(`a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time`).
+What stays untestable is stated under Consequences: a program that maps
+or dequeues in the milliseconds of a take cannot be hit
+deterministically, nor a `keep_format` another program left on a device
+holding uncleared memory.
 
 ## What the maintainer decided (2026-12-02)
 
@@ -500,7 +520,8 @@ before the stream starts would close the window for readers that
 stream (`vidioc_streamon` refuses a reader's stream until a writer holds the
 output stream, with `keep_format` 0, which the writer sets; `v4l2-ctl --stream-out-mmap` fills, queues
 all, then starts: `utils/v4l2-ctl/v4l2-ctl-streaming.cpp` at
-95ad25f6); read in the source, not yet measured.
+95ad25f6); measured since: see "Added measurement (2026-12-02): writing
+through mapped output buffers".
 
 ## Added measurement (2026-12-02): writing through mapped output buffers
 
@@ -510,8 +531,7 @@ queues mapped buffers" above.
 Guest: Ubuntu 26.04 aarch64, kernel 7.0.0-44. Builds: the distribution's
 0.15.3 (its dkms source), and v0.15.4 (0f9ee86) and main (d4af902) built
 from <https://github.com/v4l2loopback/v4l2loopback>. 1280x720 YUYV.
-Each row says how often and on what it was measured. v0.15.0 to 0.15.2,
-which this ADR admits, were not measured.
+Each row says how often and on what it was measured.
 
 **Why it can work (read in the source).** A reader's `STREAMON` is
 refused with `EIO` until a writer holds the output stream, while
@@ -536,6 +556,18 @@ filled every buffer.
 | A reader streaming across a hand-over between two mapped writers, the second sending nothing for 0.8 to 2.5 s | the second writer's primed frames at once, then the image; largest gap 0.34 to 0.53 s; the take never failed | 57 runs (51 at the module's default of 2 buffers, 6 at 8); 0.15.3 |
 | In those 57 runs: a frame that was not wholly one writer's or the image | one frame in one run (2 buffers); what it was made of was not recorded; none in the 52 later runs that record it | as above |
 | `keep_format` left at 1 by another program | a reader got that program's frames before the take and after the take's `S_FMT`; nothing from the moment the take set the control to 0 until its `STREAMON` | 1 run; 0.15.3; 8 buffers |
+
+With the product's own writer (`LoopbackCamera`) and its device tests,
+0.15.3, one run each:
+
+| What | Result | Buffers |
+| --- | --- | --- |
+| After a hand-over, a reader starting at once | no unwritten frame | 8; the module's default; 1 |
+| A reader streaming across a hand-over, the second writer sending nothing for 2 s | only Garim's bytes and the placeholder; largest gap 344 ms | the module's default |
+| A reader's `STREAMON` before the writer's stream starts | refused with `EIO`, with and without exclusive caps; accepted after it | the module's default |
+| A reader blocked in `DQBUF` across a take that sends nothing | the placeholder | the module's default |
+
+v0.15.2, v0.15.4 and main: to be filled by the orchestrator.
 
 Read in the source and not measured: `QUERYBUF` gives the page-rounded
 length (`PAGE_ALIGN(sizeimage)`, L2585, L2661), so a mapped writer can

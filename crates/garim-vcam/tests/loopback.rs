@@ -913,15 +913,19 @@ fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_tim
     );
 }
 
-/// Another program left `keep_format` set and wrote blue: the take still
-/// succeeds and feeds. What a reader got before the take cleared the
-/// control is printed, not judged (ADR-0022 states that residue).
+/// Another program wrote blue, closed, and left `keep_format` set: the
+/// take still succeeds and feeds. What a reader got before the take
+/// cleared the control is printed, not judged (ADR-0022 states that
+/// residue). The control is set after the writes: set on a fresh device
+/// before any format, it fixes the module's default format, and the
+/// earlier writer's YUYV format is refused ("The pixelformat 'YUYV' is
+/// invalid", measured in the Linux test guest on 0.15.3).
 #[test]
 #[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
 fn keep_format_left_set_does_not_stop_the_take() {
     let device = Device::add(true, None);
-    run(bounded("v4l2-ctl").args(["-d", &device.path(), "-c", "keep_format=1"]));
     write_and_close(&device, 3);
+    run(bounded("v4l2-ctl").args(["-d", &device.path(), "-c", "keep_format=1"]));
     let before = bounded("v4l2-ctl")
         .args([
             "-d",

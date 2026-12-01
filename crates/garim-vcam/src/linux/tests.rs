@@ -906,8 +906,8 @@ fn a_take_with_the_modules_default_of_two_buffers() {
     );
 }
 
-/// Another program has the frame memory mapped: `REQBUFS` is refused as
-/// busy, the take is held, and the state is logged once when it begins.
+/// The buffers are busy (mapped by another program, or another opener
+/// holds the stream): `REQBUFS` is refused with `EBUSY`, the take is held, and the state is logged once when it begins.
 #[test]
 fn busy_buffers_leave_the_device_held() {
     let busy = || {
@@ -1694,6 +1694,19 @@ fn a_queue_error_loses_the_device_and_the_next_start_takes_again() {
     shared.clear();
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     assert_eq!(shared.queued(), [0]);
+}
+
+#[test]
+fn a_queue_error_then_a_held_device_is_wait_for_device_not_absent() {
+    let (mut camera, _shared) = started(device());
+    with_answers(&camera, |answers| {
+        answers.queues.push_back(Err(Errno(libc::EINVAL)));
+    });
+    assert_eq!(send_neutral(&mut camera), Err(RETRY));
+    camera.nodes.opens.push_back(held());
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
 }
 
 #[test]

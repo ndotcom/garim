@@ -117,7 +117,8 @@ pub(super) trait Node {
     /// side, then `QUERYBUF` and `mmap` of each one granted; the count
     /// granted (the module grants at most the device's own count). A grant
     /// of 0 is `Err(EINVAL)`; `EBUSY` is the module's refusal while another
-    /// opener has the frame memory mapped (`vidioc_reqbufs`). The node keeps
+    /// program has the frame memory mapped or another opener holds the
+    /// output stream's buffers (`vidioc_reqbufs`). The node keeps
     /// the maps until it is dropped; on an error the maps made so far go
     /// with it. Called once per node. Allocates (take only).
     fn map_buffers(&mut self) -> Result<NonZeroU32, Errno>;
@@ -135,8 +136,11 @@ pub(super) trait Node {
 }
 
 /// How many output buffers the writer asks for: the module's
-/// `MAX_BUFFERS`. The module grants no more than the device was made with
-/// (`vidioc_reqbufs`), so the grant is the device's count.
+/// `MAX_BUFFERS`. The module grants no more than the device was made with,
+/// and when another opener (a reader) already owns buffers it grants their
+/// count instead (`vidioc_reqbufs` L1736-1738 at v0.15.4), which can be
+/// below the device's own (a reader that asked for 4 on a device of 8);
+/// the buffers beyond the grant are then not written by Garim.
 pub(super) const OUTPUT_BUFFERS: u32 = 32;
 /// The bytes of one frame, which every queued buffer carries
 /// (`bytesused`). A smaller count makes the module log a warning per frame
@@ -398,6 +402,10 @@ impl RealNode {
 /// module copies its timeout image into a frame buffer, and any opener may
 /// map the frame memory), so no Rust reference to them is ever formed:
 /// they are written only through raw pointers, from Garim's own buffers.
+/// Between `map_buffers` and the fill the maps may hold memory the module
+/// did not clear, which Garim never reads (core dumps and error-report
+/// memory are switched off at start-up by `garim-app`'s `harden`, and
+/// nothing here logs a byte).
 /// rust-vmm's `vm-memory` states that rule for memory another party
 /// writes (`src/volatile_memory.rs` L9-27 at 48373008) and `memmap2`'s
 /// `MmapRaw` keeps to it for the same reason (`src/lib.rs` L1122-1130 at

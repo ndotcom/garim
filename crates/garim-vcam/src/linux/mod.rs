@@ -108,12 +108,18 @@ pub fn system_camera(size: FrameSize) -> Result<LoopbackCamera, StageError> {
 /// - A device another program left with `keep_format` set lets a reader
 ///   stream what that program left (its last frames, or uncleared memory
 ///   if it left no buffers) until the take has cleared the control.
-/// - A program that itself requests, maps or dequeues the device's buffers
-///   without a stream, in the milliseconds between the take's format
-///   request and its fill, can read memory the module did not clear.
+/// - A program can begin to request, map or dequeue the device's buffers
+///   without a stream only in the milliseconds between the take's format
+///   request and its fill; one that maps in that window keeps what it
+///   mapped, memory the module did not clear, for as long as it holds the
+///   map, and Garim's takes wait (busy buffers) until it lets go.
+/// - When another opener already owns buffers the module grants their
+///   count, which can be below the device's own; the buffers beyond it are
+///   never written by Garim, as with a `write` writer.
 /// - A reader that lags the whole ring of buffers, or copies one while it
 ///   is written, can get a frame torn between two of Garim's pictures, or
-///   a picture and the placeholder; likelier with 1 or 2 buffers.
+///   a picture and the placeholder (likelier with 1 or 2 buffers); every
+///   byte comes from one of Garim's covered pictures or the placeholder.
 ///
 /// Uncleared memory is zeros (dark green in YUYV) on a kernel that zeroes
 /// new allocations; otherwise whatever those pages held before, which can
@@ -163,8 +169,8 @@ impl VirtualCamera for LoopbackCamera {
     /// otherwise it writes the session `NotFeeding` and tries, and `Ok` only
     /// when it now feeds (the session stays `NotFeeding` until the first
     /// frame is queued). `WaitForDevice` with session `NotFeeding` when
-    /// another writer holds the device, or another program has its frame
-    /// memory mapped, on every call until it lets go; `WaitForDevice` with
+    /// another writer holds the device, or its buffers are busy, on every
+    /// call until it lets go; `WaitForDevice` with
     /// session `DriverAbsent` and readers `Known(0)` when no node carries
     /// the label, it is not the module's, the module has no usage event, or
     /// the device went; `Restart` (session `NotFeeding`) when two nodes
@@ -363,8 +369,8 @@ impl<N: Nodes> Camera<N> {
                 Some(Hold::Writer) => tracing::info!(
                     "another writer holds Garim Camera's device; it is tried on every pass"
                 ),
-                Some(Hold::MappedMemory) => tracing::info!(
-                    "another program has Garim Camera's frame memory mapped; it is tried on every pass"
+                Some(Hold::BusyBuffers) => tracing::info!(
+                    "Garim Camera's buffers are busy (mapped by another program, or another opener holds the stream); it is tried on every pass"
                 ),
                 None => tracing::info!("Garim Camera's device is no longer held"),
             }
@@ -420,11 +426,11 @@ impl<N: Nodes> Camera<N> {
     /// pass, about thirty times a second.
     fn log_queue_trouble(&mut self, errno: Errno) {
         if self.queue_trouble == Some(errno.0) {
-            tracing::debug!(errno = errno.0, "queueing a frame failed again");
+            tracing::debug!(errno = errno.0, "writing or queueing a frame failed again");
         } else {
             tracing::warn!(
                 errno = errno.0,
-                "queueing a frame failed; Garim Camera's device is taken again"
+                "writing or queueing a frame failed; Garim Camera's device is taken again"
             );
             self.queue_trouble = Some(errno.0);
         }

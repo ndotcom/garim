@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Write;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -149,7 +150,10 @@ fn dequeue_without_a_stream(reader: &RealNode, exclusive: bool) {
     let mut frame = vec![0; YUYV_LEN];
     let dequeued = reader.dequeue_capture(&mut frame);
     let counts = dequeued.map(|_| Counts::of(&frame, BLUE));
-    eprintln!("dequeue_without_stream exclusive={exclusive} result={counts:?}");
+    let _ = writeln!(
+        std::io::stderr(),
+        "dequeue_without_stream exclusive={exclusive} result={counts:?}"
+    );
     if let Ok(counts) = counts {
         assert_eq!(counts.other + counts.placeholder, 0, "{counts:?}");
     }
@@ -226,11 +230,13 @@ fn buffers_of(camera: &Camera<RealNodes>) -> u32 {
     }
 }
 
-/// A reader blocked in `DQBUF` when a take happens, with nothing sent
-/// after it: it gets the grant plus two frames, all the placeholder, each
-/// within `WITHIN` of the one before. With the take's last queue before
-/// its `STREAMON` the module's timeout timer stays off and only the primed
-/// frames come.
+/// A reader blocked in `DQBUF` across a take, with nothing sent after it,
+/// gets the placeholder at the pace of the module's timeout: the grant
+/// plus two frames, all the placeholder, each within `WITHIN` of the one
+/// before. It does not pin the take's order (last queue after `STREAMON`):
+/// a waiting reader runs the module's `check_timers` itself (`can_read`,
+/// v4l2loopback `v4l2loopback.c` L1929-1938 at v0.15.4), so the timer may
+/// start either way; the scripted take-order tests pin the order.
 #[test]
 #[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
 fn a_reader_blocked_in_dqbuf_across_a_take_gets_the_placeholder() {
@@ -262,7 +268,7 @@ fn a_reader_blocked_in_dqbuf_across_a_take_gets_the_placeholder() {
             last = at;
         }
     }
-    eprintln!("blocked_reader frames={got:?}");
+    let _ = writeln!(std::io::stderr(), "blocked_reader frames={got:?}");
     assert!(
         got.iter()
             .all(|frame| frame.is_ok_and(|(c, _)| c.other + c.zero == 0)),
