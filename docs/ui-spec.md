@@ -145,6 +145,24 @@ everywhere:
 The ring is kept for keyboard focus only (section 8), so focus and
 selection never look alike.
 
+A choice changes the picture at once. It is written to the settings file
+once it has stood for half a second, when the window is hidden to the
+tray, and when Garim quits. If the file cannot be written, the choice
+still holds for this run, the failure is logged once, and the write is
+tried again at the next choice, the next hide or the quit; the window
+shows no message for it (Firefox waits 500 ms before it writes its
+preferences, `Preferences.cpp`).
+
+The four segments of 가리는 방식 have equal widths on one line. A label
+that does not fit its segment is cut with an ellipsis; its full text
+remains its name for screen readers (libadwaita, GTK). The shipped
+languages' labels fit uncut. An emoji choice is the emoji's picture drawn
+bare at the swatches' size and spacing (emoji-mart, GTK's emoji chooser);
+the chosen one carries the tick badge at its top right corner,
+overhanging the corner so that it does not cover the face. The dark tick
+on a light swatch is the same dark in both themes (maintainer,
+2026-12-02).
+
 When 배경 is 이미지, the right end of its label row shows "이미지 바꾸기",
 which opens the background picker (4.4). The first time, the first default
 image is used at once; after that the last choice is reused.
@@ -416,7 +434,18 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   resting or while a bare face is shown).
 - Polite announcements only. Every control has a name, a selected state and
   a visible focus ring; segmented controls and swatches are single tab
-  stops with arrow keys.
+  stops with arrow keys. Each control is one Tab stop and a radio group:
+  Tab enters at the chosen item; the left and up arrows choose the
+  previous item and the right and down arrows the next; the choice
+  follows the arrow; the arrows stop at the first and last item and do
+  not wrap; Space and Enter change nothing (the WAI-ARIA radio group
+  pattern; WinUI's RadioButtons and GTK 4 do not wrap). The focus ring is
+  drawn round the chosen item only while the control has keyboard focus
+  that came from the keyboard; a click chooses an item without showing
+  the ring, and does not take focus away from a control that had it.
+  Each item has a name and a selected state; the control has the label
+  as its name; the name shown at the right of the label row is not a
+  separate element (maintainer, 2026-12-02).
 - Text follows display scaling and a high-contrast theme exists.
 
 ## 9. What other people see
