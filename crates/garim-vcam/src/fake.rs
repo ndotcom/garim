@@ -9,11 +9,13 @@
 //! frame path can stand on; they are never on the frame path of a shipped
 //! build.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use garim_core::{
-    Fallback, FrameError, FrameSize, OutputLoan, PolicyOutput, Published, StageError,
+    Fallback, FrameError, FrameSize, OutputLoan, PolicyOutput, Published, Recovery, Stage,
+    StageError,
 };
 
 #[doc(hidden)]
@@ -23,14 +25,30 @@ use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, Vi
 use crate::sealed::Sealed;
 use crate::usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 
+/// What the fake's start answers while its driver is not present.
+const ABSENT: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::WaitForDevice,
+};
+
 /// A [`VirtualCamera`] whose "driver" records every byte string handed to
-/// it, with scripted failures, room and signals.
+/// it, with scripted failures, room, presence and signals.
+///
+/// Its signals follow the real transports' writes: a start that tries
+/// writes the session `NotFeeding` first; `WaitForDevice` then writes
+/// `DriverAbsent` and no reader, another failure the reader count
+/// `Unknown`, success nothing; a send that reaches the driver writes the
+/// judged session (`Unknown`, or what [`FakeCamera::set_session`] scripted
+/// last; `DriverAbsent` while the driver is not present); stop writes
+/// `NotFeeding` and readers `Unknown`.
 pub struct FakeCamera {
     staging: Staging,
     feeding: bool,
-    room: bool,
+    driver: FakeDriver,
     fail_send: Option<StageError>,
     fail_start: Option<StageError>,
+    /// What a send that reaches the driver judges the session to be.
+    judged: SessionState,
     size: FrameSize,
     sent: Vec<Vec<u8>>,
     last: Arc<Mutex<Vec<u8>>>,
@@ -40,21 +58,36 @@ pub struct FakeCamera {
 }
 
 impl FakeCamera {
-    /// A stopped camera with room, whose staging buffer has `size`. Fails as
-    /// [`garim_core::FrameBuffer::new`] does.
+    /// A stopped camera with room and a present driver, whose staging
+    /// buffer has `size`. Fails as [`garim_core::FrameBuffer::new`] does.
     pub fn new(size: FrameSize) -> Result<FakeCamera, FrameError> {
         Ok(FakeCamera {
             staging: Staging::new(size)?,
             feeding: false,
-            room: true,
+            driver: FakeDriver {
+                state: Arc::new(DriverState {
+                    present: AtomicBool::new(true),
+                    room: AtomicBool::new(true),
+                    start_calls: AtomicU64::new(0),
+                    start_tries: AtomicU64::new(0),
+                }),
+            },
             fail_send: None,
             fail_start: None,
+            judged: SessionState::Unknown,
             size,
             sent: Vec::new(),
             last: Arc::new(Mutex::new(Vec::new())),
             observed: Arc::new(Observed::default()),
             signals: Signals::new(),
         })
+    }
+
+    /// A handle that scripts the driver's presence and room and counts the
+    /// starts, from any thread, also after the camera moved to the output
+    /// thread.
+    pub fn driver(&self) -> FakeDriver {
+        self.driver.clone()
     }
 
     /// This camera, recording the last `frames` frames it sends (0 counts
@@ -117,15 +150,17 @@ impl FakeCamera {
         self.signals.set_readers(readers);
     }
 
-    /// Scripts the session state the signals report.
-    pub fn set_session(&self, state: SessionState) {
+    /// Scripts the session state the signals report now, and what each
+    /// later send that reaches a present driver judges it to be.
+    pub fn set_session(&mut self, state: SessionState) {
+        self.judged = state;
         self.signals.set_session(state);
     }
 
     /// While `false`, every send that would hand off returns
     /// [`SendOutcome::Dropped`], as a full driver queue does.
     pub fn set_room(&mut self, room: bool) {
-        self.room = room;
+        self.driver.set_room(room);
     }
 
     /// Whether the camera was started and not stopped since.
@@ -149,34 +184,68 @@ impl VirtualCamera for FakeCamera {
         if !self.feeding {
             return Ok(SendOutcome::NotFeeding);
         }
-        if !self.room {
-            return Ok(SendOutcome::Dropped);
+        let present = self.driver.present();
+        // The macOS transport judges the session AFTER the hand-off
+        // (`SinkCamera::send_with`). The fake judges first only so that a
+        // test woken by the recorded frame reads a fresh session; this
+        // order is not macOS's.
+        let session = if present {
+            self.judged
+        } else {
+            SessionState::DriverAbsent
+        };
+        self.signals.set_session(session);
+        // Room before presence, as the macOS transport checks them.
+        if !self.driver.state.room.load(Ordering::Acquire) {
+            Ok(SendOutcome::Dropped)
+        } else if !present {
+            Err(ABSENT)
+        } else if let Some(error) = self.fail_send.take() {
+            Err(error)
+        } else {
+            let bytes = published.bytes();
+            let mut shown = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            shown.clear();
+            shown.extend_from_slice(bytes);
+            drop(shown);
+            if !self.observed.record(&published) {
+                self.sent.push(bytes.to_vec());
+            }
+            Ok(SendOutcome::Sent)
         }
-        if let Some(error) = self.fail_send.take() {
-            return Err(error);
-        }
-        let bytes = published.bytes();
-        let mut shown = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        shown.clear();
-        shown.extend_from_slice(bytes);
-        if !self.observed.record(&published) {
-            self.sent.push(bytes.to_vec());
-        }
-        Ok(SendOutcome::Sent)
     }
 
+    /// As the trait says; counts every call, and every try (a call that
+    /// was not a present driver already fed).
     fn start(&mut self) -> Result<(), StageError> {
-        if let Some(error) = self.fail_start.take() {
-            return Err(error);
+        let state = &self.driver.state;
+        state.start_calls.fetch_add(1, Ordering::AcqRel);
+        if self.feeding && self.driver.present() {
+            return Ok(());
         }
-        self.feeding = true;
-        Ok(())
+        self.feeding = false;
+        self.signals.set_session(SessionState::NotFeeding);
+        state.start_tries.fetch_add(1, Ordering::AcqRel);
+        let error = match self.fail_start.take() {
+            Some(error) => error,
+            None if self.driver.present() => {
+                self.feeding = true;
+                return Ok(());
+            }
+            None => ABSENT,
+        };
+        if error.recovery == Recovery::WaitForDevice {
+            self.signals.set_session(SessionState::DriverAbsent);
+            self.signals.set_readers(ReaderCount::Known(0));
+        } else {
+            self.signals.set_readers(ReaderCount::Unknown);
+        }
+        Err(error)
     }
 
     fn stop(&mut self) {
         self.feeding = false;
-        // `SessionState::Unknown` covers a stopped transport.
-        self.signals.set_session(SessionState::Unknown);
+        self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
     }
 
@@ -188,6 +257,49 @@ impl VirtualCamera for FakeCamera {
 impl Drop for FakeCamera {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// A [`FakeCamera`]'s driver as a test scripts and counts it from any
+/// thread; see [`FakeCamera::driver`].
+#[derive(Clone)]
+pub struct FakeDriver {
+    state: Arc<DriverState>,
+}
+
+struct DriverState {
+    present: AtomicBool,
+    room: AtomicBool,
+    start_calls: AtomicU64,
+    start_tries: AtomicU64,
+}
+
+impl FakeDriver {
+    /// While `false` the driver has gone: a start fails with
+    /// `WaitForDevice`, and a send that has room fails with it too.
+    pub fn set_present(&self, present: bool) {
+        self.state.present.store(present, Ordering::Release);
+    }
+
+    /// While `false`, every send that would hand off returns
+    /// [`SendOutcome::Dropped`], as a full driver queue does.
+    pub fn set_room(&self, room: bool) {
+        self.state.room.store(room, Ordering::Release);
+    }
+
+    /// Calls of [`VirtualCamera::start`] so far.
+    pub fn start_calls(&self) -> u64 {
+        self.state.start_calls.load(Ordering::Acquire)
+    }
+
+    /// Calls of [`VirtualCamera::start`] that tried, because no present
+    /// driver was fed.
+    pub fn start_tries(&self) -> u64 {
+        self.state.start_tries.load(Ordering::Acquire)
+    }
+
+    fn present(&self) -> bool {
+        self.state.present.load(Ordering::Acquire)
     }
 }
 
@@ -520,10 +632,43 @@ mod tests {
     };
 
     #[test]
-    fn signals_start_unknown() {
-        let signals = camera().signals();
+    fn signals_start_not_started_with_readers_unknown() {
+        let camera = camera();
+        let signals = camera.signals();
         assert_eq!(signals.readers(), ReaderCount::Unknown);
-        assert_eq!(signals.session(), SessionState::Unknown);
+        assert_eq!(signals.session(), SessionState::NotStarted);
+    }
+
+    #[test]
+    fn a_start_is_counted_and_tries_only_when_not_fed() {
+        let mut camera = camera();
+        let driver = camera.driver();
+        camera.start().unwrap();
+        camera.start().unwrap();
+        assert_eq!((driver.start_calls(), driver.start_tries()), (2, 1));
+        assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+        driver.set_present(false);
+        assert_eq!(camera.start(), Err(ABSENT));
+        assert_eq!((driver.start_calls(), driver.start_tries()), (3, 2));
+        assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+        assert_eq!(camera.signals().readers(), ReaderCount::Known(0));
+    }
+
+    #[test]
+    fn a_send_judges_the_session_and_an_absent_driver() {
+        let mut camera = camera();
+        camera.start().unwrap();
+        take(&mut camera, &mut shot(1, PolicyOutput::NoPerson));
+        assert_eq!(camera.signals().session(), SessionState::Unknown);
+        camera.set_session(SessionState::Owner);
+        take(&mut camera, &mut shot(2, PolicyOutput::NoPerson));
+        assert_eq!(camera.signals().session(), SessionState::Owner);
+        camera.driver().set_present(false);
+        assert_eq!(
+            try_take(&mut camera, &mut shot(3, PolicyOutput::NoPerson)),
+            Err(ABSENT)
+        );
+        assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
     }
 
     #[test]
@@ -548,7 +693,7 @@ mod tests {
 
     #[test]
     fn session_follows_scripted_transitions() {
-        let camera = camera();
+        let mut camera = camera();
         let signals = camera.signals();
         for state in [
             SessionState::Owner,
@@ -556,6 +701,8 @@ mod tests {
             SessionState::DriverAbsent,
             SessionState::Owner,
             SessionState::Unknown,
+            SessionState::NotStarted,
+            SessionState::NotFeeding,
         ] {
             camera.set_session(state);
             assert_eq!(signals.session(), state);
@@ -564,7 +711,7 @@ mod tests {
 
     #[test]
     fn signals_cross_threads() {
-        let camera = camera();
+        let mut camera = camera();
         let signals = camera.signals();
         camera.set_readers(ReaderCount::Known(4));
         camera.set_session(SessionState::NotOwner);
@@ -585,12 +732,12 @@ mod tests {
     }
 
     #[test]
-    fn stop_makes_the_session_unknown() {
+    fn stop_makes_the_session_not_feeding() {
         let mut camera = camera();
         camera.start().unwrap();
         camera.set_session(SessionState::Owner);
         camera.stop();
-        assert_eq!(camera.signals().session(), SessionState::Unknown);
+        assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     }
 
     #[test]

@@ -102,8 +102,8 @@ const KEEPER_FATAL: StageError = StageError {
 /// [`Pipeline::start`] returned. An implementation hands them out of
 /// `make_camera` through a shared slot (for example an
 /// `Arc<OnceLock<Signals>>`) and, until the slot is set, its
-/// [`LoopSignals`] answer `ReaderCount::Unknown`, `SessionState::Unknown`
-/// and `keeps_loop() == false`. With no loop there are no signals at all.
+/// [`LoopSignals`] answer `ReaderCount::Unknown`,
+/// `SessionState::NotStarted` and `keeps_loop() == false`. With no loop there are no signals at all.
 pub trait LoopSource: Send {
     /// Opens the camera and starts a loop with the preview on. May block (a
     /// permission prompt); the keeper calls it on its own thread only. An

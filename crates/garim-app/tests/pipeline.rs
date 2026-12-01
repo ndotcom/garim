@@ -19,6 +19,7 @@ mod support;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use garim_app::pipeline::Status;
 use garim_app::pipeline::{InferenceState, Limits, Pipeline, Preview};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
@@ -26,7 +27,7 @@ use garim_core::{
     CaptureErrorKind, FaceLostSetting, Fallback, FrameSize, PolicyConfig, PolicyOutput, Recovery,
     Stage, StageError, WholeFrameFill,
 };
-use garim_vcam::fake::Sent;
+use garim_vcam::fake::{FakeDriver, Sent};
 use support::*;
 
 fn covered(sent: &Sent, n: u32, face: garim_core::PixelRect) -> bool {
@@ -540,6 +541,332 @@ fn a_camera_that_fails_to_start_sends_nothing_until_it_starts() {
     harness.deliver(1, 0);
     assert!(is_neutral(&harness.next()));
     assert!(covered(&harness.send(2, 100), 2, face_a()));
+}
+
+// --- while no driver is fed (ADR-0023) -------------------------------------
+
+/// Starts `setup` with its driver `present` or gone; the harness and the
+/// driver's handle.
+fn start_driven(present: bool, setup: Setup) -> (Harness, FakeDriver) {
+    let (camera, slot) = driven(present);
+    let harness = Setup { camera, ..setup }.start();
+    let driver = slot.get().expect("the camera was scripted").clone();
+    (harness, driver)
+}
+
+/// Delivers frame `n` at `100 * n` ms and waits until `composed` frames
+/// were composed in all.
+fn compose(harness: &mut Harness, n: u32, composed: u64) -> Status {
+    harness.deliver(n, 100 * u64::from(n));
+    harness.wait_status(|status| status.composed_frames == composed)
+}
+
+#[test]
+fn the_loop_composes_and_previews_while_not_feeding() {
+    let (mut harness, _driver) = start_driven(false, previewed());
+    harness.wait_status(|status| status.composed_frames == 1);
+    let status = compose(&mut harness, 1, 2);
+    assert_eq!(status.composed, Some(PolicyOutput::Covered));
+    let shown = preview_of(&mut harness, PolicyOutput::Covered);
+    assert!(covered(&shown, 1, face_a()), "{shown:?}");
+    assert_eq!(harness.observer.sent(), 0);
+}
+
+#[test]
+fn nothing_is_published_while_not_feeding() {
+    let (mut harness, _driver) = start_driven(false, Setup::default());
+    harness.wait_status(|status| status.composed_frames == 1);
+    compose(&mut harness, 1, 2);
+    let status = compose(&mut harness, 2, 3);
+    assert_eq!(status.composed, Some(PolicyOutput::Covered));
+    assert_eq!((status.published, status.fallback), (None, None));
+    assert_eq!(
+        (status.sent, status.neutral_sent, status.not_sent),
+        (0, 0, 3)
+    );
+    assert_eq!(harness.observer.sent(), 0);
+}
+
+#[test]
+fn start_is_called_every_iteration_while_not_feeding() {
+    let (mut harness, driver) = start_driven(false, Setup::default());
+    harness.wait_status(|status| status.composed_frames == 1);
+    for n in 1..=3 {
+        compose(&mut harness, n, u64::from(n) + 1);
+    }
+    // One start before the start-up frame and one per pair; the loop then
+    // waits for the next pair, which starts nothing.
+    assert_eq!((driver.start_calls(), driver.start_tries()), (4, 4));
+    let status = harness.status_now();
+    assert_eq!(
+        status.output.map(|error| error.recovery),
+        Some(Recovery::WaitForDevice)
+    );
+}
+
+#[test]
+fn start_is_called_every_iteration_also_when_no_pair_comes() {
+    let (harness, driver) = start_driven(
+        false,
+        Setup {
+            limits: WATCHDOG,
+            ..Setup::default()
+        },
+    );
+    let before = harness
+        .wait_status(|status| status.composed_frames >= 4)
+        .composed_frames;
+    let calls = driver.start_calls();
+    let after = harness.status_now().composed_frames;
+    // A start comes before each frame, so the count lies between the
+    // frames composed before it was read and one more than those after.
+    assert!(
+        before <= calls && calls <= after + 1,
+        "{before} {calls} {after}"
+    );
+}
+
+#[test]
+fn start_costs_nothing_when_fed() {
+    let (mut harness, driver) = start_driven(true, Setup::default());
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=3 {
+        assert!(covered(&harness.send(n, 100 * u64::from(n)), n, face_a()));
+    }
+    harness.wait_status(|status| status.sent == 4);
+    // Called on every pass, it tried once: a fed driver is not started again.
+    assert_eq!((driver.start_calls(), driver.start_tries()), (4, 1));
+}
+
+/// The fake's driver goes while its queue is full, so sends answer
+/// `Dropped` and never an error; the loop's start on the next pass still
+/// notices. How long the real transport takes to notice (its listener or
+/// the 5 s backstop) is the watch's, and not tested here.
+#[test]
+fn a_device_that_dies_with_a_full_queue_is_started_again() {
+    let (mut harness, driver) = start_driven(true, Setup::default());
+    harness.next();
+    assert!(covered(&harness.send(1, 100), 1, face_a()));
+    driver.set_room(false);
+    harness.deliver(2, 200);
+    harness.wait_status(|status| status.not_sent == 1);
+    driver.set_present(false);
+    harness.deliver(3, 300);
+    harness.wait_status(|status| status.not_sent == 2);
+    assert_eq!(
+        driver.start_tries(),
+        2,
+        "the gone driver was not tried again"
+    );
+    driver.set_room(true);
+    driver.set_present(true);
+    harness.deliver(4, 400);
+    assert!(is_neutral(&harness.next()));
+    assert_eq!(driver.start_tries(), 3);
+    assert!(covered(&harness.send(5, 500), 5, face_a()));
+}
+
+#[test]
+fn the_first_frame_after_a_start_is_neutral() {
+    let (mut harness, driver) = start_driven(false, Setup::default());
+    harness.wait_status(|status| status.composed_frames == 1);
+    compose(&mut harness, 1, 2);
+    driver.set_present(true);
+    harness.deliver(2, 200);
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(frame_number(&sent.bytes), None);
+    let status = harness.wait_status(|status| status.sent == 1);
+    assert_eq!(status.output, None, "the start's error outlived the start");
+    assert!(covered(&harness.send(3, 300), 3, face_a()));
+}
+
+/// A cover that failed with `Fatal` stays failed for its settings. A late
+/// pair (no cover runs) while a start fails shows the start's error; the
+/// start that then succeeds puts the cover's standing error back.
+#[test]
+fn the_covers_error_is_shown_again_after_a_start_succeeds() {
+    let render_fatal = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Fatal,
+    };
+    let (mut harness, driver) = start_driven(
+        true,
+        Setup {
+            cover_builds: script(move |build| (build == 0).then_some(render_fatal)),
+            ..Setup::default()
+        },
+    );
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, 0);
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.output, Some(render_fatal));
+    driver.set_present(false);
+    harness.set_clock(100_000);
+    harness.deliver_ahead_of_clock(2, 30_000, size());
+    let status = harness.wait_status(|status| status.composed_frames == 3);
+    assert_eq!(
+        status.output.map(|error| error.recovery),
+        Some(Recovery::WaitForDevice)
+    );
+    driver.set_present(true);
+    harness.deliver(3, 100_100);
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.output, Some(render_fatal));
+}
+
+/// `status.output` holds the last error. A cover error is replaced by a
+/// failed start's error; the cover is then built again, and the start
+/// that succeeds clears its own error, leaving none.
+#[test]
+fn a_start_after_a_cover_error_and_a_failed_start_leaves_no_output_error() {
+    let (mut harness, driver) = start_driven(
+        true,
+        Setup {
+            cover_builds: script(|build| (build == 0).then_some(RENDER_RESTART)),
+            ..Setup::default()
+        },
+    );
+    assert!(is_neutral(&harness.next()));
+    harness.deliver(1, 0);
+    harness.next();
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.output, Some(RENDER_RESTART));
+    // Past the cover's back-off, so it is built again and succeeds.
+    driver.set_present(false);
+    harness.deliver(2, 40_000);
+    let status = harness.wait_status(|status| status.composed_frames == 3);
+    assert_eq!(
+        status.output.map(|error| error.recovery),
+        Some(Recovery::WaitForDevice)
+    );
+    driver.set_present(true);
+    harness.deliver(3, 40_100);
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.output, None);
+    assert!(covered(&harness.send(4, 40_200), 4, face_a()));
+    assert_eq!(harness.wait_status(|status| status.sent == 4).output, None);
+}
+
+#[test]
+fn the_neutral_after_start_survives_a_dropped_send() {
+    let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+    let filled = std::sync::Arc::clone(&slot);
+    let mut harness = Setup {
+        camera: Box::new(move |camera| {
+            camera.set_room(false);
+            let _ = filled.set(camera.driver());
+        }),
+        ..Setup::default()
+    }
+    .start();
+    let driver: FakeDriver = slot.get().unwrap().clone();
+    harness.wait_status(|status| status.not_sent == 1);
+    for n in 1..=2 {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.wait_status(|status| status.not_sent == u64::from(n) + 1);
+    }
+    driver.set_room(true);
+    harness.deliver(3, 300);
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(frame_number(&sent.bytes), None);
+    assert!(covered(&harness.send(4, 400), 4, face_a()));
+}
+
+#[test]
+fn a_neutral_composed_while_not_feeding_does_not_satisfy_the_neutral_after_start() {
+    let (mut harness, driver) = start_driven(
+        false,
+        Setup {
+            detect: script(|n| match n {
+                2 => Step::Fail(DETECT_RETRY),
+                _ => one(face_a()),
+            }),
+            ..Setup::default()
+        },
+    );
+    harness.wait_status(|status| status.composed_frames == 1);
+    compose(&mut harness, 1, 2);
+    let status = compose(&mut harness, 2, 3);
+    assert_eq!(status.composed, Some(PolicyOutput::Neutral));
+    driver.set_present(true);
+    harness.deliver(3, 300);
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(frame_number(&sent.bytes), None);
+    assert!(covered(&harness.send(4, 400), 4, face_a()));
+}
+
+#[test]
+fn not_feeding_follows_cover_policy_when_model_returns_nothing() {
+    let (mut harness, _driver) = start_driven(
+        false,
+        Setup {
+            detect: script(|_| NOTHING),
+            ..previewed()
+        },
+    );
+    harness.wait_status(|status| status.composed_frames == 1);
+    harness.deliver(1, 0);
+    harness.wait_status(|status| status.composed_frames == 2);
+    harness.deliver(2, 600);
+    let status = harness.wait_status(|status| status.composed_frames == 3);
+    let blurred = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(status.composed, Some(blurred));
+    let shown = preview_of(&mut harness, blurred);
+    assert_eq!(bare_pixels(&shown, 2, whole_frame()), 0);
+    assert_eq!((status.published, status.sent), (None, 0));
+}
+
+#[test]
+fn not_feeding_sends_neutral_frame_when_model_errors_or_times_out() {
+    // The error.
+    let (mut harness, _driver) = start_driven(
+        false,
+        Setup {
+            detect: script(|n| match n {
+                2 => Step::Fail(DETECT_RETRY),
+                _ => one(face_a()),
+            }),
+            ..previewed()
+        },
+    );
+    harness.wait_status(|status| status.composed_frames == 1);
+    assert_eq!(
+        compose(&mut harness, 1, 2).composed,
+        Some(PolicyOutput::Covered)
+    );
+    let status = compose(&mut harness, 2, 3);
+    assert_eq!(status.composed, Some(PolicyOutput::Neutral));
+    assert!(is_neutral(&preview_of(&mut harness, PolicyOutput::Neutral)));
+    assert_eq!((status.published, status.sent), (None, 0));
+    drop(harness);
+    // The time-out: the watchdog's neutral frame, previewed, not sent.
+    let (mut harness, _driver) = start_driven(
+        false,
+        Setup {
+            detect: script(|n| match n {
+                2 => Step::Hold([Some(face_a()), None]),
+                _ => one(face_a()),
+            }),
+            limits: WATCHDOG,
+            ..previewed()
+        },
+    );
+    harness.deliver(1, 0);
+    harness.wait_status(|status| status.inference == InferenceState::Running);
+    harness.deliver(2, 100);
+    harness.detector.wait_held(1);
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    let shown = preview_of(&mut harness, PolicyOutput::Neutral);
+    assert!(is_neutral(&shown));
+    assert_eq!(frame_number(&shown.bytes), None);
+    let status = harness.status_now();
+    assert_eq!((status.published, status.sent), (None, 0));
 }
 
 #[test]
@@ -1144,16 +1471,15 @@ fn a_loop_without_a_preview_sends_the_same_frames() {
 
 #[test]
 fn composed_follows_a_frame_the_driver_did_not_take() {
-    let mut harness = Setup {
-        camera: Box::new(|camera| camera.set_room(false)),
-        ..Setup::default()
-    }
-    .start();
-    harness.wait_status(|status| status.not_sent == 1);
+    // The driver takes the start-up frame, the neutral one owed after a
+    // start, and then has no room.
+    let (mut harness, driver) = start_driven(true, Setup::default());
+    assert!(is_neutral(&harness.next()));
+    driver.set_room(false);
     harness.deliver(1, 0);
-    let status = harness.wait_status(|status| status.not_sent == 2);
+    let status = harness.wait_status(|status| status.not_sent == 1);
     assert_eq!(status.composed, Some(PolicyOutput::Covered));
-    assert_eq!(status.published, None);
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
     assert_eq!(status.composed_frames, 2);
 }
 

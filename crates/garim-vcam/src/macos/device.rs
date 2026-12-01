@@ -53,10 +53,14 @@ pub(super) const WAIT_FOR_DEVICE: StageError = StageError {
     recovery: Recovery::WaitForDevice,
 };
 
-const RESTART: StageError = StageError {
-    stage: Stage::Output,
-    recovery: Recovery::Restart,
-};
+/// A system call of a start that failed: what failed and its status. Not
+/// logged here: `SinkCamera::start` logs once per change of what failed,
+/// since the loop tries on every pass while not feeding (ADR-0023).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Failed {
+    pub(super) what: &'static str,
+    pub(super) status: i32,
+}
 
 fn address(selector: u32) -> CMIOObjectPropertyAddress {
     CMIOObjectPropertyAddress {
@@ -251,13 +255,15 @@ pub(super) fn uid_from(value: Option<CFRetained<CFType>>) -> Option<String> {
     String::from_utf8(buffer).ok()
 }
 
-/// The listed device whose UID is `uid`, ignoring ASCII case. `Restart`
-/// when the device list cannot be read.
-pub(super) fn find_device(uid: &str) -> Result<Option<CMIODeviceID>, StageError> {
+/// The listed device whose UID is `uid`, ignoring ASCII case. Fails when
+/// the device list cannot be read.
+pub(super) fn find_device(uid: &str) -> Result<Option<CMIODeviceID>, Failed> {
     let devices =
         read_ids(kCMIOObjectSystemObject, kCMIOHardwarePropertyDevices).map_err(|status| {
-            tracing::warn!(status, "the Core Media I/O device list could not be read");
-            RESTART
+            Failed {
+                what: "the Core Media I/O device list could not be read",
+                status,
+            }
         })?;
     Ok(devices.into_iter().find(|&device| has_uid(device, uid)))
 }
@@ -284,10 +290,8 @@ pub(super) fn find_sink(device: CMIODeviceID) -> Option<CMIOStreamID> {
 /// removals are seen as a falling queue count instead.
 extern "C-unwind" fn queue_altered(_: CMIOStreamID, _: *mut c_void, _: *mut c_void) {}
 
-/// The sink's buffer queue, owned by the caller. `Restart` on failure.
-pub(super) fn copy_buffer_queue(
-    sink: CMIOStreamID,
-) -> Result<CFRetained<CMSimpleQueue>, StageError> {
+/// The sink's buffer queue, owned by the caller.
+pub(super) fn copy_buffer_queue(sink: CMIOStreamID) -> Result<CFRetained<CMSimpleQueue>, Failed> {
     let mut queue: *mut CMSimpleQueue = ptr::null_mut();
     // SAFETY: the proc touches nothing and gets a null refCon; `queue` is
     // a writable local.
@@ -299,20 +303,22 @@ pub(super) fn copy_buffer_queue(
     let owned = NonNull::new(queue).map(|p| unsafe { CFRetained::from_raw(p) });
     match owned {
         Some(queue) if status == 0 => Ok(queue),
-        _ => {
-            tracing::warn!(status, "the sink's buffer queue could not be copied");
-            Err(RESTART)
-        }
+        _ => Err(Failed {
+            what: "the sink's buffer queue could not be copied",
+            status,
+        }),
     }
 }
 
-/// Starts the sink stream. `Restart` on failure.
-pub(super) fn start_stream(device: CMIODeviceID, sink: CMIOStreamID) -> Result<(), StageError> {
+/// Starts the sink stream.
+pub(super) fn start_stream(device: CMIODeviceID, sink: CMIOStreamID) -> Result<(), Failed> {
     // SAFETY: both ids come from this lookup; the call takes no pointer.
     let status = unsafe { CMIODeviceStartStream(device, sink) };
     if status != 0 {
-        tracing::warn!(status, "the sink stream could not be started");
-        return Err(RESTART);
+        return Err(Failed {
+            what: "the sink stream could not be started",
+            status,
+        });
     }
     Ok(())
 }
@@ -397,7 +403,7 @@ pub(super) struct Listening {
 impl Listening {
     /// Listens to `device`'s reader count and liveness and to the device
     /// list, as [`Listening::over`] does.
-    pub(super) fn start(watch: &Arc<Watch>, device: CMIODeviceID) -> Result<Listening, StageError> {
+    pub(super) fn start(watch: &Arc<Watch>, device: CMIODeviceID) -> Result<Listening, Failed> {
         let properties = [
             (device, READER_COUNT),
             (device, kCMIODevicePropertyDeviceIsAlive),
@@ -408,12 +414,12 @@ impl Listening {
 
     /// Registers the one block on each `(object, selector)`, reads once on
     /// the queue so the signals hold values before the first frame, and
-    /// starts the backstop. `Restart` when a registration fails; what was
+    /// starts the backstop. Fails when a registration fails; what was
     /// registered is removed.
     pub(super) fn over(
         watch: &Arc<Watch>,
         properties: &[(CMIOObjectID, u32)],
-    ) -> Result<Listening, StageError> {
+    ) -> Result<Listening, Failed> {
         let for_block = Arc::clone(watch);
         let block: ListenerBlock =
             RcBlock::new(move |_: u32, _: *mut CMIOObjectPropertyAddress| {
@@ -433,7 +439,7 @@ impl Listening {
         Ok(listening)
     }
 
-    fn add(&mut self, object: CMIOObjectID, selector: u32) -> Result<(), StageError> {
+    fn add(&mut self, object: CMIOObjectID, selector: u32) -> Result<(), Failed> {
         let address = address(selector);
         // SAFETY: the block captures only an `Arc<Watch>`, which is `Send +
         // Sync`, and catches its own panics; Garim keeps the block and the
@@ -447,8 +453,10 @@ impl Listening {
             )
         };
         if status != 0 {
-            tracing::warn!(status, "a Core Media I/O listener could not be added");
-            return Err(RESTART);
+            return Err(Failed {
+                what: "a Core Media I/O listener could not be added",
+                status,
+            });
         }
         self.registered.push((object, address));
         Ok(())

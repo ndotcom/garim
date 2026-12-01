@@ -95,10 +95,22 @@ pub trait VirtualCamera: Sealed {
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>;
 
-    /// Finds the driver and begins feeding it. Idempotent. A transport
-    /// starts stopped. Fails with stage `Output`: recovery `WaitForDevice`
-    /// when the driver is not installed, not approved or not alive, and
-    /// `Restart` when an operating-system call fails; feeding stays off.
+    /// Finds the driver and begins feeding it. Idempotent: while a present
+    /// driver is fed it returns `Ok` at once and changes nothing. A
+    /// transport starts stopped. Fails with stage `Output`, and feeding
+    /// stays off: recovery `WaitForDevice` when no driver can be fed now
+    /// (not installed, not approved, not alive, or the system objects the
+    /// transport needs are held by another program), `Restart` when an
+    /// operating-system call fails.
+    ///
+    /// The caller does not wait for a notification: while not feeding it
+    /// calls `start` again on each pass, at least three times a second. A
+    /// transport for which a real try that often would be wrong keeps its
+    /// own cadence inside `start`. A try writes the session
+    /// [`SessionState::NotFeeding`] before it looks, and afterwards only
+    /// `DriverAbsent` when no driver can be fed: a start that succeeds
+    /// leaves `NotFeeding` until a send judges the session, so `Ok` while
+    /// the session reads `NotFeeding` means a start just succeeded.
     fn start(&mut self) -> Result<(), StageError>;
 
     /// Ends feeding; nothing more is sent until [`VirtualCamera::start`].
@@ -148,13 +160,19 @@ pub enum SessionState {
     /// The driver is not listed or not alive; on macOS "not installed" and
     /// "not approved" are this one value.
     DriverAbsent,
-    /// Not judged yet, or the transport is stopped.
+    /// Feeding, not judged yet.
     Unknown,
+    /// No call of [`VirtualCamera::start`] has returned yet.
+    NotStarted,
+    /// No frame is handed to a driver: a start is being tried, a try failed
+    /// with something other than an absent driver, or the transport was
+    /// stopped.
+    NotFeeding,
 }
 
 /// A shared handle on a transport's reader count and session state. The
 /// transport writes it; any thread reads it without blocking, and the latest
-/// write wins. Both values start as `Unknown`.
+/// write wins. The reader count starts `Unknown`, the session `NotStarted`.
 #[derive(Clone, Debug)]
 pub struct Signals {
     shared: Arc<SignalValues>,
@@ -167,6 +185,9 @@ struct SignalValues {
     readers: AtomicU64,
     /// A [`SessionState`] as its `Signals::session_code`.
     session: AtomicU8,
+    /// Every write, in order, for this crate's tests.
+    #[cfg(test)]
+    written: std::sync::Mutex<Vec<Written>>,
 }
 
 impl Signals {
@@ -182,19 +203,15 @@ impl Signals {
             1 => SessionState::Owner,
             2 => SessionState::NotOwner,
             3 => SessionState::DriverAbsent,
-            _ => SessionState::Unknown,
+            0 => SessionState::Unknown,
+            4 => SessionState::NotStarted,
+            // A code no transport writes promises nothing is fed.
+            _ => SessionState::NotFeeding,
         }
     }
 }
 
 /// The transport's side: only transports in this crate make and write it.
-#[cfg_attr(
-    not(any(test, feature = "fake", target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
-    )
-)]
 impl Signals {
     /// Above every `u32`, so no reader count can be mistaken for it.
     const READERS_UNKNOWN: u64 = u64::MAX;
@@ -205,6 +222,8 @@ impl Signals {
             SessionState::NotOwner => 2,
             SessionState::DriverAbsent => 3,
             SessionState::Unknown => 0,
+            SessionState::NotStarted => 4,
+            SessionState::NotFeeding => 5,
         }
     }
 
@@ -212,7 +231,9 @@ impl Signals {
         Signals {
             shared: Arc::new(SignalValues {
                 readers: AtomicU64::new(Signals::READERS_UNKNOWN),
-                session: AtomicU8::new(Signals::session_code(SessionState::Unknown)),
+                session: AtomicU8::new(Signals::session_code(SessionState::NotStarted)),
+                #[cfg(test)]
+                written: std::sync::Mutex::default(),
             }),
         }
     }
@@ -223,11 +244,42 @@ impl Signals {
             ReaderCount::Unknown => Signals::READERS_UNKNOWN,
         };
         self.shared.readers.store(value, Ordering::Release);
+        #[cfg(test)]
+        self.record(Written::Readers(readers));
     }
 
     pub(crate) fn set_session(&self, state: SessionState) {
         let code = Signals::session_code(state);
         self.shared.session.store(code, Ordering::Release);
+        #[cfg(test)]
+        self.record(Written::Session(state));
+    }
+}
+
+/// One write to a [`Signals`], as this crate's tests record it.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Written {
+    Readers(ReaderCount),
+    Session(SessionState),
+}
+
+#[cfg(test)]
+impl Signals {
+    fn written(&self) -> std::sync::MutexGuard<'_, Vec<Written>> {
+        self.shared
+            .written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record(&self, write: Written) {
+        self.written().push(write);
+    }
+
+    /// Every write since the last call, oldest first.
+    pub(crate) fn take_written(&self) -> Vec<Written> {
+        std::mem::take(&mut *self.written())
     }
 }
 
@@ -240,24 +292,10 @@ const WRONG_SLOT: StageError = StageError {
 /// A transport's staging buffer: BGRA, the output size, stride equal to the
 /// row, allocated once. Its bytes are readable only as a proof's bytes from
 /// [`Staging::lend_and_check`]; it has no other method and no `Deref`.
-#[cfg_attr(
-    not(any(test, feature = "fake", target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
-    )
-)]
 pub(crate) struct Staging {
     buffer: FrameBuffer,
 }
 
-#[cfg_attr(
-    not(any(test, feature = "fake", target_os = "macos")),
-    expect(
-        dead_code,
-        reason = "used by the macOS transport and the fake; no transport exists yet on the other systems"
-    )
-)]
 impl Staging {
     /// Fails as [`FrameBuffer::new`] does; each transport's constructor maps
     /// the error.
@@ -287,5 +325,45 @@ impl Staging {
             return Err(WRONG_SLOT);
         }
         Ok(Some(published))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERY_SESSION: [SessionState; 6] = [
+        SessionState::Owner,
+        SessionState::NotOwner,
+        SessionState::DriverAbsent,
+        SessionState::Unknown,
+        SessionState::NotStarted,
+        SessionState::NotFeeding,
+    ];
+
+    #[test]
+    fn every_session_state_round_trips() {
+        let signals = Signals::new();
+        for state in EVERY_SESSION {
+            signals.set_session(state);
+            assert_eq!(signals.session(), state);
+        }
+    }
+
+    #[test]
+    fn signals_begin_not_started_with_readers_unknown() {
+        let signals = Signals::new();
+        assert_eq!(signals.session(), SessionState::NotStarted);
+        assert_eq!(signals.readers(), ReaderCount::Unknown);
+    }
+
+    #[test]
+    fn an_unknown_session_code_decodes_as_not_feeding() {
+        let signals = Signals::new();
+        let written = EVERY_SESSION.map(Signals::session_code);
+        for code in (0..=u8::MAX).filter(|code| !written.contains(code)) {
+            signals.shared.session.store(code, Ordering::Release);
+            assert_eq!(signals.session(), SessionState::NotFeeding, "code {code}");
+        }
     }
 }

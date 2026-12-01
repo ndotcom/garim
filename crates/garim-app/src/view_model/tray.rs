@@ -402,6 +402,8 @@ mod tests {
             SessionState::NotOwner,
             SessionState::DriverAbsent,
             SessionState::Unknown,
+            SessionState::NotStarted,
+            SessionState::NotFeeding,
         ];
         let errors = [
             None,
@@ -409,7 +411,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * 8 * 2 * 3 * 3 * 4 * 3 * 2 * 2 * 2 * 2 * 2;
+        let count = 3 * 8 * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {

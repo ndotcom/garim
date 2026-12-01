@@ -33,7 +33,7 @@ use garim_core::{
 use garim_render::{
     Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
 };
-use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
+use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
 use garim_vision::Detection;
 
@@ -468,6 +468,23 @@ pub const OUTPUT_RETRY: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Retry,
 };
+
+/// What [`Setup::camera`] runs on the virtual camera before the loop.
+pub type CameraScript = Box<dyn FnOnce(&mut VirtualCamera) + Send>;
+
+/// A script for [`Setup::camera`] that hands the virtual camera's driver
+/// handle to the test, present or gone from the start. The slot is filled
+/// before [`Setup::start`] returns.
+pub fn driven(present: bool) -> (CameraScript, Arc<OnceLock<FakeDriver>>) {
+    let slot = Arc::new(OnceLock::new());
+    let filled = Arc::clone(&slot);
+    let script = Box::new(move |camera: &mut VirtualCamera| {
+        let driver = camera.driver();
+        driver.set_present(present);
+        let _ = filled.set(driver);
+    });
+    (script, slot)
+}
 
 /// How to start a harness; `Setup::default()` is a working pipeline.
 pub struct Setup {
@@ -906,7 +923,7 @@ impl LoopSignals for MadeSignals {
     fn session(&self) -> SessionState {
         self.0
             .get()
-            .map_or(SessionState::Unknown, |(signals, _)| signals.session())
+            .map_or(SessionState::NotStarted, |(signals, _)| signals.session())
     }
 
     fn keeps_loop(&self) -> bool {

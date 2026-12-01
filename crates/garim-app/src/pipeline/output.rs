@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The output thread: makes and starts the camera, then sends one frame
-//! per pair, or the neutral frame when no pair comes in time, when the
-//! pair is late, or when the cover cannot be built.
+//! The output thread: makes the camera, then composes one frame per pair,
+//! or the neutral frame when no pair comes in time, when the pair is late,
+//! or when the cover cannot be built, and hands each to the transport.
+//!
+//! It composes, previews and updates the status from the first frame
+//! whether or not the transport feeds a driver (ADR-0023); a frame counts
+//! as published only when the transport took it (`SendOutcome::Sent`).
+//! The transport is not waited for: each pass of the loop calls its
+//! `start` once, before the frame, which costs one atomic load while a
+//! present driver is fed and is a real try while not. A try per pass
+//! allocates (the device lookup) on this thread while the driver is
+//! absent; `garim-app` and `garim-vcam` are outside the hot-path rule, and
+//! the cost is measured in ADR-0023. After a start that succeeded, the
+//! first frame handed to the driver is the neutral one (ADR-0004).
 //!
 //! The pair is taken out of the slot before the panic boundary and lent
 //! into it, so a panic in the cover cannot lose its plan. A panicking
@@ -17,7 +28,7 @@ use garim_core::{
     StageError,
 };
 use garim_render::RenderSettings;
-use garim_vcam::{SendOutcome, VirtualCamera};
+use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
 use super::preview::PreviewTap;
@@ -94,6 +105,24 @@ where
             .ok_or(COVER_FATAL)
     }
 
+    /// The error that keeps the cover for `render` from being drawn, from
+    /// what the last build left (a cover failed with `Fatal` for these
+    /// settings, or a failed build in back-off); `None` while a cover for
+    /// `render` exists or none has failed. Builds nothing.
+    fn standing_error(&self, render: RenderSettings) -> Option<StageError> {
+        if self
+            .cover
+            .as_ref()
+            .is_some_and(|(built, _)| *built == render)
+        {
+            return None;
+        }
+        if self.fatal == Some(render) {
+            return Some(COVER_FATAL);
+        }
+        self.backoff.map(|(_, error)| error)
+    }
+
     fn build(
         &mut self,
         render: RenderSettings,
@@ -149,10 +178,20 @@ impl<C: Cover> Cover for Fresh<'_, C> {
 
 struct Output<V, C, F> {
     camera: V,
+    /// The camera's signals, read after each start.
+    signals: Signals,
     covers: Covers<C, F>,
     /// Set by a send error: the next frame is neutral (`VirtualCamera`'s
     /// contract).
     force_neutral: bool,
+    /// Set when a start just succeeded, cleared only by a frame the driver
+    /// took: until then every frame is neutral, so the first one handed to
+    /// the driver is. A neutral frame composed while not feeding does not
+    /// count, which is why this is not `force_neutral`, which every
+    /// outcome but an error clears.
+    neutral_after_start: bool,
+    /// The error of the last failed start, until a start succeeds.
+    start_error: Option<StageError>,
     /// Copies each composed frame for the window, sent or not, before it
     /// is published.
     preview: Option<PreviewTap>,
@@ -169,13 +208,11 @@ pub(super) fn run<V, C, F>(
     F: FnMut(RenderSettings) -> Result<C, StageError>,
 {
     let shared = &*context.shared;
-    let Some(mut camera) = make_camera_or_give_up(context, make_camera) else {
+    let Some(camera) = make_camera_or_give_up(context, make_camera) else {
         return;
     };
-    if !start_camera(context, &mut camera) {
-        return;
-    }
     let mut output = Output {
+        signals: camera.signals(),
         camera,
         covers: Covers {
             make_cover,
@@ -184,19 +221,24 @@ pub(super) fn run<V, C, F>(
             backoff: None,
         },
         force_neutral: false,
+        neutral_after_start: false,
+        start_error: None,
         preview,
     };
+    output.start(context);
     output.send_neutral(context);
     while !shared.stopping() {
         let Some(pair) = shared.slot.take(context.limits.output_limit, &shared.stop) else {
             if shared.stopping() {
                 break;
             }
+            output.start(context);
             output.send_neutral(context);
             shared.update_status(|status| status.inference = InferenceState::Unavailable);
             continue;
         };
         if !shared.stopping() {
+            output.start(context);
             output.send_pair(context, &pair);
         }
         // Shelved before the next `take`, so this thread never holds two.
@@ -225,37 +267,58 @@ fn make_camera_or_give_up<V>(
     None
 }
 
-/// Starts the camera, trying again each time a wait for a pair ends;
-/// pairs taken meanwhile are not sent. `false` when stop came first.
-fn start_camera<V: VirtualCamera>(context: &Context, camera: &mut V) -> bool {
-    let shared = &*context.shared;
-    loop {
-        match camera.start() {
-            Ok(()) => return true,
-            Err(error) => shared.update_status(|status| status.output = Some(error)),
-        }
-        if let Some(pair) = shared.slot.take(context.limits.output_limit, &shared.stop) {
-            shared.slot.shelve(pair.plan);
-        }
-        if shared.stopping() {
-            return false;
-        }
-    }
-}
-
 impl<V, C, F> Output<V, C, F>
 where
     V: VirtualCamera,
     C: Cover,
     F: FnMut(RenderSettings) -> Result<C, StageError>,
 {
+    /// The pass's one start. `Ok` while the session still reads
+    /// `NotFeeding`, the value a try writes first and a send's judgement
+    /// never does, means this start just succeeded: the next frame handed
+    /// to the driver is the neutral one, and the start's old error is
+    /// cleared. A failed start reports its error on every pass.
+    ///
+    /// Only the failed start's own error is cleared: `Ok` can also come
+    /// again before a send was judged (the session stays `NotFeeding` when
+    /// a send returns before the transport's judgement), and the status
+    /// may then hold another stage's error. The fake transport cannot reach
+    /// that: while the after-start flag is set only the neutral frame is
+    /// composed, and its send is judged; on macOS it takes a neutral frame
+    /// whose proof cannot be made.
+    fn start(&mut self, context: &Context) {
+        match self.camera.start() {
+            Ok(()) if self.signals.session() == SessionState::NotFeeding => {
+                self.neutral_after_start = true;
+                if let Some(failed) = self.start_error.take() {
+                    // The cover's own failure, if it stands, is again what
+                    // makes the picture neutral.
+                    let render = context.shared.settings().render;
+                    let standing = self.covers.standing_error(render);
+                    context.shared.update_status(|status| {
+                        if status.output == Some(failed) {
+                            status.output = standing;
+                        }
+                    });
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                self.start_error = Some(error);
+                context
+                    .shared
+                    .update_status(|status| status.output = Some(error));
+            }
+        }
+    }
+
     fn send_pair(&mut self, context: &Context, pair: &Pair) {
         if is_late(context, pair.captured) {
             context.shared.update_status(|status| status.late += 1);
             self.send_neutral(context);
             return;
         }
-        if self.force_neutral {
+        if self.force_neutral || self.neutral_after_start {
             self.send_neutral(context);
             return;
         }
@@ -330,6 +393,9 @@ where
         composed: bool,
     ) {
         self.force_neutral = result.is_err();
+        if result == Ok(SendOutcome::Sent) {
+            self.neutral_after_start = false;
+        }
         context.shared.update_status(|status| {
             status.composed_frames += 1;
             if let Some((policy, _)) = seen {
