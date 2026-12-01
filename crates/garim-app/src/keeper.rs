@@ -124,16 +124,18 @@ pub trait LoopSource: Send {
 
 /// A loop a [`LoopSource`] started.
 pub struct Started {
-    /// The running loop, started with the preview on.
-    pub pipeline: Pipeline,
-    /// What the loop's transport reports.
-    pub signals: Arc<dyn LoopSignals>,
     /// Whatever keeps the physical camera open; dropping it closes the
     /// camera (the capture trait's contract for `Capture::Camera`). The
     /// source moves its `Capture::Camera` here and keeps no other handle on
     /// it; the keeper cannot check that, so a source's own tests assert the
-    /// close.
+    /// close. Declared first because fields drop in declaration order and
+    /// `Pipeline`'s drop joins its threads: a plain drop of a `Started`
+    /// closes the camera at once, as the keeper's own stop does.
     pub camera: Box<dyn Send>,
+    /// The running loop, started with the preview on.
+    pub pipeline: Pipeline,
+    /// What the loop's transport reports.
+    pub signals: Arc<dyn LoopSignals>,
 }
 
 /// What the running loop's transport reports. None of the three blocks, and
@@ -146,7 +148,8 @@ pub trait LoopSignals: Send + Sync {
     fn session(&self) -> SessionState;
     /// Whether a reader needs this loop to keep running while the window is
     /// not shown. How an unknown reader count is read is the transport's to
-    /// decide later (see `ReaderCount::Unknown`'s doc in `garim-vcam`).
+    /// decide later (see `ReaderCount::Unknown`'s doc in `garim-vcam`); the
+    /// real source answers false on an unknown count, provisionally.
     fn keeps_loop(&self) -> bool;
 }
 

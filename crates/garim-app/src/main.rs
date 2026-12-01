@@ -65,8 +65,13 @@ fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::
 }
 
 /// Opens the window with the user's settings and the system's language,
-/// and returns 1 when it could not be opened.
-fn open_window(settled: &garim_app::platform::Settled) -> ExitCode {
+/// and the camera loop's source with the runtime and model at `paths` (a
+/// development build's `--onnxruntime` and `--model`) or the
+/// installation's; returns 1 when the window could not be opened.
+fn open_window(
+    settled: &garim_app::platform::Settled,
+    paths: Option<garim_app::install::Paths>,
+) -> ExitCode {
     use garim_app::i18n::{self, LanguageChoice};
     use garim_app::settings::{self, UserSettings};
     let save_path = settings::default_path();
@@ -78,7 +83,7 @@ fn open_window(settled: &garim_app::platform::Settled) -> ExitCode {
             LanguageChoice::System,
             &i18n::system_languages(),
         )),
-        source: Box::new(NoCameraYet),
+        source: Box::new(garim_app::source::RealSource::new(paths)),
         user,
         save_path,
         // Asked here, once, before the window opens: on Linux the read may
@@ -103,24 +108,6 @@ fn fallback_theme_for(scheme: garim_app::platform::Scheme) -> egui::Theme {
     match scheme {
         garim_app::platform::Scheme::Dark => egui::Theme::Dark,
         garim_app::platform::Scheme::Light => egui::Theme::Light,
-    }
-}
-
-/// Stands in for the camera's frame loop, which no code supplies yet: every
-/// start fails as a capture that cannot start, so the window shows its
-/// "stopped" state rather than a picture it does not have. The phase that
-/// wires the camera replaces it.
-struct NoCameraYet;
-
-impl garim_app::keeper::LoopSource for NoCameraYet {
-    fn start(
-        &mut self,
-        _: garim_app::pipeline::Settings,
-    ) -> Result<garim_app::keeper::Started, garim_core::StageError> {
-        Err(garim_core::StageError {
-            stage: garim_core::Stage::Capture(garim_core::CaptureErrorKind::Other),
-            recovery: garim_core::Recovery::Fatal,
-        })
     }
 }
 

@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The real loop source on fakes: the file check before any camera opens,
+//! which camera it opens and how, that frames reach the loop, that it
+//! closes what it opened when a start fails, and what its signals say
+//! before and after the virtual camera exists.
+//!
+//! The runtime library here is a file that is not a library, so no test of
+//! this binary loads ONNX Runtime; the real detector's test is in
+//! `source_yunet.rs`, since `onnx_runtime` keeps a loaded runtime for the
+//! process whatever path is asked next.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "harness helpers outside #[test] functions; a failed setup fails the test"
+)]
+
+#[path = "source/support.rs"]
+mod support;
+
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+use garim_app::keeper::Started;
+use garim_app::pipeline::InferenceState;
+use garim_capture::fake::FakeCapture;
+use garim_capture::{CaptureRequest, Device, DeviceId};
+use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
+use garim_vcam::{ReaderCount, SessionState};
+use support::*;
+
+const DETECT_FATAL: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Fatal,
+};
+
+const OUTPUT_FATAL: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Fatal,
+};
+
+/// Both paths are files, so the file check passes; the runtime library is
+/// the model file, which does not load as a library.
+fn files_that_do_not_load() -> garim_app::pipeline::DetectorSource {
+    detector(bundled_model(), bundled_model())
+}
+
+fn plain_transport()
+-> impl Fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> + Send + Clone + 'static {
+    transport(|_| {})
+}
+
+/// Started with a working camera and the detector files that pass the
+/// check, with `make` for the transport.
+fn started<M>(make: M) -> (Started, Record)
+where
+    M: Fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> + Send + Clone + 'static,
+{
+    let capture = capture();
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), make);
+    let started = start(&mut source).expect("the source started");
+    (started, record)
+}
+
+#[test]
+fn frames_reach_the_loop_without_a_detector() {
+    let (started, record) = started(plain_transport());
+    let picture = camera_picture();
+    let mut seen = None;
+    // A capture timeout (167 ms) may come between two frames, so each
+    // frame gets its own look; the condition is read on one status.
+    for _ in 0..50 {
+        assert!(record.deliver(&picture), "the camera was closed");
+        let delivered = record.delivered();
+        seen = wait(
+            &started,
+            |status| delivered >= 2 && status.capture.is_none() && status.composed_frames >= 2,
+            3,
+        );
+        if seen.is_some() {
+            break;
+        }
+    }
+    let status = seen.expect("no frame reached the loop");
+    assert_eq!(status.inference, InferenceState::Failed(DETECT_FATAL));
+    // The model errors, so what is composed is the neutral frame.
+    assert_eq!(status.composed, Some(PolicyOutput::Neutral));
+    assert!(status.running);
+}
+
+/// The bundled model, a file that exists, by a path relative to the
+/// test's working directory (the crate's directory under cargo).
+fn relative_library() -> std::path::PathBuf {
+    let relative = std::path::PathBuf::from("../../models/yunet/face_detection_yunet_2023mar.onnx");
+    assert!(relative.is_file(), "the relative path must name a file");
+    relative
+}
+
+#[test]
+fn a_missing_library_or_model_fails_the_start_before_any_camera_opens() {
+    let missing = repository_file("models/yunet/no_such_file");
+    let directory = repository_file("models/yunet");
+    for files in [
+        detector(missing.clone(), bundled_model()),
+        detector(bundled_model(), missing.clone()),
+        detector(directory.clone(), bundled_model()),
+        detector(bundled_model(), directory.clone()),
+        // ADR-0019: the library is loaded by absolute path only.
+        detector(relative_library(), bundled_model()),
+    ] {
+        let capture = capture();
+        let record = capture.record.clone();
+        let mut source = source(capture, Ok(files), plain_transport());
+        assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
+        assert_eq!(record.opens(), 0);
+    }
+}
+
+#[test]
+fn an_installation_that_cannot_be_read_fails_the_start_before_any_camera_opens() {
+    let capture = capture();
+    let record = capture.record.clone();
+    let mut source = source(capture, Err(DETECT_FATAL), plain_transport());
+    assert_eq!(start(&mut source).err(), Some(DETECT_FATAL));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn no_camera_is_not_found_and_nothing_is_opened() {
+    let capture = TestCapture {
+        devices: devices(Ok(Vec::new())),
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let error = start(&mut source).err();
+    assert_eq!(error, Some(StageError::capture(CaptureErrorKind::NotFound)));
+    assert_eq!(error.unwrap().recovery, Recovery::WaitForDevice);
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn the_device_list_error_is_returned() {
+    let refused = StageError::capture(CaptureErrorKind::Permission);
+    let capture = TestCapture {
+        devices: devices(Err(refused)),
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    assert_eq!(start(&mut source).err(), Some(refused));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn a_camera_that_refuses_to_open_gives_its_error() {
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    let capture = TestCapture {
+        inner: FakeCapture::failing_open(busy),
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    assert_eq!(start(&mut source).err(), Some(busy));
+    assert_eq!((record.opens(), record.closes()), (1, 0));
+}
+
+#[test]
+fn a_backend_that_returns_no_receiver_fails_and_closes_the_camera() {
+    let capture = TestCapture {
+        no_receiver: true,
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let error = start(&mut source)
+        .err()
+        .expect("a start without a receiver");
+    assert_eq!(error.recovery, Recovery::Fatal);
+    assert!(matches!(error.stage, Stage::Capture(_)), "{error:?}");
+    assert_eq!((record.opens(), record.closes()), (1, 1));
+}
+
+#[test]
+fn the_source_opens_one_consumer_at_1280x720_30() {
+    let capture = TestCapture {
+        devices: devices(Ok(vec![
+            Device {
+                id: FakeCapture::device(),
+                name: String::from("First"),
+            },
+            Device {
+                id: DeviceId(String::from("second")),
+                name: String::from("Second"),
+            },
+        ])),
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let started = start(&mut source).expect("the source started");
+    let expected = CaptureRequest {
+        output_size: FrameSize::new(1280, 720).unwrap(),
+        fps: std::num::NonZeroU32::new(30).unwrap(),
+        consumers: std::num::NonZeroU8::MIN,
+    };
+    assert_eq!(
+        *record.requests.lock().unwrap(),
+        [(FakeCapture::device(), expected)]
+    );
+    drop(started);
+    assert_eq!(record.closes(), 1);
+}
+
+#[test]
+fn signals_read_unknown_and_not_started_before_the_transport_exists() {
+    let (entered, made_waits) = mpsc::channel::<()>();
+    let (release, gate) = mpsc::channel::<()>();
+    let make = {
+        let gate = Arc::new(Mutex::new(gate));
+        let entered = Arc::new(Mutex::new(entered));
+        move |size| {
+            let _ = entered.lock().unwrap().send(());
+            // Opened by a send, or by the sender's drop.
+            let _ = gate.lock().unwrap().recv();
+            garim_vcam::fake::FakeCamera::new(size).map_err(|_| OUTPUT_FATAL)
+        }
+    };
+    let (started, _record) = started(make);
+    // Declared after `started`, so it drops first: a failed assertion
+    // opens the gate before the loop's drop joins the output thread.
+    let release = release;
+    made_waits.recv_timeout(GUARD).expect("make was not called");
+    let signals = &started.signals;
+    assert_eq!(signals.readers(), ReaderCount::Unknown);
+    assert_eq!(signals.session(), SessionState::NotStarted);
+    assert!(!signals.keeps_loop());
+    release.send(()).unwrap();
+}
+
+#[test]
+fn signals_follow_the_transport_once_it_exists() {
+    let (started, _record) = started(transport(|camera| {
+        camera.set_readers(ReaderCount::Known(2));
+        camera.set_session(SessionState::Owner);
+    }));
+    // The session is judged on a send; the loop's first frame is sent at
+    // its start.
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.readers(), ReaderCount::Known(2));
+    assert_eq!(started.signals.session(), SessionState::Owner);
+}
+
+#[test]
+fn keeps_loop_is_true_only_for_a_known_count_above_zero() {
+    for (readers, kept) in [
+        (ReaderCount::Unknown, false),
+        (ReaderCount::Known(0), false),
+        (ReaderCount::Known(1), true),
+        (ReaderCount::Known(3), true),
+    ] {
+        let (started, _record) = started(transport(move |camera| camera.set_readers(readers)));
+        wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+        assert_eq!(started.signals.readers(), readers);
+        assert_eq!(started.signals.keeps_loop(), kept, "{readers:?}");
+    }
+}
+
+#[test]
+fn a_transport_that_cannot_be_made_stops_the_loop() {
+    let (started, record) =
+        started(|_| -> Result<garim_vcam::fake::FakeCamera, StageError> { Err(OUTPUT_FATAL) });
+    let status = wait(&started, |status| !status.running, 20).expect("the loop kept running");
+    assert_eq!(status.output, Some(OUTPUT_FATAL));
+    assert_eq!(started.signals.session(), SessionState::NotStarted);
+    assert!(!started.signals.keeps_loop());
+    drop(started);
+    assert_eq!(record.closes(), 1);
+}
+
+#[test]
+fn a_panicking_make_stops_the_loop() {
+    let (started, record) = started(|_| -> Result<garim_vcam::fake::FakeCamera, StageError> {
+        panic!("scripted transport panic")
+    });
+    wait(&started, |status| !status.running, 20).expect("the loop kept running");
+    assert_eq!(started.signals.readers(), ReaderCount::Unknown);
+    assert!(!started.signals.keeps_loop());
+    drop(started);
+    assert_eq!(record.closes(), 1);
+}
+
+#[test]
+fn a_second_start_after_a_stop_opens_the_camera_again_with_fresh_signals() {
+    let (entered, second_waits) = mpsc::channel::<()>();
+    let (release, gate) = mpsc::channel::<()>();
+    let make = {
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let gate = Arc::new(Mutex::new(gate));
+        let entered = Arc::new(Mutex::new(entered));
+        move |size| {
+            let camera = garim_vcam::fake::FakeCamera::new(size).map_err(|_| OUTPUT_FATAL)?;
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                camera.set_readers(ReaderCount::Known(2));
+            } else {
+                let _ = entered.lock().unwrap().send(());
+                // Opened by a send, or by the sender's drop.
+                let _ = gate.lock().unwrap().recv();
+            }
+            Ok(camera)
+        }
+    };
+    let capture = capture();
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), make);
+    let first = start(&mut source).expect("the first start");
+    wait(&first, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(first.signals.readers(), ReaderCount::Known(2));
+    drop(first);
+    let second = start(&mut source).expect("the second start");
+    // Declared after `second`, so it drops first and opens the gate.
+    let release = release;
+    second_waits
+        .recv_timeout(GUARD)
+        .expect("make was not called again");
+    assert_eq!((record.opens(), record.closes()), (2, 1));
+    assert_eq!(second.signals.readers(), ReaderCount::Unknown);
+    assert_eq!(second.signals.session(), SessionState::NotStarted);
+    release.send(()).unwrap();
+}
+
+#[test]
+fn each_start_asks_for_the_default_device_again() {
+    let capture = capture();
+    let list = Arc::clone(&capture.devices);
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    *list.lock().unwrap() = Ok(vec![device("first"), device("other")]);
+    drop(start(&mut source).expect("the first start"));
+    *list.lock().unwrap() = Ok(vec![device("plugged-in"), device("first")]);
+    drop(start(&mut source).expect("the second start"));
+    let asked: Vec<DeviceId> = record
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.clone())
+        .collect();
+    assert_eq!(asked, [device("first").id, device("plugged-in").id]);
+}

@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 
 use garim_core::{Recovery, Stage, StageError};
+use garim_vision::DetectionRule;
+
+use crate::pipeline::DetectorSource;
 
 /// The bundled YuNet model's file name (`models/MANIFEST.toml`).
 pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
@@ -118,6 +121,18 @@ pub fn installed() -> Result<Paths, StageError> {
     installed_from(std::env::current_exe(), Layout::current())
 }
 
+/// The detector to build from `paths`: the bundled model's digest and the
+/// default detection rule. The self-check and the window's loop both build
+/// from this, so the self-check tests the detector the window runs.
+pub(crate) fn detector_source(paths: Paths) -> DetectorSource {
+    DetectorSource {
+        runtime_library: paths.runtime_library,
+        model: paths.model,
+        model_sha256: YUNET_SHA256,
+        rule: DetectionRule::default(),
+    }
+}
+
 /// [`installed`] for a given executable path and layout, so the
 /// canonicalisation and both failures can be tested.
 fn installed_from(
@@ -136,7 +151,7 @@ fn installed_from(
         })
 }
 
-const DETECT_FATAL: StageError = StageError {
+pub(crate) const DETECT_FATAL: StageError = StageError {
     stage: Stage::Detect,
     recovery: Recovery::Fatal,
 };
