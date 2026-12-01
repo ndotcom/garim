@@ -49,10 +49,11 @@ use objc2_core_video::{
     kCVPixelFormatType_32BGRA, kCVReturnSuccess, kCVReturnWouldExceedAllocationThreshold,
 };
 
+use self::seams::AfterLookup;
 use super::device::{Listening, Watch, readers_from, take_object};
 use super::sink::{self, HEIGHT, Locked, Output, ROW, WIDTH};
 use super::{Feed, SinkCamera};
-use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
+use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera, Written};
 
 // --- the counting allocator: `rust.md` allows test code a counting
 // `GlobalAlloc` (approved by the maintainer on 2026-11-30) --------------
@@ -119,10 +120,36 @@ fn allocations_in(work: impl FnOnce()) -> usize {
 /// each other's settings.
 pub(super) mod seams {
     use std::cell::Cell;
+    use std::sync::Arc;
 
     use objc2_core_media::CMSimpleQueue;
 
+    use super::super::device::{Failed, Watch};
+    use super::super::{Feed, Refused};
+    use crate::camera::Signals;
+
+    /// What the next start does right after its device lookup.
+    #[derive(Clone, Copy)]
+    pub(super) enum AfterLookup {
+        /// Goes on as without the seam.
+        GoOn,
+        /// Fails as a later system call of the try would (the stream start
+        /// of a device that is listed but will not start), whether or not
+        /// the device was found.
+        Fail,
+        /// Opens a feed over a queue the seam makes, with no Core Media I/O:
+        /// a start that succeeds.
+        Open,
+    }
+
+    /// The failure [`AfterLookup::Fail`] gives.
+    pub(super) const FAILED: Failed = Failed {
+        what: "the sink stream could not be started",
+        status: -1,
+    };
+
     thread_local! {
+        pub(super) static AFTER_LOOKUP: Cell<AfterLookup> = const { Cell::new(AfterLookup::GoOn) };
         /// Makes the next copy write the marker over half the region, then
         /// panic: a copy that dies half-way.
         pub(super) static PANIC_MID_COPY: Cell<bool> = const { Cell::new(false) };
@@ -131,6 +158,21 @@ pub(super) mod seams {
         pub(super) static DEQUEUE_AFTER_ENQUEUE: Cell<bool> = const { Cell::new(false) };
         /// Makes the next feed tear-down treat its stream stop as failed.
         pub(super) static STOP_FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// What [`AFTER_LOOKUP`] scripted for this start, which then goes back
+    /// to [`AfterLookup::GoOn`]; `None` to go on.
+    pub(in crate::macos) fn after_lookup(signals: &Signals) -> Option<Result<Feed, Refused>> {
+        match AFTER_LOOKUP.with(|next| next.replace(AfterLookup::GoOn)) {
+            AfterLookup::GoOn => None,
+            AfterLookup::Fail => Some(Err(Refused::Call(FAILED))),
+            AfterLookup::Open => Some(Ok(Feed {
+                queue: super::queue(4),
+                watch: Arc::new(Watch::new(signals.clone(), None)),
+                listening: None,
+                stream: None,
+            })),
+        }
     }
 
     pub(in crate::macos) fn stop_fails() -> bool {
@@ -168,6 +210,10 @@ const WAIT_FOR_DEVICE: StageError = StageError {
 const WRONG_SLOT: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Fatal,
+};
+const RESTART: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Restart,
 };
 
 thread_local! {
@@ -730,11 +776,43 @@ fn a_gclc_value_that_is_not_a_short_string_is_unknown() {
 
 // --- start and stop --------------------------------------------------------
 
+fn stopped_camera() -> SinkCamera {
+    SinkCamera::build(no_such_uid(), Output::new().unwrap(), test_now).unwrap()
+}
+
+fn after_lookup(next: AfterLookup) {
+    seams::AFTER_LOOKUP.with(|armed| armed.set(next));
+}
+
+fn session_writes(written: &[Written]) -> Vec<SessionState> {
+    written
+        .iter()
+        .filter_map(|write| match write {
+            Written::Session(state) => Some(*state),
+            Written::Readers(_) => None,
+        })
+        .collect()
+}
+
 #[test]
-fn start_without_garim_camera_listed_waits_for_the_device() {
-    let mut camera = SinkCamera::build(no_such_uid(), Output::new().unwrap(), test_now).unwrap();
+fn a_new_camera_is_not_started() {
+    let camera = stopped_camera();
+    assert_eq!(camera.signals().session(), SessionState::NotStarted);
+    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+}
+
+#[test]
+fn an_absent_device_says_driver_absent_and_zero_readers() {
+    let mut camera = stopped_camera();
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
-    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    assert_eq!(
+        camera.signals.take_written(),
+        [
+            Written::Session(SessionState::NotFeeding),
+            Written::Session(SessionState::DriverAbsent),
+            Written::Readers(ReaderCount::Known(0)),
+        ]
+    );
     assert!(camera.feed.is_none());
     assert_eq!(
         send_neutral_quietly(&mut camera),
@@ -832,15 +910,87 @@ fn a_partial_property_read_releases_nothing() {
 }
 
 #[test]
-fn stop_makes_both_signals_unknown() {
+fn a_stopped_camera_is_not_feeding() {
     let mut camera = camera();
     camera.signals.set_readers(ReaderCount::Known(2));
     camera.signals.set_session(SessionState::Owner);
     camera.stop();
     assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
-    assert_eq!(camera.signals().session(), SessionState::Unknown);
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     camera.stop();
     assert!(camera.feed.is_none());
+}
+
+#[test]
+fn a_failed_restart_leaves_not_feeding_and_readers_unknown() {
+    let mut camera = stopped_camera();
+    camera.signals.set_readers(ReaderCount::Known(2));
+    camera.signals.take_written();
+    after_lookup(AfterLookup::Fail);
+    assert_eq!(camera.start(), Err(RESTART));
+    assert_eq!(
+        camera.signals.take_written(),
+        [
+            Written::Session(SessionState::NotFeeding),
+            Written::Readers(ReaderCount::Unknown),
+        ]
+    );
+    assert!(camera.feed.is_none());
+}
+
+#[test]
+fn a_successful_start_writes_no_session() {
+    let mut camera = stopped_camera();
+    after_lookup(AfterLookup::Open);
+    assert_eq!(camera.start(), Ok(()));
+    assert!(camera.feed.is_some());
+    // `NotFeeding` is the write before the try; the success adds none.
+    assert_eq!(
+        session_writes(&camera.signals.take_written()),
+        [SessionState::NotFeeding]
+    );
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+}
+
+#[test]
+fn a_try_writes_only_not_feeding_or_driver_absent_until_a_frame_is_sent() {
+    set_now(0);
+    let mut camera = stopped_camera();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    after_lookup(AfterLookup::Fail);
+    assert_eq!(camera.start(), Err(RESTART));
+    after_lookup(AfterLookup::Open);
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.start(), Ok(()));
+    let tried = session_writes(&camera.signals.take_written());
+    assert!(!tried.is_empty());
+    assert!(
+        tried
+            .iter()
+            .all(|state| matches!(state, SessionState::NotFeeding | SessionState::DriverAbsent)),
+        "{tried:?}"
+    );
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(
+        session_writes(&camera.signals.take_written()),
+        [SessionState::Unknown]
+    );
+}
+
+#[test]
+fn system_camera_refuses_a_size_other_than_1280x720() {
+    let size = |width, height| FrameSize::new(width, height).unwrap();
+    assert!(super::system_camera(size(1280, 720)).is_ok());
+    for (width, height) in [(640, 480), (1920, 1080), (720, 1280)] {
+        assert_eq!(
+            super::system_camera(size(width, height)).map(drop),
+            Err(StageError {
+                stage: Stage::Output,
+                recovery: Recovery::Fatal,
+            }),
+            "{width}x{height}"
+        );
+    }
 }
 
 #[test]

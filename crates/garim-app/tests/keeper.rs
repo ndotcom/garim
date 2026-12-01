@@ -188,7 +188,7 @@ impl LoopSignals for FakeSignals {
         assert!(!self.panics, "scripted signals panic");
         self.made
             .get()
-            .map_or(SessionState::Unknown, |(signals, _)| signals.session())
+            .map_or(SessionState::NotStarted, |(signals, _)| signals.session())
     }
 
     fn keeps_loop(&self) -> bool {
@@ -963,7 +963,7 @@ fn a_loop_that_died_shows_its_error_and_waits_for_the_demand_to_return() {
 }
 
 #[test]
-fn signals_are_unknown_until_the_output_thread_made_the_camera() {
+fn signals_are_not_started_until_the_output_thread_made_the_camera() {
     let gate = Gate::default();
     let held = gate.clone();
     let mut rig = rig_of(Arc::new(move |_| {
@@ -983,7 +983,7 @@ fn signals_are_unknown_until_the_output_thread_made_the_camera() {
     gate.wait_entered();
     let view = rig.view();
     assert_eq!(view.readers, ReaderCount::Unknown);
-    assert_eq!(view.session, SessionState::Unknown);
+    assert_eq!(view.session, SessionState::NotStarted);
     // Not kept by a reader: hiding the window stops the loop.
     rig.keeper().not_shown();
     rig.answers(|keeper| keeper.wait_for_view(|view| view.phase == Phase::Stopping, LOOKS))
@@ -1006,7 +1006,10 @@ fn a_reader_keeps_the_loop_when_the_window_is_not_shown_and_copies_stop() {
     let (_, mut reader) = rig.keeper().take_preview().unwrap();
     reader.want(true);
     rig.feed();
-    let view = rig.wait(|view| view.readers == ReaderCount::Known(1));
+    // The session reads `Owner` only once a sent frame was judged; a start
+    // writes `NotFeeding` before that.
+    let view = rig
+        .wait(|view| view.readers == ReaderCount::Known(1) && view.session == SessionState::Owner);
     assert_eq!(view.session, SessionState::Owner);
     rig.wait_sent(1);
     let observer = rig.last_feed().observer();

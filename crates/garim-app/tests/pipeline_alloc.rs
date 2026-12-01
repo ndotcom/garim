@@ -103,6 +103,29 @@ fn the_loop_allocates_nothing_per_frame() {
     assert_no_allocation_between_readings(&harness);
 }
 
+/// The transport's driver is never present, so every pass also runs a
+/// failing start and composes a frame that is not handed on. The macOS
+/// device lookup's own allocation is `garim-vcam`'s and the fake does not
+/// make it.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_not_feeding() {
+    let (camera, _driver) = driven(false);
+    let mut harness = Setup {
+        detect: script(|n| one(rect(30 + 4 * n as i32, 30, 12))),
+        counter: Some(thread_allocations),
+        camera,
+        ..Setup::default()
+    }
+    .start();
+    harness.wait_status(|status| status.composed_frames == 1);
+    for n in 1..=LAST {
+        harness.deliver(n, 100 * u64::from(n));
+        harness.wait_status(|status| status.composed_frames == u64::from(n) + 1);
+    }
+    assert_eq!(harness.status_now().sent, 0);
+    assert_no_allocation_between_readings(&harness);
+}
+
 #[test]
 fn the_loop_allocates_nothing_per_frame_on_the_error_paths() {
     // Every third frame fails to detect, and a capture timeout follows

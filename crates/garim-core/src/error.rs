@@ -69,7 +69,9 @@ pub enum Recovery {
     Restart,
     /// Stay neutral until the user acts (for capture: grants access).
     WaitForUser,
-    /// Stay neutral until a device appears.
+    /// Stay neutral until a device appears. It promises no notification
+    /// when one does: the caller looks again (for a virtual camera, its
+    /// next start).
     WaitForDevice,
     /// Stay neutral and tell the user.
     Fatal,

@@ -309,8 +309,10 @@ impl StateView {
 /// 3. A meeting app uses the normal camera.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
 ///    says "covered" is stale and must not win.
-/// 5. The loop is stopped, or the last start failed.
-/// 6. No loop has started.
+/// 5. The loop is stopped, the last start failed, or the transport is not
+///    feeding the driver (`SessionState::NotFeeding`; an interim row with
+///    no picture, ADR-0023).
+/// 6. No loop has started, or its transport's start has not returned.
 /// 7. The Garim Camera is missing.
 /// 8. Another program feeds the Garim Camera while it has a reader.
 /// 9. Face covering could not start.
@@ -353,9 +355,14 @@ pub fn window_row(facts: &Facts) -> Row {
         Row::NormalCameraInUse
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
         Row::CameraPermissionOff
-    } else if facts.liveness == Liveness::Stopped || facts.start_failed {
+    } else if facts.liveness == Liveness::Stopped
+        || facts.start_failed
+        // TODO(#145): "Garim Camera cannot be fed" gets its own row, with
+        // the live picture; until then nothing sent reads as stopped.
+        || facts.session == SessionState::NotFeeding
+    {
         Row::Stopped
-    } else if facts.liveness == Liveness::NotStarted {
+    } else if facts.liveness == Liveness::NotStarted || facts.session == SessionState::NotStarted {
         Row::Starting
     } else if facts.session == SessionState::DriverAbsent {
         Row::GarimCameraMissing
@@ -1306,6 +1313,65 @@ mod tests {
         assert_eq!(view(&not_started), expected);
     }
 
+    /// Every session value a start of the transport writes before a frame
+    /// is handed to the driver, with a covered picture on screen, every
+    /// reader count, and the status with and without the failed start's
+    /// error: never green, never a policy's row (ADR-0023).
+    #[test]
+    fn not_started_not_feeding_and_driver_absent_are_never_green() {
+        use crate::pipeline::InferenceState;
+        let start_failed = garim_core::StageError {
+            stage: garim_core::Stage::Output,
+            recovery: garim_core::Recovery::Restart,
+        };
+        let policy_rows = [
+            Row::FaceCovered,
+            Row::FaceNotFoundBlurred,
+            Row::FaceNotFoundSolid,
+            Row::FaceNotFoundImage,
+            Row::NoPerson,
+            Row::Preparing,
+        ];
+        for output in [None, Some(start_failed)] {
+            let status = Status {
+                published: None,
+                fallback: None,
+                capture: None,
+                inference: InferenceState::Running,
+                output,
+                running: true,
+                sent: 0,
+                neutral_sent: 0,
+                not_sent: 3,
+                dropped_pairs: 0,
+                late: 0,
+                composed: COVERED,
+                composed_frames: 3,
+            };
+            let live = liveness(Some(&status), Duration::ZERO);
+            assert_eq!(live, Liveness::Live);
+            for session in [
+                SessionState::NotStarted,
+                SessionState::NotFeeding,
+                SessionState::DriverAbsent,
+            ] {
+                for readers in READERS {
+                    let input = Facts {
+                        liveness: live,
+                        published: None,
+                        readers,
+                        session,
+                        ..facts()
+                    };
+                    let shown = view(&input);
+                    let case = format!("{session:?} {readers:?} {output:?}");
+                    assert_ne!(shown.tone, Tone::Positive, "{case}");
+                    assert!(!policy_rows.contains(&shown.row), "{case}: {:?}", shown.row);
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_normal_camera_notice_of_a_stopped_loop_has_no_picture() {
         for (liveness, start_failed) in [(Liveness::Stopped, false), (Liveness::Live, true)] {
@@ -1601,7 +1667,7 @@ mod tests {
     }
 
     /// The inputs of the exhaustive test: 3 liveness x 33 (picture,
-    /// composed) pairs x 3 published x 3 readers x 4 sessions x 3 capture
+    /// composed) pairs x 3 published x 3 readers x 6 sessions x 3 capture
     /// errors (none, permission, busy) x 2 inference x 2 start x 2 normal
     /// camera x 2 name pairs.
     /// The names vary together (none, or two different ones) rather than
@@ -1615,6 +1681,8 @@ mod tests {
             SessionState::NotOwner,
             SessionState::DriverAbsent,
             SessionState::Unknown,
+            SessionState::NotStarted,
+            SessionState::NotFeeding,
         ];
         let errors = [
             None,
@@ -1622,7 +1690,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * pairs.len() * 3 * 3 * 4 * 3 * 2 * 2 * 2 * 2;
+        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -1665,8 +1733,10 @@ mod tests {
             (_, Liveness::Live, true, ..) => Row::BareFaceShownHere,
             (_, _, _, true, ..) => Row::NormalCameraInUse,
             (_, _, _, _, true, ..) => Row::CameraPermissionOff,
-            (_, Liveness::Stopped, ..) | (_, _, _, _, _, true, ..) => Row::Stopped,
-            (_, Liveness::NotStarted, ..) => Row::Starting,
+            (_, Liveness::Stopped, ..)
+            | (_, _, _, _, _, true, ..)
+            | (.., SessionState::NotFeeding, _, _) => Row::Stopped,
+            (_, Liveness::NotStarted, ..) | (.., SessionState::NotStarted, _, _) => Row::Starting,
             (.., SessionState::DriverAbsent, _, _) => Row::GarimCameraMissing,
             (.., SessionState::NotOwner, true, _) => Row::OtherFeeder,
             (.., true) => Row::InferenceUnavailable,
@@ -1836,7 +1906,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 171_072);
+        assert_eq!(count, 256_608);
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
         // once.

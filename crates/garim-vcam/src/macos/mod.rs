@@ -28,7 +28,7 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMClock, CMSimpleQueue};
 use objc2_core_media_io::{CMIODeviceID, CMIOStreamID};
 
-use self::device::{Listening, WAIT_FOR_DEVICE, Watch};
+use self::device::{Failed, Listening, WAIT_FOR_DEVICE, Watch};
 use self::sink::{HEIGHT, Locked, Output, ROW, WIDTH};
 use crate::ReaderCount;
 use crate::camera::{SendOutcome, SessionState, Signals, Staging, VirtualCamera};
@@ -46,6 +46,21 @@ const FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
+const RESTART: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Restart,
+};
+
+/// This system's transport for frames of `size`: [`SinkCamera::new`],
+/// which fails as it does. Garim Camera's stream has one size, so any
+/// `size` other than 1280x720 is `Err(Output, Fatal)`.
+pub fn system_camera(size: FrameSize) -> Result<SinkCamera, StageError> {
+    if (size.width(), size.height()) != (WIDTH as u32, HEIGHT as u32) {
+        return Err(FATAL);
+    }
+    SinkCamera::new()
+}
+
 /// The [`VirtualCamera`] of macOS: feeds Garim Camera's sink stream.
 ///
 /// Built and owned by the output thread; not `Send`, since the Core Media
@@ -62,6 +77,17 @@ pub struct SinkCamera {
     now: fn(&CMClock) -> u64,
     feed: Option<Feed>,
     taken: Taken,
+    /// What the last try ended in, so a try that ends the same way again
+    /// logs nothing.
+    last_try: Option<Tried>,
+}
+
+/// What a try of [`VirtualCamera::start`] ended in, as logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    Fed,
+    Absent,
+    Failed(&'static str),
 }
 
 impl SinkCamera {
@@ -89,7 +115,31 @@ impl SinkCamera {
             now,
             feed: None,
             taken: Taken::default(),
+            last_try: None,
         })
+    }
+
+    /// One line when a try ends otherwise than the last one did: status
+    /// codes and fixed text only, never a device name or UID.
+    fn log_change(&mut self, opened: &Result<Feed, Refused>) {
+        let tried = match opened {
+            Ok(_) => Tried::Fed,
+            Err(Refused::Absent) => Tried::Absent,
+            Err(Refused::Call(failed)) => Tried::Failed(failed.what),
+        };
+        if self.last_try == Some(tried) {
+            return;
+        }
+        self.last_try = Some(tried);
+        match opened {
+            Ok(_) => tracing::info!("Garim Camera is fed"),
+            Err(Refused::Absent) => {
+                tracing::info!("Garim Camera is not listed, not alive or has no sink");
+            }
+            Err(Refused::Call(failed)) => {
+                tracing::warn!(status = failed.status, "{}", failed.what);
+            }
+        }
     }
 }
 
@@ -125,46 +175,63 @@ impl VirtualCamera for SinkCamera {
 
     /// Looks Garim Camera up by its UID, checks it is alive, takes its
     /// sink by direction, copies the sink's queue, starts watching and
-    /// starts the stream. A no-op while feeding a present device; a camera
-    /// feeding a device that went is torn down and looked up again.
-    /// `WaitForDevice` (session `DriverAbsent`) when the device is not
-    /// listed, not alive or has no sink; `Restart` (session `Unknown`) when
-    /// a system call fails.
+    /// starts the stream. One atomic load and nothing else while feeding a
+    /// present device. Otherwise it drops the feed (a device that went is
+    /// torn down here), writes the session `NotFeeding` and tries, then
+    /// writes the outcome once: success writes no session (the first
+    /// send's judgement does, so frames only composed never read as fed);
+    /// `WaitForDevice` writes `DriverAbsent` and no reader; `Restart` (a
+    /// system call failed) leaves `NotFeeding` and writes the reader count
+    /// `Unknown`, since the device is listed and an application may read it.
+    /// Logs once per change of what the try ended in, since the host tries
+    /// on every pass while not feeding (ADR-0023).
+    ///
+    /// Costs, on the output thread: with the device absent, about a
+    /// microsecond and a few allocations per try (the device list and its
+    /// UIDs, ADR-0023's measurement). A device listed whose stream will
+    /// not start builds a queue copy and the listeners and runs two
+    /// `exec_sync` per try; each such try also leaves a backstop block
+    /// scheduled for 5 s, so at 30 tries a second about 150 are alive at
+    /// once, each freed when it fires. A device that goes while fed is
+    /// noticed when the watch says so, by its listener or within the 5 s
+    /// backstop; until then sends answer `Dropped` or `WaitForDevice`.
     fn start(&mut self) -> Result<(), StageError> {
         if self.feed.as_ref().is_some_and(|feed| feed.watch.present()) {
             return Ok(());
         }
-        self.stop();
-        match Feed::open(&self.uid, &self.signals) {
+        self.feed = None;
+        self.signals.set_session(SessionState::NotFeeding);
+        let opened = Feed::open(&self.uid, &self.signals);
+        self.log_change(&opened);
+        match opened {
             Ok(feed) => {
                 self.feed = Some(feed);
                 self.taken = Taken::default();
-                self.signals.set_session(SessionState::Unknown);
                 Ok(())
             }
-            Err(error) => {
-                let absent = error.recovery == Recovery::WaitForDevice;
-                let session = if absent {
-                    SessionState::DriverAbsent
-                } else {
-                    SessionState::Unknown
-                };
-                self.signals.set_session(session);
-                Err(error)
+            Err(Refused::Absent) => {
+                self.signals.set_session(SessionState::DriverAbsent);
+                self.signals.set_readers(ReaderCount::Known(0));
+                Err(WAIT_FOR_DEVICE)
+            }
+            Err(Refused::Call(_)) => {
+                self.signals.set_readers(ReaderCount::Unknown);
+                Err(RESTART)
             }
         }
     }
 
     /// Stops the stream, removes the listeners, releases the samples left
-    /// in the queue when the stop succeeded, and sets both signals to
-    /// `Unknown`. When the stream stop fails the queue is not drained: up
+    /// in the queue when the stop succeeded, and sets the session to
+    /// `NotFeeding` and the reader count to `Unknown` (an application may
+    /// still read the device). When the stream stop fails the queue is not drained: up
     /// to its capacity of old samples, all frames of proofs, stay queued
     /// and are leaked, and only the extension's freshness gate on their
     /// presentation time keeps them from being shown late; one warning
     /// with their count is logged.
     fn stop(&mut self) {
         self.feed = None;
-        self.signals.set_session(SessionState::Unknown);
+        self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
     }
 
@@ -224,13 +291,32 @@ struct Feed {
     stream: Option<(CMIODeviceID, CMIOStreamID)>,
 }
 
+/// Why a try found no feed.
+enum Refused {
+    /// Garim Camera is not listed, not alive or has no sink.
+    Absent,
+    /// A system call failed.
+    Call(Failed),
+}
+
+impl From<Failed> for Refused {
+    fn from(failed: Failed) -> Refused {
+        Refused::Call(failed)
+    }
+}
+
 impl Feed {
-    fn open(uid: &str, signals: &Signals) -> Result<Feed, StageError> {
-        let device = device::find_device(uid)?.ok_or(WAIT_FOR_DEVICE)?;
-        if !device::is_alive(device) {
-            return Err(WAIT_FOR_DEVICE);
+    fn open(uid: &str, signals: &Signals) -> Result<Feed, Refused> {
+        let found = device::find_device(uid)?;
+        #[cfg(test)]
+        if let Some(scripted) = tests::seams::after_lookup(signals) {
+            return scripted;
         }
-        let sink = device::find_sink(device).ok_or(WAIT_FOR_DEVICE)?;
+        let device = found.ok_or(Refused::Absent)?;
+        if !device::is_alive(device) {
+            return Err(Refused::Absent);
+        }
+        let sink = device::find_sink(device).ok_or(Refused::Absent)?;
         let queue = device::copy_buffer_queue(sink)?;
         let watch = Arc::new(Watch::new(signals.clone(), Some(device)));
         let mut feed = Feed {
