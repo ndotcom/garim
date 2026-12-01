@@ -629,3 +629,95 @@ fn a_live_loop_without_camera_permission_uploads_nothing() {
         assert_eq!(shown.uploads, 0);
     }
 }
+
+/// A window whose loop's first transport start failed with a recovery that
+/// is not "wait for device", after the pass that drew the start-up frame of
+/// that failed pass. The fake transport fails one start only
+/// (`fail_next_start`) and is owned by the output thread once scripted, so
+/// the failure cannot be re-armed: the camera's script waits until the
+/// window has adopted the reader and asked for pictures, so the start-up
+/// frame composed in the failed pass reaches the preview. No frame is
+/// delivered here: the next pass would try a start again, and it succeeds.
+fn not_connected() -> (Window, Shown) {
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
+    let mut window = window_of(
+        move |_| {
+            let wait = wait.lock().unwrap().take();
+            Setup {
+                camera: Box::new(move |camera| {
+                    if let Some(wait) = wait {
+                        wait.recv_timeout(GUARD).unwrap();
+                    }
+                    camera.fail_next_start(OUTPUT_RETRY);
+                }),
+                ..Setup::default()
+            }
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.pass();
+    window.wait(|view| view.phase == Phase::Running && view.generation == 1);
+    // Adopts the reader and asks it for pictures.
+    window.pass();
+    assert_eq!(window.preview.reader_generation(), Some(1));
+    release.send(()).unwrap();
+    window.wait(|view| {
+        view.status.is_some_and(|status| {
+            status.transport_start == Some(OUTPUT_RETRY) && status.composed_frames >= 1
+        })
+    });
+    let feed = window
+        .feeds
+        .recv_timeout(GUARD)
+        .expect("no loop was started");
+    window.taken.push(feed);
+    let shown = window.pass();
+    (window, shown)
+}
+
+#[test]
+fn a_failed_transport_start_shows_not_connected_with_the_picture() {
+    let (mut window, shown) = not_connected();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::NotFeeding, "{:?}", shown.output);
+    assert_eq!(view.tone, Tone::Warning);
+    assert!(matches!(view.picture, Picture::Preview { .. }));
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-not-feeding")
+    );
+    assert!(shown.output.strip_shown);
+    assert!(shown.texture.is_some());
+    assert!(is_neutral(
+        &shown.uploaded.expect("no picture was uploaded")
+    ));
+    assert_eq!(
+        window.feed().observer().sent(),
+        0,
+        "a frame was handed over"
+    );
+}
+
+#[test]
+fn the_row_goes_when_a_start_succeeds() {
+    let (mut window, shown) = not_connected();
+    assert_eq!(shown.output.view.row, Row::NotFeeding);
+    // Frame 1's pass starts the transport, which succeeds: the neutral
+    // frame goes first, then frame 2 covered.
+    window.send(1, 0);
+    window.send(2, 100);
+    window.wait(|view| {
+        view.status.is_some_and(|status| {
+            status.transport_start.is_none() && status.composed == Some(PolicyOutput::Covered)
+        })
+    });
+    let shown = window.pass();
+    assert_eq!(
+        shown.output.view.row,
+        Row::FaceCovered,
+        "{:?}",
+        shown.output
+    );
+    assert_eq!(shown.policy, Some(PolicyOutput::Covered));
+}

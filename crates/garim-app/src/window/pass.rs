@@ -72,6 +72,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         inference_failed: status
             .is_some_and(|status| matches!(status.inference, InferenceState::Failed(_))),
         start_failed: view.start_error.is_some(),
+        transport_start_failed: status.is_some_and(|status| status.transport_start.is_some()),
         normal_camera_in_use: false,
         garim_camera_app: None,
         normal_camera_app: None,
@@ -557,6 +558,54 @@ mod tests {
             ..running()
         };
         assert!(may_show_preview(&as_is, Liveness::Live));
+    }
+
+    /// A live loop whose transport's start failed, so the session is
+    /// `NotFeeding` with the start's error kept.
+    fn not_connected() -> LoopView {
+        let absent = StageError {
+            stage: Stage::Output,
+            recovery: Recovery::WaitForDevice,
+        };
+        LoopView {
+            status: Some(Status {
+                transport_start: Some(absent),
+                ..status()
+            }),
+            session: SessionState::NotFeeding,
+            readers: ReaderCount::Unknown,
+            ..running()
+        }
+    }
+
+    #[test]
+    fn facts_carry_the_transports_failed_start() {
+        assert!(facts(&not_connected(), Liveness::Live, None).transport_start_failed);
+        assert!(!facts(&running(), Liveness::Live, None).transport_start_failed);
+        assert!(!facts(&idle(), Liveness::NotStarted, None).transport_start_failed);
+    }
+
+    /// The row asks for the live picture: the pass takes it, and the view it
+    /// returns draws it with the row's strip.
+    #[test]
+    fn the_not_connected_row_keeps_the_preview() {
+        let view = not_connected();
+        assert!(may_show_preview(&view, Liveness::Live));
+        let ctx = egui::Context::default();
+        let mut preview = Preview::new();
+        let rows = [[0_u8; 8]; 2];
+        let rows = rows.iter().map(|row| row.as_slice());
+        preview
+            .texture
+            .upload(&ctx, [2, 2], rows, PolicyOutput::Covered);
+        let shown = preview.output(&view, Liveness::Live);
+        assert_eq!(shown.view.row, view_model::Row::NotFeeding);
+        let strip = shown.view.strip().map(view_model::Message::id);
+        assert_eq!(strip, Some("state-strip-not-feeding"));
+        assert!(matches!(shown.view.picture, Picture::Preview { .. }));
+        assert!(shown.texture.is_some());
+        assert_eq!(preview.picture_policy(), Some(PolicyOutput::Covered));
+        assert!(shown.strip_shown);
     }
 
     #[test]

@@ -20,8 +20,8 @@ pub enum Glyph {
     /// A meeting app uses the normal camera, or a bare face goes out or is
     /// shown: the user's face may be seen uncovered.
     Camera,
-    /// Something needs the user: setup, a stopped loop, another feeder, or
-    /// face covering that could not start.
+    /// Something needs the user: setup, a stopped loop, a Garim Camera that
+    /// cannot be fed, another feeder, or face covering that could not start.
     MaskWithDot,
     /// A face is covered, or the frame stands in for it.
     SolidMask,
@@ -103,6 +103,7 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::BareFaceShownHere => Glyph::Camera,
         Row::CameraPermissionOff
         | Row::GarimCameraMissing
+        | Row::NotFeeding
         | Row::Stopped
         | Row::OtherFeeder
         | Row::InferenceUnavailable => Glyph::MaskWithDot,
@@ -199,6 +200,7 @@ mod tests {
             capture_error: None,
             inference_failed: false,
             start_failed: false,
+            transport_start_failed: false,
             normal_camera_in_use: false,
             garim_camera_app: Some(app("Zoom")),
             normal_camera_app: None,
@@ -229,7 +231,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 17] = [
+    const ALL_ROWS: [Row; 18] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -238,6 +240,7 @@ mod tests {
         Row::Stopped,
         Row::Starting,
         Row::GarimCameraMissing,
+        Row::NotFeeding,
         Row::OtherFeeder,
         Row::InferenceUnavailable,
         Row::Resting,
@@ -260,15 +263,16 @@ mod tests {
             Row::Stopped => 5,
             Row::Starting => 6,
             Row::GarimCameraMissing => 7,
-            Row::OtherFeeder => 8,
-            Row::InferenceUnavailable => 9,
-            Row::Resting => 10,
-            Row::FaceCovered => 11,
-            Row::FaceNotFoundBlurred => 12,
-            Row::FaceNotFoundSolid => 13,
-            Row::FaceNotFoundImage => 14,
-            Row::NoPerson => 15,
-            Row::Preparing => 16,
+            Row::NotFeeding => 8,
+            Row::OtherFeeder => 9,
+            Row::InferenceUnavailable => 10,
+            Row::Resting => 11,
+            Row::FaceCovered => 12,
+            Row::FaceNotFoundBlurred => 13,
+            Row::FaceNotFoundSolid => 14,
+            Row::FaceNotFoundImage => 15,
+            Row::NoPerson => 16,
+            Row::Preparing => 17,
         }
     }
 
@@ -313,6 +317,11 @@ mod tests {
                 session: SessionState::DriverAbsent,
                 ..facts()
             },
+            Row::NotFeeding => Facts {
+                session: SessionState::NotFeeding,
+                transport_start_failed: true,
+                ..facts()
+            },
             Row::OtherFeeder => Facts {
                 session: SessionState::NotOwner,
                 ..facts()
@@ -343,6 +352,7 @@ mod tests {
             | Row::NormalCameraInUse => Glyph::Camera,
             Row::CameraPermissionOff
             | Row::GarimCameraMissing
+            | Row::NotFeeding
             | Row::Stopped
             | Row::OtherFeeder
             | Row::InferenceUnavailable => Glyph::MaskWithDot,
@@ -384,6 +394,7 @@ mod tests {
     }
 
     /// Every combination of the facts that move a row, and of `wanted`.
+    /// The transport's failed start doubles the count.
     fn every_input() -> impl Iterator<Item = (Facts, bool)> {
         let pictures = [
             None,
@@ -411,7 +422,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * 8 * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2;
+        let count = 3 * 8 * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {
@@ -424,6 +435,7 @@ mod tests {
                 capture_error: pick(&errors, &mut i),
                 inference_failed: pick(&[false, true], &mut i),
                 start_failed: pick(&[false, true], &mut i),
+                transport_start_failed: pick(&[false, true], &mut i),
                 normal_camera_in_use: pick(&[false, true], &mut i),
                 garim_camera_app,
                 normal_camera_app,
@@ -557,6 +569,26 @@ mod tests {
             let shown = tray_view(&input, false);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
             assert_eq!(shown.sentence.id(), "state-badge-stopped");
+        }
+    }
+
+    /// ui-spec section 3, row 5: a live loop whose transport cannot feed the
+    /// Garim Camera has the dot, whatever the reader count, also hidden.
+    #[test]
+    fn a_not_feeding_loop_while_shown_is_the_dot() {
+        for readers in READERS {
+            let input = Facts {
+                readers,
+                session: SessionState::NotFeeding,
+                transport_start_failed: true,
+                ..facts()
+            };
+            assert_eq!(window_row(&input), Row::NotFeeding, "{readers:?}");
+            for wanted in [true, false] {
+                let shown = tray_view(&input, wanted);
+                assert_eq!(shown.glyph, Glyph::MaskWithDot, "{readers:?} {wanted}");
+                assert_eq!(shown.sentence, Message::plain("state-badge-not-connected"));
+            }
         }
     }
 
