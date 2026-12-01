@@ -36,9 +36,22 @@ state-strip-close = 닫기
 
 ## Camera permission panel
 
-state-panel-permission-title = 카메라 권한이 꺼져 있어요
-# macOS wording; per-system text is decided with the window task (Firefox selects with PLATFORM(), Chromium keeps per-system strings)
-state-panel-permission-body = 시스템 설정에서 가림의 카메라 사용을 켜 주세요
+# Worded per system: `$system` is macos, windows or linux. Linux's wording is
+# the default variant, so an unknown value never claims a permission switch
+# exists.
+
+state-panel-permission-title =
+    { $system ->
+        [macos] 카메라 권한이 꺼져 있어요
+        [windows] 카메라 권한이 꺼져 있어요
+       *[linux] 카메라를 열 권한이 없어요
+    }
+state-panel-permission-body =
+    { $system ->
+        [macos] 시스템 설정에서 가림의 카메라 사용을 켜 주세요
+        [windows] 설정에서 데스크톱 앱의 카메라 사용을 켜 주세요
+       *[linux] 이 계정이 카메라를 쓸 수 있는지 확인해 주세요
+    }
 
 ## Actions
 

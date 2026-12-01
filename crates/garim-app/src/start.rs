@@ -7,9 +7,11 @@
 //! accepts `--self-check`, with `--onnxruntime <absolute path>` and
 //! `--model <path>` (ADR-0019), which loads the runtime and builds one
 //! detector, so the order of `main`'s first actions can be observed from
-//! outside (ADR-0007). No mode here opens a camera or a window.
+//! outside (ADR-0007). No argument opens the window, through the opener
+//! `main` passes in; no mode here opens a camera.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -17,14 +19,19 @@ use garim_core::StageError;
 use garim_vision::DetectionRule;
 
 use crate::harden::{Outcome, Report};
+use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::pipeline::{DetectorSource, yunet_factory};
-use crate::platform::StartEnvironment;
+use crate::platform::{Settled, StartEnvironment};
+
+/// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
+/// Garim cannot start. They take no argument.
+pub const START_IDS: &[&str] = &["start-no-local-display", "start-could-not-start"];
 
 /// What the arguments ask for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// No argument: there is no window yet, so nothing to do.
+    /// No argument: open the window.
     Idle,
     /// Load the runtime and build one detector, then exit: from the paths
     /// of `--onnxruntime` and `--model`, or, without both, from the
@@ -128,15 +135,32 @@ pub fn parse(
 const USAGE_EXIT: u8 = 2;
 
 /// Runs the mode the arguments choose and returns the process's exit code:
-/// 0 when it succeeded, 1 when the self-check failed (the detector was not
-/// built, or a step of `hardened` failed), 2 for a usage error.
+/// 0 when it succeeded, 1 when the start or the self-check failed (the
+/// detector was not built, or a step of `hardened` failed), 2 for a usage
+/// error, and the window's own code when it opened.
 ///
 /// `environment` is what `platform::settle_start_environment` returned.
 /// `Failed` exits 1 before the arguments are read, in every mode: the
 /// process does not hold the environment it was started with, or a failed
 /// start again may have left it in a state the standard library does not
-/// promise (std resets `SIGPIPE` before `execve`). `NoLocalDisplay` and
-/// `Settled` change nothing yet; the window will require `Settled`.
+/// promise (std resets `SIGPIPE` before `execve`).
+///
+/// `Mode::Idle` with `Settled` returns what `open_window` returns; with
+/// `NoLocalDisplay` it exits 1, since no window can be shown. The
+/// self-check and usage errors do not look at `NoLocalDisplay` or
+/// `Settled`.
+///
+/// `Failed` and `NoLocalDisplay` in `Mode::Idle` also write one line, in
+/// the system's language, to `messages` (`main` passes standard error).
+/// That line is the program's message to the user at a moment no window
+/// can exist, not logging, so it goes through Fluent like every
+/// user-visible string and is written with `writeln!` rather than a print
+/// macro. GTK 3 prints "cannot open display: %s" and exits 1
+/// (`gtk/gtkmain.c`), and Firefox prints "Error: cannot open display: %s"
+/// to standard error and returns 1 (`toolkit/xre/nsAppRunner.cpp`), both
+/// unlocalised; uutils coreutils prints Fluent-translated errors to
+/// standard error (`src/uu/cat/src/cat.rs` with `locales/en-US.ftl`). A
+/// write that fails is ignored; the exit code stands.
 ///
 /// The self-check opens no camera and no window and handles no frame. A
 /// failed load logs the runtime library's path (`RuntimeError`'s text), on
@@ -147,16 +171,28 @@ pub fn run(
     accept_development: bool,
     hardened: &Report,
     environment: &StartEnvironment,
+    open_window: impl FnOnce(&Settled) -> ExitCode,
+    messages: &mut dyn Write,
 ) -> ExitCode {
     if let StartEnvironment::Failed(kind) = environment {
         tracing::error!(?kind, "the start environment could not be settled");
+        tell(messages, system_locale(), "start-could-not-start");
         return ExitCode::FAILURE;
     }
     match parse(args, accept_development) {
-        Ok(Mode::Idle) => {
-            tracing::info!("no window yet; nothing to do");
-            ExitCode::SUCCESS
-        }
+        Ok(Mode::Idle) => match environment {
+            StartEnvironment::Settled(settled) => open_window(settled),
+            StartEnvironment::NoLocalDisplay => {
+                tracing::error!("no local display; the window cannot open");
+                tell(messages, system_locale(), "start-no-local-display");
+                ExitCode::FAILURE
+            }
+            // Returned above; kept so a moved return never says "no display".
+            StartEnvironment::Failed(_) => {
+                tell(messages, system_locale(), "start-could-not-start");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Mode::SelfCheck(paths)) => self_check_exit(build_detector(paths).is_ok(), hardened),
         Err(UsageError { position }) => {
             tracing::error!(
@@ -166,6 +202,19 @@ pub fn run(
             ExitCode::from(USAGE_EXIT)
         }
     }
+}
+
+/// The locale of the start lines. The settings file has no language yet,
+/// so the system's choice is the user's.
+fn system_locale() -> Locale {
+    i18n::resolve(LanguageChoice::System, &i18n::system_languages())
+}
+
+/// Writes the start line `id` (one of [`START_IDS`]) in `locale` to
+/// `messages`.
+fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
+    // Failing to write leaves nothing better to do; the exit code says it.
+    let _ = writeln!(messages, "{}", Strings::new(locale).label(id));
 }
 
 /// Builds one detector through the pipeline's factory, from the given
@@ -212,6 +261,7 @@ mod tests {
 
     use super::*;
     use crate::harden::{Outcome, Step};
+    use crate::i18n::Strings;
     use crate::platform::Failure;
 
     const NO_DISPLAY: StartEnvironment = StartEnvironment::NoLocalDisplay;
@@ -310,18 +360,206 @@ mod tests {
         assert_eq!(parsed(&["--model", "m.onnx"]), at(1));
     }
 
+    /// The exit code the test opener returns, so a test can tell it from
+    /// `run`'s own codes.
+    const OPENED: u8 = 7;
+
+    /// What one call of `run` did: its exit code, the `Settled` the opener
+    /// was called with (if it was), and what it wrote to `messages`.
+    struct Ran {
+        code: ExitCode,
+        opened: Option<Settled>,
+        messages: String,
+    }
+
+    fn ran(
+        list: impl IntoIterator<Item = OsString>,
+        accept_development: bool,
+        hardened: &Report,
+        environment: &StartEnvironment,
+    ) -> Ran {
+        let mut opened = None;
+        let mut messages = Vec::new();
+        let opener = |settled: &Settled| {
+            assert!(opened.is_none(), "the opener runs at most once");
+            opened = Some(settled.clone());
+            ExitCode::from(OPENED)
+        };
+        let code = run(
+            list,
+            accept_development,
+            hardened,
+            environment,
+            opener,
+            &mut messages,
+        );
+        let messages = String::from_utf8(messages).unwrap();
+        Ran {
+            code,
+            opened,
+            messages,
+        }
+    }
+
+    /// The line `run` writes for `id`, in the language this machine's
+    /// settings choose.
+    fn line(id: &str) -> String {
+        let locale = i18n::resolve(LanguageChoice::System, &i18n::system_languages());
+        let text = Strings::new(locale).label(id);
+        assert_ne!(text, id, "{id} has no text");
+        format!("{text}\n")
+    }
+
+    fn settled() -> (Settled, StartEnvironment) {
+        let settled = Settled::for_tests(true, true, true);
+        (settled.clone(), StartEnvironment::Settled(settled))
+    }
+
     #[test]
     fn run_exits_2_on_a_usage_error_and_0_when_idle() {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let (_, settled) = settled();
         assert_eq!(
-            run(args(&["--self-check"]), false, &done, &NO_DISPLAY),
+            ran(args(&["--self-check"]), false, &done, &NO_DISPLAY).code,
             ExitCode::from(2)
         );
         assert_eq!(
-            run(args(&["--verbose"]), true, &done, &NO_DISPLAY),
+            ran(args(&["--verbose"]), true, &done, &NO_DISPLAY).code,
             ExitCode::from(2)
         );
-        assert_eq!(run(args(&[]), false, &done, &NO_DISPLAY), ExitCode::SUCCESS);
+        let idle = |code: u8| {
+            let opener = |_: &Settled| ExitCode::from(code);
+            run(args(&[]), false, &done, &settled, opener, &mut Vec::new())
+        };
+        assert_eq!(idle(0), ExitCode::SUCCESS);
+        assert_eq!(idle(3), ExitCode::from(3));
+    }
+
+    #[test]
+    fn idle_opens_the_window_only_when_settled() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let (expected, environment) = settled();
+        for accept_development in [true, false] {
+            let idle = ran(args(&[]), accept_development, &done, &environment);
+            assert_eq!(idle.code, ExitCode::from(OPENED));
+            assert_eq!(idle.opened.as_ref(), Some(&expected));
+            assert_eq!(idle.messages, "");
+        }
+        let failed = StartEnvironment::Failed(Failure::Exec);
+        for environment in [&NO_DISPLAY, &failed] {
+            let idle = ran(args(&[]), true, &done, environment);
+            assert_eq!(idle.opened, None, "{environment:?}");
+        }
+    }
+
+    #[test]
+    fn no_local_display_prints_its_message_and_exits_1() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let mut result = None;
+        let text = logged(|| result = Some(ran(args(&[]), true, &done, &NO_DISPLAY)));
+        let idle = result.unwrap();
+        assert_eq!(idle.code, ExitCode::FAILURE);
+        assert_eq!(idle.opened, None);
+        assert_eq!(idle.messages, line("start-no-local-display"));
+        assert!(text.contains(" ERROR ") && text.contains("no local display"));
+    }
+
+    #[test]
+    fn a_failed_start_prints_its_message_and_exits_1() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        for kind in [Failure::NoExecutable, Failure::Exec, Failure::NotSettled] {
+            let failed = StartEnvironment::Failed(kind);
+            for list in [args(&[]), a_missing_runtime(), args(&["--verbose"])] {
+                let mut result = None;
+                let text = logged(|| result = Some(ran(list.clone(), true, &done, &failed)));
+                let result = result.unwrap();
+                assert_eq!(result.code, ExitCode::FAILURE, "{kind:?} {list:?}");
+                assert_eq!(result.opened, None, "{kind:?} {list:?}");
+                assert_eq!(result.messages, line("start-could-not-start"));
+                assert!(text.contains("could not be settled"), "{text}");
+                // The self-check did not run: none of its lines was logged.
+                for line in [
+                    "self-check failed: no detector",
+                    "self-check failed: a start-up protection failed",
+                    "self-check: runtime loaded and detector ready",
+                ] {
+                    assert!(!text.contains(line), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn start_lines_are_written_in_the_given_locale() {
+        let expected = [
+            (
+                Locale::En,
+                "start-no-local-display",
+                "Garim needs a display on this computer. It does not start on a remote display.\n",
+            ),
+            (
+                Locale::En,
+                "start-could-not-start",
+                "Garim could not start. Please run it again.\n",
+            ),
+            (
+                Locale::Ko,
+                "start-no-local-display",
+                "가림은 이 컴퓨터에 연결된 화면에서만 켤 수 있어요. 원격 화면에서는 켜지지 않아요.\n",
+            ),
+            (
+                Locale::Ko,
+                "start-could-not-start",
+                "가림을 시작하지 못했어요. 다시 실행해 주세요.\n",
+            ),
+        ];
+        for (locale, id, line) in expected {
+            let mut messages = Vec::new();
+            tell(&mut messages, locale, id);
+            assert_eq!(
+                String::from_utf8(messages).unwrap(),
+                line,
+                "{locale:?} {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_self_check_and_usage_errors_write_no_message_and_open_no_window() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let (_, settled) = settled();
+        for environment in [&NO_DISPLAY, &settled] {
+            for (list, accept_development) in [
+                (a_missing_runtime(), true),
+                (args(&["--self-check"]), false),
+                (args(&["--verbose"]), true),
+            ] {
+                let result = ran(list.clone(), accept_development, &done, environment);
+                assert_ne!(result.code, ExitCode::SUCCESS, "{list:?}");
+                assert_eq!(result.opened, None, "{list:?} {environment:?}");
+                assert_eq!(result.messages, "", "{list:?} {environment:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_that_fails_does_not_change_the_exit_code() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let failed = StartEnvironment::Failed(Failure::Exec);
+        for environment in [&NO_DISPLAY, &failed] {
+            let opener = |_: &Settled| ExitCode::SUCCESS;
+            let code = run(args(&[]), true, &done, environment, opener, &mut Broken);
+            assert_eq!(code, ExitCode::FAILURE, "{environment:?}");
+        }
     }
 
     #[test]
@@ -335,7 +573,7 @@ mod tests {
             OsString::from("--model"),
             OsString::from("m.onnx"),
         ];
-        assert_eq!(run(list, true, &done, &NO_DISPLAY), ExitCode::from(1));
+        assert_eq!(ran(list, true, &done, &NO_DISPLAY).code, ExitCode::from(1));
     }
 
     #[test]
@@ -421,26 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_start_environment_exits_1_in_every_mode() {
+    fn no_local_display_does_not_stop_the_self_check() {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
-        for kind in [Failure::NoExecutable, Failure::Exec, Failure::NotSettled] {
-            let failed = StartEnvironment::Failed(kind);
-            for list in [args(&[]), a_missing_runtime(), args(&["--verbose"])] {
-                let mut code = None;
-                let text = logged(|| code = Some(run(list.clone(), true, &done, &failed)));
-                assert_eq!(code, Some(ExitCode::FAILURE), "{kind:?} {list:?}");
-                assert!(text.contains("could not be settled"), "{text}");
-                assert!(!text.contains("self-check failed"), "{text}");
-            }
-        }
-    }
-
-    #[test]
-    fn no_local_display_does_not_stop_the_self_check_or_idle() {
-        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
-        assert_eq!(run(args(&[]), true, &done, &NO_DISPLAY), ExitCode::SUCCESS);
         let mut code = None;
-        let text = logged(|| code = Some(run(a_missing_runtime(), true, &done, &NO_DISPLAY)));
+        let text = logged(|| code = Some(ran(a_missing_runtime(), true, &done, &NO_DISPLAY).code));
         // The self-check ran and failed on its own account.
         assert_eq!(code, Some(ExitCode::FAILURE));
         assert!(text.contains("self-check failed: no detector"), "{text}");
@@ -448,18 +670,16 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_environment_runs_idle_and_the_self_check_as_before() {
+    fn a_settled_environment_runs_the_self_check_as_before() {
         let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
-        let settled =
-            StartEnvironment::Settled(crate::platform::Settled::for_tests(true, true, true));
-        assert_eq!(run(args(&[]), true, &done, &settled), ExitCode::SUCCESS);
+        let (_, settled) = settled();
         let mut code = None;
-        let text = logged(|| code = Some(run(a_missing_runtime(), true, &done, &settled)));
+        let text = logged(|| code = Some(ran(a_missing_runtime(), true, &done, &settled).code));
         assert_eq!(code, Some(ExitCode::FAILURE));
         assert!(text.contains("self-check failed: no detector"), "{text}");
         assert!(!text.contains("could not be settled"), "{text}");
         assert_eq!(
-            run(args(&["--verbose"]), true, &done, &settled),
+            ran(args(&["--verbose"]), true, &done, &settled).code,
             ExitCode::from(2)
         );
     }

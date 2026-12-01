@@ -19,6 +19,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use garim_app::i18n::{Locale, Strings};
+use garim_app::platform::{SYSTEM, System};
+use garim_app::start::START_IDS;
+
 const READY: &str = "self-check: runtime loaded and detector ready";
 
 /// The absolute path of the ONNX Runtime library. Panics when the variable
@@ -138,11 +142,64 @@ fn a_changed_model_fails_the_self_check() {
     assert!(!stderr.contains(READY), "{stderr}");
 }
 
+/// The line `id` of `start.ftl` in English and in Korean: the child's
+/// locale under an empty environment is not known for certain.
+fn start_line(id: &str) -> [String; 2] {
+    [Locale::En, Locale::Ko].map(|locale| Strings::new(locale).label(id))
+}
+
+/// How many lines of `stderr` are exactly the start line `id`, in either
+/// locale.
+fn start_line_count(stderr: &str, id: &str) -> usize {
+    let texts = start_line(id);
+    stderr
+        .lines()
+        .filter(|line| texts.contains(&(*line).to_owned()))
+        .count()
+}
+
+/// An emptied environment has no display on Linux, while elsewhere there
+/// is nothing to settle. The child's log must report the outcome this
+/// build's `SYSTEM` implies (checked without a `cfg` in the test), and the
+/// rest of the run must match that outcome.
 #[test]
-fn no_argument_exits_cleanly() {
+fn no_argument_opens_the_window_path_or_says_there_is_no_display() {
     let (code, stderr) = outcome(&mut program(None));
-    assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("no window yet"), "{stderr}");
     // The hardening report reaches the log, so logging started before it.
     assert!(stderr.contains("start-up protection"), "{stderr}");
+    let settled = stderr.contains("start environment settled");
+    assert_eq!(settled, SYSTEM != System::Linux, "{stderr}");
+    let no_display = start_line_count(&stderr, "start-no-local-display");
+    if settled {
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stderr.contains("no window yet"), "{stderr}");
+        assert_eq!(no_display, 0, "{stderr}");
+    } else {
+        assert_eq!(code, Some(1), "{stderr}");
+        assert!(
+            stderr.contains("no local display; the window cannot open"),
+            "{stderr}"
+        );
+        assert_eq!(no_display, 1, "{stderr}");
+    }
+    assert_eq!(
+        start_line_count(&stderr, "start-could-not-start"),
+        0,
+        "{stderr}"
+    );
+}
+
+/// The self-check ignores whether a display was found (`NoLocalDisplay`
+/// on Linux, `Settled` elsewhere) and writes no start line.
+#[test]
+fn the_self_check_writes_no_start_line_whatever_the_display() {
+    let library = library_path();
+    let (code, stderr) = outcome(&mut program(Some((&library, &bundled_model()))));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    for id in START_IDS {
+        for text in start_line(id) {
+            assert!(!stderr.contains(&text), "{id}: {stderr}");
+        }
+    }
 }

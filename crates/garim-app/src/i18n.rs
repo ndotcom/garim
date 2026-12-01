@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The window's strings: the Fluent files under `i18n/<locale>/`, embedded
-//! in the binary, the choice of locale, and the pseudo-locale that shows
-//! text the files do not hold (ui-spec section 8).
+//! The window's strings and the lines written when Garim cannot start: the
+//! Fluent files under `i18n/<locale>/`, embedded in the binary, the choice
+//! of locale, the per-system wording, and the pseudo-locale that shows text
+//! the files do not hold (ui-spec section 8).
 //!
 //! Invariants:
 //! - `en` is the source and the fallback: a message missing or failing in
@@ -20,10 +21,17 @@ use fluent_bundle::{FluentArgs, FluentBundle, FluentResource};
 use fluent_langneg::{NegotiationStrategy, negotiate_languages};
 use unic_langid::LanguageIdentifier;
 
+use crate::platform::{SYSTEM, System};
 use crate::view_model::Message;
 
 const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
+const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
+const KO_START: &str = include_str!("../../../i18n/ko/start.ftl");
+
+/// Every file of a locale; each locale's bundle holds all of them.
+const EN_FILES: [&str; 2] = [EN_STATE, EN_START];
+const KO_FILES: [&str; 2] = [KO_STATE, KO_START];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,9 +104,11 @@ pub fn system_languages() -> Vec<String> {
     sys_locale::get_locales().collect()
 }
 
-/// The formatted strings of one locale, with `en` behind it.
+/// The formatted strings of one locale, with `en` behind it, worded for one
+/// system.
 pub struct Strings {
     pseudo: bool,
+    system: System,
     chosen: FluentBundle<FluentResource>,
     english: FluentBundle<FluentResource>,
     /// The ids already logged as missing.
@@ -106,15 +116,22 @@ pub struct Strings {
 }
 
 impl Strings {
-    /// The strings of `locale`. Never fails: the embedded files are checked
-    /// by this module's tests; at run time whatever parsed is kept and the
-    /// errors are logged.
+    /// The strings of `locale`, worded for this build's system
+    /// ([`SYSTEM`]). Never fails: the embedded files are checked by this
+    /// module's tests; at run time whatever parsed is kept and the errors
+    /// are logged.
     pub fn new(locale: Locale) -> Strings {
-        let source = match locale {
-            Locale::En | Locale::Pseudo => EN_STATE,
-            Locale::Ko => KO_STATE,
+        Strings::for_system(locale, SYSTEM)
+    }
+
+    /// The strings of `locale` worded for `system`, which need not be this
+    /// build's. Never fails, as [`Strings::new`].
+    pub fn for_system(locale: Locale, system: System) -> Strings {
+        let sources = match locale {
+            Locale::En | Locale::Pseudo => &EN_FILES,
+            Locale::Ko => &KO_FILES,
         };
-        Strings::from_sources(locale, source, EN_STATE)
+        Strings::from_sources(locale, system, sources, &EN_FILES)
     }
 
     /// The text of a view-model message, its application name as `$app`.
@@ -132,7 +149,7 @@ impl Strings {
         self.format(id, None)
     }
 
-    fn from_sources(locale: Locale, chosen: &str, english: &str) -> Strings {
+    fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
         let (tag, pseudo) = match locale {
             Locale::En => ("en", false),
             Locale::Ko => ("ko", false),
@@ -140,6 +157,7 @@ impl Strings {
         };
         Strings {
             pseudo,
+            system,
             chosen: bundle_for(tag, chosen, pseudo),
             english: bundle_for("en", english, false),
             missed: RefCell::default(),
@@ -147,8 +165,9 @@ impl Strings {
     }
 
     fn format(&self, id: &str, app: Option<&str>) -> String {
-        let text = format_in(&self.chosen, id, app)
-            .or_else(|| format_in(&self.english, id, app))
+        let system = system_value(self.system);
+        let text = format_in(&self.chosen, id, app, system)
+            .or_else(|| format_in(&self.english, id, app, system))
             .unwrap_or_else(|| {
                 // Once per id: the window formats every frame it repaints.
                 if self.missed.borrow_mut().insert(id.to_owned()) {
@@ -166,37 +185,64 @@ impl Strings {
     }
 }
 
+/// The value of the Fluent variable `$system` for `system`; the files
+/// select per-system wording on it, Linux's being the default variant.
+fn system_value(system: System) -> &'static str {
+    match system {
+        System::Macos => "macos",
+        System::Windows => "windows",
+        System::Linux => "linux",
+    }
+}
+
 /// `id` formatted in `bundle`, or `None` when it is missing or any error
 /// occurred (a missing argument would otherwise show as `{$app}`).
-fn format_in(bundle: &FluentBundle<FluentResource>, id: &str, app: Option<&str>) -> Option<String> {
+fn format_in(
+    bundle: &FluentBundle<FluentResource>,
+    id: &str,
+    app: Option<&str>,
+    system: &str,
+) -> Option<String> {
     let pattern = bundle.get_message(id)?.value()?;
     let mut args = FluentArgs::new();
     if let Some(app) = app {
         args.set("app", app);
     }
+    // Per-system wording lives inside one message, selected on this
+    // variable; a message that does not use it ignores it. Firefox selects
+    // the same way with a `PLATFORM()` function it registers on its bundles
+    // (`intl/l10n/rust/fluent-ffi/src/bundle.rs`, used in e.g.
+    // `browser/locales/en-US/browser/preferences/preferences.ftl`);
+    // Chromium keeps a separate string per system instead
+    // (`chrome/app/generated_resources.grd`). A variable passed in keeps
+    // `cfg` out of the string layer and lets tests format every system's
+    // text on any host.
+    args.set("system", system);
     let mut errors = Vec::new();
     let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
     errors.is_empty().then(|| text.into_owned())
 }
 
-fn bundle_for(tag: &str, source: &str, pseudo: bool) -> FluentBundle<FluentResource> {
+fn bundle_for(tag: &str, sources: &[&str], pseudo: bool) -> FluentBundle<FluentResource> {
     let mut bundle = FluentBundle::new(vec![langid(tag)]);
     // Directional isolation marks are drawn as boxes by egui (plan H6).
     bundle.set_use_isolating(false);
     if pseudo {
         bundle.set_transform(Some(pseudo_transform));
     }
-    let resource =
-        FluentResource::try_new(source.to_owned()).unwrap_or_else(|(partial, errors)| {
-            tracing::error!(tag, count = errors.len(), "string file has syntax errors");
-            partial
-        });
-    if let Err(errors) = bundle.add_resource(resource) {
-        tracing::error!(
-            tag,
-            count = errors.len(),
-            "string file has duplicate messages"
-        );
+    for source in sources {
+        let resource =
+            FluentResource::try_new((*source).to_owned()).unwrap_or_else(|(partial, errors)| {
+                tracing::error!(tag, count = errors.len(), "string file has syntax errors");
+                partial
+            });
+        if let Err(errors) = bundle.add_resource(resource) {
+            tracing::error!(
+                tag,
+                count = errors.len(),
+                "string file has duplicate messages"
+            );
+        }
     }
     bundle
 }
@@ -252,11 +298,20 @@ fn pseudo_transform(text: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    const FILES: [(&str, &str); 2] = [("en", EN_STATE), ("ko", KO_STATE)];
+    /// Every file, with the list of ids it must define.
+    const FILES: [(&str, &str, &[&str]); 4] = [
+        ("en/state", EN_STATE, STATE_IDS),
+        ("ko/state", KO_STATE, STATE_IDS),
+        ("en/start", EN_START, START_IDS),
+        ("ko/start", KO_START, START_IDS),
+    ];
+
+    const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
 
     fn takes_app(id: &str) -> bool {
         id.ends_with("-with-app") || id == "state-strip-normal-camera"
@@ -283,14 +338,23 @@ mod tests {
         STATE_IDS.iter().copied().collect()
     }
 
-    /// Formats `id` straight from `source`'s bundle, with errors.
-    fn format_raw(source: &str, id: &str, app: Option<&str>) -> (String, usize) {
-        let bundle = bundle_for("en", source, false);
+    /// Formats `id` straight from `source`'s bundle, with errors; `$app`
+    /// and `$system` are set only when given.
+    fn format_raw(
+        source: &str,
+        id: &str,
+        app: Option<&str>,
+        system: Option<&str>,
+    ) -> (String, usize) {
+        let bundle = bundle_for("en", &[source], false);
         let message = bundle.get_message(id).expect("message exists");
         let pattern = message.value().expect("message has a value");
         let mut args = FluentArgs::new();
         if let Some(app) = app {
             args.set("app", app);
+        }
+        if let Some(system) = system {
+            args.set("system", system);
         }
         let mut errors = Vec::new();
         let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
@@ -313,34 +377,50 @@ mod tests {
 
     #[test]
     fn every_ftl_file_parses_and_loads_without_error() {
-        for (name, source) in FILES {
-            let resource = FluentResource::try_new(source.to_owned());
-            assert!(resource.is_ok(), "{name}: parse errors");
+        for (locale, files) in [("en", EN_FILES), ("ko", KO_FILES)] {
+            // One bundle per locale, as `Strings` builds it, so an id two
+            // files share is a load error.
             let mut bundle = FluentBundle::<FluentResource>::new(Vec::new());
-            let loaded = bundle.add_resource(resource.expect("checked above"));
-            assert!(loaded.is_ok(), "{name}: load errors");
+            for (index, source) in files.iter().enumerate() {
+                let resource = FluentResource::try_new((*source).to_owned());
+                assert!(resource.is_ok(), "{locale} file {index}: parse errors");
+                let loaded = bundle.add_resource(resource.expect("checked above"));
+                assert!(loaded.is_ok(), "{locale} file {index}: load errors");
+            }
         }
     }
 
-    #[test]
-    fn every_state_id_exists_in_en_and_ko() {
-        for (name, source) in FILES {
+    /// Each file of `FILES` whose list is `list` defines every id of it.
+    fn assert_every_id_exists(list: &[&str]) {
+        for (name, source, _) in FILES.iter().filter(|file| file.2 == list) {
             let ids = ids_in(source);
-            for id in STATE_IDS {
+            for id in list {
                 assert!(ids.contains(id), "{name} lacks {id}");
             }
         }
     }
 
     #[test]
+    fn every_state_id_exists_in_en_and_ko() {
+        assert_every_id_exists(STATE_IDS);
+    }
+
+    #[test]
+    fn every_start_id_exists_in_en_and_ko() {
+        assert_every_id_exists(START_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
+        assert_eq!(ids_in(EN_START), ids_in(KO_START));
     }
 
     #[test]
     fn no_file_has_an_id_the_lists_do_not_name() {
-        for (name, source) in FILES {
-            assert!(ids_in(source).is_subset(&listed()), "{name}");
+        for (name, source, list) in FILES {
+            let named: BTreeSet<&str> = list.iter().copied().collect();
+            assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
             for line in source.lines() {
                 assert!(!line.starts_with(['-', '.']), "{name}: {line}");
@@ -352,7 +432,7 @@ mod tests {
     /// spelt `stateBadge` or `state_badge` cannot hide from the checks.
     #[test]
     fn every_entry_line_is_matched_by_the_id_scan() {
-        for (name, source) in FILES {
+        for (name, source, _) in FILES {
             for line in source.lines() {
                 let starts_entry = !line.trim().is_empty() && !line.starts_with(['#', ' ', '\t']);
                 if starts_entry {
@@ -364,13 +444,106 @@ mod tests {
 
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
-        for (name, source) in FILES {
+        for (name, source, _) in FILES {
             for id in ids_in(source) {
-                let (with, errors) = format_raw(source, id, Some("Zoom"));
+                let (with, errors) = format_raw(source, id, Some("Zoom"), Some("linux"));
                 assert_eq!(errors, 0, "{name} {id}");
                 assert_eq!(with.contains("Zoom"), takes_app(id), "{name} {id}");
-                let (_, errors) = format_raw(source, id, None);
+                let (_, errors) = format_raw(source, id, None, Some("linux"));
                 assert_eq!(errors > 0, takes_app(id), "{name} {id}");
+            }
+        }
+    }
+
+    const PERMISSION_TITLE: &str = "state-panel-permission-title";
+    const PERMISSION_BODY: &str = "state-panel-permission-body";
+
+    /// ui-spec section 4's row "Setup needed (camera permission)"; the
+    /// English is a draft.
+    #[test]
+    fn the_permission_panel_is_worded_per_system() {
+        let expected = [
+            (
+                System::Macos,
+                [
+                    "Camera access is off",
+                    "Turn on camera access for Garim in System Settings",
+                ],
+                [
+                    "카메라 권한이 꺼져 있어요",
+                    "시스템 설정에서 가림의 카메라 사용을 켜 주세요",
+                ],
+            ),
+            (
+                System::Windows,
+                [
+                    "Camera access is off",
+                    "Turn on camera access for desktop apps in Settings",
+                ],
+                [
+                    "카메라 권한이 꺼져 있어요",
+                    "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요",
+                ],
+            ),
+            (
+                System::Linux,
+                [
+                    "No permission to open the camera",
+                    "Check that your account may use the camera",
+                ],
+                [
+                    "카메라를 열 권한이 없어요",
+                    "이 계정이 카메라를 쓸 수 있는지 확인해 주세요",
+                ],
+            ),
+        ];
+        for (system, english, korean) in expected {
+            for (locale, [title, body]) in [(Locale::En, english), (Locale::Ko, korean)] {
+                let strings = Strings::for_system(locale, system);
+                let context = format!("{locale:?} {system:?}");
+                assert_eq!(strings.label(PERMISSION_TITLE), title, "{context}");
+                assert_eq!(strings.label(PERMISSION_BODY), body, "{context}");
+            }
+        }
+    }
+
+    /// `System` has no value beyond the three, so the default variant is
+    /// checked by formatting without `$system` and with an unknown value:
+    /// it must be Linux's, which never claims a permission switch exists.
+    #[test]
+    fn an_unknown_system_value_gets_the_linux_wording() {
+        for (name, source, _) in FILES.iter().filter(|file| file.2 == STATE_IDS) {
+            for id in [PERMISSION_TITLE, PERMISSION_BODY] {
+                let (linux, _) = format_raw(source, id, None, Some("linux"));
+                let (without, _) = format_raw(source, id, None, None);
+                assert_eq!(without, linux, "{name} {id}");
+                let (unknown, _) = format_raw(source, id, None, Some("haiku"));
+                assert_eq!(unknown, linux, "{name} {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_that_ignores_the_system_formats_the_same_for_all_three() {
+        for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+            let all: Vec<Strings> = SYSTEMS
+                .iter()
+                .map(|&system| Strings::for_system(locale, system))
+                .collect();
+            for id in STATE_IDS.iter().chain(START_IDS) {
+                if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
+                    continue;
+                }
+                // With `$app` where the message takes it, so no text is the
+                // bare id.
+                let app = takes_app(id).then_some("Zoom");
+                let texts: Vec<String> =
+                    all.iter().map(|strings| strings.format(id, app)).collect();
+                assert_ne!(texts[0], *id, "{locale:?}");
+                assert!(
+                    texts.iter().all(|text| *text == texts[0]),
+                    "{locale:?} {id}"
+                );
             }
         }
     }
@@ -419,7 +592,8 @@ mod tests {
     /// Rows of ui-spec section 4's table, copied from the spec.
     #[test]
     fn a_korean_string_of_the_spec_is_exact() {
-        let korean = Strings::new(Locale::Ko);
+        // macOS, for the permission body's wording on that system.
+        let korean = Strings::for_system(Locale::Ko, System::Macos);
         assert_eq!(
             korean.text(&covered_with_app().badge),
             "얼굴 가리는 중 · Zoom"
@@ -524,14 +698,18 @@ mod tests {
     #[test]
     fn korean_strings_fall_back_to_the_english_file() {
         let korean = Strings::new(Locale::Ko);
-        let fallback = format_in(&korean.english, "state-badge-resting", None);
+        let fallback = format_in(&korean.english, "state-badge-resting", None, "macos");
         assert_eq!(fallback.as_deref(), Some("Resting"));
     }
 
     #[test]
     fn an_id_missing_in_korean_falls_back_to_english() {
-        let strings =
-            Strings::from_sources(Locale::Ko, "only-here = 한국어\n", "missing = English\n");
+        let strings = Strings::from_sources(
+            Locale::Ko,
+            SYSTEM,
+            &["only-here = 한국어\n"],
+            &["missing = English\n"],
+        );
         assert_eq!(strings.label("missing"), "English");
         assert_eq!(strings.label("only-here"), "한국어");
     }
@@ -579,26 +757,46 @@ mod tests {
         texts
     }
 
+    /// `text` is `source` pseudo-localised as one bracketed unit: accented
+    /// throughout (an app's name aside) and about 30 % longer.
+    fn assert_one_pseudo_unit(id: &str, text: &str, source: &str) {
+        let inner = text
+            .strip_prefix('[')
+            .and_then(|t| t.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("{id}: not one bracketed unit: {text}"));
+        assert!(!inner.contains(['[', ']']), "{id}: {text}");
+        let outside_app = inner.replace("Zoom", "");
+        assert!(
+            !outside_app.contains(|c: char| c.is_ascii_alphabetic()),
+            "{id}: unaccented text: {text}"
+        );
+        let letters = source.chars().filter(|c| c.is_alphabetic()).count();
+        if letters >= 10 {
+            let (long, short) = (inner.chars().count(), source.chars().count());
+            assert!(long * 10 >= short * 13, "{id}: {long} vs {short}");
+        }
+    }
+
     #[test]
     fn every_state_string_is_pseudo_localised_as_one_unit() {
-        let pseudo = every_state_text(&Strings::new(Locale::Pseudo));
-        let english = every_state_text(&Strings::new(Locale::En));
-        for ((id, text), (_, source)) in pseudo.iter().zip(&english) {
-            let inner = text
-                .strip_prefix('[')
-                .and_then(|t| t.strip_suffix(']'))
-                .unwrap_or_else(|| panic!("{id}: not one bracketed unit: {text}"));
-            assert!(!inner.contains(['[', ']']), "{id}: {text}");
-            let outside_app = inner.replace("Zoom", "");
-            assert!(
-                !outside_app.contains(|c: char| c.is_ascii_alphabetic()),
-                "{id}: unaccented text: {text}"
-            );
-            let letters = source.chars().filter(|c| c.is_alphabetic()).count();
-            if letters >= 10 {
-                let (long, short) = (inner.chars().count(), source.chars().count());
-                assert!(long * 10 >= short * 13, "{id}: {long} vs {short}");
+        // Every system, so each variant of a per-system message is checked.
+        for system in SYSTEMS {
+            let pseudo = every_state_text(&Strings::for_system(Locale::Pseudo, system));
+            let english = every_state_text(&Strings::for_system(Locale::En, system));
+            for ((id, text), (_, source)) in pseudo.iter().zip(&english) {
+                assert_one_pseudo_unit(id, text, source);
             }
+        }
+    }
+
+    #[test]
+    fn every_start_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in START_IDS {
+            let source = english.label(id);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.label(id), &source);
         }
     }
 
