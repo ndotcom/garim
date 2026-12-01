@@ -446,4 +446,21 @@ mod tests {
         assert!(text.contains("self-check failed: no detector"), "{text}");
         assert!(!text.contains("could not be settled"), "{text}");
     }
+
+    #[test]
+    fn a_settled_environment_runs_idle_and_the_self_check_as_before() {
+        let done = Report::with_steps([Some((Step::CoreLimit, Outcome::Done)), None, None, None]);
+        let settled =
+            StartEnvironment::Settled(crate::platform::Settled::for_tests(true, true, true));
+        assert_eq!(run(args(&[]), true, &done, &settled), ExitCode::SUCCESS);
+        let mut code = None;
+        let text = logged(|| code = Some(run(a_missing_runtime(), true, &done, &settled)));
+        assert_eq!(code, Some(ExitCode::FAILURE));
+        assert!(text.contains("self-check failed: no detector"), "{text}");
+        assert!(!text.contains("could not be settled"), "{text}");
+        assert_eq!(
+            run(args(&["--verbose"]), true, &done, &settled),
+            ExitCode::from(2)
+        );
+    }
 }

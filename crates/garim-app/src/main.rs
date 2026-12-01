@@ -110,6 +110,12 @@ mod tests {
             "main is: {main_only}"
         );
         assert!(positions.is_sorted(), "main is: {main_only}");
+        // `mains_body` drops what follows `//` on each line, so a call
+        // commented out that way cannot stand in for this statement.
+        assert!(
+            main_only.contains("letenvironment=garim_app::platform::settle_start_environment();"),
+            "main is: {main_only}"
+        );
         // `&environment` is `start::run`'s last argument (rustfmt may add a
         // trailing comma).
         let call = main_only.replace(",)", ")");

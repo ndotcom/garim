@@ -7,6 +7,11 @@
 //! 2024 makes changing the process environment `unsafe`, and the rules
 //! allow that only for the ONNX Runtime switches. On other systems there
 //! is nothing to settle.
+//!
+//! A program Garim starts later inherits the corrected environment: the
+//! marker, and switched-off values such as `IBUS_ADDRESS=disabled:` and
+//! `NO_AT_BRIDGE=1`. The task that first starts a child must give it its
+//! own environment or start it through the portal.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -91,6 +96,13 @@ pub enum Failure {
 /// environment is not what was written. `NoLocalDisplay` starts nothing
 /// again. The call may block for a few seconds while it asks the session
 /// bus for the accessibility bus.
+///
+/// Every mode pays for it, since it runs before the arguments are read:
+/// one more `execve`, and the query, which may start the accessibility bus
+/// launcher by bus activation. A process started through the dynamic
+/// loader directly (`ld.so garim-app`) cannot start again: `current_exe()`
+/// then names the loader, which replaces the process without being given
+/// the program and exits with its own error, so Garim does not start.
 pub fn settle_start_environment() -> StartEnvironment {
     let outcome = settle();
     match &outcome {

@@ -537,4 +537,16 @@ mod tests {
         });
         assert_eq!(answer.as_deref(), Some("unix:path=/a11y"));
     }
+
+    /// A panic drops the sender, so the wait ends at once instead of at
+    /// the bound.
+    #[test]
+    fn bounded_gives_none_at_once_when_the_query_panics() {
+        let bound = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        let answer = bounded(bound, || panic!("the query panicked"));
+        let took = started.elapsed();
+        assert_eq!(answer, None);
+        assert!(took < bound / 4, "took {took:?}");
+    }
 }

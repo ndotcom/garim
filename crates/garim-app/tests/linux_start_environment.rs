@@ -99,3 +99,27 @@ fn an_argument_reaches_the_second_image() {
         "{stderr}"
     );
 }
+
+/// The marker equal to the reader's own pid, set by someone else: the
+/// image takes it as settled, finds its environment is not what Garim
+/// writes, and stops. `/bin/sh` sets the marker to its own pid (`$$`) and
+/// replaces itself with the program, which keeps that pid.
+#[test]
+fn a_forged_guard_with_this_pid_does_not_start() {
+    let mut command = Command::new("/bin/sh");
+    command
+        .env_clear()
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .arg("-c")
+        .arg("GARIM_ENV_SETTLED=$$ exec \"$0\"")
+        .arg(env!("CARGO_BIN_EXE_garim-app"));
+    let (code, stderr) = outcome(&mut command);
+    assert_eq!(code, Some(1), "{stderr}");
+    let not_usable: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains(NOT_USABLE))
+        .collect();
+    assert_eq!(not_usable.len(), 1, "{stderr}");
+    assert!(not_usable[0].contains("NotSettled"), "{stderr}");
+    assert_eq!(count(&stderr, FIRST_STEP), 1, "{stderr}");
+}

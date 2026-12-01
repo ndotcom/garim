@@ -10,7 +10,8 @@
 //! the environment the program is started again with, and [`is_settled`]
 //! checks that a process holds exactly that environment; starting the
 //! program again is `crate::platform`'s job. The module is compiled and
-//! tested on every system.
+//! tested on every system; that is why the items for the written
+//! environment are `pub` although their only caller is Linux-only.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -342,9 +343,13 @@ impl fmt::Debug for A11y {
 /// decided by [`decide`]. `Off` when there is no session bus, whatever the
 /// answer ("no bus: ... no accessibility bridge", ADR-0010). The answer is
 /// a D-Bus address too, so it passes the same check as a bus variable:
-/// every entry must begin `unix:`, not only the first.
+/// every entry must begin `unix:`, not only the first. An answer longer
+/// than 4096 bytes is `Off` (`A11Y_ADDRESS_MAX`).
 pub fn decide_a11y(answer: A11yAnswer<'_>, session_bus: &Bus) -> A11y {
     match (answer, session_bus) {
+        (A11yAnswer::Address(address), Bus::Use(_)) if address.len() > A11Y_ADDRESS_MAX => {
+            A11y::Off
+        }
         (A11yAnswer::Address(address), Bus::Use(_)) => match checked(address) {
             Bus::Use(address) => A11y::Use(address),
             Bus::None(_) => A11y::Off,
@@ -352,6 +357,14 @@ pub fn decide_a11y(answer: A11yAnswer<'_>, session_bus: &Bus) -> A11y {
         _ => A11y::Off,
     }
 }
+
+/// The longest accessibility address passed on, in bytes. The answer comes
+/// from another process and is written into the environment of the
+/// program started again; an oversized value would make that `execve`
+/// fail (`E2BIG`) on every start. A Unix socket path is at most 108 bytes
+/// (`sun_path`); the rest of a real address is keys such as `guid=`, so
+/// 4096 leaves room for any address the launcher gives.
+const A11Y_ADDRESS_MAX: usize = 4096;
 
 /// Every variable [`found`], [`is_settled`] and [`written`] read or write.
 /// A caller that copies the environment for [`Seen`] copies these; a name
@@ -419,13 +432,8 @@ impl fmt::Debug for Change {
 /// session value or a fixed local path. Accessibility off writes
 /// `AT_SPI_BUS_ADDRESS=disabled:` and `NO_AT_BRIDGE=1`: GTK's bridge
 /// otherwise finds the bus through the X root window, and at-spi2-core's
-/// `atk-adaptor/bridge.c` stops on `NO_AT_BRIDGE=1` alone. `GDK_BACKEND`
-/// keeps only the displays kept, in the user's order where it named them,
-/// `BROADWAY_DISPLAY` is removed (GDK's broadway backend connects over
-/// TCP), `IBUS_ADDRESS` is `disabled:` (unset, IBus reads an address from
-/// a file and hands it to GDBus unchecked; set, it reads no file and makes
-/// no other attempt) and `IBUS_ADDRESS_FILE` is removed (IBus still places
-/// a file monitor with it).
+/// `atk-adaptor/bridge.c` stops on `NO_AT_BRIDGE=1` alone. The toolkit's
+/// rows (`GDK_BACKEND`, broadway, IBus) are explained on `toolkit_changes`.
 ///
 /// `None` for [`Start::NoLocalDisplay`], and for a `Go` with neither a
 /// local display nor Wayland, which [`decide`] never returns. Never writes
@@ -445,11 +453,10 @@ pub fn written(start: &Start, a11y: &A11y, gdk_backend: Option<&OsStr>) -> Optio
     if !x11 && !wayland {
         return None;
     }
-    let mut changes = vec![display_change(display)];
-    changes.push(Change::Set(
-        "DBUS_SESSION_BUS_ADDRESS",
-        bus_value(session_bus),
-    ));
+    let mut changes = vec![
+        display_change(display),
+        Change::Set("DBUS_SESSION_BUS_ADDRESS", bus_value(session_bus)),
+    ];
     for (name, bus) in [
         ("DBUS_SYSTEM_BUS_ADDRESS", system_bus),
         ("DBUS_STARTER_ADDRESS", starter_bus),
@@ -458,23 +465,62 @@ pub fn written(start: &Start, a11y: &A11y, gdk_backend: Option<&OsStr>) -> Optio
             changes.push(Change::Set(name, bus_value(bus)));
         }
     }
+    changes.extend(a11y_changes(a11y));
+    changes.extend(toolkit_changes(gdk_backend_value(
+        gdk_backend,
+        *wayland,
+        x11,
+    )));
+    Some(changes)
+}
+
+fn a11y_changes(a11y: &A11y) -> Vec<Change> {
     match a11y {
-        A11y::Use(address) => changes.push(Change::Set("AT_SPI_BUS_ADDRESS", address.into())),
-        A11y::Off => changes.extend([
+        A11y::Use(address) => vec![Change::Set("AT_SPI_BUS_ADDRESS", address.into())],
+        A11y::Off => vec![
             Change::Set("AT_SPI_BUS_ADDRESS", DISABLED.into()),
             Change::Set("NO_AT_BRIDGE", "1".into()),
-        ]),
+        ],
     }
-    changes.extend([
-        Change::Set(
-            "GDK_BACKEND",
-            gdk_backend_value(gdk_backend, *wayland, x11).into(),
-        ),
+}
+
+/// The four rows written on every start, with `gdk_backend` already
+/// filtered (`gdk_backend_value`).
+///
+/// Broadway: GDK tries its broadway backend by itself, last, when
+/// `GDK_BACKEND` is unset or `*` (`gdk/gdkdisplaymanager.c` L259-276,
+/// L427-466 at GTK 3.24.52). With `BROADWAY_DISPLAY=:tcp...` its client
+/// connects to 127.0.0.1:9090+N, otherwise to a local socket of
+/// `broadwayd` (`gdk/broadway/gdkbroadway-server.c` L108-152), which
+/// serves the user interface over HTTP on every interface by default
+/// (`gdk/broadway/broadway-server.c` L1313). So `GDK_BACKEND` names only
+/// the displays kept and `BROADWAY_DISPLAY` is removed.
+///
+/// IBus (1.5.31): with `IBUS_ADDRESS` set, `ibus_get_address` reads no
+/// file (`src/ibusshare.c` L207-209); unset, it reads the address from
+/// `$IBUS_ADDRESS_FILE` or `~/.config/ibus/bus/<machine-id>-<host>-<display>`
+/// (`ibus_get_socket_path`). Either way the address goes to
+/// `g_dbus_connection_new_for_address` unchecked, and a failed connect is
+/// an error with no other attempt (`src/ibusbus.c` L498, L544-551). So
+/// `IBUS_ADDRESS=disabled:` switches IBus's client off. `IBUS_ADDRESS_FILE`
+/// is removed because IBus creates the file's directory and places a file
+/// monitor on it even when the address is set (L592-596, L708).
+/// Precedents differ: Firejail copies the `IBUS_*` values into its sandbox
+/// unchecked (`src/firejail/env.c` L54-108 at bbafd1d3); Flatpak leaves
+/// the variables and IBus's client uses the portal over the session bus
+/// inside a sandbox (`src/ibusbus.c` L508-527). Neither refuses a non-local
+/// address; refusing it is Garim's addition, as ADR-0010 refuses a remote
+/// display. Reading the file and checking its address is not done because
+/// nothing in Garim's process uses IBus today: there is no GTK text entry,
+/// and typing in the window goes through winit over the display
+/// connection.
+fn toolkit_changes(gdk_backend: String) -> [Change; 4] {
+    [
+        Change::Set("GDK_BACKEND", gdk_backend.into()),
         Change::Remove("BROADWAY_DISPLAY"),
         Change::Set("IBUS_ADDRESS", DISABLED.into()),
         Change::Remove("IBUS_ADDRESS_FILE"),
-    ]);
-    Some(changes)
+    ]
 }
 
 fn display_change(display: &Display) -> Change {
@@ -1886,6 +1932,38 @@ mod tests {
     fn an_ibus_address_file_is_not_settled() {
         let env = settled_env(true, true, true).with("IBUS_ADDRESS_FILE", "/x");
         assert!(!settled(&env, true, false));
+    }
+
+    /// A well-formed accessibility address of exactly `length` bytes.
+    fn an_a11y_address_of(length: usize) -> String {
+        let address = format!("unix:path=/{}", "a".repeat(length - "unix:path=/".len()));
+        assert_eq!(address.len(), length);
+        address
+    }
+
+    #[test]
+    fn an_accessibility_answer_too_long_is_off() {
+        let at_bound = an_a11y_address_of(4096);
+        assert_eq!(
+            decide_a11y(A11yAnswer::Address(&at_bound), &a_session_bus()),
+            A11y::Use(at_bound.clone())
+        );
+        let over = an_a11y_address_of(4097);
+        assert_eq!(
+            decide_a11y(A11yAnswer::Address(&over), &a_session_bus()),
+            A11y::Off
+        );
+    }
+
+    #[test]
+    fn a_too_long_accessibility_address_is_not_settled() {
+        let env = settled_env(true, true, true);
+        let at_bound = env
+            .clone()
+            .with("AT_SPI_BUS_ADDRESS", an_a11y_address_of(4096));
+        assert!(settled(&at_bound, true, false));
+        let over = env.with("AT_SPI_BUS_ADDRESS", an_a11y_address_of(4097));
+        assert!(!settled(&over, true, false));
     }
 
     #[test]
