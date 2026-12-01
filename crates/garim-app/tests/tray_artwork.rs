@@ -150,8 +150,8 @@ fn recorded_rows() -> Vec<(String, String)> {
 #[test]
 fn every_recorded_file_matches_its_hash() {
     let rows = recorded_rows();
-    // Each glyph's SVG and its renders.
-    assert_eq!(rows.len(), GLYPHS.len() * (SIZES.len() + 1), "{rows:?}");
+    // Each glyph's SVG and its renders, and the folder's `.gitattributes`.
+    assert_eq!(rows.len(), GLYPHS.len() * (SIZES.len() + 1) + 1, "{rows:?}");
     assert_eq!(hash_mismatches(&tray_dir(), &rows), Vec::<String>::new());
 }
 
