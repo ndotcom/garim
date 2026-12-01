@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use garim_core::{
     CoverMargin, FaceLandmarks, FaceLostSetting, FaceTrack, FrameSize, LandmarkPoint, Observation,
-    PersonSignal, PixelRect, StageError, TrackId,
+    PersonSignal, PixelRect, Stage, StageError, TrackId,
 };
 
 use super::{CLOCK_START_MS, FaceAt, FrameStep, MAX_FACES, Sequence, Step};
@@ -359,7 +359,7 @@ impl<'a> Checker<'a> {
         {
             return Err(Refusal::RepeatedTrackId { track, at_ms });
         }
-        let neighbour_hits = if self.accepts(at_ms, raw.error.is_none(), tracks.len()) {
+        let neighbour_hits = if self.accepts(at_ms, raw.error, tracks.len()) {
             self.ids.extend(ids);
             if self.ids.len() > MAX_FACES {
                 return Err(Refusal::TooManyTrackIds { at_ms });
@@ -431,14 +431,16 @@ impl<'a> Checker<'a> {
 
     /// Whether the policy records this frame's tracks: inference succeeded,
     /// time did not go back, and the frame is not a crowd. Moves the latest
-    /// time as the policy does, crowd frames included.
-    fn accepts(&mut self, at_ms: u64, inferred: bool, tracks: usize) -> bool {
+    /// time as the policy does, crowd frames and tracker errors included
+    /// (ADR-0004: a tracker error passes the time check).
+    fn accepts(&mut self, at_ms: u64, error: Option<StageError>, tracks: usize) -> bool {
         let back = self.latest_ms.is_some_and(|latest| at_ms < latest);
-        if !inferred || back {
+        let tracker_error = error.is_some_and(|e| e.stage == Stage::Track);
+        if back || (error.is_some() && !tracker_error) {
             return false;
         }
         self.latest_ms = Some(at_ms);
-        tracks <= MAX_FACES
+        error.is_none() && tracks <= MAX_FACES
     }
 
     /// Takes in an accepted frame and checks every lost face's footprint

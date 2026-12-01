@@ -23,7 +23,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use crate::cover::{CoverMargin, CoverPlan, CoverRegion};
-use crate::error::StageError;
+use crate::error::{Stage, StageError};
 use crate::frame::{CaptureGeneration, CaptureTime, FrameStamp};
 use crate::geometry::PixelRect;
 use crate::signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
@@ -48,6 +48,23 @@ pub struct PolicyInput<'a> {
     /// The tracker's tracks for this frame (at most one per id), or the error
     /// of any inference stage (detect, track, segment, pose). An empty slice
     /// means "the model found nothing".
+    ///
+    /// A `Track`-stage error means the tracker has dropped every track: for
+    /// more detections than [`CoverPolicy::MAX_FACES`], for more held and
+    /// new tracks together than that, for a capture time earlier than the
+    /// previous frame's, or when the generation has used up its ids. The
+    /// frame is `Neutral` and so are the frames of one grace period after
+    /// it, as after a frame refused for its tracks (ADR-0004), unless its
+    /// capture time is earlier than the last accepted one, which only makes
+    /// that frame `Neutral`. Tracker errors that keep coming, as from a crowd
+    /// that stays above the limit, keep extending that window, so the output
+    /// stays `Neutral` while they last. A tracker error does not start a
+    /// generation's start-up window; its first frame with tracks does.
+    /// Errors of other stages make only their own frame `Neutral`. The
+    /// detector's own error for more detections than it decodes is a
+    /// `Detect` error and opens no window: that limit lies far above
+    /// `MAX_FACES`, beyond any webcam picture, and ADR-0004 names the
+    /// tracker's error.
     pub inference: Result<&'a [FaceTrack], StageError>,
     /// Whether a person is in the picture. Read only when `inference` is
     /// `Ok`. `Absent` may come only from a person-presence result for this
@@ -67,7 +84,8 @@ pub struct PolicyInput<'a> {
 /// an inference error (E1), capture time going backwards within a generation
 /// (T1), a new generation (G1), more than [`CoverPolicy::MAX_FACES`] tracks
 /// or a repeated track id (C1), a new track with no free record (C2), the
-/// neutral window of one grace period after a C1 or C2 frame, then the
+/// neutral window of one grace period after a C1 or C2 frame or a tracker
+/// error that passed T1 and G1, then the
 /// outputs for detected, held and remembered faces (R1 to R10).
 #[derive(Clone, Debug)]
 pub struct CoverPolicy {
@@ -79,13 +97,15 @@ pub struct CoverPolicy {
 #[derive(Clone, Copy, Debug)]
 struct Run {
     generation: CaptureGeneration,
-    /// The first frame of the generation, which opens the start-up window.
-    started: CaptureTime,
+    /// The first frame of the generation with tracks (not an error), which
+    /// opens the start-up window; `None` while the run has seen only a
+    /// tracker error, which counts as inside the window.
+    started: Option<CaptureTime>,
     /// The latest capture time accepted; never moved back.
     last: CaptureTime,
     /// Frames up to this time are `Neutral`: one grace period after the
-    /// last frame refused for its tracks (C1, C2), whose faces no record
-    /// holds. `CaptureTime` of `Duration::MAX` when the sum overflowed, so
+    /// last frame refused for its tracks (C1, C2) or the last tracker error,
+    /// whose faces no record holds. `CaptureTime` of `Duration::MAX` when the sum overflowed, so
     /// the window lasts until a new generation or a reset.
     neutral_until: Option<CaptureTime>,
 }
@@ -260,9 +280,11 @@ impl CoverPolicy {
     /// record, for more than [`CoverPolicy::MAX_FACES`] tracks, a repeated
     /// track id, or a new track that finds every record taken, and then for
     /// one grace period after the last such frame, while the detections of
-    /// those frames that fit are recorded. A new generation forgets every
+    /// those frames that fit are recorded; a tracker error opens the same
+    /// window (see [`PolicyInput::inference`]). A new generation forgets every
     /// face, ends that window and opens a start-up window of one grace
-    /// period, during which a frame with no face detected or held is
+    /// period from its first frame with tracks, during which a frame with no
+    /// face detected or held is
     /// `Neutral`. A `Covered` or `Holding` plan whose regions all fall
     /// outside the frame becomes `Neutral`. Never panics and, with a plan of
     /// `MAX_REGIONS` capacity, never allocates.
@@ -303,8 +325,13 @@ impl CoverPolicy {
     /// Rows E1, T1, G1 and C1, in that order. Returns the tracks when the
     /// frame goes on to the records, `None` when it is `Neutral`.
     fn guard<'a>(&mut self, input: &PolicyInput<'a>, grace: Duration) -> Option<&'a [FaceTrack]> {
-        // E1: no record or time changes; positions and times stay valid.
-        let tracks = input.inference.ok()?;
+        // E1: no record or time changes; positions and times stay valid. A
+        // tracker error goes on through T1 and G1 to the window below.
+        let tracks = match input.inference {
+            Ok(tracks) => Some(tracks),
+            Err(error) if matches!(error.stage, Stage::Track) => None,
+            Err(_) => return None,
+        };
         let (generation, now) = (input.stamp.generation(), input.stamp.time());
         match &mut self.run {
             Some(run) if run.generation == generation => {
@@ -322,12 +349,22 @@ impl CoverPolicy {
                 self.faces = [None; RECORDS];
                 self.run = Some(Run {
                     generation,
-                    started: now,
+                    started: None,
                     last: now,
                     neutral_until: None,
                 });
             }
         }
+        let (Some(tracks), Some(run)) = (tracks, &mut self.run) else {
+            // The tracker has dropped every track, so a face it saw last is
+            // in no record and what it reports next carries new ids: as C1
+            // (ADR-0004). The records stay as after any neutral frame.
+            self.open_neutral_window(now, grace);
+            return None;
+        };
+        // The start-up window opens at the generation's first frame with
+        // tracks; an inference error is no processed frame.
+        run.started.get_or_insert(now);
         // C1: never truncate, so no face is dropped; a repeated id breaks the
         // tracker's contract and could merge two faces into one record.
         let fits = tracks.len() <= CoverPolicy::MAX_FACES && !has_repeated_id(tracks);
@@ -338,7 +375,11 @@ impl CoverPolicy {
     }
 
     /// Starts or extends the neutral window after a refused frame at `now`:
-    /// its faces are in no record, so nothing could hold them.
+    /// its faces are in no record, so nothing could hold them. Called for a
+    /// frame refused for its tracks (C1, C2) and for a tracker error that
+    /// passed T1 and G1, whose tracks the tracker has dropped. Never called
+    /// with a time earlier than the run's last, so a window is never
+    /// shortened.
     fn open_neutral_window(&mut self, now: CaptureTime, grace: Duration) {
         if let Some(run) = &mut self.run {
             let end = now
@@ -534,10 +575,10 @@ impl CoverPolicy {
     /// Whether `now` lies within one grace period of the generation's first
     /// frame; one detection is enough to end the wait.
     fn in_start_up(&self, now: CaptureTime, grace: Duration) -> bool {
-        let Some(run) = self.run else {
+        let Some(started) = self.run.and_then(|run| run.started) else {
             return true;
         };
-        now.checked_duration_since(run.started)
+        now.checked_duration_since(started)
             .is_none_or(|elapsed| elapsed <= grace)
     }
 

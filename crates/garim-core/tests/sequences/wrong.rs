@@ -386,6 +386,69 @@ impl Policy for ForgetsFacesOnAnError {
     }
 }
 
+/// Takes the tracker's error for any other stage's: the frame is neutral,
+/// but no neutral window follows it.
+#[derive(Default)]
+pub struct OpensNoWindowOnATrackError {
+    inner: CoverPolicy,
+}
+
+impl Policy for OpensNoWindowOnATrackError {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        let inference = input.inference.map_err(|error| match error.stage {
+            Stage::Track => StageError {
+                stage: Stage::Detect,
+                ..error
+            },
+            _ => error,
+        });
+        self.inner.update(
+            &PolicyInput {
+                inference,
+                ..*input
+            },
+            &config(),
+            plan,
+        );
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+}
+
+/// Starts a generation's start-up window at a tracker error that opens the
+/// generation, instead of at its first frame with tracks: the real policy is
+/// fed an empty frame at the error's stamp, then the error itself.
+#[derive(Default)]
+pub struct StartsStartUpOnATrackError {
+    inner: CoverPolicy,
+    generation: Option<CaptureGeneration>,
+}
+
+impl Policy for StartsStartUpOnATrackError {
+    fn update(&mut self, frame: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        let opens = self.generation != Some(frame.generation());
+        let track_error = matches!(input.inference, Err(e) if e.stage == Stage::Track);
+        if track_error && opens {
+            let empty = PolicyInput {
+                inference: Ok(&[]),
+                ..*input
+            };
+            self.inner.update(&empty, &config(), plan);
+        }
+        if input.inference.is_ok() || track_error {
+            self.generation = Some(frame.generation());
+        }
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.generation = None;
+        self.inner.reset(plan);
+    }
+}
+
 /// Sends the neutral frame for a capture time equal to the last one.
 #[derive(Default)]
 pub struct RefusesEqualCaptureTimes {
