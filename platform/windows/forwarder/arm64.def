@@ -1,0 +1,14 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+;
+; Spike part 2: the native ARM64 view of garim-camera-fwd.dll. Every
+; export forwards to garim-camera-arm64.dll (variant 3), which
+; scripts/build.ps1 -Arch forwarder copies beside it. The same file makes the
+; import library for that DLL, as Microsoft's page does with
+; "link /lib /machine:arm64 /def:foo_arm64.def /out:foo_arm64.lib"
+; (https://learn.microsoft.com/en-us/windows/arm/arm64x-build), so the names
+; are not PRIVATE.
+EXPORTS
+  DllCanUnloadNow     = garim-camera-arm64.DllCanUnloadNow
+  DllGetClassObject   = garim-camera-arm64.DllGetClassObject
+  DllRegisterServer   = garim-camera-arm64.DllRegisterServer
+  DllUnregisterServer = garim-camera-arm64.DllUnregisterServer

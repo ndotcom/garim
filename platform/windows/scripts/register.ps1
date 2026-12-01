@@ -8,6 +8,7 @@
 #   scripts/register.ps1 -Remove  -Dll <dll>[,<dll>...]
 #   scripts/register.ps1 -Query
 #   scripts/register.ps1 -SwapX64 -Dll <x64 dll> -Restore <arm64x dll> -Run <exe> [-RunArgs ...]
+#   scripts/register.ps1 -InprocPath <dll> -Clsid <clsid>
 #
 # Each DLL goes to the regsvr32 of its own architecture: an x86 DLL to
 # SysWOW64\regsvr32 (it writes the 32-bit view, WOW6432Node), any other to
@@ -15,6 +16,15 @@
 # it registers the x64 DLL in place of the Arm64X one (they share the CLSID
 # and the 64-bit view), runs one program, and in all cases registers the
 # Arm64X DLL again.
+#
+# Spike part 2: -Clsid picks the class whose keys are shown and changed
+# (default part 1's; the variants' CLSIDs are in src/identity.h; required
+# with -InprocPath).
+# -InprocPath overwrites the default value of that class's InprocServer32
+# key in the 64-bit view, after regsvr32 has registered it through the
+# Arm64X forwarder (whose call reaches the ARM64 target, which writes its
+# own path); the value it replaces is printed first, and the key must
+# already have a default value (regsvr32 ran), else nothing is written.
 [CmdletBinding(DefaultParameterSetName = 'Query')]
 param(
     [Parameter(ParameterSetName = 'Install', Mandatory)][switch]$Install,
@@ -27,11 +37,17 @@ param(
     [string[]]$Dll,
     [Parameter(ParameterSetName = 'Swap', Mandatory)][string]$Restore,
     [Parameter(ParameterSetName = 'Swap', Mandatory)][string]$Run,
-    [Parameter(ParameterSetName = 'Swap')][string[]]$RunArgs = @()
+    [Parameter(ParameterSetName = 'Swap')][string[]]$RunArgs = @(),
+    [Parameter(ParameterSetName = 'Inproc', Mandatory)][string]$InprocPath,
+    [Parameter(ParameterSetName = 'Inproc', Mandatory)]
+    [Parameter(ParameterSetName = 'Install')]
+    [Parameter(ParameterSetName = 'Remove')]
+    [Parameter(ParameterSetName = 'Query')]
+    [Parameter(ParameterSetName = 'Swap')]
+    [ValidatePattern('^\{[0-9A-Fa-f-]{36}\}$')][string]$Clsid = '{BD570375-D715-4A48-BE3A-45C3C14A4FC7}'
 )
 $ErrorActionPreference = 'Stop'
 
-$Clsid = '{BD570375-D715-4A48-BE3A-45C3C14A4FC7}'
 $VideoInputCategory = '{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
 
 function Test-Elevated {
@@ -84,9 +100,21 @@ if ($PSCmdlet.ParameterSetName -ne 'Query' -and -not (Test-Elevated)) {
     throw 'register.ps1 must run elevated: the filter registers under HKLM'
 }
 
+function Set-InprocPath([string]$Path) {
+    $full = (Resolve-Path $Path).Path
+    $key = "HKLM\SOFTWARE\Classes\CLSID\$Clsid\InprocServer32"
+    $ErrorActionPreference = 'Continue'
+    $before = & reg.exe query $key /ve /reg:64 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "$key has no default value in the 64-bit view: register the forwarder first" }
+    Write-Output "before: $($before -join ' ')"
+    & reg.exe add $key /ve /t REG_SZ /d $full /f /reg:64
+    if ($LASTEXITCODE -ne 0) { throw "reg add $key failed ($LASTEXITCODE)" }
+}
+
 switch ($PSCmdlet.ParameterSetName) {
     'Install' { foreach ($d in $Dll) { Invoke-Regsvr32 $d } }
     'Remove' { foreach ($d in $Dll) { Invoke-Regsvr32 $d -Unregister } }
+    'Inproc' { Set-InprocPath $InprocPath }
     'Swap' {
         try {
             Invoke-Regsvr32 $Dll[0]

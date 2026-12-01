@@ -9,8 +9,8 @@ chroma marks under the bar and the set bits so a wrong plane order shows. It
 opens no camera, uses no network, writes no file and starts no process.
 Frames from the Garim host (the shared-memory ring of `windows-dshow.md`),
 the placeholder pictures of ADR-0012 and the start of the host are later
-tasks of lane B2; part 2 of the spike (the forwarder form of Arm64X and the
-two-CLSID listing check of ADR-0009) is not here.
+tasks of lane B2. Part 2 of the spike, measurement code on the branch
+`spike/vcam-win-part2` only, is described under "Spike part 2" below.
 
 Three DLLs share one CLSID, `{BD570375-D715-4A48-BE3A-45C3C14A4FC7}`, which is
 for the spike only (the product filter takes a new one):
@@ -179,3 +179,107 @@ from an ARM64 and an x64 process and for the x64 and x86 DLLs; the probe
 exits 0 as ARM64 and x64 (both reading the Arm64X DLL) and x86, and as x64
 with the x64 DLL registered in place of the Arm64X one. The browser, Zoom,
 two-reader, idle-CPU and churn rows are recorded with the lane's results.
+
+## Spike part 2
+
+Measurement code for three open questions; it lives on the branch
+`spike/vcam-win-part2` and is never merged. With its two CMake options at
+their defaults (`GARIM_VARIANT=0`, `GARIM_SPIKE_START=OFF`) the filter is
+part 1's.
+
+| Piece | What |
+| --- | --- |
+| `GARIM_VARIANT` (`src/identity.h`) | the identity row: 0 part 1's camera; 1 `Garim Spike ARM64` (`{4CCA4BE0-DAD0-44AB-ABE5-D955ABB6AFAA}`); 2 `Garim Spike x64` (`{6B147D05-C1C0-4014-92BE-CB77FC590EA7}`); 3 `Garim Spike Forwarder` (`{CC962E2F-3276-4F13-A551-C69DA4047921}`). Each has its own `DevicePath` |
+| `forwarder/` | the Arm64X pure forwarder `garim-camera-fwd.dll` (ADR-0009 item 1): no code, its four exports forward to `garim-camera-arm64.dll` in ARM64 processes and to `garim-camera-x64.dll` in x64 ones (both variant 3) |
+| `GARIM_SPIKE_START` (`src/spike_start.*`) | at the top of each new streaming thread, under no lock, the filter starts `garim-spike-stub.exe` from its own directory: `a` plain (`CREATE_DEFAULT_ERROR_MODE`, as akvirtualcamera), `b` with `CREATE_BREAKAWAY_FROM_JOB` only when the job kills on close and allows breakaway (Firefox's rule), `c` with it always (Chromium, Firefox's crash reporter) and, if `c` failed, `r` plain again. Errors are logged and dropped (ADR-0012). Only the DLL starts stubs: the same code linked into a test executable does nothing (`spike_start_test`) |
+| `stub/` (`src/spike_result.*`) | `garim-spike-stub.exe`, a Windows-subsystem program: measures its job, its immediate job's limits (kill on close, breakaway, silent breakaway: a null job handle reads only the immediate job), integrity, AppContainer and Administrators membership, waits 10 s, and returns the facts as its exit code (tag `0x26A7` in bits 16-31 with bits 12-15 zero, bit 10 set). Command line: `"<stub>" garim-spike <variant> <reader pid> <previous error> <start time>` |
+| probe `--name <camera>` | the camera the passes or `--once` open (default `Garim Camera`); only one of the four names in `src/identity.h` is accepted (else exit 64), so a mistyped name can never open a real camera |
+| probe `--list` | prints its own facts first, then every video input device, real cameras included: name, `DevicePath`, and the HRESULT of `BindToObject`, which loads each device's filter but opens no stream (listed and loadable are separate). Exit 0 when it could enumerate |
+| probe `--once [--hold <ms>]` | prints its own facts first, then one graph, one Run, 30 frames, `--hold` more ms running, Stop. Exit 0 ok, 1 too few frames, 2 not listed, 3 a call failed |
+| probe `--in-job` | first of all, puts the probe into a new job with kill-on-close only (its handle is never closed). Exit 3 if that fails |
+| probe `--watch <s>` | every 100 ms, finds new `garim-spike-stub.exe` processes (checked by image path after opening), reads their command line from outside (undocumented `ProcessCommandLineInformation`, as System Informer does; the parent id stands in if it fails), and when one exits prints variant, reader, `previous_error`, the two raw FILETIMEs (`start_time` from the command line, the stub's `created`) and the delay between them in whole milliseconds, lifetime, exit code, decoded facts or "not a result", whether it was in a job seen from outside, and whether its reader was still alive. A stub created before the watch started is printed once as `pre-existing` and not counted. At most 64 stubs are recorded (said once when reached). Run it as ARM64, elevated, before the reader |
+| probe `--as <medium\|low> -- <command line>` | runs the command line (verbatim) with a constructed token: the probe's own, Administrators and S-1-5-114 deny-only, every privilege but SeChangeNotify removed, the label lowered, the default DACL and the token's own DACL granting the user. It inherits only the standard handles. Exit: the child's; 4 if the token or the start failed. Not the filtered token of an interactive logon: elevation type and linked token are the caller's, privileges are cut further than UAC's, and the owner (`TokenOwner`, printed as "the user", "Administrators" or "another SID") is the caller's. The child stays in the caller's job |
+
+None of these writes a file, opens a network connection, makes a named
+object or a pipe; output is counters, ids, HRESULTs and facts on stdout.
+
+Reading the watcher's lines:
+
+- A variant shown as missing was not seen within one 100 ms poll of its
+  start: a stub that exits that fast looks the same as a start that failed.
+  A failure of `a` or `b` shows only as the next variant's
+  `previous_error` (and of `c` as `r`'s).
+- `delay` is the stub's creation time minus the start time on its command
+  line, both FILETIMEs; the resolution of the kernel's creation time is not
+  established, so small delays are not meaningful.
+- A stub killed by its job's kill-on-close exits with 0 (measured in the
+  guest: `probe --in-job --as medium -- <stub>`, the probe killed after
+  3 s), which decodes as "not a result".
+
+What a `-start` build is not:
+
+- The starts run on the streaming thread before the first frame, so the
+  first-frame and Stop timings of a `-start` build include up to four
+  `CreateProcessW` calls and are not measurements of the filter.
+- The stub's command line carries the reader's process id. The product's
+  start request must not: ADR-0012, "the start request carries nothing".
+- Output pasted anywhere (an issue, a pull request, a report) has the paths
+  with the user name removed: `--as` and the build lines print full paths.
+
+### Build
+
+```powershell
+scripts/build.ps1                                       # part 1's trees, as before
+scripts/build.ps1 -SpikeStart -Arch arm64,arm64x,x86    # build/arm64-start, arm64ec-start (Arm64X + ARM64 stub), x86-start
+scripts/build.ps1 -Variant 1 -Arch arm64                # build/arm64-v1
+scripts/build.ps1 -Variant 2 -Arch x64                  # build/x64-v2
+scripts/build.ps1 -Variant 3 -Arch arm64,x64,forwarder  # build/arm64-v3, x64-v3, forwarder
+ctest --test-dir build/<tree> -C Release --output-on-failure
+scripts/check_binaries.ps1                              # every DLL, as before, plus the rule below
+scripts/check_binaries.ps1 -Forwarder                   # ARM64X; exports forward per view; no garim-camera import
+scripts/check_binaries.ps1 -Start                       # only the rule: CreateProcessW in -start DLLs, every view, and in no other
+```
+
+There is no x64 `-start` tree: on Windows on ARM the Arm64X `-start` DLL,
+with the ARM64 stub beside it, also serves emulated x64 readers. The
+forwarder is built by Microsoft's steps ("Building an Arm64X pure forwarder
+DLL"), from the ARM64 developer environment (`vcvarsall arm64`), with the
+page's import libraries (`link /lib /machine:x64 /def:foo_x64.def
+/out:foo_x64.lib` and the ARM64 one) and its link line, which lists them and
+does not pass `/nodefaultlib`. The `/name:` given to the import libraries
+is this spike's own (its `.def` files are not named after the targets).
+Measured in the guest with `check_toolchain.ps1`'s `/Zl` and
+`/nodefaultlib`: without the import libraries the link fails with LNK2001 on
+every forwarded name; with them, on `__os_arm64x_dispatch_icall` and
+`__icall_helper_arm64ec`.
+
+### Run
+
+From a directory other than `build/forwarder` (the targets must be found
+beside the forwarder):
+
+```powershell
+build\arm64-v3\Release\load_dll.exe <path>\garim-camera-fwd.dll   # loaded: ...garim-camera-arm64.dll
+build\x64-v3\Release\load_dll.exe <path>\garim-camera-fwd.dll     # loaded: ...garim-camera-x64.dll
+scripts/register.ps1 -Install -Dll <path>\garim-camera-fwd.dll       # elevated; prints the path written
+scripts/register.ps1 -InprocPath <path>\garim-camera-fwd.dll -Clsid '{CC962E2F-3276-4F13-A551-C69DA4047921}'
+build\arm64\Release\garim-camera-probe.exe --list
+build\arm64\Release\garim-camera-probe.exe --name "Garim Spike Forwarder" --once
+build\arm64\Release\garim-camera-probe.exe --watch 25                # before the reader
+build\arm64\Release\garim-camera-probe.exe --as medium -- build\arm64\Release\garim-camera-probe.exe --once
+build\arm64\Release\garim-camera-probe.exe --in-job --once --hold 15000
+build\arm64-start\Release\garim-spike-stub.exe garim-spike a 0 0 0   # a baseline stub
+```
+
+Unit tests added: `identity_test` (the four rows differ in CLSID, name
+and `DevicePath`, CLSID and string agree, no spike name starts with
+"Garim Camera", row 0 is part 1's, the built row is the one in use) and
+`spike_result_test` (every fact round-trips through the exit code; common
+exit codes, crash codes and malformed tags are not results; the breakaway
+rule in all eight cases; the exact command line, with a space in the path,
+the largest numbers, and a buffer one character short; the watcher's parse
+of that line, also with the marker inside the quoted path, and its refusal
+of truncated or malformed lines; Microsoft's integrity RID ranges; the test
+process measuring itself; its own command line read from outside, and a
+refusal when it does not fit). `spike_start_test`, in `-start` trees only: a
+test executable that runs `start_stubs` starts no stub.

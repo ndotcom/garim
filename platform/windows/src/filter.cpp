@@ -38,6 +38,9 @@
 #include "enums.h"
 #include "identity.h"
 #include "test_picture.h"
+#ifdef GARIM_SPIKE_START
+#include "spike_start.h"
+#endif
 
 #include <ks.h>
 #include <ksmedia.h>
@@ -361,6 +364,14 @@ DWORD WINAPI Filter::thread_main(void *self) noexcept {
     // those objects on this thread, inside the apartment.
     CoInit com(COINIT_MULTITHREADED);
     auto *filter = static_cast<Filter *>(self);
+#ifdef GARIM_SPIKE_START
+    // Spike part 2: once per streaming start, on this thread (not the
+    // consumer's thread that called Run), under no lock, before the first
+    // wait.
+    if (module != nullptr) {
+      spike::start_stubs(module, filter->stop_event_.get());
+    }
+#endif
     filter->stream();
     if (t_release_filter_on_exit) {
       t_release_filter_on_exit = false;

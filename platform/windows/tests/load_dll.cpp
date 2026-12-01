@@ -5,6 +5,11 @@
 // release everything, DllCanUnloadNow, FreeLibrary. Run from an ARM64 and an
 // x64 process against the Arm64X DLL, and per architecture against x64 and
 // x86. Exit 0 when every step passed, 1 otherwise, 64 for bad arguments.
+//
+// Spike part 2: it prints the file of the returned module and, before
+// FreeLibrary, which of the forwarder's two targets the process loaded; after
+// FreeLibrary it checks that neither the forwarder nor a target is still
+// loaded.
 
 #include "identity.h"
 
@@ -76,6 +81,33 @@ bool use_filter(HMODULE dll) {
   return step("pin category is PIN_CATEGORY_CAPTURE", hr);
 }
 
+constexpr const wchar_t *kForwarderFiles[] = {L"garim-camera-fwd.dll",
+                                              L"garim-camera-arm64.dll",
+                                              L"garim-camera-x64.dll"};
+
+void print_loaded_forwarder_files() {
+  for (const wchar_t *name : kForwarderFiles) {
+    wchar_t path[MAX_PATH] = L"";
+    const HMODULE module = GetModuleHandleW(name);
+    if (module != nullptr) {
+      GetModuleFileNameW(module, path, MAX_PATH);
+      std::printf("  loaded: %ls\n", path);
+    }
+  }
+}
+
+// After FreeLibrary: none of the spike's forwarder files may stay loaded.
+bool nothing_left_loaded() {
+  bool ok = true;
+  for (const wchar_t *name : kForwarderFiles) {
+    if (GetModuleHandleW(name) != nullptr) {
+      std::printf("  %-34ls still loaded FAILED\n", name);
+      ok = false;
+    }
+  }
+  return ok;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t **argv) {
@@ -93,7 +125,11 @@ int wmain(int argc, wchar_t **argv) {
     step("LoadLibrary", HRESULT_FROM_WIN32(GetLastError()));
   } else {
     step("LoadLibrary", S_OK);
+    wchar_t loaded[MAX_PATH] = L"?";
+    GetModuleFileNameW(dll, loaded, MAX_PATH);
+    std::printf("  module: %ls\n", loaded);
     ok = use_filter(dll);
+    print_loaded_forwarder_files();
     using CanUnloadNow = HRESULT(STDAPICALLTYPE *)();
     auto can_unload = reinterpret_cast<CanUnloadNow>(
         reinterpret_cast<void *>(GetProcAddress(dll, "DllCanUnloadNow")));
@@ -105,6 +141,7 @@ int wmain(int argc, wchar_t **argv) {
     ok = step("FreeLibrary",
               FreeLibrary(dll) ? S_OK : HRESULT_FROM_WIN32(GetLastError())) &&
          ok;
+    ok = nothing_left_loaded() && ok;
   }
   CoUninitialize();
   std::printf("load_dll: %s\n", ok ? "ok" : "FAILED");

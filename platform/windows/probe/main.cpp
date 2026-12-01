@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// garim-camera-probe [--frames N] [--list]: finds "Garim Camera" among the
-// video input devices as a consumer does, and pulls frames through
+// garim-camera-probe [--frames N] [--name <friendly name>]: finds "Garim
+// Camera" (or the camera named) among the video input devices as a consumer
+// does, and pulls frames through
 // DirectShow graphs into the probe's own sink, one pass per behaviour. It
 // prints one line per pass with counters and timings only; no frame is kept.
 // This is where the real-time checks live (they need a clock and a
@@ -10,10 +11,14 @@
 // Exit: 0 every pass ok; 1 a pass failed its checks; 2 no Garim Camera
 // device; 3 a COM or graph call failed (the call and its HRESULT are
 // printed); 64 bad arguments.
+//
+// Spike part 2's modes (--list, --once, --in-job, --watch, --as) are in
+// spike_modes.cpp; README, "Spike part 2", gives their exits.
 
 #include "com_util.h"
 #include "identity.h"
 #include "media_types.h"
+#include "probe.h"
 #include "sink.h"
 
 #include <ks.h>
@@ -26,6 +31,7 @@
 #include <cwchar>
 
 using namespace garim;
+using namespace garim::probe;
 using garim::probe::Sink;
 using garim::probe::SinkOptions;
 using garim::probe::SinkStats;
@@ -44,6 +50,17 @@ enum class Outcome { Ok, Failed, ComError };
 
 constexpr DWORD kTimeoutMs = 20000;
 uint64_t g_frames = 300;
+const wchar_t *g_name = kFriendlyName;
+
+int64_t qpc_now() {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return now.QuadPart;
+}
+
+} // namespace
+
+namespace garim::probe {
 
 const char *architecture() {
 #if defined(_M_ARM64)
@@ -57,7 +74,6 @@ const char *architecture() {
 #endif
 }
 
-// Prints a failed call; true when `hr` succeeded.
 bool call(const char *what, HRESULT hr) {
   if (FAILED(hr)) {
     std::printf("  call %s failed: 0x%08lx\n", what,
@@ -66,13 +82,6 @@ bool call(const char *what, HRESULT hr) {
   return SUCCEEDED(hr);
 }
 
-int64_t qpc_now() {
-  LARGE_INTEGER now;
-  QueryPerformanceCounter(&now);
-  return now.QuadPart;
-}
-
-// Waits up to `ms`, dispatching window messages as an STA must.
 bool pump_until(HANDLE event, DWORD ms) {
   const ULONGLONG end = GetTickCount64() + ms;
   for (;;) {
@@ -106,9 +115,7 @@ void read_property(IPropertyBag *bag, const wchar_t *name, wchar_t *buffer,
   VariantClear(&value);
 }
 
-// Lists the video input devices and returns the moniker of Garim Camera.
-// S_FALSE when it is not among them.
-HRESULT find_camera(ComPtr<IMoniker> &camera) {
+HRESULT find_camera(const wchar_t *wanted, ComPtr<IMoniker> &camera) {
   ComPtr<ICreateDevEnum> devices;
   ComPtr<IEnumMoniker> monikers;
   HRESULT hr = CoCreateInstance(CLSID_SystemDeviceEnum, nullptr,
@@ -132,7 +139,7 @@ HRESULT find_camera(ComPtr<IMoniker> &camera) {
       read_property(bag.Get(), L"CLSID", clsid, _countof(clsid));
       std::printf("device: \"%ls\" DevicePath \"%ls\" CLSID %ls\n", name, path,
                   clsid);
-      if (wcscmp(name, kFriendlyName) == 0 && !camera) {
+      if (wcscmp(name, wanted) == 0 && !camera) {
         camera = moniker;
       }
     }
@@ -140,6 +147,10 @@ HRESULT find_camera(ComPtr<IMoniker> &camera) {
   }
   return camera ? S_OK : S_FALSE;
 }
+
+} // namespace garim::probe
+
+namespace {
 
 // The capture pin as Chromium finds it: an output pin whose category is
 // PIN_CATEGORY_CAPTURE.
@@ -179,15 +190,6 @@ HRESULT new_camera(IMoniker *moniker, ComPtr<IBaseFilter> &camera,
   return hr;
 }
 
-// One graph: the camera, the sink and their connection.
-struct Graph {
-  ComPtr<IGraphBuilder> graph;
-  ComPtr<IMediaControl> control;
-  ComPtr<IBaseFilter> camera;
-  ComPtr<IPin> out;
-  ComPtr<Sink> sink;
-};
-
 HRESULT set_caps(IPin *out, int index) {
   ComPtr<IAMStreamConfig> config;
   HRESULT hr = out->QueryInterface(IID_PPV_ARGS(&config));
@@ -206,8 +208,10 @@ HRESULT set_caps(IPin *out, int index) {
   return hr;
 }
 
-// caps_index < 0: no SetFormat. intelligent: IGraphBuilder::Connect rather
-// than ConnectDirect.
+} // namespace
+
+namespace garim::probe {
+
 HRESULT build_graph(IMoniker *moniker, const SinkOptions &options,
                     int caps_index, bool intelligent, Graph &g) {
   HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr,
@@ -267,6 +271,10 @@ bool wait_frames(Sink *sink, uint64_t frames) {
   sink->set_frame_target(frames);
   return pump_until(sink->target_event(), kTimeoutMs);
 }
+
+} // namespace garim::probe
+
+namespace {
 
 // The checks of a streamed pass. `timed`: the graph had a clock, so every
 // sample must carry a start time near stream time.
@@ -770,51 +778,106 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   return ok ? Outcome::Ok : Outcome::Failed;
 }
 
-bool parse(int argc, wchar_t **argv, bool &list) {
-  for (int i = 1; i < argc; ++i) {
-    if (wcscmp(argv[i], L"--list") == 0) {
-      list = true;
-    } else if (wcscmp(argv[i], L"--frames") == 0 && i + 1 < argc) {
-      wchar_t *end = nullptr;
-      const unsigned long long n = wcstoull(argv[++i], &end, 10);
-      if (end == nullptr || *end != L'\0' || n == 0 || n > 100000) {
-        return false;
-      }
-      g_frames = n;
-    } else {
+struct Options {
+  bool list = false;
+  bool once = false;
+  bool in_job = false;
+  bool low = false;
+  unsigned long long hold_ms = 0;
+  unsigned long long watch_s = 0;
+  const wchar_t *as_command = nullptr;
+};
+
+bool parse_number(const wchar_t *text, unsigned long long max,
+                  unsigned long long &out) {
+  wchar_t *end = nullptr;
+  out = wcstoull(text, &end, 10);
+  return end != nullptr && end != text && *end == L'\0' && out <= max;
+}
+
+// --name takes only the name of one of the spike's own cameras: a mistyped
+// name must never open a real camera.
+bool is_spike_camera(const wchar_t *name) {
+  for (const Identity &id : kIdentities) {
+    if (wcscmp(name, id.friendly_name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The text after the " -- " that follows "--as", passed on verbatim so the
+// child sees the caller's own quoting.
+const wchar_t *command_after_separator() {
+  const wchar_t *as = wcsstr(GetCommandLineW(), L" --as ");
+  const wchar_t *rest = as == nullptr ? nullptr : wcsstr(as, L" -- ");
+  if (rest == nullptr) {
+    return nullptr;
+  }
+  rest += 4;
+  while (*rest == L' ') {
+    ++rest;
+  }
+  return *rest == L'\0' ? nullptr : rest;
+}
+
+// --as <medium|low> -- <command line>; the command line ends the arguments.
+bool parse_as(int argc, wchar_t **argv, int &i, Options &o) {
+  if (i + 3 >= argc || wcscmp(argv[i + 2], L"--") != 0) {
+    return false;
+  }
+  const wchar_t *level = argv[i + 1];
+  if (wcscmp(level, L"medium") != 0 && wcscmp(level, L"low") != 0) {
+    return false;
+  }
+  o.low = wcscmp(level, L"low") == 0;
+  o.as_command = command_after_separator();
+  i = argc;
+  return o.as_command != nullptr;
+}
+
+bool parse_one(int argc, wchar_t **argv, int &i, Options &o) {
+  const wchar_t *arg = argv[i];
+  const bool has_value = i + 1 < argc;
+  unsigned long long n = 0;
+  if (wcscmp(arg, L"--list") == 0) {
+    o.list = true;
+  } else if (wcscmp(arg, L"--once") == 0) {
+    o.once = true;
+  } else if (wcscmp(arg, L"--in-job") == 0) {
+    o.in_job = true;
+  } else if (wcscmp(arg, L"--name") == 0 && has_value) {
+    g_name = argv[++i];
+    return is_spike_camera(g_name);
+  } else if (wcscmp(arg, L"--frames") == 0 && has_value) {
+    if (!parse_number(argv[++i], 100000, n) || n == 0) {
       return false;
     }
+    g_frames = n;
+  } else if (wcscmp(arg, L"--hold") == 0 && has_value) {
+    return parse_number(argv[++i], 600000, o.hold_ms);
+  } else if (wcscmp(arg, L"--watch") == 0 && has_value) {
+    return parse_number(argv[++i], 3600, o.watch_s) && o.watch_s > 0;
+  } else if (wcscmp(arg, L"--as") == 0) {
+    return parse_as(argc, argv, i, o);
+  } else {
+    return false;
   }
   return true;
 }
 
-} // namespace
+bool parse(int argc, wchar_t **argv, Options &o) {
+  for (int i = 1; i < argc; ++i) {
+    if (!parse_one(argc, argv, i, o)) {
+      return false;
+    }
+  }
+  const int modes = int{o.list} + int{o.once} + int{o.watch_s != 0} +
+                    int{o.as_command != nullptr};
+  return modes <= 1 && (o.hold_ms == 0 || o.once);
+}
 
-int wmain(int argc, wchar_t **argv) {
-  bool list = false;
-  if (!parse(argc, argv, list)) {
-    std::printf("usage: garim-camera-probe [--frames N] [--list]\n");
-    return 64;
-  }
-  std::setvbuf(stdout, nullptr, _IONBF, 0);
-  CoInit com(COINIT_APARTMENTTHREADED);
-  if (!call("CoInitializeEx", com.result())) {
-    return 3;
-  }
-  std::printf("garim-camera-probe: %s process\n", architecture());
-  ComPtr<IMoniker> moniker;
-  const HRESULT found = find_camera(moniker);
-  if (FAILED(found)) {
-    return 3;
-  }
-  if (found == S_FALSE) {
-    std::printf("no \"Garim Camera\" device\n");
-    return 2;
-  }
-  if (list) {
-    return 0;
-  }
-  IMoniker *m = moniker.Get();
+int all_passes(IMoniker *m) {
   SinkOptions own_allocator;
   own_allocator.refuse_allocator = true;
   const Outcome outcomes[] = {
@@ -842,6 +905,62 @@ int wmain(int argc, wchar_t **argv) {
       code = 1;
     }
   }
+  return code;
+}
+
+// The modes that use COM, after CoInitializeEx.
+int com_modes(const Options &o) {
+  std::printf("garim-camera-probe: %s process\n", architecture());
+  if (o.list) {
+    return list_devices();
+  }
+  if (o.once) {
+    return run_once(g_name, static_cast<DWORD>(o.hold_ms));
+  }
+  ComPtr<IMoniker> moniker;
+  const HRESULT found = find_camera(g_name, moniker);
+  if (FAILED(found)) {
+    return 3;
+  }
+  if (found == S_FALSE) {
+    std::printf("no \"%ls\" device\n", g_name);
+    return 2;
+  }
+  const int code = all_passes(moniker.Get());
   std::printf("garim-camera-probe: exit %d\n", code);
   return code;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t **argv) {
+  Options options;
+  if (!parse(argc, argv, options)) {
+    std::printf("usage: garim-camera-probe [--in-job] [--frames N] [--name "
+                "<camera>]\n"
+                "       [--list | --once [--hold <ms>] | --watch <seconds> | "
+                "--as <medium|low> -- <command line>]\n");
+    return 64;
+  }
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Before COM and before any DLL of ours is loaded.
+  if (options.in_job && !enter_new_job()) {
+    return 3;
+  }
+  if (options.watch_s != 0) {
+    return watch_stubs(static_cast<DWORD>(options.watch_s));
+  }
+  if (options.as_command != nullptr) {
+    return run_as(options.low, options.as_command);
+  }
+  if (options.list || options.once) {
+    // Before COM, so a row run through --as shows the token it ran with even
+    // when COM cannot start under it.
+    print_facts("self", spike::measure_self());
+  }
+  CoInit com(COINIT_APARTMENTTHREADED);
+  if (!call("CoInitializeEx", com.result())) {
+    return 3;
+  }
+  return com_modes(options);
 }
