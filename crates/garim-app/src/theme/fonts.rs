@@ -89,6 +89,7 @@ mod tests {
     use crate::start::START_IDS;
     use crate::theme::tokens::TEXT;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
+    use crate::window::chrome::WINDOW_IDS;
     use std::collections::BTreeSet;
 
     const WEIGHTS: [Weight; 3] = [Weight::Regular, Weight::Medium, Weight::Bold];
@@ -201,11 +202,12 @@ mod tests {
     }
 
     /// Every state message formatted as the window formats it, with its id,
-    /// from views of every row with and without an app's name, and every
-    /// start line.
+    /// from views of every row with and without an app's name, every start
+    /// line and every string of the window's frame.
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
         let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
         texts.extend(START_IDS.iter().map(|id| (*id, strings.label(id))));
+        texts.extend(WINDOW_IDS.iter().map(|id| (*id, strings.label(id))));
         for view in one_view_per_row() {
             texts.push((view.badge.id(), strings.text(&view.badge)));
             match view.picture {
@@ -242,7 +244,12 @@ mod tests {
                 }
             }
         }
-        let shipped: BTreeSet<_> = STATE_IDS.iter().chain(START_IDS).copied().collect();
+        let shipped: BTreeSet<_> = STATE_IDS
+            .iter()
+            .chain(START_IDS)
+            .chain(WINDOW_IDS)
+            .copied()
+            .collect();
         let locales = [Locale::En, Locale::Ko, Locale::Pseudo];
         let pairs = systems
             .iter()

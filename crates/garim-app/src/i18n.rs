@@ -28,10 +28,12 @@ const EN_STATE: &str = include_str!("../../../i18n/en/state.ftl");
 const KO_STATE: &str = include_str!("../../../i18n/ko/state.ftl");
 const EN_START: &str = include_str!("../../../i18n/en/start.ftl");
 const KO_START: &str = include_str!("../../../i18n/ko/start.ftl");
+const EN_WINDOW: &str = include_str!("../../../i18n/en/window.ftl");
+const KO_WINDOW: &str = include_str!("../../../i18n/ko/window.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 2] = [EN_STATE, EN_START];
-const KO_FILES: [&str; 2] = [KO_STATE, KO_START];
+const EN_FILES: [&str; 3] = [EN_STATE, EN_START, EN_WINDOW];
+const KO_FILES: [&str; 3] = [KO_STATE, KO_START, KO_WINDOW];
 
 /// The locales Garim ships. [`Locale::En`] is the source and the fallback.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,15 +302,18 @@ mod tests {
     use super::*;
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
+    use crate::window::chrome::WINDOW_IDS;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 4] = [
+    const FILES: [(&str, &str, &[&str]); 6] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
         ("ko/start", KO_START, START_IDS),
+        ("en/window", EN_WINDOW, WINDOW_IDS),
+        ("ko/window", KO_WINDOW, WINDOW_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -411,9 +416,15 @@ mod tests {
     }
 
     #[test]
+    fn every_window_id_exists_in_en_and_ko() {
+        assert_every_id_exists(WINDOW_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
+        assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
     }
 
     #[test]
@@ -530,7 +541,7 @@ mod tests {
                 .iter()
                 .map(|&system| Strings::for_system(locale, system))
                 .collect();
-            for id in STATE_IDS.iter().chain(START_IDS) {
+            for id in STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -794,6 +805,17 @@ mod tests {
         let pseudo = Strings::new(Locale::Pseudo);
         let english = Strings::new(Locale::En);
         for id in START_IDS {
+            let source = english.label(id);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.label(id), &source);
+        }
+    }
+
+    #[test]
+    fn every_window_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in WINDOW_IDS {
             let source = english.label(id);
             assert_ne!(source, *id, "{id} is missing in en");
             assert_one_pseudo_unit(id, &pseudo.label(id), &source);

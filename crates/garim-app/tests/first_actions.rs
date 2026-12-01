@@ -7,6 +7,10 @@
 //! unless both switches are exactly `1`, so a loaded runtime proves `main`
 //! set them.
 //!
+//! No test runs the program in its idle mode where a window could open: the
+//! one run without `--self-check` either has no display (Linux) or stops
+//! at a usage error.
+//!
 //! The runs that load the runtime need the library at
 //! `GARIM_ONNXRUNTIME_TEST_LIBRARY` in the test's own environment; the
 //! child never sees that variable.
@@ -162,17 +166,31 @@ fn start_line_count(stderr: &str, id: &str) -> usize {
 /// is nothing to settle. The child's log must report the outcome this
 /// build's `SYSTEM` implies (checked without a `cfg` in the test), and the
 /// rest of the run must match that outcome.
+///
+/// No run reaches the window, which would open and wait for a user: where
+/// the environment settles (not Linux), the program gets an argument a
+/// debug build does not accept, so it stops at the usage error, which is
+/// read after the settle step; on Linux it gets no argument, since the
+/// no-display line is written only in the idle mode, and without a display
+/// no window can open.
 #[test]
-fn no_argument_opens_the_window_path_or_says_there_is_no_display() {
-    let (code, stderr) = outcome(&mut program(None));
+fn the_program_settles_before_its_mode_or_says_there_is_no_display() {
+    let linux = SYSTEM == System::Linux;
+    let mut command = program(None);
+    if !linux {
+        command.arg("--garim-test-unknown");
+    }
+    let (code, stderr) = outcome(&mut command);
     // The hardening report reaches the log, so logging started before it.
     assert!(stderr.contains("start-up protection"), "{stderr}");
-    let settled = stderr.contains("start environment settled");
-    assert_eq!(settled, SYSTEM != System::Linux, "{stderr}");
+    let settled = stderr.find("start environment settled");
+    assert_eq!(settled.is_some(), !linux, "{stderr}");
     let no_display = start_line_count(&stderr, "start-no-local-display");
-    if settled {
-        assert_eq!(code, Some(0), "{stderr}");
-        assert!(stderr.contains("no window yet"), "{stderr}");
+    if let Some(settled) = settled {
+        assert_eq!(code, Some(2), "{stderr}");
+        let usage = stderr.find("does not accept the argument at this position");
+        assert!(usage.is_some_and(|usage| usage > settled), "{stderr}");
+        assert!(stderr.contains("position=1"), "{stderr}");
         assert_eq!(no_display, 0, "{stderr}");
     } else {
         assert_eq!(code, Some(1), "{stderr}");
