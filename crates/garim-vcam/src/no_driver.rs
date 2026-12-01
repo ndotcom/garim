@@ -72,7 +72,7 @@ impl VirtualCamera for NoDriver {
 
 /// This system's transport for frames of `size`: [`NoDriver::new`], which
 /// fails as it does.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn system_camera(size: FrameSize) -> Result<NoDriver, StageError> {
     NoDriver::new(size)
 }

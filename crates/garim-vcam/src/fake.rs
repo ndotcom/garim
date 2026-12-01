@@ -20,6 +20,13 @@ use garim_core::{
 
 #[doc(hidden)]
 pub use crate::copy::copy_rows;
+// For the criterion bench `benches/yuyv.rs`, a separate crate that can
+// reach the Linux transport's converter only through something `pub`: the
+// `fake` feature's module is the door benches already use (`copy_rows`
+// above serves `benches/copy.rs` the same way). Hidden from the docs; not
+// part of the fake transport.
+#[doc(hidden)]
+pub use crate::yuyv::convert;
 
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
 use crate::reader_watch::ReaderWatch;

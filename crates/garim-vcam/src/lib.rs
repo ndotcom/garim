@@ -26,21 +26,40 @@ mod copy;
 pub mod fake;
 #[cfg(fuzzing)]
 pub mod fuzzing;
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "FFI glue to V4L2 and the v4l2loopback module, ADR-0022"
+)]
+mod linux;
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
     reason = "FFI glue to Core Media I/O, Core Media and Core Video, ADR-0011"
 )]
 mod macos;
-#[cfg(any(test, not(any(target_os = "macos", windows))))]
+#[cfg(any(test, not(any(target_os = "macos", target_os = "linux", windows))))]
 mod no_driver;
 mod reader_count;
 mod reader_watch;
 mod taken;
 mod usage;
 mod windows;
+#[cfg_attr(
+    not(any(test, feature = "fake", target_os = "linux")),
+    expect(dead_code, reason = "only the Linux transport converts")
+)]
+mod yuyv;
 
 pub use camera::{ReaderCount, SendOutcome, SessionState, Signals, VirtualCamera};
+#[cfg(target_os = "linux")]
+pub use linux::LoopbackCamera;
+/// This system's transport, made by [`system_camera`] (ADR-0023): the
+/// loopback transport of ADR-0022, [`LoopbackCamera`].
+#[cfg(target_os = "linux")]
+pub use linux::LoopbackCamera as SystemCamera;
+#[cfg(target_os = "linux")]
+pub use linux::system_camera;
 /// This system's transport, made by [`system_camera`] (ADR-0023): the sink
 /// transport of ADR-0011, [`SinkCamera`].
 #[cfg(target_os = "macos")]
@@ -53,9 +72,9 @@ pub use macos::system_reader_watch;
 pub use macos::{SinkCamera, SystemUsage};
 /// This system's transport, made by [`system_camera`] (ADR-0023): one with
 /// no driver, which composes and hands nothing on.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_driver::NoDriver as SystemCamera;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub use no_driver::system_camera;
 pub use reader_watch::ReaderWatch;
 #[cfg(not(target_os = "macos"))]
