@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The per-system code of the tray app and window. Here: settling, at
-//! start-up, the display and buses Garim's libraries may see (ADR-0010).
+//! start-up, the display and buses Garim's libraries may see (ADR-0010),
+//! and the system's colour scheme.
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -12,6 +13,8 @@
 //! marker, and switched-off values such as `IBUS_ADDRESS=disabled:` and
 //! `NO_AT_BRIDGE=1`. The task that first starts a child must give it its
 //! own environment or start it through the portal.
+
+use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -158,6 +161,42 @@ fn settle() -> StartEnvironment {
         session_bus: true,
         accessibility: true,
     })
+}
+
+/// The system's colour scheme preference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scheme {
+    /// The system prefers dark.
+    Dark,
+    /// The system prefers light, states no preference, or was not asked
+    /// or did not answer.
+    Light,
+}
+
+/// The system's colour scheme, asked once per process at the first call;
+/// later calls return the same value without asking again (ADR-0010's
+/// amendment of 2026-12-02 allows one portal read).
+///
+/// `Light` off Linux (winit reports the theme itself there, so the window
+/// never uses this value), and on Linux without a session bus, on any
+/// error, on a time-out, and for "no preference" or an unknown value. On
+/// Linux the first call may block for up to five seconds and logs the
+/// answer's kind once; call it before the window opens. Tests must not
+/// call it: on a Linux desktop it would reach the real portal and fill
+/// the process-wide cell.
+pub fn system_theme(settled: &Settled) -> Scheme {
+    static ASKED: OnceLock<Scheme> = OnceLock::new();
+    *ASKED.get_or_init(|| ask(settled))
+}
+
+#[cfg(target_os = "linux")]
+fn ask(settled: &Settled) -> Scheme {
+    linux::system_theme(settled)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ask(_: &Settled) -> Scheme {
+    Scheme::Light
 }
 
 #[cfg(test)]
