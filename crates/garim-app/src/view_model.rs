@@ -1347,6 +1347,7 @@ mod tests {
                 late: 0,
                 composed: COVERED,
                 composed_frames: 3,
+                transport_start: None,
             };
             let live = liveness(Some(&status), Duration::ZERO);
             assert_eq!(live, Liveness::Live);
@@ -1938,6 +1939,7 @@ mod tests {
             late: 0,
             composed,
             composed_frames: 0,
+            transport_start: None,
         }
     }
 

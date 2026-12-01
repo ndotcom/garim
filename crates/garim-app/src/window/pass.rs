@@ -379,6 +379,7 @@ mod tests {
             late: 0,
             composed: Some(PolicyOutput::Covered),
             composed_frames: 3,
+            transport_start: None,
         }
     }
 
