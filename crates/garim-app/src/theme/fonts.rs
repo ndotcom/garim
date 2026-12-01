@@ -86,10 +86,7 @@ mod tests {
     use super::*;
     use crate::i18n::{Locale, Strings};
     use crate::theme::tokens::TEXT;
-    use crate::view_model::{
-        AppName, Picture, PipelineStatus, Readers, STATE_IDS, StateView, state_view,
-    };
-    use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
+    use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, one_view_per_row};
     use std::collections::BTreeSet;
 
     const WEIGHTS: [Weight; 3] = [Weight::Regular, Weight::Medium, Weight::Bold];
@@ -201,63 +198,18 @@ mod tests {
         );
     }
 
-    fn status(policy: PolicyOutput, app: Option<&str>) -> PipelineStatus {
-        PipelineStatus {
-            policy,
-            capture_error: None,
-            readers: Readers::Reading,
-            normal_camera_in_use: false,
-            garim_camera_app: app.map(|name| AppName(name.to_owned())),
-            normal_camera_app: None,
-        }
-    }
-
-    /// Views for every decided row, with and without an app's name, built as
-    /// `i18n`'s own tests build them.
-    fn every_view() -> Vec<StateView> {
-        let lost = PolicyOutput::FaceNotFound;
-        let mut statuses = Vec::new();
-        for app in [None, Some("Zoom")] {
-            let base = status(PolicyOutput::Covered, app);
-            statuses.extend([
-                PipelineStatus {
-                    readers: Readers::NoReader,
-                    ..base.clone()
-                },
-                PipelineStatus {
-                    capture_error: Some(CaptureErrorKind::Permission),
-                    ..base.clone()
-                },
-                PipelineStatus {
-                    normal_camera_in_use: true,
-                    normal_camera_app: base.garim_camera_app.clone(),
-                    ..base.clone()
-                },
-            ]);
-            statuses.extend(
-                [
-                    PolicyOutput::Covered,
-                    lost(FaceLostSetting::StrongBlur),
-                    lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)),
-                    lost(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
-                    lost(FaceLostSetting::ShowAsIs),
-                ]
-                .map(|policy| status(policy, app)),
-            );
-        }
-        statuses.iter().filter_map(state_view).collect()
-    }
-
-    /// Every state message formatted as the window formats it, with its id.
+    /// Every state message formatted as the window formats it, with its id,
+    /// from views of every row with and without an app's name.
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
-        let mut texts = Vec::new();
-        for view in every_view() {
+        let mut texts = vec![(STRIP_CLOSE_ID, strings.label(STRIP_CLOSE_ID))];
+        for view in one_view_per_row() {
             texts.push((view.badge.id(), strings.text(&view.badge)));
             match view.picture {
-                Picture::Preview { strip: Some(strip) } => {
-                    texts.push((strip.id(), strings.text(&strip)));
+                Picture::Preview { strip } | Picture::Nothing { strip } => {
+                    if let Some(strip) = strip {
+                        texts.push((strip.id(), strings.text(&strip)));
+                    }
                 }
-                Picture::Preview { strip: None } => {}
                 Picture::Panel { title, body } => {
                     texts.push((title, strings.label(title)));
                     texts.push((body, strings.label(body)));
