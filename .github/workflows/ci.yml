@@ -413,6 +413,10 @@ jobs:
         run: >-
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -scheme TestPicture
           CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+      # The Mac spike script's real-camera gate, with stubs only (no camera).
+      - name: spike S3 camera gate
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: /bin/bash scripts/test_run_spike_s3_gate.sh
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: xcrun swift-format lint --strict --recursive platform/macos
       # Last: the clippy step above does not fail the job by itself.
