@@ -370,6 +370,7 @@ jobs:
       - name: nothing tracked under models/cache or models/optional (the checker skips both)
         run: test -z "$(git ls-files models/cache models/optional)"
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
+      - run: bash scripts/test_package_asset_licences.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
       # The oldest Python the fetch script supports (ADR-0007). Not put on
       # PATH: the steps above use the runner's python3, which the model
