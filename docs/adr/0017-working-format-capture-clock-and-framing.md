@@ -84,7 +84,9 @@ drift from the one that stamps frames. Considered: a reading in
 definition). `garim-core` still only subtracts. On a system without a
 capture backend `capture_now` reads zero; no frame is stamped there.
 Also new in the crate's public surface: `Capture::default_device`, the
-first camera listed, never Garim Camera (Chromium's constraint code lets
+first camera listed, never Garim Camera (on macOS the listing leaves it
+out today; the Linux and Windows listings do so when their virtual
+cameras land, issue #148; Chromium's constraint code lets
 the first in the list win ties,
 `media_stream_constraints_util_video_device.cc` L1039 at 77587a9c); the
 system's default camera where the system names one is added by a later
