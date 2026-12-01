@@ -215,6 +215,8 @@ impl Drop for MediaFoundationCamera {
 /// What `camera` has seen so far: always `Some` on Windows. Reads only
 /// values stored at open and by the callback (the publisher's lock is
 /// taken briefly); calls no Media Foundation object. Never fails.
+/// `flagged` and `undecoded` are always 0 here: `out_of_bounds` is the one
+/// count of every refused sample.
 pub fn camera_diagnostics(camera: &MediaFoundationCamera) -> Option<Diagnostics> {
     Some(Diagnostics {
         active: camera.configured.active,
@@ -225,6 +227,8 @@ pub fn camera_diagnostics(camera: &MediaFoundationCamera) -> Option<Diagnostics>
         late_drops: 0,
         unknown_code: 0,
         out_of_bounds: camera.shared.skipped.load(Relaxed),
+        flagged: 0,
+        undecoded: 0,
     })
 }
 

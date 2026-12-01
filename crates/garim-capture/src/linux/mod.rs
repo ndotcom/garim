@@ -109,10 +109,10 @@ impl std::fmt::Debug for V4l2Camera {
     }
 }
 
-/// What `camera` has seen so far: always `Some` on Linux. `out_of_bounds`
-/// counts every frame skipped (flagged as damaged by the driver, a length
-/// that does not hold the frame, or a Motion-JPEG frame that does not
-/// decode whole at the granted size). Never fails.
+/// What `camera` has seen so far: always `Some` on Linux. Each skipped
+/// frame is counted once: `flagged` for a buffer the driver flagged as
+/// damaged, `out_of_bounds` for a length that does not hold the frame,
+/// `undecoded` for a Motion-JPEG frame the decoder refuses. Never fails.
 pub fn camera_diagnostics(camera: &V4l2Camera) -> Option<Diagnostics> {
     Some(camera.running.diagnostics())
 }

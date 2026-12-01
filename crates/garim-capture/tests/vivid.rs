@@ -80,6 +80,8 @@ fn stream(device: &DeviceId) -> usize {
     assert_eq!(diagnostics.active.size, request().output_size);
     assert_eq!(diagnostics.last_buffer_code, Some(*b"YUYV"));
     assert_eq!(diagnostics.out_of_bounds, 0, "frames were skipped");
+    assert_eq!(diagnostics.flagged, 0, "flagged frames were skipped");
+    assert_eq!(diagnostics.undecoded, 0, "undecoded frames were skipped");
     drop(camera);
     assert!(!holds(&device.0), "the descriptor outlived the camera");
     frames

@@ -449,6 +449,11 @@ fn print_diagnostics<C>(
         out,
         "refused_unknown_code={}\nrefused_out_of_bounds={}",
         seen.unknown_code, seen.out_of_bounds
+    )?;
+    writeln!(
+        out,
+        "refused_flagged={}\nrefused_undecoded={}",
+        seen.flagged, seen.undecoded
     )
 }
 
@@ -959,5 +964,37 @@ mod tests {
             assert!(err.contains(CONSENT_VARIABLE), "{err}");
             assert!(!err.contains(CONSENT_VALUE), "{err}");
         }
+    }
+
+    #[test]
+    fn diagnostics_print_each_refusal_under_its_own_key() {
+        let seen = |(): &()| {
+            Some(Diagnostics {
+                active: garim_capture::ActiveFormat {
+                    size: size(64, 16),
+                    code: *b"MJPG",
+                    min_fps: 30.0,
+                    max_fps: 30.0,
+                },
+                requested_code: *b"MJPG",
+                last_buffer_code: None,
+                last_matrix: None,
+                pool_drops: 1,
+                late_drops: 2,
+                unknown_code: 3,
+                out_of_bounds: 4,
+                flagged: 5,
+                undecoded: 6,
+            })
+        };
+        let mut out = Vec::new();
+        print_diagnostics(&mut out, &(), seen).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(
+            out.ends_with(
+                "refused_unknown_code=3\nrefused_out_of_bounds=4\nrefused_flagged=5\nrefused_undecoded=6\n"
+            ),
+            "{out}"
+        );
     }
 }
