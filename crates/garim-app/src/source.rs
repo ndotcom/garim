@@ -21,8 +21,9 @@
 //!   policy, so no path of this module reaches the raw frame;
 //! - a loop's reader count comes from the process's reader watch where
 //!   this system has one (ADR-0012, amendment of 2026-12-02), and from the
-//!   virtual camera's own signals elsewhere; the session is always the
-//!   virtual camera's.
+//!   virtual camera's own signals elsewhere, and is `Unknown` while the
+//!   virtual camera feeds nothing, so no reader keeps such a loop; the
+//!   session is always the virtual camera's.
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::{Arc, OnceLock};
@@ -124,8 +125,10 @@ impl<C: Capture, M> Source<C, M> {
     /// This source with `watch` as the reader count of every loop it
     /// starts. A loop's count is then, in this order: `Unknown` until the
     /// loop's virtual camera is made; `Known(0)` while that camera's
-    /// session is `DriverAbsent` (no driver, so nobody reads); otherwise
-    /// the watch's count, whatever the virtual camera's own signals say.
+    /// session is `DriverAbsent` (no driver, so nobody reads); `Unknown`
+    /// while that session is `NotFeeding` or `NotStarted` (a loop that
+    /// feeds nothing is not kept by a reader); otherwise the watch's
+    /// count, whatever the virtual camera's own signals say.
     /// A source without a watch reads the virtual camera's count in that
     /// last case. Cannot fail.
     pub fn with_reader_watch(self, watch: &'static ReaderWatch) -> Self {
@@ -267,10 +270,11 @@ where
 
 /// The loop's signals. Before the output thread made the transport (and
 /// when it was never made): `Unknown` readers and the session
-/// `NotStarted`. After: the transport's session; the reader count from the
-/// process's reader watch where one was given, the one source of the count
-/// for the host's decisions (ADR-0012, amendment of 2026-12-02), else the
-/// transport's.
+/// `NotStarted`. After: the transport's session; `Known(0)` readers while
+/// the driver is absent, `Unknown` while the transport feeds nothing, and
+/// otherwise the count from the process's reader watch where one was
+/// given, the one source of the count for the host's decisions (ADR-0012,
+/// amendment of 2026-12-02), else the transport's.
 struct SlotSignals {
     slot: Arc<OnceLock<Signals>>,
     watch: Option<&'static ReaderWatch>,
@@ -286,6 +290,16 @@ impl LoopSignals for SlotSignals {
             // No driver, so nobody reads; this keeps the window's "Garim
             // Camera missing" row rather than reading the watch's `Unknown`.
             return ReaderCount::Known(0);
+        }
+        if matches!(
+            signals.session(),
+            SessionState::NotFeeding | SessionState::NotStarted
+        ) {
+            // A loop that feeds nothing is not kept by a reader, as the
+            // transports report `Unknown` here themselves; whether a
+            // waiting reader should keep it is the keeper's design
+            // (ADR-0012: "Not decided here").
+            return ReaderCount::Unknown;
         }
         self.watch
             .map_or_else(|| signals.readers(), ReaderWatch::readers)

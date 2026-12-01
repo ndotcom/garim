@@ -399,7 +399,10 @@ fn a_loops_reader_count_is_the_watchs_where_one_exists() {
     let (watch, readers) = leaked_watch();
     readers.set(ReaderCount::Known(3));
     let started = started_with_watch(
-        transport(|camera| camera.set_readers(ReaderCount::Known(0))),
+        transport(|camera| {
+            camera.set_readers(ReaderCount::Known(0));
+            camera.set_session(SessionState::Owner);
+        }),
         watch,
     );
     wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
@@ -412,7 +415,10 @@ fn a_loops_reader_count_is_the_watchs_where_one_exists() {
 fn an_unknown_watch_reads_unknown_whatever_the_transport_says() {
     let (watch, _readers) = leaked_watch();
     let started = started_with_watch(
-        transport(|camera| camera.set_readers(ReaderCount::Known(2))),
+        transport(|camera| {
+            camera.set_readers(ReaderCount::Known(2));
+            camera.set_session(SessionState::Owner);
+        }),
         watch,
     );
     wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
@@ -449,7 +455,10 @@ fn keeps_loop_follows_the_watch() {
     let (watch, readers) = leaked_watch();
     // A transport count that would keep the loop, so only the watch decides.
     let started = started_with_watch(
-        transport(|camera| camera.set_readers(ReaderCount::Known(5))),
+        transport(|camera| {
+            camera.set_readers(ReaderCount::Known(5));
+            camera.set_session(SessionState::Owner);
+        }),
         watch,
     );
     wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
@@ -461,6 +470,35 @@ fn keeps_loop_follows_the_watch() {
         readers.set(count);
         assert_eq!(started.signals.keeps_loop(), kept, "{count:?}");
     }
+}
+
+#[test]
+fn a_transport_that_is_not_feeding_reads_unknown_whatever_the_watch_says() {
+    const RESTART: StageError = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::Restart,
+    };
+    let (watch, readers) = leaked_watch();
+    readers.set(ReaderCount::Known(2));
+    let (give_driver, driver) = mpsc::channel();
+    let give_driver = Arc::new(Mutex::new(give_driver));
+    let make = transport(move |camera| {
+        camera.set_session(SessionState::Owner);
+        // Every start fails until cleared: the session stays `NotFeeding`.
+        camera.driver().set_start_fails(Some(RESTART));
+        let _ = give_driver.lock().unwrap().send(camera.driver());
+    });
+    let started = started_with_watch(make, watch);
+    let driver = driver.recv_timeout(GUARD).expect("make was not called");
+    wait(&started, |status| status.output == Some(RESTART), 20).expect("no start failed");
+    assert_eq!(started.signals.session(), SessionState::NotFeeding);
+    assert_eq!(started.signals.readers(), ReaderCount::Unknown);
+    assert!(!started.signals.keeps_loop());
+    driver.set_start_fails(None);
+    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    assert_eq!(started.signals.session(), SessionState::Owner);
+    assert_eq!(started.signals.readers(), ReaderCount::Known(2));
+    assert!(started.signals.keeps_loop());
 }
 
 #[test]
