@@ -34,13 +34,25 @@ fn region_sets() -> Vec<Vec<PixelRect>> {
     ]
 }
 
+/// `draw_with`, with transparent artwork so 마스크 and 이모지 show their
+/// fill alone; the artwork over it is tested in `artwork.rs`.
+fn draw_fill(
+    style: CoverStyle,
+    input: &garim_core::FrameBuffer,
+    policy: PolicyOutput,
+    regions: &[PixelRect],
+) -> garim_core::FrameBuffer {
+    let mut cover = cover_with(input.size(), settings(style), clear_artwork());
+    draw(&mut cover, input, policy, regions)
+}
+
 #[test]
 fn fills_hold_no_camera_pixel() {
     let camera = uniform(size(96, 64), MARKER);
     for style in FILL_STYLES {
         for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
             for rects in region_sets() {
-                let out = draw_with(settings(style), &camera, policy, &rects);
+                let out = draw_fill(style, &camera, policy, &rects);
                 for area in rects {
                     assert_all(&out, area, COLOUR_PIXEL);
                 }
@@ -72,7 +84,7 @@ fn pixels_outside_the_regions_are_the_camera_picture() {
     let rects = [rect(10, 10, 20, 20), rect(50, 30, 30, 34)];
     for style in EVERY_STYLE {
         for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
-            let out = draw_with(settings(style), &camera, policy, &rects);
+            let out = draw_fill(style, &camera, policy, &rects);
             for (x, y) in positions(whole(&camera)) {
                 let point = garim_core::PixelPoint {
                     x: x as i32,
@@ -105,7 +117,7 @@ fn a_region_without_landmarks_or_track_is_still_covered() {
     let stamp = frame(&camera).stamp();
     let plan = garim_core::test_support::fake_plan(stamp, PolicyOutput::Holding, &regions);
     let mut out = uniform(camera.size(), [0; 4]);
-    let mut cover = cover(camera.size(), settings(CoverStyle::Mask));
+    let mut cover = cover_with(camera.size(), settings(CoverStyle::Mask), clear_artwork());
     run_cover(&mut cover, frame(&camera), &plan, out.frame_mut()).unwrap();
     for region in regions {
         assert_all(&out, region.rect(), COLOUR_PIXEL);

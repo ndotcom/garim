@@ -31,6 +31,14 @@ The built-in Explore and Plan agents ignore that variable; pass
   (`CLAUDE.md` plus the matching `.claude/rules/*.md`), what is out of
   scope, what to report, and the precedents already researched for the
   hard calls in the task (`engineering.md`, "Precedent before judgement").
+- Runs independent work in parallel, always (maintainer, 2026-12-01).
+  Whenever work exists that does not depend on what is running (another
+  track's plan, design, implementation or review; the research a later
+  stage will need), it is started at once, alongside the rest, not
+  queued behind unrelated work. Only a real dependency makes work wait:
+  the red team that closes the stage before it, a merge it builds on, a
+  maintainer's decision, or a file another worker owns. Each check on
+  progress asks which such work could start now and starts it.
 - Keeps two workers out of the same file. Parallel workers each own one
   crate or directory; use a separate worktree when their work could touch
   shared files.

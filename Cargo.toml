@@ -41,7 +41,10 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 yuv = { version = "0.8.21", default-features = false, features = ["avx", "sse", "rdm"] }
 # The Windows capture backend's bindings (ADR-0016), limited to what it
 # calls.
-windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_LibraryLoader"] }
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Performance"] }
+# Named directly only for `#[implement]` of the source reader callback, whose
+# expansion refers to `::windows_core` (ADR-0016, third amendment).
+windows-core = { version = "0.62", default-features = false }
 # Provisional renderer; track A4's design confirms it. Never `default_fonts`.
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
 egui = { version = "0.37", default-features = false }
