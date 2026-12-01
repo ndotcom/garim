@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The window's frame: its viewport, its rounded fill, the 52 px top bar
+//! that is also its title bar, and the resize zones (ADR-0020;
+//! `docs/ui-spec.md` 4.3; `design/components.css` `.topbar`, `.iconbtn`).
+//!
+//! - macOS keeps the system's three buttons inside a full-size content
+//!   view; the bar's content starts after them ([`MAC_BUTTONS_INSET`]) and
+//!   Garim draws no close button of its own. The corners are the system's.
+//! - Windows and Linux get an undecorated, transparent window: Garim paints
+//!   one rounded fill, draws its own close button at the bar's right end,
+//!   and gives the window two invisible resize zones, at the top and the
+//!   bottom edge only (the width is fixed).
+//!
+//! egui clips to rectangles only, so "content clipped to the rounded fill"
+//! means: everything is clipped to the window's rectangle, and the one
+//! fill that reaches the top corners, the bar's, rounds those corners
+//! itself ([`corner_radius`]). The rounded fill shows only where nothing
+//! square is painted over it, so on Windows and Linux the content must
+//! stay clear of the bottom corners.
+//!
+//! Invariants:
+//! - Dragging the bar's background moves the window; a click or a double
+//!   click on it sends nothing. The drag area is not a Tab stop and offers
+//!   no click to a screen reader; the close button is a Tab stop, with a
+//!   name and a focus ring, and Enter or Space activates it.
+//! - Every text drawn here, the window's title included, comes from
+//!   `window.ftl` through [`Strings`].
+
+use egui::{
+    Color32, CornerRadius, CursorIcon, FontSelection, PointerButton, Pos2, Rangef, Rect,
+    ResizeDirection, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui, ViewportBuilder,
+    ViewportCommand, WidgetInfo, WidgetText, pos2, vec2,
+};
+
+use crate::i18n::Strings;
+use crate::platform::System;
+use crate::theme::fonts;
+use crate::theme::tokens::{self, Palette, radius, size, space};
+
+/// The identifiers of `window.ftl`, for the tests that hold the files and
+/// the code to the same list.
+#[cfg(test)]
+pub(crate) const WINDOW_IDS: &[&str] = &[APP_NAME_ID, CLOSE_ID];
+
+/// The app's name in the top bar and the window's title.
+const APP_NAME_ID: &str = "window-app-name";
+/// The name of the close button (Windows and Linux).
+const CLOSE_ID: &str = "window-close";
+
+/// The application's identifier: eframe's app name and the window's app id
+/// (the Wayland `app_id`, the X11 class). Reverse DNS under the project's
+/// prefix, which the macOS bundle uses too: the freedesktop Desktop Entry
+/// specification asks for reverse-DNS desktop file names, and a Wayland
+/// `app_id` should match the desktop file's base name. An identifier, not
+/// text, so it is not translated.
+pub(crate) const APP_ID: &str = "me.netwalk.garim";
+
+/// Where the bar's content starts on macOS, in points from the window's
+/// left edge: the 16 pt margin given to `set_traffic_lights_position`
+/// ([`traffic_lights`]), the three system buttons' span as measured on
+/// macOS 26 (60 pt from the close button's left edge to the zoom button's
+/// right edge; earlier systems draw smaller buttons, about 52 pt, which
+/// only leaves more room), and an equal 16 pt margin after them.
+pub(crate) const MAC_BUTTONS_INSET: f32 = space::X4 + 60.0 + space::X4;
+
+/// The height of the invisible resize zones at the top and bottom edge, in
+/// points (Rerun's edge width, ADR-0020).
+const RESIZE_ZONE: f32 = 6.0;
+
+/// The tallest the window may be made. Finite, because egui-winit drops a
+/// maximum size with an infinite component
+/// (`egui-winit-0.37.0/src/lib.rs`), which would make the width free.
+const MAX_HEIGHT: f32 = 4096.0;
+
+/// The viewport for `system`: 420x588 at first, resizable in height only,
+/// no maximise button, titled with the app's name in `strings`' locale
+/// (the task bar, the window list); on macOS the system's buttons in a
+/// full-size content view with a transparent, untitled title bar; on
+/// Windows and Linux no decorations and a transparent window, so Garim's
+/// rounded fill is the window's shape. Never fails.
+pub(crate) fn viewport(system: System, strings: &Strings) -> ViewportBuilder {
+    let first = vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT);
+    let builder = ViewportBuilder::default()
+        .with_title(strings.label(APP_NAME_ID))
+        .with_app_id(APP_ID)
+        .with_inner_size(first)
+        .with_min_inner_size(first)
+        .with_max_inner_size(vec2(size::WINDOW_WIDTH, MAX_HEIGHT))
+        .with_resizable(true)
+        .with_maximize_button(false);
+    match system {
+        System::Macos => builder
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
+        System::Windows | System::Linux => builder.with_decorations(false).with_transparent(true),
+    }
+}
+
+/// Where the macOS buttons go, as `eframe::Frame::set_traffic_lights_position`
+/// takes it: centred in the bar's height, the close button 16 pt from the
+/// left edge.
+pub(crate) fn traffic_lights() -> (Rangef, f32) {
+    (Rangef::new(0.0, size::TOPBAR), space::X4)
+}
+
+/// The radius of the window's corners that Garim draws: none on macOS,
+/// whose corners are the system's.
+pub(crate) fn corner_radius(system: System) -> f32 {
+    match system {
+        System::Macos => 0.0,
+        System::Windows | System::Linux => radius::R3,
+    }
+}
+
+/// What the top bar reports for one pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct BarOutput {
+    /// The close button was activated (click, Enter or Space). Always
+    /// `false` on macOS, which has no such button of Garim's.
+    pub(crate) close_clicked: bool,
+}
+
+/// Paints the window's fill (`bg-layer-basement`) over `ui`'s whole rect,
+/// rounded on Windows and Linux, plain on macOS, and clips `ui` to that
+/// rect. Returns the rect the content goes in.
+pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
+    let rect = ui.max_rect();
+    ui.set_clip_rect(rect);
+    let palette = tokens::palette(ui.ctx().theme());
+    let corners = CornerRadius::same(corner_radius(system) as u8);
+    ui.painter()
+        .rect_filled(rect, corners, palette.bg_layer_basement.color32());
+    rect
+}
+
+/// Draws the 52 px top bar at the top of `ui` for `system` and moves the
+/// window when its background is dragged with the primary button. Never
+/// fails.
+pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings) -> BarOutput {
+    let palette = tokens::palette(ui.ctx().theme());
+    // Allocated, and so registered, before the button: the button is
+    // registered later and wins the pointer where they overlap. Drag only:
+    // no focusable bit, so no Tab stop, and no click, so no click action
+    // for a screen reader.
+    let (bar, drag) = ui.allocate_exact_size(vec2(ui.available_width(), size::TOPBAR), Sense::DRAG);
+    move_when_dragged(ui, &drag);
+    paint_bar(ui, bar, system, palette);
+    let (start, end) = match system {
+        System::Macos => (MAC_BUTTONS_INSET, space::X4),
+        // `.topbar`'s padding: 16 before the name, 8 after the button,
+        // 8 between them.
+        System::Windows | System::Linux => (space::X4, space::X2 + size::BUTTON_SMALL + space::X2),
+    };
+    app_name(ui, bar, (start, end), strings, palette);
+    let close_clicked = match system {
+        System::Macos => false,
+        System::Windows | System::Linux => close_button(ui, bar, strings, palette),
+    };
+    BarOutput { close_clicked }
+}
+
+/// Sends `StartDrag` once per primary drag of the bar, when egui has
+/// decided the press is a drag (the pointer moved past the click distance,
+/// or was held past the click time). A drag-only widget is "dragged" from
+/// the press on, so waiting for that decision keeps a click and a double
+/// click from sending anything, the timing egui's `custom_window_frame`
+/// example (0.37.0) gets from `Sense::click_and_drag` with
+/// `drag_started_by`, without the click sense that would give the area a
+/// click action. The flag lives in egui's temporary memory under the
+/// area's id, and clears when the drag ends.
+fn move_when_dragged(ui: &Ui, drag: &egui::Response) {
+    let decided = drag.dragged_by(PointerButton::Primary)
+        && ui.input(|input| input.pointer.is_decidedly_dragging());
+    let sent = ui.data(|data| data.get_temp::<bool>(drag.id).unwrap_or(false));
+    if decided && !sent {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    ui.data_mut(|data| data.insert_temp(drag.id, decided));
+}
+
+/// The bar's fill, its top corners rounded as the window's, and the 1 px
+/// line under it.
+fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
+    let r = corner_radius(system) as u8;
+    let corners = CornerRadius {
+        nw: r,
+        ne: r,
+        sw: 0,
+        se: 0,
+    };
+    let painter = ui.painter();
+    painter.rect_filled(bar, corners, palette.bg_layer_default.color32());
+    let line = Stroke::new(1.0, palette.stroke_neutral_muted.color32());
+    painter.hline(bar.x_range(), bar.bottom() - 0.5, line);
+}
+
+/// The app's name in `t6-bold`, `inset.0` from the bar's left edge, cut to
+/// end `inset.1` before its right edge, with a label node.
+fn app_name(ui: &Ui, bar: Rect, inset: (f32, f32), strings: &Strings, palette: &Palette) {
+    let text = strings.label(APP_NAME_ID);
+    let rich = fonts::rich(text.as_str(), &tokens::T6_BOLD).color(palette.fg_neutral.color32());
+    let width = (bar.width() - inset.0 - inset.1).max(0.0);
+    let galley = WidgetText::from(rich).into_galley(
+        ui,
+        Some(TextWrapMode::Truncate),
+        width,
+        FontSelection::Default,
+    );
+    let pos = pos2(bar.left() + inset.0, bar.center().y - galley.size().y / 2.0);
+    let rect = Rect::from_min_size(pos, galley.size());
+    ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
+    let response = ui.interact(rect, ui.scope_id().with("garim-app-name"), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+}
+
+/// `.iconbtn` at the bar's right end, 8 px in: a focusable button named by
+/// `window-close`, with a focus ring when focused, its cross painted as two
+/// segments as egui paints its own window close button
+/// (`egui/src/containers/window.rs`). The drawing repeats the strip's close
+/// button in `main_view.rs`, which is private to that module.
+fn close_button(ui: &Ui, bar: Rect, strings: &Strings, palette: &Palette) -> bool {
+    let side = size::BUTTON_SMALL;
+    let centre = pos2(bar.right() - space::X2 - side / 2.0, bar.center().y);
+    let rect = Rect::from_center_size(centre, vec2(side, side));
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("garim-window-close"),
+        Sense::click(),
+    );
+    let label = strings.label(CLOSE_ID);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+    let painter = ui.painter();
+    if response.has_focus() {
+        let corners = CornerRadius::same(radius::R2 as u8);
+        let ring = Stroke::new(2.0, palette.stroke_focus_ring.color32());
+        painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
+    }
+    let arm = 6.0;
+    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
+    for (from, to) in [
+        (vec2(-arm, -arm), vec2(arm, arm)),
+        (vec2(arm, -arm), vec2(-arm, arm)),
+    ] {
+        painter.line_segment([centre + from, centre + to], stroke);
+    }
+    response.clicked()
+}
+
+/// The invisible resize zones along the top and bottom edge of `ui`'s
+/// rect, on Windows and Linux only (macOS keeps the system's frame, which
+/// resizes by itself). A primary press in one starts the system's resize
+/// toward that edge. Call it after [`top_bar`], so the top zone wins over
+/// the bar's drag area where they overlap.
+pub(crate) fn resize_zones(ui: &mut Ui, system: System) {
+    if system == System::Macos {
+        return;
+    }
+    let window = ui.max_rect();
+    let zones = [
+        (ResizeDirection::North, window.top()),
+        (ResizeDirection::South, window.bottom() - RESIZE_ZONE),
+    ];
+    for (direction, top) in zones {
+        let rect = Rect::from_min_size(
+            Pos2::new(window.left(), top),
+            vec2(window.width(), RESIZE_ZONE),
+        );
+        let key = ("garim-resize", direction == ResizeDirection::North);
+        let response = ui
+            .interact(rect, ui.scope_id().with(key), Sense::DRAG)
+            .on_hover_cursor(CursorIcon::ResizeVertical);
+        let pressed = ui.input(|input| input.pointer.primary_pressed());
+        if pressed && response.hovered() {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Locale;
+    use crate::window::test_support::{Tree, bounds, click, frame as pass, key, themed};
+    use egui::Key;
+
+    const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
+
+    /// The app name's node: a label carries its text as its value.
+    fn app_name_node<'t>(tree: &'t Tree, strings: &Strings) -> Option<&'t egui::accesskit::Node> {
+        let text = strings.label(APP_NAME_ID);
+        tree.nodes
+            .iter()
+            .find(|node| node.value().or(node.label()) == Some(text.as_str()))
+    }
+
+    /// Whether `command` resizes or moves the window.
+    fn moves(command: &ViewportCommand) -> bool {
+        matches!(
+            command,
+            ViewportCommand::BeginResize(_) | ViewportCommand::StartDrag
+        )
+    }
+
+    fn english(system: System) -> Strings {
+        Strings::for_system(Locale::En, system)
+    }
+
+    fn viewport_of(system: System) -> ViewportBuilder {
+        viewport(system, &english(system))
+    }
+
+    /// One pass of the bar alone; the tree and what the bar reported.
+    fn bar(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        system: System,
+        strings: &Strings,
+    ) -> (Tree, BarOutput) {
+        let mut output = BarOutput::default();
+        let tree = pass(ctx, events, |ui| output = top_bar(ui, system, strings));
+        (tree, output)
+    }
+
+    /// The viewport commands one pass of `ui` sends.
+    fn commands(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        ui: impl FnMut(&mut Ui),
+    ) -> Vec<ViewportCommand> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut output = ctx.run_ui(input, ui);
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default()
+    }
+
+    fn press(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn the_mac_bar_has_no_close_button_and_starts_after_the_lights() {
+        let strings = english(System::Macos);
+        let (tree, _) = bar(&themed(), Vec::new(), System::Macos, &strings);
+        assert!(tree.named(&strings.label(CLOSE_ID)).is_none());
+        let name = app_name_node(&tree, &strings).expect("no app name");
+        // 16 pt margin, 60 pt of buttons (macOS 26), 16 pt margin.
+        assert_eq!(MAC_BUTTONS_INSET, 92.0);
+        assert_eq!(bounds(name).left(), MAC_BUTTONS_INSET);
+    }
+
+    #[test]
+    fn the_windows_and_linux_bars_end_with_a_named_close_button() {
+        for system in [System::Windows, System::Linux] {
+            let strings = english(system);
+            let (tree, _) = bar(&themed(), Vec::new(), system, &strings);
+            let close = tree
+                .named(&strings.label(CLOSE_ID))
+                .expect("no close button");
+            assert_eq!(close.role(), Role::Button, "{system:?}");
+            let rect = bounds(close);
+            assert_eq!(rect.right(), size::WINDOW_WIDTH - space::X2, "{system:?}");
+            assert_eq!(rect.width(), size::BUTTON_SMALL, "{system:?}");
+            let name = bounds(app_name_node(&tree, &strings).expect("no name"));
+            assert_eq!(name.left(), space::X4, "{system:?}");
+            assert!(name.right() <= rect.left(), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_close_button_is_a_tab_stop_and_enter_activates_it() {
+        for system in [System::Windows, System::Linux] {
+            let strings = english(system);
+            let ctx = themed();
+            bar(&ctx, Vec::new(), system, &strings);
+            let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
+            let focused = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(focused, Some(strings.label(CLOSE_ID).as_str()));
+            let (_, output) = bar(&ctx, key(Key::Enter), system, &strings);
+            assert!(output.close_clicked, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_the_close_button_reports_it() {
+        let strings = english(System::Windows);
+        let ctx = themed();
+        let (tree, output) = bar(&ctx, Vec::new(), System::Windows, &strings);
+        assert!(!output.close_clicked);
+        let close = tree.named(&strings.label(CLOSE_ID)).expect("no close");
+        let mut clicked = false;
+        click(&ctx, bounds(close).center(), |ui| {
+            clicked |= top_bar(ui, System::Windows, &strings).close_clicked;
+        });
+        assert!(clicked);
+    }
+
+    #[test]
+    fn the_drag_area_is_not_a_tab_stop() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            bar(&ctx, Vec::new(), system, &strings);
+            let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
+            match system {
+                // Nothing takes the focus: egui holds none, and AccessKit,
+                // which always names a focus, names the window's root.
+                System::Macos => {
+                    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+                    let role = tree.focus.as_ref().map(|node| node.role());
+                    assert_eq!(role, Some(Role::Window), "{:?}", tree.focus);
+                }
+                System::Windows | System::Linux => {
+                    let focused = tree.focus.as_ref().and_then(|node| node.label());
+                    assert_eq!(
+                        focused,
+                        Some(strings.label(CLOSE_ID).as_str()),
+                        "{system:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dragging_the_bar_moves_the_window_on_every_system() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let at = pos2(size::WINDOW_WIDTH / 2.0, size::TOPBAR / 2.0);
+            let mut sent = Vec::new();
+            let steps = [
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(at, true)],
+                vec![egui::Event::PointerMoved(at + vec2(20.0, 0.0))],
+                vec![egui::Event::PointerMoved(at + vec2(40.0, 0.0))],
+            ];
+            for events in steps {
+                sent.extend(commands(&ctx, events, |ui| {
+                    top_bar(ui, system, &strings);
+                }));
+            }
+            assert!(sent.contains(&ViewportCommand::StartDrag), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_viewport_is_height_only() {
+        for system in SYSTEMS {
+            let viewport = viewport_of(system);
+            let min = viewport.min_inner_size.expect("a minimum");
+            let max = viewport.max_inner_size.expect("a maximum");
+            assert_eq!(min.x, size::WINDOW_WIDTH, "{system:?}");
+            assert_eq!(max.x, min.x, "{system:?}");
+            assert!(max.y.is_finite() && max.y > min.y, "{system:?}");
+            assert_eq!(
+                viewport.inner_size,
+                Some(vec2(size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT))
+            );
+            assert_eq!(viewport.resizable, Some(true), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_mac_keeps_system_decorations() {
+        let mac = viewport_of(System::Macos);
+        assert_ne!(mac.decorations, Some(false));
+        assert_ne!(mac.transparent, Some(true));
+        assert_eq!(mac.fullsize_content_view, Some(true));
+        assert_eq!(mac.titlebar_shown, Some(false));
+        assert_eq!(mac.title_shown, Some(false));
+        for system in [System::Windows, System::Linux] {
+            let viewport = viewport_of(system);
+            assert_eq!(viewport.decorations, Some(false), "{system:?}");
+            assert_eq!(viewport.transparent, Some(true), "{system:?}");
+            assert_ne!(viewport.fullsize_content_view, Some(true), "{system:?}");
+        }
+    }
+
+    #[test]
+    fn no_maximize_button_on_any_system() {
+        for system in SYSTEMS {
+            assert_eq!(
+                viewport_of(system).maximize_button,
+                Some(false),
+                "{system:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bar_is_52_points_high_on_every_system() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let mut rect = Rect::NOTHING;
+            pass(&themed(), Vec::new(), |ui| {
+                rect = ui.scope(|ui| top_bar(ui, system, &strings)).response.rect;
+            });
+            assert_eq!(rect.height(), size::TOPBAR, "{system:?}");
+            assert_eq!(rect.width(), size::WINDOW_WIDTH, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_resize_zones_exist_only_without_system_decorations() {
+        for system in SYSTEMS {
+            let ctx = themed();
+            let mut sent = Vec::new();
+            for (edge, direction) in [
+                (1.0, ResizeDirection::North),
+                (tokens::WINDOW_HEIGHT - 1.0, ResizeDirection::South),
+            ] {
+                let at = pos2(size::WINDOW_WIDTH / 2.0, edge);
+                for events in [vec![egui::Event::PointerMoved(at)], vec![press(at, true)]] {
+                    sent.extend(commands(&ctx, events, |ui| resize_zones(ui, system)));
+                }
+                sent.extend(commands(&ctx, vec![press(at, false)], |ui| {
+                    resize_zones(ui, system);
+                }));
+                let resized = sent.contains(&ViewportCommand::BeginResize(direction));
+                assert_eq!(resized, system != System::Macos, "{system:?} {direction:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_in_the_middle_starts_no_resize() {
+        let ctx = themed();
+        let at = pos2(size::WINDOW_WIDTH / 2.0, tokens::WINDOW_HEIGHT / 2.0);
+        let mut sent = Vec::new();
+        for events in [vec![egui::Event::PointerMoved(at)], vec![press(at, true)]] {
+            sent.extend(commands(&ctx, events, |ui| {
+                resize_zones(ui, System::Windows);
+            }));
+        }
+        assert!(!sent.iter().any(moves), "{sent:?}");
+    }
+
+    /// Exactly one `[...]` unit of the pseudo-locale.
+    fn one_unit(text: &str) -> bool {
+        text.starts_with('[') && text.ends_with(']') && text.matches('[').count() == 1
+    }
+
+    #[test]
+    fn every_bar_text_is_one_pseudo_unit_inside_the_window() {
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let (tree, _) = bar(&themed(), Vec::new(), system, &strings);
+            let mut texts = 0;
+            for node in &tree.nodes {
+                for text in [node.label(), node.value()].into_iter().flatten() {
+                    assert!(one_unit(text), "{system:?} {text:?}");
+                    let area = bounds(node);
+                    let inside = area.left() >= 0.0 && area.right() <= size::WINDOW_WIDTH;
+                    assert!(inside, "{system:?} {text:?} {area:?}");
+                    texts += 1;
+                }
+            }
+            let expected = if system == System::Macos { 1 } else { 2 };
+            assert_eq!(texts, expected, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_title_is_the_app_name_in_the_locale() {
+        for (locale, title) in [(Locale::En, "Garim"), (Locale::Ko, "가림")] {
+            for system in SYSTEMS {
+                let strings = Strings::for_system(locale, system);
+                let viewport = viewport(system, &strings);
+                assert_eq!(viewport.title.as_deref(), Some(title), "{system:?}");
+                assert_eq!(viewport.app_id.as_deref(), Some(APP_ID), "{system:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_exposes_no_clickable_node_but_the_close_button() {
+        use egui::accesskit::Action;
+        for system in SYSTEMS {
+            let strings = english(system);
+            let (tree, _) = bar(&themed(), Vec::new(), system, &strings);
+            let clickable: Vec<_> = tree
+                .nodes
+                .iter()
+                .filter(|node| node.supports_action(Action::Click))
+                .map(|node| node.label().map(str::to_owned))
+                .collect();
+            let expected = match system {
+                System::Macos => Vec::new(),
+                System::Windows | System::Linux => vec![Some(strings.label(CLOSE_ID))],
+            };
+            assert_eq!(clickable, expected, "{system:?}");
+        }
+    }
+
+    /// The viewport commands of passes of the bar and the resize zones, as
+    /// the window draws them, one pass per entry of `steps`.
+    fn bar_and_zones(system: System, steps: Vec<Vec<egui::Event>>) -> (Vec<ViewportCommand>, bool) {
+        let strings = english(system);
+        let ctx = themed();
+        let mut sent = Vec::new();
+        let mut closed = false;
+        for events in steps {
+            sent.extend(commands(&ctx, events, |ui| {
+                closed |= top_bar(ui, system, &strings).close_clicked;
+                resize_zones(ui, system);
+            }));
+        }
+        (sent, closed)
+    }
+
+    #[test]
+    fn a_double_click_on_the_bar_sends_no_viewport_command() {
+        let at = pos2(size::WINDOW_WIDTH / 2.0, size::TOPBAR / 2.0);
+        for system in SYSTEMS {
+            let steps = vec![
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(at, true)],
+                vec![press(at, false)],
+                vec![press(at, true)],
+                vec![press(at, false)],
+            ];
+            let (sent, _) = bar_and_zones(system, steps);
+            let sent: Vec<_> = sent.into_iter().filter(moves).collect();
+            assert!(sent.is_empty(), "{system:?}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn a_press_on_the_top_edge_resizes_and_does_not_drag() {
+        let edge = pos2(210.0, 2.0);
+        let steps = vec![
+            vec![egui::Event::PointerMoved(edge)],
+            vec![press(edge, true)],
+            vec![egui::Event::PointerMoved(edge + vec2(0.0, 20.0))],
+            vec![egui::Event::PointerMoved(edge + vec2(0.0, 40.0))],
+            vec![press(edge + vec2(0.0, 40.0), false)],
+        ];
+        let (sent, _) = bar_and_zones(System::Windows, steps);
+        assert!(sent.contains(&ViewportCommand::BeginResize(ResizeDirection::North)));
+        assert!(!sent.contains(&ViewportCommand::StartDrag), "{sent:?}");
+        // The close button's top row, just below the zone.
+        let close = size::WINDOW_WIDTH - space::X2 - size::BUTTON_SMALL / 2.0;
+        let top_row = pos2(close, (size::TOPBAR - size::BUTTON_SMALL) / 2.0 + 0.5);
+        let steps = vec![
+            vec![egui::Event::PointerMoved(top_row)],
+            vec![press(top_row, true)],
+            vec![press(top_row, false)],
+        ];
+        let (sent, closed) = bar_and_zones(System::Windows, steps);
+        assert!(closed);
+        assert!(!sent.iter().any(moves), "{sent:?}");
+    }
+}

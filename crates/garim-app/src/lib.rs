@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The parts of Garim's tray app that run without a window: the frame loop,
-//! generic over the camera, detector, cover and virtual camera so tests
-//! drive it with fakes, the keeper thread that starts and stops it for the
-//! window, the view model's pure logic, the window's theme and fonts, the
-//! window's preview block and the per-pass logic that feeds it, and the
-//! start-up calls that switch off core dumps.
+//! Garim's tray app as a library: the frame loop, generic over the camera,
+//! detector, cover and virtual camera so tests drive it with fakes, the
+//! keeper thread that starts and stops it for the window, the view model's
+//! pure logic, the window's theme and fonts, the window itself (its frame,
+//! its preview block and the per-pass logic that feeds it, and
+//! `window::run`, which opens it), and the start-up calls that switch off
+//! core dumps. Everything but `window::run` runs without a window.
 
 #![deny(unsafe_code)]
 

@@ -153,6 +153,36 @@ pub fn picture(n: u32, source: FrameSize) -> FakePicture {
     })
 }
 
+/// The colour of the moving square of [`moving_picture`].
+pub const MOVING: [u8; 4] = [0x30, 0xC0, 0xF0, 0xFF];
+
+/// Where the moving square of frame `n` stands: 16 px, centred in height,
+/// crossing the picture from left to right and back, one pixel a frame.
+pub fn moving_face(n: u32) -> PixelRect {
+    let side = 16;
+    let span = WIDTH - side;
+    let step = n % (2 * span);
+    let x = if step < span { step } else { 2 * span - step };
+    rect(x as i32, ((HEIGHT - side) / 2) as i32, side)
+}
+
+/// Frame `n` at the default size: the checkerboard of [`picture`], its
+/// frame number in the top-left pixel, with a square in [`MOVING`] at
+/// [`moving_face`]`(n)`, which never covers that pixel.
+pub fn moving_picture(n: u32) -> FakePicture {
+    let face = moving_face(n);
+    FakePicture::from_fn(Layout::Bgra, size(), move |_, row, column| {
+        let (x, y, channel) = (column as i32 / 4, row as i32, column % 4);
+        let inside = (face.x..face.x + face.width as i32).contains(&x)
+            && (face.y..face.y + face.height as i32).contains(&y);
+        if inside {
+            MOVING[channel]
+        } else {
+            camera_pixel(n, x as u32, y as u32)[channel]
+        }
+    })
+}
+
 /// The frame number of a BGRA plane whose first pixel carries one.
 pub fn frame_number(bytes: &[u8]) -> Option<u32> {
     match bytes.get(..4)? {
@@ -648,6 +678,20 @@ impl Feed {
             .as_mut()
             .expect("the capture was closed")
             .deliver(&picture.picture(), at(millis));
+    }
+
+    /// Delivers [`moving_picture`]`(n)`, captured at `millis`; `false`
+    /// once the capture was closed (the loop stopped), so a feeder can
+    /// wait for the next loop instead of failing.
+    pub fn deliver_moving(&mut self, n: u32, millis: u64) -> bool {
+        self.clock.fetch_max(millis, Ordering::SeqCst);
+        let picture = moving_picture(n);
+        let mut capture = self.capture.lock();
+        let Some(camera) = capture.as_mut() else {
+            return false;
+        };
+        camera.deliver(&picture.picture(), at(millis));
+        true
     }
 
     /// Makes the capture report `error`, as a camera that fails or goes
