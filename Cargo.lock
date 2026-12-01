@@ -1547,6 +1547,7 @@ dependencies = [
 name = "garim-app"
 version = "0.0.0"
 dependencies = [
+ "criterion",
  "dirs",
  "eframe",
  "egui",

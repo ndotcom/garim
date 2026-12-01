@@ -20,6 +20,7 @@ use garim_render::RenderSettings;
 use garim_vcam::{SendOutcome, VirtualCamera};
 
 use super::handoff::Pair;
+use super::preview::PreviewTap;
 use super::status::InferenceState;
 use super::{Context, catch};
 
@@ -152,12 +153,16 @@ struct Output<V, C, F> {
     /// Set by a send error: the next frame is neutral (`VirtualCamera`'s
     /// contract).
     force_neutral: bool,
+    /// Copies each composed frame for the window, sent or not, before it
+    /// is published.
+    preview: Option<PreviewTap>,
 }
 
 pub(super) fn run<V, C, F>(
     context: &Context,
     make_camera: impl FnOnce() -> Result<V, StageError>,
     make_cover: F,
+    preview: Option<PreviewTap>,
 ) where
     V: VirtualCamera,
     C: Cover,
@@ -179,6 +184,7 @@ pub(super) fn run<V, C, F>(
             backoff: None,
         },
         force_neutral: false,
+        preview,
     };
     output.send_neutral(context);
     while !shared.stopping() {
@@ -263,9 +269,13 @@ where
                 captured: pair.captured,
             };
             let mut seen = None;
+            let preview = &mut self.preview;
             let result = self.camera.send_with(|loan| {
                 let id = loan.id();
                 let frame = output_for(&pair.frame, &pair.plan, &context.policy, &mut fresh, loan);
+                if let Some(tap) = preview {
+                    tap.offer(&frame);
+                }
                 let proof = frame.publish(id).ok()?;
                 seen = Some((proof.policy(), proof.fallback()));
                 Some(proof)
@@ -294,18 +304,24 @@ where
 
     fn send_neutral(&mut self, context: &Context) {
         let mut seen = None;
+        let preview = &mut self.preview;
         let result = self.camera.send_with(|loan| {
             let id = loan.id();
-            let proof = OutputFrame::neutral(loan).publish(id).ok()?;
+            let frame = OutputFrame::neutral(loan);
+            if let Some(tap) = preview {
+                tap.offer(&frame);
+            }
+            let proof = frame.publish(id).ok()?;
             seen = Some((proof.policy(), proof.fallback()));
             Some(proof)
         });
         self.record(context, result, seen, false);
     }
 
-    /// Counts the outcome. An output error is cleared only by a sent frame
-    /// that was composed from a pair, not by the neutral frame sent because
-    /// of it, so the report outlives its own fallback.
+    /// Counts the outcome, and what was composed whatever the outcome. An
+    /// output error is cleared only by a sent frame that was composed from a
+    /// pair, not by the neutral frame sent because of it, so the report
+    /// outlives its own fallback.
     fn record(
         &mut self,
         context: &Context,
@@ -314,22 +330,28 @@ where
         composed: bool,
     ) {
         self.force_neutral = result.is_err();
-        context.shared.update_status(|status| match result {
-            Ok(SendOutcome::Sent) => {
-                if let Some((policy, fallback)) = seen {
-                    status.published = Some(policy);
-                    status.fallback = fallback;
-                    status.neutral_sent += u64::from(policy == PolicyOutput::Neutral);
-                }
-                status.sent += 1;
-                if composed {
-                    status.output = None;
-                }
+        context.shared.update_status(|status| {
+            status.composed_frames += 1;
+            if let Some((policy, _)) = seen {
+                status.composed = Some(policy);
             }
-            Ok(SendOutcome::Dropped | SendOutcome::NotFeeding | SendOutcome::NothingToSend) => {
-                status.not_sent += 1;
+            match result {
+                Ok(SendOutcome::Sent) => {
+                    if let Some((policy, fallback)) = seen {
+                        status.published = Some(policy);
+                        status.fallback = fallback;
+                        status.neutral_sent += u64::from(policy == PolicyOutput::Neutral);
+                    }
+                    status.sent += 1;
+                    if composed {
+                        status.output = None;
+                    }
+                }
+                Ok(SendOutcome::Dropped | SendOutcome::NotFeeding | SendOutcome::NothingToSend) => {
+                    status.not_sent += 1;
+                }
+                Err(error) => status.output = Some(error),
             }
-            Err(error) => status.output = Some(error),
         });
     }
 }

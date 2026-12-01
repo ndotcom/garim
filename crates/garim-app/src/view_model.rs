@@ -4,13 +4,17 @@
 //!
 //! Invariants:
 //! - Pure: no clock, no lock, no thread, no UI or Fluent call. The caller
-//!   passes the status in and draws the result.
+//!   passes the status and the time in and draws the result.
 //! - User-visible text is never here, only Fluent message identifiers, all
 //!   listed in [`STATE_IDS`] (ui-spec section 8).
 //! - While "show as is" sends a bare face to a reader, the window says so
 //!   and no other row can hide it (`privacy-invariants.md`, ADR-0004).
 
+use std::time::{Duration, Instant};
+
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
+
+use crate::pipeline::Status;
 
 /// Every Fluent identifier this module returns, and only those, so the files
 /// that hold the strings can be checked against it. The identifiers ending in
@@ -359,6 +363,74 @@ fn action_for(row: Row) -> Option<Action> {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
         Row::NormalCameraInUse => Some(Action::HowToSwitch),
         _ => None,
+    }
+}
+
+/// How long [`Status::composed_frames`] may stand still under a picture
+/// state before the window treats the loop as stopped. Unity Capture
+/// considers sending stopped after the same second (`Timeout = 1000` in
+/// `UnityCaptureSample/Assets/UnityCapture/UnityCapture.cs`); OBS's
+/// Windows virtual camera gives up after ten frame intervals
+/// (`shared-memory-queue.c`, `video_queue_read`), which would flicker on a
+/// window that polls at its repaint interval rather than per frame.
+pub const STALE_AFTER: Duration = Duration::from_secs(1);
+
+/// What the window knows of the loop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Liveness {
+    /// No loop exists.
+    NotStarted,
+    /// The loop ended, or its output thread has composed nothing for longer
+    /// than [`STALE_AFTER`] under a picture state: the window shows neither
+    /// the preview nor that state.
+    Stopped,
+    /// The loop runs; its status may be shown.
+    Live,
+}
+
+/// When the window last saw [`Status::composed_frames`] change. Fed on every
+/// poll; holds the time it is given and reads no clock. Meant as one clock
+/// per [`crate::pipeline::Pipeline`]; a count lower than the last one seen
+/// (a new loop counting from zero) restarts it as any change does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusClock {
+    last: Option<(u64, Instant)>,
+}
+
+impl StatusClock {
+    /// Records `composed_frames` as seen at `now` and returns how long it
+    /// has stood still: zero on the first call and whenever it changed.
+    /// A `now` earlier than the last change counts as zero.
+    pub fn seen(&mut self, composed_frames: u64, now: Instant) -> Duration {
+        match self.last {
+            Some((count, since)) if count == composed_frames => {
+                now.saturating_duration_since(since)
+            }
+            _ => {
+                self.last = Some((composed_frames, now));
+                Duration::ZERO
+            }
+        }
+    }
+}
+
+/// Whether the loop whose status is `status` is live, given that its
+/// composed-frame count has stood still for `still_for` (from
+/// [`StatusClock::seen`]). `None` is no loop. A loop whose last composed
+/// frame was neutral, or that composed none yet, is live however long it
+/// stands still: the neutral frame claims no picture, and it is what goes
+/// out or what the driver's own placeholder looks like.
+pub fn liveness(status: Option<&Status>, still_for: Duration) -> Liveness {
+    let Some(status) = status else {
+        return Liveness::NotStarted;
+    };
+    if !status.running {
+        return Liveness::Stopped;
+    }
+    match status.composed {
+        None | Some(PolicyOutput::Neutral) => Liveness::Live,
+        Some(_) if still_for > STALE_AFTER => Liveness::Stopped,
+        Some(_) => Liveness::Live,
     }
 }
 
@@ -813,6 +885,106 @@ mod tests {
         } else {
             assert_eq!(shown.bare_output_warning(), None, "{input:?}");
         }
+    }
+
+    /// A running loop whose last composed frame was under `composed`.
+    fn running(composed: Option<PolicyOutput>) -> Status {
+        Status {
+            published: None,
+            fallback: None,
+            capture: None,
+            inference: crate::pipeline::InferenceState::Running,
+            output: None,
+            running: true,
+            sent: 0,
+            neutral_sent: 0,
+            not_sent: 0,
+            dropped_pairs: 0,
+            late: 0,
+            composed,
+            composed_frames: 0,
+        }
+    }
+
+    const PICTURE_STATES: [PolicyOutput; 7] = [
+        PolicyOutput::Covered,
+        PolicyOutput::Holding,
+        BLUR,
+        SOLID,
+        IMAGE,
+        AS_IS,
+        PolicyOutput::NoPerson,
+    ];
+
+    const LONG: Duration = Duration::from_secs(60);
+    const OVER: Duration = Duration::from_millis(1001);
+
+    #[test]
+    fn no_loop_is_not_started() {
+        assert_eq!(liveness(None, Duration::ZERO), Liveness::NotStarted);
+        assert_eq!(liveness(None, LONG), Liveness::NotStarted);
+    }
+
+    #[test]
+    fn a_loop_that_ended_is_stopped() {
+        for composed in [
+            None,
+            Some(PolicyOutput::Neutral),
+            Some(PolicyOutput::Covered),
+        ] {
+            let mut status = running(composed);
+            status.running = false;
+            assert_eq!(liveness(Some(&status), Duration::ZERO), Liveness::Stopped);
+        }
+    }
+
+    #[test]
+    fn before_the_first_frame_is_live() {
+        assert_eq!(liveness(Some(&running(None)), LONG), Liveness::Live);
+    }
+
+    #[test]
+    fn a_picture_state_older_than_a_second_is_stopped() {
+        for policy in PICTURE_STATES {
+            let status = running(Some(policy));
+            assert_eq!(
+                liveness(Some(&status), STALE_AFTER),
+                Liveness::Live,
+                "{policy:?}"
+            );
+            assert_eq!(
+                liveness(Some(&status), OVER),
+                Liveness::Stopped,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_neutral_status_is_never_stale() {
+        let status = running(Some(PolicyOutput::Neutral));
+        assert_eq!(liveness(Some(&status), LONG), Liveness::Live);
+    }
+
+    #[test]
+    fn the_status_clock_restarts_when_a_frame_is_composed() {
+        let start = Instant::now();
+        let mut clock = StatusClock::default();
+        assert_eq!(clock.seen(5, start), Duration::ZERO);
+        assert_eq!(clock.seen(5, start + OVER), OVER);
+        assert_eq!(clock.seen(6, start + OVER), Duration::ZERO);
+        assert_eq!(clock.seen(6, start + OVER + OVER), OVER);
+    }
+
+    #[test]
+    fn the_status_clock_restarts_for_a_new_loop() {
+        let start = Instant::now();
+        let mut clock = StatusClock::default();
+        clock.seen(40, start);
+        assert_eq!(clock.seen(40, start + OVER), OVER);
+        // A new loop counts from zero again.
+        assert_eq!(clock.seen(1, start + OVER + OVER), Duration::ZERO);
+        assert_eq!(clock.seen(1, start + OVER + OVER + OVER), OVER);
     }
 
     #[test]

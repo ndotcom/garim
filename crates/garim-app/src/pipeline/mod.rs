@@ -30,6 +30,7 @@
 mod handoff;
 mod inference;
 mod output;
+mod preview;
 mod status;
 mod yunet;
 
@@ -49,6 +50,8 @@ use garim_vcam::VirtualCamera;
 use garim_vision::Detection;
 
 use handoff::Slot;
+use preview::PreviewTap;
+pub use preview::{Preview, PreviewImage, PreviewReader};
 pub use status::{InferenceState, Status};
 pub use yunet::{DetectorSource, yunet_factory};
 
@@ -106,6 +109,7 @@ pub struct Pipeline {
     output: Option<JoinHandle<()>>,
     inference: Option<JoinHandle<()>>,
     capture_timeout: Duration,
+    preview: Option<PreviewReader>,
 }
 
 /// The error `start` returns for limits it refuses or a thread it cannot
@@ -123,11 +127,15 @@ impl Pipeline {
     /// `make_detector` and the output thread `make_cover`, each at its
     /// start, after a panic and after a `Restart` error (`make_cover` also
     /// when the render settings change). `clock` reads the capture clock.
+    /// With [`Preview::On`] the output thread copies the frames it composes
+    /// for the reader [`Pipeline::take_preview`] hands out, while that
+    /// reader wants them.
     ///
     /// Fails with stage `Output`, `Fatal`, unless `limits.capture_timeout <
     /// limits.output_limit` (so a silent camera reaches the output as
     /// capture errors before the watchdog fires, and a watchdog firing
-    /// means inference is stuck), and when a thread cannot be spawned.
+    /// means inference is stuck), when the preview's pictures cannot be
+    /// allocated, and when a thread cannot be spawned.
     #[expect(
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
@@ -142,6 +150,7 @@ impl Pipeline {
         limits: Limits,
         policy: PolicyConfig,
         clock: Clock,
+        preview: Preview,
     ) -> Result<Pipeline, StageError>
     where
         D: Detect + 'static,
@@ -151,6 +160,7 @@ impl Pipeline {
         if limits.capture_timeout >= limits.output_limit {
             return Err(START_FAILED);
         }
+        let (tap, reader) = preview_ends(preview, size)?;
         let [first, second, third] =
             [(); 3].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
         let shared = Arc::new(Shared::new(settings, Slot::new([second, third])));
@@ -159,6 +169,7 @@ impl Pipeline {
             output: None,
             inference: None,
             capture_timeout: limits.capture_timeout,
+            preview: reader,
         };
         let context = Context {
             shared,
@@ -170,13 +181,19 @@ impl Pipeline {
         let for_output = context.clone();
         pipeline.output = Some(spawn("garim-output", move || {
             let _done = OutputDone(&for_output.shared);
-            output::run(&for_output, make_camera, make_cover);
+            output::run(&for_output, make_camera, make_cover, tap);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
             inference::run(&context, receiver, make_detector, first);
         })?);
         Ok(pipeline)
+    }
+
+    /// The preview's reader: `Some` once, for a loop started with
+    /// [`Preview::On`]; `None` after that and for [`Preview::Off`].
+    pub fn take_preview(&mut self) -> Option<PreviewReader> {
+        self.preview.take()
     }
 
     /// Replaces the settings; each thread reads them on its next frame.
@@ -271,6 +288,20 @@ impl Drop for Pipeline {
 impl std::fmt::Debug for Pipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pipeline").finish_non_exhaustive()
+    }
+}
+
+/// The preview's two ends, made for `size` with [`Preview::On`].
+fn preview_ends(
+    preview: Preview,
+    size: FrameSize,
+) -> Result<(Option<PreviewTap>, Option<PreviewReader>), StageError> {
+    match preview {
+        Preview::Off => Ok((None, None)),
+        Preview::On => {
+            let (tap, reader) = preview::pair(size).ok_or(START_FAILED)?;
+            Ok((Some(tap), Some(reader)))
+        }
     }
 }
 

@@ -51,6 +51,12 @@ garim-vision = { workspace = true, features = ["test-hooks"] }
 proptest.workspace = true
 # `swatches_match_the_design_tokens` reads `design/tokens.json`.
 serde_json.workspace = true
+# The preview hand-off's benchmark (ADR-0007 names criterion for benches).
+criterion.workspace = true
+
+[[bench]]
+name = "preview"
+harness = false
 
 # `harden`'s tests read the reporting flags through the current-process
 # pseudo-handle.
