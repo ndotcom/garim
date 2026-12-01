@@ -9,9 +9,10 @@
 # not gated.
 #
 # This test opens no camera, and no run reaches a device. The variable is
-# set only in the child processes of tests 3 and 4; test 3 stops at the
-# usage check, and test 4 runs only while no example is built, so it stops
-# at "build the example first". Test 5 runs `list` and `abort-check` without
+# set only in the child processes of tests 3 and 4; test 3 (`case bogus`)
+# stops at the usage check, and test 4 (the valid words `case 1280x720 30`
+# and a `system-rate`) runs only while no example is built, so it stops at
+# "build the example first". Test 5 runs `list` and `abort-check` without
 # the variable and only while no example is built: once with nothing at the
 # example's path (both refuse "build the example first") and `list` once
 # more with an empty placeholder there (starting it fails, exit 1). Every
@@ -136,7 +137,7 @@ $negatives = [ordered]@{
   'unset' = $null; 'capitalised' = 'The-Developer-Is-Present'; 'trailing space' = "$value "
   'leading space' = " $value"; 'soft hyphen' = "$value$([char]0xAD)"
 }
-$caseWords = @('case none', 'CASE none', 'system-rate 640x480 30 YUY2')
+$caseWords = @('case 1280x720 30', 'CASE 1280x720 30', 'system-rate 640x480 30 YUY2')
 
 # Test 1 for one state of the example's path.
 function Test-Refusals([string]$Example) {
@@ -200,7 +201,7 @@ try {
     Say 'SKIP: the_switch_lets_the_run_go_on: a built example exists, and with the switch set this run could reach a camera'
     Say 'SKIP: list_and_abort_check_are_not_gated: a built example exists, and `list` and `abort-check` would run it'
   } else {
-    foreach ($words in @('case none', 'system-rate 640x480 30 YUY2')) {
+    foreach ($words in @('case 1280x720 30', 'system-rate 640x480 30 YUY2')) {
       $run = Invoke-Runner $words $value
       $gateSet = @($run.Out | Where-Object { Test-Same $_ 'real_camera_gate=set' }).Count -eq 1
       $ok = $run.Status -eq 3 -and $gateSet -and (Test-Starts (Get-LastErr $run) $buildFirst)

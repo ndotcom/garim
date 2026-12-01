@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Runner of spike S3, Windows part (ADR-0008): runs one capture case of
-# `crates/garim-capture/examples/spike_s3.rs`, which was on nokhwa's Media
-# Foundation backend when this runner measured it and is now on the capture
-# trait, with no Windows backend until ADR-0016's lands (it exits 7, which
-# the runner records as `exit=7`), or OpenCV's reading of the same camera
+# `crates/garim-capture/examples/spike_s3.rs` (`open` on the capture trait's
+# Media Foundation backend), or OpenCV's reading of the same camera
 # (`scripts/camera_rate_windows.py`), with the in-use probe
 # `scripts/camera_in_use_windows.py` beside it, under the guards below.
 # Run inside the Windows guest with Windows PowerShell 5.1, 64-bit, on
@@ -12,7 +10,7 @@
 #
 #   run_spike_s3_windows.ps1 -Scratch <dir> list
 #   run_spike_s3_windows.ps1 -Scratch <dir> abort-check
-#   run_spike_s3_windows.ps1 -Scratch <dir> case closest <W>x<H> <YUYV|MJPEG> | highest-rate | none
+#   run_spike_s3_windows.ps1 -Scratch <dir> case <width>x<height> <fps|max>
 #   run_spike_s3_windows.ps1 -Scratch <dir> system-rate <W>x<H> <fps> <YUY2|MJPG>
 #
 # `case` and `system-rate` open the camera to stream and refuse unless
@@ -30,11 +28,17 @@
 # and `<name>.pid.new` files there, before it starts a process of that name.
 #
 # The device is never typed: `case` takes the `unique_id=` of the single
-# `list` line whose name is not "Garim Camera" and passes it as one
-# argument; `system-rate` needs exactly one camera listed, Garim Camera
-# included, because OpenCV opens by index. Windows PowerShell 5.1 joins
-# `-ArgumentList` with spaces and adds no quotes (PowerShell issue 5576), so
-# every command line is built here with the C runtime's quoting rules
+# `list` line whose name is not "Garim Camera" and runs the example as
+# `open <id> <width>x<height> <fps|max>`, as scripts/run_spike_s3_linux.sh
+# does (the backend chooses the format); `system-rate` needs exactly one
+# camera listed, Garim Camera included, because OpenCV opens by index.
+# For a like-for-like comparison, `system-rate`'s <YUY2|MJPG> is taken from
+# the `active_format ... fourcc=` line of the matching `case` run, whose
+# format the backend chose; a format the system converted, such as NV12,
+# has no word here, and then only the rates are compared.
+# Windows PowerShell 5.1 joins `-ArgumentList` with spaces and adds no
+# quotes (PowerShell issue 5576), so every command line is built here with
+# the C runtime's quoting rules
 # (https://learn.microsoft.com/en-us/cpp/c-language/parsing-c-command-line-arguments).
 # Python runs with `-E` (no PYTHON* variable applies) and `-X utf8`.
 #
@@ -97,17 +101,18 @@
 # a failure ("a call that does not return", ADR-0008), and the last
 # `start=` line is printed as `pending=`. Statuses are printed in decimal
 # and hexadecimal; 0xC0000409 is an abort, 0xC0000005 an access violation,
-# 0xC000013A an interruption, 101 a panic.
+# 0xC000013A an interruption, 101 a panic. After `case`,
+# `example_exit_meaning=` names the example's own statuses 2, 3, 5, 6 and 7
+# (the example's header), and `failure_kind=environment` marks a camera the
+# session refused (status 3, or an `error=Permission` line on stderr).
 #
-# The probe must be reading within 5 s before the example starts. nokhwa
-# keeps the device until the camera is dropped, so stop + 1 s is labelled
-# `held_until_drop_by_design_of_nokhwa`. A release reading is the first
-# probe line that began at or after event + 1 s; it counts only if it ended
-# within 1.5 s of the event, a sensor activity report arrived at or after
-# the event, and the probe saw the example listed while it streamed;
-# otherwise it is `unknown`, with the reason. A line without numeric
-# `wall_ms` and `end_ms` is `unknown`. A gone process alone is not a
-# release. "free" means free per the sensor activity report.
+# The probe must be reading within 5 s before the example starts. A release
+# reading is the first probe line that began at or after event + 1 s; it
+# counts only if it ended within 1.5 s of the event, a sensor activity
+# report arrived at or after the event, and the probe saw the example listed
+# while it streamed; otherwise it is `unknown`, with the reason. A line
+# without numeric `wall_ms` and `end_ms` is `unknown`. A gone process alone
+# is not a release. "free" means free per the sensor activity report.
 #
 # Testing variables, for showing the runner without a camera only; each one
 # set is printed as `override=`, no capture mode runs and no marker is
@@ -159,8 +164,7 @@ function Refuse([string]$Reason, [int]$Code = 3) {
 
 function Show-Usage {
   Refuse ("usage: run_spike_s3_windows.ps1 -Scratch <dir> list | abort-check | " +
-    "case closest <W>x<H> <YUYV|MJPEG> | case highest-rate | case none | " +
-    "system-rate <W>x<H> <fps> <YUY2|MJPG>") 2
+    "case <width>x<height> <fps|max> | system-rate <W>x<H> <fps> <YUY2|MJPG>") 2
 }
 
 function Get-NowMs { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
@@ -856,11 +860,10 @@ function Get-EventMs([string[]]$Lines, [string]$Key) {
   $null
 }
 
+# $BeforeMs: the time the "before open" reading must have ended by.
 # $Releases: arrays of (label, event key, needs the example seen).
-function Write-Readings($Readings, [string[]]$Out, $Run, [string]$OpenKey, [string]$FromKey, [string]$ToKey, $Releases) {
-  $opened = Get-EventMs $Out $OpenKey
-  if ($null -eq $opened) { $opened = $Run.ExitMs }
-  Say "probe_before_open=$(Get-ReadingBefore $Readings $opened)"
+function Write-Readings($Readings, [string[]]$Out, $Run, [long]$BeforeMs, [string]$FromKey, [string]$ToKey, $Releases) {
+  Say "probe_before_open=$(Get-ReadingBefore $Readings $BeforeMs)"
   $from = Get-EventMs $Out $FromKey
   $to = Get-EventMs $Out $ToKey
   if ($null -eq $to) { $to = $Run.ExitMs }
@@ -881,6 +884,29 @@ function Write-Readings($Readings, [string[]]$Out, $Run, [string]$OpenKey, [stri
   if ($idle.Count -eq 0) {
     Say 'probe_note=a held-but-not-streaming device was not shown to be visible to the sensor activity report'
   }
+}
+
+# The example's lines for `open` (crates/garim-capture/examples/spike_s3.rs):
+# start=open, done=open, start=first_frame, done=first_frame, start=frames,
+# done=frames, start=close, done=close. "Before open" is read at the run's
+# start, because with `max` the example reads the formats first, which
+# activates the device and prints no line (scripts/run_spike_s3_linux.sh's
+# `print_readings` reads there too, for its listing). Streaming is from the
+# first frame to the start of close, as in that runner.
+function Write-CaseReadings($Readings, [string[]]$Out, $Run) {
+  # The leading comma keeps the one release an element, not three.
+  Write-Readings $Readings $Out $Run $Run.StartMs 'done=first_frame' 'start=close' @(
+    , @('probe_close_plus_1s', 'done=close', $true))
+}
+
+# The rate tool's lines: before open at `start=open` (at the exit when it
+# never printed one), streaming from `done=open` to `start=release`.
+function Write-SystemRateReadings($Readings, [string[]]$Out, $Run) {
+  $opened = Get-EventMs $Out 'start=open'
+  if ($null -eq $opened) { $opened = $Run.ExitMs }
+  # The leading comma keeps the one release an element, not three.
+  Write-Readings $Readings $Out $Run $opened 'done=open' 'start=release' @(
+    , @('probe_release_plus_1s', 'done=release', $true))
 }
 
 # --- one run with the probe beside it -------------------------------------
@@ -912,7 +938,7 @@ function Invoke-ProbedRun([string]$Name, [string]$Exe, [string[]]$Arguments, [st
 }
 
 function Write-GuestNote {
-  Say 'guest_note=figures from a virtual machine with USB passthrough; compare nokhwa with OpenCV here, do not carry absolute figures over'
+  Say 'guest_note=figures from a virtual machine with USB passthrough; compare the example with OpenCV here, do not carry absolute figures over'
 }
 
 # The rate tool's `comparison=` line as the runner's verdict on it.
@@ -922,6 +948,30 @@ function Get-RateComparison([string[]]$Out) {
   $value = $line[0].Substring(11)
   if ($value -eq 'valid') { return 'valid' }
   "$value; OpenCV's rate is not a comparison for this request"
+}
+
+# What the example's own exit status means (its header in
+# crates/garim-capture/examples/spike_s3.rs), or '' for any other: 1 stays
+# unnamed, because a run ended by `taskkill /F` exits 1 too.
+function Get-ExampleExitMeaning([int]$Status) {
+  switch ($Status) {
+    2 { 'usage, or open without the switch' }
+    3 { 'no camera permission after 30 s of retries' }
+    5 { 'a capture error (see error_step= and error=)' }
+    6 { 'the device is excluded or not listed, or max was asked of a size no format has' }
+    7 { 'no capture backend on this system' }
+    default { '' }
+  }
+}
+
+# Whether the session refused the camera: the example's status 3 (no
+# permission after its retries), or an `error=Permission` line, which `max`
+# gives with status 5 when reading the formats is refused. The example
+# always prints ` recovery=` after the kind, so the space keeps a kind that
+# only begins with "Permission" out.
+function Test-CameraRefused($Status, [string[]]$Err) {
+  if ($Status -eq 3) { return $true }
+  @($Err | Where-Object { $_.StartsWith('error=Permission ', [StringComparison]::Ordinal) }).Count -gt 0
 }
 
 # A failed trace check ends the run with status 4.
@@ -1043,10 +1093,10 @@ function Invoke-CaptureGuard([string]$Python) {
   Say 'abort_check_marker=matches'
 }
 
+# `<width>x<height> <fps|max>`, as scripts/run_spike_s3_linux.sh checks them.
 function Assert-CaseWords([string[]]$Words) {
-  if ($Words.Count -eq 1 -and ($Words[0] -ceq 'highest-rate' -or $Words[0] -ceq 'none')) { return }
-  if ($Words.Count -eq 3 -and $Words[0] -ceq 'closest' -and $Words[1] -match '^[1-9][0-9]*x[1-9][0-9]*$' -and
-    ($Words[2] -ceq 'YUYV' -or $Words[2] -ceq 'MJPEG')) { return }
+  if ($Words.Count -eq 2 -and $Words[0] -cmatch '^[1-9][0-9]*x[1-9][0-9]*\z' -and
+    $Words[1] -cmatch '^([1-9][0-9]*|max)\z') { return }
   Show-Usage
 }
 
@@ -1062,19 +1112,19 @@ function Mode-Case([string[]]$Words) {
   $before = @(Get-Traces)
   $watch = Start-TraceWatch
   try {
+    # An empty `pending=` without a `case=` line means the run stopped in the
+    # device listing or in reading the formats, which print no `start=` line.
     $run = Invoke-ProbedRun 'example' $script:Example (@('open', $id) + $Words) $python $script:ProbeScript
+    $meaning = Get-ExampleExitMeaning $run.Status
+    if ($meaning) { Say "example_exit_meaning=$meaning" }
     $err = @(Read-Lines (Join-Path $script:WorkDir 'example.err'))
-    if (($err -join "`n") -match '0x80070005|-2147024891') {
-      Say 'failure_kind=environment (camera access denied in this session), not a result about nokhwa'
-    }
+    if (Test-CameraRefused $run.Status $err) { Say 'failure_kind=environment (no camera permission in this session)' }
     $out = @(Read-Lines (Join-Path $script:WorkDir 'example.out'))
     Say '--- example stdout'; foreach ($line in $out) { Say $line }
     Say '--- example stderr'; foreach ($line in $err) { Say $line }
     Say '--- probe'
     $readings = @(Get-ProbeReadings @(Read-Lines (Join-Path $script:WorkDir 'probe.out')))
-    Write-Readings $readings $out $run 'start=create' 'done=open_stream' 'start=stop_stream' @(
-      @('probe_stop_plus_1s_held_until_drop_by_design_of_nokhwa', 'done=stop_stream', $false),
-      @('probe_drop_plus_1s', 'done=drop', $true))
+    Write-CaseReadings $readings $out $run
     Say '--- crash traces'
     $clean = Complete-CrashWatch $before $watch
   } finally {
@@ -1105,9 +1155,7 @@ function Mode-SystemRate([string[]]$Words) {
     Say "run_elapsed_ms=$($run.ExitMs - $run.StartMs)"
     Say '--- probe'
     $readings = @(Get-ProbeReadings @(Read-Lines (Join-Path $script:WorkDir 'probe.out')))
-    # The leading comma keeps the one release an element, not three.
-    Write-Readings $readings $out $run 'start=open' 'done=open' 'start=release' @(
-      , @('probe_release_plus_1s', 'done=release', $true))
+    Write-SystemRateReadings $readings $out $run
     Say '--- crash traces'
     $clean = Complete-CrashWatch $before $watch
   } finally {
