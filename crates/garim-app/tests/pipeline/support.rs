@@ -489,7 +489,30 @@ impl Setup {
             Arc::clone(&self.detect),
             Arc::clone(&self.detector_builds),
         );
-        self.launch(detector, make_detector)
+        let cover = Probe::new(self.counter);
+        let make_cover = cover_factory(
+            &cover,
+            Arc::clone(&self.cover),
+            Arc::clone(&self.cover_builds),
+            self.size,
+        );
+        self.launch(detector, make_detector, cover, make_cover)
+    }
+
+    /// Starts with `make_cover` in place of the scripted cover; the cover
+    /// script, its build script and `Harness::cover` go unused.
+    pub fn start_with_cover<C: Cover + 'static>(
+        self,
+        make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
+    ) -> Harness {
+        let detector = Probe::new(self.counter);
+        let make_detector = detector_factory(
+            &detector,
+            Arc::clone(&self.detect),
+            Arc::clone(&self.detector_builds),
+        );
+        let cover = Probe::new(self.counter);
+        self.launch(detector, make_detector, cover, make_cover)
     }
 
     /// Starts with `make_detector` in place of the scripted detector; the
@@ -499,13 +522,22 @@ impl Setup {
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
     ) -> Harness {
         let detector = Probe::new(self.counter);
-        self.launch(detector, make_detector)
+        let cover = Probe::new(self.counter);
+        let make_cover = cover_factory(
+            &cover,
+            Arc::clone(&self.cover),
+            Arc::clone(&self.cover_builds),
+            self.size,
+        );
+        self.launch(detector, make_detector, cover, make_cover)
     }
 
-    fn launch<D: Detect + 'static>(
+    fn launch<D: Detect + 'static, C: Cover + 'static>(
         self,
         detector: Arc<Probe>,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        cover: Arc<Probe>,
+        make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     ) -> Harness {
         let capture = FakeCapture::new();
         let (camera, mut receivers) =
@@ -521,13 +553,12 @@ impl Setup {
             assert!(now < poison, "scripted clock panic");
             at(now)
         });
-        let cover = Probe::new(self.counter);
         let pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
             camera_factory(self.camera_fails, virtual_camera),
             make_detector,
-            cover_factory(&cover, self.cover, self.cover_builds, self.size),
+            make_cover,
             self.settings,
             self.limits,
             PolicyConfig::default(),

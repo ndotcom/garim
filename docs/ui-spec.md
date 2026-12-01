@@ -237,12 +237,14 @@ Wayland and is not read by screen readers in the UI toolkit; an
 operating-system notification needs a permission and can be switched off.
 
 - When a meeting app starts using a video device other than Garim Camera,
-  Garim says so in two places: a strip in the main window, above the
-  preview, and the tray icon, which shows the warning glyph and whose
-  tooltip carries the same sentence. No sound, neutral colours.
-- "Zoom이 일반 카메라를 쓰고 있어요" · "지금은 얼굴이 그대로 보여요."
-  Actions in the strip: 닫기 · 바꾸는 방법. When Garim Camera is not
-  installed yet: "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
+  Garim says so in two places: the state "Normal camera in use" of
+  section 4 (the yellow badge, and the strip along the preview's bottom
+  edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법), and the tray
+  icon, which shows the warning glyph and whose tooltip carries the same
+  sentence. No sound, neutral colours. The strip lies on the preview and
+  never pushes the layout down (section 4).
+- The strip also has 닫기. When Garim Camera is not installed yet the
+  strip reads "Garim Camera 설치가 아직 안 끝났어요" with 설치 계속하기.
 - With the window closed only the tray shows it; clicking the tray icon
   opens the window with the strip.
 - Closing the strip silences the notice for that app until the next

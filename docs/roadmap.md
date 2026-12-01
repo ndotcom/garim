@@ -1358,3 +1358,17 @@ Added to later tasks by the work so far:
   and CI is to require one aggregate check (`ci-ok`) in place of 14
   names, with text-only pull requests skipping the heavy jobs.
   Independent work runs in parallel, always (`orchestration.md`).
+- **Decisions of 2026-12-01 on track A4 and Windows capture** (pull
+  request #80 wrote them into the ADRs, the rule and the UI
+  specification). M2: option (c), no notice-card window: the
+  normal-camera notice is section 4's state and strip plus the tray's
+  warning glyph and tooltip (`ui-spec.md` section 6). A4's
+  dependencies are approved (ADR-0007, amendment), `Unlicense` for
+  `ksni` included; `cfg(target_os)` is allowed in `garim-app`'s
+  `platform` module. The artwork A4 needs (tray glyphs, the "not
+  running" icon, the first-run illustration) is drawn by the agents as
+  simple SVGs, and the wording of the new state rows (M6) is drafted
+  by them; both are shown to the maintainer before they merge. The
+  Windows source reader keeps its converters on (ADR-0016, amendment).
+  The ruleset on `main` requires the one check `ci-ok`; the maintainer
+  let the agent make that one switch.
