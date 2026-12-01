@@ -250,14 +250,18 @@ boot). A user outside group `video` and without the seat's ACL is told
 so.
 
 **Where the code lives.** `crates/garim-vcam/src/linux/`: the
-`VirtualCamera` implementation (the writer) and the
-`CameraUsageMonitor` implementation (the event), with the own V4L2
+`VirtualCamera` implementation (the writer, whose reader signal comes
+from the module's usage event), with the own V4L2
 definitions (structs, request numbers, the module's event id and
 control ids, each asserted against the header's values as
 `garim-capture/src/linux/sys.rs` does; numbers and layouts only, no
 text of the module). `platform/linux/`: the helper (a Rust binary that
 uses `garim-vcam`'s Linux side), its unit file, and the spike.
 `uoctl` and `libc` become Linux-only dependencies of `garim-vcam`.
+The `CameraUsageMonitor` of ADR-0012's rule 4 (which other cameras are in
+use) is not the module's event, which counts Garim Camera's own readers;
+how it is read on Linux is decided when that step is planned (corrected
+2026-12-02: the first text named the event for both).
 
 **PipeWire** is a later, separate transport (a `Video/Source` node), as
 the roadmap already orders it: applications that take cameras only from
@@ -318,6 +322,20 @@ accepted all six as recommended.
    runs the device tests. Not taken: the guest only.
 6. **Loading the module**: the command is shown, and `pkexec modprobe`
    is offered on the user's click. Not taken: the shown command only.
+
+## Added measurement (2026-12-02): loading the timeout image with own calls
+
+In the Linux test guest (module 0.15.3): after the writer has set its
+format, `timeout` to 333 and the control `timeout_image_io` to 1, the next
+open of the device is the image's descriptor: `S_FMT`, `REQBUFS` (one mmap
+buffer), `QUERYBUF`, `mmap`, the picture copied in, `QBUF`, close. A plain
+`write` on that descriptor fails with `EBUSY`. The image's descriptor can
+be told from a writer's (`VIDIOC_ENUM_FMT` on the capture side succeeds
+only on the image's). Between setting the control and opening, another
+program's open would become the image's descriptor instead: the backend
+proves the role of each descriptor and writes nothing when in doubt. This
+adds a mechanism to what the ADR decides and changes none of its
+decisions.
 
 ## More Information
 
