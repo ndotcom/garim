@@ -3,6 +3,7 @@
 import CoreMediaIO
 import Foundation
 import TestPicture
+import notify
 import os
 
 /// What the device's custom properties show. The property getters read it
@@ -188,7 +189,17 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
             ])
         }
         switch FrameTimerRule.change(readers: count, timerRunning: timer != nil) {
-        case .start: startTimer()
+        case .start:
+            startTimer()
+            // Spike of ADR-0012 rule 2, on the branch spike/b1-host-start
+            // only (never merged): tell a launchd agent that a reader
+            // arrived. The Darwin notification carries nothing but its
+            // fixed name. Posted off the stream queue so the frame timer
+            // is not delayed by it; a failed post is logged and ignored.
+            DispatchQueue.global(qos: .utility).async { [logger] in
+                let status = notify_post("me.netwalk.garim.reader-arrived")
+                logger.notice("reader-arrived post status \(status)")
+            }
         case .stop:
             timer?.cancel()
             timer = nil

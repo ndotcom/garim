@@ -72,6 +72,13 @@ set_target_properties(Garim PROPERTIES
   XCODE_EMBED_PLUGINS CameraExtension
   XCODE_EMBED_PLUGINS_PATH ../Library/SystemExtensions)
 
+# Spike of ADR-0012 rule 2 (branch spike/b1-host-start, never merged): a
+# command-line launchd agent, see spike/README.md. Garim depends on it so
+# that scripts/build.sh, which builds the Garim scheme only, produces it
+# too (build/Release/HostStartAgent); it is not embedded in the app.
+add_executable(HostStartAgent spike/HostStartAgent/main.swift)
+add_dependencies(Garim HostStartAgent)
+
 find_package(XCTest REQUIRED)
 xctest_add_bundle(PictureTests TestPicture
   Tests/TestPictureTests.swift

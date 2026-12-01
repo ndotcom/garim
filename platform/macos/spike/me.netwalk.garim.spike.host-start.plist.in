@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Spike of ADR-0012 rule 2 (branch spike/b1-host-start, never merged).
+     Fill @HOST_START_AGENT@ with the absolute path of the built tool and
+     @GARIM_SPIKE_OUT@ with the absolute path of the output file. -->
+<!-- No RunAtLoad, no KeepAlive: the agent starts only on the event (or
+     by hand). -->
+
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>me.netwalk.garim.spike.host-start</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>@HOST_START_AGENT@</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>GARIM_SPIKE_OUT</key>
+        <string>@GARIM_SPIKE_OUT@</string>
+    </dict>
+    <key>LaunchEvents</key>
+    <dict>
+        <key>com.apple.notifyd.matching</key>
+        <dict>
+            <key>reader-arrived</key>
+            <dict>
+                <key>Notification</key>
+                <string>me.netwalk.garim.reader-arrived</string>
+            </dict>
+        </dict>
+    </dict>
+</dict>
+</plist>
