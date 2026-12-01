@@ -21,6 +21,8 @@
 
 pub(crate) mod app;
 pub(crate) mod chrome;
+pub(crate) mod controls;
+pub(crate) mod group;
 pub mod main_view;
 pub mod pass;
 pub mod picture;

@@ -131,7 +131,7 @@
   border: none;
   border-radius: 9999px;
   box-shadow: inset 0 0 0 1px var(--stroke-neutral-weak);
-  color: var(--fg-neutral);
+  color: var(--palette-static-black);
   position: relative;
 }
 .swatch.on-dark { color: var(--palette-static-white); }

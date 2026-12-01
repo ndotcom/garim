@@ -166,6 +166,14 @@ impl Swatch {
         };
         Bgr { blue, green, red }
     }
+
+    /// Whether the tick that marks this colour as chosen is white rather
+    /// than dark: on 블루 and 블랙 only (`docs/ui-spec.md` section 4). A
+    /// fixed table, not a brightness formula, so the spec's six answers
+    /// cannot drift.
+    pub const fn tick_is_white(self) -> bool {
+        matches!(self, Swatch::Blue | Swatch::Black)
+    }
 }
 
 /// `settings.toml` in `garim` under the system's local configuration

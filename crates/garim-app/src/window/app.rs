@@ -22,25 +22,33 @@
 //!   thread on drop.
 //! - `logic` asks for the next pass every time, so the tray follows the
 //!   keeper while no `ui` runs (hidden or minimised).
-//! - Nothing is stored: eframe's `persistence` feature is off, so eframe
-//!   makes no storage (`create_storage` returns `None` without it,
-//!   `eframe-0.37.0/src/native/epi_integration.rs`), and
-//!   `persist_window` is off as well. Nothing here logs a sentence or an
-//!   application's name.
+//! - Nothing of eframe's is stored: its `persistence` feature is off, so
+//!   eframe makes no storage (`create_storage` returns `None` without it,
+//!   `eframe-0.37.0/src/native/epi_integration.rs`), and `persist_window`
+//!   is off as well. Nothing here logs a sentence or an application's name.
+//! - A choice in the controls reaches the keeper in the pass it is made.
+//!   The settings file ([`crate::settings::save`]) is written once a
+//!   choice has stood for [`SAVE_AFTER`], once when the window is hidden
+//!   to the tray, and once in `on_exit`, which every orderly end reaches.
+//!   A failed write is not retried on a timer: it waits for the next
+//!   choice, hide or exit, and one warning (the error's kind, never the
+//!   path) is logged per run of failures.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Id, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{Keeper, LoopSource};
-use crate::pipeline;
 use crate::platform::{self, NoTray, Settled, System, TrayLabels};
+use crate::settings::{self, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
 use crate::view_model::{Facts, Readers};
 use crate::window::chrome::{self, BarOutput};
+use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
@@ -72,14 +80,25 @@ const TRAY_POLL: Duration = Duration::from_millis(500);
 /// The widest the refused Quit's dialog grows; its sentence wraps inside.
 const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
 
+/// How long a choice must stand before the settings file is written, so a
+/// held arrow key writes once, not once per repeat: Firefox's delay for
+/// coalescing preference writes (`modules/libpref/Preferences.cpp`,
+/// `PREF_DELAY_MS`), counted from the last change, as LinuxBroadcast saves
+/// a slider only on release. The save syncs and renames on this thread.
+const SAVE_AFTER: Duration = Duration::from_millis(500);
+
 /// What the window needs to start.
 pub struct Parts {
     /// The window's strings, in the locale chosen at start-up.
     pub strings: Strings,
     /// Where the frame loop comes from.
     pub source: Box<dyn LoopSource>,
-    /// The settings the first loop starts with.
-    pub settings: pipeline::Settings,
+    /// The user's settings: the first loop starts with them, and the
+    /// controls show and change them.
+    pub user: UserSettings,
+    /// Where a choice is saved; `None` saves nothing (no configuration
+    /// directory, or a run that must not write).
+    pub save_path: Option<PathBuf>,
     /// The theme used only when the system reports none; where it reports
     /// one (macOS and Windows, through winit), the system's theme wins.
     pub fallback_theme: egui::Theme,
@@ -104,17 +123,14 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
         options,
         Box::new(move |cc| {
             install_theme(&cc.egui_ctx, &parts);
-            let keeper = Keeper::spawn(parts.source, parts.settings)?;
+            let keeper = Keeper::spawn(parts.source, parts.user.pipeline())?;
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
             let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
-            Ok(Box::new(App::new(
-                keeper,
-                parts.strings,
-                platform::SYSTEM,
-                tray,
-            )))
+            let saved = Saved::new(parts.user, parts.save_path);
+            let app = App::new(keeper, parts.strings, platform::SYSTEM, tray, saved);
+            Ok(Box::new(app))
         }),
     )
 }
@@ -168,12 +184,94 @@ struct Refusal {
     focus_pending: bool,
 }
 
+/// The user's settings and their way to the settings file.
+struct Saved {
+    user: UserSettings,
+    path: Option<PathBuf>,
+    /// A choice is not yet in the file.
+    unsaved: bool,
+    /// When a write is owed; `None` once one was tried, failed or not.
+    due: Option<Instant>,
+    /// The last write failed: the next failure logs nothing.
+    failing: bool,
+    /// The missing path was reported once.
+    no_path_told: bool,
+}
+
+impl Saved {
+    fn new(user: UserSettings, path: Option<PathBuf>) -> Saved {
+        Saved {
+            user,
+            path,
+            unsaved: false,
+            due: None,
+            failing: false,
+            no_path_told: false,
+        }
+    }
+
+    /// Takes `next` as the user's choice at `now`; whether it differs from
+    /// the settings held. Choosing what is already held marks nothing.
+    fn choose(&mut self, next: UserSettings, now: Instant) -> bool {
+        if next == self.user {
+            return false;
+        }
+        self.user = next;
+        self.unsaved = true;
+        self.due = Some(now + SAVE_AFTER);
+        if self.path.is_none() && !self.no_path_told {
+            self.no_path_told = true;
+            tracing::warn!("no configuration directory; choices are not saved");
+        }
+        true
+    }
+
+    /// Writes when a choice has stood for [`SAVE_AFTER`] at `now`.
+    fn write_if_due(&mut self, now: Instant) {
+        if self.due.is_some_and(|due| now >= due) {
+            self.write();
+        }
+    }
+
+    /// Writes a choice not yet in the file, at once.
+    fn flush(&mut self) {
+        if self.unsaved {
+            self.write();
+        }
+    }
+
+    /// One write attempt. A failure keeps the choice unsaved and owes no
+    /// further write: the next choice, hide or exit tries again.
+    fn write(&mut self) {
+        self.due = None;
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        match settings::save(path, &self.user) {
+            Ok(()) => {
+                self.unsaved = false;
+                self.failing = false;
+            }
+            Err(error) => {
+                if !self.failing {
+                    // The kind only: an error's text can carry the path.
+                    let kind = error.kind();
+                    tracing::warn!(?kind, "the settings could not be saved");
+                }
+                self.failing = true;
+            }
+        }
+    }
+}
+
 /// The window's state on the user interface thread.
 struct App {
     keeper: Keeper,
     preview: Preview,
     strings: Strings,
     system: System,
+    saved: Saved,
+    pictures: EmojiPictures,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
     /// The user closed the window to the tray. Only the tray's Open, or a
@@ -189,12 +287,20 @@ struct App {
 }
 
 impl App {
-    fn new(keeper: Keeper, strings: Strings, system: System, tray: Option<TrayState>) -> App {
+    fn new(
+        keeper: Keeper,
+        strings: Strings,
+        system: System,
+        tray: Option<TrayState>,
+        saved: Saved,
+    ) -> App {
         App {
             keeper,
             preview: Preview::new(),
             strings,
             system,
+            saved,
+            pictures: EmojiPictures::new(),
             tray,
             hidden: false,
             quitting: false,
@@ -207,14 +313,31 @@ impl App {
     /// its output, then what the user did. Returns the output painted.
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
         let shown = self.preview.pass(ui.ctx(), &self.keeper, now);
-        let (bar, main) = paint(ui, self.system, &self.strings, &shown);
+        let choices = (&self.saved.user, &mut self.pictures);
+        let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
         if main.strip_closed {
             self.preview.close_strip();
         }
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
+        // Nothing is chosen under the refused Quit's dialog. egui blocks a
+        // modal's underlay only from the pass after the one that opened it
+        // (the top modal layer is set at the end of a pass), and the tray's
+        // Quit opens it in this pass's `logic`, so the app's own state
+        // decides.
+        if let Some(next) = chosen.filter(|_| self.refusal.is_none()) {
+            self.choose(next, now.0);
+        }
         shown
+    }
+
+    /// The user chose `next` at `now`: the keeper has it in this pass, and
+    /// the file once it has stood.
+    fn choose(&mut self, next: UserSettings, now: Instant) {
+        if self.saved.choose(next, now) {
+            self.keeper.set_settings(next.pipeline());
+        }
     }
 
     /// What `logic` does at `now`, with and without a window: the tray is
@@ -234,6 +357,7 @@ impl App {
             self.on_close_request(ctx);
         }
         self.drain_tray(ctx, now);
+        self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease.
         if self.visible(reported) == Some(false) {
@@ -297,12 +421,15 @@ impl App {
         self.hide(ctx);
     }
 
-    /// Hides the window to the tray and ends its demand in this pass.
+    /// Hides the window to the tray and ends its demand in this pass, and
+    /// writes a pending choice once: a hidden window may never be shown
+    /// again before the session ends.
     fn hide(&mut self, ctx: &egui::Context) {
         self.hidden = true;
         self.refusal = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
+        self.saved.flush();
     }
 
     /// Shows the window and brings it to the front. The order is
@@ -414,25 +541,31 @@ impl App {
 }
 
 /// Paints the window for one pass from `shown` alone: the frame, the top
-/// bar, the resize zones and the preview block. Returns what the user did
-/// in the bar and in the block.
+/// bar, the resize zones, the preview block and, on the same surface
+/// under it, the controls showing `choices`' settings. Returns what the
+/// user did in the bar and in the block, and the settings chosen in the
+/// controls, if they changed.
 fn paint(
     ui: &mut Ui,
     system: System,
     strings: &Strings,
     shown: &PassOutput,
-) -> (BarOutput, MainOutput) {
+    (user, pictures): (&UserSettings, &mut EmojiPictures),
+) -> (BarOutput, MainOutput, Option<UserSettings>) {
     chrome::frame(ui, system);
     let bar = chrome::top_bar(ui, system, strings);
     chrome::resize_zones(ui, system);
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
-    let main = egui::Frame::NONE
+    let (main, chosen) = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
-        .show(ui, |ui| main_view(ui, shown, strings))
+        .show(ui, |ui| {
+            let main = main_view(ui, shown, strings);
+            (main, controls(ui, strings, user, pictures))
+        })
         .inner;
-    (bar, main)
+    (bar, main, chosen)
 }
 
 impl eframe::App for App {
@@ -451,6 +584,13 @@ impl eframe::App for App {
     /// same). On macOS the fill covers the whole window.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
+    }
+
+    /// Every orderly end comes here: the close that quits, the tray's
+    /// Quit, and on macOS Cmd-Q and the Dock's Quit (winit's `terminate:`
+    /// leads to eframe's `save_and_destroy`). A pending choice is written.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.saved.flush();
     }
 }
 
