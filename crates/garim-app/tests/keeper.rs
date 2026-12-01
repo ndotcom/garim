@@ -10,6 +10,11 @@
 //! fake capture over in `Started::camera`, behind a guard whose drop closes
 //! it and is counted; a test holds a stop open with a held cover or
 //! detector.
+//!
+//! Retries: the source keeps the handle `attach` gives it, and each loop's
+//! `reopen` records the causes it is called with. A test makes a loop
+//! stand on a capture error by failing its fake capture, as the pipeline's
+//! own tests do.
 
 #![expect(
     clippy::unwrap_used,
@@ -21,13 +26,15 @@
 #[expect(dead_code, reason = "this binary uses only part of the harness")]
 mod support;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use garim_app::keeper::{Keeper, LoopSignals, LoopSource, LoopView, Phase, Started};
+use garim_app::keeper::{
+    Keeper, LoopSignals, LoopSource, LoopView, Phase, RetryCause, RetryHandle, Started,
+};
 use garim_app::pipeline::Settings;
-use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 use support::*;
 
@@ -54,6 +61,9 @@ enum Attempt {
     FailAfterOpen(StageError),
     /// Opens the camera, then panics.
     PanicAfterOpen,
+    /// Calls `retry` with the cause through the handle from `attach`, then
+    /// fails, as a source that breaks the handle's contract would.
+    RetryThenFail(RetryCause, StageError),
 }
 
 type Attempts = Arc<dyn Fn(u64) -> Attempt + Send + Sync>;
@@ -71,6 +81,16 @@ struct Faults {
     readers: Option<Arc<Mutex<ReaderCount>>>,
     /// `keeps_loop` waits at this gate first.
     keeps_gate: Option<Gate>,
+    /// `keeps_loop` waits at this gate once the flag is set: the call the
+    /// flag is set before is the first one held.
+    keeps_hold: Option<(Gate, Arc<AtomicBool>)>,
+    /// Loops come with no `reopen`.
+    no_reopen: bool,
+    /// Every `reopen` panics after it was recorded.
+    reopen_panics: bool,
+    /// The first `reopen` of each loop calls `retry(User)` through the
+    /// handle from inside the call.
+    reopen_retries: bool,
 }
 
 /// Counts the cameras closed and tells the test of each.
@@ -106,6 +126,27 @@ struct FakeSource {
     /// The settings each start was given.
     starts: Arc<Mutex<Vec<Settings>>>,
     closed: Closed,
+    retry: Retry,
+    /// Told when the source is dropped: the keeper thread owns it, so this
+    /// is that thread ending.
+    dropped: mpsc::Sender<()>,
+}
+
+impl Drop for FakeSource {
+    fn drop(&mut self) {
+        let _ = self.dropped.send(());
+    }
+}
+
+/// What the source shares with the test about retries.
+#[derive(Clone, Default)]
+struct Retry {
+    /// The handle `attach` gave.
+    handle: Arc<Mutex<Option<RetryHandle>>>,
+    /// For every `attach`, the number of starts made before it.
+    attaches: Arc<Mutex<Vec<usize>>>,
+    /// The causes every loop's `reopen` was called with, in order.
+    reopens: Arc<Mutex<Vec<RetryCause>>>,
 }
 
 impl FakeSource {
@@ -116,9 +157,36 @@ impl FakeSource {
             panics: self.faults.camera_drop_panics,
         }
     }
+
+    /// The loop's `reopen` as the faults script it: it records the cause.
+    fn reopen(&self) -> Option<Box<dyn FnMut(RetryCause) + Send>> {
+        if self.faults.no_reopen {
+            return None;
+        }
+        let reopens = Arc::clone(&self.retry.reopens);
+        let panics = self.faults.reopen_panics;
+        let mut inner = if self.faults.reopen_retries {
+            self.retry.handle.lock().unwrap().clone()
+        } else {
+            None
+        };
+        Some(Box::new(move |cause| {
+            reopens.lock().unwrap().push(cause);
+            if let Some(handle) = inner.take() {
+                handle.retry(RetryCause::User);
+            }
+            assert!(!panics, "scripted reopen panic");
+        }))
+    }
 }
 
 impl LoopSource for FakeSource {
+    fn attach(&mut self, retry: RetryHandle) {
+        let starts = self.starts.lock().unwrap().len();
+        self.retry.attaches.lock().unwrap().push(starts);
+        *self.retry.handle.lock().unwrap() = Some(retry);
+    }
+
     fn start(&mut self, settings: Settings) -> Result<Started, StageError> {
         let k = {
             let mut starts = self.starts.lock().unwrap();
@@ -142,6 +210,11 @@ impl LoopSource for FakeSource {
                 let _camera = self.guard(CaptureCloser::opened());
                 panic!("scripted source panic with the camera open");
             }
+            Attempt::RetryThenFail(cause, error) => {
+                let handle = self.retry.handle.lock().unwrap().clone();
+                handle.expect("start before attach").retry(cause);
+                return Err(error);
+            }
         }
         let setup = Setup {
             settings,
@@ -154,12 +227,14 @@ impl LoopSource for FakeSource {
             panics: self.faults.signals_panic,
             readers: self.faults.readers.clone(),
             keeps_gate: self.faults.keeps_gate.clone(),
+            keeps_hold: self.faults.keeps_hold.clone(),
         });
         self.feeds.send(feed).unwrap();
         Ok(Started {
             pipeline,
             signals,
             camera: Box::new(camera),
+            reopen: self.reopen(),
         })
     }
 }
@@ -171,6 +246,7 @@ struct FakeSignals {
     panics: bool,
     readers: Option<Arc<Mutex<ReaderCount>>>,
     keeps_gate: Option<Gate>,
+    keeps_hold: Option<(Gate, Arc<AtomicBool>)>,
 }
 
 impl LoopSignals for FakeSignals {
@@ -195,6 +271,11 @@ impl LoopSignals for FakeSignals {
         if let Some(gate) = &self.keeps_gate {
             gate.wait();
         }
+        if let Some((gate, armed)) = &self.keeps_hold
+            && armed.load(Ordering::SeqCst)
+        {
+            gate.wait();
+        }
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
     }
 }
@@ -210,6 +291,9 @@ struct Rig {
     each_closed: mpsc::Receiver<()>,
     gate: Gate,
     faults: Faults,
+    retry: Retry,
+    /// A message once the keeper thread dropped the source.
+    source_dropped: mpsc::Receiver<()>,
 }
 
 fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
@@ -225,6 +309,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         each,
     };
     let gate = Gate::default();
+    let retry = Retry::default();
+    let (dropped, source_dropped) = mpsc::channel();
     let source = FakeSource {
         attempts,
         setups,
@@ -233,6 +319,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         feeds,
         starts: Arc::clone(&starts),
         closed: closed.clone(),
+        retry: retry.clone(),
+        dropped,
     };
     let keeper = Keeper::spawn(Box::new(source), initial).unwrap();
     Rig {
@@ -244,6 +332,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         each_closed,
         gate,
         faults,
+        retry,
+        source_dropped,
     }
 }
 
@@ -352,6 +442,49 @@ impl Rig {
         self.taken.last().unwrap().closer().is_closed()
     }
 
+    fn retry(&self, cause: RetryCause) {
+        self.keeper().retry(cause);
+    }
+
+    /// Lets the keeper finish `count` turns that each began after this call.
+    fn turns(&self, count: usize) {
+        for _ in 0..count {
+            self.wait_turn();
+        }
+    }
+
+    /// The handle the source was given in `attach`.
+    fn handle(&self) -> RetryHandle {
+        self.retry
+            .handle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("attach was not called")
+    }
+
+    /// The causes every `reopen` was called with so far.
+    fn reopens(&self) -> Vec<RetryCause> {
+        self.retry.reopens.lock().unwrap().clone()
+    }
+
+    /// Starts loop 1 and makes its capture report `error`, then waits until
+    /// its status says that error stands.
+    fn standing_on(&mut self, error: StageError) {
+        let Stage::Capture(kind) = error.stage else {
+            panic!("not a capture error");
+        };
+        self.show();
+        self.running(1);
+        self.feed();
+        self.wait_sent(1);
+        self.last_feed().fail(error);
+        self.wait(|view| {
+            view.status
+                .is_some_and(|status| status.capture_standing == Some(kind))
+        });
+    }
+
     /// Runs `call` with the keeper on another thread and returns its
     /// answer, failing when it takes longer than [`BOUND`].
     fn answers<T: Send + 'static>(&self, call: impl FnOnce(&Keeper) -> T + Send + 'static) -> T {
@@ -370,6 +503,9 @@ impl Drop for Rig {
     fn drop(&mut self) {
         self.gate.open();
         if let Some(gate) = &self.faults.keeps_gate {
+            gate.open();
+        }
+        if let Some((gate, _)) = &self.faults.keeps_hold {
             gate.open();
         }
         for feed in &mut self.taken {
@@ -1132,4 +1268,538 @@ fn a_panicking_source_is_reported_not_fatal_to_the_keeper() {
     rig.keeper().not_shown();
     rig.show();
     rig.running(1);
+}
+
+const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+const PERMISSION: StageError = StageError::capture(CaptureErrorKind::Permission);
+const BUSY: StageError = StageError::capture(CaptureErrorKind::Busy);
+const MODEL: StageError = StageError {
+    stage: Stage::Detect,
+    recovery: Recovery::Fatal,
+};
+
+/// Fails the first start with `error`, then starts.
+fn failing_once_with(error: StageError) -> Attempts {
+    Arc::new(move |k| {
+        if k == 0 {
+            Attempt::Fail(error)
+        } else {
+            Attempt::Start
+        }
+    })
+}
+
+/// Holds the first start at the gate and fails it with `error`, then starts.
+fn holding_then_failing_with(error: StageError) -> Attempts {
+    Arc::new(move |k| {
+        if k == 0 {
+            Attempt::HoldThenFail(error)
+        } else {
+            Attempt::Start
+        }
+    })
+}
+
+/// A rig whose first start fails with `error`, shown, once the failure was
+/// reported.
+fn failed_with(error: StageError) -> Rig {
+    let rig = rig_attempting(failing_once_with(error));
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig
+}
+
+fn rig_with_faults(faults: Faults) -> Rig {
+    rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        faults,
+    )
+}
+
+/// A rig whose `keeps_loop` can be held from the next call on.
+fn holdable() -> (Rig, Gate, Arc<AtomicBool>) {
+    let gate = Gate::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = rig_with_faults(Faults {
+        keeps_hold: Some((gate.clone(), Arc::clone(&armed))),
+        ..Faults::default()
+    });
+    (rig, gate, armed)
+}
+
+/// Asserts that `cause` does not re-arm the failed start of `rig`.
+fn does_not_rearm(rig: &Rig, cause: RetryCause) {
+    let starts = rig.starts();
+    rig.retry(cause);
+    rig.turns(3);
+    assert_eq!(rig.starts(), starts, "{cause:?} re-armed the start");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_user_retry_rearms_a_failed_start_while_the_window_is_shown() {
+    let rig = failed_with(ABSENT);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    rig.retry(RetryCause::User);
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn a_retry_with_the_window_hidden_opens_no_camera() {
+    let rig = failed_with(ABSENT);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a retry started a loop nobody wants");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_retry_during_a_failing_start_rearms_after_it() {
+    let rig = rig_attempting(holding_then_failing_with(ABSENT));
+    rig.show();
+    rig.gate.wait_entered();
+    rig.answers(|keeper| keeper.retry(RetryCause::User));
+    rig.gate.open();
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn ten_retries_during_one_start_make_one_more_start() {
+    let rig = rig_attempting(Arc::new(|k| match k {
+        0 => Attempt::HoldThenFail(ABSENT),
+        1 => Attempt::Fail(ABSENT),
+        _ => Attempt::Start,
+    }));
+    rig.show();
+    rig.gate.wait_entered();
+    for _ in 0..10 {
+        rig.answers(|keeper| keeper.retry(RetryCause::User));
+    }
+    rig.gate.open();
+    rig.wait(|view| rig.starts() == 2 && view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2);
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_device_event_does_not_rearm_a_start_that_failed_for_the_model() {
+    let rig = failed_with(MODEL);
+    does_not_rearm(&rig, RetryCause::Device);
+    rig.retry(RetryCause::User);
+    rig.running(1);
+}
+
+#[test]
+fn a_permission_event_does_not_rearm_a_busy_start() {
+    let rig = failed_with(BUSY);
+    does_not_rearm(&rig, RetryCause::Permission);
+    rig.retry(RetryCause::User);
+    rig.running(1);
+}
+
+#[test]
+fn a_device_event_during_a_start_that_fails_for_permission_does_not_rearm_it() {
+    let rig = rig_attempting(holding_then_failing_with(PERMISSION));
+    rig.show();
+    rig.gate.wait_entered();
+    rig.answers(|keeper| keeper.retry(RetryCause::Device));
+    rig.gate.open();
+    rig.wait(|view| view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "a device event re-armed a permission error"
+    );
+    rig.retry(RetryCause::Permission);
+    rig.running(1);
+}
+
+#[test]
+fn a_permission_answer_rearms_a_not_found_start() {
+    let rig = failed_with(NOT_FOUND);
+    rig.retry(RetryCause::Permission);
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn a_user_retry_rearms_an_output_failure() {
+    let rig = failed_with(OUTPUT_FATAL);
+    does_not_rearm(&rig, RetryCause::Device);
+    does_not_rearm(&rig, RetryCause::Permission);
+    rig.retry(RetryCause::User);
+    rig.running(1);
+}
+
+/// A rig whose first loop dies at once with `error` as its output error.
+fn died_with(error: StageError) -> Rig {
+    let mut rig = rig_of(Arc::new(move |k| Setup {
+        camera_fails: (k == 0).then_some(error),
+        ..Setup::default()
+    }));
+    rig.show();
+    rig.feed();
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig
+}
+
+#[test]
+fn a_user_retry_rearms_a_loop_that_ended_by_itself() {
+    let rig = died_with(OUTPUT_FATAL);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// The dead loop leaves a capture error that a device or permission event
+/// would re-arm as a failed start; as a dead loop's error it is the user's.
+#[test]
+fn a_device_event_does_not_rearm_a_loop_that_ended_by_itself() {
+    let rig = died_with(NOT_FOUND);
+    assert_eq!(rig.view().start_error, Some(NOT_FOUND));
+    does_not_rearm(&rig, RetryCause::Device);
+    does_not_rearm(&rig, RetryCause::Permission);
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+#[test]
+fn a_retry_made_while_running_does_not_restart_a_loop_that_later_died() {
+    // The clock panics on frame 1's age: the output thread ends.
+    let mut rig = rig_of(Arc::new(|k| Setup {
+        clock_panics_at: (k == 0).then_some(1000),
+        ..Setup::default()
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.retry(RetryCause::User);
+    rig.turns(2);
+    rig.last_feed().deliver(1, 1000);
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a retry made while it ran restarted it");
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+#[test]
+fn the_window_shown_again_still_rearms_without_a_retry() {
+    let rig = failed_with(MODEL);
+    rig.keeper().not_shown();
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// What a source that breaks `attach`'s contract gets: each `retry` it
+/// makes from inside a failing start buys exactly one more start, and the
+/// starts end with the calls.
+#[test]
+fn a_source_that_retries_from_inside_start_gets_one_more_start_per_call() {
+    const CALLS: u64 = 3;
+    let rig = rig_attempting(Arc::new(|k| {
+        if k < CALLS {
+            Attempt::RetryThenFail(RetryCause::Device, NOT_FOUND)
+        } else {
+            Attempt::Fail(NOT_FOUND)
+        }
+    }));
+    rig.show();
+    let expected = usize::try_from(CALLS).unwrap() + 1;
+    rig.wait(|view| rig.starts() == expected && view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(rig.starts(), expected);
+}
+
+#[test]
+fn a_user_retry_reaches_a_loop_standing_on_a_capture_error_as_one_reopen() {
+    let mut rig = rig();
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.closed(), 0, "the keeper closed the camera itself");
+}
+
+#[test]
+fn one_retry_makes_one_reopen_and_the_next_retry_another() {
+    let mut rig = rig();
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User, RetryCause::User]);
+}
+
+#[test]
+fn a_permission_retry_reopens_only_a_permission_error() {
+    let mut rig = rig();
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a permission answer reopened NotFound");
+    let mut rig = self::rig();
+    rig.standing_on(PERMISSION);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Permission]);
+}
+
+/// The loop a retry started counts that retry as seen: it is not spent a
+/// second time as a reopen when the new loop's camera stands on an error.
+#[test]
+fn the_retry_that_rearmed_a_start_does_not_reopen_the_loop_it_started() {
+    let mut rig = failed_with(NOT_FOUND);
+    rig.retry(RetryCause::User);
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().fail(NOT_FOUND);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_some())
+    });
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "the start's retry was spent again");
+}
+
+/// A camera that arrived says nothing about a busy one: a source that
+/// repeats device events would otherwise reopen it on every turn.
+#[test]
+fn a_device_event_does_not_reopen_a_busy_camera() {
+    let mut rig = rig();
+    rig.standing_on(BUSY);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a device event reopened a busy camera");
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+}
+
+#[test]
+fn a_retry_never_reopens_a_healthy_loop() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.retry(RetryCause::User);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), []);
+}
+
+/// A camera unplugged and plugged back before its error reaches the status:
+/// the event still reaches the error once.
+#[test]
+fn an_event_before_its_error_reopens_once_when_the_error_stands() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), []);
+    rig.last_feed().fail(NOT_FOUND);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_some())
+    });
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+}
+
+#[test]
+fn a_retry_reaches_a_hidden_loop_kept_by_a_reader() {
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running);
+    rig.last_feed().fail(NOT_FOUND);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_some())
+    });
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+}
+
+/// Holds a turn that has seen loop 1 stand on `NotFound`; with `hide`, the
+/// window is then hidden; a user retry follows and the turn is released.
+/// The held turn took its look before `not_shown` and the retry, so it does
+/// neither; the turn after it both stops the loop and declines the reopen.
+/// The gate only makes both calls land before that same look. Returns the
+/// reopens once the loop stopped (with `hide`) or after three more turns.
+fn retry_during_a_held_turn(hide: bool) -> Vec<RetryCause> {
+    let (mut rig, gate, armed) = holdable();
+    rig.standing_on(NOT_FOUND);
+    // Every turn that begins from here on reads the standing error.
+    rig.wait_turn();
+    armed.store(true, Ordering::SeqCst);
+    gate.wait_entered();
+    if hide {
+        rig.answers(Keeper::not_shown);
+    }
+    rig.answers(|keeper| keeper.retry(RetryCause::User));
+    gate.open();
+    if hide {
+        rig.stopped();
+    } else {
+        rig.turns(3);
+    }
+    rig.reopens()
+}
+
+#[test]
+fn a_retry_does_not_reopen_a_loop_the_turn_stops() {
+    assert_eq!(
+        retry_during_a_held_turn(true),
+        [],
+        "a stopped loop reopened"
+    );
+    // The control: the same script with the window kept shown reopens.
+    assert_eq!(retry_during_a_held_turn(false), [RetryCause::User]);
+}
+
+/// Two retries made while one turn is held, then the causes the reopens
+/// were called with.
+fn reopen_cause_of(error: StageError, first: RetryCause, second: RetryCause) -> Vec<RetryCause> {
+    let (mut rig, gate, armed) = holdable();
+    rig.standing_on(error);
+    armed.store(true, Ordering::SeqCst);
+    gate.wait_entered();
+    rig.answers(move |keeper| keeper.retry(first));
+    rig.answers(move |keeper| keeper.retry(second));
+    gate.open();
+    rig.turns(3);
+    rig.reopens()
+}
+
+#[test]
+fn the_cause_reaches_the_reopen() {
+    assert_eq!(
+        reopen_cause_of(NOT_FOUND, RetryCause::Device, RetryCause::User),
+        [RetryCause::User]
+    );
+    // A device event does not fit a permission error; the answer does.
+    assert_eq!(
+        reopen_cause_of(PERMISSION, RetryCause::Device, RetryCause::Permission),
+        [RetryCause::Permission]
+    );
+}
+
+#[test]
+fn a_panicking_reopen_is_caught_and_the_keeper_lives() {
+    let mut rig = rig_with_faults(Faults {
+        reopen_panics: true,
+        ..Faults::default()
+    });
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User]);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::User, RetryCause::User]);
+    let view = rig.answers(Keeper::view);
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(view.start_error, None);
+}
+
+#[test]
+fn a_retry_called_from_inside_reopen_does_not_deadlock() {
+    let mut rig = rig_with_faults(Faults {
+        reopen_retries: true,
+        ..Faults::default()
+    });
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::Device);
+    // Bounded: a keeper stuck on its own lock fails here instead of hanging.
+    for _ in 0..3 {
+        assert!(rig.answers(|keeper| keeper.wait_for_turn(BOUND / 2)));
+    }
+    // The retry made inside the first reopen reaches a later turn.
+    assert_eq!(rig.reopens(), [RetryCause::Device, RetryCause::User]);
+}
+
+#[test]
+fn a_source_without_reopen_ignores_the_retry() {
+    let mut rig = rig_with_faults(Faults {
+        no_reopen: true,
+        ..Faults::default()
+    });
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.closed(), 0);
+}
+
+#[test]
+fn attach_is_called_once_before_the_first_start() {
+    let rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    rig.stopped();
+    rig.show();
+    rig.running(2);
+    assert_eq!(*rig.retry.attaches.lock().unwrap(), [0]);
+}
+
+#[test]
+fn a_retry_through_the_handle_from_another_thread_rearms() {
+    let rig = failed_with(ABSENT);
+    let handle = rig.handle();
+    std::thread::spawn(move || handle.retry(RetryCause::User))
+        .join()
+        .unwrap();
+    rig.running(1);
+}
+
+#[test]
+fn a_retry_after_the_keeper_is_dropped_does_nothing() {
+    fn assert_shareable<T: Send + Sync + Clone>() {}
+    assert_shareable::<RetryHandle>();
+    let mut rig = failed_with(ABSENT);
+    let handle = rig.handle();
+    drop(rig.keeper.take());
+    rig.source_dropped
+        .recv_timeout(GUARD)
+        .expect("the keeper thread did not end");
+    for cause in [RetryCause::User, RetryCause::Device, RetryCause::Permission] {
+        handle.clone().retry(cause);
+    }
+    assert_eq!(rig.starts(), 1);
 }

@@ -49,16 +49,34 @@
 //! stopping loop (at most the one in inference and the one in the mailbox)
 //! are composed under the settings they were planned with.
 //!
+//! Retries: [`Keeper::retry`] and the source's [`RetryHandle`] count a
+//! [`RetryCause`] and wake the keeper; they open nothing and make no
+//! demand. A failed start is tried again when the window's demand ended
+//! and returned, or when a cause that fits its error counted up since the
+//! counts copied before that start (`may_start`, `rearms`); a loop that
+//! ended by itself only for the user. A running loop that is wanted and
+//! whose status shows a capture error standing (`Status::capture_standing`)
+//! gets a retry that fits that error as one call of [`Started::reopen`]
+//! (the user's fits any error, a permission answer a permission error, a
+//! camera that arrived a "not found" only): the turn compares the counts copied in its look with those the loop last
+//! saw a reopen at (or was started at), calls once with the cause it picks,
+//! and remembers those counts. A retry that meets a healthy loop is kept,
+//! so an event that arrives before its error reaches the status still
+//! reopens once when the error stands. A loop the turn stops gets no
+//! reopen, and the keeper never stops a loop for a capture error.
+//!
 //! Invariants:
 //! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
-//!   [`Keeper::set_settings`], [`Keeper::view`], [`Keeper::take_preview`]
-//!   and dropping the keeper) never wait behind a start, a stop or a join:
-//!   the state's one lock is held only to copy or move small values, never
-//!   across [`LoopSource::start`], [`Pipeline::stop`],
-//!   [`Pipeline::set_settings`], a status read, a [`LoopSignals`] call,
+//!   [`Keeper::set_settings`], [`Keeper::retry`], [`Keeper::view`],
+//!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
+//!   start, a stop or a join: the state's one lock is held only to copy or
+//!   move small values, never across [`LoopSource::start`],
+//!   [`LoopSource::attach`], [`Pipeline::stop`], [`Pipeline::set_settings`],
+//!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   [`PreviewStop::stop`], or the drop of a reader or of the signals;
 //! - a start that failed is not tried again until the window's demand ended
-//!   and returned ([`may_start`]);
+//!   and returned, or a retry that fits it was made (`may_start`); the
+//!   keeper never retries by itself;
 //! - the policy of the last frame the transport accepted (handed to the
 //!   driver, which a reader may still hold) stays known after its loop is
 //!   gone, until a newer loop sends a frame ([`LoopView::published`]), so
@@ -71,7 +89,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use garim_core::{PolicyOutput, Recovery, Stage, StageError};
+use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
 use crate::pipeline::{
@@ -120,6 +138,67 @@ pub trait LoopSource: Send {
     /// already sends frames under the settings read before the start, and
     /// newer settings reach it only when `start` returns.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError>;
+
+    /// Hands the source the handle its callbacks (the system's answer to a
+    /// camera-access question, a camera that arrived) wake the keeper with.
+    /// Called once, on the keeper's thread, before the first start; a panic
+    /// is caught and logged. The default does nothing.
+    ///
+    /// Contract, so that a failed start cannot by itself cause the event
+    /// that re-arms it:
+    /// - `retry(Permission)` only when the system's answer changed (a
+    ///   question that was pending got its answer); never for the answer to
+    ///   a request made while the answer was already decided, and never
+    ///   from inside [`LoopSource::start`] for a state `start` itself
+    ///   reports;
+    /// - `retry(Device)` only for a camera that arrived after the source
+    ///   began listening; never for the cameras present when it began.
+    ///
+    /// The worst case of a source that breaks it: no camera opens (those
+    /// two causes re-arm only starts that opened none), but the starts run
+    /// back to back, as fast as one start runs, not at the keeper's tick;
+    /// each costs a detector build, an access question, a device listing
+    /// and one warning line in the log. And while a capture error stands on
+    /// a wanted loop, each retry that fits it becomes one call of
+    /// [`Started::reopen`]: a source that repeats `retry(Device)` while a
+    /// loop stands on "not found" (or `retry(Permission)` while one stands
+    /// on a permission error) gets a reopen per turn, so the reopen side
+    /// must take repeated calls as one request in flight.
+    fn attach(&mut self, _retry: RetryHandle) {}
+}
+
+/// Why a failed start, or a running camera standing on a capture error, may
+/// now work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RetryCause {
+    /// The system's answer to the camera-access question changed.
+    Permission,
+    /// A camera arrived.
+    Device,
+    /// The user asked to try again.
+    User,
+}
+
+/// Wakes the keeper for a retry from a callback of the source's (see
+/// [`LoopSource::attach`] for when each cause may be used). It holds the
+/// keeper's shared state, not the keeper: a retry after the keeper was
+/// dropped counts and wakes nobody, and does nothing else.
+#[derive(Clone)]
+pub struct RetryHandle {
+    shared: Arc<Shared>,
+}
+
+impl RetryHandle {
+    /// As [`Keeper::retry`].
+    pub fn retry(&self, cause: RetryCause) {
+        self.shared.retry(cause);
+    }
+}
+
+impl std::fmt::Debug for RetryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetryHandle").finish_non_exhaustive()
+    }
 }
 
 /// A loop a [`LoopSource`] started.
@@ -136,6 +215,22 @@ pub struct Started {
     pub pipeline: Pipeline,
     /// What the loop's transport reports.
     pub signals: Arc<dyn LoopSignals>,
+    /// Asks the capture side to reopen the camera inside the running loop,
+    /// for a retry that reaches the loop while its status shows a capture
+    /// error standing (`Status::capture_standing`). Called on the keeper's
+    /// thread, with the keeper's lock released, while the camera is open;
+    /// dropped after the camera is closed.
+    ///
+    /// Contract: it only queues the request with something that cannot
+    /// wait (an atomic, a `try_send`, a send on an unbounded channel) and
+    /// returns; it looks nothing up and opens nothing. It may be called
+    /// again, once per turn, while an earlier request is still in flight
+    /// (see [`LoopSource::attach`]'s worst case): the reopen side takes
+    /// repeated calls as that one request. The keeper's turns
+    /// wait for it, so a call that blocks stalls every start and stop. A
+    /// panic is caught and logged once per loop. `None` from a source that
+    /// cannot reopen: a retry then does not reach the running loop.
+    pub reopen: Option<Box<dyn FnMut(RetryCause) + Send>>,
 }
 
 /// What the running loop's transport reports. None of the three blocks, and
@@ -204,6 +299,8 @@ struct Shared {
     /// Whether a panic of the current loop's signals was logged, so a
     /// signals object that panics on every call logs once per loop.
     signals_panic_logged: AtomicBool,
+    /// The same for the current loop's `reopen`.
+    reopen_panic_logged: AtomicBool,
 }
 
 struct State {
@@ -219,7 +316,8 @@ struct State {
     last_pass: Option<Instant>,
     /// One more whenever the window stops counting as shown.
     demand_epoch: u64,
-    failed_in_epoch: Option<u64>,
+    failed: Option<Failed>,
+    retries: Retries,
     settings: pipeline::Settings,
     settings_dirty: bool,
     last_published: Option<PolicyOutput>,
@@ -244,13 +342,120 @@ pub fn loop_wanted(shown: bool, kept_by_a_reader: bool) -> bool {
     shown || kept_by_a_reader
 }
 
-/// Whether a start may be tried: none failed in the current demand epoch.
-/// A failed start is tried again only after the demand ended and returned
-/// (the window was not shown, then shown again); the keeper does not retry
-/// by itself for any `Recovery` value. Recovering while the window stays
-/// open is a later decision.
-pub fn may_start(failed_in_epoch: Option<u64>, demand_epoch: u64) -> bool {
-    failed_in_epoch != Some(demand_epoch)
+/// How many retries of each cause were made since the keeper began. The
+/// counts only grow.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Retries {
+    pub(crate) permission: u64,
+    pub(crate) device: u64,
+    pub(crate) user: u64,
+}
+
+impl Retries {
+    pub(crate) fn count(self, cause: RetryCause) -> u64 {
+        match cause {
+            RetryCause::Permission => self.permission,
+            RetryCause::Device => self.device,
+            RetryCause::User => self.user,
+        }
+    }
+
+    fn add(&mut self, cause: RetryCause) {
+        let count = match cause {
+            RetryCause::Permission => &mut self.permission,
+            RetryCause::Device => &mut self.device,
+            RetryCause::User => &mut self.user,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    /// Whether `cause` counted up since `earlier`.
+    fn grew_since(self, earlier: Retries, cause: RetryCause) -> bool {
+        self.count(cause) > earlier.count(cause)
+    }
+}
+
+/// A start that failed, or a loop that ended by itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Failed {
+    /// The demand epoch it happened in.
+    pub(crate) epoch: u64,
+    /// The counts a retry must exceed: for a start, those copied before
+    /// [`LoopSource::start`] was called (a retry made during the start is
+    /// not lost); for a loop that ended, those of the turn that saw it end
+    /// (a retry made while it ran does not restart it).
+    pub(crate) retries: Retries,
+    pub(crate) error: StageError,
+    /// A loop that ended by itself rather than a start that failed.
+    pub(crate) ended_by_itself: bool,
+}
+
+/// Whether a start may be tried: nothing failed; or the demand's epoch
+/// changed since it failed (the window was not shown, then shown again);
+/// or a cause that re-arms that failure (`rearms`) counted up since the
+/// counts kept in it. A loop that ended by itself is re-armed by the user
+/// only, whatever its error: it opened the camera, so a device or
+/// permission event says nothing about why it ended. The keeper never
+/// retries by itself for any `Recovery` value, and is asked only while a
+/// loop is wanted: a retry never makes a demand.
+pub(crate) fn may_start(failed: Option<&Failed>, epoch: u64, retries: Retries) -> bool {
+    let Some(failed) = failed else {
+        return true;
+    };
+    if failed.epoch != epoch {
+        return true;
+    }
+    let grew = |cause| retries.grew_since(failed.retries, cause);
+    if failed.ended_by_itself {
+        return grew(RetryCause::User);
+    }
+    [RetryCause::Permission, RetryCause::Device, RetryCause::User]
+        .into_iter()
+        .any(|cause| grew(cause) && rearms(&failed.error, cause))
+}
+
+/// Whether `cause` re-arms a start that failed with `error`. The user
+/// re-arms every failure; a permission answer re-arms a permission error
+/// and a "not found" (a system that hides cameras until access is granted
+/// answers "not found" first); a camera that arrived re-arms a "not found"
+/// only. Nothing else re-arms: a busy camera, a model that cannot be built
+/// and an output that failed are not changed by either event.
+pub(crate) fn rearms(error: &StageError, cause: RetryCause) -> bool {
+    let by_event = match error.stage {
+        Stage::Capture(kind) => match kind {
+            CaptureErrorKind::Permission => cause == RetryCause::Permission,
+            CaptureErrorKind::NotFound => true,
+            CaptureErrorKind::Busy
+            | CaptureErrorKind::FormatNotOffered
+            | CaptureErrorKind::Timeout
+            | CaptureErrorKind::Other => false,
+        },
+        Stage::Detect
+        | Stage::Track
+        | Stage::Segment
+        | Stage::Pose
+        | Stage::Render
+        | Stage::Output => false,
+    };
+    cause == RetryCause::User || by_event
+}
+
+/// The cause a retry reaches a loop standing on a capture error of `kind`
+/// with, if one counted up since `seen`: `User` fits any kind, `Permission`
+/// only a permission error, `Device` only a "not found" (as for a failed
+/// start, `rearms`: a camera that arrived says nothing about a busy one,
+/// and reopening on it at every event could make the camera's light blink).
+/// When several fit, `User` first (the capture side acts on the user's
+/// request where it ignores an event).
+fn reopen_cause(kind: CaptureErrorKind, seen: Retries, now: Retries) -> Option<RetryCause> {
+    let fits = |cause| match cause {
+        RetryCause::User => true,
+        RetryCause::Permission => kind == CaptureErrorKind::Permission,
+        RetryCause::Device => kind == CaptureErrorKind::NotFound,
+    };
+    [RetryCause::User, RetryCause::Permission, RetryCause::Device]
+        .into_iter()
+        .find(|&cause| fits(cause) && now.grew_since(seen, cause))
 }
 
 /// What the keeper does on one turn.
@@ -293,6 +498,7 @@ impl Keeper {
             state: Mutex::new(State::new(settings)),
             changed: Condvar::new(),
             signals_panic_logged: AtomicBool::new(false),
+            reopen_panic_logged: AtomicBool::new(false),
         });
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -322,6 +528,17 @@ impl Keeper {
         state.last_pass = None;
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
         self.shared.poke(state);
+    }
+
+    /// Something happened that may let a failed start, or a camera standing
+    /// on a capture error, work now: counts one `cause` and wakes the
+    /// keeper. Callable from any thread; never waits behind a start, a stop
+    /// or a join (a short lock, as [`Keeper::not_shown`]). Opens nothing by
+    /// itself and makes no demand: with the window hidden and no reader
+    /// keeping a loop, nothing starts. Which cause re-arms which failure is
+    /// `may_start`'s; how a running loop gets it, the module doc's.
+    pub fn retry(&self, cause: RetryCause) {
+        self.shared.retry(cause);
     }
 
     /// New settings for the running loop and for loops started later.
@@ -449,7 +666,8 @@ impl State {
             signals: None,
             last_pass: None,
             demand_epoch: 0,
-            failed_in_epoch: None,
+            failed: None,
+            retries: Retries::default(),
             settings,
             settings_dirty: false,
             last_published: None,
@@ -471,6 +689,13 @@ impl Shared {
     fn poke(&self, mut state: MutexGuard<'_, State>) {
         state.poked = true;
         self.announce(state);
+    }
+
+    /// Counts one `cause` and wakes the keeper thread.
+    fn retry(&self, cause: RetryCause) {
+        let mut state = self.lock();
+        state.retries.add(cause);
+        self.poke(state);
     }
 
     /// Runs a call of the loop's signals, turning a panic into `None` and
@@ -496,22 +721,34 @@ struct Current {
     // Fields drop in declaration order and `Pipeline`'s drop joins: if this
     // thread ever unwinds, the camera must close before the join.
     camera: Box<dyn Send>,
+    reopen: Option<Box<dyn FnMut(RetryCause) + Send>>,
     pipeline: Pipeline,
     handle: StatusHandle,
     stopper: Option<PreviewStop>,
     signals: Arc<dyn LoopSignals>,
+    /// The counts a retry must exceed to reach this loop as a reopen: those
+    /// copied for its start, then those of the turn that last called
+    /// `reopen`. A retry that meets a healthy loop is not used up.
+    reopen_seen: Retries,
 }
 
 /// What one turn read under the lock.
 struct Look {
     shown: bool,
     demand_epoch: u64,
-    failed_in_epoch: Option<u64>,
+    failed: Option<Failed>,
+    retries: Retries,
     quit: bool,
 }
 
 /// The keeper thread.
-fn run(shared: &Shared, mut source: Box<dyn LoopSource>) {
+fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>) {
+    let handle = RetryHandle {
+        shared: Arc::clone(shared),
+    };
+    if catch_unwind(AssertUnwindSafe(|| source.attach(handle))).is_err() {
+        tracing::error!("attaching the loop's source panicked");
+    }
     let mut current: Option<Current> = None;
     let mut was_shown = false;
     loop {
@@ -547,28 +784,15 @@ fn look(shared: &Shared, was_shown: &mut bool) -> Look {
     Look {
         shown,
         demand_epoch: state.demand_epoch,
-        failed_in_epoch: state.failed_in_epoch,
+        failed: state.failed,
+        retries: state.retries,
         quit: state.quit,
     }
 }
 
 fn turn(shared: &Shared, source: &mut dyn LoopSource, current: &mut Option<Current>, look: &Look) {
-    let mut failed_in_epoch = look.failed_in_epoch;
-    let mut kept = false;
-    if let Some(running) = current.take() {
-        let status = running.handle.status();
-        remember_published(shared, &status);
-        if status.running {
-            kept = keeps_loop(shared, running.signals.as_ref());
-            *current = Some(running);
-        } else {
-            tracing::warn!("the frame loop ended by itself");
-            stop(shared, running);
-            failed(shared, died_because(&status), look.demand_epoch);
-            failed_in_epoch = Some(look.demand_epoch);
-        }
-    }
-    let allowed = may_start(failed_in_epoch, look.demand_epoch);
+    let (kept, failed) = look_at_running(shared, current, look);
+    let allowed = may_start(failed.as_ref(), look.demand_epoch, look.retries);
     let wanted = loop_wanted(look.shown, kept);
     let step = step(wanted, look.shown, current.is_some(), allowed);
     match step {
@@ -590,6 +814,57 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, current: &mut Option<Curre
     }
 }
 
+/// Reads the running loop's status: a loop that ended by itself is stopped
+/// and recorded as failed with the counts of this turn's look; a loop that
+/// runs is asked whether a reader keeps it, and gets a retry as a reopen
+/// if it is wanted on this turn. Returns whether a reader keeps it, and
+/// what failed as this turn knows it.
+fn look_at_running(
+    shared: &Shared,
+    current: &mut Option<Current>,
+    look: &Look,
+) -> (bool, Option<Failed>) {
+    let Some(mut running) = current.take() else {
+        return (false, look.failed);
+    };
+    let status = running.handle.status();
+    remember_published(shared, &status);
+    if !status.running {
+        tracing::warn!("the frame loop ended by itself");
+        stop(shared, running);
+        let error = died_because(&status);
+        let failed = failed(shared, error, look.demand_epoch, true, look.retries);
+        return (false, Some(failed));
+    }
+    let kept = keeps_loop(shared, running.signals.as_ref());
+    // A loop that is not wanted is stopped by this same turn: no reopen.
+    if loop_wanted(look.shown, kept)
+        && let Some(kind) = status.capture_standing
+    {
+        forward_retry(shared, &mut running, kind, look.retries);
+    }
+    *current = Some(running);
+    (kept, look.failed)
+}
+
+/// Calls the loop's `reopen` once, with the lock released, when a retry
+/// that fits a standing capture error of `kind` counted up since the loop
+/// last saw one. A panic is logged once per loop (no payload); the keeper
+/// goes on. The keeper never stops a loop for a capture error.
+fn forward_retry(shared: &Shared, running: &mut Current, kind: CaptureErrorKind, retries: Retries) {
+    let Some(reopen) = running.reopen.as_mut() else {
+        return;
+    };
+    let Some(cause) = reopen_cause(kind, running.reopen_seen, retries) else {
+        return;
+    };
+    running.reopen_seen = retries;
+    let called = catch_unwind(AssertUnwindSafe(|| reopen(cause)));
+    if called.is_err() && !shared.reopen_panic_logged.swap(true, Ordering::Relaxed) {
+        tracing::error!("asking the camera to reopen panicked");
+    }
+}
+
 /// Hands `running` the newest settings if they changed since a loop last
 /// got them: taken and marked clean in one critical section, applied after
 /// it. Only the keeper thread applies settings, and always the newest, so
@@ -608,36 +883,47 @@ fn apply_pending_settings(shared: &Shared, running: &Current) {
 }
 
 /// Starts a loop with the current settings and publishes it to the window
-/// in one critical section; `None` after recording why it failed.
+/// in one critical section; `None` after recording why it failed. The
+/// retry counts are copied in the same critical section as the settings,
+/// before the source is called, so a retry made during the start re-arms
+/// it once it failed.
 fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Current> {
-    let settings = {
+    let (settings, retries) = {
         let mut state = shared.lock();
         state.phase = Phase::Starting;
         state.start_error = None;
         state.settings_dirty = false;
-        let settings = state.settings;
+        let copied = (state.settings, state.retries);
         shared.announce(state);
-        settings
+        copied
     };
     let started = match catch_unwind(AssertUnwindSafe(|| source.start(settings))) {
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(shared, error, epoch);
+            failed(shared, error, epoch, false, retries);
             return None;
         }
         Err(_) => {
             tracing::error!("starting the frame loop panicked");
-            failed(shared, KEEPER_FATAL, epoch);
+            failed(shared, KEEPER_FATAL, epoch, false, retries);
             return None;
         }
     };
+    Some(publish(shared, started, retries))
+}
+
+/// Hands a started loop's reader, status and signals to the window in one
+/// critical section, and keeps the rest on the keeper's thread.
+fn publish(shared: &Shared, started: Started, retries: Retries) -> Current {
     let Started {
         mut pipeline,
         signals,
         camera,
+        reopen,
     } = started;
     shared.signals_panic_logged.store(false, Ordering::Relaxed);
+    shared.reopen_panic_logged.store(false, Ordering::Relaxed);
     let reader = pipeline.take_preview();
     let stopper = reader.as_ref().map(PreviewReader::stopper);
     let handle = pipeline.status_handle();
@@ -649,13 +935,15 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
     state.stopper = stopper.clone();
     state.phase = Phase::Running;
     shared.announce(state);
-    Some(Current {
+    Current {
         camera,
+        reopen,
         pipeline,
         handle,
         stopper,
         signals,
-    })
+        reopen_seen: retries,
+    }
 }
 
 /// Stops `running` on this thread. The window sees `Stopping` first; then
@@ -665,10 +953,12 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
 fn stop(shared: &Shared, running: Current) {
     let Current {
         camera,
+        reopen,
         pipeline,
         handle,
         stopper,
         signals,
+        reopen_seen: _,
     } = running;
     let (reader, kept_stopper, kept_signals) = {
         let mut state = shared.lock();
@@ -685,7 +975,7 @@ fn stop(shared: &Shared, running: Current) {
         stopper.stop();
     }
     close_camera(camera);
-    drop((reader, kept_stopper, kept_signals, stopper, signals));
+    drop((reader, kept_stopper, kept_signals, stopper, signals, reopen));
     pipeline.stop();
     let last = handle.status();
     let kept_handle = {
@@ -709,13 +999,27 @@ fn close_camera(camera: Box<dyn Send>) {
     }
 }
 
-/// Records a failed start, or a loop that ended by itself, in `epoch`.
-fn failed(shared: &Shared, error: StageError, epoch: u64) {
+/// Records a failed start, or a loop that ended by itself, in `epoch` with
+/// the retry counts a retry must exceed to re-arm it; returns the record.
+fn failed(
+    shared: &Shared,
+    error: StageError,
+    epoch: u64,
+    ended_by_itself: bool,
+    retries: Retries,
+) -> Failed {
+    let failed = Failed {
+        epoch,
+        retries,
+        error,
+        ended_by_itself,
+    };
     let mut state = shared.lock();
     state.phase = Phase::Idle;
     state.start_error = Some(error);
-    state.failed_in_epoch = Some(epoch);
+    state.failed = Some(failed);
     shared.announce(state);
+    failed
 }
 
 /// Keeps what a reader last took, so a loop's `None` never erases it.
@@ -789,16 +1093,179 @@ mod tests {
         assert_eq!(step(wanted, false, true, true), Step::EndPreviewDemand);
     }
 
+    fn failed_in(epoch: u64, error: StageError, ended_by_itself: bool) -> Failed {
+        Failed {
+            epoch,
+            retries: Retries::default(),
+            error,
+            ended_by_itself,
+        }
+    }
+
+    fn one_more(cause: RetryCause) -> Retries {
+        let mut retries = Retries::default();
+        retries.add(cause);
+        retries
+    }
+
     #[test]
     fn a_failed_start_is_not_tried_again_until_the_demand_returns() {
-        assert!(!may_start(Some(3), 3));
-        assert!(may_start(Some(3), 4));
-        assert!(may_start(None, 3));
+        let none = Retries::default();
+        let failed = failed_in(3, KEEPER_FATAL, false);
+        assert!(!may_start(Some(&failed), 3, none));
+        assert!(may_start(Some(&failed), 4, none));
+        assert!(may_start(None, 3, none));
         assert_eq!(
-            step(true, true, false, may_start(Some(3), 3)),
+            step(true, true, false, may_start(Some(&failed), 3, none)),
             Step::Nothing
         );
-        assert_eq!(step(true, true, false, may_start(Some(3), 4)), Step::Start);
+        assert_eq!(
+            step(true, true, false, may_start(Some(&failed), 4, none)),
+            Step::Start
+        );
+    }
+
+    const CAUSES: [RetryCause; 3] = [RetryCause::Permission, RetryCause::Device, RetryCause::User];
+
+    const KINDS: [CaptureErrorKind; 6] = [
+        CaptureErrorKind::Permission,
+        CaptureErrorKind::NotFound,
+        CaptureErrorKind::Busy,
+        CaptureErrorKind::FormatNotOffered,
+        CaptureErrorKind::Timeout,
+        CaptureErrorKind::Other,
+    ];
+
+    const OTHER_STAGES: [Stage; 6] = [
+        Stage::Detect,
+        Stage::Track,
+        Stage::Segment,
+        Stage::Pose,
+        Stage::Render,
+        Stage::Output,
+    ];
+
+    const RECOVERIES: [Recovery; 5] = [
+        Recovery::Retry,
+        Recovery::Restart,
+        Recovery::WaitForUser,
+        Recovery::WaitForDevice,
+        Recovery::Fatal,
+    ];
+
+    /// The table of the design, row by row: (permission, device, user).
+    fn expected_row(stage: Stage) -> (bool, bool, bool) {
+        match stage {
+            Stage::Capture(CaptureErrorKind::Permission) => (true, false, true),
+            Stage::Capture(CaptureErrorKind::NotFound) => (true, true, true),
+            Stage::Capture(
+                CaptureErrorKind::Busy
+                | CaptureErrorKind::FormatNotOffered
+                | CaptureErrorKind::Timeout
+                | CaptureErrorKind::Other,
+            ) => (false, false, true),
+            Stage::Detect
+            | Stage::Track
+            | Stage::Segment
+            | Stage::Pose
+            | Stage::Render
+            | Stage::Output => (false, false, true),
+        }
+    }
+
+    fn every_error() -> impl Iterator<Item = StageError> {
+        let stages = KINDS.map(Stage::Capture).into_iter().chain(OTHER_STAGES);
+        stages.flat_map(|stage| RECOVERIES.map(|recovery| StageError { stage, recovery }))
+    }
+
+    #[test]
+    fn rearms_table() {
+        for error in every_error() {
+            let row = (
+                rearms(&error, RetryCause::Permission),
+                rearms(&error, RetryCause::Device),
+                rearms(&error, RetryCause::User),
+            );
+            assert_eq!(row, expected_row(error.stage), "{error:?}");
+        }
+        // A start that panicked is recorded as this error: the user only.
+        assert_eq!(
+            CAUSES.map(|cause| rearms(&KEEPER_FATAL, cause)),
+            [false, false, true]
+        );
+    }
+
+    #[test]
+    fn a_failed_start_may_start_again_for_a_new_demand_or_a_cause_that_rearms_it() {
+        let none = Retries::default();
+        for error in every_error() {
+            for ended_by_itself in [false, true] {
+                let failed = failed_in(3, error, ended_by_itself);
+                let case = format!("{error:?}, ended by itself {ended_by_itself}");
+                assert!(!may_start(Some(&failed), 3, none), "{case}");
+                assert!(may_start(Some(&failed), 4, none), "{case}");
+                for cause in CAUSES {
+                    let expected = if ended_by_itself {
+                        cause == RetryCause::User
+                    } else {
+                        rearms(&error, cause)
+                    };
+                    let grown = one_more(cause);
+                    assert_eq!(
+                        may_start(Some(&failed), 3, grown),
+                        expected,
+                        "{case}, {cause:?}"
+                    );
+                    // Counts equal to those kept re-arm nothing.
+                    let seen = Failed {
+                        retries: grown,
+                        ..failed
+                    };
+                    assert!(!may_start(Some(&seen), 3, grown), "{case}, {cause:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retry_reaches_a_standing_error_with_the_first_cause_that_fits() {
+        let none = Retries::default();
+        for kind in KINDS {
+            assert_eq!(reopen_cause(kind, none, none), None, "{kind:?}");
+            let all = Retries {
+                permission: 1,
+                device: 1,
+                user: 1,
+            };
+            assert_eq!(reopen_cause(kind, none, all), Some(RetryCause::User));
+            assert_eq!(reopen_cause(kind, all, all), None, "{kind:?}");
+            let permission_fits = kind == CaptureErrorKind::Permission;
+            let device_fits = kind == CaptureErrorKind::NotFound;
+            let device = one_more(RetryCause::Device);
+            assert_eq!(
+                reopen_cause(kind, none, device),
+                device_fits.then_some(RetryCause::Device),
+                "{kind:?}"
+            );
+            let permission = one_more(RetryCause::Permission);
+            assert_eq!(
+                reopen_cause(kind, none, permission),
+                permission_fits.then_some(RetryCause::Permission),
+                "{kind:?}"
+            );
+            // Both events: the one that fits, if any (no kind fits both).
+            let both = Retries {
+                device: 1,
+                permission: 1,
+                user: 0,
+            };
+            let expected = match (permission_fits, device_fits) {
+                (true, _) => Some(RetryCause::Permission),
+                (false, true) => Some(RetryCause::Device),
+                (false, false) => None,
+            };
+            assert_eq!(reopen_cause(kind, none, both), expected, "{kind:?}");
+        }
     }
 
     #[test]

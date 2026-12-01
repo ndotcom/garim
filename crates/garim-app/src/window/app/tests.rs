@@ -191,6 +191,7 @@ impl LoopSource for ReadingSource {
             pipeline,
             signals: Arc::new(CountSignals(Arc::clone(&self.count), self.keep_unknown)),
             camera: Box::new(Closes(Arc::clone(&self.camera))),
+            reopen: None,
         })
     }
 }
@@ -559,7 +560,7 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
     }
 }
 
-/// A failed start is tried again only after the window's demand ended
+/// With no retry, a failed start is tried again only after the window's demand ended
 /// (`keeper::may_start`), so a retry on the next pass shows that `logic`
 /// ended it; with `None` or `Some(true)` it does not.
 #[test]
@@ -634,7 +635,7 @@ fn close_with_a_tray_hides_and_ends_the_demand_in_the_same_pass() {
     assert!(sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
     assert!(sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
     assert!(app.hidden);
-    // Only an end of the demand re-arms the failed start
+    // With no retry, only an end of the demand re-arms the failed start
     // (`keeper::may_start`), and the lease has not lapsed: a pass of the
     // preview now tries again only if hiding ended the demand at once.
     assert!(app.keeper.wait_for_turn(GUARD));

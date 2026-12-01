@@ -907,6 +907,7 @@ impl LoopSource for FeedSource {
             pipeline,
             signals,
             camera,
+            reopen: None,
         })
     }
 }

@@ -364,6 +364,7 @@ where
                 watch: self.watch,
             }),
             camera: Box::new(camera),
+            reopen: None,
         })
     }
 }
