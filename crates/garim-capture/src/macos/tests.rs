@@ -745,4 +745,5 @@ fn frame_path_does_not_allocate() {
     }
 }
 
+mod log_count;
 mod teardown;
