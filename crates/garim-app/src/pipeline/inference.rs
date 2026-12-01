@@ -14,7 +14,7 @@ use std::time::Duration;
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
     CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, PersonSignal, PolicyInput, Recovery,
-    StageError,
+    Stage, StageError,
 };
 use garim_vision::FaceTracker;
 
@@ -98,6 +98,7 @@ fn hand_over(
         Err(_) => (context.clock)(),
     };
     let capture = next.as_ref().err().copied();
+    let standing = standing_after(context, &next);
     let returned = context.shared.slot.put(Pair {
         frame: next,
         plan,
@@ -105,12 +106,38 @@ fn hand_over(
     });
     context.shared.update_status(|status| {
         status.capture = capture;
+        if let Some(standing) = standing {
+            status.capture_standing = standing;
+        }
         if let Some(state) = inference {
             status.inference = state;
         }
         status.dropped_pairs += u64::from(returned.displaced);
     });
     returned.plan
+}
+
+/// What `next` makes of `Status::capture_standing`, or `None` to leave it:
+/// a capture error other than a timeout stands, a frame at the loop's size
+/// clears it, and anything else (a timeout, another stage's error, a frame
+/// of another size) changes nothing.
+fn standing_after(
+    context: &Context,
+    next: &Result<PooledFrame, StageError>,
+) -> Option<Option<CaptureErrorKind>> {
+    match next {
+        Err(StageError {
+            stage: Stage::Capture(CaptureErrorKind::Timeout),
+            ..
+        }) => None,
+        Err(StageError {
+            stage: Stage::Capture(kind),
+            ..
+        }) => Some(Some(*kind)),
+        Err(_) => None,
+        Ok(frame) if frame.stamp().size() == context.size => Some(None),
+        Ok(_) => None,
+    }
 }
 
 impl<D, F> Stages<D, F>

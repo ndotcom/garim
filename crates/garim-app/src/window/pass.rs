@@ -370,6 +370,7 @@ mod tests {
             published: None,
             fallback: None,
             capture: None,
+            capture_standing: None,
             inference: InferenceState::Running,
             output: None,
             running: true,

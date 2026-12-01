@@ -2,7 +2,7 @@
 //! What the loop reports to the app: what was last sent and why, and how
 //! each stage is doing. Holds no pixel, rect, landmark or device id.
 
-use garim_core::{Fallback, PolicyOutput, StageError};
+use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, StageError};
 
 /// How the inference side is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,20 @@ pub struct Status {
     pub fallback: Option<Fallback>,
     /// The last capture error, cleared by the next frame.
     pub capture: Option<StageError>,
+    /// The kind of the capture error that still stands: set by a capture
+    /// error that is not a timeout, kept through timeouts, errors of other
+    /// stages and frames of another size than the loop runs at, and cleared
+    /// by the first frame at that size (whatever the detector then does).
+    /// `None` when a loop starts. A kind only, never a device or a path.
+    ///
+    /// Why it exists beside `capture`: what the capture side answers after
+    /// an error differs by backend (a timeout on Linux, Windows and the
+    /// fake; the macOS timeout hook can repeat `NotFound`; a closed camera
+    /// answers `Other` each time), and `capture` holds only the last
+    /// answer, so a timeout after the error would erase it there. This is
+    /// the one fact that says the error still stands whatever the backend
+    /// repeats.
+    pub capture_standing: Option<CaptureErrorKind>,
     /// The inference side.
     pub inference: InferenceState,
     /// The last error of the output side: making or starting the camera,
@@ -85,6 +99,7 @@ impl Status {
         published: None,
         fallback: None,
         capture: None,
+        capture_standing: None,
         inference: InferenceState::Unavailable,
         output: None,
         running: true,
