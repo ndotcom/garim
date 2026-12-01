@@ -19,7 +19,7 @@ pub(crate) mod media_foundation;
 /// Two rates closer than this are the same rate (Chromium's
 /// `kFrameRateEpsilon`, `video_capture_device_avfoundation_mac.mm`): a
 /// device lists 30 as 30.000030518.
-const RATE_EPSILON: f64 = 0.001;
+pub(crate) const RATE_EPSILON: f64 = 0.001;
 
 /// The device format to open and, within it, the rate range to set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
