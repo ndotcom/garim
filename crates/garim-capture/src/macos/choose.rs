@@ -9,9 +9,9 @@ use std::num::NonZeroU32;
 use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2_av_foundation::AVAuthorizationStatus;
 
-use crate::capture::{Device, DeviceFormat, DeviceId};
-use crate::choose::Choice;
-use crate::convert::{ColourRange, Layout};
+use crate::capture::{Device, DeviceFormat, DeviceId, RateRange};
+use crate::choose::{Choice, RATE_EPSILON};
+use crate::convert::{ColourRange, Layout, centred_crop};
 
 /// Garim Camera's device id (`platform/macos/CameraExtension/CameraIdentity.swift`,
 /// `scripts/run_spike_s3.sh`). Garim never captures from its own output.
@@ -57,6 +57,56 @@ pub(crate) fn choose_format(
     fps: NonZeroU32,
 ) -> Result<Choice, StageError> {
     crate::choose::choose_format(formats, output, fps, rank)
+}
+
+/// The frame duration to fix the chosen range at, set as both the minimum
+/// and the maximum. AVFoundation checks a duration against the range's own
+/// `CMTime`s exactly, while the chooser compares rates as `f64` within
+/// [`RATE_EPSILON`]; so a request at or past an end of the range takes that
+/// end's own duration, and a `CMTime` is only built from a whole rate that
+/// lies strictly inside the range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FrameDuration {
+    /// The range's `minFrameDuration`: its highest rate.
+    Fastest,
+    /// The range's `maxFrameDuration`: its lowest rate.
+    Slowest,
+    /// One frame every `1 / fps` seconds.
+    Whole(NonZeroU32),
+}
+
+/// Which duration runs `range` at the requested `fps`: `Fastest` for a
+/// range of one rate, or for a request within the epsilon of the highest
+/// rate or above it; `Slowest` for one within the epsilon of the lowest
+/// rate or below it; otherwise `Whole(fps)`. A range whose ends are
+/// reversed counts as one rate (`Fastest`); a range with a NaN end gets
+/// `Whole(fps)`, which the device's setter then refuses, so the open fails
+/// with `Other` and the tear-down unlocks the device.
+pub(crate) fn frame_duration(range: RateRange, fps: NonZeroU32) -> FrameDuration {
+    let requested = f64::from(fps.get());
+    let one_rate = range.max_fps - range.min_fps <= RATE_EPSILON;
+    if one_rate || requested >= range.max_fps - RATE_EPSILON {
+        FrameDuration::Fastest
+    } else if requested <= range.min_fps + RATE_EPSILON {
+        FrameDuration::Slowest
+    } else {
+        FrameDuration::Whole(fps)
+    }
+}
+
+/// The open's verdict on the format the device runs in once started: it
+/// must crop to the output as the hand-off does (`convert::centred_crop`),
+/// or every buffer would be refused. `active` is `None` when the active
+/// format cannot be described. Fails with `capture(FormatNotOffered)`
+/// (`Restart`). The code is not compared: buffers arrive in the code the
+/// output's settings ask for, whatever the device format's own code.
+pub(crate) fn check_active(active: Option<FrameSize>, output: FrameSize) -> Result<(), StageError> {
+    let fits = active.is_some_and(|size| centred_crop(size, output).is_some());
+    if fits {
+        Ok(())
+    } else {
+        Err(StageError::capture(CaptureErrorKind::FormatNotOffered))
+    }
 }
 
 /// The pixel format to ask the system for: the chosen format's own code
@@ -115,7 +165,7 @@ mod tests {
     use garim_core::Recovery;
 
     use super::*;
-    use crate::capture::{Capture, RateRange};
+    use crate::capture::Capture;
 
     fn size(width: u32, height: u32) -> FrameSize {
         FrameSize::new(width, height).unwrap()
@@ -221,6 +271,90 @@ mod tests {
             assert_eq!(error, StageError::capture(CaptureErrorKind::Permission));
             assert_eq!(error.recovery, Recovery::WaitForUser);
         }
+    }
+
+    fn duration(min_fps: f64, max_fps: f64, fps: u32) -> FrameDuration {
+        frame_duration(
+            RateRange { min_fps, max_fps },
+            NonZeroU32::new(fps).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_single_rate_range_takes_its_own_duration() {
+        assert_eq!(duration(29.97, 29.97, 30), FrameDuration::Fastest);
+        // Below a single rate too: both ends are the same duration.
+        assert_eq!(duration(10.0, 10.0, 5), FrameDuration::Fastest);
+    }
+
+    #[test]
+    fn a_span_runs_at_the_requested_whole_rate() {
+        assert_eq!(
+            duration(5.0, 60.0, 30),
+            FrameDuration::Whole(NonZeroU32::new(30).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_request_within_epsilon_above_the_fastest_takes_the_range_own_duration() {
+        assert_eq!(duration(5.0, 29.999_5, 30), FrameDuration::Fastest);
+    }
+
+    #[test]
+    fn a_request_below_a_fractional_slowest_takes_the_range_own_duration() {
+        assert_eq!(duration(7.5, 30.0, 5), FrameDuration::Slowest);
+        assert_eq!(duration(7.500_001_875, 30.0, 7), FrameDuration::Slowest);
+    }
+
+    #[test]
+    fn a_request_just_inside_an_end_within_epsilon_takes_that_end() {
+        assert_eq!(duration(5.0, 30.000_5, 30), FrameDuration::Fastest);
+        assert_eq!(duration(29.999_5, 60.0, 30), FrameDuration::Slowest);
+    }
+
+    #[test]
+    fn a_range_that_is_not_a_number_asks_for_the_whole_rate() {
+        let whole = FrameDuration::Whole(NonZeroU32::new(30).unwrap());
+        assert_eq!(duration(f64::NAN, 60.0, 30), whole);
+        assert_eq!(duration(5.0, f64::NAN, 30), whole);
+    }
+
+    #[test]
+    fn a_request_past_the_fastest_takes_the_fastest() {
+        assert_eq!(duration(5.0, 30.0, 60), FrameDuration::Fastest);
+    }
+
+    #[test]
+    fn a_camera_running_in_a_size_that_cannot_be_cropped_fails_the_open() {
+        // 1920x1080 is what the webcam ran in when asked for 1280x720
+        // without the device lock: a crop keeps one side whole, so it fails.
+        for active in [size(1920, 1080), size(640, 480), size(1282, 721)] {
+            assert_eq!(
+                check_active(Some(active), size(1280, 720)),
+                Err(StageError::capture(CaptureErrorKind::FormatNotOffered)),
+                "{active:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_camera_running_in_a_croppable_size_opens() {
+        assert_eq!(check_active(Some(size(1280, 960)), size(1280, 720)), Ok(()));
+    }
+
+    #[test]
+    fn the_chosen_size_opens() {
+        assert_eq!(check_active(Some(size(640, 480)), size(640, 480)), Ok(()));
+    }
+
+    #[test]
+    fn an_active_format_that_cannot_be_read_fails_the_open() {
+        let error = check_active(None, size(1280, 720)).unwrap_err();
+        assert_eq!(
+            error,
+            StageError::capture(CaptureErrorKind::FormatNotOffered)
+        );
+        assert_eq!(error.recovery, Recovery::Restart);
     }
 
     /// The id as `CameraIdentity.swift` spells it: sixteen `0x..` bytes.

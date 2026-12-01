@@ -8,6 +8,32 @@
 //! serial capture queue, into the pool. Errors after open arrive through
 //! notifications and the receivers' timeout hook and reach every receiver.
 //!
+//! The device stays locked for configuration from before `activeFormat` is
+//! set until the camera is closed. A session with no preset that can be
+//! set applies its default preset at `startRunning` and changes an unlocked
+//! device's format (an external webcam asked for 1280x720 ran 1920x1080,
+//! which no crop fits, so every buffer was refused); `InputPriority`, the
+//! preset that would leave the format alone, does not exist on macOS
+//! (`AVCaptureSessionPreset.h`). The cost, in Apple's words
+//! (`AVCaptureDevice.h`, `lockForConfiguration:`): "Clients should only
+//! hold the device lock if they require settable device properties to
+//! remain unchanged. Holding the device lock unnecessarily may degrade
+//! capture quality in other applications sharing the device." OBS does the
+//! same (`plugins/mac-avcapture/OBSAVCapture.m` at obs-studio commit
+//! 6b658101861d406e6e5c0e2d3c99fa094a0bfde4: `configureSession` locks at
+//! `:522`, sets `activeFormat` and both frame durations to one `time` at
+//! `:556-558`, and commits at `:560` without unlocking; the caller starts
+//! the session at `:91-95`; it unlocks only on a device switch (`:201`) or
+//! a return to a preset (`:391`)). OBS's `time` is the user's chosen rate
+//! (`:418`, `:440`) or, when no range holds it, a range's own end duration
+//! (`:500-510`, `fallbackFrameRateForFormat`); Garim asks for a whole rate
+//! instead, so [`choose::frame_duration`] picks a range's own end duration
+//! wherever the request is at or past that end. Fixing the rate also means
+//! the camera cannot lower it in low light. Once running, the open checks
+//! the device's active format and fails with `FormatNotOffered` if no crop
+//! fits it: a camera whose frames would all be refused never counts as
+//! open.
+//!
 //! Invariants: `unsafe` stays in this module; no AVFoundation call is made
 //! while the publisher's lock is held; no camera buffer, plane or pixel
 //! leaves the capture queue or is logged; the frame path allocates nothing.
@@ -20,6 +46,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -38,7 +65,7 @@ use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
-use self::choose::{choose_format, permission_for_status, requested_code};
+use self::choose::{FrameDuration, choose_format, permission_for_status, requested_code};
 use self::delegate::Shared;
 pub use self::delegate::capture_now;
 use self::session::{SessionParts, find_device, observe, set_delegate, timeout_hook};
@@ -89,7 +116,9 @@ impl Capture for AvFoundation {
     /// input; `NotFound` for an unknown id or Garim Camera (checked before
     /// permission, so no prompt); `Permission` unless access is granted
     /// (when undecided, the system's prompt is started and not waited
-    /// for); `FormatNotOffered` when no format crops to the output size;
+    /// for); `FormatNotOffered` when no format crops to the output size,
+    /// or when the started camera runs in a format that does not (the
+    /// session is then torn down);
     /// `Other` for an exception or a session that does not start.
     fn open(
         &self,
@@ -224,30 +253,42 @@ fn open(
     // From here on, every exit, a panic included, drops `parts`, which
     // tears down whatever was started.
     let mut parts = SessionParts::new(session, Arc::clone(&shared), Some(guard));
-    let (requested, active) = start(&mut parts, &device, (format, chosen), choice.rate, &shared)?;
+    let rate = (choice.rate, request.fps);
+    let requested = start(&mut parts, &device, (format, chosen.code), rate, &shared)?;
+    let active = read_back(&device);
+    tracing::info!(
+        chosen_size = ?chosen.size,
+        chosen_code = ?chosen.code,
+        active_size = ?active.map(|active| active.size),
+        active_code = ?active.map(|active| active.code),
+        "camera started"
+    );
+    choose::check_active(active.map(|active| active.size), request.output_size)?;
+    let active = active.ok_or(capture(CaptureErrorKind::FormatNotOffered))?;
     let camera = AvFoundationCamera {
         parts,
         _device: device,
         requested_code: requested,
-        active: active.unwrap_or(active_of(chosen, choice.rate)),
+        active,
     };
     Ok((camera, receivers))
 }
 
 /// Configures the session inside one exception catch, then installs the
 /// observers before `startRunning` so that a start failure that is posted
-/// reaches the receivers. `startRunning` runs after the device lock is
-/// released and the configuration committed, as Apple and Chromium do.
-/// Returns the code asked of the system and the format read back.
+/// reaches the receivers. `startRunning` runs with the configuration
+/// committed and the device still locked, so the session's default preset
+/// cannot replace the chosen format (module doc). Returns the code asked
+/// of the system.
 fn start(
     parts: &mut SessionParts,
     device: &Retained<AVCaptureDevice>,
-    (format, chosen): (&AVCaptureDeviceFormat, &DeviceFormat),
-    rate: usize,
+    format: (&AVCaptureDeviceFormat, [u8; 4]),
+    rate: (usize, NonZeroU32),
     shared: &Arc<Shared>,
-) -> Result<([u8; 4], Option<ActiveFormat>), StageError> {
+) -> Result<[u8; 4], StageError> {
     let configured = objc2::exception::catch(AssertUnwindSafe(|| {
-        configure(parts, device, (format, chosen.code), rate, shared)
+        configure(parts, device, format, rate, shared)
     }));
     let requested = configured.map_err(|_| {
         tracing::warn!("exception while configuring the camera");
@@ -266,16 +307,17 @@ fn start(
     if !matches!(started, Ok(true)) {
         return Err(capture(CaptureErrorKind::Other));
     }
-    Ok((requested, read_back(device, chosen)))
+    Ok(requested)
 }
 
 /// The session's configuration; every step is recorded in `parts` right
-/// after it succeeds.
+/// after it succeeds. The device is left locked, recorded in
+/// `parts.locked_device`, so that the tear-down unlocks it.
 fn configure(
     parts: &mut SessionParts,
     device: &Retained<AVCaptureDevice>,
     (format, native): (&AVCaptureDeviceFormat, [u8; 4]),
-    rate: usize,
+    rate: (usize, NonZeroU32),
     shared: &Arc<Shared>,
 ) -> Result<[u8; 4], StageError> {
     let session = parts.session.clone();
@@ -293,9 +335,6 @@ fn configure(
     // SAFETY: a setter on a live output with a dictionary of the one key
     // the header allows on macOS.
     unsafe { output.setVideoSettings(Some(&video_settings(requested))) };
-    // SAFETY: the device is locked by this function.
-    unsafe { device.unlockForConfiguration() };
-    parts.locked_device = None;
     // SAFETY: the session is inside the configuration begun above.
     unsafe { session.commitConfiguration() };
     parts.configuring = false;
@@ -345,24 +384,48 @@ fn add_output(
     Ok(output)
 }
 
-/// Sets the chosen format and the minimum frame duration of its chosen
-/// range: that range's own `CMTime`, which the header's range check
-/// accepts as is.
+/// Sets the chosen format and fixes its rate: both the minimum and the
+/// maximum frame duration get the one duration [`choose::frame_duration`]
+/// picks, either an end of the chosen range taken as the range's own
+/// `CMTime` or a whole rate strictly inside it, so the header's exact range
+/// check accepts it. Without the maximum the device keeps the range's
+/// lowest rate as its lower bound.
 fn set_format(
     device: &AVCaptureDevice,
     format: &AVCaptureDeviceFormat,
-    rate: usize,
+    (rate, fps): (usize, NonZeroU32),
 ) -> Result<(), StageError> {
     // SAFETY: a getter on a live format.
     let range = unsafe { format.videoSupportedFrameRateRanges() }
         .iter()
         .nth(rate)
         .ok_or(capture(CaptureErrorKind::Other))?;
+    // SAFETY: getters on a live frame-rate range.
+    let rates = unsafe {
+        RateRange {
+            min_fps: range.minFrameRate(),
+            max_fps: range.maxFrameRate(),
+        }
+    };
+    let duration = match choose::frame_duration(rates, fps) {
+        // SAFETY: getters on a live frame-rate range.
+        FrameDuration::Fastest => unsafe { range.minFrameDuration() },
+        // SAFETY: as above.
+        FrameDuration::Slowest => unsafe { range.maxFrameDuration() },
+        FrameDuration::Whole(fps) => {
+            let timescale =
+                i32::try_from(fps.get()).map_err(|_| capture(CaptureErrorKind::Other))?;
+            // SAFETY: a plain constructor; a positive timescale makes a
+            // valid time.
+            unsafe { CMTime::new(1, timescale) }
+        }
+    };
     // SAFETY: setters on a device locked for configuration, with one of its
-    // own formats and that format's own range.
+    // own formats and a duration its chosen range accepts.
     unsafe {
         device.setActiveFormat(format);
-        device.setActiveVideoMinFrameDuration(range.minFrameDuration());
+        device.setActiveVideoMinFrameDuration(duration);
+        device.setActiveVideoMaxFrameDuration(duration);
     }
     Ok(())
 }
@@ -384,9 +447,9 @@ fn video_settings(code: [u8; 4]) -> Retained<NSDictionary<NSString, AnyObject>> 
     NSDictionary::from_slices(&[key], &[value])
 }
 
-/// The device's active format and rate after start; a format other than
-/// the chosen one is logged (the system may change it).
-fn read_back(device: &AVCaptureDevice, chosen: &DeviceFormat) -> Option<ActiveFormat> {
+/// The device's active format and rate after start, for the open's check
+/// and the diagnostics; `None` when the format's size cannot be read.
+fn read_back(device: &AVCaptureDevice) -> Option<ActiveFormat> {
     // SAFETY: getters on a live, running device.
     let (format, fastest, slowest) = unsafe {
         (
@@ -396,35 +459,12 @@ fn read_back(device: &AVCaptureDevice, chosen: &DeviceFormat) -> Option<ActiveFo
         )
     };
     let described = describe(&format)?;
-    if (described.size, described.code) != (chosen.size, chosen.code) {
-        tracing::warn!(
-            chosen_code = ?chosen.code,
-            active_code = ?described.code,
-            chosen_size = ?chosen.size,
-            active_size = ?described.size,
-            "the camera started in another format than the one chosen"
-        );
-    }
     Some(ActiveFormat {
         size: described.size,
         code: described.code,
         min_fps: fps_of(slowest),
         max_fps: fps_of(fastest),
     })
-}
-
-/// The chosen format and rate, when the device's own cannot be read.
-fn active_of(chosen: &DeviceFormat, rate: usize) -> ActiveFormat {
-    let range = chosen.rates.get(rate).copied().unwrap_or(RateRange {
-        min_fps: 0.0,
-        max_fps: 0.0,
-    });
-    ActiveFormat {
-        size: chosen.size,
-        code: chosen.code,
-        min_fps: range.min_fps,
-        max_fps: range.max_fps,
-    }
 }
 
 /// An open AVFoundation camera. Dropping it closes it as
