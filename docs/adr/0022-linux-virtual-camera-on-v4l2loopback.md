@@ -157,6 +157,14 @@ virtual_output.h` L166-174, L225 at 54f28813); FFmpeg writes per packet
 (`libavdevice/v4l2enc.c`). Garim follows pyvirtualcam on the modules it
 supports.
 
+Every take of the device ends by writing the placeholder into every
+frame buffer before the writer counts as feeding: 32 writes, the
+module's maximum buffer count (its buffers are allocated uncleared:
+added measurement of 2026-12-02), and it sets the module's `keep_format`
+control to 0 first (with that control set a reader can stream the last
+writer's frames with no writer at all). A take whose priming fails
+writes nothing more and closes the device.
+
 **Format: YUYV, 1280x720, BT.601 limited range, fixed for the life of
 the device.** Chromium prefers I420, NV12, then YUYV
 (`v4l2_capture_delegate.cc` L75-99); Firefox's libwebrtc I420, YV12,
@@ -191,7 +199,8 @@ placeholder for that time (seen once in the guest under load).
 (Rust, in `platform/linux/`), started with the session (a systemd user
 unit installed by the package, or the desktop's autostart; the choice is
 the installer's task). When the host does not run it holds the device:
-it sets the format, the timeout and the image, writes nothing more, and
+it sets the format, the timeout and the image, writes the placeholder
+into every frame buffer (Transport), writes nothing after that, and
 waits on the usage event. A reader then gets the placeholder at once
 (measurement 7). On `count` 1 it starts the host (ADR-0012's "the first
 reader starts the host") and closes the device; the host opens it and
@@ -206,6 +215,12 @@ camera: on Linux "always listed" (ADR-0012) means "while the helper
 runs". The helper opens no camera and handles no frame; between helper
 and host go a start request and nothing else (ADR-0010: Garim's own
 helper).
+From the moment it creates or finds Garim's device until it exits, the
+helper keeps one descriptor open on it that holds no format and never
+streams, so that the module does not free and reallocate the frame
+buffers while the helper lives; it primes the device at every take, as
+every writer does. The host does not rely on the helper for this: its
+own take primes every time.
 Precedents: the macOS shape in ADR-0012 (a per-user agent that starts
 the host when the reader count leaves zero); `v4l2-relayd` (a daemon
 that holds a loopback device and starts its source on the usage event,
@@ -213,6 +228,14 @@ the reason Ubuntu carries its event patch). OBS has no helper: its
 camera exists only while OBS's virtual camera is started. Option 3 is
 not taken because it adds a second frame transport for no gain the
 measurements show; option 1 because it gives up ADR-0012 on Linux.
+
+**Writing through mapped buffers is the lane's next step after the
+writer** (maintainer, 2026-12-02). With the output side's buffers all
+filled and queued before the stream starts, a reader that streams cannot
+be handed an unwritten buffer. It replaces "one whole frame per `write`"
+above when it is measured on the module builds this ADR admits (Ubuntu's
+package carries a patched output dequeue) and decided by an amendment
+here.
 
 **Wake-up: the module's usage event, both ids.** Subscribed with
 `SEND_INITIAL`; `count` is read as zero or not zero (0.13 counted
@@ -281,6 +304,30 @@ the portal (Flatpak browsers) do not see the kernel device (measurement
 - Bad: older distributions need a newer module than they package.
 - Bad: only applications that read V4L2 devices directly see the camera
   until the PipeWire node exists.
+- Bad: the module allocates its frame buffers without clearing them, and
+  Garim cannot fully make up for that. From the moment a take's first
+  priming write begins until as many priming writes have landed as the
+  device has buffers (a few milliseconds; once per life of the helper
+  while it keeps its descriptor on the device, and again after another
+  program has set `keep_format` or another size on it; at every take
+  without the helper), a reader that starts streaming at that instant
+  can be handed unwritten buffers, up to the device's buffer count less
+  one in a row. They hold zeros (a dark green frame) on a kernel that
+  zeroes new allocations (Ubuntu's default, measured; others not
+  surveyed), and otherwise freed kernel memory, which on a machine that
+  captures can be a raw camera frame that was never covered. During that
+  window a program that maps the device's buffers itself, with no
+  stream, can read all of them, not only those a reader is handed; and
+  on kernels with 16 or 64 KiB pages it can read the bytes after the
+  picture in each buffer (8 KiB and 56 KiB), which no `write` reaches,
+  at any time while the device is held. No test can hit the window
+  deterministically; it is stated, not tested. The complete fix is the
+  module's (clearing at allocation; the report to its project is the
+  maintainer's to send); writing through mapped buffers (above) removes
+  the window for readers that stream.
+- Bad: while the helper runs, it holds the device open, so the module
+  cannot be unloaded and Garim's device cannot be removed (measurement
+  9); the helper must be stopped first.
 - License consequence: none. The module stays an external dependency;
   the product takes numbers and layouts from its source and from the
   kernel's header, and no text.
@@ -301,6 +348,11 @@ event; measurement 11). The maintainer chose the hosted job (2026-12-02). Pure p
 (format negotiation, the event's decoding, the hand-over state machine)
 are unit-tested on scripted devices on every system. Wake from suspend
 is checked by hand.
+
+After a hand-over (a device of 8 buffers, another writer's 3 frames,
+every descriptor closed), the first frames a reader gets after Garim's
+take are the placeholder. The window in which a reader can be handed an
+unwritten buffer is stated under Consequences, not tested.
 
 ## What the maintainer decided (2026-12-02)
 
@@ -338,6 +390,75 @@ program's open would become the image's descriptor instead: the backend
 proves the role of each descriptor and writes nothing when in doubt. This
 adds a mechanism to what the ADR decides and changes none of its
 decisions.
+
+## Added measurement (2026-12-02): frame buffers are allocated uncleared
+
+Found by the writer's device tests on the real module (Ubuntu 26.04
+aarch64 guest, kernel 7.0.0-44, v4l2loopback 0.15.3): after a
+hand-over (the last opener closed, a new writer took the device) a
+reader that started right after the new writer's first frame was
+handed a frame part of which no writer had written when it was read.
+With a writer that fills every byte with one value at 640x480 YUYV,
+327,680 of the first frame's 614,400 bytes were unwritten (zeros
+there) in four of five runs, and 262,144 in the fifth.
+
+The cause, in the module's source (`v4l2loopback.c` at v0.15.4;
+`allocate_buffers`, `free_buffers`, `prepare_buffer_queue`,
+`start_fileio` and the close path are the same in 0.15.0, and
+`get_capture_buffer` differs there only in locking and a bounds
+check):
+
+- The frame buffers are freed when the last descriptor on the device
+  closes while `keep_format` is 0 (`v4l2_loopback_close` →
+  `free_buffers`) and allocated again
+  by the next writer's `S_FMT` with `vmalloc`, uncleared
+  (`allocate_buffers`: "FIXME: set buffers to 0").
+- The write position is not reset across that (only when the device
+  is created), and `prepare_buffer_queue` maps positions written
+  before the reallocation onto buffers of the new allocation; a new
+  reader starts at a position from before it (`get_capture_buffer`).
+- The device becomes readable when the writer's first `write` begins
+  (`start_fileio` takes the stream token before the frame is copied),
+  so no sequence of `write` calls can fill every buffer before a
+  reader may stream.
+- The module also lets any process that can open the device map the
+  frame memory and read it without holding a format or a stream
+  (`v4l2_loopback_mmap`), before a writer has filled it and including
+  buffers beyond the count in use.
+- Each buffer is rounded up to whole pages (`allocate_buffers`:
+  `PAGE_ALIGN`). 1280x720 YUYV is exactly 450 pages of 4 KiB; with 16
+  KiB pages 8 KiB per buffer, and with 64 KiB pages 56 KiB per buffer,
+  lie after the picture and are not written by a `write` of the frame.
+
+What the unwritten memory holds depends on the kernel: zeros where
+new allocations are zeroed (`CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y`:
+Ubuntu's default kernel, measured; other distributions' kernels were
+not surveyed), which in YUYV is a dark green picture; otherwise
+whatever the freed pages held.
+
+Measured with the writer priming the device (below): a device with 8
+buffers, three frames written by another writer and every descriptor
+closed, then Garim's writer taking the device and writing nothing
+more, then a reader reading three frames. Without priming the device
+does not stream at all; with 2 priming writes the reader got three
+frames of zeros; with 32 it got the neutral frame three times. A take
+with its 32 priming writes took 2.8 to 7.2 ms (five takes).
+
+Measured with a third process holding the node open (no format, never
+streaming) across the hand-over: no unwritten byte in any frame, in two runs of two; without it, the
+partly unwritten frame in two runs of two. While any descriptor is
+open the module does not free the buffers on close
+(`v4l2_loopback_close`), and a writer's `S_FMT` of the same size keeps
+them (`allocate_buffers`: "keep existing"); clearing `keep_format`
+from 1, or a format of another size, still frees or reallocates them.
+
+The module's issue tracker has no report of this (searched
+2026-12-02). Mapped output buffers that are all filled and queued
+before the stream starts would close the window for readers that
+stream (`vidioc_streamon` refuses a reader's stream until a writer holds the
+output stream, with `keep_format` 0, which the writer sets; `v4l2-ctl --stream-out-mmap` fills, queues
+all, then starts: `utils/v4l2-ctl/v4l2-ctl-streaming.cpp` at
+95ad25f6); read in the source, not yet measured.
 
 ## More Information
 
