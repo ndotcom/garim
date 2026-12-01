@@ -53,6 +53,9 @@ struct SinkOptions {
   uint64_t false_until = 0;
   // Receive answers E_FAIL once, for frame fail_at (0: never).
   uint64_t fail_at = 0;
+  // Receive answers E_FAIL once, for the sample that is the host's pattern
+  // frame number fail_at_host_frame (0: never).
+  uint64_t fail_at_host_frame = 0;
   // Every sample the sink's allocator hands out carries a new media type
   // (YUY2 when the connection is not, else I420), which the source must
   // ignore: it fills the negotiated format.
@@ -196,6 +199,8 @@ private:
   std::optional<Format> accepts(const AM_MEDIA_TYPE &type) const noexcept;
   // Counts one sample; returns the number of samples so far.
   uint64_t count(IMediaSample *sample) noexcept;
+  // Whether this sample is the one fail_at_host_frame names.
+  bool fails_as_host_frame() noexcept;
   void count_picture(const uint8_t *data) noexcept;
   void wait_if_paused() noexcept;
 
@@ -235,6 +240,7 @@ private:
   std::atomic<int64_t> receive_return_qpc_{0};
   UniqueHandle target_;
   std::atomic<bool> stop_called_{false};
+  bool failed_at_host_frame_ = false; // guarded by lock_
   std::atomic<bool> stop_returned_{false};
   std::atomic<HRESULT> stop_result_{S_OK};
 

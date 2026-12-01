@@ -515,6 +515,16 @@ void Sink::count_picture(const uint8_t *data) noexcept {
   }
 }
 
+bool Sink::fails_as_host_frame() noexcept {
+  ExclusiveLock lock(lock_);
+  if (options_.fail_at_host_frame == 0 || failed_at_host_frame_ ||
+      stats_.host_frames < options_.fail_at_host_frame) {
+    return false;
+  }
+  failed_at_host_frame_ = true;
+  return true;
+}
+
 FaultReport Sink::fault_report() const noexcept {
   SharedLock lock(lock_);
   return faulty_ ? static_cast<FaultyAllocator *>(faulty_.Get())->report()
@@ -901,6 +911,9 @@ STDMETHODIMP Sink::InputPin::Receive(IMediaSample *sample) noexcept {
     WaitForSingleObject(sink_.release_.get(), INFINITE);
   }
   sink_.receive_return_qpc_ = qpc_now();
+  if (sink_.fails_as_host_frame()) {
+    return E_FAIL;
+  }
   if (frame <= sink_.options_.false_until) {
     return S_FALSE;
   }

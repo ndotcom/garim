@@ -251,6 +251,43 @@ void a_label_ace_shorter_than_its_sid_is_refused() {
   }
 }
 
+// An ACL that ends exactly where a guard page begins, holding one label
+// entry whose AceSize is the entry's fixed part alone (no SID byte):
+// refused without a read past the entry. GetAce returns such an entry (as
+// observed); the entry's own size check refuses it. A PAGE_NOACCESS page
+// does not show a read: IsValidSid survives the fault and answers false
+// (observed with the size check removed), so the page is a PAGE_GUARD
+// page, whose guard flag any touch clears, caught or not.
+void a_label_ace_ending_before_its_sid_is_not_read_past() {
+  SYSTEM_INFO system;
+  GetSystemInfo(&system);
+  const DWORD page = system.dwPageSize;
+  auto *pages = static_cast<BYTE *>(VirtualAlloc(
+      nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  CHECK(pages != nullptr);
+  if (pages == nullptr) {
+    return;
+  }
+  DWORD old = 0;
+  CHECK(VirtualProtect(pages + page, page, PAGE_READWRITE | PAGE_GUARD, &old));
+  const DWORD size = sizeof(ACL) + kSidAt;
+  auto *acl = reinterpret_cast<ACL *>(pages + page - size);
+  CHECK(InitializeAcl(acl, size, ACL_REVISION));
+  auto *ace = reinterpret_cast<ACE_HEADER *>(acl + 1);
+  ace->AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+  ace->AceFlags = 0;
+  ace->AceSize = static_cast<WORD>(kSidAt);
+  acl->AceCount = 1;
+  void *entry = nullptr;
+  CHECK(GetAce(acl, 0, &entry));
+  const Sid owner(L"S-1-5-32-544");
+  CHECK(!section_is_trusted(owner.value, acl, owner.value));
+  MEMORY_BASIC_INFORMATION guard{};
+  CHECK(VirtualQuery(pages + page, &guard, sizeof(guard)) != 0);
+  CHECK((guard.Protect & PAGE_GUARD) != 0); // untouched
+  VirtualFree(pages, 0, MEM_RELEASE);
+}
+
 void the_filter_cannot_map_frames_for_writing() {
   const std::wstring name = test::test_name(L"write");
   Host host(name);
@@ -440,6 +477,7 @@ int main() {
   RUN(sids_are_compared_by_value);
   RUN(the_label_must_be_medium_or_higher_and_apply_to_the_object);
   RUN(a_label_ace_shorter_than_its_sid_is_refused);
+  RUN(a_label_ace_ending_before_its_sid_is_not_read_past);
   RUN(the_filter_cannot_map_frames_for_writing);
   RUN(a_section_smaller_than_the_layout_is_refused);
   RUN(a_view_that_cannot_be_mapped_gives_the_placeholder);

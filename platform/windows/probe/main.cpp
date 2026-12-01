@@ -859,9 +859,17 @@ public:
   TestHost(const TestHost &) = delete;
   TestHost &operator=(const TestHost &) = delete;
   ~TestHost() {
-    if (process_) {
+    if (!process_) {
+      return;
+    }
+    DWORD code = STILL_ACTIVE;
+    GetExitCodeProcess(process_.get(), &code);
+    if (code == STILL_ACTIVE) {
       TerminateProcess(process_.get(), 1);
       WaitForSingleObject(process_.get(), 10000);
+    } else if (code != 0) {
+      // Its own line ("section_host: send: ...") went to the console too.
+      std::printf("  section_host exited with %lu\n", code);
     }
   }
   bool started() const { return static_cast<bool>(process_); }
@@ -1026,25 +1034,39 @@ Outcome stop_lets_go_pass(IMoniker *moniker) {
   return fed && held && joined && gone ? Outcome::Ok : Outcome::Failed;
 }
 
-// Receive fails at the fifth sample: the stream ends while the graph still
-// runs, and the filter lets go of the section.
+// Waits until the host has created the section's name. False after 15 s.
+bool wait_name_exists() {
+  const ULONGLONG end = GetTickCount64() + 15000;
+  while (!frames_name_exists()) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 50);
+  }
+  return true;
+}
+
+// Receive fails on the fifth host frame, so the filter held the section
+// when its stream ended; the graph still runs, and the name must go with
+// the host.
 Outcome stream_ends_lets_go_pass(IMoniker *moniker) {
   TestHost host(kShortHost);
   SinkOptions options;
-  options.fail_at = 5;
+  options.fail_at_host_frame = 5;
   Graph g;
-  if (!host.started() || FAILED(build_graph(moniker, options, -1, false, g)) ||
+  if (!host.started() || !wait_name_exists() ||
+      FAILED(build_graph(moniker, options, -1, false, g)) ||
       !call("Run", g.control->Run())) {
     tear_down(g);
     return Outcome::ComError;
   }
-  const bool ended = wait_frames(g.sink.Get(), 5);
+  const bool fed = wait_host_frames(g.sink.Get(), 5);
   const bool gone = wait_name_gone();
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
   }
-  print_lets_go("stream-ends-lets-go", ended, gone);
-  return ended && gone ? Outcome::Ok : Outcome::Failed;
+  print_lets_go("stream-ends-lets-go", fed, gone);
+  return fed && gone ? Outcome::Ok : Outcome::Failed;
 }
 
 // Paused, the filter holds nothing, so its host can go; a new host's frames
@@ -1165,6 +1187,10 @@ bool parse(int argc, wchar_t **argv, bool &list) {
       g_host_frames = 0;
     } else if (wcscmp(argv[i], L"--host-exe") == 0 && i + 1 < argc) {
       g_host_exe = argv[++i];
+      // It must fit TestHost's command line with its arguments.
+      if (wcslen(g_host_exe) > 900) {
+        return false;
+      }
     } else if (wcscmp(argv[i], L"--report-timing") == 0) {
       g_report_timing = true;
     } else {

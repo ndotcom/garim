@@ -238,8 +238,9 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
   `EC_ERRORABORT`): the picture simply stops. A later Run, also from Paused,
   starts a new streaming thread.
 - A media type that the consumer's allocator attaches to a sample
-  (`IMediaSample::GetMediaType`) is ignored: the sample is filled in the
-  negotiated format and the type is left as it is. What is unclear:
+  (`IMediaSample::GetMediaType`) is not acted on: the sample is filled in
+  the negotiated format and the attached type is left on it. What is
+  unclear:
   Microsoft's "QueryAccept (Upstream)" lets a renderer with its own
   allocator propose a format by attaching a type to the sample the upstream
   filter gets from `GetBuffer` ("The downstream filter must attach a media
@@ -247,7 +248,8 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
   to IMemAllocator::GetBuffer"; "When the upstream filter delivers the
   sample, it should leave the media type attached to that sample"), after
   the downstream filter has called `QueryAccept` on the output pin. The
-  sources read do not honour it:
+  sources read do not honour it, and they split on what they do with the
+  type itself:
   - softcam (`src/baseclasses/source.cpp` L459-482, `amfilter.cpp`
     L2448-2458 at fa38d892) and UnityCapture (`Source/streams.cpp`
     L11697-11720, L8532-8542 at 3ed54c32): the base classes'
@@ -255,21 +257,26 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
     `GetDeliveryBuffer` (the allocator's `GetBuffer`, nothing more) to
     `FillBuffer`, which writes the connection's format
     (`src/softcamcore/DShowSoftcam.cpp` L407-420; `UnityCaptureFilter.cpp`
-    L123-140);
+    L123-140) and leaves whatever type is attached;
   - libdshowcapture's output pin, on which OBS's virtual camera filter is
     built (`source/output-filter.cpp` L529-560 at c13d4b7b): never reads
-    the sample's type, and sets its own on the first sample after it
-    changed format itself;
+    the sample's type, and sets its own only on the first sample after its
+    format changed;
   - akvirtualcamera (`windows/dshow/BaseFilter/src/pin.cpp` L1192 at
     9cf77ae6): sets its own type on every sample, over whatever was
     attached.
 
-  Garim follows them (ignore), the common practice of the virtual cameras
-  read; Microsoft's rule differs, and Microsoft notes that it is "mainly a
-  feature of video renderers" that decoders and transform filters must
-  answer. The pin's `QueryAccept` answers `S_OK` for any canonical type of
-  the three formats, so a renderer that asks and then attaches another
-  format gets the negotiated one: an open point for the next filter task.
+  Garim follows the base classes (fill the negotiated format, leave the
+  type): they are the reference implementation most cameras are built on,
+  and setting a type on every sample would copy an `AM_MEDIA_TYPE` per tick
+  (the base classes' `CMediaSample::SetMediaType` takes its copy with
+  `CreateMediaType`, which allocates: softcam `src/baseclasses/amfilter.cpp`
+  L3025-3054, `mtype.cpp` L371-383). Microsoft's rule differs, and
+  Microsoft notes that it is "mainly a feature of video renderers" that
+  decoders and transform filters must answer. The pin's `QueryAccept`
+  answers `S_OK` for any canonical type of the three formats, so a renderer
+  that asks and then attaches another format gets the negotiated one:
+  [issue #175](https://github.com/ndotcom/garim/issues/175).
 - The pin has its own COM identity but shares the filter's reference count,
   as `CBasePin` does; `DllCanUnloadNow` counts every object (factory,
   filter, enumerators) and `LockServer` (OBS issue 10566); an unlock

@@ -262,9 +262,10 @@ bool Filter::stop_streaming() noexcept {
     // before the join, which may wait for a Receive that blocks. suspend()
     // waits for at most one tick's read: fill() takes only the source's
     // lock, and the streaming thread takes lock_ (stamp(), shared) only
-    // after fill() has returned. The probe's stop-in-receive-then-run pass
-    // exercises the order, but the window it closes is too narrow for a
-    // test to hit reliably; review keeps it.
+    // after fill() has returned. No test can hit the window this closes if
+    // the call were moved after the lock is released (the probe's
+    // stop-in-receive-then-run pass exercises the order and passes either
+    // way); review keeps it.
     source_.suspend();
   }
   SetEvent(stop_event_.get());
@@ -468,14 +469,20 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // the last frame it got until it pauses, stops or runs the graph again.
 //
 // A media type the consumer's allocator attached to the sample
-// (IMediaSample::GetMediaType) is ignored: the sample is filled in the
-// negotiated format. Microsoft's "QueryAccept (Upstream)" lets a renderer
-// with its own allocator propose a format that way, and asks the upstream
-// filter to deliver in it; none of the sources read honours it: the base
-// classes' CSourceStream (softcam, UnityCapture) fills whatever sample
-// GetBuffer returns in the connection's format, libdshowcapture's output
-// pin (OBS's virtual camera) and akvirtualcamera set their own type on it.
-// Paths, lines and commits are in README.md, "Behaviour".
+// (IMediaSample::GetMediaType) is not acted on: the sample is filled in the
+// negotiated format and the attached type is left on it. Microsoft's
+// "QueryAccept (Upstream)" lets a renderer with its own allocator propose a
+// format that way and asks the upstream filter to deliver in it; none of
+// the sources read does, and they split on the type itself: the base
+// classes' CSourceStream (softcam, UnityCapture) fill the connection's
+// format and leave whatever is attached; akvirtualcamera sets its own type
+// on every sample; libdshowcapture (OBS's virtual camera) sets its own only
+// when its format changed. Garim follows the base classes, the reference
+// most cameras are built on; setting a type on every sample would copy an
+// AM_MEDIA_TYPE per tick (their CMediaSample::SetMediaType allocates a copy
+// with CreateMediaType). That QueryAccept answers S_OK for a format the
+// stream then does not switch to is issue #175. Paths, lines and commits
+// are in README.md, "Behaviour".
 HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
   ComPtr<IMediaSample> sample;
   HRESULT hr = s.allocator->GetBuffer(&sample, nullptr, nullptr, 0);
