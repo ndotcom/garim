@@ -14,6 +14,7 @@ pub mod artwork;
 )]
 pub mod harden;
 pub mod install;
+pub mod linux_env;
 pub mod pipeline;
 pub mod settings;
 pub mod start;
