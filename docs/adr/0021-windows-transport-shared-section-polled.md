@@ -453,7 +453,12 @@ names; LGMP raises its protocol version on every change,
   at once when it starts, on `Wake`, on every timeout while no record is
   claimed, and about once a second while one is, so the late-scan rule
   above keeps its premise. A reader calls the host dead when the beat has
-  not changed for more than 1000 ms (`HOST_BEAT_TIMEOUT_MS`). The two
+  not changed for more than 1000 ms (`HOST_BEAT_TIMEOUT_MS`); it judges
+  the beat only while a record is claimed, which a reader brings about
+  itself: it claims and sets `Wake` as it opens the table, and that puts
+  the host into the faster beat (while no record is claimed the beat comes
+  only once a second, which a reader must not measure against a
+  one-second limit). The two
   numbers are LGMP's (its host writes its timestamp at most every 250 ms,
   `lgmp/src/host.c` L322-325, and its client's `LGMP_HEARTBEAT_TIMEOUT` is
   1000 ms on the client's own clock, `lgmp/src/client.c` L31, L402-441);
@@ -480,6 +485,13 @@ names; LGMP raises its protocol version on every change,
   for about three seconds at worst. On resume from sleep the count is
   unknown until the watch's first scan, at most a second later (the wait's
   timeout does not count time asleep).
+- **What a process of the user can now do.** The Decision Outcome accepts
+  that any process of the user can claim a record and so keep the camera
+  running. With the watch the table exists while the host rests in the
+  tray, so such a process can also make a resting host start its loop and
+  open the camera, not only keep a running one. It could as well open
+  Garim Camera as a real reader, with the same effect, and nothing is
+  shown to anyone; the residual is the same one, said in full.
 - **Crate features.** No change to the list above: the watch uses the same
   calls the transport used.
 

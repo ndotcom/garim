@@ -19,7 +19,11 @@
 //! run as soon as the watch's count has been `max` (and never more) and
 //! then `last`, feeding or not; when that has not happened within the
 //! seconds given (counted from the start) it fails. The filter's graph
-//! tests use it to see readers counted and let go.
+//! tests use it to see readers counted and let go. `--expect 0,0` is
+//! refused: the watch's first scan meets it at once. The count changes
+//! only at the watch's scans, about once a second, while the example
+//! looks every frame, so `max` and `last` cannot show a record that was
+//! freed and claimed again between two scans.
 //!
 //! At exit it prints `readers max=<n> last=<n|unknown> held=<bool>`: the
 //! largest count the watch reported, the last one, and whether another
@@ -124,6 +128,9 @@ mod host {
                 let (max, last) = pair.split_once(',').ok_or_else(usage)?;
                 let max = max.parse::<u32>().map_err(|_| usage())?;
                 let last = last.parse::<u32>().map_err(|_| usage())?;
+                if (max, last) == (0, 0) {
+                    return Err(usage());
+                }
                 if args.next().as_deref() != Some("--within") {
                     return Err(usage());
                 }

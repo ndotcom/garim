@@ -1613,6 +1613,8 @@ mod tests {
         let free = [(0, 0, 0); 32];
         let full: Vec<(u32, u32, u32)> = (0..32).map(|i| (i, 0x100 + i, 1)).collect();
         let remembered = std::array::from_fn(|i| (0x100 + i as u32, 1, 0));
+        let mut beating = table(&full);
+        write_u32(&mut beating, READERS_OFFSET_HOST_BEAT, 0x8000_0001);
         let mut bad_magic = table(&[]);
         bad_magic[0] ^= 1;
         let seeds = [
@@ -1656,6 +1658,10 @@ mod tests {
                 readers_seed(100, (5000, false), remembered, &table(&full)),
             ),
             ("bad_magic", readers_seed(0, (0, false), free, &bad_magic)),
+            (
+                "nonzero_beat",
+                readers_seed(1500, (1000, false), remembered, &beating),
+            ),
             (
                 "short_table",
                 readers_seed(0, (0, false), free, &table(&[])[..287]),

@@ -18,6 +18,7 @@
 //! tests: what the watch does there is `admit`'s pure rule, tested in
 //! `watch_plan`, and is not shown on the system.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,9 +33,10 @@ use garim_core::{
 use super::camera::SectionCamera;
 use super::layout::{
     FRAMES_HEADER_SIZE, FRAMES_MAGIC, FRAMES_OFFSET_HOST_STATE, FRAMES_OFFSET_MAGIC,
-    FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_RUNNING, HOST_STARTING, HOST_STOPPING,
-    READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT, RECORD_SIZE, ReaderMemory,
-    SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE, check_frames_header,
+    FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_BEAT_PERIOD_MS, HOST_RUNNING, HOST_STARTING,
+    HOST_STOPPING, READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT, RECORD_SIZE,
+    ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE,
+    check_frames_header,
 };
 use super::objects::{
     CreateError, Descriptors, FramesObject, Names, TableObjects, frames_sddl, readers_sddl,
@@ -47,7 +49,7 @@ use super::sys::testing::{
 };
 use super::sys::{self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, SysError, TableView, Waited};
 use super::watch::{self, Hook, PROCESS_WATCH, Seams, Watch};
-use super::watch_plan::{Turn, Woke};
+use super::watch_plan::{Turn, WAKE_TIMEOUT_MS, Woke};
 use super::writer::FramesWriter;
 use crate::VirtualCamera;
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Written};
@@ -272,18 +274,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The test's side of a gated hook: the worker reports each turn and then
-/// waits for `release` before it goes on to its wait. Dropping the gate
-/// lets the worker run free.
+/// The test's side of a gated hook: the worker reports each turn and the
+/// wait it will make next, then waits for `step` before it makes it.
+/// Dropping the gate lets the worker run free.
 struct Gate {
-    turns: Receiver<(Woke, Turn)>,
+    turns: Receiver<(Woke, Turn, u32)>,
     go: Sender<()>,
+    /// The next wait the last turn reported, in milliseconds.
+    wait: Cell<u32>,
 }
 
 impl Gate {
     /// The next turn; the worker is held after it.
     fn next(&self) -> (Woke, Turn) {
-        self.turns.recv_timeout(BOUND).unwrap()
+        let (woke, turn, wait) = self.turns.recv_timeout(BOUND).unwrap();
+        self.wait.set(wait);
+        (woke, turn)
+    }
+
+    /// The wait the worker makes after the turn `next` returned.
+    fn wait(&self) -> u32 {
+        self.wait.get()
     }
 
     /// Lets the held worker wait, and returns its next turn.
@@ -297,11 +308,16 @@ fn gated() -> (Hook, Gate) {
     let (report, turns) = channel();
     let (go, wait) = channel::<()>();
     let (report, wait) = (Mutex::new(report), Mutex::new(wait));
-    let hook: Hook = Arc::new(move |woke, turn| {
-        let _ = lock(&report).send((woke, turn));
+    let hook: Hook = Arc::new(move |woke, turn, next_wait| {
+        let _ = lock(&report).send((woke, turn, next_wait));
         let _ = lock(&wait).recv();
     });
-    (hook, Gate { turns, go })
+    let gate = Gate {
+        turns,
+        go,
+        wait: Cell::new(0),
+    };
+    (hook, gate)
 }
 
 /// A watch on fresh tagged names with a gated hook and its clock fixed at
@@ -320,9 +336,9 @@ fn watched() -> Watched {
 fn watched_on(tag: &str, seams: Seams) -> Watched {
     let (hook, gate) = gated();
     let inner = seams.hook;
-    let hook: Hook = Arc::new(move |woke, turn| {
-        inner(woke, turn);
-        hook(woke, turn);
+    let hook: Hook = Arc::new(move |woke, turn, next_wait| {
+        inner(woke, turn, next_wait);
+        hook(woke, turn, next_wait);
     });
     let seams = Seams {
         hook,
@@ -336,16 +352,24 @@ fn watched_on(tag: &str, seams: Seams) -> Watched {
     }
 }
 
-/// A watch on a tag whose `Readers` name a mutex holds, its clock fixed at
-/// 0, with no gate (it never turns while held).
+/// Seams with the clock fixed at 0 and the worker's waits cut short, for
+/// a watch whose worker the test drives by moving the clock.
+fn quick() -> Seams {
+    Seams {
+        now: Some(at(0)),
+        quick_waits: true,
+        ..Seams::default()
+    }
+}
+
+/// A watch on a tag whose `Readers` name a mutex holds, with no gate (it
+/// never turns while held): `quick`'s seams, so each try is made as soon
+/// as the test's clock makes it due.
 fn watch_on_a_held_name() -> (Watch, Handle, Names) {
     let tag = tag();
     let names = Names::tagged(&tag);
     let mutex = create_mutex(names.readers()).unwrap();
-    let seams = Seams {
-        now: Some(at(0)),
-        ..Seams::default()
-    };
+    let seams = quick();
     let watch = Watch::build(Names::tagged(&tag), seams).unwrap();
     (watch, mutex, names)
 }
@@ -1196,11 +1220,12 @@ fn the_first_scan_runs_at_once() {
     let (report, turns) = channel();
     let report = Mutex::new(report);
     let seams = Seams {
-        hook: Arc::new(move |woke, turn| {
+        hook: Arc::new(move |woke, turn, _| {
             let _ = lock(&report).send((woke, turn));
         }),
         now: Some(at(0)),
         stopped: true,
+        quick_waits: false,
     };
     let watch = Watch::build(Names::tagged(&tag()), seams).unwrap();
     let (woke, turn) = turns.recv_timeout(BOUND).unwrap();
@@ -1245,6 +1270,35 @@ fn the_watchs_count_follows_the_table() {
     assert_eq!(watch.readers(), ReaderCount::Known(0));
     assert_eq!(watch.frees(), 1);
     assert_eq!(token_word(&reader.table, 6).load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_claimed_record_makes_the_next_wait_a_beat_period() {
+    let watched = watched();
+    watched.gate.next();
+    assert_eq!(watched.gate.wait(), WAKE_TIMEOUT_MS);
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 0x55);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.gate.wait(), HOST_BEAT_PERIOD_MS);
+}
+
+#[test]
+fn the_last_record_freed_returns_the_wait_to_a_second() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 0x55);
+    reader.set_wake();
+    watched.gate.step();
+    assert_eq!(watched.gate.wait(), HOST_BEAT_PERIOD_MS);
+    // The reader never counts its heartbeat up: a second later it is freed.
+    watched.watch.set_now(at(1000));
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(token_word(&reader.table, 4).load(Ordering::SeqCst), 0);
+    assert_eq!(watched.gate.wait(), WAKE_TIMEOUT_MS);
 }
 
 #[test]
@@ -1293,11 +1347,11 @@ fn a_claim_and_wake_bring_a_beat_at_once() {
 }
 
 /// A claim whose `Wake` was consumed by someone else (or never set) is
-/// found by the scan that ends the next one-second wait. The clock is moved
-/// first; the worker's own one-second timeout passes for real.
+/// found by the scan that ends the next wait, a timeout of a second (cut
+/// short by `quick`'s seams; the turn is still the timeout's).
 #[test]
 fn a_claim_whose_wake_is_lost_is_found_by_the_idle_scan() {
-    let watched = watched();
+    let watched = watched_on(&tag(), quick());
     watched.gate.next();
     TableReader::open(&watched.names).claim(9, 3);
     watched.watch.set_now(at(1000));
@@ -1317,9 +1371,7 @@ fn a_claim_during_the_scan_that_goes_idle_wakes_the_next_wait() {
     let reader = TableReader::open(&watched.names);
     reader.claim(1, 11);
     reader.set_wake();
-    let started = Instant::now();
     assert_eq!(watched.gate.step().0, Woke::Wake);
-    assert!(started.elapsed() < Duration::from_millis(900));
 }
 
 #[test]
@@ -1351,12 +1403,12 @@ fn the_count_is_unknown_when_the_last_scan_is_older_than_the_bound() {
 fn a_panicking_step_reads_unknown_and_the_worker_goes_on() {
     let calls = AtomicUsize::new(0);
     let seams = Seams {
-        hook: Arc::new(move |_, _| {
+        hook: Arc::new(move |_, _, _| {
             if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 panic!("a step failed");
             }
         }),
-        ..Seams::default()
+        ..quick()
     };
     let watched = watched_on(&tag(), seams);
     let (woke, turn) = watched.gate.next();
@@ -1374,10 +1426,10 @@ fn a_panicking_step_reads_unknown_and_the_worker_goes_on() {
 }
 
 /// Every wait fails, the back-off's too: the worker sleeps its back-off
-/// and still ends on drop, by the stopping flag.
+/// (cut to a millisecond) and still ends on drop, by the stopping flag.
 #[test]
 fn a_worker_whose_waits_fail_still_stops() {
-    let Watched { gate, watch, names } = watched();
+    let Watched { gate, watch, names } = watched_on(&tag(), quick());
     gate.next();
     watch.fail_waits(true);
     drop(gate);
@@ -1419,8 +1471,11 @@ fn a_held_readers_name_reads_unknown_and_is_reported_held_after_two_seconds() {
     drop(mutex);
 }
 
+/// While held there are no objects and so no scan: this holds with or
+/// without the `held` check in `readers`, which stays as the rule's
+/// statement in code. No state has both a held name and a scan to show it.
 #[test]
-fn held_implies_unknown() {
+fn while_held_the_count_is_unknown() {
     let (watch, _mutex, _names) = held_watch();
     assert!(watch.held());
     assert_eq!(watch.readers(), ReaderCount::Unknown);
@@ -1442,11 +1497,7 @@ fn a_held_name_is_retried_and_taken_when_it_frees() {
 /// again.
 #[test]
 fn a_create_that_fails_otherwise_reads_unknown_and_not_held() {
-    let seams = Seams {
-        now: Some(at(0)),
-        ..Seams::default()
-    };
-    let watch = Watch::build(Names::tagged("no\\such\\directory"), seams).unwrap();
+    let watch = Watch::build(Names::tagged("no\\such\\directory"), quick()).unwrap();
     assert_eq!(watch.readers(), ReaderCount::Unknown);
     watch.set_now(at(5000));
     assert!(wait_until(|| watch.creates() >= 2));

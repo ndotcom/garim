@@ -79,7 +79,16 @@ impl ReaderWatch {
     /// program holds the table's names ([`ReaderWatch::held`]). The clock
     /// counts time asleep while the watch's wait does not, so on resume
     /// the count is `Unknown` until the first scan, at most a second later
-    /// (ADR-0021, amendment of 2026-12-02).
+    /// (ADR-0021, amendment of 2026-12-02). The clock is `Instant`, which
+    /// Rust's standard library takes from `QueryPerformanceCounter` on
+    /// Windows (`std::time::Instant`, "Platform-specific behavior"; it
+    /// says the call may change), and that counter includes "the time when
+    /// the machine was in a sleep state such as standby, hibernate, or
+    /// connected standby" (Microsoft, "Acquiring high-resolution time
+    /// stamps"). Of the wait, Microsoft says (`WaitForSingleObject`, for
+    /// Windows 8 and newer): "The *dwMilliseconds* value does not include
+    /// time spent in low-power states. For example, the timeout does not
+    /// keep counting down while the computer is asleep."
     pub fn readers(&self) -> ReaderCount {
         match self.inner {
             #[cfg(target_os = "macos")]

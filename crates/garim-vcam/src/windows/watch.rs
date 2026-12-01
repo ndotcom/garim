@@ -60,7 +60,8 @@ pub(super) static PROCESS_WATCH: AtomicBool = AtomicBool::new(false);
 /// reads `Unknown` and whose worker tries again once a second; after two
 /// seconds of held names [`ReaderWatch::held`] is true. `None` too when
 /// the token, the stop event or the thread cannot be had; the process has
-/// then used its one watch.
+/// then used its one watch. With `None` the host has no reader count on
+/// Windows: the transport reports none.
 pub fn system_reader_watch() -> Option<ReaderWatch> {
     Watch::system().map(ReaderWatch::windows)
 }
@@ -71,10 +72,11 @@ pub(super) fn take_the_one(flag: &AtomicBool) -> bool {
         .is_ok()
 }
 
-/// Called after every turn of the worker, inside its `catch_unwind`:
-/// nothing in the product; the tests' seam to follow the turns, hold the
-/// worker still, or make a step panic.
-pub(super) type Hook = Arc<dyn Fn(Woke, Turn) + Send + Sync>;
+/// Called after every turn of the worker, inside its `catch_unwind`, with
+/// the wait in milliseconds the worker makes next (decided after the
+/// turn's scan): nothing in the product; the tests' seam to follow the
+/// turns, hold the worker still, or make a step panic.
+pub(super) type Hook = Arc<dyn Fn(Woke, Turn, u32) + Send + Sync>;
 
 /// What a test sets before the worker starts.
 pub(super) struct Seams {
@@ -85,16 +87,24 @@ pub(super) struct Seams {
     /// The stop event set before the worker starts.
     #[cfg(test)]
     pub(super) stopped: bool,
+    /// Every wait and sleep of the worker cut to at most a millisecond, so
+    /// a test that advanced the fixed clock sees the turn or try the new
+    /// time makes due without waiting out the real interval. The waits
+    /// still end through the system call's own timeout.
+    #[cfg(test)]
+    pub(super) quick_waits: bool,
 }
 
 impl Default for Seams {
     fn default() -> Seams {
         Seams {
-            hook: Arc::new(|_, _| {}),
+            hook: Arc::new(|_, _, _| {}),
             #[cfg(test)]
             now: None,
             #[cfg(test)]
             stopped: false,
+            #[cfg(test)]
+            quick_waits: false,
         }
     }
 }
@@ -125,6 +135,9 @@ struct WatchShared {
     /// Makes every wait of the worker fail.
     #[cfg(test)]
     fail_waits: AtomicBool,
+    /// `Seams::quick_waits`.
+    #[cfg(test)]
+    quick_waits: bool,
     /// Records the scans freed.
     #[cfg(test)]
     frees: AtomicU64,
@@ -155,12 +168,21 @@ impl WatchShared {
         }
     }
 
+    /// `ms`, or at most one under `Seams::quick_waits`.
+    fn wait_ms(&self, ms: u32) -> u32 {
+        #[cfg(test)]
+        if self.quick_waits {
+            return ms.min(1);
+        }
+        ms
+    }
+
     fn wait_two(&self, wake: &Handle, ms: u32) -> Waited {
         #[cfg(test)]
         if self.fail_waits.load(Ordering::Acquire) {
             return Waited::Failed(6);
         }
-        sys::wait_two(&self.stop, wake, ms)
+        sys::wait_two(&self.stop, wake, self.wait_ms(ms))
     }
 
     fn wait_stop(&self, ms: u32) -> Waited {
@@ -168,7 +190,7 @@ impl WatchShared {
         if self.fail_waits.load(Ordering::Acquire) {
             return Waited::Failed(6);
         }
-        sys::wait_one(&self.stop, ms)
+        sys::wait_one(&self.stop, self.wait_ms(ms))
     }
 }
 
@@ -223,6 +245,8 @@ impl Watch {
             fixed_now: AtomicU64::new(seams.now.map_or(NEVER, micros)),
             #[cfg(test)]
             fail_waits: AtomicBool::new(false),
+            #[cfg(test)]
+            quick_waits: seams.quick_waits,
             #[cfg(test)]
             frees: AtomicU64::new(0),
             #[cfg(test)]
@@ -400,8 +424,9 @@ impl Worker {
                 now,
             );
         }
-        (self.shared.hook)(self.woke, turn);
-        self.woke = match self.shared.wait_two(&objects.wake, self.plan.wait_ms()) {
+        let wait = self.plan.wait_ms();
+        (self.shared.hook)(self.woke, turn, wait);
+        self.woke = match self.shared.wait_two(&objects.wake, wait) {
             Waited::First => return Ok(Next::Stop),
             Waited::Second => Woke::Wake,
             Waited::TimedOut => Woke::Timeout,
@@ -429,7 +454,10 @@ impl Worker {
 
     /// After a panic or a failed wait: the count `Unknown`, one beat, and
     /// a back-off of `HOST_BEAT_PERIOD_MS` on the stop event, or asleep
-    /// when that wait fails too. The next turn is a timeout's.
+    /// when that wait fails too. The next turn is a timeout's. The scan
+    /// time is left as it is: the count is one atomic, so a `readers()`
+    /// that begins after this store cannot read a `Known` from before it
+    /// (a later `Known` comes only from a later scan).
     fn recover(&mut self) {
         self.shared.signals.set_readers(ReaderCount::Unknown);
         if let Some(objects) = &self.objects {
@@ -437,7 +465,8 @@ impl Worker {
         }
         self.woke = Woke::Timeout;
         if let Waited::Failed(_) = self.shared.wait_stop(HOST_BEAT_PERIOD_MS) {
-            std::thread::sleep(Duration::from_millis(u64::from(HOST_BEAT_PERIOD_MS)));
+            let ms = self.shared.wait_ms(HOST_BEAT_PERIOD_MS);
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
         }
     }
 }
@@ -454,12 +483,15 @@ fn scan(
 ) {
     match readers::scan(table, memory, now) {
         Ok(found) => {
-            shared.last_scan.store(micros(now), Ordering::Release);
             #[cfg(test)]
             shared
                 .frees
                 .fetch_add(u64::from(found.freed), Ordering::AcqRel);
+            // The count is published before the scan time, so a fresh time
+            // never comes with an older count (`readers` loads the time
+            // with `Acquire`, then the count).
             shared.signals.set_readers(ReaderCount::Known(found.count));
+            shared.last_scan.store(micros(now), Ordering::Release);
             plan.scanned(now, found.any_claimed);
         }
         Err(_) => {
