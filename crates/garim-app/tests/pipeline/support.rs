@@ -16,7 +16,7 @@
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use garim_app::pipeline::{
@@ -33,6 +33,7 @@ use garim_render::{
     Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, Sent, SentObserver};
+use garim_vcam::{Signals, VirtualCamera as _};
 use garim_vision::Detection;
 
 /// Bounds every wait; reaching it fails the test.
@@ -563,14 +564,7 @@ impl Setup {
         let mut virtual_camera = VirtualCamera::new(self.size).unwrap().with_ring(self.ring);
         (self.camera)(&mut virtual_camera);
         let observer = virtual_camera.observer();
-        let clock = Arc::new(AtomicU64::new(0));
-        let reading = Arc::clone(&clock);
-        let poison = self.clock_panics_at.unwrap_or(u64::MAX);
-        let read_clock: Clock = Arc::new(move || {
-            let now = reading.load(Ordering::SeqCst);
-            assert!(now < poison, "scripted clock panic");
-            at(now)
-        });
+        let (clock, read_clock) = scripted_clock(self.clock_panics_at);
         let mut pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
@@ -599,6 +593,206 @@ impl Setup {
             clock,
             cursor: 0,
         }
+    }
+}
+
+/// The test's clock and the pipeline's reading of it, which panics at
+/// `panics_at` or later.
+fn scripted_clock(panics_at: Option<u64>) -> (Arc<AtomicU64>, Clock) {
+    let clock = Arc::new(AtomicU64::new(0));
+    let reading = Arc::clone(&clock);
+    let poison = panics_at.unwrap_or(u64::MAX);
+    let read_clock: Clock = Arc::new(move || {
+        let now = reading.load(Ordering::SeqCst);
+        assert!(now < poison, "scripted clock panic");
+        at(now)
+    });
+    (clock, read_clock)
+}
+
+/// What a virtual camera made inside `make_camera` hands back once it
+/// exists: its signals and its observer.
+pub type Made = Arc<OnceLock<(Signals, SentObserver)>>;
+
+/// The test's ends of a loop started with [`Setup::start_loop`], whose
+/// pipeline belongs to someone else (the keeper).
+pub struct Feed {
+    capture: CaptureCloser,
+    /// Set on the output thread once the virtual camera was made.
+    pub made: Made,
+    pub detector: Arc<Probe>,
+    pub cover: Arc<Probe>,
+    clock: Arc<AtomicU64>,
+}
+
+impl Feed {
+    /// Delivers frame `n`, captured at `millis`, at the default size.
+    pub fn deliver(&mut self, n: u32, millis: u64) {
+        self.clock.fetch_max(millis, Ordering::SeqCst);
+        let picture = picture(n, size());
+        self.capture
+            .lock()
+            .as_mut()
+            .expect("the capture was closed")
+            .deliver(&picture.picture(), at(millis));
+    }
+
+    /// A handle that closes this loop's capture from elsewhere (the source).
+    pub fn closer(&self) -> CaptureCloser {
+        self.capture.clone()
+    }
+
+    /// The virtual camera's observer; the camera must have been made.
+    pub fn observer(&self) -> SentObserver {
+        self.made
+            .get()
+            .expect("the camera was not made yet")
+            .1
+            .clone()
+    }
+
+    /// Releases every hold and closes the capture, so the loop's threads
+    /// can end.
+    pub fn close(&mut self) {
+        self.detector.release_all();
+        self.cover.release_all();
+        self.capture.close();
+    }
+}
+
+/// Closes a loop's fake capture camera, as a source releases the camera.
+#[derive(Clone)]
+pub struct CaptureCloser(Arc<Mutex<Option<CaptureCamera>>>);
+
+impl CaptureCloser {
+    fn lock(&self) -> MutexGuard<'_, Option<CaptureCamera>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A fake capture camera opened with no loop reading it, as a source
+    /// holds one before its loop exists.
+    pub fn opened() -> CaptureCloser {
+        let capture = FakeCapture::new();
+        let (camera, _receivers) = open_fake(&capture, size(), NonZeroU8::MIN).unwrap();
+        CaptureCloser(Arc::new(Mutex::new(Some(camera))))
+    }
+
+    /// Closes the capture; its receiver reports the camera closed. The
+    /// camera is dropped after the lock.
+    pub fn close(&self) {
+        let camera = self.lock().take();
+        drop(camera);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.lock().is_none()
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A gate a scripted step waits at until the test opens it.
+#[derive(Clone, Default)]
+pub struct Gate {
+    state: Arc<(Mutex<(bool, u64)>, Condvar)>,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, (bool, u64)> {
+        self.state.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Blocks until the gate is open.
+    pub fn wait(&self) {
+        let mut state = self.lock();
+        state.1 += 1;
+        self.state.1.notify_all();
+        let (guard, wait) = self
+            .state
+            .1
+            .wait_timeout_while(state, GUARD, |state| !state.0)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        assert!(!wait.timed_out(), "a gate was never opened");
+    }
+
+    /// Waits until something waits at the gate.
+    pub fn wait_entered(&self) {
+        let state = self.lock();
+        let (guard, wait) = self
+            .state
+            .1
+            .wait_timeout_while(state, GUARD, |state| state.1 == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(guard);
+        assert!(!wait.timed_out(), "nothing reached the gate");
+    }
+
+    pub fn open(&self) {
+        self.lock().0 = true;
+        self.state.1.notify_all();
+    }
+}
+
+impl Setup {
+    /// Starts a loop with the preview on as a real source does: the
+    /// virtual camera is made inside `make_camera`, on the output thread,
+    /// where `camera` scripts it; only then do its signals and observer go
+    /// into [`Feed::made`]. The preview's reader stays in the pipeline.
+    pub fn start_loop(self) -> Result<(Pipeline, Feed), StageError> {
+        let detector = Probe::new(None);
+        let make_detector = detector_factory(
+            &detector,
+            Arc::clone(&self.detect),
+            Arc::clone(&self.detector_builds),
+        );
+        let cover = Probe::new(None);
+        let make_cover = cover_factory(
+            &cover,
+            Arc::clone(&self.cover),
+            Arc::clone(&self.cover_builds),
+            self.size,
+        );
+        let capture = FakeCapture::new();
+        let (camera, mut receivers) =
+            open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
+        let made: Made = Arc::default();
+        let slot = Arc::clone(&made);
+        let (size, ring, fails, script) = (self.size, self.ring, self.camera_fails, self.camera);
+        let make_camera = move || {
+            if let Some(error) = fails {
+                return Err(error);
+            }
+            let mut virtual_camera = VirtualCamera::new(size).unwrap().with_ring(ring);
+            script(&mut virtual_camera);
+            let _ = slot.set((virtual_camera.signals(), virtual_camera.observer()));
+            Ok(virtual_camera)
+        };
+        let (clock, read_clock) = scripted_clock(self.clock_panics_at);
+        let pipeline = Pipeline::start(
+            receivers.remove(0),
+            self.size,
+            make_camera,
+            make_detector,
+            make_cover,
+            self.settings,
+            self.limits,
+            PolicyConfig::default(),
+            read_clock,
+            Preview::On,
+        )?;
+        let feed = Feed {
+            capture: CaptureCloser(Arc::new(Mutex::new(Some(camera)))),
+            made,
+            detector,
+            cover,
+            clock,
+        };
+        Ok((pipeline, feed))
     }
 }
 

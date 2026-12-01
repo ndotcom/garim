@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The parts of Garim's tray app that run without a window: the frame loop,
 //! generic over the camera, detector, cover and virtual camera so tests
-//! drive it with fakes, the view model's pure logic, the window's theme and
-//! fonts, and the start-up calls that switch off core dumps.
+//! drive it with fakes, the keeper thread that starts and stops it for the
+//! window, the view model's pure logic, the window's theme and fonts, and
+//! the start-up calls that switch off core dumps.
 
 #![deny(unsafe_code)]
 
@@ -15,6 +16,7 @@ pub mod artwork;
 pub mod harden;
 pub mod i18n;
 pub mod install;
+pub mod keeper;
 pub mod linux_env;
 pub mod pipeline;
 pub mod settings;

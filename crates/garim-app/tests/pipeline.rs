@@ -637,6 +637,57 @@ fn stop_joins_and_nothing_is_sent_afterwards() {
 }
 
 #[test]
+fn a_status_handle_outlives_its_pipeline() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    harness.send(1, 0);
+    let handle = harness.pipeline().status_handle();
+    harness.finish();
+    let status = handle.status();
+    assert!(!status.running);
+    assert_eq!(status.published, Some(PolicyOutput::Covered));
+    assert_eq!(status.sent, 2);
+}
+
+#[test]
+fn a_status_handle_reads_while_a_stop_hangs() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.deliver(1, 0);
+    harness.cover.wait_held(1);
+    drop(harness.capture.take());
+    let handle = harness.pipeline().status_handle();
+    let pipeline = harness.pipeline.take().unwrap();
+    let (done, stopped) = mpsc::channel();
+    let stopper = std::thread::spawn(move || {
+        pipeline.stop();
+        done.send(()).unwrap();
+    });
+    // The stop is joining the output thread, held inside frame 1's cover.
+    let (answer, answered) = mpsc::sync_channel(1);
+    let reader = handle.clone();
+    std::thread::spawn(move || answer.send(reader.status()).unwrap());
+    let status = answered.recv_timeout(GUARD);
+    assert!(stopped.try_recv().is_err(), "the stop did not hang");
+    harness.cover.release();
+    stopped.recv_timeout(GUARD).unwrap();
+    stopper.join().unwrap();
+    let status = status.expect("the handle waited behind the stop");
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    assert!(!handle.status().running);
+}
+
+#[test]
 fn stop_returns_while_the_detector_is_hung() {
     let mut harness = Setup {
         detect: script(|_| Step::Hold([Some(face_a()), None])),

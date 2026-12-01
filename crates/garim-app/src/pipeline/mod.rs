@@ -51,7 +51,7 @@ use garim_vision::Detection;
 
 use handoff::Slot;
 use preview::PreviewTap;
-pub use preview::{Preview, PreviewImage, PreviewReader};
+pub use preview::{Preview, PreviewImage, PreviewReader, PreviewStop};
 pub use status::{InferenceState, Status};
 pub use yunet::{DetectorSource, yunet_factory};
 
@@ -206,6 +206,15 @@ impl Pipeline {
         lock(&self.shared.status).0
     }
 
+    /// A handle that reads this loop's status from any thread, also after
+    /// the loop was stopped or dropped and while a [`Pipeline::stop`] is
+    /// still joining.
+    pub fn status_handle(&self) -> StatusHandle {
+        StatusHandle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Blocks until `until` holds for the status, and returns the status
     /// it held for. Returns `None` when `guard` passes with no status
     /// change, or after `changes` status changes with `until` still
@@ -282,6 +291,32 @@ impl Pipeline {
 impl Drop for Pipeline {
     fn drop(&mut self) {
         self.shut_down();
+    }
+}
+
+/// Reads one loop's status and nothing else; made by
+/// [`Pipeline::status_handle`].
+///
+/// It keeps the loop's shared part in memory while it lives, a frame that
+/// waited in the mailbox when the loop stopped included, so an owner drops
+/// it once the loop is stopped and its last status read.
+#[derive(Clone)]
+pub struct StatusHandle {
+    shared: Arc<Shared>,
+}
+
+impl StatusHandle {
+    /// A copy of the loop's status, under the same short lock as
+    /// [`Pipeline::status`]: never waits behind a frame, a stop or a join.
+    /// After the loop ended it is the final status, with `running == false`.
+    pub fn status(&self) -> Status {
+        lock(&self.shared.status).0
+    }
+}
+
+impl std::fmt::Debug for StatusHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusHandle").finish_non_exhaustive()
     }
 }
 
