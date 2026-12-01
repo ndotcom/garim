@@ -229,8 +229,8 @@ pub fn camera_diagnostics(camera: &MediaFoundationCamera) -> Option<Diagnostics>
     Some(Diagnostics {
         active: camera.configured.active,
         requested_code: camera.configured.requested_code,
-        last_buffer_code: last.map(|l| l.packing.code()),
-        last_matrix: last.and_then(|l| l.matrix),
+        last_buffer_code: last.map(|layout| layout.packing.code()),
+        last_matrix: last.and_then(|layout| layout.matrix),
         pool_drops: camera.shared.pool_drops(),
         late_drops: 0,
         unknown_code: 0,

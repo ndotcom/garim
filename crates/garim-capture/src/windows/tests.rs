@@ -1649,6 +1649,8 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     camera.shared.set_layout(nv12_bt709());
     deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&nv12_sample()));
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
+    // The fixture is read, not refused.
+    assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
     closed_signal.send(()).unwrap();
     drop(camera);
     // The layout differs from what open requested: the layout is reported.
@@ -1657,7 +1659,39 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&yuy2_sample()));
     assert_eq!(camera.configured.requested_code, *b"NV12");
     assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
+    assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
     closed_signal.send(()).unwrap();
+}
+
+/// A type change is followed on any callback, but only a sample is an
+/// arrival: a change with no sample, or with a tick's sample, is not.
+#[test]
+fn a_type_change_without_a_sample_is_not_an_arrival() {
+    let mf = MediaFoundationForTest::start();
+    let rig = rig(mf.ready, Packing::Yuy2, Some(nv12_bt709()));
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, None);
+    assert_eq!(rig.shared.last_layout(), None);
+    let tick = has(MF_SOURCE_READERF_STREAMTICK);
+    deliver(&rig, S_OK, changed | tick, Some(&nv12_sample()));
+    assert_eq!(rig.shared.last_layout(), None);
+    assert_eq!(rig.requests.load(SeqCst), 2);
+}
+
+/// After a sample has arrived, the type a later change sets is reported
+/// from that change on, even when no sample of it comes before the stream
+/// is lost.
+#[test]
+fn after_an_arrival_a_type_change_without_a_sample_is_reported() {
+    let mf = MediaFoundationForTest::start();
+    let rig = rig(mf.ready, Packing::Yuy2, Some(nv12_bt709()));
+    deliver(&rig, S_OK, 0, Some(&yuy2_sample()));
+    assert_eq!(rig.shared.last_layout(), Some(layout(Packing::Yuy2, None)));
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver(&rig, S_OK, changed, None);
+    deliver(&rig, E_FAIL, 0, None);
+    assert!(rig.shared.closing.load(SeqCst));
+    assert_eq!(rig.shared.last_layout(), Some(nv12_bt709()));
 }
 
 #[test]

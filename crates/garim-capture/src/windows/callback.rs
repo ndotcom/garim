@@ -246,6 +246,11 @@ pub(crate) struct Shared {
     /// after the publisher was taken does not). That last case is only a
     /// race inside close: after a real close `closing` stops the callback
     /// before `publish`, and no camera is left to ask the diagnostics of.
+    /// A refused sample counts because `Diagnostics::last_buffer_code`
+    /// names "the last buffer that arrived", as on macOS, where
+    /// `macos/delegate.rs` `on_pixel_buffer` stores the code (`note_code`)
+    /// and the matrix before the buffer is locked or checked; the Linux
+    /// backend (`linux/stream.rs`) counts only published buffers.
     arrived: AtomicBool,
     /// Why the stream ended, once it has; shared with the timeout hook.
     lost: Arc<Lost>,
@@ -303,13 +308,14 @@ impl Shared {
 
     /// The layout samples are read by, for the diagnostics: `None` until a
     /// sample reached `publish` with the publisher in place; then the
-    /// layout that sample was read by or a later one, and transiently the
-    /// next type between a type change and its sample. The layout's lock is
-    /// taken for a copy and released here, so it never nests in another.
+    /// layout that sample was read by and, after a type change, the new
+    /// type from that change on, whether or not a sample of it has arrived
+    /// yet. The layout's lock is taken for a copy and released here, so it
+    /// never nests in another.
     ///
-    /// Media Foundation attaches no format to a sample: a sample is read
-    /// by the reader's current type, which `follow_type_change` re-reads
-    /// on the type-changed flags. Microsoft documents
+    /// This backend reads every sample by the reader's current type, which
+    /// `follow_type_change` re-reads on the type-changed flags. Microsoft
+    /// documents
     /// `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED` (`MF_SOURCE_READER_FLAG`,
     /// <https://learn.microsoft.com/en-us/windows/win32/api/mfreadwrite/ne-mfreadwrite-mf_source_reader_flag>)
     /// as "The current media has type changed for one or more streams. To
