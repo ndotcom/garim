@@ -30,6 +30,33 @@ env:
   ORT_RUNNING_UNIT_TESTS: 1
 
 jobs:
+  # A pull request that changes only text (scripts/ci_changes.sh says which)
+  # skips the five heavy jobs that `needs: changes`; ci-ok below still
+  # reports. A first job and `if:` on later jobs, as ruff (ci.yaml,
+  # `determine_changes`) and zed (run_tests.yml, `check_pattern`) do, rather
+  # than a trigger filter, which would leave required checks pending. Every
+  # other event runs everything, as ruff and zed do on main. A failed or
+  # skipped `changes` leaves `code` empty, so the dependants run.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      # On pull_request the checkout is the merge commit; its first parent
+      # is the base branch.
+      - id: diff
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            bash scripts/ci_changes.sh HEAD^1 HEAD >>"$GITHUB_OUTPUT"
+          else
+            echo code=true >>"$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
   fmt:
     name: rustfmt
     runs-on: ubuntu-24.04
@@ -42,6 +69,8 @@ jobs:
 
   clippy:
     name: clippy (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +104,8 @@ jobs:
   test:
     # The name uses matrix.os only: `nextest (<os>)` are required checks.
     name: nextest (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -372,6 +403,8 @@ jobs:
       - run: bash .claude/skills/license-check/scripts/test-check-model-licenses.sh
       - run: bash scripts/test_package_asset_licences.sh
       - run: bash .claude/skills/license-check/scripts/check-model-licenses.sh models
+      # Here rather than in `changes`, so the heavy jobs do not wait for it.
+      - run: bash scripts/test_ci_changes.sh
       # The oldest Python the fetch script supports (ADR-0007). Not put on
       # PATH: the steps above use the runner's python3, which the model
       # checker needs (3.11 or newer, for tomllib).
@@ -393,6 +426,8 @@ jobs:
   # code must build clean on both; this job proves 26.5 only.
   macos-extension:
     name: macOS camera extension
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-26
     timeout-minutes: 20
     steps:
@@ -415,6 +450,8 @@ jobs:
   # frames in CI is a later task of the lane.
   windows-dshow:
     name: DirectShow filter (${{ matrix.os }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -475,6 +512,8 @@ jobs:
   # the version pinned through its PyPI wheel.
   windows-dshow-format:
     name: clang-format (platform/windows)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -483,3 +522,23 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install clang-format==19.1.5
       - run: git ls-files -z 'platform/windows/*.cpp' 'platform/windows/*.h' | xargs -0 clang-format --dry-run --Werror
+
+  # The one check the ruleset requires: green only when every other job is
+  # green, or skipped on purpose for a text-only change. It must run always
+  # (`always()`): a skipped aggregator counts as success (re-actors/alls-green
+  # README). It reads the results as cargo's `conclusion` job does, from
+  # `toJson(needs)`; cargo accepts only success, zed's `tests_pass` also
+  # skipped, and Garim accepts skipped only for the five jobs it skips (the
+  # decision is in scripts/ci_changes.sh). The JSON goes through an
+  # environment variable, never into the shell text. scripts/test_ci_changes.sh
+  # fails when `needs` misses a job of this file; keep it a one-line list.
+  ci-ok:
+    name: ci-ok
+    needs: [changes, fmt, clippy, test, deny, actionlint, model-licenses, macos-extension, windows-dshow, windows-dshow-format]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          NEEDS: ${{ toJson(needs) }}
+        run: bash scripts/ci_changes.sh --ci-ok
