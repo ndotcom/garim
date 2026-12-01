@@ -774,16 +774,18 @@ fn a_start_streaming_failure_reads_busy_and_other_failures_other() {
 }
 
 #[test]
-fn every_kind_round_trips_through_the_lost_flag() {
+fn every_kind_is_kept_as_it_was_stored() {
     use CaptureErrorKind::*;
     assert_eq!(Lost::default().get(), None);
     for kind in [Permission, NotFound, Busy, FormatNotOffered, Timeout, Other] {
+        // Exhaustive, so a new kind does not compile until it is listed
+        // above.
+        match kind {
+            Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+        }
         let lost = Lost::default();
         assert_eq!(lost.set(kind), kind);
         assert_eq!(lost.get(), Some(kind));
-    }
-    for raw in [7, 8, u8::MAX] {
-        assert_eq!(Lost::from_raw(raw).get(), Some(Other), "{raw}");
     }
 }
 
@@ -829,11 +831,31 @@ fn the_busy_status_after_a_published_frame_reads_busy() {
 fn a_busy_status_after_the_stream_was_lost_as_other_still_sends_other() {
     let mf = MediaFoundationForTest::start();
     let mut rig = rig(mf.ready, Packing::Nv12, None);
+    // Built by hand: production always sets `closing` before it stores a
+    // kind, and then no later callback reaches `lose`.
     rig.lost.set(CaptureErrorKind::Other);
     let flags = has(MF_SOURCE_READERF_ERROR);
     deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
     assert_eq!(next(&mut rig).err(), Some(other()));
     assert_eq!(next(&mut rig).err(), Some(other()));
+}
+
+/// A panic in a callback after the stream was lost as `Busy` (here in the
+/// test hook, which runs before the `closing` check; the publish path's
+/// panic seam is not reached once `closing` is set) ends the stream as
+/// `Other`, which does not replace the stored `Busy`.
+#[test]
+fn a_panic_after_busy_keeps_busy() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    let flags = has(MF_SOURCE_READERF_ERROR);
+    deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    *rig.shared.on_callback.lock().unwrap() = Some(Box::new(|| panic!("planted after busy")));
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(rig.requests.load(SeqCst), 0);
 }
 
 #[test]

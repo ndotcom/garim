@@ -12,7 +12,8 @@ pub enum CaptureErrorKind {
     Permission,
     /// No camera, or the camera was unplugged (`NotFoundError`, `ended`).
     NotFound,
-    /// Another program holds the camera, or the system could not start it (`NotReadableError`).
+    /// Another program holds the camera,
+    /// or the system could not start it (`NotReadableError`).
     Busy,
     /// The camera offers no format the backend can read, which can last a
     /// moment after a wake (`OverconstrainedError`).

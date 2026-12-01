@@ -180,6 +180,9 @@ fn open_with(
 /// is released eventually, or never (leaked, the camera light may stay
 /// on), and until the process restarts this process cannot open another
 /// camera (`Busy`).
+///
+/// Its receivers can get `Busy` from the stream when another program holds
+/// the camera: Windows reports it at the first frame, not at open.
 pub struct MediaFoundationCamera {
     owner: Owner,
     shared: Arc<Shared>,

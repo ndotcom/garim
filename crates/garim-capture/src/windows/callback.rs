@@ -28,8 +28,8 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ::windows::Win32::Media::MediaFoundation::{
@@ -76,6 +76,9 @@ use crate::handoff::{Publisher, TimeoutHook};
 /// `IMFSensorActivityMonitor` whether another process streams
 /// (`media/capture/video/win/video_capture_device_mf_win.cc` L2617-2645 at
 /// 697e9073); either outcome reaches the web as `NotReadableError`.
+/// Asking that monitor here would tell the two causes apart; it is not
+/// done because both read `Busy` (`NotReadableError`), so nothing the host
+/// shows would change.
 ///
 /// `MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED` and `MF_E_VIDEO_DEVICE_LOCKED`
 /// are not mapped: neither was observed.
@@ -87,7 +90,7 @@ pub(crate) fn kind_of_status(status: HRESULT) -> CaptureErrorKind {
     }
 }
 
-/// Why the stream is lost, or that it is not: one atomic shared by the
+/// Why the stream is lost, or that it is not: one cell shared by the
 /// callback, the owner thread and the timeout hook, which exists before the
 /// publisher does.
 ///
@@ -102,56 +105,26 @@ pub(crate) fn kind_of_status(status: HRESULT) -> CaptureErrorKind {
 /// agree because `lose` sends the kind stored here, not the one it was
 /// given.
 ///
-/// 0 is "not lost"; 1 to 6 are the kinds, through `code_of`'s exhaustive
-/// match, so a new kind in `garim-core` does not compile until it has a
-/// code.
+/// `OnceLock::get` "never blocks" (std's documentation), which the hook,
+/// on a consumer thread, needs. `set` "May block if another thread is
+/// currently attempting to initialize the cell", and that thread is only
+/// ever storing a kind here: it calls out to nothing and holds the cell for
+/// that store alone, so the re-entered callback, which must take none of
+/// Garim's locks, may use it.
 #[derive(Default)]
-pub(crate) struct Lost(AtomicU8);
+pub(crate) struct Lost(OnceLock<CaptureErrorKind>);
 
 impl Lost {
     /// Stores `kind` if nothing was lost yet, and returns the kind that is
     /// stored: `kind`, or the one stored before it.
     pub(crate) fn set(&self, kind: CaptureErrorKind) -> CaptureErrorKind {
-        match self.0.compare_exchange(0, code_of(kind), Release, Acquire) {
-            Ok(_) => kind,
-            Err(stored) => kind_of_code(stored).unwrap_or(kind),
-        }
+        let _ = self.0.set(kind);
+        self.0.get().copied().unwrap_or(kind)
     }
 
     /// The kind stored, or `None` while the stream is not lost.
     pub(crate) fn get(&self) -> Option<CaptureErrorKind> {
-        kind_of_code(self.0.load(Acquire))
-    }
-
-    /// A flag holding `code` as it is, for the decoding's tests.
-    #[cfg(test)]
-    pub(crate) fn from_raw(code: u8) -> Lost {
-        Lost(AtomicU8::new(code))
-    }
-}
-
-fn code_of(kind: CaptureErrorKind) -> u8 {
-    match kind {
-        CaptureErrorKind::Permission => 1,
-        CaptureErrorKind::NotFound => 2,
-        CaptureErrorKind::Busy => 3,
-        CaptureErrorKind::FormatNotOffered => 4,
-        CaptureErrorKind::Timeout => 5,
-        CaptureErrorKind::Other => 6,
-    }
-}
-
-/// `code_of` undone; a code it never gives reads `Other`, so no value of
-/// the atomic panics.
-fn kind_of_code(code: u8) -> Option<CaptureErrorKind> {
-    match code {
-        0 => None,
-        1 => Some(CaptureErrorKind::Permission),
-        2 => Some(CaptureErrorKind::NotFound),
-        3 => Some(CaptureErrorKind::Busy),
-        4 => Some(CaptureErrorKind::FormatNotOffered),
-        5 => Some(CaptureErrorKind::Timeout),
-        _ => Some(CaptureErrorKind::Other),
+        self.0.get().copied()
     }
 }
 
@@ -459,12 +432,11 @@ const ASK_INTERVAL_MS: u64 = 1000;
 
 /// The timeout hook's answer for a silent receiver: `NotFound` once the
 /// owner thread found the device no longer listed, the kind stored in
-/// `lost` once the stream is lost, else a plain timeout. Until the device is found missing it
-/// calls `ask` at most once a second, a lost stream included (an unplug
-/// ends the stream before it is found missing), and `ask` must only post a
-/// request to the owner thread, since it runs on a consumer thread. Never
-/// blocks, never
-/// calls Media Foundation.
+/// `lost` once the stream is lost, else a plain timeout. Until the device
+/// is found missing it calls `ask` at most once a second, a lost stream
+/// included (an unplug ends the stream before it is found missing), and
+/// `ask` must only post a request to the owner thread, since it runs on a
+/// consumer thread. Never blocks, never calls Media Foundation.
 pub(crate) fn timeout_hook(
     lost: Arc<Lost>,
     listed: Arc<AtomicBool>,
@@ -530,6 +502,8 @@ fn on_read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&
             // Entered again under our own request: touch no lock.
             shared.re_entered.fetch_add(1, Relaxed);
             shared.closing.store(true, Release);
+            // Not one of Garim's locks: `Lost`'s cell is held only for a
+            // store and calls out to nothing (see `Lost`).
             shared.lost.set(kind_of_status(status));
             // It answers the request just made, which is then not pending.
             shared.pending.store(false, Release);
