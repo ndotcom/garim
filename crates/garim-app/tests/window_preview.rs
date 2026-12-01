@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The window's per-pass logic on the fake loop: a real keeper starts real
+//! pipelines from the shared harness, and `Preview::pass` runs inside a
+//! headless egui pass at injected instants, without an event loop.
+//!
+//! The pixels are checked where the window puts them: the image uploaded to
+//! the preview texture, read from the pass's texture delta. Passes are dated
+//! an hour ahead, so the keeper counts the window as shown for the whole
+//! test; each pass moves both clocks by 33 ms unless a test says otherwise.
+//! The one exception is `a_hidden_window_stops_wanting`, which needs the
+//! keeper's lease to lapse in real time and waits on the keeper's turns for
+//! it. Waits are on the keeper's views and turns and the virtual camera's
+//! observer, each bounded by a guard; nothing sleeps.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "harness helpers outside #[test] functions; a failed setup fails the test"
+)]
+
+#[path = "pipeline/support.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the harness")]
+mod support;
+
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime};
+
+use egui::epaint::ImageData;
+use egui::epaint::textures::TexturesDelta;
+use egui::{Color32, TextureId};
+use garim_app::keeper::{Keeper, LoopView, PASS_LEASE, Phase, TICK};
+use garim_app::view_model::{Picture, Row, Tone};
+use garim_app::window::pass::{PassOutput, Preview};
+use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError, WholeFrameFill};
+use garim_vcam::{ReaderCount, SessionState};
+use support::*;
+
+/// Looks a wait for the keeper may take, each at most `TICK` long.
+const LOOKS: u64 = 100;
+const FRAME: Duration = Duration::from_millis(33);
+const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+
+/// What one pass showed.
+struct Shown {
+    output: PassOutput,
+    /// The policy of the picture the window holds after the pass.
+    policy: Option<PolicyOutput>,
+    texture: Option<TextureId>,
+    /// The pixels uploaded to the drawn texture on this pass, if any.
+    uploaded: Option<Vec<Color32>>,
+    /// Textures other than the font atlas uploaded on this pass.
+    uploads: usize,
+}
+
+/// A pass's texture uploads that no renderer took. Dropping it clears them,
+/// as painting does: egui asserts in debug builds that an unhandled update
+/// is cleared, not dropped, also while a failed test unwinds.
+struct Unpainted(TexturesDelta);
+
+impl Drop for Unpainted {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+struct Window {
+    ctx: egui::Context,
+    preview: Preview,
+    feeds: mpsc::Receiver<Feed>,
+    /// Every loop's feed, closed when the window drops.
+    taken: Vec<Feed>,
+    /// Frames the current loop's camera sent so far.
+    sent: u64,
+    now: (Instant, SystemTime),
+    /// Passes are dated no earlier than the real monotonic clock, for the
+    /// one test that lets the keeper's lease lapse.
+    real_time: bool,
+    keeper: Option<Keeper>,
+}
+
+fn window_of(
+    setups: impl Fn(u64) -> Setup + Send + Sync + 'static,
+    face_lost: FaceLostSetting,
+) -> Window {
+    let (feeds, received) = mpsc::channel();
+    let source = FeedSource {
+        setups: Arc::new(setups),
+        feeds,
+        started: 0,
+    };
+    let keeper = Keeper::spawn(Box::new(source), settings(face_lost)).unwrap();
+    Window {
+        ctx: egui::Context::default(),
+        preview: Preview::new(),
+        feeds: received,
+        taken: Vec::new(),
+        sent: 0,
+        now: (
+            Instant::now() + Duration::from_secs(3600),
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000),
+        ),
+        real_time: false,
+        keeper: Some(keeper),
+    }
+}
+
+fn window(detect: Script<Step>, face_lost: FaceLostSetting) -> Window {
+    window_of(
+        move |_| Setup {
+            detect: Arc::clone(&detect),
+            ..Setup::default()
+        },
+        face_lost,
+    )
+}
+
+impl Window {
+    fn keeper(&self) -> &Keeper {
+        self.keeper.as_ref().unwrap()
+    }
+
+    fn wait(&self, until: impl FnMut(&LoopView) -> bool) -> LoopView {
+        let keeper = self.keeper();
+        keeper
+            .wait_for_view(until, LOOKS)
+            .unwrap_or_else(|| panic!("the keeper never got there: {:?}", keeper.view()))
+    }
+
+    /// A pass one frame after the last; its texture upload is handled.
+    fn pass(&mut self) -> Shown {
+        self.now.0 += FRAME;
+        self.now.1 += FRAME;
+        if self.real_time {
+            self.now.0 = self.now.0.max(Instant::now());
+        }
+        self.pass_now()
+    }
+
+    /// A pass at `self.now`.
+    fn pass_now(&mut self) -> Shown {
+        self.run().0
+    }
+
+    /// A pass one frame after the last whose texture upload stays pending
+    /// until the returned value drops, as when the renderer has not painted
+    /// it yet.
+    fn pass_unpainted(&mut self) -> (Shown, Unpainted) {
+        self.now.0 += FRAME;
+        self.now.1 += FRAME;
+        self.run()
+    }
+
+    fn run(&mut self) -> (Shown, Unpainted) {
+        let (ctx, now) = (self.ctx.clone(), self.now);
+        let keeper = self.keeper.as_ref().unwrap();
+        let preview = &mut self.preview;
+        let mut output = None;
+        let full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            output = Some(preview.pass(ui.ctx(), keeper, now));
+        });
+        let output = output.unwrap();
+        let texture = output.texture.as_ref().map(egui::TextureHandle::id);
+        let uploads = full
+            .textures_delta
+            .set
+            .keys()
+            .filter(|id| **id != TextureId::default())
+            .count();
+        let uploaded = texture
+            .and_then(|id| full.textures_delta.set.get(&id))
+            .and_then(|deltas| deltas.last())
+            .map(|delta| match &delta.image {
+                ImageData::Color(image) => image.pixels.clone(),
+            });
+        let shown = Shown {
+            output,
+            policy: self.preview.picture_policy(),
+            texture,
+            uploaded,
+            uploads,
+        };
+        (shown, Unpainted(full.textures_delta))
+    }
+
+    /// Shows the window until loop `generation` runs and sent its start-up
+    /// frame, then runs the pass that asks it for pictures.
+    fn start(&mut self, generation: u64) {
+        self.pass();
+        self.wait(|view| {
+            view.phase == Phase::Running
+                && view.generation == generation
+                && view.status.is_some_and(|status| status.sent >= 1)
+        });
+        let feed = self.feeds.recv_timeout(GUARD).expect("no loop was started");
+        self.taken.push(feed);
+        self.sent = 1;
+        self.feed().observer().wait_for(1, GUARD).unwrap();
+        self.pass();
+    }
+
+    /// Waits until the keeper finished a turn that began after this call.
+    fn turn(&self) {
+        assert!(
+            self.keeper().wait_for_turn(GUARD),
+            "the keeper did not turn"
+        );
+    }
+
+    fn feed(&mut self) -> &mut Feed {
+        self.taken.last_mut().unwrap()
+    }
+
+    /// Fails the capture with `error` and waits until the neutral frame it
+    /// causes was sent and the status reports the error.
+    fn fail(&mut self, error: StageError) {
+        self.feed().fail(error);
+        self.sent += 1;
+        let sent = self.sent;
+        self.feed().observer().wait_for(sent, GUARD).unwrap();
+        self.wait(|view| {
+            view.status
+                .is_some_and(|status| status.capture == Some(error))
+        });
+    }
+
+    /// Delivers frame `n` captured at `millis` and waits until it was sent.
+    fn send(&mut self, n: u32, millis: u64) {
+        self.feed().deliver(n, millis);
+        self.sent += 1;
+        let sent = self.sent;
+        self.feed().observer().wait_for(sent, GUARD).unwrap();
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        for feed in &mut self.taken {
+            feed.close();
+        }
+        drop(self.keeper.take());
+    }
+}
+
+fn rgba([blue, green, red, _]: [u8; 4]) -> Color32 {
+    Color32::from_rgb(red, green, blue)
+}
+
+/// Pixels of the uploaded picture equal to frame `n`'s camera pixel there.
+fn bare_in(pixels: &[Color32], n: u32) -> usize {
+    assert_eq!(pixels.len(), (WIDTH * HEIGHT) as usize);
+    (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixels[(y * WIDTH + x) as usize] == rgba(camera_pixel(n, x, y)))
+        .count()
+}
+
+fn is_neutral(pixels: &[Color32]) -> bool {
+    pixels.iter().all(|pixel| *pixel == rgba(NEUTRAL))
+}
+
+fn nothing() -> Script<Step> {
+    script(|_| NOTHING)
+}
+
+#[test]
+fn preview_follows_cover_policy_when_model_returns_nothing() {
+    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    for (face_lost, row) in [
+        (FaceLostSetting::StrongBlur, Row::FaceNotFoundBlurred),
+        (solid, Row::FaceNotFoundSolid),
+    ] {
+        let pixels = face_not_found(face_lost, row);
+        assert_eq!(bare_in(&pixels, 2), 0, "{face_lost:?}");
+    }
+}
+
+/// Runs frames 1 and 2 with nothing detected under `face_lost` and returns
+/// the picture uploaded for frame 2, after checking its policy and row.
+fn face_not_found(face_lost: FaceLostSetting, row: Row) -> Vec<Color32> {
+    let mut window = window(nothing(), face_lost);
+    window.start(1);
+    window.send(1, 0);
+    window.send(2, 600);
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(PolicyOutput::FaceNotFound(face_lost)));
+    assert_eq!(shown.output.view.row, row);
+    assert!(matches!(
+        shown.output.view.picture,
+        Picture::Preview { strip: Some(_) }
+    ));
+    shown.uploaded.expect("no picture was uploaded")
+}
+
+#[test]
+fn preview_sends_neutral_frame_when_model_errors_or_times_out() {
+    let failing = script(|n| match n {
+        2 => Step::Fail(DETECT_RETRY),
+        _ => one(face_a()),
+    });
+    let mut window = window(failing, FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window.send(2, 100);
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+    assert_eq!(shown.output.view.row, Row::Preparing);
+    assert!(is_neutral(
+        &shown.uploaded.expect("no picture was uploaded")
+    ));
+
+    // Times out: the detector holds frame 2 past the output's limit.
+    let held = script(|n| match n {
+        2 => Step::Hold([Some(face_a()), None]),
+        _ => one(face_a()),
+    });
+    let mut window = window_of(
+        move |_| Setup {
+            detect: Arc::clone(&held),
+            limits: WATCHDOG,
+            ..Setup::default()
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.start(1);
+    window.feed().deliver(1, 0);
+    window.feed().deliver(2, 100);
+    window.feed().detector.wait_held(1);
+    window.wait(|view| {
+        view.status
+            .is_some_and(|status| status.composed == Some(PolicyOutput::Neutral) && status.sent > 3)
+    });
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+    assert_eq!(shown.output.view.row, Row::Preparing);
+    assert!(is_neutral(
+        &shown.uploaded.expect("no picture was uploaded")
+    ));
+}
+
+/// The rows a view may show over a picture of `policy`.
+fn rows_for(policy: PolicyOutput) -> &'static [Row] {
+    match policy {
+        AS_IS => &[Row::BareFaceSent, Row::BareFaceShownHere],
+        PolicyOutput::Covered => &[Row::FaceCovered, Row::BareFaceSent],
+        _ => panic!("not scripted: {policy:?}"),
+    }
+}
+
+#[test]
+fn the_window_shows_the_state_of_the_picture_it_draws() {
+    let detect = script(|n| if n <= 2 { NOTHING } else { one(face_a()) });
+    let mut window = window(detect, FaceLostSetting::ShowAsIs);
+    window.start(1);
+    window.send(1, 0);
+    window.send(2, 600);
+    let (bare, unpainted) = window.pass_unpainted();
+    assert_eq!(bare.policy, Some(AS_IS));
+    assert!(
+        rows_for(AS_IS).contains(&bare.output.view.row),
+        "{:?}",
+        bare.output
+    );
+    // Frame 3 is covered, but its picture comes while egui still holds the
+    // last upload: the window keeps the as-is picture and its state.
+    window.send(3, 700);
+    let view = window.keeper().view();
+    assert_eq!(
+        view.status.and_then(|s| s.composed),
+        Some(PolicyOutput::Covered)
+    );
+    let (kept, also) = window.pass_unpainted();
+    assert_eq!(kept.policy, Some(AS_IS));
+    assert_eq!(kept.output.view.row, Row::BareFaceShownHere);
+    assert_ne!(kept.output.view.tone, Tone::Positive);
+    drop((unpainted, also));
+    window.send(4, 800);
+    let covered = window.pass();
+    assert_eq!(covered.policy, Some(PolicyOutput::Covered));
+    assert_eq!(covered.output.view.row, Row::FaceCovered);
+}
+
+#[test]
+fn show_as_is_in_the_preview_with_no_reader_is_warned() {
+    let mut window = window_of(
+        |_| Setup {
+            detect: script(|_| NOTHING),
+            camera: Box::new(|camera| {
+                camera.set_readers(ReaderCount::Known(0));
+                camera.set_session(SessionState::Owner);
+            }),
+            ..Setup::default()
+        },
+        FaceLostSetting::ShowAsIs,
+    );
+    window.start(1);
+    window.send(1, 0);
+    window.send(2, 600);
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(AS_IS));
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::BareFaceShownHere);
+    assert_eq!(view.tone, Tone::Warning);
+    let strip = view.bare_output_warning().map(|message| message.id());
+    assert_eq!(strip, Some("state-strip-as-is-not-sent"));
+    assert!(shown.output.strip_shown);
+    // Control: the oracle sees a bare picture where there is one.
+    let pixels = shown.uploaded.expect("no picture was uploaded");
+    assert_eq!(bare_in(&pixels, 2), (WIDTH * HEIGHT) as usize);
+}
+
+#[test]
+fn a_stopped_loop_clears_the_picture_and_stops_wanting() {
+    let mut window = window_of(
+        |_| Setup {
+            cover: script(|n| {
+                if n == 2 {
+                    CoverStep::Hold
+                } else {
+                    CoverStep::Draw
+                }
+            }),
+            ..Setup::default()
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    // Frame 2 holds the output, so the stop stays in `Stopping`.
+    window.feed().deliver(2, 100);
+    window.feed().cover.wait_held(1);
+    window.keeper().not_shown();
+    window.wait(|view| view.phase == Phase::Stopping);
+    let shown = window.pass();
+    assert_eq!(shown.texture, None);
+    assert_eq!(shown.policy, None);
+    assert_eq!(shown.output.view.row, Row::Stopped);
+    assert!(matches!(shown.output.view.picture, Picture::Nothing { .. }));
+    assert_eq!(
+        window.preview.reader_generation(),
+        None,
+        "a reader was kept"
+    );
+}
+
+#[test]
+fn a_gap_between_passes_shows_no_picture_from_before() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    // A sleep: the monotonic clock moved one frame, the wall clock two
+    // seconds.
+    window.now.0 += FRAME;
+    window.now.1 += Duration::from_secs(2);
+    let shown = window.pass_now();
+    assert_eq!(shown.texture, None);
+    assert_eq!(shown.policy, None);
+    window.send(2, 100);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+}
+
+/// Shows loop 1 with a covered picture, stops it, and has the keeper start
+/// loop 2 without a pass in between.
+fn second_loop() -> Window {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    assert_eq!(window.preview.reader_generation(), Some(1));
+    window.keeper().not_shown();
+    window.wait(|view| view.phase == Phase::Idle);
+    window.keeper().shown(window.now.0);
+    window.wait(|view| view.phase == Phase::Running && view.generation == 2);
+    window
+}
+
+#[test]
+fn a_new_loop_starts_with_no_picture() {
+    let mut window = second_loop();
+    let shown = window.pass();
+    assert_eq!(shown.texture, None);
+    assert_eq!(shown.policy, None);
+    let feed = window.feeds.recv_timeout(GUARD).expect("no second loop");
+    window.taken.push(feed);
+    window.wait(|view| view.status.is_some_and(|status| status.sent >= 1));
+    window.sent = 1;
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+}
+
+#[test]
+fn the_reader_is_dropped_with_its_loop() {
+    let mut window = second_loop();
+    window.pass();
+    assert_eq!(window.preview.reader_generation(), Some(2));
+}
+
+#[test]
+fn idle_clears_the_picture_and_releases_the_camera() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window
+        .preview
+        .idle(window.keeper.as_ref().unwrap(), Some(false));
+    assert_eq!(window.preview.picture_policy(), None);
+    window.wait(|view| view.phase == Phase::Idle);
+}
+
+/// The keeper's demand from the window lapses only when no pass renewed
+/// its lease for `PASS_LEASE` of real time, so this test dates its passes at
+/// the real clock and waits on the keeper's turns until the lease is gone.
+/// What it asserts on: the pass after the lapse holds no picture and
+/// uploads none, although frames came while the window was hidden; the
+/// reader itself lives inside `Preview` and is not reachable from here.
+#[test]
+fn a_hidden_window_stops_wanting() {
+    let mut window = window_of(
+        |_| Setup {
+            camera: Box::new(|camera| camera.set_readers(ReaderCount::Known(1))),
+            ..Setup::default()
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.now.0 = Instant::now();
+    window.real_time = true;
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window.preview.idle(window.keeper.as_ref().unwrap(), None);
+    let lapsed = window.now.0 + PASS_LEASE + TICK;
+    while Instant::now() <= lapsed {
+        window.turn();
+    }
+    // Two more turns, so one began after the lapse and ended the preview's
+    // demand; the reader keeps the loop.
+    window.turn();
+    window.turn();
+    let view = window.keeper().view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    window.send(2, 100);
+    window.send(3, 200);
+    // One frame after the last pass by both injected clocks, so the gap
+    // rule does not clear anything: only the stopped copies keep frames 2
+    // and 3 off the screen.
+    window.real_time = false;
+    let shown = window.pass();
+    assert_eq!(shown.texture, None);
+    assert_eq!(shown.policy, None);
+    assert_eq!(shown.uploads, 0);
+    // Shown again at the real clock: the lease is renewed and a keeper turn
+    // sees it. The loop sent nothing for over a second by that clock, so
+    // the window counts it as stopped until a frame comes; the pass after
+    // that frame asks for pictures again, and the next frame reaches it.
+    window.real_time = true;
+    window.pass();
+    window.turn();
+    window.send(4, 300);
+    window.pass();
+    window.send(5, 400);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+}
+
+#[test]
+fn the_first_pass_after_a_minimise_shows_no_old_picture() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window
+        .preview
+        .idle(window.keeper.as_ref().unwrap(), Some(false));
+    // One keeper turn sees the window gone and stops the loop, so what
+    // follows does not race the stop.
+    assert!(
+        window.keeper().wait_for_turn(GUARD),
+        "the keeper did not turn"
+    );
+    let shown = window.pass();
+    assert_eq!(shown.texture, None);
+    assert_eq!(shown.policy, None);
+    assert_eq!(shown.uploads, 0);
+    window.start(2);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+}
+
+/// A device change as the harness can make one today: a capture error in
+/// the middle of the stream, then frames of a new capture generation, as
+/// the pipeline's own wake test does it. The error is a `Timeout`, which
+/// the loop retries at once; an unplugged camera (`NotFound`) makes the
+/// loop pause for the capture timeout (30 s in these tests) before it
+/// reads again. The harness's frame size is fixed, so a change of size
+/// between frames is not covered here; the texture's replacement on
+/// another size is tested in `picture.rs`.
+#[test]
+fn a_device_change_shows_the_neutral_frame_then_the_new_picture() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.send(1, 0);
+    assert_eq!(window.pass().policy, Some(PolicyOutput::Covered));
+    window.fail(StageError::capture(CaptureErrorKind::Timeout));
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+    assert_eq!(shown.output.view.row, Row::Preparing);
+    assert_ne!(shown.output.view.tone, Tone::Positive);
+    assert!(is_neutral(
+        &shown.uploaded.expect("no picture was uploaded")
+    ));
+    // The first frame of the new device is neutral too (a new capture
+    // generation); the next is covered.
+    window.send(2, 3_600_000);
+    window.send(3, 3_600_100);
+    let shown = window.pass();
+    assert_eq!(shown.policy, Some(PolicyOutput::Covered));
+    assert_eq!(shown.output.view.row, Row::FaceCovered);
+}
+
+#[test]
+fn a_live_loop_without_camera_permission_uploads_nothing() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.fail(StageError::capture(CaptureErrorKind::Permission));
+    for _ in 0..3 {
+        let shown = window.pass();
+        assert_eq!(shown.output.view.row, Row::CameraPermissionOff);
+        assert_eq!(shown.texture, None);
+        assert_eq!(shown.policy, None);
+        assert_eq!(shown.uploads, 0);
+    }
+}
