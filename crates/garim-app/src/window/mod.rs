@@ -4,6 +4,8 @@
 //! and the per-pass logic that feeds it, testable without an event loop:
 //! [`picture`] turns a preview picture into an egui texture, [`pass`]
 //! decides on every pass what may be shown, and [`main_view`] draws it.
+//! Settings and About replace the main view in the same window
+//! (`settings_view`, `about_view`).
 //!
 //! Invariants:
 //! - The picture on screen is built only from a
@@ -19,6 +21,7 @@
 //!   sleep), the picture is cleared before anything is drawn.
 //! - The picture is shown as sent, not mirrored (maintainer, 2026-12-02).
 
+pub(crate) mod about_view;
 pub(crate) mod app;
 pub(crate) mod chrome;
 pub(crate) mod controls;
@@ -26,6 +29,7 @@ pub(crate) mod group;
 pub mod main_view;
 pub mod pass;
 pub mod picture;
+pub(crate) mod settings_view;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod tray;

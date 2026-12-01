@@ -10,6 +10,11 @@
 //!   one rounded fill, draws its own close button at the bar's right end,
 //!   and gives the window two invisible resize zones, at the top and the
 //!   bottom edge only (the width is fixed).
+//! - The main screen's bar ([`Bar::Main`]) carries the app's name and a
+//!   Settings button at the trailing edge, before Close; a sub-screen's
+//!   ([`Bar::Sub`]) carries a back button at the leading edge, then the
+//!   screen's title, and no Settings button (ui-spec 4.3). Their icons are
+//!   own drawings, painted as strokes in code: no image file.
 //!
 //! egui clips to rectangles only, so "content clipped to the rounded fill"
 //! means: everything is clipped to the window's rectangle, and the one
@@ -21,13 +26,13 @@
 //! Invariants:
 //! - Dragging the bar's background moves the window; a click or a double
 //!   click on it sends nothing. The drag area is not a Tab stop and offers
-//!   no click to a screen reader; the close button is a Tab stop, with a
-//!   name and a focus ring, and Enter or Space activates it.
+//!   no click to a screen reader; each of the bar's buttons is a Tab stop,
+//!   with a name and a focus ring, and Enter or Space activates it.
 //! - Every text drawn here, the window's title included, comes from
 //!   `window.ftl` through [`Strings`].
 
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontSelection, PointerButton, Pos2, Rangef, Rect,
+    Color32, CornerRadius, CursorIcon, FontSelection, Painter, PointerButton, Pos2, Rangef, Rect,
     ResizeDirection, Role, Sense, Stroke, StrokeKind, TextWrapMode, Ui, ViewportBuilder,
     ViewportCommand, WidgetInfo, WidgetText, pos2, vec2,
 };
@@ -40,12 +45,16 @@ use crate::theme::tokens::{self, Palette, radius, size, space};
 /// The identifiers of `window.ftl`, for the tests that hold the files and
 /// the code to the same list.
 #[cfg(test)]
-pub(crate) const WINDOW_IDS: &[&str] = &[APP_NAME_ID, CLOSE_ID];
+pub(crate) const WINDOW_IDS: &[&str] = &[APP_NAME_ID, CLOSE_ID, SETTINGS_ID, BACK_ID];
 
 /// The app's name in the top bar and the window's title.
 const APP_NAME_ID: &str = "window-app-name";
 /// The name of the close button (Windows and Linux).
 const CLOSE_ID: &str = "window-close";
+/// The name of the main bar's Settings button.
+const SETTINGS_ID: &str = "window-settings";
+/// The name of a sub-screen's back button.
+const BACK_ID: &str = "window-back";
 
 /// The application's identifier: eframe's app name and the window's app id
 /// (the Wayland `app_id`, the X11 class). Reverse DNS under the project's
@@ -113,12 +122,30 @@ pub(crate) fn corner_radius(system: System) -> f32 {
     }
 }
 
-/// What the top bar reports for one pass.
+/// Which top bar to draw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Bar<'a> {
+    /// The main screen's: the app's name and the Settings button.
+    Main,
+    /// A sub-screen's: the back button and `title`, cut with an ellipsis
+    /// when it does not fit.
+    Sub {
+        /// The screen's title, already formatted.
+        title: &'a str,
+    },
+}
+
+/// What the top bar reports for one pass. Each flag is set when its button
+/// was activated (click, Enter or Space), and is always `false` for a
+/// button the bar did not draw.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct BarOutput {
-    /// The close button was activated (click, Enter or Space). Always
-    /// `false` on macOS, which has no such button of Garim's.
+    /// The close button (Windows and Linux only).
     pub(crate) close_clicked: bool,
+    /// The Settings button ([`Bar::Main`] only).
+    pub(crate) settings_clicked: bool,
+    /// The back button ([`Bar::Sub`] only).
+    pub(crate) back_clicked: bool,
 }
 
 /// Paints the window's fill (`bg-layer-basement`) over `ui`'s whole rect,
@@ -134,30 +161,71 @@ pub(crate) fn frame(ui: &mut Ui, system: System) -> Rect {
     rect
 }
 
-/// Draws the 52 px top bar at the top of `ui` for `system` and moves the
-/// window when its background is dragged with the primary button. Never
-/// fails.
-pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings) -> BarOutput {
+/// Draws the 52 px top bar of kind `kind` at the top of `ui` for `system`
+/// and moves the window when its background is dragged with the primary
+/// button. The buttons are registered in reading order (leading button,
+/// Settings, Close), which is their Tab order. Never fails.
+pub(crate) fn top_bar(ui: &mut Ui, system: System, strings: &Strings, kind: Bar<'_>) -> BarOutput {
     let palette = tokens::palette(ui.ctx().theme());
-    // Allocated, and so registered, before the button: the button is
-    // registered later and wins the pointer where they overlap. Drag only:
+    // Allocated, and so registered, before the buttons: they are
+    // registered later and win the pointer where they overlap. Drag only:
     // no focusable bit, so no Tab stop, and no click, so no click action
     // for a screen reader.
     let (bar, drag) = ui.allocate_exact_size(vec2(ui.available_width(), size::TOPBAR), Sense::DRAG);
     move_when_dragged(ui, &drag);
     paint_bar(ui, bar, system, palette);
-    let (start, end) = match system {
-        System::Macos => (MAC_BUTTONS_INSET, space::X4),
-        // `.topbar`'s padding: 16 before the name, 8 after the button,
-        // 8 between them.
-        System::Windows | System::Linux => (space::X4, space::X2 + size::BUTTON_SMALL + space::X2),
-    };
-    app_name(ui, bar, (start, end), strings, palette);
-    let close_clicked = match system {
-        System::Macos => false,
-        System::Windows | System::Linux => close_button(ui, bar, strings, palette),
-    };
-    BarOutput { close_clicked }
+    let close = system != System::Macos;
+    let painted = Painted { strings, palette };
+    let mut output = BarOutput::default();
+    match kind {
+        Bar::Main => {
+            // `.topbar`'s padding: 16 before the name; the buttons sit 8
+            // from the right edge and 8 apart.
+            let start = leading_inset(system, space::X4);
+            let slot = u8::from(close);
+            let name = strings.label(APP_NAME_ID);
+            title(ui, bar, (start, trailing_inset(slot + 1)), &name, palette);
+            let centre = trailing_centre(bar, slot);
+            output.settings_clicked = painted.button(ui, centre, SETTINGS_ID, gear);
+        }
+        Bar::Sub { title: text } => {
+            // `.topbar.back`: 8 before the back button, 8 after it.
+            let left = leading_inset(system, space::X2);
+            let centre = pos2(bar.left() + left + size::BUTTON_SMALL / 2.0, bar.center().y);
+            output.back_clicked = painted.button(ui, centre, BACK_ID, back_arrow);
+            let start = left + size::BUTTON_SMALL + space::X2;
+            let end = if close { trailing_inset(1) } else { space::X4 };
+            title(ui, bar, (start, end), text, palette);
+        }
+    }
+    if close {
+        let centre = trailing_centre(bar, 0);
+        output.close_clicked = painted.button(ui, centre, CLOSE_ID, cross);
+    }
+    output
+}
+
+/// Where the bar's content starts: after the system's buttons on macOS,
+/// `otherwise` from the left edge elsewhere.
+fn leading_inset(system: System, otherwise: f32) -> f32 {
+    match system {
+        System::Macos => MAC_BUTTONS_INSET,
+        System::Windows | System::Linux => otherwise,
+    }
+}
+
+/// How far from the right edge a text must end to leave room for
+/// `buttons` icon buttons: 8 after the last, 8 between them, 8 before the
+/// first.
+fn trailing_inset(buttons: u8) -> f32 {
+    space::X2 + f32::from(buttons) * (size::BUTTON_SMALL + space::X2)
+}
+
+/// The centre of the icon button `slot` places from the right edge (0 is
+/// the rightmost), 8 from the edge and 8 apart.
+fn trailing_centre(bar: Rect, slot: u8) -> Pos2 {
+    let x = bar.right() - trailing_inset(slot) - size::BUTTON_SMALL / 2.0;
+    pos2(x, bar.center().y)
 }
 
 /// Sends `StartDrag` once per primary drag of the bar, when egui has
@@ -209,11 +277,11 @@ fn paint_bar(ui: &Ui, bar: Rect, system: System, palette: &Palette) {
     painter.hline(bar.x_range(), bar.bottom() - 0.5, line);
 }
 
-/// The app's name in `t6-bold`, `inset.0` from the bar's left edge, cut to
-/// end `inset.1` before its right edge, with a label node.
-fn app_name(ui: &Ui, bar: Rect, inset: (f32, f32), strings: &Strings, palette: &Palette) {
-    let text = strings.label(APP_NAME_ID);
-    let rich = fonts::rich(text.as_str(), &tokens::T6_BOLD).color(palette.fg_neutral.color32());
+/// `text` (the app's name, or a sub-screen's title) in `t6-bold`, as
+/// `.topbar .title`: `inset.0` from the bar's left edge, cut with an
+/// ellipsis to end `inset.1` before its right edge, with a label node.
+fn title(ui: &Ui, bar: Rect, inset: (f32, f32), text: &str, palette: &Palette) {
+    let rich = fonts::rich(text, &tokens::T6_BOLD).color(palette.fg_neutral.color32());
     let width = (bar.width() - inset.0 - inset.1).max(0.0);
     let galley = WidgetText::from(rich).into_galley(
         ui,
@@ -224,45 +292,78 @@ fn app_name(ui: &Ui, bar: Rect, inset: (f32, f32), strings: &Strings, palette: &
     let pos = pos2(bar.left() + inset.0, bar.center().y - galley.size().y / 2.0);
     let rect = Rect::from_min_size(pos, galley.size());
     ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
-    let response = ui.interact(rect, ui.scope_id().with("garim-app-name"), Sense::hover());
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+    let response = ui.interact(rect, ui.scope_id().with("garim-bar-title"), Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
 }
 
-/// `.iconbtn` at the bar's right end, 8 px in: a focusable button named by
-/// `window-close`, with a focus ring when focused, its cross painted as two
-/// segments as egui paints its own window close button
-/// (`egui/src/containers/window.rs`). The drawing repeats the strip's close
-/// button in `main_view.rs`, which is private to that module.
-fn close_button(ui: &Ui, bar: Rect, strings: &Strings, palette: &Palette) -> bool {
-    let side = size::BUTTON_SMALL;
-    let centre = pos2(bar.right() - space::X2 - side / 2.0, bar.center().y);
-    let rect = Rect::from_center_size(centre, vec2(side, side));
-    // It takes drags too, so a press on it never makes the bar beneath the
-    // drag target (which would move the window); a release within the click
-    // distance still clicks. `click_and_drag` keeps the focusable bit and
-    // the same AccessKit actions (focus, click) as `click`.
-    let response = ui.interact(
-        rect,
-        ui.scope_id().with("garim-window-close"),
-        Sense::click_and_drag(),
-    );
-    let label = strings.label(CLOSE_ID);
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
-    let painter = ui.painter();
-    if response.has_focus() {
-        let corners = CornerRadius::same(radius::R2 as u8);
-        let ring = Stroke::new(2.0, palette.stroke_focus_ring.color32());
-        painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
+/// What every icon button of the bar is drawn with.
+struct Painted<'a> {
+    strings: &'a Strings,
+    palette: &'a Palette,
+}
+
+impl Painted<'_> {
+    /// `.iconbtn` centred on `centre`: a focusable button named by the
+    /// message `name`, with a focus ring when focused, its icon drawn by
+    /// `icon` in an 18-pt box with a 1.5-pt stroke in `fg-neutral`, as egui
+    /// paints its own window close button (`egui/src/containers/window.rs`).
+    /// The strip's close button in `main_view.rs` repeats the cross; it is
+    /// private to that module. Whether the button was activated.
+    fn button(&self, ui: &Ui, centre: Pos2, name: &str, icon: fn(&Painter, Pos2, Stroke)) -> bool {
+        let side = size::BUTTON_SMALL;
+        let rect = Rect::from_center_size(centre, vec2(side, side));
+        // It takes drags too, so a press on it never makes the bar beneath
+        // the drag target (which would move the window); a release within
+        // the click distance still clicks. `click_and_drag` keeps the
+        // focusable bit and the same AccessKit actions (focus, click) as
+        // `click`.
+        let id = ui.scope_id().with(("garim-bar-button", name));
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        let label = self.strings.label(name);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+        let painter = ui.painter();
+        if response.has_focus() {
+            let corners = CornerRadius::same(radius::R2 as u8);
+            let ring = Stroke::new(2.0, self.palette.stroke_focus_ring.color32());
+            painter.rect_stroke(rect, corners, ring, StrokeKind::Inside);
+        }
+        let stroke = Stroke::new(1.5, self.palette.fg_neutral.color32());
+        icon(painter, centre, stroke);
+        response.clicked()
     }
+}
+
+/// The close cross: two diagonals, 12 pt across.
+fn cross(painter: &Painter, centre: Pos2, stroke: Stroke) {
     let arm = 6.0;
-    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
     for (from, to) in [
         (vec2(-arm, -arm), vec2(arm, arm)),
         (vec2(arm, -arm), vec2(-arm, arm)),
     ] {
         painter.line_segment([centre + from, centre + to], stroke);
     }
-    response.clicked()
+}
+
+/// The Settings gear, an own drawing: a ring with a hole and eight teeth,
+/// whose ends lie 8 pt from the centre, inside the 18-pt box.
+fn gear(painter: &Painter, centre: Pos2, stroke: Stroke) {
+    painter.circle_stroke(centre, 5.0, stroke);
+    painter.circle_stroke(centre, 2.0, stroke);
+    for tooth in 0..8_u8 {
+        let angle = f32::from(tooth) * std::f32::consts::TAU / 8.0;
+        let along = vec2(angle.cos(), angle.sin());
+        painter.line_segment([centre + along * 5.0, centre + along * 8.0], stroke);
+    }
+}
+
+/// The back arrow, an own drawing: a 14-pt shaft pointing to the leading
+/// edge with a 6-pt head.
+fn back_arrow(painter: &Painter, centre: Pos2, stroke: Stroke) {
+    let tip = centre + vec2(-7.0, 0.0);
+    painter.line_segment([tip, centre + vec2(7.0, 0.0)], stroke);
+    for side in [-6.0, 6.0] {
+        painter.line_segment([tip, tip + vec2(6.0, side)], stroke);
+    }
 }
 
 /// The invisible resize zones along the top and bottom edge of `ui`'s
@@ -336,9 +437,30 @@ mod tests {
         system: System,
         strings: &Strings,
     ) -> (Tree, BarOutput) {
+        sub_bar(ctx, events, system, strings, Bar::Main)
+    }
+
+    /// One pass of the bar of kind `kind` alone.
+    fn sub_bar(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        system: System,
+        strings: &Strings,
+        kind: Bar<'_>,
+    ) -> (Tree, BarOutput) {
         let mut output = BarOutput::default();
-        let tree = pass(ctx, events, |ui| output = top_bar(ui, system, strings));
+        let tree = pass(ctx, events, |ui| {
+            output = top_bar(ui, system, strings, kind)
+        });
         (tree, output)
+    }
+
+    /// The label of the node keyboard focus is on.
+    fn focused(tree: &Tree) -> Option<String> {
+        tree.focus
+            .as_ref()
+            .and_then(|node| node.label())
+            .map(str::to_owned)
     }
 
     /// The viewport commands one pass of `ui` sends.
@@ -408,11 +530,121 @@ mod tests {
             let strings = english(system);
             let ctx = themed();
             bar(&ctx, Vec::new(), system, &strings);
+            // The Settings button comes first.
+            bar(&ctx, key(Key::Tab), system, &strings);
             let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
-            let focused = tree.focus.as_ref().and_then(|node| node.label());
-            assert_eq!(focused, Some(strings.label(CLOSE_ID).as_str()));
+            assert_eq!(focused(&tree), Some(strings.label(CLOSE_ID)));
             let (_, output) = bar(&ctx, key(Key::Enter), system, &strings);
             assert!(output.close_clicked, "{system:?}");
+            assert!(!output.settings_clicked, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_main_bar_has_the_settings_button_before_close() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let (tree, _) = bar(&ctx, Vec::new(), system, &strings);
+            let settings = tree.named(&strings.label(SETTINGS_ID));
+            let settings = settings.expect("no Settings button");
+            assert_eq!(settings.role(), Role::Button, "{system:?}");
+            let rect = bounds(settings);
+            assert_eq!(rect.width(), size::BUTTON_SMALL, "{system:?}");
+            let name = bounds(app_name_node(&tree, &strings).expect("no name"));
+            assert!(name.right() <= rect.left(), "{system:?}");
+            match tree.named(&strings.label(CLOSE_ID)).map(bounds) {
+                Some(close) => assert_eq!(rect.right() + space::X2, close.left(), "{system:?}"),
+                None => assert_eq!(rect.right(), size::WINDOW_WIDTH - space::X2, "{system:?}"),
+            }
+            assert!(tree.named(&strings.label(BACK_ID)).is_none(), "{system:?}");
+            // Settings is the first Tab stop; Enter activates it.
+            let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
+            assert_eq!(focused(&tree), Some(strings.label(SETTINGS_ID)));
+            let (_, output) = bar(&ctx, key(Key::Enter), system, &strings);
+            assert!(
+                output.settings_clicked && !output.close_clicked,
+                "{system:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sub_bar_has_back_then_title_and_no_settings_button() {
+        for system in SYSTEMS {
+            let strings = english(system);
+            let ctx = themed();
+            let kind = Bar::Sub { title: "Settings" };
+            let (tree, _) = sub_bar(&ctx, Vec::new(), system, &strings, kind);
+            assert!(
+                tree.named(&strings.label(SETTINGS_ID)).is_none(),
+                "{system:?}"
+            );
+            let back = tree.named(&strings.label(BACK_ID)).expect("no back button");
+            assert_eq!(back.role(), Role::Button, "{system:?}");
+            let back = bounds(back);
+            let leading = match system {
+                System::Macos => MAC_BUTTONS_INSET,
+                System::Windows | System::Linux => space::X2,
+            };
+            assert_eq!(back.left(), leading, "{system:?}");
+            let title = tree
+                .nodes
+                .iter()
+                .find(|node| node.value() == Some("Settings"));
+            let title = bounds(title.expect("no title"));
+            assert_eq!(title.left(), back.right() + space::X2, "{system:?}");
+            let close = tree.named(&strings.label(CLOSE_ID)).map(bounds);
+            assert_eq!(close.is_some(), system != System::Macos, "{system:?}");
+            if let Some(close) = close {
+                assert!(title.right() <= close.left(), "{system:?}");
+            }
+            // Tab order: back, then Close.
+            let (tree, _) = sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
+            assert_eq!(focused(&tree), Some(strings.label(BACK_ID)), "{system:?}");
+            let (_, output) = sub_bar(&ctx, key(Key::Enter), system, &strings, kind);
+            assert!(output.back_clicked && !output.close_clicked, "{system:?}");
+            if system != System::Macos {
+                let (tree, _) = sub_bar(&ctx, key(Key::Tab), system, &strings, kind);
+                assert_eq!(focused(&tree), Some(strings.label(CLOSE_ID)), "{system:?}");
+            }
+        }
+    }
+
+    /// The laid-out texts of `tree` whose text is `text`, and whether each
+    /// was cut.
+    fn elided(tree: &Tree, text: &str) -> Vec<bool> {
+        let mut found = Vec::new();
+        for clipped in &tree.shapes {
+            if let egui::Shape::Text(shape) = &clipped.shape
+                && shape.galley.job.text == text
+            {
+                found.push(shape.galley.elided);
+            }
+        }
+        found
+    }
+
+    /// The pseudo-locale's titles fit whole; a title many times longer is
+    /// cut with an ellipsis and still ends before Close (or before the
+    /// bar's 16 pt margin on macOS).
+    #[test]
+    fn the_title_is_elided_in_the_pseudo_locale() {
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let short = strings.label("settings-title");
+            let long = short.repeat(8);
+            for (text, cut) in [(short, false), (long, true)] {
+                let kind = Bar::Sub { title: &text };
+                let (tree, _) = sub_bar(&themed(), Vec::new(), system, &strings, kind);
+                assert_eq!(elided(&tree, &text), [cut], "{system:?} {text}");
+                let title = tree.nodes.iter().find(|node| node.value() == Some(&text));
+                let title = bounds(title.expect("no title node"));
+                let limit = tree
+                    .named(&strings.label(CLOSE_ID))
+                    .map_or(size::WINDOW_WIDTH - space::X4, |close| bounds(close).left());
+                assert!(title.right() <= limit, "{system:?}: {title:?} past {limit}");
+            }
         }
     }
 
@@ -425,7 +657,7 @@ mod tests {
         let close = tree.named(&strings.label(CLOSE_ID)).expect("no close");
         let mut clicked = false;
         click(&ctx, bounds(close).center(), |ui| {
-            clicked |= top_bar(ui, System::Windows, &strings).close_clicked;
+            clicked |= top_bar(ui, System::Windows, &strings, Bar::Main).close_clicked;
         });
         assert!(clicked);
     }
@@ -436,24 +668,14 @@ mod tests {
             let strings = english(system);
             let ctx = themed();
             bar(&ctx, Vec::new(), system, &strings);
+            // The drag area is registered first: were it a Tab stop, it
+            // would take the focus before the bar's first button.
             let (tree, _) = bar(&ctx, key(Key::Tab), system, &strings);
-            match system {
-                // Nothing takes the focus: egui holds none, and AccessKit,
-                // which always names a focus, names the window's root.
-                System::Macos => {
-                    assert_eq!(ctx.memory(|memory| memory.focused()), None);
-                    let role = tree.focus.as_ref().map(|node| node.role());
-                    assert_eq!(role, Some(Role::Window), "{:?}", tree.focus);
-                }
-                System::Windows | System::Linux => {
-                    let focused = tree.focus.as_ref().and_then(|node| node.label());
-                    assert_eq!(
-                        focused,
-                        Some(strings.label(CLOSE_ID).as_str()),
-                        "{system:?}"
-                    );
-                }
-            }
+            assert_eq!(
+                focused(&tree),
+                Some(strings.label(SETTINGS_ID)),
+                "{system:?}"
+            );
         }
     }
 
@@ -471,7 +693,7 @@ mod tests {
             steps.extend(drag_from(at));
             for (index, events) in steps.into_iter().enumerate() {
                 sent.extend(commands(&ctx, events, |ui| {
-                    top_bar(ui, system, &strings);
+                    top_bar(ui, system, &strings, Bar::Main);
                 }));
                 if index + 1 == first {
                     assert_eq!(starts(&sent), 1, "{system:?}: one drag, one move");
@@ -549,7 +771,10 @@ mod tests {
             let strings = english(system);
             let mut rect = Rect::NOTHING;
             pass(&themed(), Vec::new(), |ui| {
-                rect = ui.scope(|ui| top_bar(ui, system, &strings)).response.rect;
+                rect = ui
+                    .scope(|ui| top_bar(ui, system, &strings, Bar::Main))
+                    .response
+                    .rect;
             });
             assert_eq!(rect.height(), size::TOPBAR, "{system:?}");
             assert_eq!(rect.width(), size::WINDOW_WIDTH, "{system:?}");
@@ -611,7 +836,7 @@ mod tests {
                     texts += 1;
                 }
             }
-            let expected = if system == System::Macos { 1 } else { 2 };
+            let expected = if system == System::Macos { 2 } else { 3 };
             assert_eq!(texts, expected, "{system:?}");
         }
     }
@@ -629,22 +854,29 @@ mod tests {
     }
 
     #[test]
-    fn the_bar_exposes_no_clickable_node_but_the_close_button() {
+    fn the_bar_exposes_no_clickable_node_but_its_buttons() {
         use egui::accesskit::Action;
         for system in SYSTEMS {
             let strings = english(system);
-            let (tree, _) = bar(&themed(), Vec::new(), system, &strings);
-            let clickable: Vec<_> = tree
-                .nodes
-                .iter()
-                .filter(|node| node.supports_action(Action::Click))
-                .map(|node| node.label().map(str::to_owned))
-                .collect();
-            let expected = match system {
-                System::Macos => Vec::new(),
-                System::Windows | System::Linux => vec![Some(strings.label(CLOSE_ID))],
-            };
-            assert_eq!(clickable, expected, "{system:?}");
+            for (kind, first) in [
+                (Bar::Main, SETTINGS_ID),
+                (Bar::Sub { title: "Settings" }, BACK_ID),
+            ] {
+                let (tree, _) = sub_bar(&themed(), Vec::new(), system, &strings, kind);
+                let mut clickable: Vec<_> = tree
+                    .nodes
+                    .iter()
+                    .filter(|node| node.supports_action(Action::Click))
+                    .map(|node| node.label().map(str::to_owned))
+                    .collect();
+                clickable.sort();
+                let mut expected = vec![Some(strings.label(first))];
+                if system != System::Macos {
+                    expected.push(Some(strings.label(CLOSE_ID)));
+                }
+                expected.sort();
+                assert_eq!(clickable, expected, "{system:?} {kind:?}");
+            }
         }
     }
 
@@ -657,7 +889,7 @@ mod tests {
         let mut closed = false;
         for events in steps {
             sent.extend(commands(&ctx, events, |ui| {
-                closed |= top_bar(ui, system, &strings).close_clicked;
+                closed |= top_bar(ui, system, &strings, Bar::Main).close_clicked;
                 resize_zones(ui, system);
             }));
         }
