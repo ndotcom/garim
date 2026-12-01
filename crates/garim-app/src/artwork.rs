@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use garim_core::{FrameSize, Recovery, Stage, StageError};
-use garim_render::{Artwork, CoverArtwork, FrameCover, RenderSettings};
+use garim_render::{Artwork, CoverArtwork, EmojiChoice, FrameCover, RenderSettings};
 
 /// What [`load`] returns for a picture that does not decode.
 const LOAD_FAILED: StageError = StageError {
@@ -57,6 +57,21 @@ const EMOJI: [Png; 6] = [
         bytes: include_bytes!("../../../assets/covers/emoji/emoji_u1f43c.png"),
     },
 ];
+
+/// The bundled PNG of `choice`: the file the cover draws, so the window's
+/// emoji tiles show the same pictures. The match is exhaustive, so a new
+/// choice does not compile until it has a picture.
+pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
+    let index = match choice {
+        EmojiChoice::Grinning => 0,
+        EmojiChoice::Joy => 1,
+        EmojiChoice::Sunglasses => 2,
+        EmojiChoice::Cat => 3,
+        EmojiChoice::Dog => 4,
+        EmojiChoice::Panda => 5,
+    };
+    EMOJI[index].bytes
+}
 
 /// Decodes the bundled mask and six emoji. Call it once per process and
 /// hand the result to [`cover_factory`]. Decoding allocates about 7 MB and

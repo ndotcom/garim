@@ -1,0 +1,601 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The two controls under the preview (`docs/ui-spec.md` section 4): 가리는
+//! 방식, a segmented control of four, and below it the middle control the
+//! mode selects, in a slot of one fixed height: the six colour swatches
+//! (마스크 색 for the mask, 가림 색 for the whole face: one stored colour),
+//! the three mosaic sizes, or the six emoji. Below the slot the 배경 row's
+//! height is left empty until the background effect exists.
+//!
+//! Invariants:
+//! - These controls choose how a face is covered, never whether: they
+//!   change only `style`, `colour`, `mosaic` and `emoji`, and pass every
+//!   other setting through as it came.
+//! - Nothing outside the slot moves when the mode changes, and nothing
+//!   moves with the language: every rect comes from the tokens and the
+//!   width, never from a text's length. A segment's text too long for it
+//!   is cut with an ellipsis, as libadwaita's and GTK's toggle groups cut
+//!   (`can-shrink`); its accessible name stays whole, and no tooltip is
+//!   shown.
+//! - Each control is a [`group`] (one Tab stop, arrows inside). The chosen
+//!   item is marked by a tick or the segment's fill, never by a ring; the
+//!   ring is keyboard focus only. Nothing clips the ring or the badge.
+//! - The chosen colour's or emoji's name at the right of the label row is
+//!   painted text without a node: the chosen item already carries it.
+//! - Sizes, gaps, radii and colours are `design/components.css`'s (`.seg`,
+//!   `.group .label`, `.swatches`, `.swatch`, `.picked`) through
+//!   [`tokens`]; the few lengths the CSS writes as literals with no token
+//!   are named below with their rule.
+
+use std::sync::Arc;
+
+use egui::{
+    Align, Color32, CornerRadius, FontSelection, Galley, Id, Painter, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, WidgetText, pos2, vec2,
+};
+use garim_core::CoverStyle;
+use garim_render::{EmojiChoice, MosaicSize};
+
+use crate::i18n::Strings;
+use crate::settings::{Swatch, UserSettings};
+use crate::theme::fonts;
+use crate::theme::tokens::{self, Palette, TextToken, size, space};
+use crate::window::group::{Item, ItemLook, focus_ring, group};
+
+/// `.seg button`'s `min-height`; no token holds it.
+const SEGMENT_HEIGHT: f32 = 34.0;
+/// `.seg`: the segments and the track's `padding` (`space-x1`) round them.
+const TRACK_HEIGHT: f32 = SEGMENT_HEIGHT + 2.0 * space::X1;
+/// `.swatches`: a 32 px swatch or emoji with `padding: 4px 0`.
+const ROW_HEIGHT: f32 = size::SWATCH + 2.0 * space::X1;
+/// A label row (`.group .label`, `t4-medium`), the group's `gap` and a
+/// segmented control: the 가리는 방식 group, and the 배경 row's room.
+const GROUP_HEIGHT: f32 = tokens::T4_MEDIUM.line_height + space::X2 + TRACK_HEIGHT;
+/// The middle slot: a label row, the gap and the tallest of the three
+/// middle controls, so changing the mode never moves what is below.
+const SLOT_HEIGHT: f32 = tokens::T4_MEDIUM.line_height + space::X2 + max(TRACK_HEIGHT, ROW_HEIGHT);
+/// `.picked`'s side.
+const BADGE: f32 = 14.0;
+/// `.picked`'s `right: -3px; top: -3px`.
+const BADGE_OVERHANG: f32 = 3.0;
+/// `.picked`'s white edge, `box-shadow: 0 0 0 2px`.
+const BADGE_EDGE: f32 = 2.0;
+/// `.picked .icon`'s side.
+const BADGE_TICK: f32 = 9.0;
+/// `.icon.s16`: the tick in a swatch's centre.
+const SWATCH_TICK: f32 = 16.0;
+
+const fn max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// The identifiers of `controls.ftl`, for the tests that hold the files
+/// and the code to the same list.
+#[cfg(test)]
+pub(crate) const CONTROLS_IDS: &[&str] = &[
+    STYLE_ID,
+    STYLE_IDS[0],
+    STYLE_IDS[1],
+    STYLE_IDS[2],
+    STYLE_IDS[3],
+    "controls-mask-colour",
+    "controls-cover-colour",
+    "controls-mosaic-size",
+    "controls-emoji",
+    MOSAIC_IDS[0],
+    MOSAIC_IDS[1],
+    MOSAIC_IDS[2],
+    SWATCH_IDS[0],
+    SWATCH_IDS[1],
+    SWATCH_IDS[2],
+    SWATCH_IDS[3],
+    SWATCH_IDS[4],
+    SWATCH_IDS[5],
+    EMOJI_IDS[0],
+    EMOJI_IDS[1],
+    EMOJI_IDS[2],
+    EMOJI_IDS[3],
+    EMOJI_IDS[4],
+    EMOJI_IDS[5],
+];
+
+const STYLE_ID: &str = "controls-style";
+
+const STYLES: [CoverStyle; 4] = [
+    CoverStyle::Mask,
+    CoverStyle::WholeFace,
+    CoverStyle::Mosaic,
+    CoverStyle::Emoji,
+];
+const STYLE_IDS: [&str; 4] = [
+    "controls-style-mask",
+    "controls-style-whole-face",
+    "controls-style-mosaic",
+    "controls-style-emoji",
+];
+
+const SWATCHES: [Swatch; 6] = [
+    Swatch::White,
+    Swatch::Beige,
+    Swatch::Pink,
+    Swatch::Blue,
+    Swatch::Sky,
+    Swatch::Black,
+];
+const SWATCH_IDS: [&str; 6] = [
+    "controls-colour-white",
+    "controls-colour-beige",
+    "controls-colour-pink",
+    "controls-colour-blue",
+    "controls-colour-sky",
+    "controls-colour-black",
+];
+
+const MOSAICS: [MosaicSize; 3] = [MosaicSize::Fine, MosaicSize::Medium, MosaicSize::Coarse];
+const MOSAIC_IDS: [&str; 3] = [
+    "controls-mosaic-fine",
+    "controls-mosaic-medium",
+    "controls-mosaic-coarse",
+];
+
+const EMOJI: [EmojiChoice; 6] = [
+    EmojiChoice::Grinning,
+    EmojiChoice::Joy,
+    EmojiChoice::Sunglasses,
+    EmojiChoice::Cat,
+    EmojiChoice::Dog,
+    EmojiChoice::Panda,
+];
+const EMOJI_IDS: [&str; 6] = [
+    "controls-emoji-grinning",
+    "controls-emoji-joy",
+    "controls-emoji-sunglasses",
+    "controls-emoji-cat",
+    "controls-emoji-dog",
+    "controls-emoji-panda",
+];
+
+/// The emoji tiles' pictures: the cover's own bundled files
+/// ([`crate::artwork::emoji_png`]), decoded and uploaded once, the first
+/// time the tiles are shown, with mipmaps so the 512 px pictures drawn at
+/// 32 px do not alias. A picture that does not decode leaves its tile
+/// empty.
+pub(crate) struct EmojiPictures {
+    /// In [`EMOJI`]'s order.
+    sources: [&'static [u8]; 6],
+    textures: Option<[Option<TextureHandle>; 6]>,
+}
+
+impl EmojiPictures {
+    /// The bundled pictures, not yet decoded.
+    pub(crate) fn new() -> EmojiPictures {
+        EmojiPictures::from_sources(EMOJI.map(crate::artwork::emoji_png))
+    }
+
+    fn from_sources(sources: [&'static [u8]; 6]) -> EmojiPictures {
+        EmojiPictures {
+            sources,
+            textures: None,
+        }
+    }
+
+    fn textures(&mut self, ctx: &egui::Context) -> &[Option<TextureHandle>; 6] {
+        let sources = &self.sources;
+        self.textures
+            .get_or_insert_with(|| std::array::from_fn(|index| upload(ctx, sources[index], index)))
+    }
+}
+
+/// One picture as a texture: decoded as `crate::artwork` decodes it, to
+/// straight-alpha RGBA, which `ColorImage::from_rgba_unmultiplied` takes.
+fn upload(ctx: &egui::Context, png: &[u8], index: usize) -> Option<TextureHandle> {
+    let icon = match eframe::icon_data::from_png_bytes(png) {
+        Ok(icon) => icon,
+        Err(error) => {
+            // The decoder's error describes the format, never pixels.
+            tracing::warn!(picture = index, error = %error, "an emoji picture of the controls does not decode; its tile stays empty");
+            return None;
+        }
+    };
+    let side = [icon.width as usize, icon.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(side, &icon.rgba);
+    let options = TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..TextureOptions::LINEAR
+    };
+    Some(ctx.load_texture(format!("garim-emoji-{index}"), image, options))
+}
+
+/// Draws the controls for one pass under what `ui` has placed, at the
+/// window's side margins. Returns `user` with this pass's choice applied,
+/// when the user changed something; never touches the settings it does
+/// not show.
+pub(crate) fn controls(
+    ui: &mut Ui,
+    strings: &Strings,
+    user: &UserSettings,
+    pictures: &mut EmojiPictures,
+) -> Option<UserSettings> {
+    // The preview and the first control are `space-x4` apart; egui already
+    // puts its item spacing between the two allocations.
+    let lead = (space::X4 - ui.spacing().item_spacing.y).max(0.0);
+    let height = lead + GROUP_HEIGHT + space::X4 + SLOT_HEIGHT + space::X4 + GROUP_HEIGHT;
+    let (whole, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let inner = whole.shrink2(vec2(space::X4, 0.0));
+    let style_row = Rect::from_min_size(
+        inner.min + vec2(0.0, lead),
+        vec2(inner.width(), GROUP_HEIGHT),
+    );
+    let slot = Rect::from_min_size(
+        pos2(inner.left(), style_row.bottom() + space::X4),
+        vec2(inner.width(), SLOT_HEIGHT),
+    );
+    let mut next = *user;
+    if let Some(index) = style_control(ui, strings, style_row, user.style) {
+        next.style = STYLES[index];
+    }
+    // From the style chosen in this very pass, so the slot never shows the
+    // old mode's control for a frame.
+    middle_control(ui, strings, slot, &mut next, pictures);
+    (next != *user).then_some(next)
+}
+
+/// 가리는 방식: its label row and its segmented control.
+fn style_control(ui: &mut Ui, strings: &Strings, row: Rect, style: CoverStyle) -> Option<usize> {
+    let label = strings.label(STYLE_ID);
+    let track = label_row(ui, row, &label, false);
+    let names = STYLE_IDS.map(|id| strings.label(id));
+    let chosen = index_of(&STYLES, style);
+    segmented(
+        ui,
+        Id::unique("garim-controls-style"),
+        track,
+        &label,
+        &names,
+        chosen,
+    )
+}
+
+/// The middle control of `next`'s mode, in `slot`; writes its choice into
+/// `next`.
+fn middle_control(
+    ui: &mut Ui,
+    strings: &Strings,
+    slot: Rect,
+    next: &mut UserSettings,
+    pictures: &mut EmojiPictures,
+) {
+    match next.style {
+        CoverStyle::Mask | CoverStyle::WholeFace => {
+            let label_id = if next.style == CoverStyle::Mask {
+                "controls-mask-colour"
+            } else {
+                "controls-cover-colour"
+            };
+            if let Some(index) = swatches(ui, strings, slot, label_id, next.colour) {
+                next.colour = SWATCHES[index];
+            }
+        }
+        CoverStyle::Mosaic => {
+            let label = strings.label("controls-mosaic-size");
+            let track = label_row(ui, slot, &label, false);
+            let names = MOSAIC_IDS.map(|id| strings.label(id));
+            let chosen = index_of(&MOSAICS, next.mosaic);
+            let id = Id::unique("garim-controls-mosaic");
+            if let Some(index) = segmented(ui, id, track, &label, &names, chosen) {
+                next.mosaic = MOSAICS[index];
+            }
+        }
+        CoverStyle::Emoji => {
+            if let Some(index) = emoji(ui, strings, slot, next.emoji, pictures) {
+                next.emoji = EMOJI[index];
+            }
+        }
+    }
+}
+
+fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
+    all.iter().position(|each| *each == value).unwrap_or(0)
+}
+
+/// Paints the label of the label row at the top of `area` (`.group
+/// .label`, muted, at the left) without a node: the group carries it. With
+/// `with_name` the label keeps to the row's left half, leaving the right
+/// half to [`chosen_name`]. Returns the rest of `area` below the row and
+/// the group's gap.
+fn label_row(ui: &Ui, area: Rect, label: &str, with_name: bool) -> Rect {
+    let palette = tokens::palette(ui.ctx().theme());
+    let token = &tokens::T4_MEDIUM;
+    let width = if with_name {
+        name_width(area)
+    } else {
+        area.width()
+    };
+    let colour = palette.fg_neutral_muted.color32();
+    let galley = one_row(ui.painter(), label, token, colour, width);
+    ui.painter().galley(area.min, galley, Color32::PLACEHOLDER);
+    let top = area.top() + token.line_height + space::X2;
+    Rect::from_min_max(pos2(area.left(), top), area.max)
+}
+
+/// The width each half of a label row with a chosen name may take.
+fn name_width(area: Rect) -> f32 {
+    ((area.width() - space::X2) / 2.0).max(0.0)
+}
+
+/// The chosen item's name at the right end of the label row at the top of
+/// `area`, without a node (the chosen item carries it). Painted after its
+/// group has decided, so it is this pass's choice.
+fn chosen_name(ui: &Ui, area: Rect, name: &str) {
+    let palette = tokens::palette(ui.ctx().theme());
+    let colour = palette.fg_neutral.color32();
+    let galley = one_row(
+        ui.painter(),
+        name,
+        &tokens::T4_MEDIUM,
+        colour,
+        name_width(area),
+    );
+    let pos = pos2(area.right() - galley.size().x, area.top());
+    ui.painter().galley(pos, galley, Color32::PLACEHOLDER);
+}
+
+/// `text` in `token`'s style, one row cut with an ellipsis at `width`.
+fn one_row(
+    painter: &Painter,
+    text: &str,
+    token: &TextToken,
+    colour: Color32,
+    width: f32,
+) -> Arc<Galley> {
+    let rich = WidgetText::from(fonts::rich(text, token).color(colour));
+    let style = painter.ctx().global_style();
+    let job = rich.into_layout_job(&style, FontSelection::Default, Align::Min);
+    let mut job = Arc::unwrap_or_clone(job);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    painter.layout_job(job)
+}
+
+/// `.seg` at the top of `area`: the track and `names.len()` equal segments,
+/// one row each, as the group `id` named `label`. Returns the index chosen
+/// in this pass, if it changed.
+fn segmented(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    names: &[String],
+    chosen: usize,
+) -> Option<usize> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let track = Rect::from_min_size(area.min, vec2(area.width(), TRACK_HEIGHT));
+    let pill = CornerRadius::same((TRACK_HEIGHT / 2.0) as u8);
+    ui.painter()
+        .rect_filled(track, pill, palette.bg_neutral_weak_alpha.color32());
+    let inside = track.shrink(space::X1);
+    let width = inside.width() / names.len() as f32;
+    let items: Vec<Item<'_>> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Item {
+            name,
+            rect: Rect::from_min_size(
+                inside.min + vec2(width * index as f32, 0.0),
+                vec2(width, SEGMENT_HEIGHT),
+            ),
+        })
+        .collect();
+    group(
+        ui,
+        id,
+        track,
+        label,
+        &items,
+        chosen,
+        |painter, _, item, look| {
+            segment(painter, item, look, palette);
+        },
+    )
+}
+
+/// One `.seg button`: the chosen one with its fill and edge, its name one
+/// row in `t5-bold`, cut to the segment's padding.
+fn segment(painter: &Painter, item: &Item<'_>, look: ItemLook, palette: &Palette) {
+    let radius = SEGMENT_HEIGHT / 2.0;
+    if look.focus_ring {
+        focus_ring(painter, item.rect, radius, palette);
+    }
+    let colour = if look.chosen {
+        let edge = Stroke::new(1.0, palette.stroke_neutral_muted.color32());
+        let corners = CornerRadius::same(radius as u8);
+        let fill = palette.palette_gray_00.color32();
+        painter.rect(item.rect, corners, fill, edge, StrokeKind::Inside);
+        palette.fg_neutral
+    } else {
+        palette.fg_neutral_muted
+    };
+    let room = item.rect.width() - 2.0 * space::X2;
+    let galley = one_row(
+        painter,
+        item.name,
+        &tokens::T5_BOLD,
+        colour.color32(),
+        room.max(0.0),
+    );
+    let pos = item.rect.center() - galley.size() / 2.0;
+    painter.galley(pos, galley, Color32::PLACEHOLDER);
+}
+
+/// The items of a `.swatches` row: 32 px, `space-x4` apart, `space-x1`
+/// below the top of `area`.
+fn row_items<'a>(area: Rect, names: &'a [String]) -> Vec<Item<'a>> {
+    let step = size::SWATCH + space::X4;
+    names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| Item {
+            name,
+            rect: Rect::from_min_size(
+                area.min + vec2(step * index as f32, space::X1),
+                vec2(size::SWATCH, size::SWATCH),
+            ),
+        })
+        .collect()
+}
+
+/// 마스크 색 or 가림 색: the six swatches, the chosen one ticked.
+fn swatches(
+    ui: &mut Ui,
+    strings: &Strings,
+    slot: Rect,
+    label_id: &str,
+    colour: Swatch,
+) -> Option<usize> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let label = strings.label(label_id);
+    let names = SWATCH_IDS.map(|id| strings.label(id));
+    let chosen = index_of(&SWATCHES, colour);
+    let area = label_row(ui, slot, &label, true);
+    let items = row_items(area, &names);
+    let row = row_rect(&items);
+    let id = Id::unique("garim-controls-colour");
+    let changed = group(
+        ui,
+        id,
+        row,
+        &label,
+        &items,
+        chosen,
+        |painter, index, item, look| {
+            swatch(painter, SWATCHES[index], item.rect, look, palette);
+        },
+    );
+    chosen_name(ui, slot, &names[changed.unwrap_or(chosen)]);
+    changed
+}
+
+/// The rect round a row's items.
+fn row_rect(items: &[Item<'_>]) -> Rect {
+    items
+        .iter()
+        .fold(Rect::NOTHING, |rect, item| rect.union(item.rect))
+}
+
+/// One `.swatch`: the colour with its 1 px inner edge, the tick when chosen.
+fn swatch(painter: &Painter, swatch: Swatch, rect: Rect, look: ItemLook, palette: &Palette) {
+    let radius = rect.width() / 2.0;
+    if look.focus_ring {
+        focus_ring(painter, rect, radius, palette);
+    }
+    let edge = Stroke::new(1.0, palette.stroke_neutral_weak.color32());
+    let corners = CornerRadius::same(radius as u8);
+    let fill = swatch_colour(swatch, palette);
+    painter.rect(rect, corners, fill, edge, StrokeKind::Inside);
+    if look.chosen {
+        tick(
+            painter,
+            rect.center(),
+            SWATCH_TICK,
+            tick_colour(swatch, palette),
+        );
+    }
+}
+
+/// A swatch's colour: its `mask-*` token.
+fn swatch_colour(swatch: Swatch, palette: &Palette) -> Color32 {
+    let token = match swatch {
+        Swatch::White => palette.mask_white,
+        Swatch::Beige => palette.mask_beige,
+        Swatch::Pink => palette.mask_pink,
+        Swatch::Blue => palette.mask_blue,
+        Swatch::Sky => palette.mask_sky,
+        Swatch::Black => palette.mask_black,
+    };
+    token.color32()
+}
+
+/// The tick's colour on `swatch`: white on 블루 and 블랙, otherwise a dark
+/// that stays dark in both themes (`fg-neutral` turns light in the dark
+/// theme, and the swatches do not change with it).
+fn tick_colour(swatch: Swatch, palette: &Palette) -> Color32 {
+    if swatch.tick_is_white() {
+        palette.palette_static_white.color32()
+    } else {
+        palette.palette_static_black.color32()
+    }
+}
+
+/// A tick of `side` centred on `centre`, as two strokes.
+///
+/// The shape is Garim's own: three points and a stroke of an eighth of the
+/// side (2 px at the swatch's 16). It is drawn here because the reference
+/// CSS uses an icon glyph (`.icon`) whose path is not in the repository.
+fn tick(painter: &Painter, centre: Pos2, side: f32, colour: Color32) {
+    let at = |x: f32, y: f32| centre + vec2((x - 0.5) * side, (y - 0.5) * side);
+    let points = vec![at(0.2, 0.52), at(0.42, 0.72), at(0.8, 0.3)];
+    painter.line(points, Stroke::new(side / 8.0, colour));
+}
+
+/// 이모지: the six pictures drawn bare at 32 px, the chosen one with the
+/// `.picked` badge on its top right corner.
+fn emoji(
+    ui: &mut Ui,
+    strings: &Strings,
+    slot: Rect,
+    choice: EmojiChoice,
+    pictures: &mut EmojiPictures,
+) -> Option<usize> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let label = strings.label("controls-emoji");
+    let names = EMOJI_IDS.map(|id| strings.label(id));
+    let chosen = index_of(&EMOJI, choice);
+    let area = label_row(ui, slot, &label, true);
+    let items = row_items(area, &names);
+    let row = row_rect(&items);
+    let textures = pictures.textures(ui.ctx());
+    let id = Id::unique("garim-controls-emoji");
+    let changed = group(
+        ui,
+        id,
+        row,
+        &label,
+        &items,
+        chosen,
+        |painter, index, item, look| {
+            if look.focus_ring {
+                focus_ring(painter, item.rect, 0.0, palette);
+            }
+            if let Some(texture) = &textures[index] {
+                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                let shape = egui::epaint::RectShape::filled(item.rect, 0, Color32::WHITE);
+                painter.add(shape.with_texture(texture.id(), uv));
+            }
+            if look.chosen {
+                badge(painter, item.rect, palette);
+            }
+        },
+    );
+    chosen_name(ui, slot, &names[changed.unwrap_or(chosen)]);
+    changed
+}
+
+/// `.picked`: 14 px, overhanging the tile's top right corner by 3 px, with
+/// a 2 px white edge and a white 9 px tick.
+fn badge(painter: &Painter, tile: Rect, palette: &Palette) {
+    let radius = BADGE / 2.0;
+    let centre = pos2(
+        tile.right() + BADGE_OVERHANG - radius,
+        tile.top() - BADGE_OVERHANG + radius,
+    );
+    let white = palette.palette_static_white.color32();
+    painter.circle_filled(centre, radius + BADGE_EDGE, white);
+    painter.circle_filled(centre, radius, palette.bg_brand_solid.color32());
+    tick(
+        painter,
+        centre,
+        BADGE_TICK,
+        palette.fg_on_brand_solid.color32(),
+    );
+}
+
+#[cfg(test)]
+mod tests;

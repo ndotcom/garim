@@ -68,7 +68,9 @@ fn main() -> ExitCode {
             &i18n::system_languages(),
         )),
         source: Box::new(source),
-        settings: UserSettings::default().pipeline(),
+        user: UserSettings::default(),
+        // The example writes nothing: its choices last for the run.
+        save_path: None,
         fallback_theme: egui::Theme::Light,
     };
     match garim_app::window::run(&settled, parts) {

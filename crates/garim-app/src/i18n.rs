@@ -32,10 +32,12 @@ const EN_WINDOW: &str = include_str!("../../../i18n/en/window.ftl");
 const KO_WINDOW: &str = include_str!("../../../i18n/ko/window.ftl");
 const EN_TRAY: &str = include_str!("../../../i18n/en/tray.ftl");
 const KO_TRAY: &str = include_str!("../../../i18n/ko/tray.ftl");
+const EN_CONTROLS: &str = include_str!("../../../i18n/en/controls.ftl");
+const KO_CONTROLS: &str = include_str!("../../../i18n/ko/controls.ftl");
 
 /// Every file of a locale; each locale's bundle holds all of them.
-const EN_FILES: [&str; 4] = [EN_STATE, EN_START, EN_WINDOW, EN_TRAY];
-const KO_FILES: [&str; 4] = [KO_STATE, KO_START, KO_WINDOW, KO_TRAY];
+const EN_FILES: [&str; 5] = [EN_STATE, EN_START, EN_WINDOW, EN_TRAY, EN_CONTROLS];
+const KO_FILES: [&str; 5] = [KO_STATE, KO_START, KO_WINDOW, KO_TRAY, KO_CONTROLS];
 
 /// The identifiers of `tray.ftl`, for the tests that hold the files to the
 /// same list. `tray-quit-refused` takes `$app`; the others take no
@@ -327,11 +329,12 @@ mod tests {
     use crate::start::START_IDS;
     use crate::view_model::{Picture, STATE_IDS, STRIP_CLOSE_ID, StateView, one_view_per_row};
     use crate::window::chrome::WINDOW_IDS;
+    use crate::window::controls::CONTROLS_IDS;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     /// Every file, with the list of ids it must define.
-    const FILES: [(&str, &str, &[&str]); 8] = [
+    const FILES: [(&str, &str, &[&str]); 10] = [
         ("en/state", EN_STATE, STATE_IDS),
         ("ko/state", KO_STATE, STATE_IDS),
         ("en/start", EN_START, START_IDS),
@@ -340,6 +343,8 @@ mod tests {
         ("ko/window", KO_WINDOW, WINDOW_IDS),
         ("en/tray", EN_TRAY, TRAY_IDS),
         ("ko/tray", KO_TRAY, TRAY_IDS),
+        ("en/controls", EN_CONTROLS, CONTROLS_IDS),
+        ("ko/controls", KO_CONTROLS, CONTROLS_IDS),
     ];
 
     const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -453,11 +458,17 @@ mod tests {
     }
 
     #[test]
+    fn every_controls_id_exists_in_en_and_ko() {
+        assert_every_id_exists(CONTROLS_IDS);
+    }
+
+    #[test]
     fn en_and_ko_define_the_same_ids() {
         assert_eq!(ids_in(EN_STATE), ids_in(KO_STATE));
         assert_eq!(ids_in(EN_START), ids_in(KO_START));
         assert_eq!(ids_in(EN_WINDOW), ids_in(KO_WINDOW));
         assert_eq!(ids_in(EN_TRAY), ids_in(KO_TRAY));
+        assert_eq!(ids_in(EN_CONTROLS), ids_in(KO_CONTROLS));
     }
 
     #[test]
@@ -575,7 +586,7 @@ mod tests {
                 .map(|&system| Strings::for_system(locale, system))
                 .collect();
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
-            for id in ids.chain(TRAY_IDS) {
+            for id in ids.chain(TRAY_IDS).chain(CONTROLS_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
@@ -718,6 +729,46 @@ mod tests {
         assert!(marked_draft(KO_TRAY, "tray-quit-refused-ok"));
         for id in TRAY_IDS {
             assert!(marked_draft(EN_TRAY, id), "{id}");
+        }
+    }
+
+    /// ui-spec section 4's names and `design/tokens.json`'s colour names,
+    /// accepted text (2026-12-02), character for character.
+    #[test]
+    fn the_accepted_korean_controls_text_is_exact() {
+        let korean = Strings::new(Locale::Ko);
+        for (id, text) in [
+            ("controls-style", "가리는 방식"),
+            ("controls-style-mask", "마스크"),
+            ("controls-style-whole-face", "얼굴 전체"),
+            ("controls-style-mosaic", "모자이크"),
+            ("controls-style-emoji", "이모지"),
+            ("controls-mask-colour", "마스크 색"),
+            ("controls-cover-colour", "가림 색"),
+            ("controls-mosaic-size", "모자이크 크기"),
+            ("controls-emoji", "이모지"),
+            ("controls-mosaic-fine", "잘게"),
+            ("controls-mosaic-medium", "보통"),
+            ("controls-mosaic-coarse", "크게"),
+            ("controls-colour-white", "흰색"),
+            ("controls-colour-beige", "베이지"),
+            ("controls-colour-pink", "핑크"),
+            ("controls-colour-blue", "블루"),
+            ("controls-colour-sky", "하늘색"),
+            ("controls-colour-black", "블랙"),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+            assert!(!marked_draft(KO_CONTROLS, id), "{id} is marked a draft");
+        }
+    }
+
+    /// The emoji's Korean names and every English string are drafts.
+    #[test]
+    fn the_controls_drafts_are_marked() {
+        for id in CONTROLS_IDS {
+            assert!(marked_draft(EN_CONTROLS, id), "en {id}");
+            let draft_in_korean = id.starts_with("controls-emoji-");
+            assert_eq!(marked_draft(KO_CONTROLS, id), draft_in_korean, "ko {id}");
         }
     }
 
@@ -924,6 +975,17 @@ mod tests {
             let source = english.format(id, app);
             assert_ne!(source, *id, "{id} is missing in en");
             assert_one_pseudo_unit(id, &pseudo.format(id, app), &source);
+        }
+    }
+
+    #[test]
+    fn every_controls_string_is_pseudo_localised_as_one_unit() {
+        let pseudo = Strings::new(Locale::Pseudo);
+        let english = Strings::new(Locale::En);
+        for id in CONTROLS_IDS {
+            let source = english.label(id);
+            assert_ne!(source, *id, "{id} is missing in en");
+            assert_one_pseudo_unit(id, &pseudo.label(id), &source);
         }
     }
 

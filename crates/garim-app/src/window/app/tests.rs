@@ -9,7 +9,8 @@
 use super::*;
 use crate::i18n::Locale;
 use crate::keeper::{LoopSignals, Started};
-use crate::pipeline::{Detect, Limits, Pipeline};
+use crate::pipeline::{self, Detect, Limits, Pipeline};
+use crate::settings::FaceLost;
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, STRIP_CLOSE_ID, window_view};
 use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
@@ -20,13 +21,16 @@ use egui::{
 };
 use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
-    CaptureErrorKind, CaptureTime, Cover, CoverInput, FaceLostSetting, Frame, FrameMut, FrameSize,
-    PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
+    CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLostSetting,
+    Frame, FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
 };
+use garim_render::{EmojiChoice, MosaicSize};
 use garim_vcam::{ReaderCount, SessionState};
 use garim_vision::Detection;
 use std::cell::RefCell;
+use std::fs;
 use std::num::NonZeroU8;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,7 +60,12 @@ impl LoopSource for NoCamera {
 }
 
 fn settings() -> pipeline::Settings {
-    crate::settings::UserSettings::default().pipeline()
+    UserSettings::default().pipeline()
+}
+
+/// The default settings, saved nowhere.
+fn unsaved() -> Saved {
+    Saved::new(UserSettings::default(), None)
 }
 
 fn app(system: System) -> App {
@@ -76,7 +85,7 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     });
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
-    (App::new(keeper, strings, system, None), starts)
+    (App::new(keeper, strings, system, None, unsaved()), starts)
 }
 
 /// Gives `app` a recording tray; what it records.
@@ -215,7 +224,7 @@ fn reading_with(settings: pipeline::Settings) -> Reading {
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let mut app = App::new(keeper, strings, System::Macos, None);
+    let mut app = App::new(keeper, strings, System::Macos, None, unsaved());
     let record = tray_on(&mut app);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -433,7 +442,8 @@ fn the_window_installs_the_theme_its_parts_carry() {
                 starts: Arc::new(AtomicU64::new(0)),
                 kind: CaptureErrorKind::Other,
             }),
-            settings: settings(),
+            user: UserSettings::default(),
+            save_path: None,
             fallback_theme: theme,
         };
         let ctx = egui::Context::default();
@@ -516,8 +526,9 @@ fn the_window_paints_exactly_the_pass_it_was_given() {
     for system in SYSTEMS {
         let strings = Strings::for_system(Locale::En, system);
         let shown = output_of(covered_facts(), false);
+        let (user, mut pictures) = (UserSettings::default(), EmojiPictures::new());
         let tree = frame(&themed(), Vec::new(), |ui| {
-            paint(ui, system, &strings, &shown);
+            paint(ui, system, &strings, &shown, (&user, &mut pictures));
         });
         let expected = strings.text(&shown.view.badge);
         assert_eq!(badge_of(&tree), Some(expected), "{system:?}");
@@ -888,7 +899,8 @@ fn the_refusal_dialog_leaves_a_bare_face_strip_in_place() {
     let warning = bare.view.bare_output_warning().expect("a bare-face row");
     let warning = app.strings.text(warning);
     let tree = shown_twice(&themed(), |ui| {
-        paint(ui, System::Macos, &app.strings, &bare);
+        let choices = (&app.saved.user, &mut app.pictures);
+        paint(ui, System::Macos, &app.strings, &bare, choices);
         app.refusal_dialog(ui.ctx());
     });
     let texts = tree.texts();
@@ -1091,4 +1103,438 @@ fn the_tray_is_updated_in_the_pass_the_window_changes() {
     assert!(app.hidden);
     let glyph = last(&record).map(|(glyph, _)| glyph);
     assert_eq!(glyph, Some(Glyph::HollowMask));
+}
+
+// The controls and the settings file.
+
+/// A unique directory under the system's temp directory, removed with
+/// everything in it when dropped; no test touches the real configuration
+/// directory.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "garim-app-test-{}-{unique}-{name}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("a scratch directory");
+        Scratch(dir)
+    }
+
+    fn file(&self) -> std::path::PathBuf {
+        self.0.join("settings.toml")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Makes every write to `path` fail: a directory stands where the file
+/// would go, so the save's rename fails.
+fn block(path: &Path) {
+    fs::create_dir_all(path).expect("the blocking directory");
+}
+
+fn unblock(path: &Path) {
+    fs::remove_dir(path).expect("the blocking directory goes");
+}
+
+/// The settings file at `path`, if a file is there.
+fn written(path: &Path) -> Option<UserSettings> {
+    path.is_file().then(|| crate::settings::load(path))
+}
+
+/// An app with no camera whose settings are `user`, saved to `path`.
+fn saving(user: UserSettings, path: Option<std::path::PathBuf>) -> App {
+    let mut app = app(System::Macos);
+    app.saved = Saved::new(user, path);
+    app
+}
+
+fn styled(style: CoverStyle) -> UserSettings {
+    UserSettings {
+        style,
+        ..UserSettings::default()
+    }
+}
+
+/// A logic pass of a shown window at `now`.
+fn logic_at(ctx: &egui::Context, app: &mut App, now: Instant) {
+    let _commands = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+        app.on_logic(ctx, now);
+    });
+}
+
+/// Far enough ahead that no pass run with the real clock reaches the
+/// choice's due time.
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
+/// The warning lines logged on this thread while `run` runs.
+fn warnings_during(run: impl FnOnce()) -> usize {
+    let text = crate::test_log::captured(run);
+    text.lines().filter(|line| line.contains(" WARN ")).count()
+}
+
+/// A source whose every start fails, and which keeps the settings each
+/// start was given.
+struct Remembers(Arc<Mutex<Vec<pipeline::Settings>>>);
+
+impl LoopSource for Remembers {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.0.lock().expect("the list").push(settings);
+        Err(StageError {
+            stage: Stage::Capture(CaptureErrorKind::Other),
+            recovery: Recovery::Fatal,
+        })
+    }
+}
+
+/// An app on a [`Remembers`] source, with a tray, and what it remembers.
+fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keeper = Keeper::spawn(Box::new(Remembers(Arc::clone(&seen))), settings())
+        .expect("the keeper starts");
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let mut app = App::new(keeper, strings, System::Macos, None, unsaved());
+    tray_on(&mut app);
+    (app, seen)
+}
+
+/// Waits until `seen` holds `count` starts; the last.
+fn start_number(
+    app: &App,
+    seen: &Mutex<Vec<pipeline::Settings>>,
+    count: usize,
+) -> pipeline::Settings {
+    let reached = app
+        .keeper
+        .wait_for_view(|_| seen.lock().expect("the list").len() >= count, 100);
+    assert!(reached.is_some(), "start {count} never came");
+    *seen.lock().expect("the list").last().expect("a start")
+}
+
+/// The centre of the item named `name` in a pass of `app`.
+fn item_at(ctx: &egui::Context, app: &mut App, name: &str) -> Pos2 {
+    let tree = frame(ctx, Vec::new(), |ui| app.both(ui));
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioButton && node.label() == Some(name))
+        .unwrap_or_else(|| panic!("no item {name}"));
+    bounds(node).center()
+}
+
+/// The style group takes the keyboard focus (Tab until it has it).
+fn focus_the_style_group(run: &mut Reading) {
+    for _ in 0..6 {
+        let tree = frame(&run.ctx, key(Key::Tab), |ui| run.app.both(ui));
+        let label = tree.focus.as_ref().and_then(|node| node.label());
+        if label == Some("Cover style") {
+            return;
+        }
+    }
+    panic!("Tab never reached the style group");
+}
+
+#[test]
+fn a_choice_is_not_made_while_the_refusal_dialog_is_open() {
+    let mut run = reading();
+    let pink = item_at(&run.ctx, &mut run.app, "Pink");
+    focus_the_style_group(&mut run);
+    // The refused Quit opens the dialog in the very pass of the arrow.
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    frame(&run.ctx, key(Key::ArrowRight), |ui| run.app.both(ui));
+    click(&run.ctx, pink, |ui| run.app.both(ui));
+    assert_eq!(run.app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn a_choice_reaches_the_keeper_in_the_same_pass() {
+    let ctx = themed();
+    let (mut app, seen) = remembering();
+    let at = item_at(&ctx, &mut app, "Mosaic");
+    assert_eq!(start_number(&app, &seen, 1), settings());
+    click(&ctx, at, |ui| app.both(ui));
+    // No pass of the app after the click: the keeper is asked to start
+    // again directly, and starts with what it holds.
+    app.keeper.not_shown();
+    app.keeper.shown(Instant::now());
+    assert_eq!(
+        start_number(&app, &seen, 2),
+        styled(CoverStyle::Mosaic).pipeline()
+    );
+}
+
+#[test]
+fn a_choice_made_while_the_loop_is_stopped_reaches_the_next_start() {
+    let ctx = themed();
+    let (mut app, seen) = remembering();
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    app.choose(styled(CoverStyle::Emoji), later());
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(
+        seen.lock().expect("the list").is_empty(),
+        "a hidden window started a loop"
+    );
+    app.show_window(&ctx);
+    full(&ctx, &mut app, Some(true), false);
+    assert_eq!(
+        start_number(&app, &seen, 1),
+        styled(CoverStyle::Emoji).pipeline()
+    );
+}
+
+#[test]
+fn clicking_the_chosen_item_changes_nothing_and_marks_nothing_unsaved() {
+    let scratch = Scratch::new("chosen");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(scratch.file()));
+    let at = item_at(&ctx, &mut app, "Mask");
+    click(&ctx, at, |ui| app.both(ui));
+    assert!(!app.saved.unsaved && app.saved.due.is_none());
+    eframe::App::on_exit(&mut app, None);
+    assert_eq!(written(&scratch.file()), None);
+}
+
+#[test]
+fn the_file_is_written_once_the_choice_has_stood_for_500_ms() {
+    let scratch = Scratch::new("debounce");
+    let path = scratch.file();
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    let start = Instant::now();
+    let at = |millis| start + Duration::from_millis(millis);
+    let changes = [
+        (0, CoverStyle::Mosaic),
+        (200, CoverStyle::Emoji),
+        (400, CoverStyle::WholeFace),
+        (600, CoverStyle::Mosaic),
+        (800, CoverStyle::Emoji),
+    ];
+    for millis in (0..=1000).step_by(100) {
+        if let Some((_, style)) = changes.iter().find(|(when, _)| *when == millis) {
+            app.choose(styled(*style), at(millis));
+        }
+        logic_at(&ctx, &mut app, at(millis));
+        assert_eq!(written(&path), None, "written at {millis} ms");
+    }
+    logic_at(&ctx, &mut app, at(1300));
+    assert_eq!(written(&path), Some(styled(CoverStyle::Emoji)));
+    fs::remove_file(&path).expect("the file");
+    for millis in (1400..=5000).step_by(100) {
+        logic_at(&ctx, &mut app, at(millis));
+    }
+    assert_eq!(written(&path), None, "written twice");
+}
+
+#[test]
+fn hiding_writes_a_pending_choice_at_once() {
+    let scratch = Scratch::new("hide");
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(scratch.file()));
+    tray_on(&mut app);
+    app.choose(styled(CoverStyle::Mosaic), later());
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert_eq!(written(&scratch.file()), Some(styled(CoverStyle::Mosaic)));
+}
+
+#[test]
+fn on_exit_writes_a_pending_choice() {
+    let scratch = Scratch::new("exit");
+    let mut app = saving(UserSettings::default(), Some(scratch.file()));
+    app.choose(styled(CoverStyle::Emoji), later());
+    eframe::App::on_exit(&mut app, None);
+    assert_eq!(written(&scratch.file()), Some(styled(CoverStyle::Emoji)));
+}
+
+#[test]
+fn after_a_failed_save_ten_seconds_of_passes_make_no_attempt_and_no_log() {
+    let scratch = Scratch::new("failed");
+    let path = scratch.file();
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    block(&path);
+    let start = Instant::now();
+    let warned = warnings_during(|| {
+        app.choose(styled(CoverStyle::Mosaic), start);
+        logic_at(&ctx, &mut app, start + SAVE_AFTER);
+    });
+    assert_eq!(warned, 1);
+    assert!(app.saved.unsaved);
+    // Were anything tried now, it would succeed and leave a file.
+    unblock(&path);
+    let warned = warnings_during(|| {
+        for millis in (600..=10_600).step_by(100) {
+            logic_at(&ctx, &mut app, start + Duration::from_millis(millis));
+        }
+    });
+    assert_eq!(warned, 0);
+    assert_eq!(written(&path), None, "tried again");
+    // The next choice tries again.
+    let then = start + Duration::from_secs(11);
+    app.choose(styled(CoverStyle::Emoji), then);
+    logic_at(&ctx, &mut app, then + SAVE_AFTER);
+    assert_eq!(written(&path), Some(styled(CoverStyle::Emoji)));
+}
+
+#[test]
+fn while_hidden_after_a_failed_flush_ten_seconds_of_passes_make_no_attempt() {
+    let scratch = Scratch::new("hidden");
+    let path = scratch.file();
+    let ctx = themed();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    tray_on(&mut app);
+    block(&path);
+    let start = Instant::now();
+    app.choose(styled(CoverStyle::Mosaic), start);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    unblock(&path);
+    for millis in (0..=10_000).step_by(100) {
+        logic_at(&ctx, &mut app, start + Duration::from_millis(millis));
+    }
+    assert_eq!(written(&path), None, "tried again while hidden");
+    eframe::App::on_exit(&mut app, None);
+    assert_eq!(written(&path), Some(styled(CoverStyle::Mosaic)));
+}
+
+#[test]
+fn a_success_after_failures_then_a_new_failure_warns_again() {
+    let scratch = Scratch::new("runs");
+    let path = scratch.file();
+    let mut app = saving(UserSettings::default(), Some(path.clone()));
+    let start = Instant::now();
+    let mut step = 0;
+    let mut choose_and_flush = |app: &mut App, style| {
+        step += 1;
+        app.choose(styled(style), start + Duration::from_secs(step));
+        app.saved.flush();
+    };
+    let warned = warnings_during(|| {
+        block(&path);
+        choose_and_flush(&mut app, CoverStyle::Mosaic);
+        choose_and_flush(&mut app, CoverStyle::Emoji);
+        unblock(&path);
+        choose_and_flush(&mut app, CoverStyle::WholeFace);
+        assert_eq!(written(&path), Some(styled(CoverStyle::WholeFace)));
+        fs::remove_file(&path).expect("the file");
+        block(&path);
+        choose_and_flush(&mut app, CoverStyle::Mask);
+    });
+    assert_eq!(warned, 2);
+}
+
+#[test]
+fn no_configuration_directory_changes_the_cover_and_writes_nothing() {
+    let ctx = themed();
+    let (mut app, seen) = remembering();
+    full(&ctx, &mut app, Some(true), false);
+    start_number(&app, &seen, 1);
+    let warned = warnings_during(|| {
+        let at = item_at(&ctx, &mut app, "Mosaic");
+        click(&ctx, at, |ui| app.both(ui));
+        let at = item_at(&ctx, &mut app, "Coarse");
+        click(&ctx, at, |ui| app.both(ui));
+        logic(&ctx, &mut app, Some(true), true);
+        eframe::App::on_exit(&mut app, None);
+    });
+    assert_eq!(warned, 1, "one warning at the first change");
+    let chosen = UserSettings {
+        mosaic: MosaicSize::Coarse,
+        ..styled(CoverStyle::Mosaic)
+    };
+    assert_eq!(app.saved.user, chosen);
+    app.keeper.not_shown();
+    app.keeper.shown(Instant::now());
+    assert_eq!(start_number(&app, &seen, 2), chosen.pipeline());
+}
+
+/// What the controls do not show passes through as it was loaded.
+#[test]
+fn the_saved_file_loads_back_as_the_choice() {
+    let scratch = Scratch::new("round-trip");
+    let loaded = UserSettings {
+        face_lost: FaceLost::AsIs,
+        face_lost_fill: garim_core::WholeFrameFill::Image,
+        margin: CoverMargin::VeryGenerous,
+        ..UserSettings::default()
+    };
+    let ctx = themed();
+    let mut app = saving(loaded, Some(scratch.file()));
+    let at = item_at(&ctx, &mut app, "Emoji");
+    click(&ctx, at, |ui| app.both(ui));
+    let at = item_at(&ctx, &mut app, "Panda");
+    click(&ctx, at, |ui| app.both(ui));
+    eframe::App::on_exit(&mut app, None);
+    let expected = UserSettings {
+        style: CoverStyle::Emoji,
+        emoji: EmojiChoice::Panda,
+        ..loaded
+    };
+    assert_eq!(written(&scratch.file()), Some(expected));
+}
+
+#[test]
+fn the_controls_are_present_and_respond_in_every_state_row() {
+    let ctx = themed();
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let user = UserSettings::default();
+    let mut pictures = EmojiPictures::new();
+    for view in crate::view_model::one_view_per_row() {
+        let shown = PassOutput {
+            strip_shown: view.strip().is_some(),
+            view,
+            texture: None,
+            facts: covered_facts(),
+        };
+        let mut chosen = None;
+        // The bottom of what `paint` laid out: the block's frame, whose
+        // bottom margin follows the controls.
+        let painted_bottom = std::cell::Cell::new(f32::INFINITY);
+        let mut draw = |ui: &mut Ui| {
+            let (_, _, choice) = paint(ui, System::Macos, &strings, &shown, (&user, &mut pictures));
+            chosen = chosen.or(choice);
+            painted_bottom.set(ui.min_rect().bottom());
+        };
+        let tree = frame(&ctx, Vec::new(), &mut draw);
+        let row = shown.view.row;
+        let groups: Vec<Rect> = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioGroup)
+            .map(bounds)
+            .collect();
+        assert_eq!(groups.len(), 2, "{row:?}");
+        // The controls end the frame's bottom margin above the window's
+        // first height: the frame (controls plus margin) fits, and the
+        // groups end above the margin.
+        let limit = tokens::WINDOW_HEIGHT - space::X4;
+        let bottom = painted_bottom.get();
+        assert!(bottom <= tokens::WINDOW_HEIGHT, "{row:?}: {bottom}");
+        for group in &groups {
+            assert!(group.bottom() <= limit, "{row:?}: {group:?}");
+        }
+        let mosaic = tree
+            .nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioButton && node.label() == Some("Mosaic"))
+            .map(bounds)
+            .expect("no Mosaic segment");
+        let inside = mosaic.bottom() <= tokens::WINDOW_HEIGHT;
+        assert!(inside, "{row:?}: {mosaic:?}");
+        click(&ctx, mosaic.center(), &mut draw);
+        assert_eq!(chosen, Some(styled(CoverStyle::Mosaic)), "{row:?}");
+    }
 }

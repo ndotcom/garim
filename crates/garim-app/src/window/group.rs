@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A radio group that is one Tab stop: the segmented controls and the
+//! swatch and emoji rows under the preview (`docs/ui-spec.md` sections 4
+//! and 8).
+//!
+//! Why one focusable node for the whole group, with the items clickable
+//! but not focusable: ui-spec 8 asks for "single tab stops with arrow
+//! keys", the WAI-ARIA Authoring Practices' radio group pattern moves focus
+//! into and out of the group with Tab, and Qt (`qabstractbutton.cpp`),
+//! GTK 4 (`gtkcheckbutton.c`) and WinUI's `RadioButtons` do the same. Qt's
+//! roving focus (only the chosen item focusable) is not used: in egui 0.37
+//! `request_focus` makes a fresh focus record, so an arrow in the next
+//! pass would be taken as a spatial move to another widget.
+//!
+//! Invariants:
+//! - The group is one AccessKit `RadioGroup` node named by its label, with
+//!   the chosen item as its active descendant; each item is a
+//!   `RadioButton` child with its toggled state.
+//! - While the group has focus every plain arrow (no modifier held) is
+//!   consumed and egui's
+//!   spatial focus move is cancelled in the same pass, at the ends too.
+//!   Left and Up choose the previous item, Right and Down the next; there
+//!   is no wrap (WinUI's `RadioButtons` and GTK stop at the ends), so a
+//!   held key cannot cycle the live cover. Space and Enter do nothing: the
+//!   focused item is always the chosen one.
+//! - A click chooses; it never gives the group focus it did not have, and
+//!   a group that had focus keeps it. The focus ring shows only while the
+//!   focus came from the keyboard (Tab or an arrow), as the web's
+//!   `:focus-visible` and WinUI do: any press or release inside the
+//!   group's area clears that mark.
+
+use egui::accesskit::Role;
+use egui::{
+    CornerRadius, Event, Id, Key, Painter, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
+    WidgetInfo,
+};
+
+use crate::theme::tokens::Palette;
+
+/// The focus ring's width and its distance from the item: `.app
+/// :focus-visible` in `design/components.css` (`outline: 2px`,
+/// `outline-offset: 2px`).
+const RING: f32 = 2.0;
+
+/// One item of a group: its accessible name, which is also the name shown,
+/// and where it is.
+pub(crate) struct Item<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) rect: Rect,
+}
+
+/// How an item is to be painted on this pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct ItemLook {
+    /// The item is the chosen one, after this pass's choice.
+    pub(crate) chosen: bool,
+    /// The focus ring is to be drawn round it (under any badge).
+    pub(crate) focus_ring: bool,
+}
+
+/// Runs the group `id` over `area` (the items and the track around them)
+/// for one pass and has `paint` draw each item; `chosen` indexes `items`.
+/// Returns the index chosen in this pass when it differs from `chosen`.
+pub(crate) fn group(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    mut paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    debug_assert!(chosen < items.len(), "chosen is out of range");
+    let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
+    let (stepped, clicked) = members(ui, id, area, label, items, chosen);
+    let now = clicked.or(stepped).unwrap_or(chosen);
+    let pointer_inside = pointer_acted_in(ui, area);
+    // egui drops the focus of a widget when the pointer acts elsewhere, and
+    // judges that when the group's scope closes; asking now is not undone.
+    if pointer_inside && had_focus {
+        ui.ctx().memory_mut(|memory| memory.request_focus(id));
+    }
+    let ring = keyboard_mark(ui, id, had_focus, pointer_inside, stepped.is_some());
+    describe(ui, id, area, label, items, now);
+    for (index, item) in items.iter().enumerate() {
+        let look = ItemLook {
+            chosen: index == now,
+            focus_ring: ring && index == now,
+        };
+        paint(ui.painter(), index, item, look);
+    }
+    (now != chosen).then_some(now)
+}
+
+/// The group's scope: the focusable group node and the items inside it, so
+/// AccessKit makes them its children. Returns the index an arrow chose and
+/// the index a click chose, if any.
+fn members(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+) -> (Option<usize>, Option<usize>) {
+    let builder = UiBuilder::new()
+        .scope_id(id)
+        .max_rect(area)
+        .sense(Sense::focusable_noninteractive())
+        .accessibility_role(Role::RadioGroup)
+        .accessibility_label(label);
+    // `new_child`, not a scope: the caller has already allocated `area`, so
+    // nothing may move the layout's cursor again.
+    let mut scope = ui.new_child(builder);
+    scope.expand_to_include_rect(area);
+    let focused = scope.ctx().memory(|memory| memory.has_focus(id));
+    let stepped = if focused {
+        step(&scope, chosen, items.len())
+    } else {
+        None
+    };
+    let mut clicked = None;
+    for (index, item) in items.iter().enumerate() {
+        let response = scope.interact(item.rect, id.with(index), Sense::CLICK);
+        if response.clicked() && index != chosen {
+            clicked = Some(index);
+        }
+    }
+    (stepped, clicked)
+}
+
+/// The plain arrows of this pass, consumed, and egui's own spatial move
+/// cancelled; the index they lead to, clamped to the ends, when any plain
+/// arrow was pressed. Nothing while a modal layer (the refused Quit's
+/// dialog) is above the group.
+fn step(ui: &Ui, chosen: usize, count: usize) -> Option<usize> {
+    let layer = ui.layer_id();
+    if !ui.ctx().memory(|memory| memory.allows_interaction(layer)) {
+        return None;
+    }
+    let (back, forward) = ui.input_mut(|input| {
+        let (mut back, mut forward) = (0, 0);
+        // Only arrows with no modifier at all: egui's `consume_key` with
+        // `Modifiers::NONE` would also take Shift and Alt
+        // (`Modifiers::matches_logically`), and egui moves focus only on
+        // plain arrows too.
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            match key {
+                Key::ArrowLeft | Key::ArrowUp if modifiers.is_none() => back += 1,
+                Key::ArrowRight | Key::ArrowDown if modifiers.is_none() => forward += 1,
+                _ => return true,
+            }
+            false
+        });
+        (back, forward)
+    });
+    if back + forward == 0 {
+        return None;
+    }
+    ui.ctx()
+        .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    let last = count.saturating_sub(1);
+    Some((chosen + forward).saturating_sub(back).min(last))
+}
+
+/// Whether the pointer was pressed or released inside `area` this pass.
+fn pointer_acted_in(ui: &Ui, area: Rect) -> bool {
+    ui.input(|input| {
+        let pointer = &input.pointer;
+        let acted = pointer.any_pressed() || pointer.any_released();
+        acted && pointer.interact_pos().is_some_and(|at| area.contains(at))
+    })
+}
+
+/// The "focus came from the keyboard" mark, updated for this pass and
+/// returned: set when the group gains focus and on every arrow it handles,
+/// cleared by the pointer inside the group and whenever it has no focus.
+/// Read after the group's focus is final for the pass.
+fn keyboard_mark(ui: &Ui, id: Id, had_focus: bool, pointer_inside: bool, stepped: bool) -> bool {
+    let key = id.with("garim-keyboard-focus");
+    let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+    let before = ui.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+    let gained = focused && !had_focus;
+    let mark = focused && !pointer_inside && (before || gained || stepped);
+    ui.data_mut(|data| data.insert_temp(key, mark));
+    mark
+}
+
+/// The group's node and its items' nodes for AccessKit.
+fn describe(ui: &Ui, id: Id, area: Rect, label: &str, items: &[Item<'_>], chosen: usize) {
+    for (index, item) in items.iter().enumerate() {
+        let response = ui.ctx().read_response(id.with(index));
+        let info = || WidgetInfo::selected(Role::RadioButton, true, index == chosen, item.name);
+        if let Some(response) = response {
+            response.widget_info(info);
+        }
+    }
+    let active = id.with(chosen).accesskit_id();
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(Role::RadioGroup);
+        node.set_label(label);
+        node.set_bounds(egui::accesskit::Rect {
+            x0: area.min.x.into(),
+            y0: area.min.y.into(),
+            x1: area.max.x.into(),
+            y1: area.max.y.into(),
+        });
+        node.set_active_descendant(active);
+    });
+}
+
+/// The focus ring round an item of corner radius `radius`: 2 points wide,
+/// 2 points out, its corners following the item's (as a CSS outline does).
+pub(crate) fn focus_ring(painter: &Painter, rect: Rect, radius: f32, palette: &Palette) {
+    let corners = CornerRadius::same((radius + RING) as u8);
+    let stroke = Stroke::new(RING, palette.stroke_focus_ring.color32());
+    painter.rect_stroke(rect.expand(RING), corners, stroke, StrokeKind::Outside);
+}
+
+#[cfg(test)]
+mod tests;

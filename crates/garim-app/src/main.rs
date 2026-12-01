@@ -69,15 +69,18 @@ fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::
 fn open_window(settled: &garim_app::platform::Settled) -> ExitCode {
     use garim_app::i18n::{self, LanguageChoice};
     use garim_app::settings::{self, UserSettings};
-    let user =
-        settings::default_path().map_or_else(UserSettings::default, |path| settings::load(&path));
+    let save_path = settings::default_path();
+    let user = save_path
+        .as_deref()
+        .map_or_else(UserSettings::default, settings::load);
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(i18n::resolve(
             LanguageChoice::System,
             &i18n::system_languages(),
         )),
         source: Box::new(NoCameraYet),
-        settings: user.pipeline(),
+        user,
+        save_path,
         // Asked here, once, before the window opens: on Linux the read may
         // wait for the portal up to its bound, and a read that ran out of
         // time leaves its thread behind (ADR-0010's amendment).

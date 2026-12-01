@@ -101,6 +101,7 @@ palette! {
     palette_gray_400, "palette-gray-400", rgb(0xdcdee3), rgb(0x393d46);
     palette_gray_600, "palette-gray-600", rgb(0xb0b3ba), rgb(0x868b94);
     palette_static_white, "palette-static-white", rgb(0xffffff), rgb(0xffffff);
+    palette_static_black, "palette-static-black", rgb(0x1a1c20), rgb(0x1a1c20);
     mask_white, "mask-white", rgb(0xf7f8f9), rgb(0xf7f8f9);
     mask_beige, "mask-beige", rgb(0xe2cfb5), rgb(0xe2cfb5);
     mask_pink, "mask-pink", rgb(0xf3bfcb), rgb(0xf3bfcb);
