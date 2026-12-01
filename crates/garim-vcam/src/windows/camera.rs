@@ -41,9 +41,11 @@ const WAIT_FOR_DEVICE: StageError = StageError {
 /// second, however often it is called; that cadence lives in this value,
 /// so a host that built a new transport on every pass would try on every
 /// pass. A name held by another program gives `WaitForDevice` from
-/// `start`, and the session reads `Unknown` for the first two seconds of
-/// refusals and `NotOwner` after them. Until the filter's registration is
-/// checked the session is never `Owner` or `DriverAbsent`. A send never
+/// `start`, and the session reads `NotFeeding` for the first two seconds
+/// of refusals and `NotOwner` after them (ADR-0021). Until the filter's
+/// registration is checked the session is never `Owner` or
+/// `DriverAbsent`: a start that succeeds leaves `NotFeeding`, and the
+/// first frame sent makes it `Unknown` (feeding, not judged). A send never
 /// gives `Dropped`: three overwriting slots always have room. A send
 /// allocates nothing, except when it replaces a worker thread that ended
 /// (at most once a second; a thread and its name). A host in an
@@ -140,7 +142,7 @@ impl SectionCamera {
     fn report_held(&self, now: Duration) {
         let session = match self.tries.held(now) {
             Some(Held::NotOwner) => SessionState::NotOwner,
-            Some(Held::Waiting) | None => SessionState::Unknown,
+            Some(Held::Waiting) | None => SessionState::NotFeeding,
         };
         self.signals.set_session(session);
     }
@@ -154,6 +156,12 @@ impl SectionCamera {
         let objects = Objects::create(&self.names, &self.descriptors)?;
         Feeding::begin(objects, &self.signals, &self.hook, self.spawn, self.now())
     }
+}
+
+/// This system's transport for frames of `size`: [`SectionCamera::new`],
+/// which fails as it does (`Fatal` for any size but 1280x720).
+pub fn system_camera(size: FrameSize) -> Result<SectionCamera, StageError> {
+    SectionCamera::new(size)
 }
 
 fn system_failure(call: &'static str, error: SysError) -> StageError {
@@ -197,6 +205,9 @@ impl VirtualCamera for SectionCamera {
         if !feeding.running {
             FramesWriter::set_state(&feeding.view, HOST_RUNNING);
             feeding.running = true;
+            // A frame is handed on and nothing judges whose frames the
+            // filter shows until its registration is checked.
+            self.signals.set_session(SessionState::Unknown);
         }
         Ok(SendOutcome::Sent)
     }
@@ -207,8 +218,10 @@ impl VirtualCamera for SectionCamera {
     /// second; between real tries `start` touches nothing in the system
     /// and returns the last real try's error. `WaitForDevice` when a name
     /// is held (whatever was created is closed); `Restart` when a system
-    /// call fails, with its code logged. The readers read `Unknown` after
-    /// any failure.
+    /// call fails, with its code logged. A real try writes the session
+    /// `NotFeeding` first and leaves it there on a success or a failed
+    /// call; a held name reads as [`SectionCamera`] says. The readers read
+    /// `Unknown` after any failure.
     fn start(&mut self) -> Result<(), StageError> {
         if self.feeding.is_some() {
             return Ok(());
@@ -221,11 +234,11 @@ impl VirtualCamera for SectionCamera {
             return Err(self.last_error);
         }
         self.tries.tried(now);
+        self.signals.set_session(SessionState::NotFeeding);
         let error = match self.open() {
             Ok(feeding) => {
                 self.feeding = Some(feeding);
                 self.tries.succeeded();
-                self.signals.set_session(SessionState::Unknown);
                 return Ok(());
             }
             Err(CreateError::Taken) => {
@@ -233,10 +246,7 @@ impl VirtualCamera for SectionCamera {
                 self.report_held(now);
                 WAIT_FOR_DEVICE
             }
-            Err(CreateError::System(error)) => {
-                self.signals.set_session(SessionState::Unknown);
-                system_failure("create", error)
-            }
+            Err(CreateError::System(error)) => system_failure("create", error),
         };
         self.signals.set_readers(ReaderCount::Unknown);
         self.last_error = error;
@@ -244,12 +254,13 @@ impl VirtualCamera for SectionCamera {
     }
 
     /// Writes the state stopping, sets the worker's stop event and joins
-    /// it, then unmaps and closes everything and sets both signals
-    /// `Unknown`. The next `start` tries at once.
+    /// it, then unmaps and closes everything; the session reads
+    /// `NotFeeding` and the readers `Unknown` (an application may still
+    /// read the filter). The next `start` tries at once.
     fn stop(&mut self) {
         self.feeding = None;
         self.tries.forget();
-        self.signals.set_session(SessionState::Unknown);
+        self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
     }
 

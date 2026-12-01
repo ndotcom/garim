@@ -47,4 +47,4 @@ mod tests;
 mod writer;
 
 #[cfg(windows)]
-pub use camera::SectionCamera;
+pub use camera::{SectionCamera, system_camera};

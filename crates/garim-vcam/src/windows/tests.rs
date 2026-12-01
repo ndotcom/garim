@@ -711,14 +711,14 @@ fn with_tag_refuses_an_empty_long_or_backslashed_tag() {
 /// directory that does not exist. A long name would not do: the kernel
 /// accepts names well past `MAX_PATH` (measured with 400 characters).
 #[test]
-fn a_failed_create_is_restart_and_both_signals_unknown() {
+fn a_failed_create_is_restart_not_feeding_and_readers_unknown() {
     let names = Names::tagged("no\\such\\directory");
     let mut camera = SectionCamera::with_names(size(), names).unwrap();
     let signals = camera.signals();
     camera.set_now(at(0));
     assert_eq!(camera.start(), Err(RESTART));
     assert_eq!(camera.creates(), 1);
-    assert_eq!(signals.session(), SessionState::Unknown);
+    assert_eq!(signals.session(), SessionState::NotFeeding);
     assert_eq!(signals.readers(), ReaderCount::Unknown);
     camera.set_now(at(10));
     assert_eq!(camera.start(), Err(RESTART));
@@ -787,7 +787,7 @@ fn dropping_the_transport_stops_it() {
 }
 
 #[test]
-fn signals_are_unknown_after_stop() {
+fn after_stop_the_session_is_not_feeding_and_the_readers_unknown() {
     let mut camera = camera();
     let (hook, scans) = scan_channel();
     camera.set_hook(hook);
@@ -797,7 +797,7 @@ fn signals_are_unknown_after_stop() {
     camera.stop();
     let signals = camera.signals();
     assert_eq!(signals.readers(), ReaderCount::Unknown);
-    assert_eq!(signals.session(), SessionState::Unknown);
+    assert_eq!(signals.session(), SessionState::NotFeeding);
 }
 
 #[test]
@@ -809,10 +809,10 @@ fn a_held_name_gives_wait_for_device_and_starts_once_released() {
     camera.stop();
     let signals = camera.signals();
     for (ms, session) in [
-        (0, SessionState::Unknown),
-        (500, SessionState::Unknown),
-        (1000, SessionState::Unknown),
-        (1999, SessionState::Unknown),
+        (0, SessionState::NotFeeding),
+        (500, SessionState::NotFeeding),
+        (1000, SessionState::NotFeeding),
+        (1999, SessionState::NotFeeding),
         (2000, SessionState::NotOwner),
         (2500, SessionState::NotOwner),
     ] {
@@ -828,8 +828,9 @@ fn a_held_name_gives_wait_for_device_and_starts_once_released() {
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     camera.set_now(at(3000));
     assert_eq!(camera.start(), Ok(()));
-    assert_eq!(signals.session(), SessionState::Unknown);
+    assert_eq!(signals.session(), SessionState::NotFeeding);
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(signals.session(), SessionState::Unknown);
 }
 
 #[test]
@@ -905,23 +906,23 @@ fn the_signals_follow_the_table() {
     let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
     let signals = camera.signals();
     let both = || (signals.session(), signals.readers());
-    let unknown = (SessionState::Unknown, ReaderCount::Unknown);
-    assert_eq!(both(), unknown);
+    let not_feeding = (SessionState::NotFeeding, ReaderCount::Unknown);
+    assert_eq!(both(), (SessionState::NotStarted, ReaderCount::Unknown));
     let (hook, scans) = scan_channel();
     camera.set_hook(hook);
     camera.set_now(at(0));
     camera.start().unwrap();
     scans.recv_timeout(BOUND).unwrap();
-    assert_eq!(both(), (SessionState::Unknown, ReaderCount::Known(0)));
+    assert_eq!(both(), (SessionState::NotFeeding, ReaderCount::Known(0)));
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
     assert_eq!(both(), (SessionState::Unknown, ReaderCount::Known(0)));
     camera.stop();
-    assert_eq!(both(), unknown);
+    assert_eq!(both(), not_feeding);
     let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
     holder.start().unwrap();
     camera.set_now(at(5000));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
-    assert_eq!(both(), unknown);
+    assert_eq!(both(), not_feeding);
     camera.set_now(at(7000));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     assert_eq!(both(), (SessionState::NotOwner, ReaderCount::Unknown));
