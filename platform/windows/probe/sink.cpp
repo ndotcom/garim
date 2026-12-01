@@ -521,6 +521,11 @@ FaultReport Sink::fault_report() const noexcept {
                  : FaultReport{};
 }
 
+void Sink::rearm_stop_in_receive() noexcept {
+  stop_returned_ = false;
+  stop_called_ = false;
+}
+
 bool Sink::stopped_in_receive(HRESULT &result) const noexcept {
   result = stop_result_.load();
   return stop_returned_.load();

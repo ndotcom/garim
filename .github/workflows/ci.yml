@@ -500,7 +500,8 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    # The sum of the step limits below, with room for the C++ build.
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -551,9 +552,10 @@ jobs:
       - name: dumpbin checks
         run: scripts/check_binaries.ps1
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: build the test host
         working-directory: ${{ github.workspace }}
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: cargo build --locked -p garim-vcam --example section_host
       # The Arm64X DLL serves ARM64 and x64 readers on the ARM runner; else
       # the x64 DLL. The x86 DLL serves 32-bit readers on both.
@@ -572,38 +574,30 @@ jobs:
           "dlls=$($dlls -join ',')" >> $env:GITHUB_OUTPUT
           "readers=$($readers -join ',')" >> $env:GITHUB_OUTPUT
           scripts/register.ps1 -Install -Dll $dlls
-      # Per reader: the host writes 600 frames (20 s) and exits; the probe
-      # needs 60 of them per format, then pauses until the host has gone.
+      # Per reader the probe starts the test host itself, one short-lived
+      # host per pass, in a job object that kills them when it exits. Under
+      # --report-timing only content and state fail a pass; cadence and
+      # skipped ticks are printed. Worst case about 6 min per reader.
       - name: graph with the test host
-        timeout-minutes: 6
+        timeout-minutes: 20
         run: |
           $hostExe = Join-Path '${{ github.workspace }}' 'target/debug/examples/section_host.exe'
           foreach ($reader in '${{ steps.register.outputs.readers }}' -split ',') {
-            $h = Start-Process -FilePath $hostExe -ArgumentList '--pattern', '600' -PassThru -NoNewWindow
-            $null = $h.Handle # kept, so ExitCode is readable after the exit
-            Set-Content -Path host.pid -Value $h.Id
-            & "build/$reader/Release/garim-camera-probe.exe" --host-frames 60
-            $code = $LASTEXITCODE
-            if (-not $h.WaitForExit(40000)) { Write-Output "::error::section_host did not exit"; exit 1 }
-            Remove-Item host.pid
-            if ($code -ne 0) { Write-Output "::error::probe ($reader) with the host: exit $code"; exit $code }
-            if ($h.ExitCode -ne 0) { Write-Output "::error::section_host: exit $($h.ExitCode)"; exit 1 }
+            & "build/$reader/Release/garim-camera-probe.exe" --host-frames 60 --host-exe $hostExe --report-timing
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error::probe ($reader) with the host: exit $LASTEXITCODE"; exit $LASTEXITCODE }
           }
-      - name: stop the test host
+      - name: stop any test host
         if: always()
         timeout-minutes: 1
         run: |
-          if (Test-Path host.pid) {
-            $id = [int](Get-Content host.pid)
-            Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
-            Wait-Process -Id $id -Timeout 30 -ErrorAction SilentlyContinue
-            Remove-Item host.pid
-          }
+          Get-Process section_host -ErrorAction SilentlyContinue | Stop-Process -Force -PassThru |
+            ForEach-Object { $_.WaitForExit(30000) | Out-Null }
+      # Worst case about 6 min per reader.
       - name: graph with no host
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           foreach ($reader in '${{ steps.register.outputs.readers }}' -split ',') {
-            & "build/$reader/Release/garim-camera-probe.exe" --placeholder
+            & "build/$reader/Release/garim-camera-probe.exe" --placeholder --report-timing
             if ($LASTEXITCODE -ne 0) { Write-Output "::error::probe ($reader) with no host: exit $LASTEXITCODE"; exit $LASTEXITCODE }
           }
       - name: unregister the filter

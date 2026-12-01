@@ -120,6 +120,8 @@ void a_tick_whose_two_tries_fail_delivers_nothing() {
   rig.break_sequence();
   const TickResult r = rig.tick();
   CHECK(r.delivered == Delivered::Nothing && r.keep_open);
+  // Not delivered, but the torn bytes do not stay in the consumer's buffer.
+  CHECK(rig.dst_is_neutral());
 }
 
 // The last frame delivered was at age limit - 1; the next tick, at its
@@ -250,6 +252,44 @@ void the_second_try_uses_a_freshly_loaded_published_value() {
   CHECK(rig.dst == rig.expected());
 }
 
+// The first try finds a consistent but stale slot while the host has
+// published a newer frame since: the second try takes the newer one.
+void a_stale_slot_with_a_newer_published_frame_delivers_the_newer_one() {
+  Rig rig;
+  rig.publish(rig.now - kLimit, 5);
+  static bool acted;
+  acted = false;
+  const TickResult r = rig.tick([](void *self) {
+    auto *rig = static_cast<Rig *>(self);
+    if (!acted) {
+      acted = true;
+      rig->publish(rig->now, 6);
+    }
+  });
+  CHECK(r.delivered == Delivered::HostFrame);
+  CHECK(rig.dst == rig.expected());
+}
+
+// The first try is torn (the writer laps it and publishes a frame already
+// stale); the second finds that stale frame: the neutral frame, exactly.
+void a_torn_first_try_then_a_stale_second_gives_the_neutral_frame() {
+  Rig rig;
+  rig.publish(rig.now, 5);
+  static bool acted;
+  acted = false;
+  const TickResult r = rig.tick([](void *self) {
+    auto *rig = static_cast<Rig *>(self);
+    if (!acted) {
+      acted = true;
+      rig->break_sequence();
+      rig->publish(rig->now - kLimit, 6);
+    }
+  });
+  CHECK(r.delivered != Delivered::HostFrame &&
+        r.delivered != Delivered::Nothing);
+  CHECK(rig.dst_is_neutral());
+}
+
 void a_published_value_that_wrapped_through_zero_is_read() {
   Rig rig;
   rig.published = 0xFFFFFFFC;
@@ -317,6 +357,8 @@ int main() {
   RUN(a_host_never_seen_starting_gives_not_running);
   RUN(an_unknown_host_state_is_read_as_running);
   RUN(the_second_try_uses_a_freshly_loaded_published_value);
+  RUN(a_stale_slot_with_a_newer_published_frame_delivers_the_newer_one);
+  RUN(a_torn_first_try_then_a_stale_second_gives_the_neutral_frame);
   RUN(a_published_value_that_wrapped_through_zero_is_read);
   RUN(nothing_is_delivered_from_a_torn_conversion);
   RUN(a_section_whose_sequence_never_matches_and_published_never_moves_gives_the_placeholder);

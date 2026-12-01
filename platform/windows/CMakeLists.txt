@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Garim Camera for Windows (lane B2's spike, part 1): the DirectShow source
-# filter, its test program and its unit tests. One tree per architecture;
-# scripts/build.ps1 configures them. The Arm64X image takes two trees (ARM64,
-# then ARM64EC), see cmake/arm64x.cmake.
+# Garim Camera for Windows: the DirectShow source filter that reads the
+# host's frames section (ADR-0021), its test program and its unit tests. One
+# tree per architecture; scripts/build.ps1 configures them. The Arm64X image
+# takes two trees (ARM64, then ARM64EC), see cmake/arm64x.cmake.
 cmake_minimum_required(VERSION 3.26)
 project(garim_camera LANGUAGES CXX)
 
@@ -73,12 +73,6 @@ if(GARIM_ARCH STREQUAL "ARM64EC")
   return() # the ARM64EC tree exists only for the Arm64X DLL
 endif()
 
-# The spike's synthetic picture, no longer part of the filter: only its own
-# test uses it.
-add_library(garim_test_picture STATIC src/test_picture.cpp)
-target_include_directories(garim_test_picture PUBLIC src)
-garim_flags(garim_test_picture)
-
 add_library(garim_probe_sink OBJECT probe/sink.cpp)
 target_link_libraries(garim_probe_sink PUBLIC garim_camera_core)
 target_include_directories(garim_probe_sink PUBLIC probe)
@@ -99,10 +93,10 @@ set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH
     "fuzz/seeds of the repository")
 
 enable_testing()
-foreach(name media_types pin test_picture connect registration transport_layout
-        section_check convert frame_reader frame_source filter_source)
+foreach(name media_types pin connect registration transport_layout
+        section_check convert frame_reader frame_source)
   add_executable(${name}_test tests/${name}_test.cpp)
-  target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core garim_test_picture ${GARIM_SYSTEM_LIBS})
+  target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core ${GARIM_SYSTEM_LIBS})
   garim_flags(${name}_test)
   add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()

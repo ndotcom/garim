@@ -7,6 +7,7 @@
 
 #include <aclapi.h>
 
+#include <cstddef>
 #include <cwchar>
 
 namespace garim {
@@ -44,11 +45,19 @@ struct LocalMemory {
   }
 };
 
+// The SID is read only inside the entry: its fixed part (eight bytes)
+// before IsValidSid looks at it, its whole length after. Without the first
+// check the answer is the same (the second refuses) but IsValidSid reads
+// past the entry; no test can see that read, so review keeps it.
 bool is_medium_or_higher_label(const ACE_HEADER *ace) noexcept {
+  constexpr size_t kSidAt = offsetof(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+  if (ace->AceSize < kSidAt + 8) {
+    return false;
+  }
   const auto *label = reinterpret_cast<const SYSTEM_MANDATORY_LABEL_ACE *>(ace);
   PSID sid = const_cast<DWORD *>(&label->SidStart);
   const SID_IDENTIFIER_AUTHORITY mandatory = SECURITY_MANDATORY_LABEL_AUTHORITY;
-  if (!IsValidSid(sid) ||
+  if (!IsValidSid(sid) || GetLengthSid(sid) > ace->AceSize - kSidAt ||
       memcmp(GetSidIdentifierAuthority(sid), &mandatory, sizeof(mandatory)) !=
           0 ||
       *GetSidSubAuthorityCount(sid) != 1) {
@@ -97,7 +106,8 @@ bool section_is_trusted(PSID owner, const ACL *sacl, PSID user) noexcept {
         (ace->AceFlags & INHERIT_ONLY_ACE) != 0) {
       continue;
     }
-    return is_medium_or_higher_label(ace);
+    return (ace->AceFlags & INHERITED_ACE) == 0 &&
+           is_medium_or_higher_label(ace);
   }
   return false;
 }
@@ -109,8 +119,13 @@ FrameSource::FrameSource(const wchar_t *name) noexcept
 FrameSource::FrameSource(const wchar_t *name, const Clock &clock,
                          MapView map) noexcept
     : clock_(clock), map_(map != nullptr ? map : map_for_reading),
-      allowance_ticks_(clock.frequency / 1000 * kStartAllowanceMs) {
-  wcsncpy_s(name_, name, _TRUNCATE);
+      allowance_ticks_(clock.frequency / 1000 * kStartAllowanceMs +
+                       clock.frequency % 1000 * kStartAllowanceMs / 1000) {
+  // A name it cannot keep whole stays empty and opens nothing: a truncated
+  // name could be another object's.
+  if (name != nullptr && wcslen(name) < _countof(name_)) {
+    wcscpy_s(name_, name);
+  }
 }
 
 FrameSource::~FrameSource() { close_locked(); }
@@ -156,6 +171,9 @@ FrameSource::Counters FrameSource::counters() const noexcept {
 // Under the lock. The handle names one object, so what was checked is what
 // is mapped: no window between the check and the map.
 bool FrameSource::open_locked() noexcept {
+  if (name_[0] == L'\0') {
+    return false;
+  }
   UniqueHandle section(OpenFileMappingW(kFramesAccess, FALSE, name_));
   if (!section) {
     return false; // absent, or not ours to open

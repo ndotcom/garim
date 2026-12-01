@@ -1,4 +1,4 @@
-# Garim Camera for Windows (lane B2's spike, part 1)
+# Garim Camera for Windows: the DirectShow filter
 
 A DirectShow source filter, "Garim Camera", that any DirectShow consumer can
 list and read: 1280x720 in I420, YUY2 or NV12, at 30 frames per second by
@@ -7,12 +7,11 @@ the Garim host writes into its shared section (ADR-0021), converts each to
 the negotiated format, and sends a placeholder when it has no fresh frame
 (below). It opens no camera, uses no network, writes no file and starts no
 process. The readers table and `Wake`, starting the host, the product CLSID
-and the registration check are later tasks of lane B2; part 2 of the spike
-(the forwarder form of Arm64X and the two-CLSID listing check of ADR-0009)
-is not here.
+and the registration check are not here yet (lane B2), nor the forwarder
+form of Arm64X and the two-CLSID listing check of ADR-0009.
 
 Three DLLs share one CLSID, `{BD570375-D715-4A48-BE3A-45C3C14A4FC7}`, which is
-for the spike only (the product filter takes a new one):
+a development CLSID (the product filter takes a new one):
 `garim-camera-x86.dll` (32-bit consumers, registered in the 32-bit registry
 view), `garim-camera-x64.dll` (Intel and AMD) and `garim-camera-arm64x.dll`
 (Windows 11 on ARM: ARM64 code for native consumers and ARM64EC code for
@@ -23,7 +22,7 @@ emulated x64 consumers in one image, ADR-0009).
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `cmake/arm64x.cmake` | one tree per architecture; the Arm64X image from an ARM64 tree and an ARM64EC tree |
-| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's section), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`); `test_picture.*`, the spike's synthetic picture, no longer in the DLL |
+| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's section), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
 | `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does) and `load_dll` |
 | `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1` |
@@ -113,7 +112,9 @@ rules are ADR-0021's and ADR-0012 rule 1's):
 - It opens `Local\GarimCamera.1.Frames` read only (`FILE_MAP_READ |
   READ_CONTROL`), never creates it, and trusts it only when its owner is the
   user the filter runs as (compared by value) and its label is medium or
-  higher and applies to the object; a section without a label is refused.
+  higher and explicit: set on the object itself, not inherited and not
+  inherit-only, as the host writes it (`(ML;;NW;;;ME)`, no flags). A
+  section without such a label is refused.
   Then it maps exactly the layout's size and checks the header.
 - It reads the newest slot by the sequence rule (two checks around the
   copy, a full barrier after each, a second try with a freshly loaded
@@ -121,7 +122,11 @@ rules are ADR-0021's and ADR-0012 rule 1's):
 - A frame is shown only while its stamp is younger than 333 ms; a tick that
   cannot read a consistent frame sends nothing while the last frame it sent
   is still within that limit. So a real frame stays on a consumer's screen
-  at most the limit plus one tick interval (1.33 s at 1 frame per second).
+  at most the limit plus one tick interval (1.33 s at 1 frame per second),
+  except in a graph stuck downstream (below; ADR-0021) and after a stream
+  that the consumer's own failure ended (a short sample, a failed
+  `Receive`): nothing is delivered after that, and the consumer may keep
+  showing its last frame until it pauses, stops or runs the graph again.
 - With no fresh frame it sends a placeholder: the neutral frame while the
   host said "starting" in this run and the start-up allowance has not
   ended, "Garim is not running" otherwise. A reader whose slot keeps being
@@ -146,11 +151,11 @@ from the fluent strings by lane A4, is issue #163.
 
 ## The probe
 
-`garim-camera-probe [--placeholder | --host-frames N] [--frames N] [--list]`
-(default 300 frames) lists the video input devices and picks "Garim Camera".
-With `--placeholder` (the default, no host running) it runs these passes,
-one line each with counters and timings, and every sample must be the
-neutral frame:
+`garim-camera-probe [--placeholder | --host-frames N --host-exe <exe>]
+[--report-timing] [--frames N] [--list]` (default 300 frames) lists the
+video input devices and picks "Garim Camera". With `--placeholder` (the
+default, no host running) it runs these passes, one line each with counters
+and timings, and every sample must be the neutral frame:
 
 | Pass | What |
 | --- | --- |
@@ -167,25 +172,37 @@ neutral frame:
 | `stop-in-receive` | no graph: the sink calls the filter's `Stop` from inside `Receive`: that call returns, the stream ends, and a later Run streams from one thread; with everything released, `DllCanUnloadNow` turns `S_OK` within 5 s, which shows the stopped thread has ended |
 | `stop-waits` | no graph: the sink holds a `Receive`, `Stop` from another thread returns only after it; then `DllCanUnloadNow` is `S_OK` |
 
-A streamed pass is ok with N frames within 20 s, every one the neutral frame
-of the right size, no repeated tick (the media times carry the filter's
-tick index), at most one skipped tick per hundred frames (rounded up), a
-median interval within 10 % of the
-interval, and start times that are never negative, strictly increasing,
-no more than one interval ahead of and 1 s behind stream time.
+With `--host-frames N --host-exe <section_host.exe>` the probe starts the
+test host (`section_host --pattern`, a `crates/garim-vcam` example) itself,
+a short-lived one for each pass that needs the host to go, all in a job
+object that kills them when the probe exits:
 
-With `--host-frames N`, while `section_host --pattern` (a
-`crates/garim-vcam` example) writes, it runs one pass per format that needs
-N frames of the host's pattern, its 16-bit index never going back and
-taking at least two values, placeholders only before the first and after
-the last host frame; then `pause-lets-go`: the graph is paused against a
-sink that blocks in `Receive`, and the section's name must vanish when the
-host exits, which shows the paused filter holds nothing.
+| Pass | What |
+| --- | --- |
+| `host i420`, `host yuy2`, `host nv12` | the graph run from Stopped: N frames of the host's pattern, its 16-bit index taking at least two values and never going back, nothing but the pattern and the neutral frame |
+| `host new-media-type` | the same while every sample from the sink's allocator carries a media type of another format: the samples are filled in the negotiated format |
+| `pause-lets-go` | paused against a sink that blocks in `Receive`: the section's name goes when the host exits, so the paused filter holds nothing |
+| `stop-lets-go` | the sink holds a `Receive` and `Stop`, on another thread, waits for it: the name goes meanwhile |
+| `stream-ends-lets-go` | `Receive` fails at the fifth sample: the graph still runs, the name goes with the host |
+| `run-after-pause-reads-again` | paused, the first host goes; a new host's frames arrive after Run |
+| `stop-in-receive-then-run` | ten times: the sink calls `Stop` from inside `Receive`, the probe calls Run at once on its own thread, and host frames follow |
+
+Which checks depend on the machine's scheduling: in a streamed pass, at
+most one skipped tick per hundred frames (rounded up), a median interval
+within 10 % of the interval, start times no more than one interval ahead of
+and 1 s behind stream time; `pause-stop` and `receive-fail`'s Stop within
+1 s; no jumped tick after `stop-in-receive`'s Run; no placeholder between two
+host frames. With `--report-timing` these are printed and do not fail a
+pass; CI passes it, since hosted runners and emulated readers do not keep a
+steady cadence. Without it (the guest runs) they fail as above. Everything
+else holds in both: N frames within 20 s, the right size, every sample the
+neutral frame or the host's pattern as the mode expects, no repeated tick
+(the media times carry the filter's tick index), start times never negative
+and strictly increasing, and every state check.
 
 ```powershell
 cargo build --locked -p garim-vcam --example section_host   # from the repository root
-target/debug/examples/section_host.exe --pattern 600        # 20 s, then exits
-build/arm64/Release/garim-camera-probe.exe --host-frames 60
+build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/debug/examples/section_host.exe
 ```
 
 | Exit | Meaning |
@@ -220,6 +237,39 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60
   picture, or a failure from `Receive`), the graph is not notified (no
   `EC_ERRORABORT`): the picture simply stops. A later Run, also from Paused,
   starts a new streaming thread.
+- A media type that the consumer's allocator attaches to a sample
+  (`IMediaSample::GetMediaType`) is ignored: the sample is filled in the
+  negotiated format and the type is left as it is. What is unclear:
+  Microsoft's "QueryAccept (Upstream)" lets a renderer with its own
+  allocator propose a format by attaching a type to the sample the upstream
+  filter gets from `GetBuffer` ("The downstream filter must attach a media
+  type to the sample that the upstream filter will obtain in its next call
+  to IMemAllocator::GetBuffer"; "When the upstream filter delivers the
+  sample, it should leave the media type attached to that sample"), after
+  the downstream filter has called `QueryAccept` on the output pin. The
+  sources read do not honour it:
+  - softcam (`src/baseclasses/source.cpp` L459-482, `amfilter.cpp`
+    L2448-2458 at fa38d892) and UnityCapture (`Source/streams.cpp`
+    L11697-11720, L8532-8542 at 3ed54c32): the base classes'
+    `CSourceStream::DoBufferProcessingLoop` hands the sample from
+    `GetDeliveryBuffer` (the allocator's `GetBuffer`, nothing more) to
+    `FillBuffer`, which writes the connection's format
+    (`src/softcamcore/DShowSoftcam.cpp` L407-420; `UnityCaptureFilter.cpp`
+    L123-140);
+  - libdshowcapture's output pin, on which OBS's virtual camera filter is
+    built (`source/output-filter.cpp` L529-560 at c13d4b7b): never reads
+    the sample's type, and sets its own on the first sample after it
+    changed format itself;
+  - akvirtualcamera (`windows/dshow/BaseFilter/src/pin.cpp` L1192 at
+    9cf77ae6): sets its own type on every sample, over whatever was
+    attached.
+
+  Garim follows them (ignore), the common practice of the virtual cameras
+  read; Microsoft's rule differs, and Microsoft notes that it is "mainly a
+  feature of video renderers" that decoders and transform filters must
+  answer. The pin's `QueryAccept` answers `S_OK` for any canonical type of
+  the three formats, so a renderer that asks and then attaches another
+  format gets the negotiated one: an open point for the next filter task.
 - The pin has its own COM identity but shares the filter's reference count,
   as `CBasePin` does; `DllCanUnloadNow` counts every object (factory,
   filter, enumerators) and `LockServer` (OBS issue 10566); an unlock
@@ -247,6 +297,25 @@ and stop with the number of skipped ticks, and failing HRESULTs. Never a
 line per frame and never pixel data. The probe and `load_dll` print counters,
 timings and HRESULTs only; they are development tools and are not translated.
 
+## ADR-0021's confirmation tests
+
+| ADR-0021 test | Here |
+| --- | --- |
+| `a_slot_being_written_when_the_copy_starts_is_not_delivered` | `frame_reader_test` |
+| `a_frame_changed_during_the_copy_is_not_delivered` | `frame_reader_test` |
+| `a_tick_whose_two_tries_fail_delivers_nothing` | `frame_reader_test` |
+| `a_frame_older_than_the_limit_gives_the_placeholder` | `frame_reader_test` |
+| `a_stamp_in_the_future_is_discarded` | `section_check_test` |
+| `a_section_of_another_layout_is_refused` | `section_check_test` (and `the_seed_verdicts_hold`) |
+| `a_section_owned_by_someone_else_or_labelled_low_is_refused` | `frame_source_test` |
+| `the_filter_cannot_map_frames_for_writing` | `frame_source_test` |
+| `a_host_restarted_while_readers_stream_feeds_them_again` | the frames half here: `frame_source_test`'s `a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything` and the probe's `run-after-pause-reads-again`; the readers and `Wake` half later: the readers table |
+| `a_paused_graph_does_not_keep_a_new_host_out` | the frames half here: the probe's `pause-lets-go` and `stop-lets-go`; the readers and `Wake` half later: the readers table |
+| `a_host_started_below_medium_exits_before_the_instance_check` | later: starting the host |
+| `a_filter_below_medium_starts_no_host` | later: starting the host |
+| `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | later: the readers table |
+| the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
+
 ## What was shown
 
 On the Windows 11 on ARM guest (Visual Studio Build Tools 17.14, MSVC
@@ -257,11 +326,12 @@ exits 0 as ARM64 and x64 (both reading the Arm64X DLL) and x86, and as x64
 with the x64 DLL registered in place of the Arm64X one. The browser, Zoom,
 two-reader, idle-CPU and churn rows are recorded with the lane's results.
 
-On the same guest, 2026-12-02, with the filter reading the section: the unit
-tests pass as ARM64, x64 and x86 (11 programs each); with the Arm64X and x86
-DLLs registered and `section_host --pattern 600` writing, the probe's
-`--host-frames 60` passes as ARM64, x64 and x86, `pause-lets-go` included;
-`--placeholder` passes as ARM64 and x64. As x86 it failed the bound of one
-skipped tick per hundred frames in some passes, as did the probe of the
-previous filter run as x86 on the guest that day (tick lag up to 335 ms);
-a tick that finds no section costs a median of 0.2 ms as x86.
+On the same guest, 2026-12-02, with the filter reading the section: the four
+trees build without warnings; the unit tests pass as ARM64, x64 and x86 (9
+programs each); with the Arm64X and x86 DLLs registered, the probe's
+`--host-frames 60` passes (every host-mode pass) and `--placeholder` passes
+as ARM64, x64 and x86, each with and without `--report-timing`. Earlier the
+same day the x86 `--placeholder` run without the flag had failed the bound
+of one skipped tick per hundred frames in some passes, as had main's filter
+at 4080c49 run as x86 then (tick lag up to 335 ms); a tick that finds no
+section costs a median of 0.2 ms as x86.

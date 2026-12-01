@@ -5,9 +5,11 @@
 // and the pixels, a full barrier, the sequence equal again. Plain loads only
 // (ReadAcquire, ReadNoFence: winnt.h's loads the compiler may not merge or
 // split): the view is read-only, and an interlocked operation on it would
-// fault. The two MemoryBarrier calls cannot be shown missing by a test,
-// which steps the writer in program order on one thread; review keeps
-// them (an emulated x64 reader has no ordering it can rely on otherwise).
+// fault. ADR-0021 asks for a full barrier after the first check and after
+// the copy; the same source runs as ARM64 and ARM64EC code (the Arm64X DLL)
+// and as x86 code emulated on ARM, and the barriers order the reads in all
+// of them. Their absence cannot be shown by a test, which steps the writer
+// in program order on one thread; review keeps them.
 
 #include "frame_reader.h"
 
@@ -132,7 +134,11 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
     uint64_t stamp = 0;
     const Try got = try_slot(view, p, format, dst, clock, limit, between_checks,
                              seam, stamp);
-    if (got == Try::Stale) {
+    // A consistent but stale slot is the answer, unless the host has
+    // published since: then the second try takes the newer frame.
+    if (got == Try::Stale &&
+        (attempt == 1 || static_cast<uint32_t>(ReadAcquire(word_at(
+                             view, GARIM_FRAMES_OFFSET_PUBLISHED))) == p)) {
       return no_fresh_frame(format, dst, s, clock.now(clock.context),
                             allowance_ticks);
     }
@@ -146,6 +152,9 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
   // delivered as it is.
   const uint64_t now = clock.now(clock.context);
   if (s.has_last && is_fresh(s.last_stamp, now, limit)) {
+    // Not delivered; neutral all the same, so the torn bytes do not stay in
+    // a buffer the consumer owns.
+    fill_neutral(format, dst);
     return {Delivered::Nothing, true};
   }
   // A published value that moves proves a running host that lapped this

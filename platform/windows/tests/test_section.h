@@ -222,10 +222,4 @@ inline bool levels_optional() {
          std::strcmp(value, "optional") == 0;
 }
 
-inline uint64_t qpc() {
-  LARGE_INTEGER now;
-  QueryPerformanceCounter(&now);
-  return static_cast<uint64_t>(now.QuadPart);
-}
-
 } // namespace garim::test

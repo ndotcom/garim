@@ -25,8 +25,11 @@ namespace {
 
 constexpr uint64_t kFrequency = 1000000;
 
+// Stamps for sections the source refuses before it reads a frame.
+constexpr uint64_t kAnyStamp = 1000000000;
+
 struct FakeClock {
-  uint64_t now = 1000000000;
+  uint64_t now = kAnyStamp;
   Clock clock{read, this, kFrequency};
   static uint64_t read(void *self) {
     return static_cast<FakeClock *>(self)->now;
@@ -66,8 +69,9 @@ void a_section_written_by_the_layout_is_read() {
   const std::wstring name = test::test_name(L"read");
   Host host(name);
   CHECK(host.section.ok);
-  host.publish(test::qpc());
-  FrameSource source(name.c_str());
+  FakeClock clock;
+  host.publish(clock.now);
+  FrameSource source(name.c_str(), clock.clock);
   ReaderState state;
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
@@ -77,7 +81,8 @@ void a_section_written_by_the_layout_is_read() {
 }
 
 void an_absent_name_gives_the_placeholder() {
-  FrameSource source(test::test_name(L"absent").c_str());
+  FakeClock clock;
+  FrameSource source(test::test_name(L"absent").c_str(), clock.clock);
   ReaderState state;
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
@@ -107,9 +112,13 @@ void a_section_owned_by_someone_else_or_labelled_low_is_refused() {
   const std::wstring owned = test::test_name(L"owned");
   Host administrators(owned, test::frames_sddl(L"BA", L"S:(ML;;NW;;;ME)"));
   if (administrators.section.ok) {
-    administrators.publish(test::qpc());
+    administrators.publish(kAnyStamp);
     check_refused(owned, L"a section owned by Administrators");
-  } else if (!test::levels_optional()) {
+  } else if (test::levels_optional()) {
+    std::printf("  skipped: not elevated (a section owned by Administrators "
+                "cannot be made, error %lu)\n",
+                administrators.section.error);
+  } else {
     std::printf("  cannot create a section owned by Administrators (error "
                 "%lu): run elevated, or set GARIM_TEST_LEVELS=optional\n",
                 administrators.section.error);
@@ -118,7 +127,7 @@ void a_section_owned_by_someone_else_or_labelled_low_is_refused() {
   const std::wstring low = test::test_name(L"low");
   Host labelled_low(low, test::frames_sddl(user, L"S:(ML;;NW;;;LW)"));
   CHECK(labelled_low.section.ok);
-  labelled_low.publish(test::qpc());
+  labelled_low.publish(kAnyStamp);
   check_refused(low, L"a section labelled low");
 }
 
@@ -126,7 +135,7 @@ void a_section_without_a_label_is_refused() {
   const std::wstring name = test::test_name(L"unlabelled");
   Host host(name, test::frames_sddl(test::user_sid_text(), L""));
   CHECK(host.section.ok);
-  host.publish(test::qpc());
+  host.publish(kAnyStamp);
   check_refused(name, L"a section without a label");
 }
 
@@ -135,7 +144,7 @@ void a_section_labelled_inherit_only_is_refused() {
   Host host(name,
             test::frames_sddl(test::user_sid_text(), L"S:(ML;IO;NW;;;ME)"));
   CHECK(host.section.ok);
-  host.publish(test::qpc());
+  host.publish(kAnyStamp);
   check_refused(name, L"a section labelled inherit-only");
 }
 
@@ -191,6 +200,7 @@ void the_label_must_be_medium_or_higher_and_apply_to_the_object() {
       {L"O:BAS:(ML;;NW;;;SI)", true},
       {L"O:BAS:(ML;;NW;;;LW)", false},
       {L"O:BAS:(ML;IO;NW;;;ME)", false},
+      {L"O:BAS:(ML;ID;NW;;;ME)", false},
       {L"O:BA", false},
       {L"O:BAS:", false},
   };
@@ -202,6 +212,42 @@ void the_label_must_be_medium_or_higher_and_apply_to_the_object() {
       std::printf("  %ls: expected %d\n", c.sddl, c.trusted);
       CHECK(false);
     }
+  }
+}
+
+// An ACL built by hand with one mandatory-label entry for `sid`: `flags`,
+// and an AceSize of `declared` bytes, while the whole SID follows in the
+// buffer whatever the size says.
+struct LabelAcl {
+  alignas(DWORD) BYTE buffer[256] = {};
+  LabelAcl(PSID sid, BYTE flags, DWORD declared) {
+    auto *acl = reinterpret_cast<ACL *>(buffer);
+    CHECK(InitializeAcl(acl, sizeof(buffer), ACL_REVISION));
+    auto *ace = reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE *>(acl + 1);
+    ace->Header.AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+    ace->Header.AceFlags = flags;
+    ace->Header.AceSize = static_cast<WORD>(declared);
+    ace->Mask = SYSTEM_MANDATORY_LABEL_NO_WRITE_UP;
+    CopySid(GetLengthSid(sid), &ace->SidStart, sid);
+    acl->AceCount = 1;
+  }
+  const ACL *acl() const { return reinterpret_cast<const ACL *>(buffer); }
+};
+
+constexpr DWORD kSidAt = offsetof(SYSTEM_MANDATORY_LABEL_ACE, SidStart);
+
+// A label entry whose AceSize ends inside its SID, or before the SID's
+// first eight bytes: the SID is not read past the entry, and the section is
+// not trusted, though the bytes after the entry would make a medium SID.
+void a_label_ace_shorter_than_its_sid_is_refused() {
+  const Sid owner(L"S-1-5-32-544");
+  const Sid medium(L"S-1-16-8192");
+  const DWORD whole = kSidAt + GetLengthSid(medium.value);
+  CHECK(section_is_trusted(owner.value, LabelAcl(medium.value, 0, whole).acl(),
+                           owner.value));
+  for (const DWORD declared : {whole - 4, kSidAt + 4}) {
+    CHECK(!section_is_trusted(
+        owner.value, LabelAcl(medium.value, 0, declared).acl(), owner.value));
   }
 }
 
@@ -224,7 +270,8 @@ void a_section_smaller_than_the_layout_is_refused() {
                           GARIM_FRAMES_SECTION_SIZE - 4096);
   CHECK(undersized.ok);
   test::write_header(undersized.view, GARIM_HOST_RUNNING);
-  FrameSource source(name.c_str());
+  FakeClock clock;
+  FrameSource source(name.c_str(), clock.clock);
   ReaderState state;
   Sample sample;
   CHECK(source.fill(Format::I420, sample.data(), state) ==
@@ -236,7 +283,7 @@ void a_section_smaller_than_the_layout_is_refused() {
 void a_view_that_cannot_be_mapped_gives_the_placeholder() {
   const std::wstring name = test::test_name(L"unmappable");
   Host host(name);
-  host.publish(test::qpc());
+  host.publish(kAnyStamp);
   FakeClock clock;
   FrameSource source(name.c_str(), clock.clock, map_nothing);
   ReaderState state;
@@ -332,6 +379,40 @@ void a_paused_source_opens_nothing() {
   CHECK(!source.counters().holding);
 }
 
+// close() lets go at once; unlike suspend() the next tick opens again.
+void close_lets_go_and_the_next_tick_opens_again() {
+  const std::wstring name = test::test_name(L"close");
+  FakeClock clock;
+  Host host(name);
+  host.publish(clock.now);
+  FrameSource source(name.c_str(), clock.clock);
+  ReaderState state;
+  Sample sample;
+  CHECK(source.fill(Format::I420, sample.data(), state) ==
+        Delivered::HostFrame);
+  source.close();
+  CHECK(!source.counters().holding);
+  CHECK(source.fill(Format::I420, sample.data(), state) ==
+        Delivered::HostFrame);
+  CHECK(source.counters().opened == 2);
+}
+
+// A name the source cannot hold (null, or longer than it keeps) opens
+// nothing: never a truncated name that could be another object's.
+void a_null_or_overlong_name_opens_nothing() {
+  FakeClock clock;
+  const std::wstring longest(200, L'x');
+  for (const wchar_t *name :
+       {static_cast<const wchar_t *>(nullptr), longest.c_str()}) {
+    FrameSource source(name, clock.clock);
+    ReaderState state;
+    Sample sample;
+    CHECK(source.fill(Format::I420, sample.data(), state) ==
+          Delivered::NotRunning);
+    CHECK(sample.is_neutral() && source.counters().opened == 0);
+  }
+}
+
 void a_streaming_reader_opens_the_section_once() {
   const std::wstring name = test::test_name(L"once");
   FakeClock clock;
@@ -358,12 +439,15 @@ int main() {
   RUN(a_section_labelled_inherit_only_is_refused);
   RUN(sids_are_compared_by_value);
   RUN(the_label_must_be_medium_or_higher_and_apply_to_the_object);
+  RUN(a_label_ace_shorter_than_its_sid_is_refused);
   RUN(the_filter_cannot_map_frames_for_writing);
   RUN(a_section_smaller_than_the_layout_is_refused);
   RUN(a_view_that_cannot_be_mapped_gives_the_placeholder);
   RUN(nothing_fresh_closes_the_section_and_a_later_tick_opens_it_again);
   RUN(a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything);
   RUN(a_paused_source_opens_nothing);
+  RUN(close_lets_go_and_the_next_tick_opens_again);
+  RUN(a_null_or_overlong_name_opens_nothing);
   RUN(a_streaming_reader_opens_the_section_once);
   return TEST_EXIT_CODE();
 }

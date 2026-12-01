@@ -122,6 +122,8 @@ public:
   // The result of the Stop called from inside Receive, and whether that call
   // returned (it must not wait for the thread it runs on).
   bool stopped_in_receive(HRESULT &result) const noexcept;
+  // The next Receive calls Stop again (SinkOptions::stop_in_receive).
+  void rearm_stop_in_receive() noexcept;
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;

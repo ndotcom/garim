@@ -45,11 +45,13 @@ inline constexpr DWORD kFramesAccess = FILE_MAP_READ | READ_CONTROL;
 inline constexpr uint64_t kStartAllowanceMs = 10000;
 
 // Whether a section whose descriptor names `owner` and `sacl` may be read
-// by `user`: the owner equals the user by value (EqualSid), and the SACL
-// holds a mandatory-label entry, not inherit-only, whose SID has the
-// mandatory-label authority and one subauthority of medium or higher. No
-// such entry is a refusal: Garim's host always writes the label, so only a
-// stranger's object lacks it.
+// by `user`: the owner equals the user by value (EqualSid), and the first
+// mandatory-label entry that applies to the object (not inherit-only) is
+// explicit, set on the object itself and not inherited (no INHERITED_ACE;
+// the host writes `(ML;;NW;;;ME)` with no flags, ADR-0021), lies whole
+// inside the SACL, and names a SID of the mandatory-label authority with
+// one subauthority of medium or higher. No such entry is a refusal: Garim's
+// host always writes the label, so only a stranger's object lacks it.
 bool section_is_trusted(PSID owner, const ACL *sacl, PSID user) noexcept;
 
 class FrameSource {
@@ -66,7 +68,8 @@ public:
   };
 
   // The product's: QueryPerformanceCounter, MapViewOfFile. `name` is
-  // copied (at most 127 characters; tests pass their own).
+  // copied; a null name or one longer than 127 characters opens nothing
+  // (tests pass their own).
   explicit FrameSource(const wchar_t *name = GARIM_FRAMES_NAME) noexcept;
   // Tests' clock, and map (null: the product's).
   FrameSource(const wchar_t *name, const Clock &clock,

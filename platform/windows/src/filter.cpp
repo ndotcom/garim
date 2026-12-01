@@ -257,9 +257,16 @@ bool Filter::stop_streaming() noexcept {
     on_streaming_thread = thread && thread_id_ == GetCurrentThreadId();
     thread_id_ = 0;
     allocator = allocator_;
+    // Under lock_, so a Run that follows at once (also after a Stop called
+    // from inside Receive) resumes the source after this, never before; and
+    // before the join, which may wait for a Receive that blocks. suspend()
+    // waits for at most one tick's read: fill() takes only the source's
+    // lock, and the streaming thread takes lock_ (stamp(), shared) only
+    // after fill() has returned. The probe's stop-in-receive-then-run pass
+    // exercises the order, but the window it closes is too narrow for a
+    // test to hit reliably; review keeps it.
+    source_.suspend();
   }
-  // Before the join, which may wait for a Receive that blocks.
-  source_.suspend();
   SetEvent(stop_event_.get());
   if (allocator) {
     allocator->Decommit();
@@ -457,7 +464,18 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // base classes do, which would freeze the picture). S_FALSE: no buffer this
 // tick, or no frame for it (the source read nothing consistent while its
 // last frame is still fresh), so the tick is skipped. A failure ends the
-// stream.
+// stream; nothing is delivered after that, so the consumer may keep showing
+// the last frame it got until it pauses, stops or runs the graph again.
+//
+// A media type the consumer's allocator attached to the sample
+// (IMediaSample::GetMediaType) is ignored: the sample is filled in the
+// negotiated format. Microsoft's "QueryAccept (Upstream)" lets a renderer
+// with its own allocator propose a format that way, and asks the upstream
+// filter to deliver in it; none of the sources read honours it: the base
+// classes' CSourceStream (softcam, UnityCapture) fills whatever sample
+// GetBuffer returns in the connection's format, libdshowcapture's output
+// pin (OBS's virtual camera) and akvirtualcamera set their own type on it.
+// Paths, lines and commits are in README.md, "Behaviour".
 HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
   ComPtr<IMediaSample> sample;
   HRESULT hr = s.allocator->GetBuffer(&sample, nullptr, nullptr, 0);
@@ -547,7 +565,9 @@ void Filter::stream() noexcept {
   }
   // Whatever ended the loop, this run lets go of the section. If a newer
   // run streams already (this thread was stopped from inside Receive), its
-  // next tick opens the section again.
+  // next tick opens the section again. A loop ended by the consumer (a
+  // short sample, a failed Receive) delivers nothing more: what the
+  // consumer shows then is its own last frame, until Pause, Stop or Run.
   source_.close();
   debug_log(L"stream stop: %llu ticks skipped",
             static_cast<unsigned long long>(skipped));
