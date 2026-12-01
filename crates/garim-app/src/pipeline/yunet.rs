@@ -16,11 +16,12 @@
 //! hold the installation's path, which under a home directory contains the
 //! user's name; it is logged on this machine only and never leaves it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use garim_core::{Frame, Recovery, Stage, StageError};
 use garim_vision::runtime::{RuntimeError, onnx_runtime};
 use garim_vision::{Detection, DetectionRule, DetectorLoadError, YunetDetector};
+use sha2::{Digest, Sha256};
 
 use super::Detect;
 
@@ -32,31 +33,34 @@ impl Detect for YunetDetector {
     }
 }
 
-/// Where [`yunet_factory`] loads the runtime and the model from.
-///
-/// The model file is not checked against a digest here: that check goes
-/// inside the factory, on every build, in the task that adds `sha2`
-/// (ADR-0019), so a rebuild after a panic is checked as the first build is.
+/// Where [`yunet_factory`] loads the runtime and the model from, and the
+/// digest the model must have.
 #[derive(Clone, Debug)]
 pub struct DetectorSource {
     /// The ONNX Runtime library; must be absolute (ADR-0007), or every
     /// build fails.
     pub runtime_library: PathBuf,
-    /// The YuNet 2023mar model file, passed to the loader as given.
+    /// The YuNet 2023mar model file. Read whole on every build; only its
+    /// bytes, once they match `model_sha256`, reach the loader.
     pub model: PathBuf,
+    /// The SHA-256 the model file must have
+    /// ([`crate::install::YUNET_SHA256`] for the bundled one), checked on
+    /// every build, so a rebuild after a panic is checked as the first is
+    /// (ADR-0019).
+    pub model_sha256: [u8; 32],
     /// Which detections count as faces.
     pub rule: DetectionRule,
 }
 
 /// The detector factory [`super::Pipeline::start`] takes. Each call loads
-/// the runtime (once per process; `onnx_runtime` keeps it) and builds a
-/// detector over `source.model`.
+/// the runtime (once per process; `onnx_runtime` keeps it), reads and
+/// hashes `source.model`, and builds a detector from the bytes it hashed.
 ///
 /// # Errors
 ///
-/// Every failure, of the runtime or of the model, is
-/// `StageError { stage: Detect, recovery: Fatal }`, logged once per call
-/// with the error's text.
+/// Every failure, of the runtime, of the model file (unreadable, or a
+/// digest other than `source.model_sha256`) or of the model, is
+/// `StageError { stage: Detect, recovery: Fatal }`, logged once per call.
 pub fn yunet_factory(
     source: DetectorSource,
 ) -> impl FnMut() -> Result<YunetDetector, StageError> + Send + 'static {
@@ -65,11 +69,34 @@ pub fn yunet_factory(
             tracing::error!(%error, "ONNX Runtime could not be loaded");
             load_failed(&error)
         })?;
-        YunetDetector::new(runtime, &source.model, source.rule).map_err(|error| {
+        let model = verified_model(&source.model, &source.model_sha256)?;
+        YunetDetector::new(runtime, &model, source.rule).map_err(|error| {
             tracing::error!(%error, "the face detector could not be built");
             detector_failed(&error)
         })
     }
+}
+
+/// The bytes of the file at `path`, only when their SHA-256 is `expected`.
+/// Returning the bytes rather than a verdict means the detector can be
+/// built only from what was checked: there is no window between the check
+/// and the load in which the file could be replaced. The file is about
+/// 230 kB and is read at build time, not per frame.
+///
+/// Neither digest is logged on a mismatch (neither helps anyone); an
+/// unreadable file logs its `io::ErrorKind`, never the path.
+fn verified_model(path: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, StageError> {
+    // No size cap: the installed path is fixed inside Garim's own
+    // installation (ADR-0019), and a development path is the developer's.
+    let bytes = std::fs::read(path).map_err(|error| {
+        tracing::error!(kind = ?error.kind(), "the model file could not be read");
+        DETECT_FATAL
+    })?;
+    if Sha256::digest(&bytes)[..] != expected[..] {
+        tracing::error!("the model file is not the bundled model: its SHA-256 differs");
+        return Err(DETECT_FATAL);
+    }
+    Ok(bytes)
 }
 
 const DETECT_FATAL: StageError = StageError {
@@ -95,7 +122,6 @@ fn load_failed(error: &RuntimeError) -> StageError {
 fn detector_failed(error: &DetectorLoadError) -> StageError {
     match error {
         DetectorLoadError::InvalidRule
-        | DetectorLoadError::ModelMissing(_)
         | DetectorLoadError::Session(_)
         | DetectorLoadError::UnexpectedModel { .. } => DETECT_FATAL,
     }
@@ -130,7 +156,6 @@ mod tests {
     fn every_detector_failure_is_fatal_for_detection() {
         let errors = [
             DetectorLoadError::InvalidRule,
-            DetectorLoadError::ModelMissing(PathBuf::from("/nowhere/model.onnx")),
             DetectorLoadError::UnexpectedModel {
                 detail: String::from("no input"),
             },
@@ -138,5 +163,31 @@ mod tests {
         for error in errors {
             assert_eq!(detector_failed(&error), EXPECTED, "{error:?}");
         }
+    }
+
+    fn bundled_model() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/yunet")
+            .join(crate::install::YUNET_FILE)
+    }
+
+    #[test]
+    fn the_bundled_model_is_returned_whole_when_its_digest_matches() {
+        let bytes = verified_model(&bundled_model(), &crate::install::YUNET_SHA256);
+        assert_eq!(bytes, Ok(std::fs::read(bundled_model()).unwrap()));
+    }
+
+    #[test]
+    fn a_wrong_digest_returns_an_error_and_no_bytes() {
+        let mut wrong = crate::install::YUNET_SHA256;
+        wrong[31] ^= 1;
+        assert_eq!(verified_model(&bundled_model(), &wrong), Err(EXPECTED));
+    }
+
+    #[test]
+    fn a_missing_model_is_refused_by_the_hash_step() {
+        let missing = bundled_model().with_file_name("no_such_model.onnx");
+        let result = verified_model(&missing, &crate::install::YUNET_SHA256);
+        assert_eq!(result, Err(EXPECTED));
     }
 }

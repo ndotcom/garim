@@ -9,10 +9,8 @@
 
 mod common;
 
-use std::path::Path;
-
 use common::{
-    Background, Style, Truth, detector_with, empty_scene, frame_at, library_path, model_path,
+    Background, Style, Truth, detector_with, empty_scene, frame_at, library_path, model_bytes,
     scene, uniform,
 };
 use garim_core::{FrameSize, LandmarkPoint, PixelRect, Recovery, Stage, StageError};
@@ -186,33 +184,30 @@ fn face_height_sweep_records_where_detection_stops() {
     }
 }
 
-fn load(model: &Path) -> Result<YunetDetector, DetectorLoadError> {
+fn load(model: &[u8]) -> Result<YunetDetector, DetectorLoadError> {
     let runtime = onnx_runtime(&library_path()).unwrap();
     YunetDetector::new(runtime, model, DetectionRule::default())
 }
 
 #[test]
 fn corrupt_model_file_is_refused_at_load() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("not-a-model.onnx");
-    std::fs::write(&path, "this is text, not an ONNX model\n").unwrap();
-    assert!(matches!(load(&path), Err(DetectorLoadError::Session(_))));
+    let bytes = b"this is text, not an ONNX model\n";
+    assert!(matches!(load(bytes), Err(DetectorLoadError::Session(_))));
 }
 
 #[test]
 fn truncated_model_is_refused_at_load() {
-    let bytes = std::fs::read(model_path()).unwrap();
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("truncated-yunet.onnx");
-    std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
-    assert!(matches!(load(&path), Err(DetectorLoadError::Session(_))));
+    let bytes = model_bytes();
+    let truncated = &bytes[..bytes.len() / 2];
+    assert!(matches!(
+        load(truncated),
+        Err(DetectorLoadError::Session(_))
+    ));
 }
 
 #[test]
-fn missing_model_is_an_error() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-such-model.onnx");
-    match load(&path) {
-        Err(DetectorLoadError::ModelMissing(missing)) => assert_eq!(missing, path),
-        other => panic!("expected ModelMissing, got {:?}", other.err()),
-    }
+fn empty_model_bytes_are_refused_at_load() {
+    assert!(matches!(load(&[]), Err(DetectorLoadError::Session(_))));
 }
 
 #[test]
@@ -222,7 +217,7 @@ fn a_rule_out_of_range_is_refused_at_load() {
         min_score: f32::NAN,
         min_height_of_frame: 0.0,
     };
-    let result = YunetDetector::new(runtime, &model_path(), rule);
+    let result = YunetDetector::new(runtime, &model_bytes(), rule);
     assert!(matches!(result, Err(DetectorLoadError::InvalidRule)));
 }
 
@@ -232,5 +227,5 @@ fn the_bundled_model_loads_and_sizes_are_checked_before_use() {
     let size = |w, h| FrameSize::new(w, h).unwrap();
     assert!(YunetDetector::accepts(size(1280, 720)));
     assert!(!YunetDetector::accepts(size(1366, 768)));
-    assert!(load(&model_path()).is_ok());
+    assert!(load(&model_bytes()).is_ok());
 }

@@ -18,8 +18,6 @@
 //! the exception `rust.md` names (ADR-0007). Garim's code around the run
 //! allocates nothing on the success path.
 
-use std::path::{Path, PathBuf};
-
 use garim_core::{Frame, FrameSize, Recovery, Stage, StageError};
 use ort::memory::Allocator;
 use ort::session::{HasSelectedOutputs, OutputSelector, RunOptions, Session, SessionOutputs};
@@ -65,20 +63,17 @@ const ACCEPTED: [(u32, u32, u32); 4] = [
 ];
 
 /// Why the detector could not be built. Each is permanent for the given
-/// model file and rule: retrying the same call cannot help.
+/// model bytes and rule: retrying the same call cannot help.
 #[derive(Debug, thiserror::Error)]
 pub enum DetectorLoadError {
     /// A rule value is not finite or out of range (see [`DetectionRule`]).
     #[error("the detection rule is out of range")]
     InvalidRule,
-    /// No file exists at the model path.
-    #[error("no model file at {}", .0.display())]
-    ModelMissing(PathBuf),
-    /// ONNX Runtime refused the file (corrupt or truncated), or a tensor or
-    /// the run options could not be made.
+    /// ONNX Runtime refused the bytes (empty, corrupt or truncated), or a
+    /// tensor or the run options could not be made.
     #[error("ONNX Runtime could not load the detector")]
     Session(#[source] ort::Error),
-    /// The file is a model, but not one with YuNet 2023mar's input and
+    /// The bytes are a model, but not one with YuNet 2023mar's input and
     /// outputs.
     #[error("the model's inputs or outputs are not YuNet 2023mar's: {detail}")]
     UnexpectedModel {
@@ -124,29 +119,28 @@ impl YunetDetector {
     /// The most faces [`YunetDetector::detect`] reports; more is an error.
     pub const MAX_DETECTIONS: usize = MAX_DETECTIONS;
 
-    /// Loads the model at `model` into a session of `runtime`, checks that
-    /// its input and outputs are YuNet 2023mar's, and allocates every buffer
-    /// `detect` uses. Called once, not per frame. The session runs on the
-    /// calling thread (one intra-op thread, no spinning).
+    /// Loads the model from `model`, the model file's bytes, into a session
+    /// of `runtime`, checks that its input and outputs are YuNet 2023mar's,
+    /// and allocates every buffer `detect` uses. Called once, not per frame.
+    /// The session runs on the calling thread (one intra-op thread, no
+    /// spinning). It takes bytes rather than a path so that a caller that
+    /// checks the file's digest loads exactly the bytes it checked
+    /// (ADR-0019); the session keeps no reference to them.
     ///
     /// # Errors
     ///
     /// [`DetectorLoadError::InvalidRule`] for a rule out of range (checked
-    /// first), [`DetectorLoadError::ModelMissing`] when `model` is not a
-    /// file, [`DetectorLoadError::Session`] when ONNX Runtime refuses the
-    /// file or a buffer cannot be made, and
+    /// first), [`DetectorLoadError::Session`] when ONNX Runtime refuses the
+    /// bytes or a buffer cannot be made, and
     /// [`DetectorLoadError::UnexpectedModel`] for another model's inputs or
     /// outputs. The caller keeps the neutral frame and tells the user.
     pub fn new(
         runtime: &OnnxRuntime,
-        model: &Path,
+        model: &[u8],
         rule: DetectionRule,
     ) -> Result<YunetDetector, DetectorLoadError> {
         if !rule.is_valid() {
             return Err(DetectorLoadError::InvalidRule);
-        }
-        if !model.is_file() {
-            return Err(DetectorLoadError::ModelMissing(model.to_path_buf()));
         }
         let session = load_session(runtime, model).map_err(DetectorLoadError::Session)?;
         check_model(&session).map_err(|detail| DetectorLoadError::UnexpectedModel { detail })?;
@@ -344,13 +338,14 @@ pub(crate) fn scale_for(size: FrameSize) -> Option<u32> {
         .map(|(_, _, s)| *s)
 }
 
-/// A session over `model` that runs on the calling thread: one intra-op
-/// thread, no spinning.
-fn load_session(runtime: &OnnxRuntime, model: &Path) -> Result<Session, ort::Error> {
+/// A session over the model bytes `model` that runs on the calling thread:
+/// one intra-op thread, no spinning. `commit_from_memory` rather than
+/// `commit_from_memory_directly`: the session must not borrow `model`.
+fn load_session(runtime: &OnnxRuntime, model: &[u8]) -> Result<Session, ort::Error> {
     Session::builder(runtime.environment())?
         .with_intra_threads(1)?
         .with_intra_op_spinning(false)?
-        .commit_from_file(model)
+        .commit_from_memory(model)
 }
 
 /// The input tensor and the run options with the twelve outputs

@@ -128,8 +128,11 @@ fn library() -> PathBuf {
 
 fn detect_720p(c: &mut Criterion) {
     let runtime = onnx_runtime(&library()).unwrap();
-    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../models/yunet/face_detection_yunet_2023mar.onnx");
+    let model = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/yunet/face_detection_yunet_2023mar.onnx"),
+    )
+    .unwrap();
     let mut detector = YunetDetector::new(runtime, &model, DetectionRule::default()).unwrap();
     let buffer = gradient(1280, 720);
     let frame = buffer.frame(fixed_generation(1), 0, at(0));
