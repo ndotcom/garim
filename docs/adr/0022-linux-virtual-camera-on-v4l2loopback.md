@@ -165,6 +165,17 @@ control to 0 first (with that control set a reader can stream the last
 writer's frames with no writer at all). A take whose priming fails
 writes nothing more and closes the device.
 
+While another writer holds the device, `start` fails with
+`WaitForDevice` on every pass (about thirty times a second while frames
+come) and takes the device on the pass after it is released; a failing
+try opens the node, asks its capabilities and format, and closes it:
+about a fifth of a millisecond, raising no usage event and no kernel log
+line and leaving the holder's readers undisturbed (measured 2026-12-02
+in the guest with a script, an upper bound for the writer's own code: a
+median of 168 microseconds back to back, 2.4 ms at most; a try holds
+one of the module's ten opener slots for that long). The writer keeps
+no cadence of its own.
+
 **Format: YUYV, 1280x720, BT.601 limited range, fixed for the life of
 the device.** Chromium prefers I420, NV12, then YUYV
 (`v4l2_capture_delegate.cc` L75-99); Firefox's libwebrtc I420, YV12,
