@@ -372,6 +372,42 @@ fn the_fill_survives_a_face_lost_setting_other_than_cover() {
 }
 
 #[test]
+fn pipeline_sends_solid_for_a_stored_image_fill_until_issue_50() {
+    for fill in [WholeFrameFill::Image, WholeFrameFill::Solid] {
+        let with = |face_lost| {
+            UserSettings {
+                face_lost,
+                face_lost_fill: fill,
+                ..UserSettings::default()
+            }
+            .pipeline()
+            .face_lost
+        };
+        assert_eq!(
+            with(FaceLost::Cover),
+            FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+        );
+        assert_eq!(with(FaceLost::Blur), FaceLostSetting::StrongBlur);
+        assert_eq!(with(FaceLost::AsIs), FaceLostSetting::ShowAsIs);
+    }
+}
+
+#[test]
+fn a_stored_image_fill_survives_a_load_and_a_save() {
+    let scratch = Scratch::new("image-fill-kept");
+    let chosen = UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    save(&scratch.file(), &chosen).unwrap();
+    let loaded = load(&scratch.file());
+    assert_eq!(loaded.face_lost_fill, WholeFrameFill::Image);
+    save(&scratch.file(), &loaded).unwrap();
+    assert_eq!(load(&scratch.file()), chosen);
+}
+
+#[test]
 fn file_names_match_the_module_doc() {
     let mut seen: Vec<(String, String)> = Vec::new();
     for settings in every_combination() {
@@ -562,7 +598,7 @@ fn pipeline_settings_follow_the_user_settings() {
     let pipeline = settings.pipeline();
     assert_eq!(
         pipeline.face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
     );
     assert_eq!(pipeline.margin, CoverMargin::VeryGenerous);
     assert_eq!(

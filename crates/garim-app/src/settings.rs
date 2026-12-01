@@ -83,6 +83,7 @@ pub struct UserSettings {
     pub face_lost: FaceLost,
     /// 가릴 화면: the whole-frame cover's fill, kept while another
     /// face-lost choice is made so it survives a switch away and back.
+    /// [`UserSettings::pipeline`] sends the solid fill until issue #50.
     pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
@@ -107,7 +108,12 @@ impl UserSettings {
     pub fn pipeline(&self) -> pipeline::Settings {
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(self.face_lost_fill),
+            // The renderer draws a solid frame for every whole-frame fill
+            // until it can draw a chosen picture; asking for what is drawn
+            // keeps the window's state row true. The stored fill is kept
+            // for then.
+            // TODO(#50): pass `self.face_lost_fill` once the renderer draws it.
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
         pipeline::Settings {
