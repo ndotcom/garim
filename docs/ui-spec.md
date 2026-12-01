@@ -34,8 +34,9 @@ behaviour are in section 10 and need ADRs.
    its last row.
 5. **Help**: bundled pages, opened from the main window or the tray menu.
 
-There is no wizard, no popover, no separate dialogs, no apps list and no
-status dashboard.
+There is no wizard, no popover, no separate dialog window, no apps list
+and no status dashboard. The one dialog there is, for a refused Quit
+(section 5), is drawn inside the main window.
 
 ## 3. States
 
@@ -63,7 +64,7 @@ The tray decides in this order; the first match wins.
 | 2 | A meeting app reads the normal camera | Camera | That row's sentence |
 | 3 | Camera permission off, or Garim Camera missing | Mask with dot | That row's sentence |
 | 4 | No loop runs and nothing asks for one (window hidden, no reader known), whatever earlier start error other than camera permission was kept | Hollow mask | 쉬는 중 / Resting |
-| 5 | A loop is wanted and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
+| 5 | A loop runs and gives no covered picture: stopped, another program feeds Garim Camera, inference unavailable, Garim Camera cannot be fed | Mask with dot | That row's sentence |
 | 6 | Starting, preparing, resting | Hollow mask | That row's sentence |
 | 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture | Solid mask | That row's sentence |
 
