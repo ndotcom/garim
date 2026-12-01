@@ -1547,6 +1547,7 @@ dependencies = [
 name = "garim-app"
 version = "0.0.0"
 dependencies = [
+ "dirs",
  "eframe",
  "egui",
  "fluent-bundle",
@@ -1558,8 +1559,10 @@ dependencies = [
  "garim-vision",
  "libc",
  "proptest",
+ "serde_json",
  "sha2",
  "sys-locale",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "tray-icon",

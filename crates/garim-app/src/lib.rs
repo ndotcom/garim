@@ -16,5 +16,6 @@ pub mod harden;
 pub mod i18n;
 pub mod install;
 pub mod pipeline;
+pub mod settings;
 pub mod start;
 pub mod view_model;
