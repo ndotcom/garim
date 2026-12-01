@@ -38,6 +38,7 @@ windows-core.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 uoctl.workspace = true
 libc.workspace = true
+zune-jpeg.workspace = true
 
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }

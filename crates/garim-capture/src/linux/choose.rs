@@ -2,8 +2,8 @@
 //! Which listed mode to open, through the shared
 //! [`crate::choose::choose_format`], with YUYV ranked above Motion-JPEG:
 //! YUYV needs no decode, and the shared rule's rate filter already keeps a
-//! slow YUYV mode from answering a request Motion-JPEG reaches (plan,
-//! warning 4). Every other code is listed but never chosen. Pure and safe.
+//! slow YUYV mode from answering a request Motion-JPEG reaches. Every
+//! other code is listed but never chosen. Pure and safe.
 
 use std::num::NonZeroU32;
 

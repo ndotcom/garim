@@ -1593,6 +1593,7 @@ dependencies = [
  "windows",
  "windows-core",
  "yuv",
+ "zune-jpeg",
 ]
 
 [[package]]

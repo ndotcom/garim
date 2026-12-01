@@ -4,9 +4,9 @@
 //! through the [`calls::Calls`] seam so every driver value's check is
 //! tested without a device.
 //!
-//! Built in three steps (A6 on Linux). This step lists cameras and opens
-//! one in YUYV (`stream.rs`); a camera whose chosen mode is Motion-JPEG is
-//! `FormatNotOffered` until step (c) adds the decode.
+//! It lists cameras (`nodes.rs`) and opens one in YUYV or Motion-JPEG
+//! (`stream.rs`), the latter decoded to BGRA inside the backend by
+//! `zune-jpeg` (`mjpeg.rs`).
 //!
 //! Invariants: `unsafe` stays in `calls.rs`; only `/dev/video*` entries are
 //! ever opened; no pixel, card name, bus or path is logged. The wake pipe
@@ -19,6 +19,7 @@
 
 mod calls;
 mod choose;
+mod mjpeg;
 mod nodes;
 #[cfg(test)]
 mod scripted;
@@ -69,13 +70,13 @@ impl Capture for V4l2 {
         Ok(modes.iter().map(choose::device_format).collect())
     }
 
-    /// Opens `device` in YUYV on its own capture thread. Fails with `Busy`
+    /// Opens `device` in YUYV or Motion-JPEG on its own capture thread. Fails with `Busy`
     /// while another camera of this process is open or the device is held
     /// elsewhere; `NotFound` for an id that is not a camera node present
     /// now; `Permission` when access is refused; `FormatNotOffered` when no
-    /// YUYV mode is chosen for the output (a size only Motion-JPEG reaches
-    /// included, until step (c)); `Other` for a driver value that does not
-    /// hold, or when the device has not answered within 10 s.
+    /// YUYV or Motion-JPEG mode crops to the output; `Other` for a driver
+    /// value that does not hold, buffers that cannot be allocated, or when
+    /// the device has not answered within 10 s.
     fn open(
         &self,
         device: &DeviceId,
@@ -109,8 +110,9 @@ impl std::fmt::Debug for V4l2Camera {
 }
 
 /// What `camera` has seen so far: always `Some` on Linux. `out_of_bounds`
-/// counts every frame skipped (flagged as damaged by the driver, or a
-/// length that does not hold the frame). Never fails.
+/// counts every frame skipped (flagged as damaged by the driver, a length
+/// that does not hold the frame, or a Motion-JPEG frame that does not
+/// decode whole at the granted size). Never fails.
 pub fn camera_diagnostics(camera: &V4l2Camera) -> Option<Diagnostics> {
     Some(camera.running.diagnostics())
 }
