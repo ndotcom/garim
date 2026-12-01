@@ -8,12 +8,15 @@
 //!   held, and close sets `closing` and takes the reader under that same
 //!   lock, so no request is made after the take;
 //! - a callback entered again on a thread already inside one never takes a
-//!   lock: it sets `closing` and `lost`, and the stream ends through the
-//!   timeout hook instead of deadlocking;
+//!   lock: it sets `closing` and stores why the stream is `lost`, and the
+//!   stream ends through the timeout hook instead of deadlocking;
 //! - every callback body runs inside `catch_unwind`: a panic publishes
-//!   nothing, sets `closing` and `lost`, fails the receivers and returns;
+//!   nothing, sets `closing`, stores `Other` as `lost` (unless a kind is
+//!   stored already), fails the receivers and returns;
 //! - every error that ends the stream (`lose`) sets `closing` as well, so
 //!   no later callback publishes or requests;
+//! - the first kind stored in `lost` stays, and the receivers and the
+//!   timeout hook both report that kind;
 //! - every lock is taken with poison recovered: each write under one is a
 //!   single statement or a `Publisher` call that leaves it consistent;
 //! - nothing here allocates per sample.
@@ -26,12 +29,12 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ::windows::Win32::Media::MediaFoundation::{
     IMFMediaEvent, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
-    IMFSourceReaderCallback_Impl, MF_SOURCE_READER_ALL_STREAMS,
+    IMFSourceReaderCallback_Impl, MF_E_HW_MFT_FAILED_START_STREAMING, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FLAG,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
@@ -47,8 +50,82 @@ use super::sample::with_picture;
 use super::types::{SampleLayout, sample_layout};
 use crate::handoff::{Publisher, TimeoutHook};
 
-fn other() -> StageError {
-    StageError::capture(CaptureErrorKind::Other)
+/// What a failing `OnReadSample` status says about the camera: `Busy` for
+/// `MF_E_HW_MFT_FAILED_START_STREAMING`, `Other` for every other status.
+///
+/// Measured on Windows 11 with a Logitech C922: a camera that another
+/// program already streams still opens, and the first `OnReadSample` then
+/// carries this status with the reader's error flag.
+///
+/// `Busy` is the W3C Media Capture and Streams bucket `NotReadableError`,
+/// which getUserMedia's algorithm gives a lock by another program as one
+/// example of (<https://w3c.github.io/mediacapture-main/>): "If a hardware
+/// error such as an OS/program/webpage lock prevents access, remove the
+/// corresponding candidate from finalSet. If finalSet has no candidates of
+/// type kind, reject p with a new DOMException object whose name attribute
+/// has the value "NotReadableError"".
+///
+/// This code cannot tell another program's lock from a start failure of
+/// the hardware itself: of this status, Microsoft's hardware certification
+/// page for the Media Foundation multiple-camera stress test says
+/// "Multiple cameras might prevent each other from streaming due to bus
+/// allocation failure"
+/// (<https://learn.microsoft.com/en-us/previous-versions/windows/hardware/hck/jj124101(v=vs.85)>).
+/// Both are the same bucket. Chromium says of the same status "This may
+/// indicate that the camera is in use by another application" and asks
+/// `IMFSensorActivityMonitor` whether another process streams
+/// (`media/capture/video/win/video_capture_device_mf_win.cc` L2617-2645 at
+/// 697e9073); either outcome reaches the web as `NotReadableError`.
+/// Asking that monitor here would tell the two causes apart; it is not
+/// done because both read `Busy` (`NotReadableError`), so nothing the host
+/// shows would change.
+///
+/// `MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED` and `MF_E_VIDEO_DEVICE_LOCKED`
+/// are not mapped: neither was observed.
+pub(crate) fn kind_of_status(status: HRESULT) -> CaptureErrorKind {
+    if status == MF_E_HW_MFT_FAILED_START_STREAMING {
+        CaptureErrorKind::Busy
+    } else {
+        CaptureErrorKind::Other
+    }
+}
+
+/// Why the stream is lost, or that it is not: one cell shared by the
+/// callback, the owner thread and the timeout hook, which exists before the
+/// publisher does.
+///
+/// The first kind stored stays: the first error is the cause, and the
+/// errors after it are its consequences. Go's `errgroup` `Group.Wait`
+/// likewise "returns the first non-nil error (if any) from them"
+/// (<https://pkg.go.dev/golang.org/x/sync/errgroup>), and Java's
+/// `CompletableFuture.completeExceptionally` acts only "If not already
+/// completed"
+/// (<https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html>).
+/// The receivers' mailbox (`handoff.rs`) is newest-wins instead; the two
+/// agree because `lose` sends the kind stored here, not the one it was
+/// given.
+///
+/// `OnceLock::get` "never blocks" (std's documentation), which the hook,
+/// on a consumer thread, needs. `set` "May block if another thread is
+/// currently attempting to initialize the cell", and that thread is only
+/// ever storing a kind here: it calls out to nothing and holds the cell for
+/// that store alone, so the re-entered callback, which must take none of
+/// Garim's locks, may use it.
+#[derive(Default)]
+pub(crate) struct Lost(OnceLock<CaptureErrorKind>);
+
+impl Lost {
+    /// Stores `kind` if nothing was lost yet, and returns the kind that is
+    /// stored: `kind`, or the one stored before it.
+    pub(crate) fn set(&self, kind: CaptureErrorKind) -> CaptureErrorKind {
+        let _ = self.0.set(kind);
+        self.0.get().copied().unwrap_or(kind)
+    }
+
+    /// The kind stored, or `None` while the stream is not lost.
+    pub(crate) fn get(&self) -> Option<CaptureErrorKind> {
+        self.0.get().copied()
+    }
 }
 
 /// The Source Reader, shareable with the callback's threads.
@@ -164,9 +241,8 @@ pub(crate) struct Shared {
     layout: Mutex<SampleLayout>,
     /// Set by close (under the reader lock) or by a re-entered callback.
     pub(crate) closing: AtomicBool,
-    /// The stream ended in an error; shared with the timeout hook, which
-    /// exists before the publisher does.
-    lost: Arc<AtomicBool>,
+    /// Why the stream ended, once it has; shared with the timeout hook.
+    lost: Arc<Lost>,
     /// Set by `OnFlush`; close waits on it.
     flushed: Mutex<bool>,
     flush_done: Condvar,
@@ -192,7 +268,7 @@ impl Shared {
         ready: Ready,
         publisher: Publisher,
         layout: SampleLayout,
-        lost: Arc<AtomicBool>,
+        lost: Arc<Lost>,
     ) -> Shared {
         Shared {
             ready,
@@ -277,12 +353,14 @@ impl Shared {
     }
 
     /// The stream is over: `closing` so no later callback publishes or
-    /// requests, `lost` for the timeout hook, `Other` for every receiver.
-    fn lose(&self) {
+    /// requests; `kind` stored in `lost` unless a kind is stored already;
+    /// and the stored kind, which the timeout hook also reports, for every
+    /// receiver.
+    fn lose(&self, kind: CaptureErrorKind) {
         self.closing.store(true, Release);
-        self.lost.store(true, Release);
+        let stored = self.lost.set(kind);
         if let Some(publisher) = lock(&self.publisher).as_mut() {
-            publisher.fail(other());
+            publisher.fail(StageError::capture(stored));
         }
     }
 
@@ -315,7 +393,7 @@ impl Shared {
         let current = requester.current_layout(self.ready);
         drop(slot);
         let Some(layout) = current else {
-            self.lose();
+            self.lose(CaptureErrorKind::Other);
             return false;
         };
         *lock(&self.layout) = layout;
@@ -342,7 +420,7 @@ impl Shared {
         }
         drop(slot);
         if requested.is_err() {
-            self.lose();
+            self.lose(CaptureErrorKind::Other);
         }
         requested.is_ok()
     }
@@ -353,15 +431,14 @@ impl Shared {
 const ASK_INTERVAL_MS: u64 = 1000;
 
 /// The timeout hook's answer for a silent receiver: `NotFound` once the
-/// owner thread found the device no longer listed, `Other` once the stream
-/// is lost, else a plain timeout. Until the device is found missing it
-/// calls `ask` at most once a second, a lost stream included (an unplug
-/// ends the stream before it is found missing), and `ask` must only post a
-/// request to the owner thread, since it runs on a consumer thread. Never
-/// blocks, never
-/// calls Media Foundation.
+/// owner thread found the device no longer listed, the kind stored in
+/// `lost` once the stream is lost, else a plain timeout. Until the device
+/// is found missing it calls `ask` at most once a second, a lost stream
+/// included (an unplug ends the stream before it is found missing), and
+/// `ask` must only post a request to the owner thread, since it runs on a
+/// consumer thread. Never blocks, never calls Media Foundation.
 pub(crate) fn timeout_hook(
-    lost: Arc<AtomicBool>,
+    lost: Arc<Lost>,
     listed: Arc<AtomicBool>,
     ask: Box<dyn Fn() + Send + Sync>,
 ) -> TimeoutHook {
@@ -382,7 +459,7 @@ pub(crate) fn timeout_hook(
         {
             ask();
         }
-        lost.load(Acquire).then(other)
+        lost.get().map(StageError::capture)
     })
 }
 
@@ -403,12 +480,13 @@ impl Drop for Leave<'_> {
     }
 }
 
-/// Runs `work`; a panic sets `lost` and fails every receiver. The callback
+/// Runs `work`; a panic ends the stream as `Other` (unless a kind is
+/// stored already) and fails every receiver. The callback
 /// is called from Media Foundation's frames, which an unwind must never
 /// cross (as the macOS delegate's `guarded`).
 fn guarded(shared: &Shared, work: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(work)).is_err() {
-        shared.lose();
+        shared.lose(CaptureErrorKind::Other);
     }
 }
 
@@ -424,7 +502,9 @@ fn on_read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&
             // Entered again under our own request: touch no lock.
             shared.re_entered.fetch_add(1, Relaxed);
             shared.closing.store(true, Release);
-            shared.lost.store(true, Release);
+            // Not one of Garim's locks: `Lost`'s cell is held only for a
+            // store and calls out to nothing (see `Lost`).
+            shared.lost.set(kind_of_status(status));
             // It answers the request just made, which is then not pending.
             shared.pending.store(false, Release);
             return;
@@ -445,11 +525,12 @@ fn read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&IMF
     if shared.closing.load(Acquire) {
         return;
     }
-    if status.is_err()
-        || has(flags, MF_SOURCE_READERF_ERROR)
-        || has(flags, MF_SOURCE_READERF_ENDOFSTREAM)
-    {
-        shared.lose();
+    if status.is_err() {
+        shared.lose(kind_of_status(status));
+        return;
+    }
+    if has(flags, MF_SOURCE_READERF_ERROR) || has(flags, MF_SOURCE_READERF_ENDOFSTREAM) {
+        shared.lose(CaptureErrorKind::Other);
         return;
     }
     let changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)

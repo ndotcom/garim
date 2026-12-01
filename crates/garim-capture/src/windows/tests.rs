@@ -18,14 +18,16 @@ use std::time::Duration;
 use ::windows::Win32::Foundation::{E_FAIL, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReaderCallback,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_FLAG,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
-    MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
-    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12,
-    MFVideoFormat_YUY2,
+    MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN,
+    MF_E_VIDEO_DEVICE_LOCKED, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
+    MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_SOURCE_READER_FLAG, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_SOURCE_READERF_STREAMTICK, MF_VERSION,
+    MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_H264,
+    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2,
 };
 use ::windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
@@ -39,7 +41,9 @@ use garim_core::{
 use proptest::prelude::*;
 
 use super::available::{self, Ready};
-use super::callback::{Callback, Requester, Script, Shared, test_seams, timeout_hook};
+use super::callback::{
+    Callback, Lost, Requester, Script, Shared, kind_of_status, test_seams, timeout_hook,
+};
 use super::clock::{capture_now, nanos};
 use super::owner::{
     Command, Configured, FLUSH_BOUND, Job, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner, Parts, Seen,
@@ -624,10 +628,16 @@ fn timeout() -> StageError {
     StageError::capture(CaptureErrorKind::Timeout)
 }
 
+fn busy() -> StageError {
+    StageError::capture(CaptureErrorKind::Busy)
+}
+
 /// A `Shared` publishing `WIDTH` x `HEIGHT` pictures of `packing` to one
 /// receiver, its timeout hook on `lost`, and an empty reader slot.
 struct Rig {
     shared: Arc<Shared>,
+    /// Why the stream is lost, shared by `shared` and the timeout hook.
+    lost: Arc<Lost>,
     /// The COM object Media Foundation would call, over `shared`.
     callback: IMFSourceReaderCallback,
     receiver: FrameReceiver,
@@ -635,7 +645,7 @@ struct Rig {
 }
 
 fn bare_rig(ready: Ready, packing: Packing) -> Rig {
-    let lost = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(Lost::default());
     let (publisher, mut receivers) = hand_off(
         size(WIDTH, HEIGHT),
         NonZeroU8::new(1).unwrap(),
@@ -646,10 +656,16 @@ fn bare_rig(ready: Ready, packing: Packing) -> Rig {
         )),
     )
     .unwrap();
-    let shared = Arc::new(Shared::new(ready, publisher, layout(packing, None), lost));
+    let shared = Arc::new(Shared::new(
+        ready,
+        publisher,
+        layout(packing, None),
+        Arc::clone(&lost),
+    ));
     Rig {
         callback: callback_for(&shared),
         shared,
+        lost,
         receiver: receivers.pop().unwrap(),
         requests: Arc::new(AtomicUsize::new(0)),
     }
@@ -731,6 +747,115 @@ fn a_failed_status_or_an_error_or_end_of_stream_flag_ends_the_stream() {
         // Once taken, the error is reported again by the timeout hook.
         assert!(lost(&mut rig), "{status:?} {flags}");
     }
+}
+
+/// The status measured on Windows 11 when another program already streams
+/// the camera, against the crate's constant; every other failing status,
+/// the two unmapped candidates included, stays `Other`.
+#[test]
+fn a_start_streaming_failure_reads_busy_and_other_failures_other() {
+    let measured = HRESULT(0xC00D3704_u32.cast_signed());
+    assert_eq!(measured, MF_E_HW_MFT_FAILED_START_STREAMING);
+    assert_eq!(kind_of_status(measured), CaptureErrorKind::Busy);
+    for status in [
+        E_FAIL,
+        MF_E_INVALIDREQUEST,
+        MF_E_SHUTDOWN,
+        MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
+        MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
+        MF_E_VIDEO_DEVICE_LOCKED,
+    ] {
+        assert_eq!(
+            kind_of_status(status),
+            CaptureErrorKind::Other,
+            "{status:?}"
+        );
+    }
+}
+
+#[test]
+fn every_kind_is_kept_as_it_was_stored() {
+    use CaptureErrorKind::*;
+    assert_eq!(Lost::default().get(), None);
+    for kind in [Permission, NotFound, Busy, FormatNotOffered, Timeout, Other] {
+        // Exhaustive, so a new kind does not compile until it is listed
+        // above.
+        match kind {
+            Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+        }
+        let lost = Lost::default();
+        assert_eq!(lost.set(kind), kind);
+        assert_eq!(lost.get(), Some(kind));
+    }
+}
+
+#[test]
+fn the_first_lost_kind_stays_and_set_returns_it() {
+    let lost = Lost::default();
+    assert_eq!(lost.set(CaptureErrorKind::Busy), CaptureErrorKind::Busy);
+    assert_eq!(lost.set(CaptureErrorKind::Other), CaptureErrorKind::Busy);
+    assert_eq!(lost.get(), Some(CaptureErrorKind::Busy));
+}
+
+/// As measured: the start failure comes with the reader's error flag. The
+/// error is taken once from the mailbox, then the timeout hook keeps
+/// answering `Busy`; the output is the neutral frame.
+#[test]
+fn busy_stays_busy_after_it_is_taken() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    let flags = has(MF_SOURCE_READERF_ERROR);
+    deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
+    let first = next(&mut rig);
+    assert_eq!(first.as_ref().err(), Some(&busy()));
+    assert!(is_neutral(&first));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(rig.requests.load(SeqCst), 0);
+}
+
+#[test]
+fn the_busy_status_after_a_published_frame_reads_busy() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert!(next(&mut rig).is_ok());
+    deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, 0, None);
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(rig.requests.load(SeqCst), 1);
+}
+
+/// The mailbox and the hook agree on the first kind stored: a later busy
+/// status does not replace it.
+#[test]
+fn a_busy_status_after_the_stream_was_lost_as_other_still_sends_other() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    // Built by hand: production always sets `closing` before it stores a
+    // kind, and then no later callback reaches `lose`.
+    rig.lost.set(CaptureErrorKind::Other);
+    let flags = has(MF_SOURCE_READERF_ERROR);
+    deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
+    assert_eq!(next(&mut rig).err(), Some(other()));
+    assert_eq!(next(&mut rig).err(), Some(other()));
+}
+
+/// A panic in a callback after the stream was lost as `Busy` (here in the
+/// test hook, which runs before the `closing` check; the publish path's
+/// panic seam is not reached once `closing` is set) ends the stream as
+/// `Other`, which does not replace the stored `Busy`.
+#[test]
+fn a_panic_after_busy_keeps_busy() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = rig(mf.ready, Packing::Nv12, None);
+    let flags = has(MF_SOURCE_READERF_ERROR);
+    deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    *rig.shared.on_callback.lock().unwrap() = Some(Box::new(|| panic!("planted after busy")));
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(rig.requests.load(SeqCst), 0);
 }
 
 #[test]
@@ -937,10 +1062,12 @@ fn no_read_is_requested_after_the_reader_is_taken() {
     assert_eq!(rig.requests.load(SeqCst), 1);
 }
 
-#[test]
-fn a_re_entered_callback_does_not_take_the_lock() {
+/// A rig whose one request calls the callback back on the requesting
+/// thread with `status`, run from a thread of its own; panics if that
+/// blocks.
+fn re_entered_with(status: HRESULT) -> Rig {
     let ready = available::ready().expect("Media Foundation is missing");
-    let mut rig = bare_rig(ready, Packing::Nv12);
+    let rig = bare_rig(ready, Packing::Nv12);
     let requests = Arc::clone(&rig.requests);
     let weak = Arc::downgrade(&rig.shared);
     rig.shared.put_reader(Requester::Scripted(Script {
@@ -948,7 +1075,7 @@ fn a_re_entered_callback_does_not_take_the_lock() {
             requests.fetch_add(1, SeqCst);
             // Media Foundation calling back on the requesting thread.
             if let Some(shared) = weak.upgrade() {
-                deliver_to(&callback_for(&shared), S_OK, 0, None);
+                deliver_to(&callback_for(&shared), status, 0, None);
             }
             Ok(())
         }),
@@ -966,11 +1093,26 @@ fn a_re_entered_callback_does_not_take_the_lock() {
     finished
         .recv_timeout(Duration::from_secs(10))
         .expect("the re-entered callback blocked");
+    rig
+}
+
+#[test]
+fn a_re_entered_callback_does_not_take_the_lock() {
+    let mut rig = re_entered_with(S_OK);
     assert_eq!(rig.shared.re_entered.load(SeqCst), 1);
     assert!(rig.shared.closing.load(SeqCst));
     assert_eq!(rig.requests.load(SeqCst), 1);
     // The stream ends through the timeout hook as a lost device.
     assert_eq!(next(&mut rig).err(), Some(other()));
+    drop(rig.shared.take_reader());
+}
+
+#[test]
+fn a_re_entered_callback_with_the_start_failure_reads_busy() {
+    let mut rig = re_entered_with(MF_E_HW_MFT_FAILED_START_STREAMING);
+    assert_eq!(rig.shared.re_entered.load(SeqCst), 1);
+    assert_eq!(next(&mut rig).err(), Some(busy()));
+    assert_eq!(next(&mut rig).err(), Some(busy()));
     drop(rig.shared.take_reader());
 }
 
@@ -1456,11 +1598,15 @@ fn diagnostics_read_only_what_open_and_the_callback_stored() {
 
 // --- the timeout hook ---------------------------------------------------------
 
-fn hook_with(lost: bool, listed: bool) -> (TimeoutHook, Arc<AtomicUsize>) {
+fn hook_with(lost: Option<CaptureErrorKind>, listed: bool) -> (TimeoutHook, Arc<AtomicUsize>) {
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
+    let stored = Arc::new(Lost::default());
+    if let Some(kind) = lost {
+        stored.set(kind);
+    }
     let hook = timeout_hook(
-        Arc::new(AtomicBool::new(lost)),
+        stored,
         Arc::new(AtomicBool::new(listed)),
         Box::new(move || {
             count.fetch_add(1, SeqCst);
@@ -1471,18 +1617,19 @@ fn hook_with(lost: bool, listed: bool) -> (TimeoutHook, Arc<AtomicUsize>) {
 
 #[test]
 fn the_timeout_hook_reports_not_found_once_the_device_is_not_listed() {
-    for lost in [false, true] {
+    let (other_kind, busy_kind) = (CaptureErrorKind::Other, CaptureErrorKind::Busy);
+    for lost in [None, Some(other_kind), Some(busy_kind)] {
         let (hook, asked) = hook_with(lost, false);
-        assert_eq!(hook(), Some(not_found()), "lost: {lost}");
+        assert_eq!(hook(), Some(not_found()), "lost: {lost:?}");
         assert_eq!(asked.load(SeqCst), 0);
     }
-    let (hook, _) = hook_with(true, true);
-    assert_eq!(hook(), Some(other()));
+    assert_eq!(hook_with(Some(other_kind), true).0(), Some(other()));
+    assert_eq!(hook_with(Some(busy_kind), true).0(), Some(busy()));
 }
 
 #[test]
 fn the_timeout_hook_asks_at_most_once_a_second() {
-    let (hook, asked) = hook_with(false, true);
+    let (hook, asked) = hook_with(None, true);
     for _ in 0..3 {
         assert_eq!(hook(), None);
     }
@@ -1663,8 +1810,10 @@ fn an_unplugged_device_is_asked_about_and_reported_not_found() {
     let listed = Arc::new(AtomicBool::new(true));
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
+    let lost = Arc::new(Lost::default());
+    lost.set(CaptureErrorKind::Other);
     let hook = timeout_hook(
-        Arc::new(AtomicBool::new(true)),
+        lost,
         Arc::clone(&listed),
         Box::new(move || {
             count.fetch_add(1, SeqCst);

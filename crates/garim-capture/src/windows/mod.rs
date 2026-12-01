@@ -34,7 +34,7 @@ use std::time::Duration;
 use garim_core::{FrameSize, StageError};
 
 use self::available::Ready;
-use self::callback::{Shared, timeout_hook};
+use self::callback::{Lost, Shared, timeout_hook};
 pub use self::clock::capture_now;
 use self::owner::{Command, Configured, DROP_BOUND, Job, OPEN_BOUND, Owner, Trace, other};
 use self::types::{Packing, SampleLayout};
@@ -117,10 +117,7 @@ fn open_with(
     let ready = gate.ok_or(owner::NO_MEDIA_FOUNDATION)?;
     let guard = OpenGuard::acquire()?;
     let (commands, inbox) = sync_channel(1);
-    let (lost, listed) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicBool::new(true)),
-    );
+    let (lost, listed) = (Arc::new(Lost::default()), Arc::new(AtomicBool::new(true)));
     let ask = commands.clone();
     let hook = timeout_hook(
         Arc::clone(&lost),
@@ -183,6 +180,9 @@ fn open_with(
 /// is released eventually, or never (leaked, the camera light may stay
 /// on), and until the process restarts this process cannot open another
 /// camera (`Busy`).
+///
+/// Its receivers can get `Busy` from the stream when another program holds
+/// the camera: Windows reports it at the first frame, not at open.
 pub struct MediaFoundationCamera {
     owner: Owner,
     shared: Arc<Shared>,
