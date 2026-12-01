@@ -812,6 +812,9 @@ fn a_frame_sent_during_a_stuck_stop_is_still_seen() {
     // thread, held inside the detection of frame 2.
     rig.last_feed().cover.release();
     rig.last_feed().observer().wait_for(2, GUARD).unwrap();
+    // The observer counts the hand-off; the loop records what it published
+    // just after. The phase stays `Stopping` meanwhile: the detector is held.
+    rig.wait(|view| view.published == Some(PolicyOutput::Covered));
     let view = rig.answers(Keeper::view);
     assert_eq!(view.phase, Phase::Stopping);
     assert_eq!(view.published, Some(PolicyOutput::Covered));
