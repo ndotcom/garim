@@ -3,7 +3,7 @@
 //! Foundation's work-queue threads run for each sample, and the state they
 //! share with the owner thread and the timeout hook.
 //!
-//! Invariants (design B1, W1, W2, W5):
+//! Invariants:
 //! - the next sample is requested only while the reader slot's lock is
 //!   held, and close sets `closing` and takes the reader under that same
 //!   lock, so no request is made after the take;
@@ -25,12 +25,14 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use ::windows::Win32::Media::MediaFoundation::{
     IMFMediaEvent, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
-    IMFSourceReaderCallback_Impl, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FLAG,
+    IMFSourceReaderCallback_Impl, MF_SOURCE_READER_ALL_STREAMS,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_FLAG,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
     MF_SOURCE_READERF_STREAMTICK,
@@ -58,14 +60,16 @@ pub(crate) struct Reader(pub(crate) IMFSourceReader);
 // such threads: the owner thread and Media Foundation's work-queue
 // threads, which "always have multithreaded apartment (MTA) threads"; and
 // "All Media Foundation components must be thread-safe" and "cannot be STA
-// objects" (Microsoft Learn, "Media Foundation and COM"). The apartment is
-// step D's to enforce: its owner thread creates the reader only after
+// objects" (Microsoft Learn, "Media Foundation and COM"). The owner thread
+// (`owner.rs`, `start`) creates the reader only after
 // `CoInitializeEx(COINIT_MULTITHREADED)` succeeded, and fails the open
-// otherwise. Calls are serialised besides: while the reader is in
-// `Shared`'s slot every call to it is made under the slot's mutex, and
-// once taken out only the owner thread holds it. Nothing else in the
-// backend is shared this way: the activation object and the media source
-// never leave the owner thread.
+// otherwise (tested by
+// `the_owner_thread_fails_outside_the_multithreaded_apartment`). Calls are
+// serialised besides: the owner thread configures the reader before it
+// enters `Shared`'s slot; while it is there every call to it is made under
+// the slot's mutex; once taken out only the owner thread holds it.
+// Nothing else in the backend is shared this way: the activation object
+// and the media source never leave the owner thread.
 unsafe impl Send for Reader {}
 // SAFETY: as for `Send` above: Media Foundation components are
 // thread-safe, and calls through `Shared` are serialised by the slot mutex.
@@ -74,24 +78,32 @@ unsafe impl Sync for Reader {}
 /// Who the callback asks for the next sample: the reader, or in tests a
 /// script that counts, blocks or calls the callback back.
 pub(crate) enum Requester {
-    #[cfg_attr(
-        test,
-        expect(
-            dead_code,
-            reason = "the owner thread of step D of A6 task 3 builds it"
-        )
-    )]
     Reader(Reader),
     #[cfg(test)]
     Scripted(Script),
 }
 
-/// A requester for tests: `on_request` stands for `ReadSample`, `current`
-/// for the layout of the reader's current type.
+/// A requester for tests: `on_request` stands for `ReadSample`,
+/// `on_flush` for `Flush`, `current` for the layout of the reader's
+/// current type.
 #[cfg(test)]
 pub(crate) struct Script {
     pub(crate) on_request: Box<dyn Fn() -> ::windows::core::Result<()> + Send + Sync>,
+    pub(crate) on_flush: Box<dyn Fn() -> ::windows::core::Result<()> + Send + Sync>,
     pub(crate) current: Option<SampleLayout>,
+}
+
+/// Requests and flushes that succeed and do nothing else (no `OnFlush`
+/// follows the flush), and no current type.
+#[cfg(test)]
+impl Default for Script {
+    fn default() -> Script {
+        Script {
+            on_request: Box::new(|| Ok(())),
+            on_flush: Box::new(|| Ok(())),
+            current: None,
+        }
+    }
 }
 
 impl Requester {
@@ -107,6 +119,20 @@ impl Requester {
             }
             #[cfg(test)]
             Requester::Scripted(script) => (script.on_request)(),
+        }
+    }
+
+    /// Asks the reader to drop every pending request; `OnFlush` follows
+    /// on one of Media Foundation's threads when the call succeeds.
+    pub(crate) fn flush(&self) -> ::windows::core::Result<()> {
+        match self {
+            Requester::Reader(reader) => {
+                let all = MF_SOURCE_READER_ALL_STREAMS.0.cast_unsigned();
+                // SAFETY: the reader is live while the caller holds it.
+                unsafe { reader.0.Flush(all) }
+            }
+            #[cfg(test)]
+            Requester::Scripted(script) => (script.on_flush)(),
         }
     }
 
@@ -141,13 +167,20 @@ pub(crate) struct Shared {
     /// The stream ended in an error; shared with the timeout hook, which
     /// exists before the publisher does.
     lost: Arc<AtomicBool>,
-    /// Set by `OnFlush`; step D's close waits on it.
+    /// Set by `OnFlush`; close waits on it.
     flushed: Mutex<bool>,
     flush_done: Condvar,
     /// Samples the frame path could not read.
     pub(crate) skipped: AtomicU64,
     /// Callbacks entered on a thread already inside one.
     pub(crate) re_entered: AtomicU64,
+    /// A `ReadSample` was made whose `OnReadSample` has not come yet.
+    pending: AtomicBool,
+    /// `OnReadSample` calls running now, on any thread.
+    in_callback: AtomicUsize,
+    /// Run at the start of every callback's work (tests stall it there).
+    #[cfg(test)]
+    pub(crate) on_callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,7 +205,45 @@ impl Shared {
             flush_done: Condvar::new(),
             skipped: AtomicU64::new(0),
             re_entered: AtomicU64::new(0),
+            pending: AtomicBool::new(false),
+            in_callback: AtomicUsize::new(0),
+            #[cfg(test)]
+            on_callback: Mutex::new(None),
         }
+    }
+
+    /// The layout samples are read by from now on (open, after the read-back
+    /// and before the first request).
+    pub(crate) fn set_layout(&self, layout: SampleLayout) {
+        *lock(&self.layout) = layout;
+    }
+
+    /// Pictures the publisher dropped because every pool slot was held; 0
+    /// once closed.
+    pub(crate) fn pool_drops(&self) -> u64 {
+        lock(&self.publisher)
+            .as_ref()
+            .map_or(0, Publisher::dropped_frames)
+    }
+
+    /// Waits up to `bound` for `OnFlush`; whether it came.
+    pub(crate) fn wait_flushed(&self, bound: Duration) -> bool {
+        let flushed = lock(&self.flushed);
+        let (flushed, _) = self
+            .flush_done
+            .wait_timeout_while(flushed, bound, |flushed| !*flushed)
+            .unwrap_or_else(PoisonError::into_inner);
+        *flushed
+    }
+
+    /// Whether a `ReadSample` is outstanding (no `OnReadSample` for it yet).
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(Acquire)
+    }
+
+    /// How many `OnReadSample` calls are running now.
+    pub(crate) fn in_callback(&self) -> usize {
+        self.in_callback.load(Acquire)
     }
 
     /// Fills the reader slot (open, before the first request).
@@ -193,7 +264,14 @@ impl Shared {
         lock(&self.publisher).take()
     }
 
+    /// Whether the publisher is still in place (not yet closed).
+    #[cfg(test)]
+    pub(crate) fn has_publisher(&self) -> bool {
+        lock(&self.publisher).is_some()
+    }
+
     /// Whether `OnFlush` has come.
+    #[cfg(test)]
     pub(crate) fn flushed(&self) -> bool {
         *lock(&self.flushed)
     }
@@ -244,28 +322,68 @@ impl Shared {
         true
     }
 
-    /// Requests the next sample while holding the slot's lock (B1).
-    fn request_next(&self) {
+    /// Requests the next sample while holding the slot's lock, which close
+    /// takes the reader under, so no request follows the take. True
+    /// when a request was made; a failed request ends the stream.
+    pub(crate) fn request_next(&self) -> bool {
         let slot = lock(&self.reader);
         if self.closing.load(Acquire) {
-            return;
+            return false;
         }
         let Some(requester) = slot.as_ref() else {
-            return;
+            return false;
         };
+        // Set before the call: the callback may come on another thread
+        // before `ReadSample` returns, and it clears the flag.
+        self.pending.store(true, Release);
         let requested = requester.request();
+        if requested.is_err() {
+            self.pending.store(false, Release);
+        }
         drop(slot);
         if requested.is_err() {
             self.lose();
         }
+        requested.is_ok()
     }
 }
 
-/// The timeout hook's answer for a silent receiver: `Other` once the
-/// stream is lost, else a plain timeout. Never blocks, never calls Media
-/// Foundation. Step D adds whether the device is still listed.
-pub(crate) fn timeout_hook(lost: Arc<AtomicBool>) -> TimeoutHook {
-    Arc::new(move || lost.load(Acquire).then(other))
+/// How often the timeout hook may ask whether the device is still listed,
+/// across all receivers (as the macOS backend's hook limits its query).
+const ASK_INTERVAL_MS: u64 = 1000;
+
+/// The timeout hook's answer for a silent receiver: `NotFound` once the
+/// owner thread found the device no longer listed, `Other` once the stream
+/// is lost, else a plain timeout. Until the device is found missing it
+/// calls `ask` at most once a second, a lost stream included (an unplug
+/// ends the stream before it is found missing), and `ask` must only post a
+/// request to the owner thread, since it runs on a consumer thread. Never
+/// blocks, never
+/// calls Media Foundation.
+pub(crate) fn timeout_hook(
+    lost: Arc<AtomicBool>,
+    listed: Arc<AtomicBool>,
+    ask: Box<dyn Fn() + Send + Sync>,
+) -> TimeoutHook {
+    let last_ask = AtomicU64::new(0);
+    Arc::new(move || {
+        if !listed.load(Acquire) {
+            return Some(StageError::capture(CaptureErrorKind::NotFound));
+        }
+        let now = u64::try_from(capture_now().as_duration().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let last = last_ask.load(Relaxed);
+        let due = last == 0 || now.saturating_sub(last) >= ASK_INTERVAL_MS;
+        if due
+            && last_ask
+                .compare_exchange(last, now, Relaxed, Relaxed)
+                .is_ok()
+        {
+            ask();
+        }
+        lost.load(Acquire).then(other)
+    })
 }
 
 thread_local! {
@@ -275,10 +393,12 @@ thread_local! {
 }
 
 /// Clears `INSIDE` when dropped, on return and on unwind alike.
-struct Leave;
+/// Also counts the call out of `in_callback`.
+struct Leave<'a>(&'a Shared);
 
-impl Drop for Leave {
+impl Drop for Leave<'_> {
     fn drop(&mut self) {
+        self.0.in_callback.fetch_sub(1, Release);
         INSIDE.with(|inside| inside.set(false));
     }
 }
@@ -296,7 +416,8 @@ fn has(flags: u32, flag: MF_SOURCE_READER_FLAG) -> bool {
     flags & flag.0.cast_unsigned() != 0
 }
 
-/// `OnReadSample`'s body (design section 6 and its later changes).
+/// `OnReadSample`'s body: errors end the stream, a type change is
+/// followed, a sample is published, and the next one requested.
 fn on_read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&IMFSample>) {
     guarded(shared, || {
         if INSIDE.with(|inside| inside.replace(true)) {
@@ -304,14 +425,23 @@ fn on_read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&
             shared.re_entered.fetch_add(1, Relaxed);
             shared.closing.store(true, Release);
             shared.lost.store(true, Release);
+            // It answers the request just made, which is then not pending.
+            shared.pending.store(false, Release);
             return;
         }
-        let _leave = Leave;
+        shared.in_callback.fetch_add(1, Release);
+        let _leave = Leave(shared);
+        // This call answers the one outstanding request.
+        shared.pending.store(false, Release);
         read_sample(shared, status, flags, sample);
     });
 }
 
 fn read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&IMFSample>) {
+    #[cfg(test)]
+    if let Some(on_callback) = lock(&shared.on_callback).as_ref() {
+        on_callback();
+    }
     if shared.closing.load(Acquire) {
         return;
     }
@@ -343,7 +473,7 @@ fn on_flush(shared: &Shared) {
 }
 
 /// The callback object the Source Reader is given
-/// (`MF_SOURCE_READER_ASYNC_CALLBACK`, step D): a thin forwarder to the
+/// (`MF_SOURCE_READER_ASYNC_CALLBACK`): a thin forwarder to the
 /// functions above, each of which runs inside `catch_unwind`, so no unwind
 /// crosses Media Foundation's frames. Every method returns `S_OK`, as
 /// Microsoft's and Qt's callbacks do.
@@ -368,7 +498,7 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         Ok(())
     }
 
-    /// Section 6 of the design: nothing to do; an event carries no frame.
+    /// Nothing to do: an event carries no frame.
     /// Guarded all the same, so every method keeps the same boundary.
     fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> ::windows::core::Result<()> {
         guarded(&self.0, || {});
