@@ -277,21 +277,22 @@ would need the user to choose devices by hand).
 
 **Minimum module version: 0.15.0.** Below 0.13 there is no usage event,
 and 0.13 differs in stream handling (OBS's workaround) and was not
-measured. 0.15.0 to 0.15.2 stay admitted but are not tested with the writer that
-queues mapped buffers: on the test kernel (7.0) 0.15.0 and 0.15.1 do not
-build (`v4l2_fh_add` takes two arguments from kernel 6.18) and 0.15.2
-builds but faults in its own `vidioc_querycap` on every call. What is
-known of them is by source: `vidioc_reqbufs`, `vidioc_qbuf`,
-`vidioc_streamon`, `buffer_written` and `check_timers` are textually
-identical in the three; against v0.15.3 the three ioctl
+measured. The writer that queues mapped buffers is tested on 0.15.0
+(Debian 13's package, on Debian's kernel 6.12), 0.15.3 (Ubuntu 26.04's
+package), v0.15.4 and the module's main. 0.15.1 and 0.15.2 stay admitted
+and are not measured: there is no system here to run them (on the Ubuntu
+guest's kernel 7.0, 0.15.0 and 0.15.1 do not build, `v4l2_fh_add` taking
+two arguments from kernel 6.18, and 0.15.2 builds but faults in its own
+`vidioc_querycap` on every call). What is known of them is by source:
+`vidioc_reqbufs`, `vidioc_qbuf`, `vidioc_streamon`, `buffer_written` and
+`check_timers` are textually identical in 0.15.0, 0.15.1 and 0.15.2, so
+0.15.0's result speaks for that code; against v0.15.3 the three ioctl
 handlers differ in one line each, the opener's lookup (`fh_to_opener(fh)`
 became `v4l2l_f_to_opener(file, fh)`), and `buffer_written` and
 `check_timers` not at all; the reader gate is the same line in
 `vidioc_streamon` (L2039 at v0.15.0, L2045 at v0.15.2). Compared from
-the module's tags on 2026-12-02. They matter: Debian 13
-packages 0.15.0-2 with kernel 6.12; RPM
-Fusion for EL 8 and 9 packages 0.15.1. A measurement on such a system
-is owed. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
+the module's tags on 2026-12-02. RPM Fusion for EL 8 and 9 packages
+0.15.1. Debian 13, Ubuntu 26.04, Arch and Fedora's RPM Fusion package
 0.15; Ubuntu 24.04 and Debian 12 package 0.12.7 (the user needs a newer
 module there, from backports or the module's own DKMS package: said in
 the documentation). The helper reads the version
@@ -439,17 +440,21 @@ accepted all as recommended.
 Decided later the same day, on the added measurement of the uncleared
 frame buffers:
 
-7. **The residue is accepted for now.** Until the module clears its
-   frame buffers at allocation or Garim writes through mapped buffers,
-   a reader that starts streaming inside the window described under
-   Consequences can be handed memory Garim did not write, a raw camera
-   frame included; the writer primes every buffer at each take, the
-   helper keeps the device open so that the window comes once per life
-   of the helper, the fault is reported to the module's project, and
-   writing through mapped buffers is the lane's next step. This is a
-   stated weakening of the cover invariant (`privacy-invariants.md`
-   names it). Not taken: no Linux virtual camera until the window is
-   closed.
+7. **The residue is accepted, narrowed** (reworded on 2026-12-02, when
+   the writer that queues mapped buffers had merged and its device
+   tests had passed, as the amendment of that day set). The module
+   allocates its frame buffers uncleared (reported to its project).
+   Garim's writer fills every buffer before it starts its stream, so
+   once its take has cleared `keep_format` a reader that streams is not
+   handed memory Garim did not write: in the device tests on 0.15.0
+   (Debian 13's package), 0.15.3 (Ubuntu's), v0.15.4 and the module's
+   main; 0.15.1 and 0.15.2 are admitted and not measured. What remains
+   is named under Consequences and in `privacy-invariants.md`: another
+   program's `keep_format`; a program that requests, maps or dequeues
+   the buffers itself during a take; the buffers beyond a reduced
+   grant. This is a stated weakening of the cover invariant; its part
+   about uncleared memory lasts until the module clears its buffers at
+   allocation. Not taken: no Linux virtual camera until then.
 
 ## Added measurement (2026-12-02): loading the timeout image with own calls
 
@@ -586,7 +591,19 @@ writer stops 331 to 345 ms across the three builds). The row with a
 reader streaming across a hand-over, which checks every byte the reader
 got, passed 100 times of 100 on 0.15.3 (largest gap 336 to 345 ms): no
 byte that was not one of the two writers' or the placeholder's. v0.15.2
-could not be run (above).
+could not be run (above), nor v0.15.1.
+
+On Debian 13 (13.8, kernel 6.12.118+deb13-arm64, `v4l2loopback-dkms`
+0.15.0-2, a second guest with 2 processors), the same device tests: all
+16 rows pass (2 raw-call rows: a reader's `STREAMON` refused with `EIO`
+before the writer's stream starts, with and without exclusive caps, and
+accepted after; a reader blocked in `DQBUF` across a take gets the
+placeholder; 14 camera rows, among them no unwritten frame after a
+hand-over at 8 buffers, at the module's default and at 1, and
+`keep_format` left set not stopping the take); the placeholder's gap
+after a writer stops 342 to 369 ms. The row with a reader streaming
+across a hand-over, which checks every byte the reader got, passed 100
+times of 100 (largest gap 352 to 465 ms). No kernel fault.
 
 Queueing the last buffer after `STREAMON` instead of before it made no
 measured difference: a reader blocked in `DQBUF` across a take got the
@@ -596,6 +613,8 @@ order is kept because it costs nothing and does not rely on the reader.
 
 One take (`start` on a free device), 0.15.3, five takes each: 1.8 to 7.0
 ms at the module's default of 2 buffers; 5.2 to 58 ms at 8 buffers.
+On Debian 13 with 0.15.0, five takes: 1.5 to 4.1 ms at the default of
+2 buffers.
 
 Read in the source and not measured: `QUERYBUF` gives the page-rounded
 length (`PAGE_ALIGN(sizeimage)`, L2585, L2661), so a mapped writer can
