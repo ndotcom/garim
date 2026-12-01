@@ -1688,3 +1688,153 @@ fn a_cover_that_panics_on_every_frame_is_stopped() {
     assert!(status.running);
     assert_eq!(liveness_after_standing_still(&status), Liveness::Stopped);
 }
+
+const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+
+/// Capture timeouts every 50 ms; no watchdog frame within the guard.
+const TIMING_OUT: Limits = Limits {
+    capture_timeout: Duration::from_millis(50),
+    output_limit: Duration::from_secs(60),
+};
+
+/// A harness on `TIMING_OUT` whose camera reported `NotFound`, once the
+/// status shows it. The short timeout is what the error's pause lasts, so
+/// the loop takes frames again soon after.
+fn standing_not_found(setup: Setup) -> Harness {
+    let mut harness = Setup {
+        limits: TIMING_OUT,
+        ..setup
+    }
+    .start();
+    harness.next();
+    harness.fail(NOT_FOUND);
+    harness.wait_status(|status| status.capture_standing == Some(CaptureErrorKind::NotFound));
+    harness
+}
+
+#[test]
+fn a_capture_error_stands_across_the_timeouts_that_follow() {
+    let harness = standing_not_found(Setup::default());
+    // The hand-off reports the error once; the calls after it time out.
+    let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
+    assert_eq!(status.capture_standing, Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn a_camera_frame_clears_the_standing_capture_error() {
+    let mut harness = standing_not_found(Setup::default());
+    harness.deliver(1, 0);
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    assert!(covered(&sent, 1, face_a()));
+    // Timeouts follow the frame and must not bring the error back.
+    harness.wait_status(|status| status.capture_standing.is_none());
+    let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
+    assert_eq!(status.capture_standing, None);
+}
+
+#[test]
+fn a_timeout_alone_sets_no_standing_error() {
+    let mut harness = Setup {
+        limits: TIMING_OUT,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    let status = harness.wait_status(|status| status.capture == Some(TIMEOUT));
+    assert_eq!(status.capture_standing, None);
+    // A timeout is a timeout whatever recovery it carries.
+    let escalated = StageError {
+        stage: Stage::Capture(CaptureErrorKind::Timeout),
+        recovery: Recovery::Restart,
+    };
+    harness.fail(escalated);
+    let status = harness.wait_status(|status| status.capture == Some(escalated));
+    assert_eq!(status.capture_standing, None);
+}
+
+#[test]
+fn a_frame_of_another_size_keeps_the_capture_error_standing() {
+    let small = FrameSize::new(64, 36).unwrap();
+    let mut harness = standing_not_found(Setup {
+        capture_size: small,
+        ..Setup::default()
+    });
+    harness.deliver_from(1, 0, small);
+    let other_size = StageError::capture(CaptureErrorKind::FormatNotOffered);
+    let status =
+        harness.wait_status(|status| status.inference == InferenceState::Failed(other_size));
+    assert_eq!(status.capture_standing, Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn a_frame_with_a_failed_detector_clears_the_capture_error() {
+    let fatal = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Fatal,
+    };
+    let mut harness = standing_not_found(Setup {
+        detect: script(move |_| Step::Fail(fatal)),
+        ..Setup::default()
+    });
+    harness.deliver(1, 0);
+    let status = harness.wait_status(|status| status.inference == InferenceState::Failed(fatal));
+    assert_eq!(status.capture_standing, None);
+}
+
+#[test]
+fn a_closed_camera_keeps_the_capture_error_standing() {
+    let mut harness = Setup {
+        limits: TIMING_OUT,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    // A closed camera answers `Other` on every call, never a timeout.
+    drop(harness.capture.take());
+    let status = harness.wait_status(|status| {
+        status.capture_standing == Some(CaptureErrorKind::Other) && status.sent >= 3
+    });
+    assert_eq!(
+        status.capture,
+        Some(StageError::capture(CaptureErrorKind::Other))
+    );
+}
+
+#[test]
+fn a_panic_in_planning_leaves_the_standing_capture_error() {
+    let mut harness = Setup {
+        detect: script(|n| if n == 1 { one(face_a()) } else { Step::Panic }),
+        limits: TIMING_OUT,
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    harness.send(1, 0);
+    harness.wait_status(|status| status.inference == InferenceState::Running);
+    harness.fail(NOT_FOUND);
+    harness.wait_status(|status| status.capture_standing == Some(CaptureErrorKind::NotFound));
+    harness.deliver(2, 100);
+    let status = harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    // Nothing is handed over for that frame, so the error still stands.
+    assert_eq!(status.capture_standing, Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn an_error_of_another_stage_leaves_the_standing_capture_error() {
+    let mut harness = standing_not_found(Setup::default());
+    let detect = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    harness.fail(detect);
+    let status = harness.wait_status(|status| status.capture == Some(detect));
+    assert_eq!(status.capture_standing, Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn a_new_loop_starts_with_no_standing_capture_error() {
+    let mut first = standing_not_found(Setup::default());
+    first.finish();
+    let second = Setup::default().start();
+    assert_eq!(second.status_now().capture_standing, None);
+}
