@@ -1630,6 +1630,7 @@ dependencies = [
  "dispatch2",
  "garim-core",
  "garim-vcam",
+ "libc",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-media-io",
@@ -1637,6 +1638,7 @@ dependencies = [
  "proptest",
  "thiserror 2.0.21",
  "tracing",
+ "uoctl",
 ]
 
 [[package]]
