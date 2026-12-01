@@ -7,7 +7,8 @@
 //! time), not derived from the policy's code, and nothing here calls the
 //! policy. Per identity the ledger keeps when and where the face was last
 //! detected in the current run; per run, its first and latest accepted
-//! capture times and the end of the neutral window after a crowd.
+//! capture times and the end of the neutral window after a crowd or a
+//! tracker error.
 //!
 //! A face is, on each frame: detected (reported `Detected` now), held (lost
 //! for at most the grace period), remembered (lost for longer; this ends only
@@ -16,9 +17,12 @@
 //!
 //! The frame must be neutral, every pixel the neutral fill, on an inference
 //! error; when capture time is earlier than the latest accepted; on a frame
-//! with more than [`MAX_FACES`] tracks and for one grace period after the
-//! last such frame; and in the start-up window (one grace period from the
-//! run's first accepted frame) while no face is detected or held.
+//! with more than [`MAX_FACES`] tracks, or with a tracker error not earlier
+//! than the latest accepted, and for one grace period after the last such
+//! frame (the tracker has dropped every track; ADR-0004); and in the
+//! start-up window (one grace period from the run's first accepted frame
+//! with tracks: a frame whose inference failed is no processed frame) while
+//! no face is detected or held.
 //!
 //! On every other frame the state must be exactly `Holding` when a face is
 //! held, `Covered` or `Holding` when one is detected, and otherwise
@@ -51,7 +55,9 @@
 
 use std::collections::BTreeMap;
 
-use garim_core::{FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput};
+use garim_core::{
+    FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
+};
 
 use super::{CAMERA, FrameStep, GRACE_MS, MAX_FACES, NEUTRAL};
 
@@ -120,7 +126,8 @@ impl<'a> Observed<'a> {
 
 #[derive(Clone, Copy)]
 struct Run {
-    started: u64,
+    /// The run's first frame with tracks, which opens the start-up window.
+    started: Option<u64>,
     last: u64,
     neutral_until: Option<u64>,
 }
@@ -233,7 +240,7 @@ impl Ledger {
         let faces = self.classes(step);
         let detected = faces.iter().any(|(_, class, _)| *class == Class::Detected);
         let held = faces.iter().any(|(_, class, _)| *class == Class::Held);
-        let started = self.run.map_or(step.at_ms, |run| run.started);
+        let started = self.run.and_then(|run| run.started).unwrap_or(step.at_ms);
         if !detected && !held && step.at_ms - started <= GRACE_MS {
             return must_be_neutral(observed, "start-up with no face detected or held");
         }
@@ -246,12 +253,13 @@ impl Ledger {
     /// the run's bookkeeping. A crowd frame records nothing; a frame inside
     /// the neutral window records its detections.
     fn admit(&mut self, step: &FrameStep) -> Option<&'static str> {
-        if step.error.is_some() {
+        let tracker_error = step.error.is_some_and(|e| e.stage == Stage::Track);
+        if step.error.is_some() && !tracker_error {
             return Some("an inference error");
         }
         let now = step.at_ms;
         let run = self.run.get_or_insert(Run {
-            started: now,
+            started: None,
             last: now,
             neutral_until: None,
         });
@@ -259,6 +267,13 @@ impl Ledger {
             return Some("a capture time earlier than the latest accepted");
         }
         run.last = now;
+        if tracker_error {
+            run.neutral_until = Some(now + GRACE_MS);
+            return Some("a tracker error");
+        }
+        // A frame whose inference failed is no processed frame, so the
+        // start-up window opens at the first one with tracks.
+        run.started.get_or_insert(now);
         if step.tracks.len() > MAX_FACES {
             run.neutral_until = Some(now + GRACE_MS);
             return Some("a frame with more tracks than MAX_FACES");
@@ -275,7 +290,8 @@ impl Ledger {
                 self.seen.insert(face.who, seen);
             }
         }
-        in_window.then_some("one grace period after a frame with too many tracks")
+        in_window
+            .then_some("one grace period after a frame with too many tracks or a tracker error")
     }
 
     /// A declared face is excused once a neighbour's detection meets its
