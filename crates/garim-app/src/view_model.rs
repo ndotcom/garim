@@ -1909,6 +1909,25 @@ mod tests {
         assert_eq!(view(&input).picture, preview(None));
     }
 
+    /// A resting transport (session `Owner`, no reader, nothing published)
+    /// reads as the resting row, and a bare face in the preview still
+    /// outranks it.
+    #[test]
+    fn a_resting_transport_reads_as_the_resting_row() {
+        let resting = Facts {
+            readers: Readers::NoReader,
+            published: None,
+            picture: None,
+            ..facts()
+        };
+        assert_eq!(window_row(&resting), Row::Resting);
+        let shown_here = Facts {
+            picture: Some(AS_IS),
+            ..resting
+        };
+        assert_eq!(window_row(&shown_here), Row::BareFaceShownHere);
+    }
+
     #[test]
     fn holding_without_reader_is_resting() {
         let input = Facts {

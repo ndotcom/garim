@@ -2621,11 +2621,15 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
-    for id in ["settings-margin-snug", AS_IS_ID, "settings-about"] {
+    for (id, role) in [
+        ("settings-margin-snug", Role::RadioButton),
+        (AS_IS_ID, Role::RadioButton),
+        ("settings-about", Role::Link),
+    ] {
         run.app.refusal = None;
         // The list is longer than the window: the click must land on the row.
         let name = run.app.strings.label(id);
-        reveal(&run.ctx, &mut run.app, &name);
+        wheel_until_node_inside(&run.ctx, &mut run.app, role, &name);
         click_as_quit_is_refused(&mut run, id);
         assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
         assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
@@ -2851,25 +2855,10 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 
 // 언어.
 
-/// Wheels the list down until the node named `name` is wholly inside the
-/// window; panics after twenty turns.
-fn reveal(ctx: &egui::Context, app: &mut App, name: &str) {
-    for _ in 0..20 {
-        let tree = pass_of(ctx, app);
-        let node = tree.named(name).unwrap_or_else(|| panic!("no {name}"));
-        let rect = bounds(node);
-        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
-            return;
-        }
-        frame(ctx, wheel(-120.0), |ui| app.both(ui));
-    }
-    panic!("{name} cannot be scrolled into view");
-}
-
 /// Scrolls the radio item named by the message `id` into view and clicks it.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
-    reveal(ctx, app, &name);
+    wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
     choose_item(ctx, app, id);
 }
 
@@ -2930,7 +2919,7 @@ fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     let name = run.app.strings.label("language-name-ko");
-    reveal(&run.ctx, &mut run.app, &name);
+    wheel_until_node_inside(&run.ctx, &mut run.app, Role::RadioButton, &name);
     click_as_quit_is_refused(&mut run, "language-name-ko");
     assert_eq!(run.app.saved.user, UserSettings::default());
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -2940,7 +2929,7 @@ fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
     // with the language row in view.
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    reveal(&ctx, &mut app, &name);
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
     app.confirm = Some(Confirm {
         focus_pending: true,
         shown_at: None,
@@ -3016,6 +3005,9 @@ fn every_tab_stop_in_the_settings_list_is_in_view() {
     let tree = pass_of(&ctx, &mut app);
     let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
     assert_eq!(face_lost.children().len(), 4, "four face-lost options");
+    // Below the window before any Tab, so the loop proves Tab scrolls it in.
+    let (_, about_row) = node_of(&tree, Role::Link, &about).expect("no about row");
+    assert!(!in_view(bounds(about_row)), "the about row starts in view");
     let mut stops = Vec::new();
     for _ in 0..15 {
         frame(&ctx, key(Key::Tab), |ui| app.both(ui));
@@ -4697,9 +4689,9 @@ fn try_again_starts_again_after_a_failed_start() {
     await_running(&run);
     assert_eq!(starts.load(Ordering::SeqCst), 2);
     // The picture comes back, and the row and its button are gone. Each
-    // step waits for its own frame to be composed: the start-up neutral
-    // is composed before any pass asks for copies, so a count above zero
-    // alone says nothing about a frame the window could take.
+    // step waits for a frame composed after its delivery was made (a late
+    // start-up neutral also satisfies that wait, so the loop re-checks the
+    // picture rather than trusting one wait).
     let mut millis = 0;
     while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
         millis += 300;
