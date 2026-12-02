@@ -925,6 +925,169 @@ fn the_answered_hook_is_called_once_per_answer_and_not_for_a_refusal() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// A source with reader demand on and a watch, whose camera system says
+/// `access`: the source, the watch's count, the access script and the
+/// record of the camera system.
+fn demanding_source(access: Access) -> (AccessSource, FakeReaders, FakeAccess, Record) {
+    let (watch, readers) = leaked_watch();
+    let (source, script, record) = source_with_access(access);
+    let source = source.with_reader_watch(watch).with_reader_demand(true);
+    (source, readers, script, record)
+}
+
+#[test]
+fn a_reader_before_access_is_granted_is_an_unknown_count_and_nothing_is_asked() {
+    let (source, readers, script, _) = demanding_source(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    for _ in 0..20 {
+        assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    }
+    assert_eq!(script.requests(), 0);
+    assert_eq!(script.status_reads(), 1, "one read per arrival, no poll");
+}
+
+#[test]
+fn a_refused_access_keeps_a_readers_count_unknown() {
+    let (source, readers, script, _) = demanding_source(Access::Refused);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    // Nothing waits on a refusal, so this answer reaches no callback.
+    script.answer(false);
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!((script.requests(), script.status_reads()), (0, 1));
+}
+
+#[test]
+fn a_zero_count_is_not_guarded_and_reads_no_status() {
+    let (source, readers, script, _) = demanding_source(Access::Pending);
+    readers.set(ReaderCount::Known(0));
+    for _ in 0..5 {
+        assert_eq!(source.readers(), Some(ReaderCount::Known(0)));
+    }
+    readers.set(ReaderCount::Unknown);
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!(script.status_reads(), 0);
+}
+
+#[test]
+fn access_granted_at_a_readers_arrival_answers_the_count() {
+    let (source, readers, script, _) = demanding_source(Access::Granted);
+    readers.set(ReaderCount::Known(2));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(2)));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(2)));
+    assert_eq!((script.requests(), script.status_reads()), (0, 1));
+}
+
+#[test]
+fn a_grant_answered_after_the_request_makes_the_count_known() {
+    let (mut source, readers, script, record) = demanding_source(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(true);
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!(script.status_reads(), 1);
+    assert_eq!((script.requests(), record.opens()), (1, 0));
+}
+
+#[test]
+fn a_grant_answered_inside_the_request_makes_the_count_known() {
+    let (mut source, readers, script, record) = demanding_source(Access::Pending);
+    script.answer_inside_the_request(true);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    // The request still returned `Pending`, so this start fails.
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!(script.status_reads(), 1);
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn each_arrival_reads_the_status_once() {
+    let (source, readers, script, _) = demanding_source(Access::Granted);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    readers.set(ReaderCount::Known(0));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(0)));
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!(script.status_reads(), 2);
+    // Refused between two arrivals: the next arrival sees it.
+    script.set(Access::Refused);
+    readers.set(ReaderCount::Known(0));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(0)));
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!((script.requests(), script.status_reads()), (0, 3));
+}
+
+#[test]
+fn a_grant_from_before_a_reset_does_not_pass_a_new_arrival() {
+    let (mut source, readers, script, _) = demanding_source(Access::Pending);
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    script.answer(true);
+    assert_eq!(source.access_state(), Some(Access::Granted));
+    // The permission is reset while Garim runs.
+    script.set(Access::Pending);
+    readers.set(ReaderCount::Known(0));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(0)));
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!(script.requests(), 1);
+}
+
+#[test]
+fn a_grant_answered_while_a_reader_stands_passes_the_count() {
+    let (mut source, readers, script, record) = demanding_source(Access::Pending);
+    // The window's request is in flight when the reader arrives.
+    assert_eq!(start(&mut source).err(), Some(PERMISSION));
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    script.answer(true);
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!(script.status_reads(), 1);
+    assert_eq!((script.requests(), record.opens()), (1, 0));
+}
+
+#[test]
+fn a_start_granted_while_a_reader_stands_passes_the_count() {
+    let (mut source, readers, script, _) = demanding_source(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    // Decided outside the source; the window's start then finds it granted.
+    script.set(Access::Granted);
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!((script.requests(), script.status_reads()), (1, 1));
+    drop(started);
+}
+
+#[test]
+fn an_unknown_count_between_two_arrivals_rereads_the_status() {
+    let (source, readers, script, _) = demanding_source(Access::Granted);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    readers.set(ReaderCount::Unknown);
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    script.set(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!((script.requests(), script.status_reads()), (0, 2));
+}
+
+#[test]
+fn reader_demand_off_reads_no_status() {
+    let (watch, readers) = leaked_watch();
+    let (source, script, _) = source_with_access(Access::Pending);
+    let source = source.with_reader_watch(watch);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), None);
+    let source = source.with_reader_demand(true).with_reader_demand(false);
+    assert_eq!(source.readers(), None);
+    assert_eq!(script.status_reads(), 0);
+}
+
 /// A keeper over `source`, under the default settings.
 fn keeper_over(source: AccessSource) -> Keeper {
     Keeper::spawn(Box::new(source), UserSettings::default().pipeline(false)).unwrap()

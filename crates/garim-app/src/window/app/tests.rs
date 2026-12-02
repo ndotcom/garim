@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::i18n::{LanguageChoice, Locale};
-use crate::keeper::{LoopSignals, Started};
+use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::view_model::tray::Glyph;
@@ -66,6 +66,24 @@ fn settings() -> pipeline::Settings {
     UserSettings::default().pipeline(false)
 }
 
+/// The pass lease of the rigs' keepers. The rigs date their passes by the
+/// real clock, and on a loaded machine two passes can come more than
+/// [`PASS_LEASE`] apart: the keeper would then end the window's demand and
+/// renew it at the next pass, which re-arms a failed start, so a test that
+/// is not about the lapse would see a start it did not ask for. The lapse
+/// itself is pinned by `a_window_whose_passes_stop_ends_its_demand_after_the_lease`,
+/// on a clock only the test moves.
+const RIG_LEASE: Duration = Duration::from_secs(3600);
+
+/// A keeper on `source` whose lease is [`RIG_LEASE`].
+fn spawn(source: Box<dyn LoopSource>, settings: pipeline::Settings) -> Keeper {
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    Keeper::spawn_with(source, settings, timing).expect("the keeper starts")
+}
+
 /// The default settings, saved nowhere.
 fn unsaved() -> Saved {
     Saved::new(UserSettings::default(), None)
@@ -95,7 +113,7 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
         starts: Arc::clone(&starts),
         kind,
     });
-    let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
+    let keeper = spawn(source, settings());
     let strings = Strings::for_system(Locale::En, system);
     (
         App::new(
@@ -301,6 +319,96 @@ impl ReadingSource {
     }
 }
 
+/// A [`ReadingSource`] whose `readers` answers its count: a source with
+/// reader demand.
+struct Demanding(ReadingSource);
+impl crate::keeper::LoopSource for Demanding {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.0.start_loop(settings, false, None)
+    }
+    fn readers(&self) -> Option<ReaderCount> {
+        Some(*self.0.count.lock().expect("the count"))
+    }
+}
+
+/// An app with no tray on a [`Demanding`] source whose count is
+/// `Known(0)`, and that count's cell.
+fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
+    let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let source = Box::new(Demanding(ReadingSource {
+        count: Arc::clone(&count),
+        camera: CameraSlot::default(),
+        driver: DriverSlot::default(),
+        clock: Arc::new(AtomicU64::new(0)),
+        keep_unknown: false,
+        reopens: None,
+    }));
+    let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
+    let app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    (app, count)
+}
+
+/// Logic-only passes of a minimised window while the count goes from
+/// `Known(0)` to `Known(1)`; whether the keeper then started any loop.
+fn a_reader_started_a_loop(ctx: &egui::Context, app: &mut App, count: &Mutex<ReaderCount>) -> bool {
+    logic(ctx, app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    for _ in 0..3 {
+        logic(ctx, app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    let view = app.keeper.view();
+    assert_eq!(
+        view.readers,
+        ReaderCount::Known(1),
+        "the count was not seen"
+    );
+    view.generation != 0 || view.phase != crate::keeper::Phase::Idle
+}
+
+/// Pins the keeper's default as seen through the app: with no tray the
+/// app never allows reader starts, so a reader starts nothing.
+#[test]
+fn a_host_with_no_tray_starts_no_loop_for_a_reader() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// Windows' tray cannot tell whether its icon is on screen: a reader
+/// starts nothing there either.
+#[test]
+fn a_tray_whose_presence_is_unknown_lets_no_reader_start_a_loop() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    tray_on(&mut app).borrow_mut().unknown = true;
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// A tray that was present and then can no longer tell whether its icon is
+/// on screen withdraws the keeper's leave from the next pass on.
+#[test]
+fn a_tray_that_turns_unknown_disallows_reader_starts() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    let record = tray_on(&mut app);
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(app.reader_starts_sent, Some(true), "the tray was present");
+    record.borrow_mut().unknown = true;
+    // The helper's first pass is the one that sees the change.
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
 fn loop_size() -> FrameSize {
     FrameSize::new(64, 36).expect("a frame size")
 }
@@ -355,7 +463,7 @@ fn reading_source(
         keep_unknown,
         reopens: None,
     });
-    let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
+    let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, System::Macos);
     let language = english_start();
     let mut app = App::new(
@@ -869,6 +977,107 @@ fn a_pass_while_hidden_does_not_renew_the_lease() {
     assert!(app.keeper.wait_for_turn(GUARD));
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert_eq!(app.keeper.view().start_error, None);
+}
+
+/// The app's own path to the lease: a drawn pass tells the keeper the
+/// window is shown with the pass's time (`on_ui`, the preview's pass,
+/// `keeper.shown`), logic-only passes do not renew it, and once the
+/// default lease has lapsed the keeper ends the window's demand, so the
+/// next drawn pass makes a new one and the failed start is tried again.
+/// The keeper's clock and every pass are dated `base + offset`, which only
+/// the test moves. A clock frozen between the test's moves is safe here
+/// because this rig has no reader: neither the reader-start spacing nor
+/// the start allowance is consulted.
+#[test]
+fn a_window_whose_passes_stop_ends_its_demand_after_the_lease() {
+    let base = Instant::now();
+    let offset = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = Arc::clone(&offset);
+    let at = move || base + *clock.lock().expect("the offset");
+    let timing = Timing {
+        now: Arc::new(at.clone()),
+        ..Timing::default()
+    };
+    let (mut app, starts) = counted_on(timing);
+    let ctx = themed();
+    drawn_at(&ctx, &mut app, at());
+    assert_eq!(settle(&app, &starts, 1), 1);
+    // Inside the lease, another drawn pass changes nothing.
+    drawn_at(&ctx, &mut app, at());
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "started inside the lease");
+    // Logic-only passes dated past the lease, made before the keeper's
+    // clock gets there so that one which renewed the lease would surely be
+    // seen before the lapse.
+    let later = base + PASS_LEASE + TICK;
+    for visible in [None, Some(true)] {
+        logic_at(&ctx, &mut app, visible, later);
+    }
+    *offset.lock().expect("the offset") = PASS_LEASE + TICK;
+    assert!(app.keeper.wait_for_turn(GUARD));
+    drawn_at(&ctx, &mut app, later);
+    assert_eq!(settle(&app, &starts, 2), 2, "the lapse ended no demand");
+}
+
+/// The keeper judges the lapse by its own lease, not by [`PASS_LEASE`]: on
+/// a lease twice the default, a pass after the default has run out still
+/// finds the window's demand standing, so the failed start is not tried
+/// again. On the same clock as
+/// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`.
+#[test]
+fn a_longer_lease_keeps_the_demand_past_the_default() {
+    let base = Instant::now();
+    let offset = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = Arc::clone(&offset);
+    let at = move || base + *clock.lock().expect("the offset");
+    let timing = Timing {
+        now: Arc::new(at.clone()),
+        pass_lease: 2 * PASS_LEASE,
+        ..Timing::default()
+    };
+    let (mut app, starts) = counted_on(timing);
+    let ctx = themed();
+    drawn_at(&ctx, &mut app, at());
+    assert_eq!(settle(&app, &starts, 1), 1);
+    *offset.lock().expect("the offset") = PASS_LEASE + TICK;
+    assert!(app.keeper.wait_for_turn(GUARD));
+    drawn_at(&ctx, &mut app, at());
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        1,
+        "lapsed at the default lease"
+    );
+}
+
+/// An app on a [`NoCamera`] source whose keeper runs with `timing`, and the
+/// source's start count.
+fn counted_on(timing: Timing) -> (App, Arc<AtomicU64>) {
+    let starts = Arc::new(AtomicU64::new(0));
+    let source = Box::new(NoCamera {
+        starts: Arc::clone(&starts),
+        kind: CaptureErrorKind::Other,
+    });
+    let keeper = Keeper::spawn_with(source, settings(), timing).expect("the keeper starts");
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let desktop = recording(System::Macos).0;
+    let app = App::new(
+        keeper,
+        strings,
+        english_start(),
+        desktop,
+        None,
+        unsaved(),
+        false,
+    );
+    (app, starts)
+}
+
+/// A drawn pass of a visible window dated `when`.
+fn drawn_at(ctx: &egui::Context, app: &mut App, when: Instant) {
+    let input = input(Some(true), false, Vec::new());
+    let mut output = ctx.run_ui(input, |ui| app.both_at(ui, when));
+    output.textures_delta.clear();
 }
 
 /// A start that failed neither shows a hidden window again nor, through
@@ -1391,9 +1600,10 @@ fn styled(style: CoverStyle) -> UserSettings {
     }
 }
 
-/// A logic pass of a shown window at `now`.
-fn logic_at(ctx: &egui::Context, app: &mut App, now: Instant) {
-    let _commands = ctx.run_logic(&input(Some(true), false, Vec::new()), |ctx| {
+/// A logic pass at `now`, with the window's visibility as the toolkit
+/// reports it (`visible`).
+fn logic_at(ctx: &egui::Context, app: &mut App, visible: Option<bool>, now: Instant) {
+    let _commands = ctx.run_logic(&input(visible, false, Vec::new()), |ctx| {
         app.on_logic(ctx, now);
     });
 }
@@ -1427,8 +1637,7 @@ impl LoopSource for Remembers {
 /// An app on a [`Remembers`] source, with a tray, and what it remembers.
 fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let keeper = Keeper::spawn(Box::new(Remembers(Arc::clone(&seen))), settings())
-        .expect("the keeper starts");
+    let keeper = spawn(Box::new(Remembers(Arc::clone(&seen))), settings());
     let strings = Strings::for_system(Locale::En, System::Macos);
     let language = english_start();
     let mut app = App::new(
@@ -1562,14 +1771,14 @@ fn the_file_is_written_once_the_choice_has_stood_for_500_ms() {
         if let Some((_, style)) = changes.iter().find(|(when, _)| *when == millis) {
             app.choose(styled(*style), at(millis));
         }
-        logic_at(&ctx, &mut app, at(millis));
+        logic_at(&ctx, &mut app, Some(true), at(millis));
         assert_eq!(written(&path), None, "written at {millis} ms");
     }
-    logic_at(&ctx, &mut app, at(1300));
+    logic_at(&ctx, &mut app, Some(true), at(1300));
     assert_eq!(written(&path), Some(styled(CoverStyle::Emoji)));
     fs::remove_file(&path).expect("the file");
     for millis in (1400..=5000).step_by(100) {
-        logic_at(&ctx, &mut app, at(millis));
+        logic_at(&ctx, &mut app, Some(true), at(millis));
     }
     assert_eq!(written(&path), None, "written twice");
 }
@@ -1605,7 +1814,7 @@ fn after_a_failed_save_ten_seconds_of_passes_make_no_attempt_and_no_log() {
     let start = Instant::now();
     let warned = warnings_during(|| {
         app.choose(styled(CoverStyle::Mosaic), start);
-        logic_at(&ctx, &mut app, start + SAVE_AFTER);
+        logic_at(&ctx, &mut app, Some(true), start + SAVE_AFTER);
     });
     assert_eq!(warned, 1);
     assert!(app.saved.unsaved);
@@ -1613,7 +1822,12 @@ fn after_a_failed_save_ten_seconds_of_passes_make_no_attempt_and_no_log() {
     unblock(&path);
     let warned = warnings_during(|| {
         for millis in (600..=10_600).step_by(100) {
-            logic_at(&ctx, &mut app, start + Duration::from_millis(millis));
+            logic_at(
+                &ctx,
+                &mut app,
+                Some(true),
+                start + Duration::from_millis(millis),
+            );
         }
     });
     assert_eq!(warned, 0);
@@ -1621,7 +1835,7 @@ fn after_a_failed_save_ten_seconds_of_passes_make_no_attempt_and_no_log() {
     // The next choice tries again.
     let then = start + Duration::from_secs(11);
     app.choose(styled(CoverStyle::Emoji), then);
-    logic_at(&ctx, &mut app, then + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), then + SAVE_AFTER);
     assert_eq!(written(&path), Some(styled(CoverStyle::Emoji)));
 }
 
@@ -1639,7 +1853,12 @@ fn while_hidden_after_a_failed_flush_ten_seconds_of_passes_make_no_attempt() {
     assert!(app.hidden);
     unblock(&path);
     for millis in (0..=10_000).step_by(100) {
-        logic_at(&ctx, &mut app, start + Duration::from_millis(millis));
+        logic_at(
+            &ctx,
+            &mut app,
+            Some(true),
+            start + Duration::from_millis(millis),
+        );
     }
     assert_eq!(written(&path), None, "tried again while hidden");
     eframe::App::on_exit(&mut app, None);
@@ -2088,17 +2307,6 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
 /// bare face goes out, from the facts the tray reads too.
 #[test]
 fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows() {
-    /// A [`ReadingSource`] whose `readers` answers its count: a source with
-    /// reader demand.
-    struct Demanding(ReadingSource);
-    impl crate::keeper::LoopSource for Demanding {
-        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
-            self.0.start_loop(settings, false, None)
-        }
-        fn readers(&self) -> Option<ReaderCount> {
-            Some(*self.0.count.lock().expect("the count"))
-        }
-    }
     let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
@@ -2114,7 +2322,7 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
         face_lost: FaceLostSetting::ShowAsIs,
         ..settings()
     };
-    let keeper = Keeper::spawn(source, as_is).expect("the keeper starts");
+    let keeper = spawn(source, as_is);
     let strings = Strings::for_system(Locale::En, System::Macos);
     let desktop = recording(System::Macos).0;
     let mut app = App::new(
@@ -2769,7 +2977,7 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
         margin(CoverMargin::Snug).pipeline(false)
     );
     assert_eq!(written(&scratch.file()), None, "written before it stood");
-    logic_at(&ctx, &mut app, Instant::now() + SAVE_AFTER);
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
     assert_eq!(written(&scratch.file()), Some(margin(CoverMargin::Snug)));
 }
 
@@ -5185,7 +5393,7 @@ fn scripted_with(
         starts: Arc::clone(&starts),
         access: None,
     });
-    let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
+    let keeper = spawn(source, settings);
     let strings = Strings::for_system(Locale::En, system);
     let language = english_start();
     let mut app = App::new(

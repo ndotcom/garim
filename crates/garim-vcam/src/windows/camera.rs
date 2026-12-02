@@ -10,7 +10,7 @@ use garim_core::{FrameSize, OutputLoan, Published, Recovery, Stage, StageError};
 use super::layout::{
     CAMERA_CLSID, HEIGHT, HOST_RUNNING, HOST_STOPPING, VIDEO_INPUT_CATEGORY, WIDTH,
 };
-use super::objects::{CreateError, Descriptors, FramesObject, Names};
+use super::objects::{CreateError, Descriptors, FramesObject, Names, TransportMark};
 use super::registered::{Registered, decide};
 use super::sys::{
     self, FramesView, Handle, MEDIUM_RID, RegistrationKeys, RegistryRoot, SysError, View,
@@ -128,12 +128,7 @@ impl SectionCamera {
     /// held by another program (ADR-0021 has it leave at start);
     /// `Restart` when the token cannot be read.
     pub fn new(size: FrameSize) -> Result<SectionCamera, StageError> {
-        let keys = RegistrationKeys::new(
-            RegistryRoot::ClassesRoot,
-            VIDEO_INPUT_CATEGORY,
-            CAMERA_CLSID,
-        );
-        SectionCamera::build(size, Names::product(), Some(keys))
+        SectionCamera::build(size, Names::product(), Some(product_registration()))
     }
 
     /// As [`SectionCamera::new`], with `.tag` appended to the three names,
@@ -285,8 +280,20 @@ impl SectionCamera {
                 return Err(CreateError::System(error));
             }
         }
-        Feeding::begin(FramesObject::create(&self.names, &self.descriptors)?)
+        let frames = FramesObject::create(&self.names, &self.descriptors)?;
+        Feeding::begin(frames, &self.names)
     }
+}
+
+/// The keys of the product's registration: Garim Camera's CLSID under the
+/// video input category, in the merged classes root. The one place they
+/// are made, for the transport's check and the reader watch's.
+pub(super) fn product_registration() -> RegistrationKeys {
+    RegistrationKeys::new(
+        RegistryRoot::ClassesRoot,
+        VIDEO_INPUT_CATEGORY,
+        CAMERA_CLSID,
+    )
 }
 
 /// This system's transport for frames of `size`: [`SectionCamera::new`],
@@ -412,11 +419,20 @@ struct Feeding {
     _frames: Handle,
     /// Whether `HOST_RUNNING` has been written.
     running: bool,
+    /// Stands while this session exists: the transport is started (holds
+    /// `Frames`), which it is only after the start's check found the filter
+    /// registered (or this transport does not check). The reader watch of
+    /// these names then leaves the registration to that check (ADR-0021: a
+    /// filter unregistered while the host feeds is noticed at its next
+    /// start), and does not look at whether the `Frames` name exists, since
+    /// that `Frames` is this session's. A transport that is not started has
+    /// no mark, and the watch asks and looks.
+    _mark: TransportMark,
 }
 
 impl Feeding {
     /// The frames header, written with the magic last.
-    fn begin(frames: FramesObject) -> Result<Feeding, CreateError> {
+    fn begin(frames: FramesObject, names: &Names) -> Result<Feeding, CreateError> {
         let FramesObject { frames, view } = frames;
         // Not reached with views of the layout's size; code 0 says "no
         // system error" in the log.
@@ -426,6 +442,7 @@ impl Feeding {
             writer,
             _frames: frames,
             running: false,
+            _mark: TransportMark::new(names),
         })
     }
 }

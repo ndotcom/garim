@@ -21,8 +21,10 @@ pub enum InferenceState {
 
 /// A copy of the loop's state, read with [`super::Pipeline::status`].
 ///
-/// The fields are written by two threads (`capture` and `inference` by the
-/// inference thread, the rest by the output thread), and a copy may be one
+/// The fields are written by two threads (`capture`, `capture_standing`,
+/// `inference` and `dropped_pairs` by the inference thread, the rest by the
+/// output thread, which also sets `inference` to `Unavailable` when it
+/// waited too long for a plan), and a copy may be one
 /// update apart between them; a reader that shows the status reads it again
 /// on every repaint tick rather than reacting to one field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,13 +116,273 @@ impl Status {
     };
 }
 
-/// One `tracing` event when what was published, its fallback or the
-/// inference state changes; state names only.
-pub(super) fn log_change(before: &Status, after: &Status) {
+/// One `tracing` event per state that changed between `before` and `after`
+/// (what was published or its fallback, the inference state, the standing
+/// capture error, the loop's end); state names and counts only. Events
+/// fire only when one of these states changes, so a state that flips on
+/// every frame logs on every frame; a count alone never logs. None of OBS,
+/// WebRTC, FFmpeg, GStreamer or Chromium writes a normal-level log line for
+/// each late or dropped frame; they keep counts. Here the counts ride on
+/// the state-change events, as GStreamer's quality-of-service messages
+/// carry running totals, and on one summary when the loop stops, as OBS
+/// prints its totals at stop.
+///
+/// Every count is cumulative since the loop started, so two lines can be
+/// subtracted. `capture_timeouts` is read under the status lock with
+/// `after`, so counts grow in the order of the writes; lines of the two
+/// threads may reach the log out of order, so compare counts by their
+/// size, not by line order.
+pub(super) fn log_change(before: &Status, after: &Status, capture_timeouts: u64) {
     if (before.published, before.fallback) != (after.published, after.fallback) {
-        tracing::info!(published = ?after.published, fallback = ?after.fallback, "output changed");
+        log_output_change(after, capture_timeouts);
     }
     if before.inference != after.inference {
-        tracing::info!(inference = ?after.inference, "inference state changed");
+        tracing::info!(
+            inference = ?after.inference,
+            late = after.late,
+            dropped_pairs = after.dropped_pairs,
+            capture_timeouts,
+            "inference state changed"
+        );
+    }
+    if before.capture_standing != after.capture_standing {
+        tracing::info!(standing = ?after.capture_standing, "capture changed");
+    }
+    if before.running && !after.running {
+        log_stop(after, capture_timeouts);
+    }
+}
+
+/// `capture` and `output` are written by other writes than `published`
+/// (`capture` by the other thread), so they may be one update apart from
+/// it; the counts are what to rely on for why a frame went neutral.
+fn log_output_change(after: &Status, capture_timeouts: u64) {
+    tracing::info!(
+        published = ?after.published,
+        fallback = ?after.fallback,
+        capture = ?after.capture,
+        output = ?after.output,
+        late = after.late,
+        dropped_pairs = after.dropped_pairs,
+        capture_timeouts,
+        "output changed"
+    );
+}
+
+/// The loop's totals, once, when the output thread ends. The inference
+/// thread's last hand-over can land after it; the later of the two lines
+/// (this one and the inference state's change to `Stopped`) carries the
+/// final counts.
+fn log_stop(after: &Status, capture_timeouts: u64) {
+    tracing::info!(
+        sent = after.sent,
+        neutral_sent = after.neutral_sent,
+        not_sent = after.not_sent,
+        late = after.late,
+        dropped_pairs = after.dropped_pairs,
+        capture_timeouts,
+        "loop stopped"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, Recovery, Stage, StageError};
+
+    use super::{InferenceState, Status, log_change};
+
+    const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
+    const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+    const SEND_FAILED: StageError = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::Retry,
+    };
+    const COVER_FAILED: StageError = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Restart,
+    };
+
+    /// A loop that runs and has counted something of everything, so that
+    /// a line printing a `before` value differs from one printing `after`.
+    fn running() -> Status {
+        Status {
+            published: Some(PolicyOutput::Covered),
+            inference: InferenceState::Running,
+            capture: Some(NOT_FOUND),
+            output: Some(COVER_FAILED),
+            sent: 10,
+            neutral_sent: 3,
+            not_sent: 4,
+            dropped_pairs: 2,
+            late: 1,
+            composed: Some(PolicyOutput::Covered),
+            composed_frames: 14,
+            ..Status::STARTING
+        }
+    }
+
+    /// The lines `log_change` writes, each from its message on (the time,
+    /// the level and the target cut off).
+    fn logged(before: &Status, after: &Status, capture_timeouts: u64) -> Vec<String> {
+        let text = crate::test_log::captured(|| log_change(before, after, capture_timeouts));
+        text.lines()
+            .map(|line| {
+                line.split_once("pipeline::status: ")
+                    .map_or(line, |(_, rest)| rest)
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_output_change_carries_the_counts_and_both_errors() {
+        let before = running();
+        let after = Status {
+            published: Some(PolicyOutput::Neutral),
+            fallback: Some(Fallback::PlanTooOld),
+            capture: Some(TIMEOUT),
+            output: Some(SEND_FAILED),
+            late: 5,
+            dropped_pairs: 6,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after, 7),
+            [
+                "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
+                 capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
+                 output=Some(StageError { stage: Output, recovery: Retry }) \
+                 late=5 dropped_pairs=6 capture_timeouts=7"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inference_change_carries_the_counts() {
+        let before = running();
+        let after = Status {
+            inference: InferenceState::Unavailable,
+            late: 5,
+            dropped_pairs: 6,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after, 7),
+            [
+                "inference state changed inference=Unavailable late=5 dropped_pairs=6 capture_timeouts=7"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_standing_capture_error_is_one_event() {
+        let before = running();
+        let after = Status {
+            capture_standing: Some(CaptureErrorKind::NotFound),
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after, 7),
+            ["capture changed standing=Some(NotFound)"]
+        );
+        let cleared = Status {
+            capture_standing: None,
+            ..after
+        };
+        assert_eq!(
+            logged(&after, &cleared, 7),
+            ["capture changed standing=None"]
+        );
+    }
+
+    #[test]
+    fn a_capture_error_that_comes_and_goes_logs_nothing() {
+        let before = running();
+        let timed_out = Status {
+            capture: Some(TIMEOUT),
+            ..before
+        };
+        let cleared = Status {
+            capture: None,
+            ..timed_out
+        };
+        assert!(logged(&before, &timed_out, 7).is_empty());
+        assert!(logged(&timed_out, &cleared, 8).is_empty());
+    }
+
+    /// `capture_timeouts` is a parameter, not a field: with equal statuses
+    /// no comparison can see it change, so it never logs alone.
+    #[test]
+    fn a_count_alone_logs_nothing() {
+        let before = running();
+        let late = Status { late: 9, ..before };
+        let dropped = Status {
+            dropped_pairs: 9,
+            ..before
+        };
+        assert!(logged(&before, &late, 7).is_empty());
+        assert!(logged(&before, &dropped, 7).is_empty());
+        assert!(logged(&before, &before, 8).is_empty());
+    }
+
+    /// What every frame changes logs nothing.
+    #[test]
+    fn frames_sent_or_not_alone_log_nothing() {
+        let before = running();
+        let after = Status {
+            sent: 11,
+            not_sent: 5,
+            composed_frames: 16,
+            ..before
+        };
+        assert!(logged(&before, &after, 7).is_empty());
+    }
+
+    #[test]
+    fn an_output_error_alone_logs_nothing() {
+        let before = running();
+        let after = Status {
+            output: Some(SEND_FAILED),
+            ..before
+        };
+        assert!(logged(&before, &after, 7).is_empty());
+    }
+
+    #[test]
+    fn the_stop_event_carries_the_totals() {
+        let before = running();
+        let after = Status {
+            running: false,
+            sent: 11,
+            neutral_sent: 5,
+            not_sent: 6,
+            late: 7,
+            dropped_pairs: 8,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after, 9),
+            [
+                "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_write_after_the_stop_logs_no_second_stop() {
+        let before = Status {
+            running: false,
+            ..running()
+        };
+        let after = Status {
+            inference: InferenceState::Stopped,
+            late: 5,
+            dropped_pairs: 6,
+            ..before
+        };
+        assert_eq!(
+            logged(&before, &after, 7),
+            ["inference state changed inference=Stopped late=5 dropped_pairs=6 capture_timeouts=7"]
+        );
     }
 }

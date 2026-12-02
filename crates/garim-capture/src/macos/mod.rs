@@ -207,6 +207,8 @@ impl Capture for AvFoundation {
 
     /// The video authorisation status: authorized is `Granted`, not
     /// determined `Pending`, anything else (or no media type) `Refused`.
+    /// Never prompts. May be called repeatedly, also from a thread that has
+    /// no autorelease pool of its own: the read drains its own.
     fn access_status(&self) -> Access {
         read_access()
     }
@@ -363,7 +365,8 @@ fn video_status() -> Option<AVAuthorizationStatus> {
 }
 
 fn read_access() -> Access {
-    video_status().map_or(Access::Refused, access_for_status)
+    // The keeper's thread has no pool of its own and may ask often.
+    autoreleasepool(|_| video_status().map_or(Access::Refused, access_for_status))
 }
 
 /// Starts the system's request; its handler answers every waiter.
@@ -371,20 +374,22 @@ fn read_access() -> Access {
 /// (a flag, a lock that recovers from poison, `mem::take`) does not panic,
 /// so nothing unwinds into the system's queue.
 fn start_request() {
-    // SAFETY: AVFoundation's constant string.
-    let Some(video) = (unsafe { AVMediaTypeVideo }) else {
-        // Not reached: a request is started only after a `Pending` read,
-        // which needed this constant, and the constant is fixed when
-        // AVFoundation loads.
-        return;
-    };
-    let handler = RcBlock::new(|granted: Bool| WAITERS.answer(granted.as_bool()));
-    // SAFETY: a class method with a live media type. The block captures
-    // nothing and reaches only the process-wide `WAITERS`, which is
-    // `Sync`: the handler "is called on an arbitrary dispatch queue"
-    // (`AVCaptureDevice.h`), at most at the same time as a `join` on the
-    // keeper's thread, and the lock orders the two.
-    unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &handler) };
+    autoreleasepool(|_| {
+        // SAFETY: AVFoundation's constant string.
+        let Some(video) = (unsafe { AVMediaTypeVideo }) else {
+            // Not reached: a request is started only after a `Pending` read,
+            // which needed this constant, and the constant is fixed when
+            // AVFoundation loads.
+            return;
+        };
+        let handler = RcBlock::new(|granted: Bool| WAITERS.answer(granted.as_bool()));
+        // SAFETY: a class method with a live media type. The block captures
+        // nothing and reaches only the process-wide `WAITERS`, which is
+        // `Sync`: the handler "is called on an arbitrary dispatch queue"
+        // (`AVCaptureDevice.h`), at most at the same time as a `join` on the
+        // keeper's thread, and the lock orders the two.
+        unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &handler) };
+    });
 }
 
 /// The product's lookup ([`reopen::Find`]): the device with `id`; when it
@@ -468,6 +473,8 @@ fn start_device(
         chosen_code = ?chosen.code,
         active_size = ?active.map(|active| active.size),
         active_code = ?active.map(|active| active.code),
+        active_min_fps = ?active.map(|active| active.min_fps),
+        active_max_fps = ?active.map(|active| active.max_fps),
         "camera started"
     );
     choose::check_active(active.map(|active| active.size), request.output_size)?;

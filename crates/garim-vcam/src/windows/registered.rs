@@ -25,7 +25,8 @@ pub(crate) enum ViewAnswer {
     Failed(u32),
 }
 
-/// What the transport makes of the two views.
+/// What the two views say together: the transport's check at a start and
+/// the reader watch's on a scan that found a record both decide by it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Registered {
     /// At least one view has the registration.

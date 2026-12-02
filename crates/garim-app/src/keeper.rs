@@ -18,6 +18,14 @@
 //! Camera nothing is released after [`START_ALLOWANCE`]. Starting the host
 //! process itself is not this module's.
 //!
+//! The keeper starts no loop for a reader while the app has not allowed it
+//! ([`Keeper::allow_reader_starts`]), which the app does only while its
+//! tray is present, so a reader never starts a loop with no surface on
+//! screen to say what it sends; that a tray was built does not mean the
+//! user can see it. Whether a Garim with no tray may start a loop for a
+//! reader is left open by ADR-0012's amendment on a reader's demand;
+//! removing this guard needs that decision.
+//!
 //! Why a lease: the toolkit cannot always say that the window was
 //! minimised. egui-winit 0.37 refreshes its `minimized` field on every
 //! system but macOS (`src/lib.rs`, the `viewport_info.minimized` refresh
@@ -85,7 +93,8 @@
 //!
 //! Invariants:
 //! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
-//!   [`Keeper::set_settings`], [`Keeper::retry`], [`Keeper::view`],
+//!   [`Keeper::set_settings`], [`Keeper::retry`],
+//!   [`Keeper::allow_reader_starts`], [`Keeper::view`],
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
 //!   move small values, never across [`LoopSource::start`],
@@ -171,6 +180,11 @@ pub struct Timing {
     pub start_allowance: Duration,
     /// [`READER_START_SPACING`] by default.
     pub reader_start_spacing: Duration,
+    /// How long after a pass the window counts as shown; [`PASS_LEASE`] by
+    /// default. A test whose passes may come more than that apart in wall
+    /// time (a loaded machine) gives a long one; a test of the lapse itself
+    /// keeps the default and dates its passes.
+    pub pass_lease: Duration,
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
@@ -180,8 +194,9 @@ pub struct Timing {
     /// found a loop not feeding) without sleeping. A test that moves this
     /// clock forward must not also rely on the real pass lease: a pass's
     /// time comes from the window ([`Keeper::shown`]), not from here, so an
-    /// offset larger than [`PASS_LEASE`] makes a pass dated by the real
-    /// clock lapse at once.
+    /// offset larger than the keeper's lease ([`Timing::pass_lease`],
+    /// [`PASS_LEASE`] by default) makes a pass dated by the real clock lapse
+    /// at once.
     pub now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -190,6 +205,7 @@ impl Default for Timing {
         Timing {
             start_allowance: START_ALLOWANCE,
             reader_start_spacing: READER_START_SPACING,
+            pass_lease: PASS_LEASE,
             now: Arc::new(Instant::now),
         }
     }
@@ -200,6 +216,7 @@ impl std::fmt::Debug for Timing {
         f.debug_struct("Timing")
             .field("start_allowance", &self.start_allowance)
             .field("reader_start_spacing", &self.reader_start_spacing)
+            .field("pass_lease", &self.pass_lease)
             .finish_non_exhaustive()
     }
 }
@@ -485,6 +502,9 @@ pub struct Keeper {
 
 struct Shared {
     state: Mutex<State>,
+    /// How long after a pass the window counts as shown ([`Timing::pass_lease`]);
+    /// fixed for the keeper's life.
+    pass_lease: Duration,
     /// Wakes the keeper thread, and whoever waits for its turns.
     changed: Condvar,
     /// Whether a panic of the current loop's signals was logged, so a
@@ -527,6 +547,8 @@ struct State {
     /// reset: a source that answered once is a source with reader demand
     /// for the life of the process (`Keeper::not_shown`).
     source_answers: bool,
+    /// [`Keeper::allow_reader_starts`]; false until the app allows it.
+    reader_starts_allowed: bool,
     failed: Option<Failed>,
     retries: Retries,
     settings: pipeline::Settings,
@@ -553,9 +575,11 @@ struct State {
 }
 
 /// Whether the window counts as shown at `now`: a pass happened at most
-/// [`PASS_LEASE`] before. A `now` earlier than the pass counts as shown.
-pub fn window_shown(last_pass: Option<Instant>, now: Instant) -> bool {
-    last_pass.is_some_and(|pass| now.saturating_duration_since(pass) <= PASS_LEASE)
+/// `lease` before, the keeper's lease ([`PASS_LEASE`] unless
+/// [`Timing::pass_lease`] says otherwise). A `now` earlier than the pass
+/// counts as shown.
+pub fn window_shown(last_pass: Option<Instant>, now: Instant, lease: Duration) -> bool {
+    last_pass.is_some_and(|pass| now.saturating_duration_since(pass) <= lease)
 }
 
 /// Whether a loop should run: the window is shown, or a reader keeps it.
@@ -833,7 +857,10 @@ impl Keeper {
         settings: pipeline::Settings,
         timing: Timing,
     ) -> Result<Keeper, StageError> {
-        let shared = Arc::new(Shared::new(settings));
+        let shared = Arc::new(Shared {
+            pass_lease: timing.pass_lease,
+            ..Shared::new(settings)
+        });
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("garim-keeper".to_owned())
@@ -843,10 +870,11 @@ impl Keeper {
     }
 
     /// A full pass of the window's user interface happened at `now`: the
-    /// window is being painted, and counts as shown for [`PASS_LEASE`].
+    /// window is being painted, and counts as shown for the keeper's lease
+    /// ([`PASS_LEASE`] unless [`Timing::pass_lease`] says otherwise).
     pub fn shown(&self, now: Instant) {
         let mut state = self.shared.lock();
-        let was_shown = window_shown(state.last_pass, now);
+        let was_shown = window_shown(state.last_pass, now, self.shared.pass_lease);
         state.last_pass = Some(now);
         if !was_shown {
             self.shared.poke(state);
@@ -884,6 +912,24 @@ impl Keeper {
     /// it, the module doc's.
     pub fn retry(&self, cause: RetryCause) {
         self.shared.retry(cause);
+    }
+
+    /// Whether a loop may be *started* for a reader while the window is not
+    /// shown; off until the app calls this. The app turns it on only while
+    /// its tray is present, since the tray is then the surface that says
+    /// what the loop sends. Off: a known reader count starts nothing, the
+    /// restart of a loop that died or was released included; a loop that
+    /// runs is kept or stopped by the count exactly as with the switch on.
+    /// Never waits behind a start, a stop or a join (a short lock, as
+    /// [`Keeper::not_shown`]); wakes the keeper only when the value
+    /// changes, so a switch turned on with a reader already counted starts
+    /// the loop on the next turn.
+    pub fn allow_reader_starts(&self, allowed: bool) {
+        let mut state = self.shared.lock();
+        if state.reader_starts_allowed != allowed {
+            state.reader_starts_allowed = allowed;
+            self.shared.poke(state);
+        }
     }
 
     /// New settings for the running loop and for loops started later.
@@ -1023,6 +1069,7 @@ impl State {
             last_pass: None,
             demand_epoch: 0,
             source_answers: false,
+            reader_starts_allowed: false,
             failed: None,
             retries: Retries::default(),
             settings,
@@ -1043,6 +1090,7 @@ impl Shared {
     fn new(settings: pipeline::Settings) -> Shared {
         Shared {
             state: Mutex::new(State::new(settings)),
+            pass_lease: PASS_LEASE,
             changed: Condvar::new(),
             signals_panic_logged: AtomicBool::new(false),
             reopen_panic_logged: AtomicBool::new(false),
@@ -1146,6 +1194,7 @@ struct Look {
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
+    reader_starts_allowed: bool,
     quit: bool,
 }
 
@@ -1204,7 +1253,7 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
 fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
     let mut state = shared.lock();
     state.poked = false;
-    let shown = window_shown(state.last_pass, now);
+    let shown = window_shown(state.last_pass, now, shared.pass_lease);
     if *was_shown && !shown {
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
     }
@@ -1217,6 +1266,7 @@ fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
         demand_epoch: state.demand_epoch,
         failed: state.failed,
         retries: state.retries,
+        reader_starts_allowed: state.reader_starts_allowed,
         quit: state.quit,
     }
 }
@@ -1253,8 +1303,12 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         }
         StartLeave::Demand => true,
     };
-    // With no loop a reader keeps nothing: a known count asks for one.
-    let by_a_reader = kept || (turn.current.is_none() && count.is_some_and(reader_wants));
+    // With no loop a reader keeps nothing: a known count asks for one, if
+    // the app allows reader starts (`Keeper::allow_reader_starts`).
+    let by_a_reader = kept
+        || (turn.current.is_none()
+            && look.reader_starts_allowed
+            && count.is_some_and(reader_wants));
     let wanted = loop_wanted(look.shown, by_a_reader);
     match step(wanted, look.shown, turn.current.is_some(), allowed) {
         Step::Start => {
@@ -1707,15 +1761,19 @@ mod tests {
     #[test]
     fn the_window_counts_as_shown_only_within_the_lease() {
         let pass = base();
-        assert!(window_shown(Some(pass), pass));
-        assert!(window_shown(Some(pass), pass + PASS_LEASE));
+        assert!(window_shown(Some(pass), pass, PASS_LEASE));
+        assert!(window_shown(Some(pass), pass + PASS_LEASE, PASS_LEASE));
         assert!(!window_shown(
             Some(pass),
-            pass + PASS_LEASE + Duration::from_nanos(1)
+            pass + PASS_LEASE + Duration::from_nanos(1),
+            PASS_LEASE
         ));
-        assert!(!window_shown(None, pass));
+        assert!(!window_shown(None, pass, PASS_LEASE));
         let later = pass + Duration::from_secs(5);
-        assert!(window_shown(Some(later), pass), "a now before the pass");
+        assert!(
+            window_shown(Some(later), pass, PASS_LEASE),
+            "a now before the pass"
+        );
     }
 
     #[test]
@@ -1733,7 +1791,7 @@ mod tests {
     #[test]
     fn the_camera_stops_when_no_pass_renews_the_lease() {
         let pass = base();
-        let shown = window_shown(Some(pass), pass + PASS_LEASE + TICK);
+        let shown = window_shown(Some(pass), pass + PASS_LEASE + TICK, PASS_LEASE);
         assert!(!shown);
         let wanted = loop_wanted(shown, false);
         assert_eq!(step(wanted, shown, true, true), Step::Stop);

@@ -1,6 +1,7 @@
-# Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint, and the
-# model licence checker with its own tests. The nextest jobs first fetch ONNX
-# Runtime with scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
+# Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint,
+# shellcheck on the host bundle's scripts, and the model licence checker
+# with its own tests. The nextest jobs first fetch ONNX Runtime with
+# scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
 # afterwards check that ONNX Runtime produces no telemetry.
 # On macOS the test job also runs clippy and builds and tests the Swift CMIO
 # camera extension (see the test job). windows-dshow builds the C++
@@ -428,21 +429,6 @@ jobs:
       # the minimum macOS, and the check's default (failing) mode replaces
       # it then. The bundle is unsigned and holds a debug host built with
       # test features: it is never uploaded as an artifact.
-      # Not failing yet: shellcheck 0.10.0 reports findings in two of these
-      # scripts (issue #301); the step fails the job once that is closed.
-      # If the runner has no shellcheck, the step warns and checks nothing;
-      # making the step failing (issue #301) will need it installed, or the
-      # step will still check nothing.
-      - name: shellcheck host bundle scripts
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        continue-on-error: true
-        working-directory: platform/macos/scripts
-        run: |
-          if command -v shellcheck >/dev/null; then
-            shellcheck bundle-host.sh check-bundle.sh tests/check-bundle-test.sh
-          else
-            echo "::warning::shellcheck is not installed on this runner; the host bundle scripts were not checked"
-          fi
       - name: check-bundle tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: platform/macos/scripts/tests/check-bundle-test.sh
@@ -521,6 +507,19 @@ jobs:
       - uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
         with:
           args: -color
+
+  # The host bundle's scripts (issue #301). The image is shellcheck's own,
+  # pinned by version and by the digest of that tag's image index; its
+  # entry point is shellcheck, so the arguments are the files. A finding
+  # fails the job.
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker://koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb
+        with:
+          args: platform/macos/scripts/bundle-host.sh platform/macos/scripts/check-bundle.sh platform/macos/scripts/tests/check-bundle-test.sh
 
   model-licenses:
     name: model asset licenses
@@ -806,7 +805,7 @@ jobs:
   # fails when `needs` misses a job of this file; keep it a one-line list.
   ci-ok:
     name: ci-ok
-    needs: [changes, fmt, clippy, test, deny, actionlint, model-licenses, windows-dshow, windows-dshow-format, fuzz]
+    needs: [changes, fmt, clippy, test, deny, actionlint, model-licenses, windows-dshow, windows-dshow-format, fuzz, shellcheck]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:

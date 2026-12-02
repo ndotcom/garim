@@ -141,6 +141,9 @@ struct Faults {
     session: Option<Arc<Mutex<SessionState>>>,
     /// The keeper's spacing of reader starts, instead of the default.
     spacing: Option<Duration>,
+    /// The rig leaves the keeper's reader starts off, as a host with no
+    /// tray does; otherwise it allows them (see [`rig_faulty`]).
+    reader_starts_off: bool,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -426,6 +429,11 @@ fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
     rig_faulty(attempts, setups, initial, Faults::default())
 }
 
+/// A rig on `faults`. Unless `faults.reader_starts_off`, it allows reader
+/// starts right after the keeper is spawned, as the app does while its
+/// tray is present; a turn or two may run before that call with the
+/// switch off, which can only delay a reader's start, never make a wrong
+/// one.
 fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Faults) -> Rig {
     let (feeds, received) = mpsc::channel();
     let starts = Arc::new(Mutex::new(Vec::new()));
@@ -457,6 +465,9 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         ..Timing::default()
     };
     let keeper = Keeper::spawn_with(Box::new(source), initial, timing).unwrap();
+    if !faults.reader_starts_off {
+        keeper.allow_reader_starts(true);
+    }
     Rig {
         keeper: Some(Arc::new(keeper)),
         feeds: received,
@@ -1693,9 +1704,13 @@ fn a_start_after_a_dead_loop_that_fails_at_detect_says_no_camera_was_opened() {
     let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
     assert_eq!(view.start_error, Some(ended_by_itself(OUTPUT_FATAL)));
     rig.retry(RetryCause::User);
-    let view = rig
-        .wait(|view| rig.starts() == 2 && view.phase == Phase::Idle && view.start_error.is_some());
+    // The wait names a record that only the new start can leave, and the
+    // count is read after it: a wait's closure sees a view taken before
+    // anything else it reads, and the retry wakes the wait before the view
+    // has changed.
+    let view = rig.wait(|view| view.start_error.is_some_and(|error| !error.ended_by_itself));
     assert_eq!(view.start_error, Some(start_failed(MODEL)));
+    assert_eq!(rig.starts(), 2);
 }
 
 #[test]
@@ -3438,4 +3453,133 @@ fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
     let shown = tray_view(&facts, false);
     assert_eq!(shown.glyph, Glyph::MaskWithDot);
     assert_eq!(shown.sentence.id(), "state-badge-no-camera");
+}
+
+// The app allows reader starts only while its tray is present
+// (`Keeper::allow_reader_starts`).
+
+/// A never-shown rig whose source answers `Known(1)` and whose loops feed,
+/// with reader starts left off.
+fn reader_starts_off_rig() -> Rig {
+    reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults {
+            reader_starts_off: true,
+            ..Faults::default()
+        },
+    )
+}
+
+/// The product's default: the count is known before the keeper is spawned,
+/// and nothing allows reader starts.
+#[test]
+fn no_loop_is_started_for_a_reader_until_the_app_allows_it() {
+    let rig = reader_starts_off_rig();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "a reader started a loop unallowed");
+    let view = rig.view();
+    assert_eq!(
+        (view.phase, view.readers),
+        (Phase::Idle, ReaderCount::Known(1))
+    );
+}
+
+#[test]
+fn allowing_reader_starts_with_a_reader_present_starts_the_loop() {
+    let mut rig = reader_starts_off_rig();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0);
+    rig.keeper().allow_reader_starts(true);
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_loop_a_reader_keeps_is_not_stopped_when_reader_starts_are_disallowed() {
+    let mut rig = reader_starts_off_rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.keeper().not_shown();
+    rig.turns(3);
+    assert_eq!(rig.view().phase, Phase::Running, "the switch stopped it");
+    assert_eq!((rig.starts(), rig.closed()), (1, 0));
+}
+
+#[test]
+fn disallowing_reader_starts_stops_no_running_loop_and_starts_none_after_it_ends() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.keeper().allow_reader_starts(false);
+    rig.turns(3);
+    assert_eq!(rig.view().phase, Phase::Running, "the switch stopped it");
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    // A new demand, past the spacing: only the switch holds it.
+    rig.advance(PAST);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a reader started a loop unallowed");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+/// Unlike `unknown_then_known_is_not_a_new_demand`, nothing failed here:
+/// there a failed start's record stands and only a new demand re-arms it;
+/// here a standing known count asks for a loop by itself.
+#[test]
+fn a_count_that_turns_known_with_a_reader_present_starts_the_loop() {
+    let mut rig = reader_rig(ReaderCount::Unknown);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// The user's retry re-arms a loop that died by itself (`may_start`); with
+/// the window hidden and reader starts off, nothing asks for a loop, so
+/// neither that retry nor a camera event restarts it. In the product the
+/// user's retry comes from a shown window; it is used here because it is
+/// the only cause that re-arms a loop that ended by itself.
+#[test]
+fn a_kept_loop_that_died_is_not_restarted_for_a_reader_while_reader_starts_are_disallowed() {
+    let mut rig = dying_loops_rig(Faults {
+        demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        session: Some(Arc::new(Mutex::new(SessionState::Owner))),
+        reader_starts_off: true,
+        ..Faults::default()
+    });
+    die_unseen(&mut rig, 1);
+    rig.retry(RetryCause::Device);
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "restarted for a reader unallowed");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+/// As `a_released_loop_is_started_again_by_a_new_demand_and_by_the_window`,
+/// with reader starts turned off after the reader's start: the new demand
+/// that re-arms a release there starts nothing here.
+#[test]
+fn a_released_loop_is_not_restarted_for_a_reader_while_reader_starts_are_disallowed() {
+    let mut rig = stalling(SessionState::NotFeeding, None);
+    rig.running(1);
+    rig.feed();
+    rig.keeper().allow_reader_starts(false);
+    rig.advance(PAST);
+    rig.released();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "restarted for a reader unallowed");
+    assert_eq!(rig.view().phase, Phase::Idle);
 }
