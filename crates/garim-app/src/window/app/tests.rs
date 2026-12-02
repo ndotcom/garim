@@ -2366,6 +2366,74 @@ fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows(
     assert_eq!(run.app.screen, Screen::Settings);
 }
 
+/// A reader starts the loop of a Garim whose window was never shown, under
+/// "show as is": no window draws anything, so the tray is the only surface
+/// that says a bare face goes out, and it must say so. Only logic passes
+/// with the window not visible run here, so the window never asks for a
+/// loop: the Idle view at generation 0 before the count rises shows that
+/// the start that follows is the reader's.
+#[test]
+fn a_bare_face_sent_for_a_reader_with_the_window_never_shown_is_said_by_the_tray() {
+    let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(Demanding(ReadingSource {
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+    }));
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    let mut app = App::new(
+        spawn(source, as_is),
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    // A recording tray is present unless a test marks it unknown.
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(app.reader_starts_sent, Some(true), "the tray was present");
+    for _ in 0..3 {
+        logic(&ctx, &mut app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    let view = app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Idle);
+    assert_eq!(view.generation, 0, "the window asked for a loop");
+    let resting = app.strings.label("state-badge-resting");
+    assert_eq!(last(&record), Some((Glyph::HollowMask, resting)));
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    let running = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Running;
+    assert!(app.keeper.wait_for_view(running, 100).is_some(), "no loop");
+    let mut run = Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    };
+    deliver_until(&run, 0, |published| published == Some(AS_IS));
+    logic(&run.ctx, &mut run.app, Some(false), false);
+    let (glyph, sentence) = last(&run.record).expect("the tray was told");
+    assert_eq!(glyph, Glyph::Camera);
+    let warnings = ["state-strip-face-lost-as-is", "state-strip-as-is-last-sent"];
+    let warnings = warnings.map(|id| run.app.strings.label(id));
+    assert!(warnings.contains(&sentence), "not the bare-face warning");
+}
+
 #[test]
 fn a_sub_screen_repaints_fast_only_while_an_application_reads() {
     let mut run = reading();

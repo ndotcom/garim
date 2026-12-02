@@ -424,8 +424,9 @@ struct Feeding {
     /// registered (or this transport does not check). The reader watch of
     /// these names then leaves the registration to that check (ADR-0021: a
     /// filter unregistered while the host feeds is noticed at its next
-    /// start). A transport that is not started has no mark, and the watch
-    /// asks.
+    /// start), and does not look at whether the `Frames` name exists, since
+    /// that `Frames` is this session's. A transport that is not started has
+    /// no mark, and the watch asks and looks.
     _mark: TransportMark,
 }
 

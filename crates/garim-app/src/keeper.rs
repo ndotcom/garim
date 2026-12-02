@@ -433,7 +433,12 @@ pub trait LoopSource: Send {
     /// once the source has answered `Some`, it reads as
     /// `Some(ReaderCount::Unknown)`; before that, as `None`, so a source
     /// that never answered stays off the reader's path. The default is
-    /// `None`.
+    /// `None`. Two separate conditions stand before a reader's start, and
+    /// neither stands in for the other: the real source lets a count that
+    /// asks for a loop through only once camera access is known to be
+    /// granted (its one stated exception is in `crate::source::Source`'s
+    /// `readers`), and the app allows a reader's start only while its tray
+    /// icon is present ([`Keeper::allow_reader_starts`]).
     fn readers(&self) -> Option<ReaderCount> {
         None
     }
