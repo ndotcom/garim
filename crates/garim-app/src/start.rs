@@ -1063,10 +1063,17 @@ mod tests {
     /// above assert, and `by_camera` names neither.
     #[test]
     fn a_reader_start_builds_no_source() {
-        let source = include_str!("start.rs");
-        let start = source.find("fn by_camera(").unwrap();
-        let length = source[start..].find("\n}\n").unwrap();
-        let body = &source[start..start + length];
+        // By lines, which end at "\n" or "\r\n", so a Windows checkout
+        // with CRLF endings reads the same: from the signature to the
+        // first closing brace at column 0.
+        let lines: Vec<&str> = include_str!("start.rs").lines().collect();
+        let Some(start) = lines.iter().position(|l| l.starts_with("fn by_camera(")) else {
+            panic!("start.rs has no line starting with `fn by_camera(`");
+        };
+        let Some(length) = lines[start..].iter().position(|l| l.starts_with('}')) else {
+            panic!("`by_camera` has no closing brace at column 0");
+        };
+        let body = lines[start..start + length].join("\n");
         for name in ["open_window", "RealSource", "open_locked", "tell("] {
             assert!(!body.contains(name), "{name} in {body}");
         }
