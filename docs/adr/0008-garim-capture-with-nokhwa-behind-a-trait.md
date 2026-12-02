@@ -12,6 +12,8 @@ informed: [contributors]
 > the backend on no system. The `garim-capture` crate, its trait and the
 > criteria below stay; the hot path's allocation exception is now the one
 > ADR-0016 records.
+> The trait has since gained members for camera access and for reopening
+> a camera; ADR-0013's amendment of 2026-12-02 names them.
 
 ## Context and Problem Statement
 

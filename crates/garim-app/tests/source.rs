@@ -26,11 +26,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use garim_app::keeper::{Keeper, Phase, Started};
+use garim_app::keeper::{Keeper, Phase, RetryCause, Started};
 use garim_app::pipeline::InferenceState;
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
-use garim_capture::{Access, CaptureRequest, Device, DeviceId};
+use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::fake::FakeReaders;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
@@ -870,4 +870,65 @@ fn a_start_that_needs_no_question_raises_no_retry() {
         turn(&keeper);
     }
     assert_eq!(script.requests(), 1);
+}
+
+#[test]
+fn a_started_loop_can_ask_its_camera_to_reopen() {
+    let (mut started, record) = started(plain_transport());
+    let reopen = started
+        .reopen
+        .as_mut()
+        .expect("the fake backend can reopen");
+    reopen(RetryCause::Permission);
+    reopen(RetryCause::Device);
+    reopen(RetryCause::User);
+    assert_eq!(
+        record.take_reopens(),
+        [
+            ReopenCause::Permission,
+            ReopenCause::Device,
+            ReopenCause::User
+        ]
+    );
+}
+
+#[test]
+fn a_backend_that_cannot_reopen_gives_the_keeper_none() {
+    let capture = TestCapture {
+        inner: FakeCapture::new().without_reopener(),
+        ..capture()
+    };
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let started = start(&mut source).expect("the source started");
+    assert!(started.reopen.is_none());
+}
+
+/// Takes turns until `until` holds, failing after [`GUARD`].
+fn turns_until(keeper: &Keeper, mut until: impl FnMut(&Keeper) -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !until(keeper) {
+        assert!(Instant::now() < deadline, "the condition never held");
+        turn(keeper);
+    }
+}
+
+#[test]
+fn a_user_retry_on_a_standing_camera_error_reaches_the_camera_once() {
+    let (source, _script, record) = source_with_access(Access::Granted);
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
+    // The status comes from the loop's thread, not from a turn.
+    turns_until(&keeper, |keeper| {
+        keeper
+            .view()
+            .status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
+    });
+    assert_eq!(record.take_reopens(), [], "a reopen before any retry");
+    keeper.retry(RetryCause::User);
+    turn(&keeper);
+    assert_eq!(record.take_reopens(), [ReopenCause::User]);
+    turn(&keeper);
+    assert_eq!(record.take_reopens(), []);
 }

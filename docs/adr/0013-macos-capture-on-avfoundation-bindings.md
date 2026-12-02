@@ -118,3 +118,39 @@ wake; `cargo deny check`.
   delivers 30 fps at 1280x720 through AVFoundation. Amends ADR-0008 for
   macOS; relates to ADR-0007 and ADR-0011. Crates, versions, licences and
   source lines: `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
+
+## Amendment, 2026-12-02: three members of the capture trait
+
+The capture trait has gained three members, each with a default so that
+a backend that cannot provide one compiles unchanged and behaves as
+before:
+
+- `access_status()` says whether cameras may be used, as the system
+  says now, and never asks; `request_access(on_answer)` says the same
+  and, when the system is undecided, asks once for all waiters and
+  calls `on_answer` exactly once, from any thread; otherwise drops it
+  unused. Default: granted, no call. macOS implements both; Windows and
+  Linux report a refusal at `open`, as before. The application asks before it lists any device
+  (pull request #200), so the system's prompt can appear on a machine
+  with no camera (OBS asks at start-up too,
+  `frontend/obs-main.cpp:652-663` at 6b65810).
+- `reopener(camera)` gives a handle that asks the backend to release
+  that camera's device and open it again inside the same hand-off: the
+  receivers stay, the next frame starts a new capture generation
+  (ADR-0017), a failure arrives through the receivers as any capture
+  error does. The handle only queues, may be called from any thread,
+  and does nothing once the camera's drop has begun. Default: none.
+  No backend implements it yet; macOS follows, then Windows and Linux.
+  The shape follows OBS on macOS, whose source observes the device's
+  disconnection and connection (`plugins/mac-avcapture/OBSAVCapture.m:52-58`
+  at 6b65810), closes its device input on removal (`:1185-1218`) and
+  opens the same device again on its arrival (`:1141-1183`) while the
+  output keeps running; OBS on Linux does the same on the udev event.
+  Chromium does not: it ends the track on a capture error and leaves
+  reopening to the page (`video_capture_device_avfoundation.mm:575-578,
+  1295-1314` at 345b502); Garim has no page to decide, so the
+  application's keeper does.
+
+Neither changes what a frame is or where it goes: an error on any of
+these paths is a capture error, and the pipeline answers a capture
+error with the neutral frame.
