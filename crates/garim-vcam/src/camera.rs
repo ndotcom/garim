@@ -157,7 +157,9 @@ pub enum ReaderCount {
 /// Whether this host's frames are the ones the virtual camera shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionState {
-    /// The driver takes this host's frames.
+    /// The driver takes this host's frames. On Windows: Garim Camera's
+    /// filter was registered when the transport started, and a frame was
+    /// sent to it.
     Owner,
     /// The driver does not take this host's frames while it has readers:
     /// another feeder holds it, and ADR-0011's notice applies.

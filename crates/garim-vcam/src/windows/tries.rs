@@ -81,6 +81,13 @@ impl Tries {
         *self = Tries::default();
     }
 
+    /// Ends the run of refusals and leaves the pacing as it is: a try that
+    /// found the filter not registered is still a real try, and an earlier
+    /// run of refusals says nothing about the names once it ended there.
+    pub(crate) fn end_refusals(&mut self) {
+        self.first_refused = None;
+    }
+
     /// What a held name reads as at `now`; `None` while no run of refusals
     /// is open.
     pub(crate) fn held(&self, now: Duration) -> Option<Held> {
@@ -184,6 +191,23 @@ mod tests {
         tries.refused(at(5000));
         assert_eq!(tries.held(at(6999)), Some(Held::Waiting));
         assert_eq!(tries.held(at(7000)), Some(Held::NotOwner));
+    }
+
+    #[test]
+    fn ending_the_refusals_keeps_the_pacing() {
+        let mut tries = Tries::default();
+        for ms in [0, 1000, 2000] {
+            tries.tried(at(ms));
+            tries.refused(at(ms));
+        }
+        tries.tried(at(3000));
+        tries.end_refusals();
+        assert_eq!(tries.held(at(3000)), None);
+        assert!(!tries.due(at(3999)));
+        assert!(tries.due(at(4000)));
+        tries.tried(at(4000));
+        tries.refused(at(4000));
+        assert_eq!(tries.held(at(5999)), Some(Held::Waiting));
     }
 
     #[test]

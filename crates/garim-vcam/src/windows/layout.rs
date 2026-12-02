@@ -225,6 +225,26 @@ pub(crate) const READERS_NAME: &str = "Local\\GarimCamera.2.Readers";
 )]
 pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.2.Wake";
 
+/// Garim Camera's CLSID, one for every architecture, in the registry's
+/// form; the header repeats it from `cbindgen.toml` for the filter, and a
+/// test compares the two. Fixed for good (ADR-0021): applications and the
+/// registry know the camera by it. Not part of the layout, so it takes no
+/// layout version.
+#[cfg_attr(
+    not(any(test, windows)),
+    expect(dead_code, reason = "used by the Windows transport")
+)]
+pub(crate) const CAMERA_CLSID: &str = "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}";
+
+/// DirectShow's video input device category, `CLSID_VideoInputDeviceCategory`
+/// of the Windows SDK's `uuids.h`: the filter registers its instance under
+/// it, and applications list cameras from there.
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "used by the Windows transport")
+)]
+pub(crate) const VIDEO_INPUT_CATEGORY: &str = "{860BB310-5D01-11D0-BD3B-00A0C911CE86}";
+
 /// The header at offset 0 of `Frames`. `host_state` and `published` are
 /// shared while they change and are accessed atomically; the struct itself
 /// only declares the layout.
@@ -1449,6 +1469,7 @@ mod tests {
                 "FRAMES_NAME" => assert_eq!(c_wide_string(value).unwrap(), FRAMES_NAME),
                 "READERS_NAME" => assert_eq!(c_wide_string(value).unwrap(), READERS_NAME),
                 "WAKE_NAME" => assert_eq!(c_wide_string(value).unwrap(), WAKE_NAME),
+                "CAMERA_CLSID_TEXT" => assert_eq!(c_wide_string(value).unwrap(), CAMERA_CLSID),
                 _ => {
                     let rust = EXPORTED.iter().find(|(rust, _)| *rust == name);
                     assert_eq!(rust.map(|(_, v)| *v), c_integer(value), "GARIM_{name}");
@@ -1459,10 +1480,16 @@ mod tests {
         for (name, _) in EXPORTED {
             assert!(seen.contains(&name), "the header lacks GARIM_{name}");
         }
-        for name in ["FRAMES_NAME", "READERS_NAME", "WAKE_NAME"] {
+        let strings = [
+            "FRAMES_NAME",
+            "READERS_NAME",
+            "WAKE_NAME",
+            "CAMERA_CLSID_TEXT",
+        ];
+        for name in strings {
             assert!(seen.contains(&name), "the header lacks GARIM_{name}");
         }
-        assert_eq!(seen.len(), EXPORTED.len() + 3, "{seen:?}");
+        assert_eq!(seen.len(), EXPORTED.len() + strings.len(), "{seen:?}");
         let names = [
             (FRAMES_NAME, "Frames"),
             (READERS_NAME, "Readers"),

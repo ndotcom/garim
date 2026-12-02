@@ -593,3 +593,90 @@ token, and gives the reader's side of the amendment before it.
   and the unit test `a_freed_record_is_claimed_anew_with_wake` (with the
   heartbeat no longer tied to the frame rate, a slow reader is not freed
   in a graph, which a 1 fps graph test asserts instead).
+
+## Amendment, 2026-12-02: the filter's identity, and the host checking that it is registered
+
+The new class identifier was accepted by the maintainer on 2026-12-02; the
+check is the design of the transport's start and decides nothing new for a
+user.
+
+- **Identity.** Garim Camera's filter has one class identifier for every
+  architecture, `{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}`, generated once
+  and never changed: an application remembers a camera by it, and a
+  32-bit and a 64-bit application must find the same one (ADR-0009). It
+  is defined once, in `garim-vcam`'s layout module, and reaches the
+  filter and its registration script through the generated header, which
+  a test compares. The identifier the filter carried during development
+  is retired; `platform/windows/README.md` says how to remove a
+  registration made with it.
+- **The check.** Before each real try at starting (at most once a second,
+  ADR-0023's pacing), the host reads whether the filter is registered:
+  under `HKEY_CLASSES_ROOT`, in the 64-bit and in the 32-bit registry
+  view, the filter's entry in the video input device category
+  (`CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{clsid}`) and
+  its server key (`CLSID\{clsid}\InprocServer32`) with a string default
+  value that is not empty. It reads the value's type and size and not the
+  value; it opens no file and writes nothing. `HKEY_CLASSES_ROOT` because
+  that merged view is what an application's COM resolves through, a
+  registration of the user's before the machine's. Both views because an
+  ARM64 or x64 application and a 32-bit one each see one of them
+  (Microsoft, "Registry Keys Affected by WOW64": the `CLSID` keys of both
+  hives are redirected, and "redirected keys in these registry paths are
+  effectively redirected for HKEY_CLASSES_ROOT also"); ARM64 and emulated
+  x64 applications share the 64-bit view, and no third view exists for
+  the DLLs ADR-0009 ships.
+- **What it decides.** Registered in at least one view: the host creates
+  `Frames` and feeds, and after the first frame sent its session reads
+  `Owner`. In neither view: nothing is fed and `Frames` is not created;
+  the start answers "wait for the device" and the session reads
+  `DriverAbsent`, which the application shows as the driver not being
+  installed and counts as no reader (ADR-0012). A view that could not be
+  read (any code other than "not found") while no view is registered: the
+  start fails and is tried again, logged when the code differs from the
+  last one logged or a check has decided in between; a failed
+  read is never taken for "not installed". The reader watch's `Readers`
+  and `Wake` exist either way.
+- **Why the keys and not the file.** The two projects read here differ. OBS
+  decides that its virtual camera is installed by whether its class key
+  opens, in one registry view, and looks at nothing else (`vcam_installed`
+  in `plugins/win-dshow/dshow-plugin.cpp`, obsproject/obs-studio at
+  6b65810). akvirtualcamera first asks for the attributes of its own
+  plugin file, at the place it computes from its own binary, and then
+  compares the path stored under `InprocServer32` with that place as text
+  (`listRegisteredCameras` and `fileExists`, a `GetFileAttributesA` call,
+  in `windows/PlatformUtils/src/utils.cpp`, webcamoid/akvirtualcamera at
+  9cf77ae6): it touches a file, but one whose place it knows itself, never
+  the path the registry names. Garim follows OBS in stopping at the
+  registry and asks for more evidence there (both keys, in both views,
+  and a server value an application could load). It does not look at the
+  file the registry names: that path is whatever a registration says, on
+  a mapped or redirected drive the look can block for seconds on the
+  thread that composes frames, and it would be a file outside the host's
+  own directories touched on every try. It does not compare the path with
+  an installation place of its own either: a development registration
+  points elsewhere and is a registration all the same.
+- **Consequences.** A registration whose DLL was deleted by hand reads as
+  installed: applications list Garim Camera from the same category entry
+  and fail to open it, and the host is ready to feed a camera nobody can
+  read. Garim's window then shows nothing wrong: no reader is ever
+  counted, so it reads as it does while no application uses the camera,
+  and the failure shows only in the application that tried. An
+  uninstaller removes the keys, so this needs a file deleted by hand. A
+  filter unregistered while the host feeds is noticed at the host's next
+  start, not before. A host running above medium integrity reads the
+  user's registrations as well as the machine's through
+  `HKEY_CLASSES_ROOT`, while COM in a process above medium integrity
+  "ignores per-user COM configuration and accesses only per-machine COM
+  configuration" (Microsoft, "Application Compatibility: UAC: COM
+  Per-User Configuration",
+  <https://learn.microsoft.com/en-us/previous-versions/bb756926(v=msdn.10)>;
+  "Merged View of HKEY_CLASSES_ROOT",
+  <https://learn.microsoft.com/en-us/windows/win32/sysinfo/merged-view-of-hkey-classes-root>,
+  says the same of administrator rights with User Account Control
+  disabled): such a host can read "registered" for a
+  per-user registration that an elevated application does not see. The
+  product's host runs at medium integrity and an installer registers for
+  the machine, where the two agree. One check costs about 31 microseconds
+  with nothing registered and 70 with a registration (medians of 1000;
+  the largest 434 and 346; Windows 11 on ARM, in a virtual machine).
+- **Crate features.** `Win32_System_Registry` joins the list above.
