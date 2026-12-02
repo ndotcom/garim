@@ -121,12 +121,19 @@ pub(crate) trait Calls: Send + Sync {
     fn wake(&self, end: &WakeWrite) -> CallResult<()>;
     /// Closes the write end, which makes the read end report hang-up.
     fn close_wake(&self, end: WakeWrite) -> CallResult<()>;
+    /// Reads the wake pipe empty, so the next `poll` waits again until a
+    /// new byte or the hang-up. Never blocks: the read end is non-blocking.
+    fn drain(&self, wake: &WakeRead);
     /// `CLOCK_BOOTTIME`, the capture clock on Linux (ADR-0017).
     fn now(&self) -> CaptureTime;
     /// The node's published name, as [`read_name`] reads it under
     /// `/sys/class/video4linux`; `None` when it cannot be read or is not UTF-8. Allocates: for
     /// opening a node, never for a frame.
     fn node_name(&self, node: &Path) -> Option<String>;
+    /// The node's `index` among its device's nodes, as [`read_index`]
+    /// reads it under `/sys/class/video4linux`; `None` when it cannot be
+    /// read or parsed. Allocates: for opening a node, never for a frame.
+    fn node_index(&self, node: &Path) -> Option<u32>;
 }
 
 /// Where the kernel publishes one directory per video node.
@@ -146,6 +153,18 @@ fn sysfs_name(root: &Path, node: &Path) -> Option<PathBuf> {
 /// is not UTF-8. The root is a parameter so a test can read a scratch tree.
 pub(super) fn read_name(root: &Path, node: &Path) -> Option<String> {
     std::fs::read_to_string(sysfs_name(root, node)?).ok()
+}
+
+/// `<root>/<the node's file name>/index` as a number: under
+/// `/sys/class/video4linux` the attribute the kernel prints the node's
+/// index among its device's nodes into (`index_show` and
+/// `DEVICE_ATTR_RO(index)`, `drivers/media/v4l2-core/v4l2-dev.c` L46-53 at
+/// v6.12), which udev's by-path name adds to tell a device's nodes apart
+/// (systemd's `rules.d/60-persistent-v4l.rules` L17 at v257).
+/// Built from the file name alone, as [`sysfs_name`].
+pub(super) fn read_index(root: &Path, node: &Path) -> Option<u32> {
+    let path = root.join(node.file_name()?).join("index");
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 /// The calls on the running kernel.
@@ -336,8 +355,30 @@ impl Calls for Real {
         self.close(end.0)
     }
 
+    fn drain(&self, wake: &WakeRead) {
+        let mut buffer = [0u8; 64];
+        loop {
+            // SAFETY: reads into a live local buffer whose length is passed
+            // with it, from the pipe's read end, which the capture thread
+            // owns until it closes it after its last `poll`.
+            let read = unsafe { libc::read(wake.0.0, buffer.as_mut_ptr().cast(), buffer.len()) };
+            match usize::try_from(read) {
+                Ok(read) if read == buffer.len() => {}
+                Ok(_) => return,
+                Err(_) if last_errno() == Errno(libc::EINTR) => {}
+                // `EAGAIN`: empty. Any other error leaves bytes the next
+                // `poll` reports again, which is only an empty wake.
+                Err(_) => return,
+            }
+        }
+    }
+
     fn node_name(&self, node: &Path) -> Option<String> {
         read_name(Path::new(SYSFS_VIDEO4LINUX), node)
+    }
+
+    fn node_index(&self, node: &Path) -> Option<u32> {
+        read_index(Path::new(SYSFS_VIDEO4LINUX), node)
     }
 
     fn now(&self) -> CaptureTime {
@@ -511,6 +552,38 @@ mod tests {
             Err(std::io::Error::from_raw_os_error(libc::EBUSY))
         });
         assert_eq!((result, calls), (Err(Errno(libc::EBUSY)), 1));
+    }
+
+    #[test]
+    fn drain_empties_the_real_wake_pipe() {
+        let calls = Real;
+        let (read, write) = calls.wake_pipe().unwrap();
+        // More bytes than one read of the drain takes.
+        for _ in 0..100 {
+            calls.wake(&write).unwrap();
+        }
+        let woken = calls.poll(Fd(-1), &read, Duration::ZERO).unwrap();
+        calls.drain(&read);
+        let after = calls.poll(Fd(-1), &read, Duration::ZERO).unwrap();
+        calls.close_wake(write).unwrap();
+        calls.close(read.fd()).unwrap();
+        assert!(woken.woken);
+        assert_eq!(after, Ready::default());
+    }
+
+    #[test]
+    fn the_index_is_read_from_the_nodes_sysfs_entry() {
+        let root = std::env::temp_dir().join(format!("garim-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("video3")).unwrap();
+        std::fs::write(root.join("video3/index"), "1\n").unwrap();
+        std::fs::create_dir_all(root.join("video4")).unwrap();
+        std::fs::write(root.join("video4/index"), "x\n").unwrap();
+        let found = read_index(&root, Path::new("/dev/video3"));
+        let unparsed = read_index(&root, Path::new("/dev/video4"));
+        let missing = read_index(&root, Path::new("/dev/video5"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!((found, unparsed, missing), (Some(1), None, None));
     }
 
     #[test]
