@@ -37,4 +37,14 @@ settings-margin-snug = Snug
 # draft (A4-6): not yet confirmed by the maintainer
 settings-margin-very-generous = Very roomy
 # draft (A4-6): not yet confirmed by the maintainer
+settings-language = Language
+# draft (A4-6): not yet confirmed by the maintainer
+settings-language-system = Follow the system language
+# Each language by its own name, the same text in every locale: names, not
+# translations.
+language-name-en = English
+language-name-ko = 한국어
+# draft (A4-6): not yet confirmed by the maintainer
+settings-language-note = Changes the next time Garim opens.
+# draft (A4-6): not yet confirmed by the maintainer
 settings-about = About Garim

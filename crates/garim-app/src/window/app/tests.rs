@@ -7,7 +7,7 @@
 //! keeper's turns, each bounded by a guard; nothing sleeps.
 
 use super::*;
-use crate::i18n::Locale;
+use crate::i18n::{LanguageChoice, Locale};
 use crate::keeper::{LoopSignals, Started};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
@@ -70,6 +70,15 @@ fn unsaved() -> Saved {
     Saved::new(UserSettings::default(), None)
 }
 
+/// A run that started in English with no system language reported, so
+/// 시스템 언어 따르기 resolves to English too.
+fn english_start() -> StartLanguage {
+    StartLanguage {
+        running: Locale::En,
+        system: Vec::new(),
+    }
+}
+
 fn app(system: System) -> App {
     counted(system).0
 }
@@ -88,7 +97,15 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
     (
-        App::new(keeper, strings, system, None, unsaved(), false),
+        App::new(
+            keeper,
+            strings,
+            english_start(),
+            system,
+            None,
+            unsaved(),
+            false,
+        ),
         starts,
     )
 }
@@ -288,7 +305,16 @@ fn reading_source(
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let mut app = App::new(keeper, strings, System::Macos, None, unsaved(), false);
+    let language = english_start();
+    let mut app = App::new(
+        keeper,
+        strings,
+        language,
+        System::Macos,
+        None,
+        unsaved(),
+        false,
+    );
     let record = tray_on(&mut app);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -527,6 +553,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
     for theme in [egui::Theme::Light, egui::Theme::Dark] {
         let parts = Parts {
             strings: Strings::for_system(Locale::En, System::Linux),
+            system_languages: Vec::new(),
             source: Box::new(NoCamera {
                 starts: Arc::new(AtomicU64::new(0)),
                 kind: CaptureErrorKind::Other,
@@ -1303,7 +1330,16 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
     let keeper = Keeper::spawn(Box::new(Remembers(Arc::clone(&seen))), settings())
         .expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let mut app = App::new(keeper, strings, System::Macos, None, unsaved(), false);
+    let language = english_start();
+    let mut app = App::new(
+        keeper,
+        strings,
+        language,
+        System::Macos,
+        None,
+        unsaved(),
+        false,
+    );
     tray_on(&mut app);
     (app, seen)
 }
@@ -1887,7 +1923,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
         paint_sub(
             ui,
             System::Macos,
-            strings,
+            (strings, &english_start()),
             screen,
             facts,
             &UserSettings::default(),
@@ -2587,6 +2623,9 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     pass_of(&run.ctx, &mut run.app);
     for id in ["settings-margin-snug", AS_IS_ID, "settings-about"] {
         run.app.refusal = None;
+        // The list is longer than the window: the click must land on the row.
+        let name = run.app.strings.label(id);
+        reveal(&run.ctx, &mut run.app, &name);
         click_as_quit_is_refused(&mut run, id);
         assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
         assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
@@ -2616,8 +2655,9 @@ fn the_about_row_is_a_link_and_enter_opens_it() {
         press(&ctx, &mut app, "window-back");
         assert_eq!(app.screen, Screen::Settings, "{activate:?}");
     }
-    // With four face-lost options the link sits below the 588-point
-    // window, as in the pseudo locale: a mouse user scrolls to it first.
+    // With four face-lost options and 언어 the link sits below the
+    // 588-point window, as in the pseudo locale: a mouse user scrolls to it
+    // first. The keyboard above did not need to.
     wheel_until_inside(&ctx, &mut app, &name);
     let at = centre_of(&ctx, &mut app, "settings-about");
     click(&ctx, at, |ui| app.both(ui));
@@ -2701,8 +2741,18 @@ fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
     let ctx = themed();
     let mut app = app(System::Windows);
     app.strings = Strings::for_system(Locale::Pseudo, System::Windows);
+    // A pseudo run resolves to no stored choice, so the language note shows:
+    // the longest the list gets.
+    app.language.running = Locale::Pseudo;
     app.set_screen(&ctx, Screen::Settings);
     let tree = pass_of(&ctx, &mut app);
+    let note = app.strings.label("settings-language-note");
+    assert!(tree.texts().contains(&note), "no language note");
+    let group = app.strings.label("settings-language");
+    assert!(
+        node_of(&tree, Role::RadioGroup, &group).is_some(),
+        "no 언어"
+    );
     let width = tokens::size::WINDOW_WIDTH;
     for node in &tree.nodes {
         let rect = bounds(node);
@@ -2751,6 +2801,14 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
                 "settings-margin-very-generous",
             ],
         ),
+        (
+            "settings-language",
+            vec![
+                "settings-language-system",
+                "language-name-en",
+                "language-name-ko",
+            ],
+        ),
     ];
     let mut above = f32::NEG_INFINITY;
     for (group_id, item_ids) in groups {
@@ -2789,6 +2847,345 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
         let warning = strings.text(view.bare_output_warning().expect("a warning"));
         assert!(!texts.contains(&warning), "{row:?}");
     }
+}
+
+// 언어.
+
+/// Wheels the list down until the node named `name` is wholly inside the
+/// window; panics after twenty turns.
+fn reveal(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..20 {
+        let tree = pass_of(ctx, app);
+        let node = tree.named(name).unwrap_or_else(|| panic!("no {name}"));
+        let rect = bounds(node);
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            return;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    panic!("{name} cannot be scrolled into view");
+}
+
+/// Scrolls the radio item named by the message `id` into view and clicks it.
+fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
+    reveal(ctx, app, &name);
+    choose_item(ctx, app, id);
+}
+
+/// Every name and value in a pass of `app`, sorted.
+fn sorted_texts(ctx: &egui::Context, app: &mut App) -> Vec<String> {
+    let mut texts = pass_of(ctx, app).texts();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn choosing_a_language_changes_no_string_in_this_run_and_shows_the_note() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    let note = app.strings.label("settings-language-note");
+    let before = sorted_texts(&ctx, &mut app);
+    assert!(!before.contains(&note), "the note before any choice");
+    let pipeline_before = next_start(&app, &seen);
+    choose_language(&ctx, &mut app, "language-name-ko");
+    assert_eq!(app.saved.user.language, LanguageChoice::Ko);
+    assert_eq!(app.saved.user.pipeline(false), settings());
+    let mut after = sorted_texts(&ctx, &mut app);
+    assert!(after.contains(&note), "no note");
+    // A label node names its text and holds it as its value too.
+    after.retain(|text| *text != note);
+    // The title, the bar's names, the groups and their items: all as before.
+    assert_eq!(after, before);
+    assert_eq!(app.strings.label("settings-title"), "Settings");
+    assert_eq!(next_start(&app, &seen), pipeline_before);
+}
+
+/// A Korean system: 한국어 and 시스템 언어 따르기 both give the running
+/// locale, so no note; English does; choosing back removes it.
+#[test]
+fn the_note_is_absent_when_the_choice_resolves_to_the_running_locale() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    app.strings = Strings::for_system(Locale::Ko, System::Macos);
+    app.language = StartLanguage {
+        running: Locale::Ko,
+        system: vec!["ko-KR".to_owned()],
+    };
+    let note = app.strings.label("settings-language-note");
+    let has_note = |ctx: &egui::Context, app: &mut App| pass_of(ctx, app).texts().contains(&note);
+    assert!(!has_note(&ctx, &mut app), "시스템 언어 따르기");
+    for (id, shown) in [
+        ("language-name-ko", false),
+        ("language-name-en", true),
+        ("settings-language-system", false),
+        ("language-name-en", true),
+        ("language-name-ko", false),
+    ] {
+        choose_language(&ctx, &mut app, id);
+        assert_eq!(has_note(&ctx, &mut app), shown, "{id}");
+    }
+}
+
+#[test]
+fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    let name = run.app.strings.label("language-name-ko");
+    reveal(&run.ctx, &mut run.app, &name);
+    click_as_quit_is_refused(&mut run, "language-name-ko");
+    assert_eq!(run.app.saved.user, UserSettings::default());
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let at = centre_of(&run.ctx, &mut run.app, "language-name-ko");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(run.app.saved.user, UserSettings::default());
+    // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
+    // with the language row in view.
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    reveal(&ctx, &mut app, &name);
+    app.confirm = Some(Confirm {
+        focus_pending: true,
+        shown_at: None,
+    });
+    shown_twice(&ctx, |ui| app.both(ui));
+    let at = centre_of(&ctx, &mut app, "language-name-ko");
+    assert!(at.y < tokens::WINDOW_HEIGHT, "the row is out of view");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+// Keyboard focus below the fold.
+
+/// Whether `rect` lies wholly between the top bar and the window's bottom.
+fn in_view(rect: Rect) -> bool {
+    rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
+}
+
+/// The bounds of the node of `role` named `name` in `tree`.
+fn bounds_of(tree: &Tree, role: Role, name: &str) -> Rect {
+    let (_, node) = node_of(tree, role, name).unwrap_or_else(|| panic!("no {name}"));
+    bounds(node)
+}
+
+/// An English app on Settings at 588 points, scrolled to the top.
+fn settings_at_the_top() -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+#[test]
+fn tab_to_the_language_group_scrolls_it_into_view() {
+    let (ctx, mut app) = settings_at_the_top();
+    let group = app.strings.label("settings-language");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !in_view(bounds_of(&tree, Role::RadioGroup, &group)),
+        "already in view"
+    );
+    tab_to(&ctx, &mut app, &group);
+    let tree = pass_of(&ctx, &mut app);
+    let rect = bounds_of(&tree, Role::RadioGroup, &group);
+    assert!(in_view(rect), "{rect:?}");
+}
+
+#[test]
+fn tab_to_the_about_row_scrolls_it_into_view() {
+    let (ctx, mut app) = settings_at_the_top();
+    let about = app.strings.label("settings-about");
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !in_view(bounds_of(&tree, Role::Link, &about)),
+        "already in view"
+    );
+    tab_to(&ctx, &mut app, &about);
+    let tree = pass_of(&ctx, &mut app);
+    let rect = bounds_of(&tree, Role::Link, &about);
+    assert!(in_view(rect), "{rect:?}");
+}
+
+/// Tab from the top bar through the whole list, four face-lost options and
+/// 언어 included, to 가림 정보: every stop in the list is wholly in view in
+/// the pass after the Tab that reached it.
+#[test]
+fn every_tab_stop_in_the_settings_list_is_in_view() {
+    let (ctx, mut app) = settings_at_the_top();
+    let label = |id: &str| app.strings.label(id);
+    let groups = ["settings-face-lost", "settings-margin", "settings-language"].map(label);
+    let about = label("settings-about");
+    let tree = pass_of(&ctx, &mut app);
+    let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
+    assert_eq!(face_lost.children().len(), 4, "four face-lost options");
+    let mut stops = Vec::new();
+    for _ in 0..15 {
+        frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        let focus = tree.focus.as_ref().expect("nothing has the focus");
+        let name = focus.label().unwrap_or_default().to_owned();
+        let in_list = focus.role() == Role::RadioGroup || name == about;
+        if in_list {
+            let rect = bounds(focus);
+            assert!(in_view(rect), "{name}: {rect:?}");
+            stops.push(name.clone());
+        }
+        if name == about {
+            break;
+        }
+    }
+    let expected: Vec<String> = groups.iter().cloned().chain([about]).collect();
+    assert_eq!(stops, expected);
+}
+
+/// With a bare-face warning above the list, the row Tab reaches is shown
+/// below the strip, not under it.
+#[test]
+fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let warning = strings.text(
+        window_view(&facts)
+            .bare_output_warning()
+            .expect("a warning"),
+    );
+    let about = strings.label("settings-about");
+    let ctx = themed();
+    let start = english_start();
+    let mut paint = |ui: &mut Ui| {
+        let user = UserSettings::default();
+        paint_sub(
+            ui,
+            System::Macos,
+            (&strings, &start),
+            Screen::Settings,
+            &facts,
+            &user,
+        );
+    };
+    frame(&ctx, Vec::new(), &mut paint);
+    let mut reached = false;
+    for _ in 0..10 {
+        let tree = frame(&ctx, key(Key::Tab), &mut paint);
+        if tree.focus.as_ref().and_then(|node| node.label()) == Some(about.as_str()) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab never reached {about}");
+    let tree = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&tree, &warning).expect("no warning"));
+    let row = bounds_of(&tree, Role::Link, &about);
+    assert!(row.top() >= strip.bottom(), "{row:?} under {strip:?}");
+    assert!(row.bottom() <= tokens::WINDOW_HEIGHT, "{row:?}");
+}
+
+/// The list is scrolled so that 그대로 보여주기 shows but the group's first
+/// rows do not; when the confirmation closes and the group takes the focus
+/// back, the whole group is brought into view.
+#[test]
+fn the_group_refocused_after_the_confirmation_is_in_view() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let group = app.strings.label("settings-face-lost");
+    for _ in 0..20 {
+        let tree = pass_of(&ctx, &mut app);
+        if bounds_of(&tree, Role::RadioGroup, &group).top() < tokens::size::TOPBAR {
+            break;
+        }
+        frame(&ctx, wheel(-20.0), |ui| app.both(ui));
+    }
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        !in_view(bounds_of(&tree, Role::RadioGroup, &group)),
+        "in view"
+    );
+    let as_is = bounds_of(&tree, Role::RadioButton, &app.strings.label(AS_IS_ID));
+    assert!(in_view(as_is), "{as_is:?}");
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    assert!(app.confirm.is_none(), "the confirmation is still open");
+    // The pass that asks for the focus, then the one that draws it.
+    pass_of(&ctx, &mut app);
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    assert_eq!(
+        tree.focus.as_ref().and_then(|node| node.label()),
+        Some(group.as_str())
+    );
+    let rect = bounds_of(&tree, Role::RadioGroup, &group);
+    assert!(in_view(rect), "{rect:?}");
+}
+
+/// The 언어 group has the focus with its later rows below the window's
+/// bottom: an arrow brings the row it chooses into view.
+#[test]
+fn an_arrow_in_a_group_keeps_the_chosen_item_in_view() {
+    let (ctx, mut app) = settings_at_the_top();
+    let group = app.strings.label("settings-language");
+    tab_to(&ctx, &mut app, &group);
+    let english = app.strings.label("language-name-en");
+    // The wheel moves the list back up until 'English' is below the fold;
+    // the group keeps the focus, as the pointer presses nothing.
+    for _ in 0..20 {
+        let tree = pass_of(&ctx, &mut app);
+        if bounds_of(&tree, Role::RadioButton, &english).bottom() > tokens::WINDOW_HEIGHT {
+            break;
+        }
+        frame(&ctx, wheel(40.0), |ui| app.both(ui));
+    }
+    let tree = pass_of(&ctx, &mut app);
+    assert!(!in_view(bounds_of(&tree, Role::RadioButton, &english)));
+    frame(&ctx, key(Key::ArrowDown), |ui| app.both(ui));
+    assert_eq!(app.saved.user.language, LanguageChoice::En);
+    let tree = pass_of(&ctx, &mut app);
+    let rect = bounds_of(&tree, Role::RadioButton, &english);
+    assert!(in_view(rect), "{rect:?}");
+}
+
+#[test]
+fn a_click_in_the_list_does_not_scroll_it() {
+    let (ctx, mut app) = settings_at_the_top();
+    // Stored English, so the click on 시스템 언어 따르기 below chooses.
+    app.saved.user.language = LanguageChoice::En;
+    let group = app.strings.label("settings-language");
+    let follow = app.strings.label("settings-language-system");
+    // The wheel brings the group's first row on screen and leaves the rest
+    // of the group below the fold.
+    for _ in 0..40 {
+        let tree = pass_of(&ctx, &mut app);
+        let row = bounds_of(&tree, Role::RadioButton, &follow);
+        if row.center().y < tokens::WINDOW_HEIGHT - 8.0 {
+            break;
+        }
+        frame(&ctx, wheel(-20.0), |ui| app.both(ui));
+    }
+    // egui smooths a wheel turn over several passes, its tail in steps of
+    // less than a point: wait until it stops, five passes alike.
+    let mut before = Rect::NOTHING;
+    let mut alike = 0;
+    for _ in 0..120 {
+        let tree = pass_of(&ctx, &mut app);
+        let now = bounds_of(&tree, Role::RadioGroup, &group);
+        alike = if now == before { alike + 1 } else { 0 };
+        before = now;
+        if alike == 5 {
+            break;
+        }
+    }
+    assert_eq!(alike, 5, "the list never stopped moving");
+    assert!(before.bottom() > tokens::WINDOW_HEIGHT, "{before:?}");
+    for id in ["settings-margin-snug", "settings-language-system"] {
+        // The 언어 group is partly below the fold: a click on a row of it
+        // that shows must not bring the whole group into view.
+        let name = app.strings.label(id);
+        let tree = pass_of(&ctx, &mut app);
+        let rect = bounds_of(&tree, Role::RadioButton, &name);
+        let at = pos2(rect.center().x, rect.top().max(tokens::size::TOPBAR) + 4.0);
+        assert!(at.y < tokens::WINDOW_HEIGHT - 1.0, "{id} is not on screen");
+        click(&ctx, at, |ui| app.both(ui));
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(bounds_of(&tree, Role::RadioGroup, &group), before, "{id}");
+    }
+    assert_eq!(app.saved.user.language, LanguageChoice::System);
+    assert_eq!(app.saved.user.margin, CoverMargin::Snug);
 }
 
 // 영상에서 얼굴을 못 찾을 때 and its confirmation.
@@ -4126,7 +4523,8 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let ctx = themed();
     let mut paint = |ui: &mut Ui| {
         let user = UserSettings::default();
-        paint_sub(ui, System::Macos, &strings, Screen::About, &facts, &user);
+        let strings = (&strings, &english_start());
+        paint_sub(ui, System::Macos, strings, Screen::About, &facts, &user);
     };
     let before = frame(&ctx, Vec::new(), &mut paint);
     let strip = bounds(showing(&before, &warning).expect("no warning"));
@@ -4207,7 +4605,8 @@ fn scripted(
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
-    let mut app = App::new(keeper, strings, system, None, unsaved(), false);
+    let language = english_start();
+    let mut app = App::new(keeper, strings, language, system, None, unsaved(), false);
     let record = tray_on(&mut app);
     let run = Reading {
         app,

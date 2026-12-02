@@ -110,11 +110,11 @@ fn main() -> ExitCode {
         .name("fake-video-feeder".to_owned())
         .spawn(move || feed(&received))
         .expect("the feeder thread starts");
+    let system_languages = i18n::system_languages();
+    let locale = i18n::resolve(LanguageChoice::System, &system_languages);
     let parts = garim_app::window::Parts {
-        strings: Strings::new(i18n::resolve(
-            LanguageChoice::System,
-            &i18n::system_languages(),
-        )),
+        strings: Strings::new(locale),
+        system_languages,
         source: Box::new(source),
         user,
         // The example writes nothing: its choices last for the run.

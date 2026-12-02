@@ -20,4 +20,12 @@ settings-margin = 가리는 범위
 settings-margin-generous = 넉넉하게
 settings-margin-snug = 딱 맞게
 settings-margin-very-generous = 아주 넉넉하게
+settings-language = 언어
+settings-language-system = 시스템 언어 따르기
+# Each language by its own name, the same text in every locale: names, not
+# translations.
+language-name-en = English
+language-name-ko = 한국어
+# draft (A4-6): not yet confirmed by the maintainer
+settings-language-note = 다음에 가림을 열 때 바뀌어요.
 settings-about = 가림 정보

@@ -84,10 +84,12 @@ pub enum Locale {
     Pseudo,
 }
 
-/// What the user chose under 언어 in Settings.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// What the user chose under 언어 in Settings. There is no pseudo locale
+/// among the choices: it is for tests and debug builds only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum LanguageChoice {
-    /// Follow the system's languages.
+    /// Follow the system's languages; the default.
+    #[default]
     System,
     /// English, whatever the system says.
     En,
@@ -146,6 +148,7 @@ pub fn system_languages() -> Vec<String> {
 /// The formatted strings of one locale, with `en` behind it, worded for one
 /// system.
 pub struct Strings {
+    locale: Locale,
     pseudo: bool,
     system: System,
     chosen: FluentBundle<FluentResource>,
@@ -171,6 +174,11 @@ impl Strings {
             Locale::Ko => &KO_FILES,
         };
         Strings::from_sources(locale, system, sources, &EN_FILES)
+    }
+
+    /// The locale these strings were built for.
+    pub fn locale(&self) -> Locale {
+        self.locale
     }
 
     /// The text of a view-model message, its application name as `$app`.
@@ -205,6 +213,7 @@ impl Strings {
             Locale::Pseudo => ("en-XA", true),
         };
         Strings {
+            locale,
             pseudo,
             system,
             chosen: bundle_for(tag, chosen, pseudo),
@@ -952,6 +961,87 @@ mod tests {
         #[test]
         fn resolve_never_panics(tags in proptest::collection::vec(".{0,24}", 0..4)) {
             let _ = resolve(LanguageChoice::System, &tags);
+        }
+    }
+
+    /// `main` passes the stored choice and the system's languages: a
+    /// stored language wins over the system's, and 시스템 언어 따르기
+    /// follows the system's list.
+    #[test]
+    fn the_stored_language_decides_the_locale_at_start() {
+        for (tags, followed) in [
+            (system(&["ko-KR", "en-US"]), Locale::Ko),
+            (system(&["en-US", "ko-KR"]), Locale::En),
+            (system(&["fr-FR"]), Locale::En),
+            (Vec::new(), Locale::En),
+        ] {
+            for (stored, expected) in [
+                (LanguageChoice::System, followed),
+                (LanguageChoice::En, Locale::En),
+                (LanguageChoice::Ko, Locale::Ko),
+            ] {
+                assert_eq!(resolve(stored, &tags), expected, "{stored:?} {tags:?}");
+            }
+        }
+        assert_eq!(LanguageChoice::default(), LanguageChoice::System);
+    }
+
+    const LANGUAGE_NAMES: [(&str, &str); 2] = [
+        ("language-name-en", "English"),
+        ("language-name-ko", "한국어"),
+    ];
+
+    /// Each language is named in its own language whatever the window's
+    /// language, so the two files hold the same text for each name. The
+    /// pseudo locale is left out on purpose: it is `en` through a
+    /// transform, so its names are accented like every other string.
+    #[test]
+    fn language_names_are_the_same_in_en_and_ko() {
+        let english = Strings::new(Locale::En);
+        let korean = Strings::new(Locale::Ko);
+        for (id, name) in LANGUAGE_NAMES {
+            let in_files: Vec<(&str, &str)> = [EN_SETTINGS, KO_SETTINGS]
+                .iter()
+                .flat_map(|source| source.lines())
+                .filter(|line| scanned_id(line) == Some(id))
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, text)| (key.trim(), text.trim()))
+                .collect();
+            assert_eq!(in_files, [(id, name), (id, name)], "{id}");
+            assert_eq!(english.label(id), name, "{id}");
+            assert_eq!(korean.label(id), name, "{id}");
+        }
+    }
+
+    /// 언어 and 시스템 언어 따르기 are ui-spec 7's Korean and carry no draft
+    /// mark; the note's Korean is not ui-spec's and is a draft. Every
+    /// English line of them is a draft. The languages' names are names,
+    /// not wording: no mark in either file.
+    #[test]
+    fn the_language_strings_are_marked_as_their_source_has_them() {
+        let korean = Strings::new(Locale::Ko);
+        for (id, text) in [
+            ("settings-language", "언어"),
+            ("settings-language-system", "시스템 언어 따르기"),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+            assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+        }
+        assert_eq!(
+            korean.label("settings-language-note"),
+            "다음에 가림을 열 때 바뀌어요."
+        );
+        assert!(marked_draft(KO_SETTINGS, "settings-language-note"));
+        for id in [
+            "settings-language",
+            "settings-language-system",
+            "settings-language-note",
+        ] {
+            assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
+        }
+        for (id, _) in LANGUAGE_NAMES {
+            assert!(!marked_draft(EN_SETTINGS, id), "en {id}");
+            assert!(!marked_draft(KO_SETTINGS, id), "ko {id}");
         }
     }
 
