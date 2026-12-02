@@ -682,6 +682,57 @@ fn the_first_frame_after_a_start_is_neutral() {
     assert!(covered(&harness.send(3, 300), 3, face_a()));
 }
 
+/// A resting transport (on Linux: Garim's camera helper holds the device,
+/// so a start answers `Ok` with the session `Owner` and feeds nothing) is
+/// not a failure: its `Ok` clears the failed start before it, nothing is
+/// sent while it rests, and the first frame sent once it is released is
+/// the neutral one.
+#[test]
+fn a_resting_start_clears_a_failed_one_and_the_first_frame_after_rest_is_neutral() {
+    let (mut harness, driver) = start_driven(false, Setup::default());
+    let status = harness.wait_status(|status| status.composed_frames == 1);
+    assert_eq!(status.transport_start, Some(ABSENT));
+    driver.set_resting(true);
+    let status = compose(&mut harness, 1, 2);
+    assert_eq!(
+        (status.transport_start, status.output, status.sent),
+        (None, None, 0)
+    );
+    assert_eq!(harness.observer.sent(), 0);
+    driver.set_present(true);
+    driver.set_resting(false);
+    harness.deliver(2, 200);
+    assert!(is_neutral(&harness.next()));
+    assert!(covered(&harness.send(3, 300), 3, face_a()));
+}
+
+/// A transport that rests from its first start (no start ever failed)
+/// still sends the neutral frame first once it is released.
+#[test]
+fn the_first_frame_after_a_rest_from_the_start_is_neutral() {
+    let (script, slot) = driven(true);
+    let mut harness = Setup {
+        camera: Box::new(move |camera| {
+            script(camera);
+            camera.driver().set_resting(true);
+        }),
+        ..Setup::default()
+    }
+    .start();
+    let driver = slot.get().expect("the camera was scripted").clone();
+    harness.wait_status(|status| status.composed_frames == 1);
+    let status = compose(&mut harness, 1, 2);
+    assert_eq!(
+        (status.transport_start, status.output, status.sent),
+        (None, None, 0)
+    );
+    assert_eq!(harness.observer.sent(), 0);
+    driver.set_resting(false);
+    harness.deliver(2, 200);
+    assert!(is_neutral(&harness.next()));
+    assert!(covered(&harness.send(3, 300), 3, face_a()));
+}
+
 /// A cover that failed with `Fatal` stays failed for its settings. A late
 /// pair (no cover runs) while a start fails shows the start's error; the
 /// start that then succeeds puts the cover's standing error back.
