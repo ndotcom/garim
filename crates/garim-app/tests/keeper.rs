@@ -3112,25 +3112,46 @@ fn the_views_count_with_a_loop_is_the_keepers_copy_with_the_session_overrides() 
 #[test]
 fn a_panicking_readers_call_reads_as_unknown_and_is_logged_once() {
     let armed = Arc::new(AtomicBool::new(false));
-    let rig = reader_rig_with(
+    let mut rig = reader_rig_with(
         Arc::new(|_| Attempt::Start),
         Arc::new(|_| Setup::default()),
-        ReaderCount::Known(0),
+        ReaderCount::Known(1),
         SessionState::Owner,
         Faults {
             demand_panics: Some(Arc::clone(&armed)),
             ..Faults::default()
         },
     );
-    // The source has answered: its copy is a known zero.
-    rig.wait(|view| view.readers == ReaderCount::Known(0));
+    // A loop that only the reader keeps: an ignored panic would keep it.
+    rig.running(1);
+    rig.feed();
     armed.store(true, Ordering::SeqCst);
-    assert_eq!(starts_after_three_turns(&rig), 0);
-    let view = rig.answers(Keeper::view);
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    // Unknown, not zero: the copy says so, and no failure is recorded.
     assert_eq!(view.readers, ReaderCount::Unknown);
     assert_eq!(view.start_error, None);
+    assert_eq!((rig.starts(), rig.closed()), (1, 1));
+    assert_eq!(
+        starts_after_three_turns(&rig),
+        1,
+        "an unknown count started it"
+    );
     rig.show();
-    rig.running(1);
+    rig.running(2);
+}
+
+/// On a source that answers the count, a loop that died by itself while
+/// the window was not shown waits for the user when the window opens: the
+/// window's return, like a new demand, does not re-arm it.
+#[test]
+fn a_loop_that_died_by_itself_while_hidden_waits_for_the_user_when_the_window_opens_for_a_reader() {
+    let rig = reader_loop_died_with(OUTPUT_FATAL, false);
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "opening the window restarted it");
+    assert_eq!(rig.view().start_error, Some(ended_by_itself(OUTPUT_FATAL)));
+    rig.retry(RetryCause::User);
+    rig.running(2);
 }
 
 #[test]

@@ -1261,17 +1261,18 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
 /// (`Look::appeared`) grows the demand's epoch, so a reader's start that
 /// failed while the window was not shown is tried once more when it is
 /// shown; and a new reader demand (a known zero, then a known count above
-/// zero) grows it, so a failed start or a release is tried again, except
-/// over a loop that ended by itself, which opened the camera and died, and
-/// is re-armed by the user only, so a count that flickers cannot reopen the
-/// camera on every edge while such loops keep dying. This turn uses the
+/// zero) grows it, so a failed start or a release is tried again. Neither
+/// re-arms a loop that ended by itself, which opened the camera and died:
+/// it is re-armed by the user only, so a count that flickers cannot reopen
+/// the camera on every edge while such loops keep dying, and opening the
+/// window does not restart it with nobody pressing. This turn uses the
 /// grown epoch. Then the last known count follows `count`. On a source
 /// that answers `None` neither grows it, as before reader demand existed.
 fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
     let died = look
         .failed
         .is_some_and(|failed| failed.ended == Ended::ByItself);
-    if look.appeared || (new_reader_demand(readers.last_known, count) && !died) {
+    if (look.appeared || new_reader_demand(readers.last_known, count)) && !died {
         let mut state = shared.lock();
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
         look.demand_epoch = state.demand_epoch;
