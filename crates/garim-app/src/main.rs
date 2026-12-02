@@ -78,12 +78,14 @@ fn open_window(
     let user = save_path
         .as_deref()
         .map_or_else(UserSettings::default, settings::load);
+    let source = garim_app::source::RealSource::new(paths);
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(i18n::resolve(
             LanguageChoice::System,
             &i18n::system_languages(),
         )),
-        source: Box::new(garim_app::source::RealSource::new(paths)),
+        whole_frame_picture: source.has_whole_frame_picture(),
+        source: Box::new(source),
         user,
         save_path,
         // Asked here, once, before the window opens: on Linux the read may

@@ -120,6 +120,8 @@ fn main() -> ExitCode {
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,
+        // The scripted covers (`pipeline/support.rs`) hold no picture.
+        whole_frame_picture: false,
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,

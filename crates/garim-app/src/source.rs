@@ -46,10 +46,9 @@ use std::time::Duration;
 
 use garim_capture::{Access, Capture, CaptureRequest, ReopenCause, SystemCapture};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
-use garim_render::CoverArtwork;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
 
-use crate::artwork::{self, cover_factory};
+use crate::artwork::{self, BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
 use crate::keeper::{LoopSignals, LoopSource, RetryCause, RetryHandle, Started};
 use crate::pipeline::{self, DetectorSource, Limits, Pipeline, Preview, yunet_factory};
@@ -110,7 +109,7 @@ pub struct Source<C: Capture, M> {
     /// From the paths given, or the installation's (`install::installed`).
     detector: Result<DetectorSource, StageError>,
     /// Decoded once (`artwork::load`'s doc: once per process).
-    artwork: Result<CoverArtwork, StageError>,
+    artwork: Result<BundledArtwork, StageError>,
     make_camera: M,
     /// The process's reader watch, where this system has one.
     watch: Option<&'static ReaderWatch>,
@@ -160,7 +159,7 @@ impl<C: Capture, M> Source<C, M> {
     pub fn from_parts(
         capture: C,
         detector: Result<DetectorSource, StageError>,
-        artwork: Result<CoverArtwork, StageError>,
+        artwork: Result<BundledArtwork, StageError>,
         make_camera: M,
     ) -> Self {
         Source {
@@ -174,6 +173,16 @@ impl<C: Capture, M> Source<C, M> {
             answered: Arc::default(),
             asked: Arc::default(),
         }
+    }
+
+    /// Whether the covers this source's loops build can draw the
+    /// background picture: its artwork loaded and holds one. The value to
+    /// hand `UserSettings::pipeline`, so a stored 배경 이미지 is asked for
+    /// only when it is what the cover draws. Never fails.
+    pub fn has_whole_frame_picture(&self) -> bool {
+        self.artwork
+            .as_ref()
+            .is_ok_and(BundledArtwork::has_background)
     }
 
     /// The last word on camera access: `None` before the first start

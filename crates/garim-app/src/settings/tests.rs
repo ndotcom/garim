@@ -372,15 +372,45 @@ fn the_fill_survives_a_face_lost_setting_other_than_cover() {
 }
 
 #[test]
-fn pipeline_sends_solid_for_a_stored_image_fill_until_issue_50() {
-    for fill in [WholeFrameFill::Image, WholeFrameFill::Solid] {
+fn pipeline_sends_the_image_fill_for_a_stored_image_when_the_picture_exists() {
+    let settings = UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    assert_eq!(
+        settings.pipeline(true).face_lost,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
+    );
+    assert_eq!(settings.face_lost_fill, WholeFrameFill::Image);
+}
+
+/// With no picture the cover would draw the solid fill anyway; asking for
+/// it keeps what is reported, and so the window's strip, true.
+#[test]
+fn pipeline_sends_solid_for_a_stored_image_when_no_picture_exists() {
+    let settings = UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    assert_eq!(
+        settings.pipeline(false).face_lost,
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+    );
+    assert_eq!(settings.face_lost_fill, WholeFrameFill::Image);
+}
+
+#[test]
+fn pipeline_sends_solid_for_a_stored_solid_fill_whether_or_not_a_picture_exists() {
+    for picture in [true, false] {
         let with = |face_lost| {
             UserSettings {
                 face_lost,
-                face_lost_fill: fill,
+                face_lost_fill: WholeFrameFill::Solid,
                 ..UserSettings::default()
             }
-            .pipeline()
+            .pipeline(picture)
             .face_lost
         };
         assert_eq!(
@@ -595,10 +625,10 @@ fn swatches_match_the_design_tokens() {
 #[test]
 fn pipeline_settings_follow_the_user_settings() {
     let settings = all_changed();
-    let pipeline = settings.pipeline();
+    let pipeline = settings.pipeline(true);
     assert_eq!(
         pipeline.face_lost,
-        FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid)
+        FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)
     );
     assert_eq!(pipeline.margin, CoverMargin::VeryGenerous);
     assert_eq!(
@@ -632,6 +662,6 @@ fn pipeline_settings_follow_the_user_settings() {
             face_lost_fill: fill,
             ..UserSettings::default()
         };
-        assert_eq!(settings.pipeline().face_lost, expected);
+        assert_eq!(settings.pipeline(true).face_lost, expected);
     }
 }

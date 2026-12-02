@@ -144,6 +144,10 @@ pub struct Parts {
     /// The theme used only when the system reports none; where it reports
     /// one (macOS and Windows, through winit), the system's theme wins.
     pub fallback_theme: egui::Theme,
+    /// Whether the source's covers can draw the background picture
+    /// (`Source::has_whole_frame_picture`); every `UserSettings::pipeline`
+    /// call is given it.
+    pub whole_frame_picture: bool,
 }
 
 /// Opens the window and the tray and runs them until Garim quits. Takes the
@@ -165,13 +169,21 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
         options,
         Box::new(move |cc| {
             install_theme(&cc.egui_ctx, &parts);
-            let keeper = Keeper::spawn(parts.source, parts.user.pipeline())?;
+            let keeper =
+                Keeper::spawn(parts.source, parts.user.pipeline(parts.whole_frame_picture))?;
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
             let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
             let saved = Saved::new(parts.user, parts.save_path);
-            let app = App::new(keeper, parts.strings, platform::SYSTEM, tray, saved);
+            let app = App::new(
+                keeper,
+                parts.strings,
+                platform::SYSTEM,
+                tray,
+                saved,
+                parts.whole_frame_picture,
+            );
             Ok(Box::new(app))
         }),
     )
@@ -354,6 +366,8 @@ struct App {
     pictures: EmojiPictures,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
+    /// [`Parts::whole_frame_picture`].
+    whole_frame_picture: bool,
     /// The user closed the window to the tray. Only the tray's Open, or a
     /// refused Quit, shows it again (winit 0.30 reports no Dock reopen on
     /// macOS, ui-spec 4.3).
@@ -388,6 +402,7 @@ impl App {
         system: System,
         tray: Option<TrayState>,
         saved: Saved,
+        whole_frame_picture: bool,
     ) -> App {
         App {
             keeper,
@@ -397,6 +412,7 @@ impl App {
             saved,
             pictures: EmojiPictures::new(),
             tray,
+            whole_frame_picture,
             hidden: false,
             quitting: false,
             ui_ran: false,
@@ -461,7 +477,8 @@ impl App {
     /// the file once it has stood.
     fn choose(&mut self, next: UserSettings, now: Instant) {
         if self.saved.choose(next, now) {
-            self.keeper.set_settings(next.pipeline());
+            self.keeper
+                .set_settings(next.pipeline(self.whole_frame_picture));
         }
     }
 

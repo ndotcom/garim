@@ -83,7 +83,8 @@ pub struct UserSettings {
     pub face_lost: FaceLost,
     /// 가릴 화면: the whole-frame cover's fill, kept while another
     /// face-lost choice is made so it survives a switch away and back.
-    /// [`UserSettings::pipeline`] sends the solid fill until issue #50.
+    /// [`UserSettings::pipeline`] sends it as stored, except an image when
+    /// no picture exists.
     pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
@@ -104,16 +105,20 @@ impl Default for UserSettings {
 }
 
 impl UserSettings {
-    /// What the pipeline takes.
-    pub fn pipeline(&self) -> pipeline::Settings {
+    /// What the pipeline takes. `whole_frame_picture` says whether the
+    /// covers can draw the background picture
+    /// (`Source::has_whole_frame_picture`): a stored
+    /// [`WholeFrameFill::Image`] is sent only then, and the solid fill
+    /// otherwise, since that is what the cover draws without a picture;
+    /// asking for what is drawn keeps what the loop reports, and so the
+    /// window's strip, true. The stored fill is never changed.
+    pub fn pipeline(&self, whole_frame_picture: bool) -> pipeline::Settings {
         let face_lost = match self.face_lost {
             FaceLost::Blur => FaceLostSetting::StrongBlur,
-            // The renderer draws a solid frame for every whole-frame fill
-            // until it can draw a chosen picture; asking for what is drawn
-            // keeps the window's state row true. The stored fill is kept
-            // for then.
-            // TODO(#50): pass `self.face_lost_fill` once the renderer draws it.
-            FaceLost::Cover => FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
+            FaceLost::Cover => FaceLostSetting::WholeFrameCover(match self.face_lost_fill {
+                WholeFrameFill::Image if whole_frame_picture => WholeFrameFill::Image,
+                _ => WholeFrameFill::Solid,
+            }),
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
         pipeline::Settings {
