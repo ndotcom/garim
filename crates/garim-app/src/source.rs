@@ -499,8 +499,11 @@ where
     /// read said `Granted` or a grant came after it (a start's request,
     /// or the answer to the window's prompt). A grant from before the
     /// arrival does not pass it, so a permission reset, or any change made
-    /// in the system's settings, is seen at the next arrival. `Known(0)`
-    /// and `Unknown` pass untouched and read nothing.
+    /// in the system's settings, is seen at the next arrival. Until then a
+    /// start for a count that stands may still ask, and so raise the
+    /// prompt with no window: a reset of the permission while a reader is
+    /// present is the one case this guard does not cover (ADR-0012 names
+    /// it). `Known(0)` and `Unknown` pass untouched and read nothing.
     /// One status read per arrival, never a poll: the read may be costly
     /// on some systems (ADR-0012, the amendment on a reader's demand).
     ///
