@@ -419,11 +419,13 @@ struct Feeding {
     _frames: Handle,
     /// Whether `HOST_RUNNING` has been written.
     running: bool,
-    /// Stands while this session feeds, which it does only after the
-    /// start's check found the filter registered: the reader watch of these
-    /// names then leaves the registration to that check (ADR-0021: a filter
-    /// unregistered while the host feeds is noticed at its next start). A
-    /// transport that is not feeding has no mark, and the watch asks.
+    /// Stands while this session exists: the transport is started (holds
+    /// `Frames`), which it is only after the start's check found the filter
+    /// registered (or this transport does not check). The reader watch of
+    /// these names then leaves the registration to that check (ADR-0021: a
+    /// filter unregistered while the host feeds is noticed at its next
+    /// start). A transport that is not started has no mark, and the watch
+    /// asks.
     _mark: TransportMark,
 }
 

@@ -25,7 +25,7 @@
 //! watch's schedule and `registered` the reading of the filter's
 //! registration, all pure as `layout`. The rest is the glue, under
 //! `cfg(windows)`: `sys` is its only FFI, `objects` the three objects,
-//! their descriptors and the mark of a feeding transport, `writer` the
+//! their descriptors and the mark of a started transport, `writer` the
 //! frame writes, `readers` the table's scan and beat, `watch` the reader
 //! watch, `camera` the [`SectionCamera`].
 

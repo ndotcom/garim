@@ -40,7 +40,7 @@ use super::layout::{
 };
 use super::objects::{
     CreateError, Descriptors, FramesObject, Names, TableObjects, TransportMark, frames_sddl,
-    readers_sddl, transport_alive, wake_sddl,
+    readers_sddl, transport_started, wake_sddl,
 };
 use super::readers;
 use super::registered::{Registered, ViewAnswer};
@@ -2171,12 +2171,94 @@ impl Script {
         self.calls.load(Ordering::SeqCst)
     }
 
+    /// The answer every later read gives.
+    fn set(&self, answer: Registered) {
+        *lock(&self.answer) = answer;
+    }
+
     fn check(&self) -> RegistrationCheck {
         let script = self.clone();
         RegistrationCheck::Scripted(Arc::new(move || {
             script.calls.fetch_add(1, Ordering::SeqCst);
             *lock(&script.answer)
         }))
+    }
+}
+
+// Counting the WARN events of one thread.
+
+/// Counts the WARN events logged on a thread that asked to be counted.
+/// One subscriber serves the whole test process, installed as the global
+/// default on first use, as `linux/tests.rs` (`log_count`),
+/// `garim-capture/src/macos/tests/log_count.rs` and
+/// `garim-app/src/test_log.rs` do: a per-thread subscriber lets another
+/// thread cache a callsite as never enabled (tokio-rs/tracing issues 3611
+/// and 2874). A `#[cfg(test)]` helper of another module or crate cannot
+/// be imported here, so this follows the same approach. Those helpers
+/// count the calling thread; the watch warns on its worker thread, so the
+/// worker counts itself, from inside the watch's hook (which runs on the
+/// worker after each turn), and hands its count out.
+mod warn_count {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+
+    use tracing::level_filters::LevelFilter;
+    use tracing::{Event, Level, Metadata, Subscriber, span};
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static WARNINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+
+    /// Starts counting on the calling thread from zero; it counts until
+    /// the thread ends.
+    pub(super) fn count_this_thread() {
+        let installed = *INSTALLED
+            .get_or_init(|| tracing::subscriber::set_global_default(CountOnThread).is_ok());
+        assert!(
+            installed,
+            "another global tracing subscriber was installed first"
+        );
+        tracing::callsite::rebuild_interest_cache();
+        WARNINGS.with(|warnings| warnings.set(0));
+        COUNTING.with(|counting| counting.set(true));
+    }
+
+    /// The WARN events logged on the calling thread since it started
+    /// counting.
+    pub(super) fn warnings_of_this_thread() -> usize {
+        WARNINGS.with(Cell::get)
+    }
+
+    /// Interested in WARN and above on every thread (an answer that
+    /// depended on the thread would be cached for all of them); counts on
+    /// counting threads.
+    struct CountOnThread;
+
+    impl Subscriber for CountOnThread {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= Level::WARN
+        }
+        fn max_level_hint(&self) -> Option<LevelFilter> {
+            Some(LevelFilter::WARN)
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            if *event.metadata().level() != Level::WARN
+                || !COUNTING.try_with(Cell::get).unwrap_or(false)
+            {
+                return;
+            }
+            let _ = WARNINGS.try_with(|count| count.set(count.get() + 1));
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
     }
 }
 
@@ -2443,14 +2525,14 @@ fn a_transport_under_other_names_does_not_set_the_mark() {
 #[test]
 fn two_transports_of_the_same_names_keep_the_mark_until_both_drop() {
     let names = Names::tagged(&tag());
-    assert!(!transport_alive(&names));
+    assert!(!transport_started(&names));
     let first = TransportMark::new(&names);
     let second = TransportMark::new(&names);
-    assert!(transport_alive(&names));
+    assert!(transport_started(&names));
     drop(first);
-    assert!(transport_alive(&names));
+    assert!(transport_started(&names));
     drop(second);
-    assert!(!transport_alive(&names));
+    assert!(!transport_started(&names));
 }
 
 /// Any process of the user can set `Wake`, and each `Wake` scans: the
@@ -2492,4 +2574,47 @@ fn a_storm_of_wake_reads_a_failing_registry_once_a_scan_interval() {
         assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
     }
     assert_eq!(script.calls(), 1);
+}
+
+/// The answer of each read, a scan interval apart: a warning when it turns
+/// to not registered or unreadable, none when it repeats, none for
+/// registered. Counted on the watch's worker thread, which starts counting
+/// in the hook after its first turn (a scan with no record, which warns
+/// nothing) and hands out its count after every turn.
+#[test]
+fn the_watch_warns_once_per_change_of_the_registration_answer() {
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&warnings);
+    let started = AtomicBool::new(false);
+    let seams = Seams {
+        hook: Arc::new(move |_, _, _| {
+            if !started.swap(true, Ordering::SeqCst) {
+                warn_count::count_this_thread();
+            }
+            seen.store(warn_count::warnings_of_this_thread(), Ordering::SeqCst);
+        }),
+        ..Seams::default()
+    };
+    let script = Script::new(Registered::No);
+    let watched = watched_checked(&tag(), script.check(), seams);
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(6, 30);
+    let answers = [
+        Registered::No,
+        Registered::No,
+        Registered::Undecided(5),
+        Registered::Undecided(5),
+        Registered::Yes,
+        Registered::No,
+    ];
+    for (read, answer) in (0_u64..).zip(answers) {
+        script.set(answer);
+        reader.beat_record(6);
+        watched.watch.set_now(at(900 * read));
+        reader.set_wake();
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+    }
+    assert_eq!(script.calls(), 6);
+    assert_eq!(warnings.load(Ordering::SeqCst), 3);
 }

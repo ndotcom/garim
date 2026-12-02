@@ -29,11 +29,12 @@
 //! in a process that streams (a browser's video capture service outlives
 //! the tab) and keep its record beating, and its count must not read as a
 //! reader of Garim Camera (ADR-0012). It asks only while no transport of
-//! the same names feeds in this process (`objects::transport_alive`): a
-//! transport feeds only after its start's check found the filter
-//! registered, and a filter unregistered while the host feeds is noticed
-//! at its next start (ADR-0021), so a feeding host's count is what the
-//! table says. A transport that is not feeding (the filter absent, its
+//! the same names is started (holds `Frames`) in this process
+//! (`objects::transport_started`): a transport starts only after its
+//! start's check found the filter registered (or this transport does not
+//! check), and a filter unregistered while the host feeds is noticed at
+//! its next start (ADR-0021), so a started host's count is what the table
+//! says. A transport that is not started (the filter absent, its
 //! registration unreadable, `Frames` held by another program) leaves the
 //! watch asking. An answer is reused while it is younger than a claimed
 //! scan interval, so a storm of `Wake` reads the registry about once a
@@ -43,7 +44,7 @@
 //! created; a scan that found records gives `Known(n)` with `n > 0` only
 //! when the last registration answer, read at most one claimed scan
 //! interval before, said registered, or when it did not ask (a watch
-//! without a check, or a transport of its names feeding); and a
+//! without a check, or a transport of its names started); and a
 //! count older than two scan intervals on the watch's own clock reads
 //! `Unknown`. Nothing is zeroed on drop: readers judge a host
 //! by its beat. Only fixed text and Win32 codes are logged, never a SID, a
@@ -57,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use super::camera::product_registration;
 use super::layout::{HOST_BEAT_PERIOD_MS, ReaderMemory};
-use super::objects::{CreateError, Descriptors, Names, TableObjects, transport_alive};
+use super::objects::{CreateError, Descriptors, Names, TableObjects, transport_started};
 use super::readers;
 use super::registered::{Registered, decide};
 use super::sys::{self, Handle, RegistrationKeys, SysError, View, Waited};
@@ -83,8 +84,8 @@ pub(super) static PROCESS_WATCH: AtomicBool = AtomicBool::new(false);
 /// seconds of held names [`ReaderWatch::held`] is true. A scan that finds
 /// a record while Garim Camera's filter is not registered, or while its
 /// registration cannot be read, gives `Unknown` instead of the count,
-/// except while a transport of this process feeds (its start's check
-/// covers it, ADR-0021). `None` too when
+/// except while a transport of this process is started (its start's
+/// check covers it, ADR-0021). `None` too when
 /// the token, the stop event or the thread cannot be had; the process has
 /// then used its one watch. With `None` the host has no reader count on
 /// Windows: the transport reports none.
@@ -321,10 +322,10 @@ impl Watch {
     /// `Known(n)` from the last scan; `Unknown` while the names are held,
     /// before the first scan, after a failed step until the next scan,
     /// when the last scan is more than two seconds old, and when the last
-    /// scan found a record while no transport of these names fed and the
-    /// last registration answer, read at most one claimed scan interval
-    /// before, said not registered or could not be read. Two atomic loads
-    /// and a clock read; any thread; never blocks.
+    /// scan found a record while no transport of these names was started
+    /// and the last registration answer, read at most one claimed scan
+    /// interval before, said not registered or could not be read. Two
+    /// atomic loads and a clock read; any thread; never blocks.
     pub(crate) fn readers(&self) -> ReaderCount {
         let shared = &self.shared;
         if shared.held.load(Ordering::Acquire) {
@@ -602,8 +603,8 @@ fn log_registration(answer: Registered) {
 }
 
 /// One scan at `now`, its result published. A scan that found records
-/// asks `check` first unless a transport of `names` feeds, and its count
-/// is stored only with that answer. A damaged header makes the
+/// asks `check` first unless a transport of `names` is started, and its
+/// count is stored only with that answer. A damaged header makes the
 /// count `Unknown`, has its identity words written again (the beat kept)
 /// and the next turn scan again.
 fn scan(
@@ -625,7 +626,7 @@ fn scan(
             // The count is published before the scan time, so a fresh time
             // never comes with an older count (`readers` loads the time
             // with `Acquire`, then the count).
-            let answer = if found.count != 0 && !transport_alive(names) {
+            let answer = if found.count != 0 && !transport_started(names) {
                 check.answer(now)
             } else {
                 None
