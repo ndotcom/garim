@@ -121,6 +121,36 @@ pub(crate) fn list_cameras(
     Ok(cameras)
 }
 
+/// What the listing's rule says of one node, for the arrival watcher
+/// (`arrival.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Probe {
+    /// The listing would list it.
+    Camera,
+    /// Never a camera: Garim Camera's, not a capture node, a metadata
+    /// node, or a node whose `QUERYCAP` failed. Not asked again.
+    NotACamera,
+    /// `open` refused access (`EACCES`, `EPERM`); may open later.
+    RefusedForAccess,
+    /// `open` failed otherwise (busy, gone).
+    Failed,
+}
+
+/// [`list_cameras`]'s rule for `node` alone: Garim Camera is refused by
+/// its sysfs name before any open, then [`OpenNode::camera`] decides. The
+/// node is closed before this returns, on every path.
+pub(crate) fn probe(calls: &impl Calls, node: &Path) -> Probe {
+    match OpenNode::camera(calls, node) {
+        Ok(open) => {
+            drop(open);
+            Probe::Camera
+        }
+        Err(Refused::NotACamera) => Probe::NotACamera,
+        Err(Refused::Open(Errno(libc::EACCES | libc::EPERM))) => Probe::RefusedForAccess,
+        Err(Refused::Open(_)) => Probe::Failed,
+    }
+}
+
 /// The modes of the camera at `node`. Fails with `NotFound` when it is
 /// not a camera or goes away (`ENODEV`) while listing, and with the kind
 /// of its `open` errno otherwise; any other failing enumeration ends that

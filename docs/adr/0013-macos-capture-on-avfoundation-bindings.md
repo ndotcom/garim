@@ -174,6 +174,48 @@ before:
   along. The application turns an arrival into a retry for a start that
   found no camera and into a reopen request for a running loop whose
   camera is gone (the same device only).
+  Linux implements it (2026-12-02) by reading, with inotify, the
+  directory of persistent names udev keeps for video devices,
+  `/dev/v4l/by-path/`, as Firefox's copy of libwebrtc does
+  (`third_party/libwebrtc/modules/video_capture/linux/device_info_v4l2.cc`
+  at mozilla-firefox/firefox f8af3e0, which watches it for `IN_CREATE`;
+  Garim also takes `IN_MOVED_TO` and acts on a link's final name,
+  because today's udev writes a temporary name and renames it). OBS,
+  Chromium, libcamera and PipeWire learn of a new device from a udev
+  monitor, a netlink socket, which ADR-0010 does not name; that way is
+  not taken. A new link's target must be `/dev/video<digits>` among the
+  nodes the listing reads, and not Garim Camera; the watcher then opens
+  that node to ask `VIDIOC_QUERYCAP` (once; again at each attribute
+  change while the node refuses it for access), as the listing does and as
+  udev's own `v4l_id` has just done (`src/udev/v4l_id/v4l_id.c` L74-83
+  at systemd a366433), and closes it before it calls `notify`. It sets
+  no format, requests no buffer and starts no stream, so this is not
+  "opening the camera" in the sense of ADR-0012's rules 2 and 3;
+  whether any camera shows its light on a bare open is hardware and is
+  checked by hand. udev makes the link before the seat's access list
+  reaches the node: measured in the Ubuntu 26.04 guest as the seat's
+  user without group `video`, the node answered `EACCES` when its link
+  first existed in 5 of 5 runs and opened 2.5 to 198 ms later (with
+  group `video` it opened at once, 12 of 12 on Ubuntu and Debian 13);
+  so a node that refuses for access is remembered and asked again when
+  the watch on `/dev` reports an attribute change of it (the node
+  itself cannot be watched: `inotify_add_watch` needs read access to
+  the file; PipeWire watches the node itself,
+  `spa/plugins/v4l2/v4l2-udev.c` L96-103 at b7779e8, which fails for a
+  node the user cannot read). Checked on the
+  real backend in both guests with a listener that counts notices:
+  loading the kernel's test camera gives one notice, loading a
+  loopback module with Garim Camera and another device gives none,
+  and unloading and loading the test camera again gives one more, the
+  same for a user in group `video` and, on Ubuntu, for the seat's user
+  without it (the Debian guest has no desktop session, so there such a
+  user cannot open the node at all and gets no notice). Not reported: a device udev gives no by-path
+  name (another program's v4l2loopback device); a camera that was
+  present when the watch was placed, or whose link was not seen, and
+  only becomes openable later (the access list moving to this user on
+  a switch of the active session); cameras present when the
+  watch is placed. A USB camera's link was not measured: the guests
+  have none.
 
 None of them changes what a frame is or where it goes: an error on any of
 these paths is a capture error, and the pipeline answers a capture

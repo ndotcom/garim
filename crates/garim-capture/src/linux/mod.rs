@@ -6,11 +6,14 @@
 //!
 //! It lists cameras (`nodes.rs`) and opens one in YUYV or Motion-JPEG
 //! (`stream.rs`), the latter decoded to BGRA inside the backend by
-//! `zune-jpeg` (`mjpeg.rs`).
+//! `zune-jpeg` (`mjpeg.rs`), and reports cameras that arrive by watching
+//! udev's links in `/dev/v4l/by-path` with inotify (`arrival.rs`).
 //!
 //! Invariants: `unsafe` stays in `calls.rs`; only `/dev/video*` entries are
 //! ever opened as devices, and each one's sysfs name
-//! (`/sys/class/video4linux/video<N>/name`) is read first; no pixel, card name, bus or path is logged. The wake pipe
+//! (`/sys/class/video4linux/video<N>/name`) is read first; of
+//! `/dev/v4l/by-path` only the names and the link targets are read, never
+//! a link opened; no pixel, card name, bus or path is logged. The wake pipe
 //! (`Calls::wake_pipe`) is made with `pipe2(O_CLOEXEC | O_NONBLOCK)`, has
 //! both ends in this process, is never inherited and carries one byte and
 //! no frame data: an in-process wake-up, not inter-process communication
@@ -18,6 +21,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod arrival;
 mod calls;
 mod choose;
 mod mjpeg;
@@ -34,7 +38,9 @@ use garim_core::{CaptureErrorKind, StageError};
 use self::calls::Real;
 pub use self::calls::boottime_now as capture_now;
 use self::stream::{Bounds, Running};
-use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
+use crate::capture::{
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, OnArrival,
+};
 use crate::handoff::FrameReceiver;
 
 /// Where the kernel's V4L2 nodes are.
@@ -87,6 +93,30 @@ impl Capture for V4l2 {
         let node = known_node(device)?;
         let (running, receivers) = stream::start(Real, node, request, Bounds::REAL)?;
         Ok((V4l2Camera { running }, receivers))
+    }
+
+    /// Reports a camera whose udev link appears in `/dev/v4l/by-path`
+    /// after the first call, when the listing would list it (`arrival.rs`):
+    /// never Garim Camera, a node that is no camera, or a camera present
+    /// at the first call. A node refused for access is asked again at each
+    /// change of its attributes, seen through the watch on `/dev` (a node
+    /// that refuses access cannot itself be watched: `inotify_add_watch(2)`,
+    /// `EACCES`); an overflow of the watch is reported as an
+    /// arrival. A device with no by-path name is not reported. The watches
+    /// are placed before this returns; `notify` runs on the thread
+    /// `garim-arrival`. A watch or thread that cannot be made is one
+    /// warning, and nothing is reported. Never fails.
+    ///
+    /// The call itself opens and lists nothing: it places inotify watches
+    /// on the three directories. The watcher it starts opens each new
+    /// camera node only to ask `VIDIOC_QUERYCAP` and closes it before
+    /// `notify` runs (and again at each attribute change while the node
+    /// refuses access); it sets no format, requests no buffer and starts no
+    /// stream. It never opens Garim Camera's node as a camera: that node is
+    /// refused by its sysfs name before any open, and one whose name cannot
+    /// be read is closed after `QUERYCAP` names it.
+    fn on_arrival(&self, notify: OnArrival) {
+        arrival::listen(notify);
     }
 }
 
