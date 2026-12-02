@@ -105,7 +105,7 @@ the lanes, the paths each owns and the session that holds each.
   directories of its OWN scratch directory. Still not removed that way:
   a worktree itself; another session's scratch directory or worktree
   (that session is asked to clean its own); another project's
-  directories; a guest's disk or image; anything under `~/.garim-notes`
+  directories; anything under `~/.garim-notes`
   or `~/.garim-vm`; the only copy of a result. Every removal names its
   path literally and in full, with `rm -r` and no force option, and is
   reported with what it freed. `cargo clean` and a forced recursive
@@ -127,23 +127,36 @@ the lanes, the paths each owns and the session that holds each.
   settings (maintainer, 2026-12-01 and again 2026-12-02). What was
   changed in a guest is recorded where the run is reported.
 - This is for the guests only. No `sudo` on the Mac host.
-- A password is never typed, read or stored by an agent. When a guest
+- A password is never typed by an agent, and the maintainer's and the
+  Mac's are never read or stored either (a guest's own credentials: the
+  last item of this list). When a guest
   asks for one, the agent says so and names the one-time step that
   removes the prompt (passwordless `sudo` for the guest's user); it does
   not ask again whether the action is allowed.
 - Workers reach a guest only through the orchestrator's wrapper scripts
   and never read the files that hold a guest's address or keys.
 - The guests are the sessions' to do with as the work needs (maintainer,
-  2026-12-02, evening: "게스트는 네 맘대로 해도 돼", asked to have it
-  written down). That includes making a desktop session of a guest come
-  up without the maintainer at its console (automatic log-on, a local
-  test account), rebooting it, and installing or removing what a test
-  needs, each recorded where the run is reported. The reading of its
-  limit is the coordinator's, not the maintainer's words: the rule on
-  passwords above still holds (an agent may remove the need for a
-  password in a guest; it does not type, read or store one); a guest
-  still belongs to its lane; a guest's disk or image is still not
-  deleted; and nothing of this reaches the Mac host.
+  2026-12-02, evening, asked to have it written down: "게스트는 네
+  맘대로 해도 돼", and then: "게스트는 애초에 네가 만든거고 메인pc랑
+  관계가 없어. 네가 비번을 읽든 말든 위험이 없다고. 삭제해도 되고
+  알아서 모든걸 다 해도 돼"). The guests were made by the sessions and
+  hold nothing of the maintainer's. So, without asking: a desktop
+  session of a guest may be brought up without the maintainer
+  (automatic log-on, a local test account); a guest may be rebooted,
+  changed, rebuilt, and deleted with its disk and image, by the lane it
+  belongs to or by the coordinator, the path named literally and in
+  full with `rm -r` and no force option, after looking at what is there
+  and after whatever result only it holds has been copied out; and a
+  guest's own credentials may be read and used by the session that
+  works in it. Each such step is recorded where the run is reported.
+  Two limits remain, and they are the agents' own, not the
+  maintainer's: an agent does not type a password into a log-in prompt
+  (it makes the prompt unnecessary instead: keys, automatic log-on, an
+  account without a password), and a guest's credentials are never
+  printed, logged or put into the repository, an issue or a pull
+  request. A guest still belongs to its lane, and nothing of this
+  reaches the Mac host: no `sudo` there, and no password of the
+  maintainer's or of the Mac is ever handled.
 
 ## Review
 
