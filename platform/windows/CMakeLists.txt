@@ -103,3 +103,6 @@ foreach(name media_types pin connect registration transport_layout
 endforeach()
 set_tests_properties(section_check PROPERTIES
   ENVIRONMENT "GARIM_SEEDS_DIR=${GARIM_SEEDS_DIR}")
+# A watchdog: connect_test asks the pin from inside the allocator's Commit,
+# which hangs if QueryAccept takes a lock Pause holds.
+set_tests_properties(connect PROPERTIES TIMEOUT 60)
