@@ -194,7 +194,9 @@ frame is common, a bound on it is not.
 - Where a hold does end, what follows is black or a placeholder, never a
   blur: a muted track gives black frames
   (<https://www.w3.org/TR/2026/CRD-mediacapture-streams-20261119/>);
-  OBS's virtual camera shows its placeholder.
+  OBS's virtual camera shows its placeholder image, or mid-grey
+  without one, when OBS is not sending
+  (<https://github.com/obsproject/obs-studio/blob/0b2c85845e20f41c612cfe2583e380bd436b6b3c/plugins/win-dshow/virtualcam-module/virtualcam-filter.cpp#L293-L319>).
 - obs-backgroundremoval reuses its last mask with no age limit when
   inference fails, and passes the raw frame through when rendering
   fails: the behaviour Garim's invariant exists to avoid
