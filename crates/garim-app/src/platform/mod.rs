@@ -319,10 +319,25 @@ pub(crate) enum Address {
     Homepage,
     /// The maker's e-mail address, opened in the mail client.
     Email,
+    /// The system's camera-privacy pane, where the user turns on camera
+    /// access for Garim (macOS) or for desktop apps (Windows).
+    CameraSettings,
 }
+
+/// The Camera pane of macOS's System Settings, in the form Chromium opens.
+const MACOS_CAMERA_PANE: &str =
+    "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Camera";
+
+/// The camera-privacy page of Windows' Settings (Microsoft's table of
+/// `ms-settings:` addresses; Chromium and Signal open the same).
+const WINDOWS_CAMERA_PANE: &str = "ms-settings:privacy-webcam";
 
 impl Address {
     /// The address itself, with its scheme.
+    ///
+    /// [`Address::CameraSettings`] is the macOS pane in a macOS build and
+    /// the Windows page in any other: Linux has no such place, but [`open`]
+    /// does nothing there, so its text is never handed to anything.
     #[cfg_attr(
         all(target_os = "linux", not(test)),
         expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
@@ -331,16 +346,18 @@ impl Address {
         match self {
             Address::Homepage => "https://netwalk.me",
             Address::Email => "mailto:sh@netwalk.me",
+            Address::CameraSettings if cfg!(target_os = "macos") => MACOS_CAMERA_PANE,
+            Address::CameraSettings => WINDOWS_CAMERA_PANE,
         }
     }
 }
 
 /// Hands `address` to the system's handler for it (the browser, the mail
-/// client). On Windows it returns at once (the call runs on a thread of
-/// its own); on macOS it waits for the system's answer. A failure is one
-/// warning line that names the kind of address and never its text;
-/// nothing is retried. On Linux it does nothing (ADR-0010) and the
-/// window offers no link.
+/// client, the system's settings). On Windows it returns at once (the
+/// call runs on a thread of its own); on macOS it waits for the system's
+/// answer. A failure is one warning line that names the kind of address
+/// and never its text; nothing is retried. On Linux it does nothing
+/// (ADR-0010) and the window offers no link.
 ///
 /// Never call this from an elevated process (the installer must not):
 /// the handler for an address is looked up per user, which is a known
@@ -414,7 +431,7 @@ mod tests {
         }
     }
 
-    const ADDRESSES: [Address; 2] = [Address::Homepage, Address::Email];
+    const ADDRESSES: [Address; 3] = [Address::Homepage, Address::Email, Address::CameraSettings];
 
     #[test]
     fn the_opened_addresses_are_the_shown_ones() {
@@ -423,11 +440,33 @@ mod tests {
         assert_eq!(Address::Email.text(), format!("mailto:{EMAIL}"));
     }
 
+    /// Both panes' texts on every host; `text()` gives this build's.
+    #[test]
+    fn the_camera_settings_address_is_this_systems_pane() {
+        assert_eq!(
+            MACOS_CAMERA_PANE,
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Camera"
+        );
+        assert_eq!(WINDOWS_CAMERA_PANE, "ms-settings:privacy-webcam");
+        let expected = if SYSTEM == System::Macos {
+            MACOS_CAMERA_PANE
+        } else {
+            WINDOWS_CAMERA_PANE
+        };
+        assert_eq!(Address::CameraSettings.text(), expected);
+    }
+
+    /// The web and mail addresses are `https://` and `mailto:`; only the
+    /// camera pane may use a settings scheme.
     #[test]
     fn the_addresses_have_their_schemes() {
         for address in ADDRESSES {
             let text = address.text();
-            let scheme = ["https://", "mailto:"]
+            let allowed: &[&str] = match address {
+                Address::Homepage | Address::Email => &["https://", "mailto:"],
+                Address::CameraSettings => &["x-apple.systempreferences:", "ms-settings:"],
+            };
+            let scheme = allowed
                 .iter()
                 .filter(|scheme| text.starts_with(**scheme))
                 .count();

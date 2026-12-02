@@ -59,9 +59,10 @@ state-panel-permission-title =
         [windows] 카메라 권한이 꺼져 있어요
        *[linux] 카메라를 열 권한이 없어요
     }
+# draft (K2b2a-1): the macos variant's second sentence
 state-panel-permission-body =
     { $system ->
-        [macos] 시스템 설정에서 가림의 카메라 사용을 켜 주세요
+        [macos] 시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요
         [windows] 설정에서 데스크톱 앱의 카메라 사용을 켜 주세요
        *[linux] 이 계정이 카메라를 쓸 수 있는지 확인해 주세요
     }

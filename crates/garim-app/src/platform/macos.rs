@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn every_address_parses_as_a_url() {
-        for address in [Address::Homepage, Address::Email] {
+        for address in [Address::Homepage, Address::Email, Address::CameraSettings] {
             let parsed = NSURL::URLWithString(&NSString::from_str(address.text()));
             let parsed = parsed.unwrap_or_else(|| panic!("{address:?}"));
             let text = parsed.absoluteString().map(|text| text.to_string());
