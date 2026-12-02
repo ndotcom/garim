@@ -68,12 +68,25 @@ pub(crate) fn bounds(node: &Node) -> Rect {
 
 /// Runs one pass of `ui` at the window's first size with `events`.
 pub(crate) fn frame(ctx: &egui::Context, events: Vec<Event>, ui: impl FnMut(&mut Ui)) -> Tree {
+    frame_high(ctx, (tokens::WINDOW_HEIGHT, true), events, ui)
+}
+
+/// Runs one pass of `ui` at the window's first width, with `events`, at
+/// `height` and with the window `focused` or not (egui's `RawInput`
+/// reports a focused window unless told otherwise).
+pub(crate) fn frame_high(
+    ctx: &egui::Context,
+    (height, focused): (f32, bool),
+    events: Vec<Event>,
+    ui: impl FnMut(&mut Ui),
+) -> Tree {
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(
             Pos2::ZERO,
-            vec2(tokens::size::WINDOW_WIDTH, tokens::WINDOW_HEIGHT),
+            vec2(tokens::size::WINDOW_WIDTH, height),
         )),
         events,
+        focused,
         ..RawInput::default()
     };
     let mut output = ctx.run_ui(input, ui);

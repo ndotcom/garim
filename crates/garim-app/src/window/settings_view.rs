@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The body of the Settings screen, which replaces the main view in the
 //! same window under a top bar with a back button (`docs/ui-spec.md`
-//! section 7). Its rows come with later steps; for now the body holds only
-//! the bare-face warning.
+//! section 7): a scrolling list of 영상에서 얼굴을 못 찾을 때, 가리는 범위
+//! and the 가림 정보 row that opens About. The other rows of ui-spec 7 come
+//! with later steps.
 //!
 //! Invariants:
 //! - While a bare face is sent or may be held by a reader, the state
@@ -10,12 +11,37 @@
 //!   in the main view's strip look, with no close button (ui-spec 6;
 //!   ADR-0004): the main view, which says it there, is not on screen.
 //! - Nothing here reads the keeper or a picture: the caller passes the
-//!   formatted sentence.
+//!   formatted sentence and the settings to show.
+//! - Nothing here stores a choice: the view returns it. 그대로 보여주기,
+//!   the one option that sends a bare face, is never returned as a choice
+//!   and never shown as chosen until it is stored; it is returned as a
+//!   question for the caller to ask (ADR-0004: the user's setting decides,
+//!   and only on purpose).
+//! - Each radio setting is one [`group_asking`] (one Tab stop, arrows
+//!   choose, ui-spec 8) over whole rows, driven by its slice of options:
+//!   nothing assumes how many there are or where one sits.
+//! - Sizes and colours are `design/components.css`'s (`.list-header`,
+//!   `.row`, `.detail`, `.suffix`, `.note`, `.radiomark`) through
+//!   [`tokens`]; text wraps to the window's width and never widens it.
 
-use egui::{CornerRadius, Margin, Ui};
+use std::sync::Arc;
 
+use egui::TextWrapMode;
+use egui::accesskit::Role;
+use egui::{
+    Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Sense, Stroke,
+    Ui, WidgetInfo, WidgetText, pos2, vec2,
+};
+use garim_core::CoverMargin;
+
+use crate::i18n::Strings;
+use crate::settings::{FaceLost, UserSettings};
 use crate::theme::fonts;
-use crate::theme::tokens::{self, radius, space};
+use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
+use crate::window::group::{self, Item, ItemLook, focus_ring, group_asking};
+
+const WRAP: TextWrapMode = TextWrapMode::Wrap;
+const CUT: TextWrapMode = TextWrapMode::Truncate;
 
 /// The screen's title in the top bar.
 pub(crate) const TITLE_ID: &str = "settings-title";
@@ -23,14 +49,393 @@ pub(crate) const TITLE_ID: &str = "settings-title";
 /// The identifiers of `settings.ftl`, for the tests that hold the files
 /// and the code to the same list.
 #[cfg(test)]
-pub(crate) const SETTINGS_IDS: &[&str] = &[TITLE_ID];
+pub(crate) const SETTINGS_IDS: &[&str] = &[
+    TITLE_ID,
+    FACE_LOST_ID,
+    FACE_LOST[0].label_id,
+    FACE_LOST[1].label_id,
+    FACE_LOST[2].label_id,
+    FACE_LOST_NOTE_ID,
+    AS_IS_DETAIL_ID,
+    CONFIRM_TITLE_ID,
+    CONFIRM_BODY_ID,
+    CONFIRM_KEEP_ID,
+    CONFIRM_SHOW_ID,
+    MARGIN_ID,
+    MARGINS[0].label_id,
+    MARGINS[1].label_id,
+    MARGINS[2].label_id,
+    ABOUT_ID,
+];
+
+const FACE_LOST_ID: &str = "settings-face-lost";
+const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
+const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
+const MARGIN_ID: &str = "settings-margin";
+const ABOUT_ID: &str = "settings-about";
+
+/// The confirmation shown before 그대로 보여주기 is stored: its title, its
+/// sentence, the button that keeps the cover and the one that stores it.
+pub(crate) const CONFIRM_TITLE_ID: &str = "confirm-as-is-title";
+pub(crate) const CONFIRM_BODY_ID: &str = "confirm-as-is-body";
+pub(crate) const CONFIRM_KEEP_ID: &str = "confirm-as-is-keep";
+pub(crate) const CONFIRM_SHOW_ID: &str = "confirm-as-is-show";
+
+/// One option of a radio setting: the value it stores, its name, whether
+/// choosing it asks the user first, and a line shown under its name.
+pub(crate) struct Choice<T> {
+    pub(crate) value: T,
+    pub(crate) label_id: &'static str,
+    pub(crate) asks_first: bool,
+    pub(crate) detail_id: Option<&'static str>,
+}
+
+/// 영상에서 얼굴을 못 찾을 때, in ui-spec 7's order. Only the option that
+/// sends a bare face asks first (Signal and Firefox ask only before a
+/// setting that lowers a protection).
+pub(crate) const FACE_LOST: &[Choice<FaceLost>] = &[
+    Choice {
+        value: FaceLost::Blur,
+        label_id: "settings-face-lost-blur",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: FaceLost::Cover,
+        label_id: "settings-face-lost-cover",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: FaceLost::AsIs,
+        label_id: "settings-face-lost-as-is",
+        asks_first: true,
+        detail_id: Some(AS_IS_DETAIL_ID),
+    },
+];
+
+/// 가리는 범위, in ui-spec 7's order; nothing asks.
+const MARGINS: &[Choice<CoverMargin>] = &[
+    Choice {
+        value: CoverMargin::Generous,
+        label_id: "settings-margin-generous",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: CoverMargin::Snug,
+        label_id: "settings-margin-snug",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: CoverMargin::VeryGenerous,
+        label_id: "settings-margin-very-generous",
+        asks_first: false,
+        detail_id: None,
+    },
+];
+
+/// The 영상에서 얼굴을 못 찾을 때 group's id, so the caller can give it the
+/// keyboard focus back when its confirmation closes.
+pub(crate) fn face_lost_group() -> Id {
+    Id::unique("garim-settings-face-lost")
+}
+
+/// What the user did on the Settings screen in one pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct SettingsOutput {
+    /// The settings with this pass's choice applied, when one was made.
+    pub(crate) chosen: Option<UserSettings>,
+    /// 그대로 보여주기 was picked: the caller asks before storing it.
+    pub(crate) ask_as_is: bool,
+    /// The 가림 정보 row was activated.
+    pub(crate) about_clicked: bool,
+}
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
-/// the top. Never fails.
-pub(crate) fn settings_view(ui: &mut Ui, warning: Option<&str>) {
+/// the top, then the list showing `user`. Never fails.
+pub(crate) fn settings_view(
+    ui: &mut Ui,
+    strings: &Strings,
+    user: &UserSettings,
+    warning: Option<&str>,
+) -> SettingsOutput {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
+    egui::ScrollArea::vertical()
+        .id_salt("garim-settings-list")
+        .auto_shrink([false; 2])
+        .show(ui, |ui| list(ui, strings, user))
+        .inner
+}
+
+/// The rows, top to bottom: 영상에서 얼굴을 못 찾을 때 and its note,
+/// 가리는 범위, 가림 정보.
+fn list(ui: &mut Ui, strings: &Strings, user: &UserSettings) -> SettingsOutput {
+    // The rows carry their own padding, as the CSS's do.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut out = SettingsOutput::default();
+    let mut next = *user;
+    let id = face_lost_group();
+    match choice_rows(ui, strings, id, FACE_LOST_ID, FACE_LOST, user.face_lost) {
+        Some(choice) if choice.asks_first => out.ask_as_is = true,
+        Some(choice) => next.face_lost = choice.value,
+        None => {}
+    }
+    note(ui, &strings.label(FACE_LOST_NOTE_ID));
+    let margin = Id::unique("garim-settings-margin");
+    if let Some(choice) = choice_rows(ui, strings, margin, MARGIN_ID, MARGINS, user.margin) {
+        next.margin = choice.value;
+    }
+    out.chosen = (next != *user).then_some(next);
+    ui.add_space(space::X4);
+    out.about_clicked = about_row(ui, strings);
+    out
+}
+
+/// One radio setting: its header (`.list-header`) and one row (`.row`)
+/// per option, the option's name and its line under it on the left and
+/// the radio mark (`.radiomark`) on the right, as the group `id` named by
+/// the message `label_id`, showing `current`. The rows are whole items of
+/// the group: one Tab stop, the arrows choose, a click anywhere on a row
+/// chooses it. Returns the option picked in this pass when it differs from
+/// `current`; one that asks first is returned but not shown as chosen, so
+/// the caller asks before storing it. Nothing here counts the options or
+/// gives one a place.
+pub(crate) fn choice_rows<'a, T: Copy + PartialEq>(
+    ui: &mut Ui,
+    strings: &Strings,
+    id: Id,
+    label_id: &str,
+    options: &'a [Choice<T>],
+    current: T,
+) -> Option<&'a Choice<T>> {
+    if options.is_empty() {
+        return None;
+    }
+    let label = strings.label(label_id);
+    let width = ui.available_width();
+    let header_width = width - 2.0 * space::X4;
+    let header = text(ui, &label, &tokens::T4_BOLD, header_width, WRAP, false);
+    let rows: Vec<RowText> = options
+        .iter()
+        .map(|option| row_text(ui, strings, option, width))
+        .collect();
+    let header_height = space::X4 + header.size().y + space::X2;
+    let total = header_height + rows.iter().map(RowText::height).sum::<f32>();
+    let (whole, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
+    let header_at = whole.min + vec2(space::X4, space::X4);
+    ui.painter().galley(header_at, header, Color32::PLACEHOLDER);
+    let area = Rect::from_min_max(pos2(whole.left(), whole.top() + header_height), whole.max);
+    let items = stacked(area, &rows);
+    let chosen = options.iter().position(|o| o.value == current).unwrap_or(0);
+    let palette = tokens::palette(ui.ctx().theme());
+    let asks = |index: usize| options[index].asks_first;
+    let paint = |painter: &Painter, index: usize, item: &Item<'_>, look: ItemLook| {
+        paint_row(painter, item.rect, &rows[index], look, palette);
+    };
+    let picked = group_asking(ui, id, area, &label, &items, chosen, asks, paint);
+    describe_details(ui, strings, id, options);
+    picked.map(|index| &options[index])
+}
+
+/// What one row shows: its name (`t5-regular`), and its line under the
+/// name (`.detail`, `t3-regular`, muted), each wrapped to the row's text
+/// width, so a longer language makes the row taller, never wider.
+struct RowText {
+    /// The option's name, which is also its item's accessible name.
+    label: String,
+    name: Arc<Galley>,
+    detail: Option<Arc<Galley>>,
+}
+
+impl RowText {
+    /// `.row`: 12 above and below the body, at least 46; `.body`'s gap of
+    /// 2 between the name and its line.
+    fn height(&self) -> f32 {
+        let detail = self
+            .detail
+            .as_ref()
+            .map_or(0.0, |detail| DETAIL_GAP + detail.size().y);
+        let body = self.name.size().y + detail;
+        (2.0 * space::X3 + body).max(size::ROW_MIN)
+    }
+}
+
+/// `.body`'s gap between a row's name and its line.
+const DETAIL_GAP: f32 = 2.0;
+/// `.radiomark`'s side.
+const RADIOMARK: f32 = 24.0;
+/// `.radiomark.on::after`'s side: the dot in the chosen mark.
+const RADIOMARK_DOT: f32 = 10.0;
+/// `.row .body`'s `padding-right`, between the text and the mark.
+const BODY_END: f32 = 10.0;
+/// How far inside a row its focus ring is drawn, so the list's clip at the
+/// window's edges never cuts it.
+const RING_INSET: f32 = 4.0;
+
+fn row_text<T>(ui: &Ui, strings: &Strings, option: &Choice<T>, width: f32) -> RowText {
+    let room = width - 2.0 * space::X4 - RADIOMARK - BODY_END;
+    let label = strings.label(option.label_id);
+    let detail = option.detail_id.map(|id| strings.label(id));
+    RowText {
+        name: text(ui, &label, &tokens::T5_REGULAR, room, WRAP, false),
+        detail: detail.map(|line| text(ui, &line, &tokens::T3_REGULAR, room, WRAP, true)),
+        label,
+    }
+}
+
+/// The rows as the group's items: one under another from the top of
+/// `area`, each as wide as `area`.
+fn stacked(area: Rect, rows: &[RowText]) -> Vec<Item<'_>> {
+    let mut top = area.top();
+    rows.iter()
+        .map(|row| {
+            let size = vec2(area.width(), row.height());
+            let rect = Rect::from_min_size(pos2(area.left(), top), size);
+            top = rect.bottom();
+            Item {
+                name: &row.label,
+                rect,
+            }
+        })
+        .collect()
+}
+
+/// `text` in `token`'s style at `width`, wrapped or cut with an ellipsis
+/// as `wrap` says, in `fg-neutral`, or in `fg-neutral-muted` when `muted`.
+fn text(
+    ui: &Ui,
+    text: &str,
+    token: &TextToken,
+    width: f32,
+    wrap: TextWrapMode,
+    muted: bool,
+) -> Arc<Galley> {
+    let palette = tokens::palette(ui.ctx().theme());
+    let colour = if muted {
+        palette.fg_neutral_muted
+    } else {
+        palette.fg_neutral
+    };
+    let rich = fonts::rich(text, token).color(colour.color32());
+    WidgetText::from(rich).into_galley(ui, Some(wrap), width.max(0.0), FontSelection::Default)
+}
+
+/// One `.row`: the ring when the group has keyboard focus on it, the name
+/// and its line at the row's padding, the radio mark centred at its end.
+fn paint_row(painter: &Painter, rect: Rect, row: &RowText, look: ItemLook, palette: &Palette) {
+    if look.focus_ring {
+        focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
+    }
+    let at = rect.min + vec2(space::X4, space::X3);
+    painter.galley(at, Arc::clone(&row.name), Color32::PLACEHOLDER);
+    if let Some(detail) = &row.detail {
+        let below = at + vec2(0.0, row.name.size().y + DETAIL_GAP);
+        painter.galley(below, Arc::clone(detail), Color32::PLACEHOLDER);
+    }
+    let centre = pos2(rect.right() - space::X4 - RADIOMARK / 2.0, rect.center().y);
+    radiomark(painter, centre, look.chosen, palette);
+}
+
+/// `.radiomark` (24, a 1-point inner edge in `stroke-neutral-weak`), and
+/// `.radiomark.on` (filled `bg-brand-solid` with a 10-point dot in
+/// `fg-on-brand-solid`).
+fn radiomark(painter: &Painter, centre: Pos2, on: bool, palette: &Palette) {
+    let radius = RADIOMARK / 2.0;
+    if on {
+        painter.circle_filled(centre, radius, palette.bg_brand_solid.color32());
+        let dot = palette.fg_on_brand_solid.color32();
+        painter.circle_filled(centre, RADIOMARK_DOT / 2.0, dot);
+    } else {
+        let edge = Stroke::new(1.0, palette.stroke_neutral_weak.color32());
+        painter.circle_stroke(centre, radius - 0.5, edge);
+    }
+}
+
+/// Gives each option's item its line under the name as its accessible
+/// description, so a screen reader reads what the row says.
+fn describe_details<T>(ui: &Ui, strings: &Strings, id: Id, options: &[Choice<T>]) {
+    for (index, option) in options.iter().enumerate() {
+        if let Some(detail) = option.detail_id {
+            let line = strings.label(detail);
+            let item = group::item_id(id, index);
+            ui.ctx()
+                .accesskit_node_builder(item, |node| node.set_description(line));
+        }
+    }
+}
+
+/// `.note` under a group: `t3-regular`, muted, wrapped, 4 above, 16 below
+/// and at the sides; a label node, so a screen reader reads it in order.
+fn note(ui: &mut Ui, text: &str) {
+    let palette = tokens::palette(ui.ctx().theme());
+    let side = space::X4 as i8;
+    let margin = Margin {
+        left: side,
+        right: side,
+        top: space::X1 as i8,
+        bottom: side,
+    };
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let rich = fonts::rich(text, &tokens::T3_REGULAR).color(palette.fg_neutral_muted.color32());
+        ui.add(egui::Label::new(rich).wrap());
+    });
+}
+
+/// The version shown at the end of the 가림 정보 row: this build's own.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The 가림 정보 row, a link by the WAI-ARIA practices (it opens another
+/// screen, it changes no setting): focusable, a click, Enter or Space
+/// activates it, the focus ring shows while it has the focus. Its name on
+/// the left, the version (`.suffix`) and the chevron at its end; the
+/// version is also the link's description. Whether it was activated.
+fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
+    let palette = tokens::palette(ui.ctx().theme());
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
+    let response = ui.interact(rect, Id::unique("garim-settings-about"), Sense::click());
+    let name = strings.label(ABOUT_ID);
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, &name));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(VERSION));
+    let painter = ui.painter();
+    if response.has_focus() {
+        focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
+    }
+    let chevron_centre = pos2(rect.right() - space::X4 - CHEVRON / 2.0, rect.center().y);
+    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
+    chevron(painter, chevron_centre, stroke);
+    let version = text(ui, VERSION, &tokens::T4_REGULAR, f32::INFINITY, CUT, true);
+    let suffix_right = chevron_centre.x - CHEVRON / 2.0 - space::X1;
+    let suffix_left = suffix_right - version.size().x;
+    let centre_y = rect.center().y;
+    let version_at = pos2(suffix_left, centre_y - version.size().y / 2.0);
+    painter.galley(version_at, version, Color32::PLACEHOLDER);
+    let room = suffix_left - BODY_END - (rect.left() + space::X4);
+    let label = text(ui, &name, &tokens::T5_REGULAR, room, CUT, false);
+    let label_at = pos2(rect.left() + space::X4, centre_y - label.size().y / 2.0);
+    painter.galley(label_at, label, Color32::PLACEHOLDER);
+    response.clicked()
+}
+
+/// The chevron's box: the bar's icon box.
+const CHEVRON: f32 = 18.0;
+
+/// The chevron at the end of a link row, an own drawing in the 18-point
+/// box the bar's icons use: two strokes meeting at a point towards the
+/// trailing edge, 12 points tall.
+fn chevron(painter: &Painter, centre: Pos2, stroke: Stroke) {
+    let points = vec![
+        centre + vec2(-3.0, -6.0),
+        centre + vec2(3.0, 0.0),
+        centre + vec2(-3.0, 6.0),
+    ];
+    painter.line(points, stroke);
 }
 
 /// `text` in the look of the main view's strip (`bg-layer-floating`,
@@ -50,3 +455,6 @@ pub(crate) fn warning_strip(ui: &mut Ui, text: &str) {
             ui.add(egui::Label::new(rich).wrap());
         });
 }
+
+#[cfg(test)]
+mod tests;

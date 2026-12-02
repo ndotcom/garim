@@ -28,6 +28,9 @@
 //!   focus came from the keyboard (Tab or an arrow), as the web's
 //!   `:focus-visible` and WinUI do: any press or release inside the
 //!   group's area clears that mark.
+//! - An item that asks first ([`group_asking`]) is never painted or
+//!   described as chosen by the group itself: it is returned, and becomes
+//!   the chosen item only when the caller passes it back as `chosen`.
 
 use egui::accesskit::Role;
 use egui::{
@@ -68,12 +71,35 @@ pub(crate) fn group(
     label: &str,
     items: &[Item<'_>],
     chosen: usize,
+    paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
+) -> Option<usize> {
+    group_asking(ui, id, area, label, items, chosen, |_| false, paint)
+}
+
+/// [`group`], where the items for which `asks_first` is true are chosen
+/// only after the caller has asked the user. When an arrow, a click or an
+/// accessibility action picks such an item, its index is returned, but the
+/// group is painted and described with `chosen` unchanged, so no pass shows
+/// or announces it as selected before the caller has confirmed it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group's arguments plus the one predicate; a struct for one caller would only rename them"
+)]
+pub(crate) fn group_asking(
+    ui: &mut Ui,
+    id: Id,
+    area: Rect,
+    label: &str,
+    items: &[Item<'_>],
+    chosen: usize,
+    asks_first: impl Fn(usize) -> bool,
     mut paint: impl FnMut(&Painter, usize, &Item<'_>, ItemLook),
 ) -> Option<usize> {
     debug_assert!(chosen < items.len(), "chosen is out of range");
     let had_focus = ui.ctx().memory(|memory| memory.had_focus_last_frame(id));
     let (stepped, clicked) = members(ui, id, area, label, items, chosen);
-    let now = clicked.or(stepped).unwrap_or(chosen);
+    let picked = clicked.or(stepped).unwrap_or(chosen);
+    let now = if asks_first(picked) { chosen } else { picked };
     let pointer_inside = pointer_acted_in(ui, area);
     // egui drops the focus of a widget when the pointer acts elsewhere, and
     // judges that when the group's scope closes; asking now is not undone.
@@ -89,7 +115,13 @@ pub(crate) fn group(
         };
         paint(ui.painter(), index, item, look);
     }
-    (now != chosen).then_some(now)
+    (picked != chosen).then_some(picked)
+}
+
+/// The id of the item at `index` of the group `group`: its AccessKit node,
+/// for a caller that adds to the item's description.
+pub(crate) fn item_id(group: Id, index: usize) -> Id {
+    group.with(index)
 }
 
 /// The group's scope: the focusable group node and the items inside it, so
@@ -121,7 +153,7 @@ fn members(
     };
     let mut clicked = None;
     for (index, item) in items.iter().enumerate() {
-        let response = scope.interact(item.rect, id.with(index), Sense::CLICK);
+        let response = scope.interact(item.rect, item_id(id, index), Sense::CLICK);
         if response.clicked() && index != chosen {
             clicked = Some(index);
         }
@@ -198,13 +230,13 @@ fn keyboard_mark(ui: &Ui, id: Id, had_focus: bool, pointer_inside: bool, stepped
 /// The group's node and its items' nodes for AccessKit.
 fn describe(ui: &Ui, id: Id, area: Rect, label: &str, items: &[Item<'_>], chosen: usize) {
     for (index, item) in items.iter().enumerate() {
-        let response = ui.ctx().read_response(id.with(index));
+        let response = ui.ctx().read_response(item_id(id, index));
         let info = || WidgetInfo::selected(Role::RadioButton, true, index == chosen, item.name);
         if let Some(response) = response {
             response.widget_info(info);
         }
     }
-    let active = id.with(chosen).accesskit_id();
+    let active = item_id(id, chosen).accesskit_id();
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(Role::RadioGroup);
         node.set_label(label);

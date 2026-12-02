@@ -4,3 +4,33 @@
 
 # draft (A4-6): not yet confirmed by the maintainer
 settings-title = Settings
+# draft (A4-6): not yet confirmed by the maintainer
+settings-face-lost = When no face is found
+# draft (A4-6): not yet confirmed by the maintainer
+settings-face-lost-blur = Blur the whole picture strongly
+# draft (A4-6): not yet confirmed by the maintainer
+settings-face-lost-cover = Cover the whole picture
+# draft (A4-6): not yet confirmed by the maintainer
+settings-face-lost-as-is = Show as is
+# draft (A4-6): not yet confirmed by the maintainer
+settings-face-lost-note = A brief loss keeps the mask in place.
+# draft (A4-6): not yet confirmed by the maintainer
+settings-as-is-detail = When no face is found, the picture goes out uncovered.
+# draft (A4-6): not yet confirmed by the maintainer
+confirm-as-is-title = Show the picture as is when no face is found?
+# draft (A4-6): not yet confirmed by the maintainer
+confirm-as-is-body = While no face is found, the uncovered picture goes to the meeting app as it is.
+# draft (A4-6): not yet confirmed by the maintainer
+confirm-as-is-keep = Keep it covered
+# draft (A4-6): not yet confirmed by the maintainer
+confirm-as-is-show = Show as is
+# draft (A4-6): not yet confirmed by the maintainer
+settings-margin = Cover size
+# draft (A4-6): not yet confirmed by the maintainer
+settings-margin-generous = Roomy
+# draft (A4-6): not yet confirmed by the maintainer
+settings-margin-snug = Snug
+# draft (A4-6): not yet confirmed by the maintainer
+settings-margin-very-generous = Very roomy
+# draft (A4-6): not yet confirmed by the maintainer
+settings-about = About Garim
