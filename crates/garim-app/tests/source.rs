@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use garim_app::keeper::{Keeper, Phase, RetryCause, Started};
+use garim_app::keeper::{Keeper, LoopView, Phase, RetryCause, Started};
 use garim_app::pipeline::InferenceState;
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
@@ -45,6 +45,15 @@ const OUTPUT_FATAL: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Fatal,
 };
+
+/// How many status changes a wait on the output may look at: at least
+/// 50 s at the minimum tick of 167 ms (the capture timeout, which changes
+/// the status with no frame delivered), longer under load. Chosen to stay
+/// inside nextest's kills (180 s by default, 240 s in the `ci` profile), so
+/// a hung loop fails with the test's own message. It only catches a loop
+/// that hangs; what a test expects is bounded in output passes
+/// (`composed_frames`), which load does not change.
+const HANG_LOOKS: u64 = 300;
 
 /// Both paths are files, so the file check passes; the runtime library is
 /// the model file, which does not load as a library.
@@ -371,7 +380,13 @@ fn signals_follow_the_transport_once_it_exists() {
     }));
     // The session is judged on a send; the loop's first frame is sent at
     // its start.
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.readers(), ReaderCount::Known(2));
     assert_eq!(started.signals.session(), SessionState::Owner);
 }
@@ -385,7 +400,13 @@ fn keeps_loop_is_true_only_for_a_known_count_above_zero() {
         (ReaderCount::Known(3), true),
     ] {
         let (started, _record) = started(transport(move |camera| camera.set_readers(readers)));
-        wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+        let status = wait(
+            &started,
+            |status| status.sent >= 1 || status.composed_frames >= 1,
+            HANG_LOOKS,
+        )
+        .expect("the loop made no pass");
+        assert!(status.sent >= 1, "nothing was sent");
         assert_eq!(started.signals.readers(), readers);
         assert_eq!(started.signals.keeps_loop(), kept, "{readers:?}");
     }
@@ -439,7 +460,13 @@ fn a_second_start_after_a_stop_opens_the_camera_again_with_fresh_signals() {
     let record = capture.record.clone();
     let mut source = source(capture, Ok(files_that_do_not_load()), make);
     let first = start(&mut source).expect("the first start");
-    wait(&first, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &first,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(first.signals.readers(), ReaderCount::Known(2));
     drop(first);
     let second = start(&mut source).expect("the second start");
@@ -511,7 +538,13 @@ fn a_loops_reader_count_is_the_watchs_where_one_exists() {
         }),
         watch,
     );
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.readers(), ReaderCount::Known(3));
     readers.set(ReaderCount::Known(1));
     assert_eq!(started.signals.readers(), ReaderCount::Known(1));
@@ -527,7 +560,13 @@ fn an_unknown_watch_reads_unknown_whatever_the_transport_says() {
         }),
         watch,
     );
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.readers(), ReaderCount::Unknown);
 }
 
@@ -539,7 +578,13 @@ fn a_missing_driver_reads_zero_readers_whatever_the_watch_says() {
         watch,
     );
     // The fake's session is what a send judges.
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.session(), SessionState::DriverAbsent);
     assert_eq!(started.signals.readers(), ReaderCount::Known(0));
     readers.set(ReaderCount::Known(2));
@@ -552,7 +597,13 @@ fn with_no_watch_the_transports_count_is_read() {
     let (started, _record) = started(transport(|camera| {
         camera.set_readers(ReaderCount::Known(4));
     }));
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.readers(), ReaderCount::Known(4));
 }
 
@@ -567,7 +618,13 @@ fn keeps_loop_follows_the_watch() {
         }),
         watch,
     );
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     for (count, kept) in [
         (ReaderCount::Known(1), true),
         (ReaderCount::Known(0), false),
@@ -596,12 +653,28 @@ fn a_transport_that_is_not_feeding_reads_unknown_whatever_the_watch_says() {
     });
     let started = started_with_watch(make, watch);
     let driver = driver.recv_timeout(GUARD).expect("make was not called");
-    wait(&started, |status| status.output == Some(RESTART), 20).expect("no start failed");
+    let status = wait(
+        &started,
+        |status| status.output == Some(RESTART) || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert_eq!(status.output, Some(RESTART), "no start failed");
     assert_eq!(started.signals.session(), SessionState::NotFeeding);
     assert_eq!(started.signals.readers(), ReaderCount::Unknown);
     assert!(!started.signals.keeps_loop());
+    // Read after the clear: at most one pass in flight that already
+    // failed its start is counted after it; the next starts and sends; a
+    // third pass with nothing sent breaks the contract.
     driver.set_start_fails(None);
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let before = started.pipeline.status().composed_frames;
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= before + 3,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.session(), SessionState::Owner);
     assert_eq!(started.signals.readers(), ReaderCount::Known(2));
     assert!(started.signals.keeps_loop());
@@ -615,7 +688,13 @@ fn the_session_is_still_the_transports() {
         transport(|camera| camera.set_session(SessionState::Owner)),
         watch,
     );
-    wait(&started, |status| status.sent >= 1, 20).expect("nothing was sent");
+    let status = wait(
+        &started,
+        |status| status.sent >= 1 || status.composed_frames >= 1,
+        HANG_LOOKS,
+    )
+    .expect("the loop made no pass");
+    assert!(status.sent >= 1, "nothing was sent");
     assert_eq!(started.signals.session(), SessionState::Owner);
 }
 
@@ -816,7 +895,35 @@ fn show(keeper: &Keeper) {
 /// One full turn of the keeper with the window shown.
 fn turn(keeper: &Keeper) {
     show(keeper);
-    assert!(keeper.wait_for_turn(GUARD), "the keeper took no turn");
+    let began = Instant::now();
+    assert!(
+        keeper.wait_for_turn(GUARD),
+        "the keeper took no turn in {:?}: {:?}",
+        began.elapsed(),
+        keeper.view()
+    );
+}
+
+/// How many looks a wait takes before it gives up: at least `LOOKS` x the
+/// keeper's tick (100 ms) with no change, so about 10 s; the keeper tests'
+/// own bound (`tests/keeper.rs`). Not a 5 s guard: a wait for a start to
+/// reach a state holds a whole start, which a loaded machine stretches.
+const LOOKS: u64 = 100;
+
+/// Shows the window and waits until `until` holds for the keeper's view,
+/// looking again after every change or tick; panics with the view when it
+/// gives up, so a failure names its state. One `show` is enough: its pass
+/// is dated an hour ahead.
+fn wait_until(keeper: &Keeper, what: &str, until: impl FnMut(&LoopView) -> bool) -> LoopView {
+    show(keeper);
+    let began = Instant::now();
+    keeper.wait_for_view(until, LOOKS).unwrap_or_else(|| {
+        panic!(
+            "{what} never held in {:?}: {:?}",
+            began.elapsed(),
+            keeper.view()
+        )
+    })
 }
 
 /// Turns until the first start asked for access.
@@ -837,7 +944,7 @@ fn an_answered_access_question_starts_again() {
     first_start(&keeper, &script);
     show(&keeper);
     script.answer(true);
-    turn(&keeper);
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     assert_eq!(script.requests(), 2);
     assert_eq!(record.opens(), 1);
     assert_eq!(keeper.view().phase, Phase::Running);
@@ -862,12 +969,7 @@ fn an_answer_inside_the_request_starts_again() {
     let (source, script, record) = source_with_access(Access::Pending);
     script.answer_inside_the_request(true);
     let keeper = keeper_over(source);
-    for _ in 0..20 {
-        if script.requests() == 2 {
-            break;
-        }
-        turn(&keeper);
-    }
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     assert_eq!(script.requests(), 2, "the answer started nothing");
     assert_eq!(record.opens(), 1);
     assert_eq!(keeper.view().phase, Phase::Running);
@@ -933,26 +1035,15 @@ fn the_started_loop_carries_the_cameras_reopening_fact() {
     assert!(!reopening());
 }
 
-/// Takes turns until `until` holds, failing after [`GUARD`].
-fn turns_until(keeper: &Keeper, mut until: impl FnMut(&Keeper) -> bool) {
-    let deadline = Instant::now() + GUARD;
-    while !until(keeper) {
-        assert!(Instant::now() < deadline, "the condition never held");
-        turn(keeper);
-    }
-}
-
 #[test]
 fn a_user_retry_on_a_standing_camera_error_reaches_the_camera_once() {
     let (source, _script, record) = source_with_access(Access::Granted);
     let keeper = keeper_over(source);
-    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
     // The status comes from the loop's thread, not from a turn.
-    turns_until(&keeper, |keeper| {
-        keeper
-            .view()
-            .status
+    wait_until(&keeper, "a standing \"not found\"", |view| {
+        view.status
             .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
     });
     assert_eq!(record.take_reopens(), [], "a reopen before any retry");
@@ -978,10 +1069,8 @@ fn source_with_arrivals(capture: TestCapture) -> (AccessSource, FakeCapture, Dev
 }
 
 /// Whether the last start failed with capture `kind`.
-fn start_failed_with(keeper: &Keeper, kind: CaptureErrorKind) -> bool {
-    keeper
-        .view()
-        .start_error
+fn start_failed_with(view: &LoopView, kind: CaptureErrorKind) -> bool {
+    view.start_error
         .is_some_and(|failed| failed.error.stage == Stage::Capture(kind))
 }
 
@@ -992,8 +1081,8 @@ fn a_camera_that_arrives_restarts_a_start_that_found_none() {
         ..capture()
     });
     let keeper = keeper_over(source);
-    turns_until(&keeper, |keeper| {
-        start_failed_with(keeper, CaptureErrorKind::NoCamera)
+    wait_until(&keeper, "a start that found no camera", |view| {
+        start_failed_with(view, CaptureErrorKind::NoCamera)
     });
     assert_eq!(record.opens(), 0);
     *list.lock().unwrap() = Ok(vec![Device {
@@ -1001,7 +1090,7 @@ fn a_camera_that_arrives_restarts_a_start_that_found_none() {
         name: String::from("Fake camera"),
     }]);
     arrivals.arrive();
-    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     assert_eq!(record.opens(), 1);
 }
 
@@ -1009,7 +1098,7 @@ fn a_camera_that_arrives_restarts_a_start_that_found_none() {
 fn an_arrival_while_running_normally_starts_nothing() {
     let (source, arrivals, _, record) = source_with_arrivals(capture());
     let keeper = keeper_over(source);
-    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     let generation = keeper.view().generation;
     arrivals.arrive();
     // The retry is taken on the next turn; one turn is enough to see it
@@ -1026,12 +1115,10 @@ fn an_arrival_while_running_normally_starts_nothing() {
 fn an_arrival_reaches_a_loop_standing_on_not_found_as_a_device_reopen() {
     let (source, arrivals, _, record) = source_with_arrivals(capture());
     let keeper = keeper_over(source);
-    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
     assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
-    turns_until(&keeper, |keeper| {
-        keeper
-            .view()
-            .status
+    wait_until(&keeper, "a standing \"not found\"", |view| {
+        view.status
             .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
     });
     assert_eq!(record.take_reopens(), [], "a reopen before any arrival");
@@ -1051,8 +1138,8 @@ fn devices_present_at_registration_raise_no_retry() {
         ..capture()
     });
     let keeper = keeper_over(source);
-    turns_until(&keeper, |keeper| {
-        start_failed_with(keeper, CaptureErrorKind::NotFound)
+    wait_until(&keeper, "a start that failed with \"not found\"", |view| {
+        start_failed_with(view, CaptureErrorKind::NotFound)
     });
     turn(&keeper);
     assert_eq!(record.opens(), 1);
