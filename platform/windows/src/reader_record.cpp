@@ -32,14 +32,18 @@ uint32_t load_acquire(const uint8_t *table, size_t offset) noexcept {
   return static_cast<uint32_t>(ReadAcquire(word(table, offset)));
 }
 
-// A change of the beat, or none seen yet, is remembered with `now`.
-void look_at_beat(const uint8_t *table, RecordState &s, uint64_t now) noexcept {
+// A change of the beat, or none seen yet, is remembered with `now`. True
+// for a change only: the first value seen is none.
+bool look_at_beat(const uint8_t *table, RecordState &s, uint64_t now) noexcept {
   const uint32_t beat = load_acquire(table, GARIM_READERS_OFFSET_HOST_BEAT);
-  if (!s.has_beat || beat != s.beat_seen) {
-    s.has_beat = true;
-    s.beat_seen = beat;
-    s.beat_changed_at = now;
+  if (s.has_beat && beat == s.beat_seen) {
+    return false;
   }
+  const bool changed = s.has_beat;
+  s.has_beat = true;
+  s.beat_seen = beat;
+  s.beat_changed_at = now;
+  return changed;
 }
 
 // The first free record from 0, by compare-and-swap of 0 to a new token; a
@@ -88,21 +92,22 @@ bool count_or_claim(uint8_t *table, RecordState &s, uint64_t run,
 StepResult step_open(uint8_t *table, RecordState &s, uint64_t run, uint64_t now,
                      uint64_t timeout_ticks,
                      const RecordHooks &hooks) noexcept {
-  look_at_beat(table, s, now);
+  const bool changed = look_at_beat(table, s, now);
   const bool claimed = count_or_claim(table, s, run, hooks);
   const bool still = now - s.beat_changed_at > timeout_ticks;
-  return {still ? Link::LetGo : Link::Holding, claimed};
+  return {still ? Link::LetGo : Link::Holding, claimed, changed};
 }
 
 StepResult step_reopened(uint8_t *table, RecordState &s, uint64_t run,
                          uint64_t now, const RecordHooks &hooks) noexcept {
   const uint32_t beat = load_acquire(table, GARIM_READERS_OFFSET_HOST_BEAT);
   if (s.has_beat && beat == s.beat_seen) {
-    return {Link::LetGo, true};
+    return {Link::LetGo, true, false};
   }
   look_at_beat(table, s, now);
   count_or_claim(table, s, run, hooks);
-  return {Link::Holding, true};
+  // Let go, the record state remembers a beat, and this one differs.
+  return {Link::Holding, true, true};
 }
 
 void clear(uint8_t *table, RecordState &s, uint64_t run) noexcept {

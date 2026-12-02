@@ -180,7 +180,17 @@ FrameSource::~FrameSource() {
 // fills its sample) belongs to no run: it reads a scratch copy of the wait
 // state and changes nothing. There is no generation guard: an older
 // generation's thread stopped inside GetBuffer reads the same host and can
-// at worst mark the new run served or counting a moment early.
+// at worst mark the new run served or counting a moment early, use up the
+// new run's proof, or have its tick withheld; each follows the new run's
+// state.
+//
+// A proof is never kept for a served run: it is dropped before the tick
+// and again after it (a host frame, a lap or a "starting" header serves
+// the run), so feeding leaves the wait state as it is. The withheld tick
+// (frame_reader.h, `withheld`) returns Nothing with the neutral frame in
+// `dst`, never for a run the host has served, so a host frame still stays
+// on screen at most the freshness limit plus one tick (ADR-0021,
+// "Consistency"); the suspended path is never withheld.
 Delivered FrameSource::fill(Format format, uint8_t *dst,
                             ReaderState &state) noexcept {
   const uint64_t under_way = under_way_->load();
@@ -190,17 +200,33 @@ Delivered FrameSource::fill(Format format, uint8_t *dst,
     fill_neutral(format, dst);
     return absent_tick(scratch, under_way, clock_, allowance_ticks_);
   }
+  if (served_) {
+    wait_.proof = false;
+  }
+  Delivered kind = Delivered::NotRunning;
+  bool stopping = false;
   if (view_ == nullptr && !open_locked()) {
     fill_neutral(format, dst);
-    return absent_tick(wait_, under_way, clock_, allowance_ticks_);
+    kind = absent_tick(wait_, under_way, clock_, allowance_ticks_);
+  } else {
+    const TickResult result = read_tick(view_, format, dst, state, wait_,
+                                        under_way, clock_, allowance_ticks_);
+    served_ = served_ || result.served;
+    if (!result.keep_open) {
+      close_locked();
+    }
+    kind = result.delivered;
+    stopping = result.stopping;
   }
-  const TickResult result = read_tick(view_, format, dst, state, wait_,
-                                      under_way, clock_, allowance_ticks_);
-  served_ = served_ || result.served;
-  if (!result.keep_open) {
-    close_locked();
+  if (served_) {
+    wait_.proof = false;
+    return kind;
   }
-  return result.delivered;
+  const bool holding = record_.link == Link::Holding;
+  return withheld(wait_, kind, holding, stopping, clock_.now(clock_.context),
+                  limit_ticks(clock_.frequency))
+             ? Delivered::Nothing
+             : kind;
 }
 
 void FrameSource::begin_run_locked() noexcept {
@@ -289,19 +315,38 @@ void FrameSource::beat(uint64_t run) noexcept {
     open_wake_locked(now);
   }
   const RecordHooks hooks{new_token, nullptr, this};
+  const bool reopened = record_.link == Link::LetGo;
   const StepResult result =
-      record_.link == Link::LetGo
-          ? step_reopened(table_, record_, run, now, hooks)
-          : step_open(table_, record_, run, now, timeout_ticks_, hooks);
+      reopened ? step_reopened(table_, record_, run, now, hooks)
+               : step_open(table_, record_, run, now, timeout_ticks_, hooks);
   record_.link = result.link;
   // After the step, so after any token store.
   if (result.set_wake && wake_) {
     SetEvent(wake_.get());
     ++counters_.wake_set;
   }
+  note_step_locked(reopened, result, now);
   if (result.link == Link::LetGo) {
     close_table_locked();
     record_.next_try = now + period_ticks_;
+  }
+}
+
+// What the run's wait state learns from a step (frame_reader.h): its first
+// look at a held table (only a step on a table just opened or held is one,
+// never a reopen), a proof, and a let-go, applied at once so that a let-go
+// always comes before a later reopen's proof. A reopen on an unchanged beat
+// raises nothing.
+void FrameSource::note_step_locked(bool reopened, const StepResult &result,
+                                   uint64_t now) noexcept {
+  if (!reopened && result.link == Link::Holding) {
+    note_first_look(wait_, now);
+  }
+  if (result.beat_changed) {
+    note_proof(wait_, served_);
+  }
+  if (!reopened && result.link == Link::LetGo) {
+    note_let_go(wait_);
   }
 }
 
