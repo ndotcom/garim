@@ -10,3 +10,5 @@ start-could-not-start = Garim could not start. Please run it again.
 start-already-running = Garim is already running.
 # draft (A4-8): not yet confirmed by the maintainer
 start-instance-check-failed = Garim could not check whether it is already running, so it did not start.
+# draft (K1c-2): not yet confirmed by the maintainer
+start-limited-rights = Garim can't run with the limited rights it was started with.
