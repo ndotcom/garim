@@ -109,6 +109,13 @@ that weakens one needs an ADR and explicit user approval.
    attributes about them, such as `/dev/video*`, `/sys/class/video4linux`
    and `/sys/module/v4l2loopback` on Linux, which is what capture and the
    virtual camera are; maintainer, 2026-12-02.)
+   One file outside the config dir is written by Garim itself, on Linux
+   only: the autostart entry
+   `<configuration home>/autostart/garim-camera-helper.desktop`, written
+   when the user turns on the setting that lets an app's use of Garim
+   Camera start Garim, and removed when they turn it off. The setting is
+   off until the user turns it on; nothing writes the entry unasked
+   (maintainer, 2026-12-02: "응"; wording to be reviewed by them).
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
 5. Is ONNX Runtime still initialised in one place, behind the two
