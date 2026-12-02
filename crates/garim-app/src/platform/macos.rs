@@ -138,23 +138,24 @@ impl MacTray {
     /// clears the template flag (0.27 `src/platform_impl/macos/mod.rs`,
     /// `set_icon_inner(icon, false)`), after which the glyph would draw
     /// black on a dark menu bar. The module's tests check that no plain
-    /// call is written here.
-    fn set_glyph(&self, glyph: Glyph) {
-        // A failed update is ignored; the next change tries again.
-        let _ = self
-            .tray
-            .set_icon_templated(Some(self.icons.of(glyph).clone()));
+    /// call is written here. Answers whether the icon was set.
+    fn set_glyph(&self, glyph: Glyph) -> bool {
+        self.tray
+            .set_icon_templated(Some(self.icons.of(glyph).clone()))
+            .is_ok()
     }
 }
 
 impl TrayHandle for MacTray {
-    /// Always true: a status item has no shell that could lose it, so a
-    /// failed call is not tried again; the next change sets it anew.
+    /// Takes when both the icon and the tooltip were set, as the trait
+    /// asks, so a failed update is tried again by the tray state (in
+    /// tray-icon 0.27 neither call fails for Garim's icons). The menu's
+    /// line is not counted: muda does not report an answer for it.
     fn show(&mut self, shown: &Shown) -> bool {
-        self.set_glyph(shown.glyph);
-        let _ = self.tray.set_tooltip(Some(&shown.sentence));
+        let icon = self.set_glyph(shown.glyph);
+        let tip = self.tray.set_tooltip(Some(&shown.sentence)).is_ok();
         self.state.set_text(menu_text(&shown.sentence));
-        true
+        icon && tip
     }
 
     fn events(&mut self) -> Vec<TrayEvent> {
@@ -224,6 +225,28 @@ mod tests {
             let templated = [prefix, "icon_templated("].concat();
             assert!(!source.contains(&plain), "{plain}");
             assert_eq!(source.matches(&templated).count(), 1, "{templated}");
+        }
+    }
+
+    /// `TrayHandle::show` answers false when the system did not take the
+    /// view, so that the tray state tries it again. Outside the tests, no
+    /// result of a status item call is assigned to `_` or turned into an
+    /// `Option` with `.ok()` and left as a statement.
+    #[test]
+    fn no_tray_result_is_dropped() {
+        let source = include_str!("macos.rs");
+        // Spelt in pieces, so this test's own text is not what it finds.
+        let test_module = ["#[cfg(test)]", "\nmod tests"].concat();
+        let code = source.split(test_module.as_str()).next().unwrap_or(source);
+        let code: String = code.split_whitespace().collect();
+        let dropped = ["_=", "self.tray"].concat();
+        assert!(!code.contains(&dropped), "{dropped}");
+        let call = ["self.", "tray."].concat();
+        let ignored = [".ok", "();"].concat();
+        for statement in code.split(';') {
+            let statement = [statement, ";"].concat();
+            let ignores = statement.contains(&call) && statement.ends_with(&ignored);
+            assert!(!ignores, "{statement}");
         }
     }
 }
