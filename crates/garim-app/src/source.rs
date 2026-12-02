@@ -387,6 +387,7 @@ where
             reopen: reopen.map(|ask| {
                 Box::new(move |cause| ask(reopen_cause(cause))) as Box<dyn FnMut(RetryCause) + Send>
             }),
+            reopening: None,
         })
     }
 

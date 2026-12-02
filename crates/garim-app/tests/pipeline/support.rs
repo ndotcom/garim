@@ -689,8 +689,14 @@ pub struct Feed {
 impl Feed {
     /// Delivers frame `n`, captured at `millis`, at the default size.
     pub fn deliver(&mut self, n: u32, millis: u64) {
+        self.deliver_from(n, millis, size());
+    }
+
+    /// Delivers frame `n` from a picture of `source` size (another size
+    /// than the loop's starts a new capture generation).
+    pub fn deliver_from(&mut self, n: u32, millis: u64, source: FrameSize) {
         self.clock.fetch_max(millis, Ordering::SeqCst);
-        let picture = picture(n, size());
+        let picture = picture(n, source);
         self.capture
             .lock()
             .as_mut()
@@ -909,6 +915,7 @@ impl LoopSource for FeedSource {
             signals,
             camera,
             reopen: None,
+            reopening: None,
         })
     }
 }
