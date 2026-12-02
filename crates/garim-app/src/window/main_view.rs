@@ -20,12 +20,15 @@
 //!   `Image` node with no name or value of its own, labelled by the badge's
 //!   node and the strip's (for a panel: its title's and body's), as egui
 //!   relates a widget to its label (`Response::labelled_by`); no pixel, and
-//!   no string is built from two messages. The 다시 시도 button is a node of
-//!   its own, not one of the frame's labels.
-//! - Of the rows' actions only [`Action::TryAgain`] is drawn, as a button at
-//!   the strip's trailing end; what the other actions open belongs to a
-//!   later step. Only a strip with that button changes its layout: its row
-//!   is at least the button's height, and the text wraps beside it.
+//!   no string is built from two messages. The 다시 시도 and 카메라 설정
+//!   열기 buttons are nodes of their own, not among the frame's labels.
+//! - Of the rows' actions two are drawn: [`Action::TryAgain`], as a button
+//!   at the strip's trailing end, and [`Action::OpenCameraSettings`], on
+//!   macOS only, as the same button under the permission panel's body, the
+//!   three centred as one group; neither takes the focus by itself. What
+//!   the other action opens belongs to a later step. Only a strip with
+//!   다시 시도 changes its layout: its row is at least the button's height,
+//!   and the text wraps beside it.
 
 use std::sync::Arc;
 
@@ -38,6 +41,7 @@ use egui::{
 };
 
 use crate::i18n::Strings;
+use crate::platform::System;
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{Action, Picture, STRIP_CLOSE_ID, StateView, Tone, strip_can_close};
@@ -53,23 +57,26 @@ pub struct MainOutput {
     /// or a first press of Enter or Space while it has the focus (a held
     /// key's repeats do not count).
     pub try_again: bool,
+    /// The permission panel's 카메라 설정 열기 was pressed, as 다시 시도 is.
+    pub open_camera_settings: bool,
 }
 
-/// Draws the preview block for one pass: the frame with the pass's picture
-/// or its placeholder, the badge, the strip (when the pass shows it), or the
-/// permission panel. The texture is drawn only when the view's picture is
-/// [`Picture::Preview`]; without one the placeholder fill is drawn.
-pub fn main_view(ui: &mut Ui, shown: &PassOutput, strings: &Strings) -> MainOutput {
+/// Draws the preview block for one pass on `system`: the frame with the
+/// pass's picture or its placeholder, the badge, the strip (when the pass
+/// shows it), or the permission panel. The texture is drawn only when the
+/// view's picture is [`Picture::Preview`]; without one the placeholder fill
+/// is drawn. The panel's 카메라 설정 열기 is drawn on macOS only.
+pub fn main_view(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Strings) -> MainOutput {
     let palette = tokens::palette(ui.ctx().theme());
     let side = space::X4 as i8;
     egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(side, 0))
-        .show(ui, |ui| preview_frame(ui, shown, strings))
+        .show(ui, |ui| preview_frame(ui, shown, system, strings))
         .inner
 }
 
-fn preview_frame(ui: &mut Ui, shown: &PassOutput, strings: &Strings) -> MainOutput {
+fn preview_frame(ui: &mut Ui, shown: &PassOutput, system: System, strings: &Strings) -> MainOutput {
     let view = &shown.view;
     let palette = tokens::palette(ui.ctx().theme());
     let width = ui.available_width();
@@ -80,9 +87,13 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, strings: &Strings) -> MainOutp
         .filter(|_| matches!(view.picture, Picture::Preview { .. }));
     fill(ui, rect, texture, &view.picture, palette);
     let mut labels = Vec::with_capacity(3);
+    let mut opened = false;
     if let Picture::Panel { title, body } = view.picture {
         let (title, body) = (strings.label(title), strings.label(body));
-        labels.extend(panel(ui, rect, &title, &body, palette));
+        let button = panel_button(ui, view, system, strings, palette);
+        let (ids, pressed) = panel(ui, rect, (&title, &body), button, palette);
+        labels.extend(ids);
+        opened = pressed;
     }
     labels.insert(
         0,
@@ -96,6 +107,7 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, strings: &Strings) -> MainOutp
         labels.push(label);
         output = strip_output;
     }
+    output.open_camera_settings = opened;
     frame.widget_info(|| WidgetInfo::new(Role::Image));
     labels
         .into_iter()
@@ -243,20 +255,24 @@ fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette)
         Trailing::Close
     } else if view.action == Some(Action::TryAgain) {
         let name = strings.label(Action::TryAgain.label_id());
-        // One row at its full width, never cut: the strip's text wraps
-        // beside it instead (the window's width is fixed).
-        let style = Style {
-            token: &tokens::T4_BOLD,
-            colour: palette.fg_neutral_inverted.color32(),
-            width: f32::INFINITY,
-            one_row: false,
-            halign: Align::Min,
-        };
-        let label = layout(ui, &name, &style);
+        let label = button_label(ui, &name, palette);
         Trailing::TryAgain(name, label)
     } else {
         Trailing::Nothing
     }
+}
+
+/// A solid button's label: one row at its full width, never cut; the text
+/// beside or above it wraps instead (the window's width is fixed).
+fn button_label(ui: &Ui, name: &str, palette: &Palette) -> Arc<Galley> {
+    let style = Style {
+        token: &tokens::T4_BOLD,
+        colour: palette.fg_neutral_inverted.color32(),
+        width: f32::INFINITY,
+        one_row: false,
+        halign: Align::Min,
+    };
+    layout(ui, name, &style)
 }
 
 /// The strip along the frame's bottom edge, inside it, growing upward as
@@ -315,11 +331,8 @@ fn button_size(label: &Galley) -> Vec2 {
     vec2(outer.x, outer.y.max(size::BUTTON_SMALL))
 }
 
-/// `.btn.solid.s` at the strip's trailing end, `space::X4` in (the text's
-/// inset on the other side), vertically centred: a focusable button with
-/// the accessible name `name`, its fill the pressed token while hovered or
-/// held (the design system has no hover rule of its own), its focus ring
-/// the controls'. Whether it was pressed ([`pressed`]).
+/// 다시 시도 at the strip's trailing end, `space::X4` in (the text's inset
+/// on the other side), vertically centred. Whether it was pressed.
 fn try_again_button(
     ui: &Ui,
     strip: Rect,
@@ -333,6 +346,20 @@ fn try_again_button(
     );
     let rect = Rect::from_min_size(min, size);
     let key = ui.scope_id().with("garim-strip-try-again");
+    solid_button(ui, (key, rect), (name, label), palette)
+}
+
+/// `.btn.solid.s` at `rect` (the strip's 다시 시도; the panel's 카메라
+/// 설정 열기 under its body): a focusable button with the accessible name
+/// `name`, its fill the pressed token while hovered or held (the design
+/// system has no hover rule of its own), its focus ring the controls'. It
+/// never takes the focus by itself. Whether it was pressed ([`pressed`]).
+fn solid_button(
+    ui: &Ui,
+    (key, rect): (Id, Rect),
+    (name, label): (&str, Arc<Galley>),
+    palette: &Palette,
+) -> bool {
     let response = ui.interact(rect, key, Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     let fill = if response.hovered() || response.is_pointer_button_down_on() {
@@ -381,9 +408,46 @@ fn close_button(ui: &Ui, strip: Rect, strings: &Strings, palette: &Palette) -> b
     response.clicked()
 }
 
-/// The panel's title and body, centred in the frame and clipped to it;
-/// returns the two text nodes' ids.
-fn panel(ui: &Ui, frame: Rect, title: &str, body: &str, palette: &Palette) -> [Id; 2] {
+/// The gap between the panel's title and its body.
+const TEXT_GAP: f32 = space::X1;
+
+/// The gap between the panel's body and its button: three text gaps, so
+/// the action stands apart from the text it follows. Status pages elsewhere
+/// keep title and description close and set the action two to four times
+/// further off (libadwaita 1.6.0: 12 and 36, compact 12 and 24; Shopify
+/// Polaris: 6 and 16).
+const ACTION_GAP: f32 = 3.0 * TEXT_GAP;
+
+/// The panel's button, its accessible name and laid-out label: 카메라 설정
+/// 열기 when the row offers it and the window runs on macOS. On Windows a
+/// grant would need a way back to a picture that is not built yet; Linux
+/// has no such pane.
+fn panel_button(
+    ui: &Ui,
+    view: &StateView,
+    system: System,
+    strings: &Strings,
+    palette: &Palette,
+) -> Option<(String, Arc<Galley>)> {
+    let offered = view.action == Some(Action::OpenCameraSettings) && system == System::Macos;
+    offered.then(|| {
+        let name = strings.label(Action::OpenCameraSettings.label_id());
+        let label = button_label(ui, &name, palette);
+        (name, label)
+    })
+}
+
+/// The panel's title, body and, when given, its button (name and label)
+/// [`ACTION_GAP`] under the body: one group centred in the frame, the texts
+/// clipped to it. Returns the two text nodes' ids and whether the button
+/// was pressed.
+fn panel(
+    ui: &Ui,
+    frame: Rect,
+    (title, body): (&str, &str),
+    button: Option<(String, Arc<Galley>)>,
+    palette: &Palette,
+) -> ([Id; 2], bool) {
     let style = |token| Style {
         token,
         colour: palette.fg_warning_contrast.color32(),
@@ -393,7 +457,9 @@ fn panel(ui: &Ui, frame: Rect, title: &str, body: &str, palette: &Palette) -> [I
     };
     let title_galley = layout(ui, title, &style(&tokens::T5_BOLD));
     let body_galley = layout(ui, body, &style(&tokens::T4_REGULAR));
-    let total = title_galley.size().y + space::X1 + body_galley.size().y;
+    let size = button.as_ref().map(|(_, label)| button_size(label));
+    let under = size.map_or(0.0, |size| ACTION_GAP + size.y);
+    let total = title_galley.size().y + TEXT_GAP + body_galley.size().y + under;
     let mut y = frame.center().y - total / 2.0;
     let x = frame.center().x;
     let clipped = ui.painter().with_clip_rect(frame);
@@ -405,16 +471,21 @@ fn panel(ui: &Ui, frame: Rect, title: &str, body: &str, palette: &Palette) -> [I
         let height = galley.size().y;
         let key = (ui.scope_id().with(("garim-panel", index)), pos2(x, y));
         ids[index] = text_node(ui, &clipped, key, galley, Role::Label, text);
-        y += height + space::X1;
+        y += height + TEXT_GAP;
     }
-    ids
+    let pressed = button.zip(size).is_some_and(|((name, label), size)| {
+        let min = pos2(x - size.x / 2.0, y - TEXT_GAP + ACTION_GAP);
+        let key = ui.scope_id().with("garim-panel-open-camera-settings");
+        let rect = Rect::from_min_size(min, size);
+        solid_button(ui, (key, rect), (&name, label), palette)
+    });
+    (ids, pressed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::i18n::Locale;
-    use crate::platform::System;
     use crate::view_model::{
         Action, Facts, Liveness, Readers, Row, StartFailure, StateView, one_view_per_row,
         window_view,
@@ -511,7 +582,7 @@ mod tests {
     ) -> (Tree, MainOutput) {
         let mut output = MainOutput::default();
         let tree = frame(ctx, events, |ui| {
-            output = main_view(ui, shown, strings);
+            output = main_view(ui, shown, strings.system(), strings);
         });
         (tree, output)
     }
@@ -640,7 +711,7 @@ mod tests {
             .expect("no close");
         let mut closed = false;
         click(&ctx, bounds(close).center(), |ui| {
-            closed |= main_view(ui, &shown, &strings).strip_closed;
+            closed |= main_view(ui, &shown, strings.system(), &strings).strip_closed;
         });
         assert!(closed);
     }
@@ -1032,31 +1103,34 @@ mod tests {
         }
     }
 
-    /// Only 다시 시도 is drawn: the permission panel's and the normal
-    /// camera's actions open nothing yet. Every view of every row draws
-    /// the button exactly when its action is 다시 시도.
+    /// A button is drawn for 다시 시도, and for 카메라 설정 열기 on macOS
+    /// only; the normal camera's action opens nothing yet. On every system,
+    /// every view of every row draws each button exactly when it is
+    /// offered.
     #[test]
     fn no_button_is_drawn_for_actions_not_built_yet() {
-        let strings = english();
         let normal = window_view(&Facts {
             normal_camera_in_use: true,
             normal_camera_app: Some(crate::view_model::AppName("Teams".to_owned())),
             ..facts()
         });
-        for (view, action) in [
-            (permission(), Action::OpenCameraSettings),
-            (normal, Action::HowToSwitch),
-        ] {
-            assert_eq!(view.action, Some(action));
-            let tree = shown(&view, &strings);
-            let label = strings.label(action.label_id());
-            assert!(tree.named(&label).is_none(), "{action:?} drawn");
-        }
-        for view in one_view_per_row() {
-            let tree = shown(&view, &strings);
-            let drawn = try_again_node(&tree, &strings).is_some();
-            let offered = view.action == Some(Action::TryAgain);
-            assert_eq!(drawn, offered, "{:?} {:?}", view.row, view.action);
+        assert_eq!(normal.action, Some(Action::HowToSwitch));
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::En, system);
+            let label = strings.label(Action::HowToSwitch.label_id());
+            assert!(
+                shown(&normal, &strings).named(&label).is_none(),
+                "{system:?}"
+            );
+            for view in one_view_per_row() {
+                let case = format!("{system:?} {:?} {:?}", view.row, view.action);
+                let tree = shown(&view, &strings);
+                let drawn = try_again_node(&tree, &strings).is_some();
+                assert_eq!(drawn, view.action == Some(Action::TryAgain), "{case}");
+                let drawn = settings_node(&tree, &strings).is_some();
+                let offered = view.action == Some(Action::OpenCameraSettings);
+                assert_eq!(drawn, offered && system == System::Macos, "{case}");
+            }
         }
     }
 
@@ -1306,9 +1380,129 @@ mod tests {
         let at = try_again_bounds(&tree, &strings, "click").center();
         let mut pressed = false;
         click(&ctx, at, |ui| {
-            pressed |= main_view(ui, &shown, &strings).try_again;
+            pressed |= main_view(ui, &shown, strings.system(), &strings).try_again;
         });
         assert!(pressed);
+    }
+
+    // 카메라 설정 열기.
+
+    fn settings_label(strings: &Strings) -> String {
+        strings.label(Action::OpenCameraSettings.label_id())
+    }
+
+    /// The 카메라 설정 열기 button's node in `tree`, and its id.
+    fn settings_node<'a>(tree: &'a Tree, strings: &Strings) -> Option<(NodeId, &'a Node)> {
+        let name = settings_label(strings);
+        let at = tree
+            .nodes
+            .iter()
+            .position(|node| node.label() == Some(name.as_str()))?;
+        Some((tree.ids[at], &tree.nodes[at]))
+    }
+
+    /// The permission panel worded for macOS in `locale`, shown.
+    fn macos_panel(locale: Locale) -> (Strings, PassOutput) {
+        let view = permission();
+        assert_eq!(view.action, Some(Action::OpenCameraSettings));
+        assert_eq!(view.strip(), None, "the panel has no strip");
+        (
+            Strings::for_system(locale, System::Macos),
+            pass(&view, None, false),
+        )
+    }
+
+    /// One test on every host: the button follows the system passed in,
+    /// not the build's.
+    #[test]
+    fn the_settings_button_is_drawn_on_macos_only() {
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::En, system);
+            let tree = shown(&permission(), &strings);
+            let drawn = settings_node(&tree, &strings).is_some();
+            assert_eq!(drawn, system == System::Macos, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_button_has_its_name_and_role() {
+        for (locale, name) in [
+            (Locale::Ko, "카메라 설정 열기"),
+            (Locale::En, "Open camera settings"),
+        ] {
+            let (strings, shown) = macos_panel(locale);
+            let (tree, _) = draw(&themed(), Vec::new(), &shown, &strings);
+            let (id, node) = settings_node(&tree, &strings).expect("no button");
+            assert_eq!(node.label(), Some(name), "{locale:?}");
+            assert_eq!(node.role(), Role::Button, "{locale:?}");
+            assert!(!image(&tree).labelled_by().contains(&id), "{locale:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_button_does_not_take_focus_when_the_panel_appears() {
+        let (strings, shown) = macos_panel(Locale::En);
+        let ctx = themed();
+        for _ in 0..3 {
+            let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(settings_node(&tree, &strings).is_some(), "no button");
+            assert!(!output.open_camera_settings);
+            assert_eq!(ctx.memory(|memory| memory.focused()), None);
+        }
+    }
+
+    /// A context whose 카메라 설정 열기 in `shown` has the keyboard focus.
+    fn focused_on_settings(shown: &PassOutput, strings: &Strings) -> egui::Context {
+        let ctx = themed();
+        draw(&ctx, Vec::new(), shown, strings);
+        let (tree, _) = draw(&ctx, key(Key::Tab), shown, strings);
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_eq!(focused, Some(settings_label(strings).as_str()));
+        ctx
+    }
+
+    #[test]
+    fn a_held_enter_opens_the_pane_once() {
+        let (strings, shown) = macos_panel(Locale::En);
+        let ctx = focused_on_settings(&shown, &strings);
+        let none = egui::Modifiers::NONE;
+        let (_, output) = draw(&ctx, held(Key::Enter, false, none), &shown, &strings);
+        assert!(output.open_camera_settings, "the first press");
+        assert!(!output.try_again);
+        for _ in 0..3 {
+            let (_, output) = draw(&ctx, held(Key::Enter, true, none), &shown, &strings);
+            assert!(!output.open_camera_settings, "a repeat pressed it");
+        }
+    }
+
+    /// The window's width is fixed, so its first width is the narrowest.
+    /// Title, body and button form one group centred in the frame; the
+    /// button lies under the body, inside the frame.
+    #[test]
+    fn the_permission_panel_fits_with_its_button() {
+        let ctx = themed();
+        for locale in LOCALES {
+            let (strings, shown) = macos_panel(locale);
+            let case = format!("{locale:?}");
+            let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+            panel_fits(&tree, &shown.view, &strings, &case);
+            let Picture::Panel { title, body } = shown.view.picture else {
+                panic!("not a panel");
+            };
+            let title = label_bounds(&tree, &strings.label(title), &case);
+            let body = label_bounds(&tree, &strings.label(body), &case);
+            let (_, node) = settings_node(&tree, &strings).expect("no button");
+            let button = bounds(node);
+            let frame = bounds(image(&tree));
+            assert!(frame.contains_rect(button), "{case}: {button:?} {frame:?}");
+            assert!(button.top() >= body.bottom(), "{case}: {button:?} {body:?}");
+            let label = one_galley(&tree, &settings_label(&strings), &case);
+            assert_eq!(label.rows.len(), 1, "{case}: label wrapped");
+            assert!(!label.elided, "{case}: label cut");
+            let centre = (title.top() + button.bottom()) / 2.0;
+            let off = (centre - frame.center().y).abs();
+            assert!(off <= 1.0, "{case}: the group is {off} off centre");
+        }
     }
 
     /// Exactly one `[...]` unit of the pseudo-locale.
@@ -1345,7 +1539,7 @@ mod tests {
             let mut rect = Rect::NOTHING;
             let shown = pass(&view, None, strip_shown);
             frame(&ctx, Vec::new(), |ui| {
-                let scope = ui.scope(|ui| main_view(ui, &shown, &strings));
+                let scope = ui.scope(|ui| main_view(ui, &shown, strings.system(), &strings));
                 rect = scope.response.rect;
             });
             rect
