@@ -175,6 +175,44 @@ before:
   reopening to the page (`video_capture_device_avfoundation.mm:575-578,
   1295-1314` at 345b502); Garim has no page to decide, so the
   application's keeper does.
+
+Linux implements it (2026-12-02): the capture thread, which already
+outlives its stream, tears the device down, puts a timeout into the
+mailboxes and opens again by the one open path. Which device: a
+camera's id on Linux is its node path, and a path alone can name
+another camera after a replug (OBS reopens by path alone,
+`plugins/linux-v4l2/v4l2-input.c` L735-750 at 6b65810, and attaches
+to whatever has that number), so the path is checked against what
+the last successful open recorded of the camera: `QUERYCAP`'s
+`bus_info` and `card` (libwebrtc keys a camera on `bus_info`,
+`modules/video_capture/linux/device_info_v4l2.cc` L287-292 at
+mozilla-firefox/firefox f8af3e0; the kernel gives it "to distinguish
+multiple identical devices", `vidioc-querycap.rst` L74-83) and the
+node's sysfs `index` (all nodes of one device share the first two;
+udev's by-path name adds the index, `rules.d/60-persistent-v4l.rules`).
+A different camera at the old path is opened only to read what it
+is (its capability and the formats it lists) and is never configured
+or streamed unasked; a camera
+that returns under another number or on another port is not
+followed (no project read follows a camera to another port); only a
+request of the user's opens another camera, the one a fresh start
+would open. V4L2 has no interruption, so a request acts whenever no
+frame has arrived since the last error, timeout or reopen (the
+receivers' timeout marks it, as on macOS) and no reopen is still
+warming up. The warm-up is macOS's 4 s, on the same precedents, with
+Chromium on Linux disagreeing (it restarts after one 1000 ms poll
+timeout, `media/capture/video/linux/v4l2_capture_delegate.cc` L67-69
+at be84007); it is not measured on Linux (no physical camera in the
+test guests: a hands-on row) and changes with macOS's figure. The
+first open has no warm-up, as on macOS. One difference from macOS: a
+frame that fails its checks is skipped and counted on Linux, not
+reported, so a camera whose every frame is refused reads as being
+reopened for the warm-up, then as silent. The fact, its record and
+the warm-up constant are kept per backend, word for word the same,
+until the Windows half makes a third (then they move to one place).
+Two cameras of one model exchanged on one port and node read as the
+same camera (the three values are equal): stated, not detected.
+
 - `on_arrival(notify)` asks to be told of cameras that arrive: `notify`
   is called, on any thread and carrying no device, for a camera that
   becomes available and that a listing would list (never Garim Camera).
