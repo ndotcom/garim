@@ -526,9 +526,9 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // tick, or no frame for it (the source read nothing consistent while its
 // last frame is still fresh, or withheld the tick while a resting host's
 // beat may still prove a start; FrameSource::fill), so the tick is skipped.
-// A failure ends the
-// stream; nothing is delivered after that, so the consumer may keep showing
-// the last frame it got until it pauses, stops or runs the graph again.
+// A failure ends the stream; nothing is delivered after that, so the
+// consumer may keep showing the last frame it got until it pauses, stops or
+// runs the graph again.
 //
 // A media type the consumer's allocator attached to the sample
 // (IMediaSample::GetMediaType) is not acted on: the sample is filled in the

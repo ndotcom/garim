@@ -463,7 +463,14 @@ Stated limits. A beat that flaps (changes, stands still past the timeout,
 changes again) gets one allowance and no more. A host that dies and is
 started again in the middle of a run by something else is shown "Garim is
 not running" until its `Frames` appears, with its "starting" header and its
-first frame. A proof still pending when the filter lets go of the table is
+first frame, when the run's one count from a proof is spent or its first
+look is more than the allowance ago. A run that never saw the beat change
+(its first look met a dead table) and holds a new host's table again inside
+the allowance counts that host's proof from its first look, and shows the
+neutral frame for the rest of the allowance. A run that counts from another
+filter's start (the word), uses up a proof meanwhile and then finds the word
+cleared says "Garim is not running" for up to one beat period, until the
+resting host's next beat counts. A proof still pending when the filter lets go of the table is
 dropped, so a beat that stood still is never shown as a start on the
 strength of an older change. Pause and Run begin a new run with a new first
 look: if the host has gone to rest meanwhile, the consumer may keep the last

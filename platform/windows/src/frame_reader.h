@@ -14,9 +14,9 @@
 // than the freshness limit: a tick that cannot read a consistent frame
 // delivers nothing only while the last frame delivered is still fresh, so
 // a frame stays on screen at most the limit plus one tick interval. The
-// one other tick that delivers nothing is a withheld one (`withheld`): once
-// in a run, at its first look at a readers table, for at most the same
-// limit, and never in a run the host has served.
+// only other ticks that deliver nothing are withheld ones (`withheld`): one
+// stretch in a run, beginning at its first look at a readers table, for at
+// most the same limit, never in a run the host has served.
 #pragma once
 
 #include "media_types.h"
