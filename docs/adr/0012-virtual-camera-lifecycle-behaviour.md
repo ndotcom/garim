@@ -385,16 +385,41 @@ minimised, covered, or on Settings or About).
   long as the shared count is above zero, with no bound, as a running
   loop does already. Garim never takes the sink back. Both cases wait
   for ownership to be a known fact on macOS.
-- **For the maintainer, not decided here.** A reader's start before Garim
-  has camera permission raises the system's prompt with no Garim window
-  on screen (first use from the menu bar). Should Garim allow that?
-- **For the maintainer, not decided here.** Under the setting "show as
-  is", a reader can now start a loop that may send a bare face without
-  the user having opened Garim's window in that run; the menu-bar icon
-  with its warning is then the only surface that says so (the same
-  surface a loop kept by a reader after the window was hidden already
-  relied on; what is new is that a meeting app, not the user, is the
-  trigger). Is the menu-bar icon enough for that case?
+- **For the maintainer, not decided here; guarded meanwhile.** A reader's
+  start before Garim has camera permission would raise the system's
+  prompt with no Garim window on screen (first use from the menu bar).
+  Should Garim allow that? Until they answer it cannot happen: the
+  loop's source answers a reader's count as unknown until camera access
+  is granted, and an unknown count starts nothing. The status is read
+  without asking, once at each reader's arrival, never on a timer; a
+  grant given afterwards (the answer to the window's own prompt) passes
+  the count at once. Apple's header says the alert appears by itself
+  when a capture input is created while the status is undetermined, and
+  its guidance is to request "when the user invokes your app's
+  camera-related features"; WebKit starts an already-granted request
+  only for a visible page (`UserMediaPermissionRequestManagerProxy.cpp`
+  L831-835 at da9ecada) and OBS asks only from its own dialog; Chromium
+  and Firefox gate on the browser's own grant with no visibility check.
+  Chromium caches the status and re-reads it on events because the read
+  "can be expensive" (826520e1, 000c29f6, 4adabaf0); nobody polls it.
+  Not covered, stated: the permission reset while a reader's count
+  stands (a developer's reset of a running Garim), after which a start
+  for that count may still raise the prompt; and access turned on in
+  System Settings while a reader stands is seen at the next arrival
+  (macOS asks for Garim to be quit then anyway: one Mac, 2026-12-03).
+  An answer of "allow" removes the guard in one line.
+- **Decided by the maintainer on 2026-12-03** ("설정한대로 나가도록 해"):
+  under the setting "show as is", a reader's loop sends what the setting
+  says, a bare face included when the face is not found, without the
+  user having opened Garim's window in that run; the menu-bar icon with
+  its warning is the surface that says so. It follows that a reader
+  starts a loop only while that surface exists: the keeper starts none
+  for a reader unless the tray is present. What a Garim with no tray
+  and no visible window should do is still theirs to decide: a loop
+  started with the window shown and then kept by a reader after the
+  window is minimised goes on with no surface, as it has since a reader
+  keeps the loop; and an icon that was built but cannot be seen (the
+  notch, a menu-bar manager) is not known to Garim.
 - Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
   `the_camera_is_closed_when_the_last_reader_leaves`
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
