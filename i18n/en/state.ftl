@@ -97,3 +97,5 @@ state-panel-permission-body =
 state-action-open-camera-settings = Open camera settings
 # draft (M6): not yet confirmed by the maintainer
 state-action-how-to-switch = How to switch
+# draft (A4-7): not yet confirmed by the maintainer
+state-action-try-again = Try again

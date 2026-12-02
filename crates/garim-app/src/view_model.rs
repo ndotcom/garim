@@ -67,6 +67,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-panel-permission-body",
     "state-action-open-camera-settings",
     "state-action-how-to-switch",
+    "state-action-try-again",
 ];
 
 /// The Fluent identifier of the strip's close button's label, for a strip
@@ -287,6 +288,9 @@ pub enum Action {
     OpenCameraSettings,
     /// Explain how to switch the meeting app to the Garim Camera.
     HowToSwitch,
+    /// Start the loop again after a start that failed or a loop that ended
+    /// by itself (`Keeper::retry` with the user's cause).
+    TryAgain,
 }
 
 impl Action {
@@ -295,6 +299,7 @@ impl Action {
         match self {
             Action::OpenCameraSettings => "state-action-open-camera-settings",
             Action::HowToSwitch => "state-action-how-to-switch",
+            Action::TryAgain => "state-action-try-again",
         }
     }
 }
@@ -533,7 +538,7 @@ pub fn window_view(facts: &Facts) -> StateView {
         badge: badge_for(row, facts),
         tone: tone_for(row),
         picture: picture_for(row, facts),
-        action: action_for(row),
+        action: action_for(row, facts),
     }
 }
 
@@ -683,10 +688,21 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     }
 }
 
-fn action_for(row: Row) -> Option<Action> {
+/// The action `row` offers under `facts`. [`Action::TryAgain`] exactly
+/// after a failed start (or a loop that ended by itself) with no live loop,
+/// on the four rows that say so: a live loop's camera row and a stopping or
+/// silent loop are excluded by the same condition, since neither has a
+/// failed start. The camera-format row has none: a retry fails the same way.
+fn action_for(row: Row, facts: &Facts) -> Option<Action> {
+    let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     match row {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
         Row::NormalCameraInUse => Some(Action::HowToSwitch),
+        Row::CameraCannotOpen | Row::CoverNotStarted | Row::Stopped | Row::BareFaceLastSent
+            if failed_with_no_loop =>
+        {
+            Some(Action::TryAgain)
+        }
         _ => None,
     }
 }
@@ -961,6 +977,18 @@ mod tests {
                     readers: Readers::NoReader,
                     ..base.clone()
                 },
+                // A failed start under the stopped row and under the last
+                // bare frame sent: with the recovery facts below, each row
+                // that offers 다시 시도 is swept with its label.
+                Facts {
+                    start_failed: true,
+                    ..no_loop(&base)
+                },
+                Facts {
+                    published: Some(AS_IS),
+                    start_failed: true,
+                    ..no_loop(&base)
+                },
             ];
             for policy in [AS_IS, BLUR, SOLID, IMAGE, PolicyOutput::NoPerson] {
                 all.push(Facts {
@@ -976,6 +1004,15 @@ mod tests {
             views.extend(all.iter().map(window_view));
         }
         views
+    }
+
+    /// `base` with no loop and so no picture.
+    fn no_loop(base: &Facts) -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            ..base.clone()
+        }
     }
 
     /// No loop after a start that failed as `failure` says.
@@ -2255,12 +2292,28 @@ mod tests {
             || (input.picture.is_none() && input.composed == Some(AS_IS) && rule_16_reached)
     }
 
+    /// The action the design gives `row` under `input`, written out again:
+    /// the permission row's and the normal camera's own, and 다시 시도 on
+    /// the four rows of a failed start with no live loop.
+    fn expected_action(row: Row, input: &Facts) -> Option<Action> {
+        let failed_with_no_loop = input.start_failed && input.liveness != Liveness::Live;
+        match row {
+            Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
+            Row::NormalCameraInUse => Some(Action::HowToSwitch),
+            Row::CameraCannotOpen | Row::CoverNotStarted | Row::Stopped | Row::BareFaceLastSent
+                if failed_with_no_loop =>
+            {
+                Some(Action::TryAgain)
+            }
+            _ => None,
+        }
+    }
+
     /// The view's picture and action, from facts outside the row table: a
     /// preview only for a live loop, a panel only for the permission row.
     fn assert_layout(shown: &StateView, row: Row, input: &Facts) {
         let live = input.liveness == Liveness::Live && !input.start_failed;
-        let with_action = matches!(row, Row::CameraPermissionOff | Row::NormalCameraInUse);
-        assert_eq!(shown.action.is_some(), with_action, "{input:?}");
+        assert_eq!(shown.action, expected_action(row, input), "{input:?}");
         let panel = matches!(shown.picture, Picture::Panel { .. });
         assert_eq!(panel, row == Row::CameraPermissionOff, "{input:?}");
         let nothing = matches!(shown.picture, Picture::Nothing { .. });
@@ -2349,12 +2402,15 @@ mod tests {
 
     #[test]
     fn a_start_that_could_not_open_the_camera_says_check_camera_without_a_picture() {
-        let expected = plain_view(
-            Row::CameraCannotOpen,
-            "state-badge-check-camera",
-            Tone::Warning,
-            nothing(Some(CANNOT_OPEN)),
-        );
+        let expected = StateView {
+            action: Some(Action::TryAgain),
+            ..plain_view(
+                Row::CameraCannotOpen,
+                "state-badge-check-camera",
+                Tone::Warning,
+                nothing(Some(CANNOT_OPEN)),
+            )
+        };
         assert_eq!(
             view(&failed_start(StartFailure::CameraUnavailable)),
             expected
@@ -2385,22 +2441,154 @@ mod tests {
 
     #[test]
     fn a_start_whose_detector_failed_says_it_cannot_cover_without_a_picture() {
-        let expected = plain_view(
-            Row::CoverNotStarted,
-            "state-badge-cannot-cover",
-            Tone::Warning,
-            nothing(Some("state-strip-cover-not-started")),
-        );
+        let expected = StateView {
+            action: Some(Action::TryAgain),
+            ..plain_view(
+                Row::CoverNotStarted,
+                "state-badge-cannot-cover",
+                Tone::Warning,
+                nothing(Some("state-strip-cover-not-started")),
+            )
+        };
         assert_eq!(view(&failed_start(StartFailure::Detector)), expected);
     }
 
+    /// The recovery facts are three failed starts with no loop and one live
+    /// loop on an unavailable camera: 다시 시도 is offered on the failed
+    /// starts except the format's, and on nothing else.
     #[test]
     fn the_recovery_rows_cannot_be_closed_and_warn_of_no_bare_face() {
         for input in recovery_facts(&facts()) {
             let shown = view(&input);
             assert!(!strip_can_close(shown.row), "{:?}", shown.row);
             assert_eq!(shown.bare_output_warning(), None, "{:?}", shown.row);
-            assert_eq!(shown.action, None, "{:?}", shown.row);
+            let offered = input.start_failed
+                && input.liveness != Liveness::Live
+                && shown.row != Row::CameraFormatUnusable;
+            let expected = offered.then_some(Action::TryAgain);
+            assert_eq!(shown.action, expected, "{:?}", shown.row);
+        }
+    }
+
+    /// Every row, in the order of [`Row`]'s declaration.
+    const ROWS: [Row; 21] = [
+        Row::BareFaceSent,
+        Row::BareFaceLastSent,
+        Row::BareFaceShownHere,
+        Row::NormalCameraInUse,
+        Row::CameraPermissionOff,
+        Row::Stopped,
+        Row::Starting,
+        Row::GarimCameraMissing,
+        Row::NotFeeding,
+        Row::OtherFeeder,
+        Row::CameraCannotOpen,
+        Row::CameraFormatUnusable,
+        Row::CoverNotStarted,
+        Row::InferenceUnavailable,
+        Row::Resting,
+        Row::FaceCovered,
+        Row::FaceNotFoundBlurred,
+        Row::FaceNotFoundSolid,
+        Row::FaceNotFoundImage,
+        Row::NoPerson,
+        Row::Preparing,
+    ];
+
+    const LIVENESS: [Liveness; 3] = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
+
+    /// The rows 다시 시도 may be offered on; the camera-format row is not
+    /// one (retrying fails the same way), nor is any row of a live loop.
+    const TRY_AGAIN_ROWS: [Row; 4] = [
+        Row::CameraCannotOpen,
+        Row::CoverNotStarted,
+        Row::Stopped,
+        Row::BareFaceLastSent,
+    ];
+
+    #[test]
+    fn try_again_is_offered_exactly_on_a_failed_start_of_the_four_rows() {
+        for row in ROWS {
+            for start_failed in [false, true] {
+                for liveness in LIVENESS {
+                    let input = Facts {
+                        liveness,
+                        start_failed,
+                        ..facts()
+                    };
+                    let offered = action_for(row, &input) == Some(Action::TryAgain);
+                    let expected =
+                        TRY_AGAIN_ROWS.contains(&row) && start_failed && liveness != Liveness::Live;
+                    assert_eq!(offered, expected, "{row:?} {start_failed} {liveness:?}");
+                }
+            }
+        }
+        assert_eq!(Action::TryAgain.label_id(), "state-action-try-again");
+    }
+
+    /// The same rule read through the views the facts give: the cases the
+    /// design names one by one.
+    #[test]
+    fn try_again_follows_the_facts_of_each_named_case() {
+        let stopping = Facts {
+            liveness: Liveness::Stopped,
+            ..facts()
+        };
+        let as_is_last_sent = |start_failed| Facts {
+            published: Some(AS_IS),
+            start_failed,
+            ..no_loop(&facts())
+        };
+        let cases = [
+            (failed_start(StartFailure::CameraUnavailable), true),
+            (failed_start(StartFailure::Detector), true),
+            (failed_start(StartFailure::CameraFormat), false),
+            (camera_unavailable(), false),
+            (stopping.clone(), false),
+            (
+                Facts {
+                    start_failed: true,
+                    ..stopping
+                },
+                true,
+            ),
+            (as_is_last_sent(false), false),
+            (as_is_last_sent(true), true),
+        ];
+        for (input, offered) in cases {
+            let shown = view(&input);
+            let case = format!("{:?} {input:?}", shown.row);
+            assert_eq!(shown.action == Some(Action::TryAgain), offered, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_existing_actions_keep_their_rows() {
+        let permission = Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            ..facts()
+        };
+        let normal = teams_facts();
+        for (base, row, action) in [
+            (
+                permission,
+                Row::CameraPermissionOff,
+                Action::OpenCameraSettings,
+            ),
+            (normal, Row::NormalCameraInUse, Action::HowToSwitch),
+        ] {
+            for start_failed in [false, true] {
+                for liveness in LIVENESS {
+                    let input = Facts {
+                        liveness,
+                        start_failed,
+                        ..base.clone()
+                    };
+                    let shown = view(&input);
+                    assert_eq!(shown.row, row, "{input:?}");
+                    assert_eq!(shown.action, Some(action), "{input:?}");
+                }
+            }
         }
     }
 
@@ -2669,6 +2857,7 @@ mod tests {
             CANNOT_OPEN,
             "state-strip-camera-format",
             "state-strip-cover-not-started",
+            "state-action-try-again",
         ];
         for id in ids {
             assert!(marked(english, id), "en {id}");
