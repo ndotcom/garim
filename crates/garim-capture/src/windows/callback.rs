@@ -210,6 +210,7 @@ lost_codes! {
     FormatNotOffered = 4,
     Timeout = 5,
     Other = 6,
+    NoCamera = 7,
 }
 
 /// One session's cells: made fresh by the owner thread for each reader it

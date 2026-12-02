@@ -199,3 +199,52 @@ route; listing formats from the source's presentation descriptor
 before any reader exists (Microsoft Learn, "How to Set the Video
 Capture Format") would keep the earlier sentence at the cost of a
 second listing path no project read uses.
+
+## Amendment, 2026-12-02: the Windows drop and close when the camera can reopen
+
+Wording entered on the maintainer's word of 2026-12-02 to proceed, to be
+reviewed; the choice below was made by the coordinator that day and is
+theirs to change.
+
+"Release within a second" (ADR-0008) holds for the Windows backend's drop
+with two stated exceptions, both in what happens to the DEVICE and never
+in the picture: when the drop returns no further frame is published, in
+every case.
+
+- **A drop while a reopen's call is in flight.** The drop still returns
+  within its second. A reopen that has not yet begun a step never begins
+  it after the drop (it looks before the drain, before the look-up and the
+  activation, after the activation, and before the first sample request);
+  only a call already in flight can outlive the drop: the drain (up to the
+  flush bound, ten seconds) or the device's activation, a system call that
+  cannot be cancelled. A device whose activation returns after the drop is
+  shut down at once: no reader is made, no sample requested. What a user
+  can notice: after a stop that closely follows "try again", the camera's
+  light can stay on for up to the flush bound, or until the activation
+  returns. This is Garim's own choice against the two projects that
+  restart a camera, whose stop waits behind a running restart with no
+  bound (Chromium: `StopAndDeAllocate` L1657 and the restart in
+  `ProcessEventError` L2611-2685, posted to the main sequence by `OnEvent`
+  L2596-2601, `video_capture_device_mf_win.cc` at 7d89ae6; Qt:
+  `reactivate()` is `setActive(false); setActive(true)`,
+  `qwindowsmediadevicesession.cpp` L82-90 at 9bb9307): what the invariants
+  need at a stop is that the picture stops, and waiting would make stopping
+  the loop hang for that long whenever "try again" was pressed just before.
+- **An owner thread that cannot finish.** A flush that never comes, or a
+  callback that never returns, leaks the reader, the source, the
+  activation and the open guard, in a close as before and now also in a
+  reopen's drain; the camera is then unusable and a new open answers
+  "busy" until Garim restarts. Nothing is shut down under a reader that
+  may still call back.
+
+The close itself changes with this: after a flush that was accepted it
+also waits, inside the same flush bound, until no callback of the session
+is running, and leaks if that does not come (before, it released once the
+flush had completed). A user could notice a stop that takes up to the
+flush bound longer in that case. No project read waits for a flush at all
+(Chromium's stop does not wait; Qt and OpenCV never flush; OBS and Qt tear
+down and create again without looking), so both rules are Garim's own.
+
+Hands-on rows, on a real camera: the light after a stop that follows a
+reopen request; an activation held past the drop making no reader; the
+order of the shut-downs after a failed rebuild.

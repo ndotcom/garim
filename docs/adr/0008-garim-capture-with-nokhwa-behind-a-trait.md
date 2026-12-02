@@ -34,6 +34,8 @@ from their own git forks, which `rust.md` and `deny.toml` forbid here.
   driver shows the "Garim is not running" frame. Never a raw frame, and
   never a frame on disk (invariant 4 names crash dumps).
 - The camera is released within one second of the last consumer leaving.
+  (The Windows backend states two exceptions for the device, not the
+  picture: ADR-0016, amendment of 2026-12-02 on the drop and close.)
 
 ## Considered Options
 

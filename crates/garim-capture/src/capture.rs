@@ -35,8 +35,11 @@ pub trait Capture {
     /// An open camera. Dropping it closes it: when the drop returns,
     /// capture has stopped, no further frame is published, every receiver
     /// has been woken and from then on returns `capture(Other)`, and the
-    /// device is released. Handles still held stay valid; their memory is
-    /// freed when the last one drops. A drop never panics.
+    /// device is released, or, on the Windows backend, which cannot keep
+    /// that while a reopen's call is in flight or its thread cannot finish
+    /// (ADR-0016), released when its thread finishes. Handles still held
+    /// stay valid; their memory is freed when the last one drops. A drop
+    /// never panics.
     type Camera: Send;
 
     /// The cameras present now. Allocates; not for the frame path.
