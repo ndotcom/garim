@@ -121,6 +121,10 @@ pub(super) const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
 pub(super) const IN_CREATE: u32 = 0x0000_0100;
 /// `IN_DELETE`: an entry was removed from a watched directory.
 pub(super) const IN_DELETE: u32 = 0x0000_0200;
+/// `IN_MOVED_FROM`: an entry was renamed away from a watched directory.
+pub(super) const IN_MOVED_FROM: u32 = 0x0000_0040;
+/// `IN_MOVED_TO`: an entry was renamed into a watched directory.
+pub(super) const IN_MOVED_TO: u32 = 0x0000_0080;
 /// `IN_DELETE_SELF`: the watched file itself was removed.
 pub(super) const IN_DELETE_SELF: u32 = 0x0000_0400;
 /// `IN_MOVE_SELF`: the watched file itself was moved or renamed.
@@ -559,6 +563,8 @@ const _: () = {
     assert!(IN_CLOSE_NOWRITE == libc::IN_CLOSE_NOWRITE);
     assert!(IN_CREATE == libc::IN_CREATE);
     assert!(IN_DELETE == libc::IN_DELETE);
+    assert!(IN_MOVED_FROM == libc::IN_MOVED_FROM);
+    assert!(IN_MOVED_TO == libc::IN_MOVED_TO);
     assert!(IN_DELETE_SELF == libc::IN_DELETE_SELF);
     assert!(IN_MOVE_SELF == libc::IN_MOVE_SELF);
     assert!(IN_Q_OVERFLOW == libc::IN_Q_OVERFLOW);

@@ -16,6 +16,7 @@ fn run_is_unsupported_outside_linux() {
         host_lock: std::env::temp_dir().join("garim.lock"),
         holding_lock: std::env::temp_dir().join("garim-camera-holding.lock"),
         start_allowance: Duration::from_secs(10),
+        entry: None,
     };
     assert!(matches!(run(config), Err(HelperError::Unsupported)));
 }

@@ -14,6 +14,12 @@
 //! hold it, it takes it unless a writer streams to it; a take that fails
 //! is not tried again before `TAKE_RETRY`.
 //!
+//! A host is not started, and the device stays held, when the environment
+//! names no display, or when `FAILED_STARTS` started hosts have failed
+//! within `FAILED_WINDOW`; and the helper ends, after letting the device
+//! go, when its autostart entry is gone: checked when an event of the
+//! entry's directory names it, at start, and before each start of a host.
+//!
 //! Invariants: the helper sends no frame of its own and opens no camera;
 //! the only picture is the take's placeholder. The log carries only
 //! states, the node's number, counts, call names and `errno` values, each
@@ -21,23 +27,36 @@
 
 #![forbid(unsafe_code)]
 
-use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use super::create::{EnsureError, Ensured};
 use super::device::{Errno, HelperSystem, LockTry, Probe, RealHelper, Taken, Wake};
-use crate::helper::{Config, HelperError};
+use crate::helper::{Config, Ended, HelperError};
 
-/// [`crate::helper::run`] on Linux.
-pub(crate) fn run(config: Config) -> Result<Infallible, HelperError> {
+/// [`crate::helper::run`] on Linux. The watch on the entry's directory is
+/// made (in `RealHelper::new`) before the entry is first checked (in
+/// `Helper::start`), as systemd adds a path unit's watch and then checks
+/// (`src/core/path.c` at v257, L38-42, L201-211): a removal between the
+/// two is not missed.
+pub(crate) fn run(config: Config) -> Result<Ended, HelperError> {
     let camera = super::LoopbackCamera::for_helper().map_err(|_| HelperError::Placeholder)?;
-    let mut system = RealHelper::new(camera, config.host, config.host_lock, config.holding_lock)
-        .map_err(|Errno(errno)| HelperError::Watches { errno })?;
+    let mut system = RealHelper::new(
+        camera,
+        config.host,
+        config.host_lock,
+        config.holding_lock,
+        config.entry,
+    )
+    .map_err(|Errno(errno)| HelperError::Watches { errno })?;
     let mut helper = Helper::new(config.start_allowance);
-    helper.start(&mut system);
+    if let Some(ended) = helper.start(&mut system) {
+        return Ok(ended);
+    }
     loop {
         let wake = system.wait(helper.until());
-        helper.step(wake, &mut system);
+        if let Some(ended) = helper.step(wake, &mut system) {
+            return Ok(ended);
+        }
     }
 }
 
@@ -55,6 +74,19 @@ const TAKE_RETRY: Duration = Duration::from_secs(2);
 /// tries of a lock found held (`garim-app`'s `instance::PAUSE`, whose
 /// module comment gives Firefox's and qBittorrent's handling).
 const LOCK_RETRY: Duration = Duration::from_millis(50);
+
+/// How many started hosts that failed (ended with a code other than 0 or
+/// by a signal, inside their start allowance) within `FAILED_WINDOW` stop
+/// further starts: a host that cannot start is not started at every
+/// reader's arrival for ever. The figures are Sunshine's user unit's
+/// start limit (`StartLimitIntervalSec=500`, `StartLimitBurst=5`,
+/// `packaging/linux/app-dev.lizardbyte.app.Sunshine.service.in` at
+/// 44f9ed98, L3-4). Sunshine counts every start of its unit; the helper
+/// counts only failed ones, since a host that ran and was quit by the user
+/// is no failure. A host whose lock was seen held empties the count.
+const FAILED_STARTS: usize = 5;
+/// See `FAILED_STARTS`.
+const FAILED_WINDOW: Duration = Duration::from_secs(500);
 
 /// Why the helper has no device, as last logged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,6 +109,8 @@ struct Said {
     still_starting: bool,
     /// The `errno` of the holding lock that could not be tried.
     lock: Option<Errno>,
+    /// Whether starts were last declined for the failed starts.
+    capped: bool,
 }
 
 /// The helper's state.
@@ -96,6 +130,19 @@ struct Helper {
     /// When to look for the device again after a second loss inside
     /// `TAKE_RETRY`, instead of at once.
     look_at: Option<Instant>,
+    /// When this helper last started a host, while that start's allowance
+    /// runs: a failure reported for it is counted.
+    started_at: Option<Instant>,
+    /// The start times of the last failed starts, a ring of
+    /// `FAILED_STARTS`.
+    failed: [Option<Instant>; FAILED_STARTS],
+    /// Where the next failed start goes in `failed`.
+    next_failed: usize,
+    /// Whether the environment names a display, asked once at start.
+    display: bool,
+    /// Set when the helper's entry was found gone: the helper has let the
+    /// device go and does nothing more.
+    ended: Option<Ended>,
     said: Said,
 }
 
@@ -110,14 +157,38 @@ impl Helper {
             retry_at: None,
             lost_at: None,
             look_at: None,
+            started_at: None,
+            failed: [None; FAILED_STARTS],
+            next_failed: 0,
+            display: true,
+            ended: None,
             said: Said::default(),
         }
     }
 
-    /// The first look for the device, and the rule.
-    fn start(&mut self, system: &mut impl HelperSystem) {
+    /// The entry checked first (gone: the helper ends before any take),
+    /// then the first look for the device, and the rule.
+    fn start(&mut self, system: &mut impl HelperSystem) -> Option<Ended> {
+        if !system.entry_present() {
+            return self.end(system);
+        }
+        self.display = system.has_display();
+        if !self.display {
+            tracing::warn!("no display is named (WAYLAND_DISPLAY, DISPLAY); no host is started");
+        }
         self.find(system);
         self.evaluate(system);
+        self.ended
+    }
+
+    /// The entry is gone: the device is let go, the holding lock released,
+    /// and the helper does nothing more. Said after the release, so the
+    /// line means the device is free.
+    fn end(&mut self, system: &mut impl HelperSystem) -> Option<Ended> {
+        self.forget(system);
+        tracing::info!("the camera helper's autostart entry is gone; the helper ends");
+        self.ended = Some(Ended::EntryRemoved);
+        self.ended
     }
 
     /// One wake. A change of `/dev` is looked at before anything else: a
@@ -125,7 +196,13 @@ impl Helper {
     /// Without a device, only a change of `/dev` (or a lost watch) looks
     /// for it again: a module loaded, a node made or its group set, and
     /// another creator's close of the control node all show there.
-    fn step(&mut self, wake: Wake, system: &mut impl HelperSystem) {
+    fn step(&mut self, wake: Wake, system: &mut impl HelperSystem) -> Option<Ended> {
+        if let Wake::Changed(changes) = wake
+            && changes.entry
+            && !system.entry_present()
+        {
+            return self.end(system);
+        }
         let mut look = false;
         match wake {
             Wake::Count(count) if self.device.is_some() => self.count(count, system),
@@ -145,6 +222,9 @@ impl Helper {
             }
             Wake::WatchLost(errno) => look = self.lost(errno, system),
         }
+        if self.ended.is_some() {
+            return self.ended;
+        }
         let now = system.now();
         look |= self.device.is_none() && self.look_at.is_some_and(|at| now >= at);
         if look && self.device.is_none() {
@@ -152,6 +232,7 @@ impl Helper {
             self.find(system);
         }
         self.evaluate(system);
+        self.ended
     }
 
     /// A lost watch: the device is let go and looked for again at once,
@@ -214,6 +295,8 @@ impl Helper {
     }
 
     /// Lets the device go and drops its watch; the next look starts over.
+    /// The allowance and the start it belongs to go too: a host started
+    /// before the loss that fails hours later is no failed start.
     fn forget(&mut self, system: &mut impl HelperSystem) {
         if self.holding {
             system.stop();
@@ -224,13 +307,17 @@ impl Helper {
         self.device = None;
         self.readers = 0;
         self.retry_at = None;
+        self.away_until = None;
+        self.started_at = None;
         self.said.waiting = false;
     }
 
     /// A new reader count. An arrival (0 to above 0) outside the
-    /// allowance starts the host unless one runs, and starts the
-    /// allowance; a reader that leaves and comes back inside it starts
-    /// nothing more, since the host may still be on its way to its lock.
+    /// allowance starts the host unless one runs; the allowance starts
+    /// only when a host was started or one this helper started still runs,
+    /// so a declined start leaves the device held. A reader that leaves
+    /// and comes back inside it starts nothing more, since the host may
+    /// still be on its way to its lock.
     fn count(&mut self, count: u32, system: &mut impl HelperSystem) {
         let arrival = self.readers == 0 && count > 0;
         self.readers = count;
@@ -238,10 +325,9 @@ impl Helper {
         if !arrival || self.away_until.is_some_and(|until| now < until) {
             return;
         }
-        if !self.host_runs(system) {
-            self.start_host(system);
+        if !self.host_runs(system) && self.start_host(now, system) {
+            self.away_until = Some(now + self.allowance);
         }
-        self.away_until = Some(now + self.allowance);
     }
 
     /// Whether a host holds its lock; a lock that cannot be probed counts
@@ -249,7 +335,10 @@ impl Helper {
     /// runs), logged once.
     fn host_runs(&mut self, system: &mut impl HelperSystem) -> bool {
         match system.host_running() {
-            Probe::Yes => true,
+            Probe::Yes => {
+                self.failed = [None; FAILED_STARTS];
+                true
+            }
             Probe::No => false,
             Probe::Unknown(errno) => {
                 if self.said.probe != Some(errno) {
@@ -264,33 +353,86 @@ impl Helper {
         }
     }
 
-    /// Starts the host, unless one this helper started has not ended: a
+    /// Starts the host, unless one this helper started has not ended (a
     /// host that hangs before it takes its lock gets no second copy at
-    /// each arrival.
-    fn start_host(&mut self, system: &mut impl HelperSystem) {
+    /// each arrival), the entry is gone (the helper ends), no display is
+    /// named, or the failed starts have reached their limit. Whether a
+    /// host is on its way: started now, or started earlier and running.
+    /// With a host this helper started still running, the entry is not
+    /// looked at here: it is at the next event of its directory or the next
+    /// arrival that would start a host.
+    fn start_host(&mut self, now: Instant, system: &mut impl HelperSystem) -> bool {
         if system.started_host_running() {
             if !self.said.still_starting {
                 tracing::info!("a reader arrived; the host started earlier is still running");
                 self.said.still_starting = true;
             }
-            return;
+            return true;
         }
         self.said.still_starting = false;
+        // Failures of hosts that ran past their allowance are dropped here,
+        // before a new start could take them for its own.
+        self.count_failures(system);
+        if !system.entry_present() {
+            self.end(system);
+            return false;
+        }
+        if !self.display || self.capped(now) {
+            return false;
+        }
         match system.start_host() {
             Ok(()) => {
                 self.said.start = None;
+                self.started_at = Some(now);
                 tracing::info!(
                     readers = self.readers,
                     "a reader arrived; the host is started"
                 );
+                true
             }
             Err(errno) if self.said.start == Some(errno) => {
                 tracing::debug!(errno = errno.0, "starting the host failed again");
+                false
             }
             Err(errno) => {
                 tracing::warn!(errno = errno.0, "starting the host failed");
                 self.said.start = Some(errno);
+                false
             }
+        }
+    }
+
+    /// Whether `FAILED_STARTS` failed starts lie within `FAILED_WINDOW`
+    /// of `now`; warned once each time starts become declined for it.
+    fn capped(&mut self, now: Instant) -> bool {
+        let oldest = self
+            .failed
+            .iter()
+            .copied()
+            .try_fold(now, |oldest, at| Some(oldest.min(at?)));
+        let capped = oldest.is_some_and(|oldest| now < oldest + FAILED_WINDOW);
+        if capped && !self.said.capped {
+            tracing::warn!(
+                failed = FAILED_STARTS,
+                "the host failed to start too often; no host is started for a while"
+            );
+        }
+        self.said.capped = capped;
+        capped
+    }
+
+    /// Counts a failure of the host this helper started, reported while
+    /// that start's allowance runs (or at its end, when the evaluation
+    /// reaps before the allowance is let go); a host that ends later,
+    /// having run past it, is no failed start. At most one started host
+    /// runs at a time (`start_host`), so a failure reported while
+    /// `started_at` is set is that host's.
+    fn count_failures(&mut self, system: &mut impl HelperSystem) {
+        if system.failed_hosts() > 0
+            && let Some(started) = self.started_at.take()
+        {
+            self.failed[self.next_failed] = Some(started);
+            self.next_failed = (self.next_failed + 1) % FAILED_STARTS;
         }
     }
 
@@ -298,12 +440,14 @@ impl Helper {
     /// allowance runs; otherwise hold, taking the device when no writer
     /// streams to it and no failed take is too recent.
     fn evaluate(&mut self, system: &mut impl HelperSystem) {
+        self.count_failures(system);
         let Some(number) = self.device else {
             return;
         };
         let now = system.now();
         if self.away_until.is_some_and(|until| now >= until) {
             self.away_until = None;
+            self.started_at = None;
         }
         if self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
@@ -452,6 +596,7 @@ mod tests {
         Stop,
         HostRunning,
         StartHost,
+        EntryPresent,
     }
 
     /// A call on the holding lock, recorded apart from `Call` so the
@@ -471,8 +616,14 @@ mod tests {
         Writer(bool),
         /// The node's sysfs entry no longer carries the label.
         Unlabelled(u32),
-        /// The host this helper started has ended.
+        /// The host this helper started has ended with exit code 0.
         HostEnded,
+        /// The host this helper started has failed (a code other than 0 or
+        /// a signal).
+        HostFailed,
+        /// The helper's autostart entry no longer exists (no event by
+        /// itself).
+        Removed,
     }
 
     /// A scripted system: times are offsets from the script's start.
@@ -502,6 +653,12 @@ mod tests {
         /// Each lock call with the length of `calls` when it was made, so
         /// its place among the other calls is known.
         lock_calls: Vec<(usize, LockCall)>,
+        /// Whether the helper's entry exists.
+        entry: bool,
+        /// Whether a display is named.
+        display: bool,
+        /// Failed hosts not yet taken by `failed_hosts`.
+        failed: usize,
     }
 
     impl Script {
@@ -525,6 +682,9 @@ mod tests {
                 calls: Vec::new(),
                 locks: VecDeque::new(),
                 lock_calls: Vec::new(),
+                entry: true,
+                display: true,
+                failed: 0,
             }
         }
 
@@ -607,16 +767,25 @@ mod tests {
         dev: true,
         node: true,
         host_lock: false,
+        entry: false,
     };
     const DEV: Changes = Changes {
         dev: true,
         node: false,
         host_lock: false,
+        entry: false,
     };
     const LOCK: Changes = Changes {
         dev: false,
         node: false,
         host_lock: true,
+        entry: false,
+    };
+    const ENTRY: Changes = Changes {
+        dev: false,
+        node: false,
+        host_lock: false,
+        entry: true,
     };
 
     impl HelperSystem for Script {
@@ -682,6 +851,19 @@ mod tests {
             Ok(())
         }
 
+        fn failed_hosts(&mut self) -> usize {
+            std::mem::take(&mut self.failed)
+        }
+
+        fn entry_present(&mut self) -> bool {
+            self.call(Call::EntryPresent);
+            self.entry
+        }
+
+        fn has_display(&mut self) -> bool {
+            self.display
+        }
+
         /// The next entry at or before `until`, applying changes of the
         /// answers on the way; `Deadline` at `until` when none comes first.
         fn wait(&mut self, until: Option<Instant>) -> Wake {
@@ -704,6 +886,11 @@ mod tests {
                     Entry::Writer(holds) => self.writer = holds,
                     Entry::Unlabelled(number) => self.unlabelled.push(number),
                     Entry::HostEnded => self.host_alive = false,
+                    Entry::HostFailed => {
+                        self.host_alive = false;
+                        self.failed += 1;
+                    }
+                    Entry::Removed => self.entry = false,
                 }
             }
         }
@@ -717,7 +904,9 @@ mod tests {
     /// `end`.
     fn run_until(script: &mut Script, end: Duration) -> Helper {
         let mut helper = Helper::new(ALLOWANCE);
-        helper.start(script);
+        if helper.start(script).is_some() {
+            return helper;
+        }
         for _ in 0..10_000 {
             let next = script.pending.first().map(|(at, _)| script.start + *at);
             let until = helper.until();
@@ -730,7 +919,9 @@ mod tests {
                 _ => return helper,
             }
             let wake = script.wait(until);
-            helper.step(wake, script);
+            if helper.step(wake, script).is_some() {
+                return helper;
+            }
         }
         panic!("the helper never settled");
     }
@@ -767,14 +958,14 @@ mod tests {
         let mut script = Script::new();
         script.host = Probe::Yes;
         script.count(secs(1), 1);
-        // The host goes inside the allowance: the allowance still holds
-        // the helper off, though no host was started by it.
+        // The host goes: no allowance runs, since no host was started, so
+        // the helper takes back at once.
         script.at(secs(5), Entry::Host(Probe::No));
         script.changed(secs(5), LOCK);
         let helper = run_until(&mut script, secs(30));
         assert_eq!(script.count_of(Call::StartHost), 0);
         assert_eq!(script.times(Call::Stop), [secs(1)]);
-        assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(11)]);
+        assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(5)]);
         assert!(helper.holding);
     }
 
@@ -948,6 +1139,8 @@ mod tests {
             node: Some(2),
             dir: Some(3),
             lock_name: OsString::from("garim.lock"),
+            autostart: None,
+            entry_name: OsString::new(),
         };
         // Removed (the watch dropped), renamed (the watch kept on the
         // moved directory, no `IN_IGNORED`) or deleted: each is a lost
@@ -1028,6 +1221,8 @@ mod tests {
             node: Some(2),
             dir: Some(3),
             lock_name: OsString::from("garim.lock"),
+            autostart: None,
+            entry_name: OsString::new(),
         };
         let read = watches.read(&inotify_event(-1, sys::IN_Q_OVERFLOW, b""));
         assert_eq!(read.changes, Changes::ALL_FOR_TESTS);
@@ -1043,7 +1238,12 @@ mod tests {
         script.changed(secs(20), read.changes);
         run_until(&mut script, secs(21));
         let after = script.calls_after(secs(19));
-        assert_eq!(after[0], Call::Labelled(NODE), "{after:?}");
+        // An overflow may have hidden the entry's removal: checked first.
+        assert_eq!(
+            after[..2],
+            [Call::EntryPresent, Call::Labelled(NODE)],
+            "{after:?}"
+        );
         assert!(after.contains(&Call::Ensure), "{after:?}");
         assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(20)]);
     }
@@ -1142,17 +1342,6 @@ mod tests {
         assert_eq!(script.times(Call::StartHost), [secs(1)]);
         assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(11)]);
         assert!(helper.holding);
-    }
-
-    #[test]
-    fn a_failed_start_of_the_host_still_lets_go_for_the_allowance() {
-        let mut script = Script::new();
-        script.start_fails = true;
-        script.count(secs(1), 1);
-        run_until(&mut script, secs(12));
-        assert_eq!(script.times(Call::StartHost), [secs(1)]);
-        assert_eq!(script.times(Call::Stop), [secs(1)]);
-        assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(11)]);
     }
 
     #[test]
@@ -1345,10 +1534,11 @@ mod tests {
         assert_eq!(script.lock_calls, []);
     }
 
-    /// One `inotify_event` record with `name` padded to 16 bytes.
+    /// One `inotify_event` record with `name` padded with at least one
+    /// zero to a multiple of 16 bytes, as the kernel pads it.
     fn inotify_event(wd: i32, mask: u32, name: &[u8]) -> Vec<u8> {
         let mut padded = name.to_vec();
-        padded.resize(16, 0);
+        padded.resize((name.len() / 16 + 1) * 16, 0);
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&wd.to_ne_bytes());
         bytes.extend_from_slice(&mask.to_ne_bytes());
@@ -1365,6 +1555,8 @@ mod tests {
             node: Some(2),
             dir: Some(3),
             lock_name: OsString::from("garim.lock"),
+            autostart: None,
+            entry_name: OsString::new(),
         };
         let mut bytes = inotify_event(1, sys::IN_ATTRIB, b"video7");
         bytes.extend(inotify_event(1, sys::IN_CREATE, b"sda1"));
@@ -1398,6 +1590,291 @@ mod tests {
             dev: true,
             node: true,
             host_lock: true,
+            entry: true,
         };
+    }
+
+    // --- the autostart entry, the display, the failed starts ------------
+
+    #[test]
+    fn a_helper_whose_entry_is_gone_lets_the_device_go_and_ends() {
+        let mut script = Script::new();
+        script.at(secs(5), Entry::Removed);
+        script.changed(secs(5), ENTRY);
+        let helper = run_until(&mut script, secs(30));
+        assert_eq!(helper.ended, Some(Ended::EntryRemoved));
+        assert!(!helper.holding);
+        assert_eq!(
+            script.calls_after(secs(4)),
+            [Call::EntryPresent, Call::Stop, Call::Unwatch]
+        );
+        let stop = script.places(Call::Stop)[0];
+        assert_eq!(script.lock_places(LockCall::Release), [stop + 1]);
+        // Nothing after: the run returned.
+        assert_eq!(script.times(Call::Take), [Duration::ZERO]);
+    }
+
+    #[test]
+    fn an_entry_replaced_by_rename_does_not_end_the_helper() {
+        let mut script = Script::new();
+        // The host's rewrite renames a new entry over the old one: events
+        // that name the entry, and the entry exists at every instant.
+        for at in [5, 6] {
+            script.changed(secs(at), ENTRY);
+        }
+        let helper = run_until(&mut script, secs(30));
+        assert_eq!(helper.ended, None);
+        assert!(helper.holding);
+        assert_eq!(
+            script.times(Call::EntryPresent),
+            [Duration::ZERO, secs(5), secs(6)]
+        );
+        assert_eq!(script.count_of(Call::Stop), 0);
+        assert_eq!(script.lock_places(LockCall::Release), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_entry_already_gone_at_the_start_ends_before_any_take() {
+        let mut script = Script::new();
+        script.entry = false;
+        script.count(secs(1), 1);
+        let helper = run_until(&mut script, secs(30));
+        assert_eq!(helper.ended, Some(Ended::EntryRemoved));
+        assert_eq!(script.calls_after(Duration::ZERO), Vec::<Call>::new());
+        assert_eq!(
+            script
+                .calls
+                .iter()
+                .map(|(_, call)| *call)
+                .collect::<Vec<_>>(),
+            [Call::EntryPresent, Call::Unwatch]
+        );
+        assert_eq!(script.lock_calls, []);
+    }
+
+    #[test]
+    fn a_reader_after_the_entry_is_gone_starts_no_host_and_ends_the_helper() {
+        let mut script = Script::new();
+        // Gone with no event (a home where none arrives): the check before
+        // the start finds it.
+        script.at(secs(3), Entry::Removed);
+        script.count(secs(5), 1);
+        let helper = run_until(&mut script, secs(30));
+        assert_eq!(helper.ended, Some(Ended::EntryRemoved));
+        assert_eq!(script.count_of(Call::StartHost), 0);
+        assert_eq!(script.times(Call::Stop), [secs(5)]);
+        assert!(!helper.holding);
+    }
+
+    #[test]
+    fn without_a_display_no_host_is_started_and_the_device_is_held() {
+        let (script, logged) = count_logs(|| {
+            let mut script = Script::new();
+            script.display = false;
+            for (at, count) in [(1, 1), (2, 0), (20, 1)] {
+                script.count(secs(at), count);
+            }
+            let helper = run_until(&mut script, secs(40));
+            assert!(helper.holding);
+            script
+        });
+        assert_eq!(script.count_of(Call::StartHost), 0);
+        assert_eq!(script.count_of(Call::Stop), 0);
+        assert_eq!(script.times(Call::Take), [Duration::ZERO]);
+        assert_eq!(logged.warnings, 1, "{logged:?}");
+    }
+
+    /// Asserts nothing let the device go after `from`: no stop and no
+    /// release of the holding lock, and the helper still holds.
+    fn assert_held_after(script: &Script, helper: &Helper, from: Duration) {
+        let after = script.calls_after(from);
+        assert!(!after.contains(&Call::Stop), "{after:?}");
+        assert_eq!(script.lock_places(LockCall::Release), Vec::<usize>::new());
+        assert!(helper.holding);
+    }
+
+    #[test]
+    fn a_declined_start_leaves_the_device_held() {
+        // No display.
+        let mut script = Script::new();
+        script.display = false;
+        script.count(secs(1), 1);
+        let helper = run_until(&mut script, secs(30));
+        assert_held_after(&script, &helper, Duration::ZERO);
+        // The spawn's own error.
+        let mut script = Script::new();
+        script.start_fails = true;
+        script.count(secs(1), 1);
+        let helper = run_until(&mut script, secs(30));
+        assert_eq!(script.times(Call::StartHost), [secs(1)]);
+        assert_held_after(&script, &helper, Duration::ZERO);
+        // The failed starts at their limit.
+        let mut script = Script::new();
+        failed_starts(&mut script, &[1, 20, 40, 60, 80]);
+        script.count(secs(100), 1);
+        let helper = run_until(&mut script, secs(130));
+        assert_eq!(script.times(Call::StartHost).len(), 5);
+        assert!(!script.calls_after(secs(99)).contains(&Call::Stop));
+        assert!(helper.holding);
+        // The entry gone: no start, and the helper ends (it lets go then).
+        let mut script = Script::new();
+        let mut helper = Helper::new(ALLOWANCE);
+        assert_eq!(helper.start(&mut script), None);
+        script.entry = false;
+        helper.count(1, &mut script);
+        assert_eq!(helper.ended, Some(Ended::EntryRemoved));
+        assert_eq!(script.count_of(Call::StartHost), 0);
+    }
+
+    /// For each time `at` (seconds): a reader arrives, the helper starts a
+    /// host, the host fails a second later, the reader leaves.
+    fn failed_starts(script: &mut Script, times: &[u64]) {
+        script.hosts_hang = true;
+        for &at in times {
+            script.count(secs(at), 1);
+            script.at(secs(at + 1), Entry::HostFailed);
+            script.count(secs(at + 2), 0);
+        }
+    }
+
+    #[test]
+    fn five_failed_starts_inside_the_window_stop_further_starts() {
+        let (script, logged) = count_logs(|| {
+            let mut script = Script::new();
+            failed_starts(&mut script, &[1, 20, 40, 60, 80]);
+            for (at, count) in [(100, 1), (102, 0), (130, 1)] {
+                script.count(secs(at), count);
+            }
+            run_until(&mut script, secs(140));
+            script
+        });
+        assert_eq!(
+            script.times(Call::StartHost),
+            [secs(1), secs(20), secs(40), secs(60), secs(80)]
+        );
+        // One warning for the two declined arrivals.
+        assert_eq!(logged.warnings, 1, "{logged:?}");
+    }
+
+    #[test]
+    fn the_window_passing_allows_a_start_again() {
+        let mut script = Script::new();
+        failed_starts(&mut script, &[1, 20, 40, 60, 80]);
+        script.count(secs(500), 1);
+        script.count(secs(502), 0);
+        script.count(secs(510), 1);
+        run_until(&mut script, secs(520));
+        let starts = script.times(Call::StartHost);
+        assert_eq!(starts[5..], [secs(510)], "{starts:?}");
+    }
+
+    #[test]
+    fn a_host_that_ran_clears_the_failed_starts() {
+        let mut script = Script::new();
+        failed_starts(&mut script, &[1, 20, 40, 60]);
+        // A host runs (its lock held) when a reader arrives.
+        script.at(secs(70), Entry::Host(Probe::Yes));
+        script.count(secs(75), 1);
+        script.at(secs(80), Entry::Host(Probe::No));
+        script.count(secs(80), 0);
+        failed_starts(&mut script, &[100]);
+        script.count(secs(120), 1);
+        run_until(&mut script, secs(130));
+        let starts = script.times(Call::StartHost);
+        assert_eq!(starts[4..], [secs(100), secs(120)], "{starts:?}");
+    }
+
+    #[test]
+    fn a_host_that_ends_with_zero_is_not_a_failed_start() {
+        let mut script = Script::new();
+        script.hosts_hang = true;
+        for at in [1, 20, 40, 60, 80] {
+            script.count(secs(at), 1);
+            script.at(secs(at + 1), Entry::HostEnded);
+            script.count(secs(at + 2), 0);
+        }
+        script.count(secs(100), 1);
+        run_until(&mut script, secs(110));
+        assert_eq!(script.times(Call::StartHost).len(), 6);
+    }
+
+    /// A host that failed after its allowance had run out ran: no failed
+    /// start, even when its end is seen at the next arrival.
+    #[test]
+    fn a_host_that_fails_after_its_allowance_is_not_a_failed_start() {
+        let mut script = Script::new();
+        script.hosts_hang = true;
+        for at in [1, 30, 60, 90, 120] {
+            script.count(secs(at), 1);
+            script.at(secs(at + 15), Entry::HostFailed);
+            script.count(secs(at + 16), 0);
+        }
+        script.count(secs(150), 1);
+        run_until(&mut script, secs(160));
+        assert_eq!(script.times(Call::StartHost).len(), 6);
+    }
+
+    /// The device lost while the host it started was in its allowance: the
+    /// allowance and its start go with the device, so the host failing an
+    /// hour later is no failed start.
+    #[test]
+    fn a_host_that_fails_long_after_the_device_was_lost_is_not_a_failed_start() {
+        let mut script = Script::new();
+        script.hosts_hang = true;
+        script.ensure.push_back(Ok(Ensured::Found(NODE)));
+        script.ensure.push_back(Err(EnsureError::ModuleAbsent));
+        script.count(secs(1), 1);
+        script.wake(secs(3), Wake::WatchLost(Errno(libc::ENODEV)));
+        script.at(secs(3600), Entry::HostFailed);
+        script.changed(secs(3600), LOCK);
+        let helper = run_until(&mut script, secs(3601));
+        assert_eq!(script.times(Call::StartHost), [secs(1)]);
+        assert_eq!(helper.device, None);
+        assert_eq!(helper.failed, [None; FAILED_STARTS]);
+    }
+
+    #[test]
+    fn only_the_entrys_own_events_or_a_lost_directory_ask_for_a_check() {
+        let watches = Watches {
+            dev: 1,
+            node: Some(2),
+            dir: Some(3),
+            lock_name: OsString::from("garim.lock"),
+            autostart: Some(4),
+            entry_name: OsString::from("garim-camera-helper.desktop"),
+        };
+        let entry = b"garim-camera-helper.desktop";
+        for (name, mask) in [
+            (&b"other.desktop"[..], sys::IN_CREATE),
+            (b"other.desktop", sys::IN_DELETE),
+            (b"garim-camera-helper.desktop.123", sys::IN_CREATE),
+            (b"garim-camera-helper.desktop.123", sys::IN_MOVED_FROM),
+        ] {
+            let read = watches.read(&inotify_event(4, mask, name));
+            assert!(!read.changes.entry, "{mask:#x}");
+            assert!(!read.autostart_lost, "{mask:#x}");
+        }
+        for mask in [
+            sys::IN_DELETE,
+            sys::IN_MOVED_FROM,
+            sys::IN_MOVED_TO,
+            sys::IN_CREATE,
+        ] {
+            let read = watches.read(&inotify_event(4, mask, entry));
+            assert_eq!(read.changes, ENTRY, "{mask:#x}");
+            assert!(!read.autostart_lost, "{mask:#x}");
+        }
+        // The entry's name under another watch is not the entry.
+        let read = watches.read(&inotify_event(3, sys::IN_CREATE, entry));
+        assert!(!read.changes.entry);
+        for mask in [sys::IN_IGNORED, sys::IN_DELETE_SELF, sys::IN_MOVE_SELF] {
+            let read = watches.read(&inotify_event(4, mask, b""));
+            assert_eq!(read.changes, ENTRY, "{mask:#x}");
+            assert!(read.autostart_lost, "{mask:#x}");
+            assert!(!read.dir_lost, "{mask:#x}");
+        }
+        let read = watches.read(&inotify_event(-1, sys::IN_Q_OVERFLOW, b""));
+        assert!(read.changes.entry);
+        assert!(read.autostart_lost);
     }
 }

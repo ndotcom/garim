@@ -391,6 +391,101 @@ before any installation. (A check inside the started host cannot do
 it: a child inherits its parent's environment, so the two always
 resolve the same directory.)
 
+**Amendment, 2026-12-02: the helper is started by an autostart entry
+the user's own Garim writes (the decision the limit above waited
+for).** "A systemd user unit ... or the desktop's autostart; the
+choice is the installer's task": it is the desktop's autostart, and
+Garim ships no unit.
+- **The entry is the setting.** `<configuration home>/autostart/
+  garim-camera-helper.desktop` exists exactly while the user has the
+  start by a reader turned on; off is the default (maintainer,
+  2026-12-02; `privacy-invariants.md`, review item 2). Turning it on
+  in Garim's window writes the entry and starts the helper; turning it
+  off removes the entry. Nothing writes, repairs or rewrites it at any
+  other time, and Garim keeps no second record of the choice, as
+  KeePassXC (`src/gui/osutils/nixutils/NixUtils.cpp` at 2.7.10,
+  L128-131: on is the entry's existence; L141-172) and Nextcloud's
+  client (`src/common/utility_unix.cpp` at v3.16.0, L60-65, L75-78,
+  L105, L114) do. Against: waybar and Sunshine ship user units
+  (`resources/waybar.service.in` L4-6, L14; Sunshine's unit L5, L16);
+  a unit gets the user manager's environment, which a session need not
+  have given the user's variables (sway-systemd imports a fixed list
+  without `XDG_CONFIG_HOME`, `src/session.sh` L42-44), and
+  `graphical-session.target` does not start on every desktop.
+- **Why this closes the limit.** Measured on GNOME (Ubuntu 26.04,
+  Wayland, systemd 259): an entry under the session's configuration
+  home is run at log-in with the display's variables and that home; an
+  entry under another configuration home is not run; what it started
+  is gone after log-out. And the entry's command carries the
+  configuration home of the host that wrote it: the helper compares it
+  with its own, as directories (device and inode, the test gnulib's
+  `SAME_INODE` and the `same-file` crate make: `lib/same-inode.h` at
+  v1.0 L38-46; `src/unix.rs` at 1.0.6 L30-33), and exits when they
+  differ; the value is compared and never used to find anything. So a
+  helper runs only under the configuration home of the Garim the user
+  turned it on in, however a desktop came to run the entry (systemd's
+  generator reads entries with the user manager's environment at one
+  time and runs them at another). No project was found that makes this
+  comparison (read: the two above, Solaar, KDE Connect, EasyEffects);
+  it is Garim's own.
+- **Off is immediate.** The helper watches the `autostart` directory
+  and, on an event that names its entry (or on losing the watch),
+  looks whether the entry exists; gone, it stops its stream, releases
+  its lock and ends. It looks again before every start of a host. The
+  parts have precedent: gpg-agent watches its socket's directory,
+  filters by name and shuts down when the socket is removed
+  (`common/sysutils.c` at gnupg-2.4.7 L1693-1700, L1725-1765;
+  `agent/gpg-agent.c` L3198-3205); gnome-session stops a running
+  autostarted program when its `if-exists` file goes
+  (`gsm-autostart-app.c` at 47.0 L213-239, L466-478); systemd's path
+  units take the event as a wake and decide by existence
+  (`src/core/path.c` at v257 L38-42, L201-211). The whole (a program
+  that ends because its own autostart entry is gone) was not found
+  anywhere (code searches for an inotify or file-monitor watch on an
+  autostart entry: no hits) and is Garim's own. The four programs read
+  that write their own entry (the two above, Telegram, EasyEffects)
+  only remove the file; with them what goes on running is the
+  application the user sees and can quit, which a helper is not.
+- **What the helper does not read.** Only whether the entry exists.
+  An entry changed outside Garim (a desktop's own switch writes
+  `Hidden=true`) acts at the next log-in; the helper that already runs
+  goes on until log-out, and Garim's window says the entry was changed
+  outside Garim.
+- **A host that cannot run.** With neither `WAYLAND_DISPLAY` nor
+  `DISPLAY` the helper starts no host and goes on holding the device.
+  After 5 starts within 500 seconds whose host ended with an error
+  inside the start allowance it starts no more until that time has
+  passed or a host has run (the figures of Sunshine's unit,
+  `StartLimitIntervalSec=500`, `StartLimitBurst=5`, L3-4, which limit
+  every start; Garim counts only failed ones). A start it declines
+  leaves the device held.
+- **The unit file is gone**, and with it the `KillMode=process`
+  reasoning in the list above: the host is the helper's plain child,
+  and both end with the session (measured on GNOME; where systemd's
+  generator runs the entry, the host is in the generated unit's
+  control group and ends with it).
+- **Stated limits.** A desktop that runs no autostart entries (sway,
+  Hyprland, river without a runner) starts no helper at log-in; Garim
+  then starts it at its own start, and says so. Plasma and sway are
+  not measured (hands-on). A home shared by several machines turns
+  the start on for each of them that has Garim at the same path, and
+  an "off" made on one reaches a helper on another only when that
+  helper next looks. Two installations of Garim for one user share
+  the one entry: turning it on in one takes it over, turning it off
+  removes it for both. A package's removal cannot remove a user's
+  entry: `TryExec` keeps a left-over entry from starting anything.
+  In a development build nothing is written or started.
+  A check of the entry that fails (an `autostart` directory that
+  cannot be read) counts as "present": an error must not end a helper
+  the user did not turn off; so with such a directory "off" does not
+  act at once, and the helper stays as it is until the check works
+  again or the session ends. Not verified: whether systemd's generator
+  (Plasma's default) reads the quoted `Exec` line as the
+  specification's rules do (the entry is tested against those rules
+  only; a hands-on row). If it reads the line differently, the
+  configuration home the helper is given does not compare equal and
+  the helper exits: no helper, nothing started.
+
 What a reader sees while "a reader is there, a host is running, and
 nobody is writing" (a host that is starting, or one that hangs): the
 reader that is streaming gets the placeholder, and a new reader is
@@ -565,7 +660,8 @@ definitions (structs, request numbers, the module's event id and
 control ids, each asserted against the header's values as
 `garim-capture/src/linux/sys.rs` does; numbers and layouts only, no
 text of the module). `platform/linux/`: the helper (a Rust binary that
-uses `garim-vcam`'s Linux side), its unit file, and the spike.
+uses `garim-vcam`'s Linux side), its unit file (removed on 2026-12-02: the helper is started by an
+autostart entry, see the amendment in "The helper"), and the spike.
 `uoctl` and `libc` become Linux-only dependencies of `garim-vcam`.
 The `CameraUsageMonitor` of ADR-0012's rule 4 (which other cameras are in
 use) is not the module's event, which counts Garim Camera's own readers;
