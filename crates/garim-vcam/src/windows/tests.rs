@@ -30,17 +30,17 @@ use garim_core::{
     PixelFormat, PolicyConfig, PolicyOutput, Recovery, Stage, StageError, compose,
 };
 
-use super::camera::SectionCamera;
+use super::camera::{SectionCamera, product_registration};
 use super::layout::{
     FRAMES_HEADER_SIZE, FRAMES_MAGIC, FRAMES_OFFSET_HOST_STATE, FRAMES_OFFSET_MAGIC,
     FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_BEAT_PERIOD_MS, HOST_RUNNING, HOST_STARTING,
-    HOST_STOPPING, READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT, RECORD_SIZE,
-    ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE,
-    check_frames_header,
+    HOST_STOPPING, READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT,
+    RECORD_OFFSET_HEARTBEAT, RECORD_SIZE, ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE,
+    SLOT_OFFSET_STAMP, SLOT_SIZE, check_frames_header,
 };
 use super::objects::{
-    CreateError, Descriptors, FramesObject, Names, TableObjects, frames_sddl, readers_sddl,
-    wake_sddl,
+    CreateError, Descriptors, FramesObject, Names, TableObjects, TransportMark, frames_sddl,
+    readers_sddl, transport_alive, wake_sddl,
 };
 use super::readers;
 use super::registered::{Registered, ViewAnswer};
@@ -53,7 +53,7 @@ use super::sys::{
     self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, RegistrationKeys, RegistryRoot, SysError,
     TableView, View, Waited,
 };
-use super::watch::{self, Hook, PROCESS_WATCH, Seams, Watch};
+use super::watch::{self, Hook, PROCESS_WATCH, RegistrationCheck, Seams, Watch};
 use super::watch_plan::{Turn, WAKE_TIMEOUT_MS, Woke};
 use super::writer::FramesWriter;
 use crate::VirtualCamera;
@@ -209,6 +209,13 @@ impl TableReader {
     fn word(&self, offset: u32) -> &AtomicU32 {
         self.table.word(offset as usize / 4).unwrap()
     }
+
+    /// Counts record `record`'s heartbeat up, as a streaming filter does
+    /// on each frame it delivers, so the record stays counted across time.
+    fn beat_record(&self, record: u32) {
+        let at = READERS_HEADER_SIZE + record * RECORD_SIZE + RECORD_OFFSET_HEARTBEAT;
+        self.word(at).fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn token_word(table: &TableView, record: u32) -> &AtomicU32 {
@@ -339,6 +346,11 @@ fn watched() -> Watched {
 }
 
 fn watched_on(tag: &str, seams: Seams) -> Watched {
+    watched_checked(tag, RegistrationCheck::None, seams)
+}
+
+/// As `watched_on`, the watch checking the registration with `check`.
+fn watched_checked(tag: &str, check: RegistrationCheck, seams: Seams) -> Watched {
     let (hook, gate) = gated();
     let inner = seams.hook;
     let hook: Hook = Arc::new(move |woke, turn, next_wait| {
@@ -352,7 +364,7 @@ fn watched_on(tag: &str, seams: Seams) -> Watched {
     };
     Watched {
         gate,
-        watch: Watch::build(Names::tagged(tag), seams).unwrap(),
+        watch: Watch::build(Names::tagged(tag), check, seams).unwrap(),
         names: Names::tagged(tag),
     }
 }
@@ -375,7 +387,7 @@ fn watch_on_a_held_name() -> (Watch, Handle, Names) {
     let names = Names::tagged(&tag);
     let mutex = create_mutex(names.readers()).unwrap();
     let seams = quick();
-    let watch = Watch::build(Names::tagged(&tag), seams).unwrap();
+    let watch = Watch::build(Names::tagged(&tag), RegistrationCheck::None, seams).unwrap();
     (watch, mutex, names)
 }
 
@@ -788,7 +800,12 @@ fn a_medium_host_creates_the_objects() {
         let mut camera = camera();
         camera.start().unwrap();
         assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-        let watch = Watch::build(Names::tagged(&tag()), Seams::default()).unwrap();
+        let watch = Watch::build(
+            Names::tagged(&tag()),
+            RegistrationCheck::None,
+            Seams::default(),
+        )
+        .unwrap();
         assert!(wait_until(|| watch.readers() == ReaderCount::Known(0)));
     });
     shown("a_medium_host_creates_the_objects", ran);
@@ -1640,11 +1657,7 @@ fn the_product_camera_without_the_filter_registered_creates_nothing() {
 
 #[test]
 fn the_product_keys_name_the_product_clsid_under_the_video_input_category() {
-    let keys = RegistrationKeys::new(
-        RegistryRoot::ClassesRoot,
-        super::layout::VIDEO_INPUT_CATEGORY,
-        super::layout::CAMERA_CLSID,
-    );
+    let keys = product_registration();
     let text = |wide: &[u16]| String::from_utf16(wide.strip_suffix(&[0]).unwrap()).unwrap();
     assert_eq!(
         text(keys.instance()),
@@ -1654,6 +1667,16 @@ fn the_product_keys_name_the_product_clsid_under_the_video_input_category() {
         text(keys.server()),
         "CLSID\\{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}\\InprocServer32"
     );
+}
+
+/// `Watch::system` builds over exactly these parts, so a product watch
+/// that does not check the transport's registration cannot pass here
+/// (`system` itself cannot run in a test: one watch per process).
+#[test]
+fn the_product_watch_checks_the_products_registration() {
+    let (names, keys) = watch::product_watch_parts();
+    assert_eq!(names, Names::product());
+    assert_eq!(keys, Some(product_registration()));
 }
 
 // The readers table on the host's side.
@@ -1766,7 +1789,7 @@ fn the_first_scan_runs_at_once() {
         stopped: true,
         quick_waits: false,
     };
-    let watch = Watch::build(Names::tagged(&tag()), seams).unwrap();
+    let watch = Watch::build(Names::tagged(&tag()), RegistrationCheck::None, seams).unwrap();
     let (woke, turn) = turns.recv_timeout(BOUND).unwrap();
     assert_eq!((woke, turn.scan), (Woke::Start, true));
     assert_eq!(watch.readers(), ReaderCount::Known(0));
@@ -2036,7 +2059,12 @@ fn a_held_name_is_retried_and_taken_when_it_frees() {
 /// again.
 #[test]
 fn a_create_that_fails_otherwise_reads_unknown_and_not_held() {
-    let watch = Watch::build(Names::tagged("no\\such\\directory"), quick()).unwrap();
+    let watch = Watch::build(
+        Names::tagged("no\\such\\directory"),
+        RegistrationCheck::None,
+        quick(),
+    )
+    .unwrap();
     assert_eq!(watch.readers(), ReaderCount::Unknown);
     watch.set_now(at(5000));
     assert!(wait_until(|| watch.creates() >= 2));
@@ -2116,4 +2144,272 @@ fn a_transport_and_a_watch_with_frames_held_by_another_program() {
     watched.gate.next();
     assert_eq!(watched.watch.readers(), ReaderCount::Known(0));
     assert!(!watched.watch.held());
+}
+
+// The watch and the filter's registration (ADR-0012: a record of a filter
+// that is not registered, or whose registration cannot be read, gives
+// `Unknown`, not a count).
+
+/// A scripted registration answer the test can change, and the number of
+/// times the watch asked for it. It only counts: a panic inside the worker
+/// would be caught and read as `Unknown`, which could hide a wrong order.
+#[derive(Clone)]
+struct Script {
+    answer: Arc<Mutex<Registered>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Script {
+    fn new(answer: Registered) -> Script {
+        Script {
+            answer: Arc::new(Mutex::new(answer)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn check(&self) -> RegistrationCheck {
+        let script = self.clone();
+        RegistrationCheck::Scripted(Arc::new(move || {
+            script.calls.fetch_add(1, Ordering::SeqCst);
+            *lock(&script.answer)
+        }))
+    }
+}
+
+fn counts_above_zero(written: &[Written]) -> bool {
+    written
+        .iter()
+        .any(|write| matches!(write, Written::Readers(ReaderCount::Known(n)) if *n > 0))
+}
+
+/// A reader claims and beats while the filter's keys are in neither view:
+/// the count is `Unknown` at every scan, never `Known(1)`.
+#[test]
+fn a_record_of_an_unregistered_filter_reads_unknown() {
+    let test = TestRegistration::new(
+        "{4EC2377D-698D-47DF-908A-97A6A43E6BE5}",
+        "{24AA4F76-74BA-4EEB-B615-67474C1D4A3E}",
+    );
+    let watched = watched_checked(
+        &tag(),
+        RegistrationCheck::Keys(test.keys()),
+        Seams::default(),
+    );
+    watched.gate.next();
+    let signals = watched.watch.signals();
+    signals.take_written();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(2, 9);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    for ms in [1000, 2000] {
+        reader.beat_record(2);
+        watched.watch.set_now(at(ms));
+        reader.set_wake();
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+        assert_eq!(watched.watch.readers(), ReaderCount::Unknown, "{ms}");
+    }
+    assert!(!counts_above_zero(&signals.take_written()));
+}
+
+#[test]
+fn a_registered_filters_record_is_counted() {
+    let test = TestRegistration::new(
+        "{67198883-4F51-40CA-B03A-D202F888B53B}",
+        "{B6BCA0FA-2A86-4E2B-B37F-29A7911B5656}",
+    );
+    test.register(View::Native64);
+    let watched = watched_checked(
+        &tag(),
+        RegistrationCheck::Keys(test.keys()),
+        Seams::default(),
+    );
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(5, 3);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+/// The 64-bit view's instance key cannot be read and the 32-bit view has
+/// nothing: undecided, so `Unknown`.
+#[test]
+fn a_registration_that_cannot_be_read_reads_unknown() {
+    let test = TestRegistration::new(
+        "{B460E671-EFAB-46B5-AA8D-B3F35C06E959}",
+        "{581BCDA6-6D2B-457E-8D6B-036798F3F1BA}",
+    );
+    test.register(View::Native64);
+    let _unreadable = Unreadable::new(View::Native64, test.instance());
+    let watched = watched_checked(
+        &tag(),
+        RegistrationCheck::Keys(test.keys()),
+        Seams::default(),
+    );
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(1, 4);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+}
+
+/// Registered after a scan found it absent: the first scan once the
+/// remembered answer is a scan interval old counts the record.
+#[test]
+fn the_registration_returning_lets_the_next_scan_count() {
+    let test = TestRegistration::new(
+        "{00CCC510-6F69-459F-AC0E-1B626AB63E80}",
+        "{5CC247B4-FF3A-48DF-AB78-312E8E51FE9B}",
+    );
+    let watched = watched_checked(
+        &tag(),
+        RegistrationCheck::Keys(test.keys()),
+        Seams::default(),
+    );
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(7, 8);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    test.register(View::Wow32);
+    reader.beat_record(7);
+    watched.watch.set_now(at(900));
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+#[test]
+fn a_scan_with_no_record_does_not_read_the_registry() {
+    let script = Script::new(Registered::No);
+    let watched = watched_checked(&tag(), script.check(), Seams::default());
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    for ms in [0, 1000, 2000] {
+        watched.watch.set_now(at(ms));
+        reader.set_wake();
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+        assert_eq!(watched.watch.readers(), ReaderCount::Known(0), "{ms}");
+    }
+    assert_eq!(script.calls(), 0);
+}
+
+/// Every value the scan stores, in order: the turn that found the record
+/// stores only `Unknown`, so no `Known(1)` stood before the answer came.
+#[test]
+fn the_count_is_never_published_before_its_registration_result() {
+    let script = Script::new(Registered::No);
+    let watched = watched_checked(&tag(), script.check(), Seams::default());
+    watched.gate.next();
+    assert_eq!(script.calls(), 0);
+    let signals = watched.watch.signals();
+    signals.take_written();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(3, 21);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    let written = signals.take_written();
+    assert!(!counts_above_zero(&written), "{written:?}");
+    assert_eq!(written, [Written::Readers(ReaderCount::Unknown)]);
+    assert_eq!(script.calls(), 1);
+}
+
+/// A watch made without a check (the tagged test watches) counts a record
+/// whatever the registry says.
+#[test]
+fn a_watch_that_does_not_check_counts_as_before() {
+    let watched = watched();
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(0, 12);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+/// While a transport of the watch's names exists, the watch does not ask
+/// (ADR-0021: a feeding host notices an unregistered filter at its next
+/// start); once it is dropped, the next scan asks and reads `Unknown`.
+#[test]
+fn a_live_transport_of_the_same_names_keeps_the_count_as_it_was() {
+    let tag = tag();
+    let script = Script::new(Registered::No);
+    let watched = watched_checked(&tag, script.check(), Seams::default());
+    watched.gate.next();
+    let camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 6);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+    assert_eq!(script.calls(), 0);
+    drop(camera);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(script.calls(), 1);
+}
+
+#[test]
+fn a_transport_under_other_names_does_not_set_the_mark() {
+    let script = Script::new(Registered::No);
+    let watched = watched_checked(&tag(), script.check(), Seams::default());
+    watched.gate.next();
+    let _other = camera();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 6);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(script.calls(), 1);
+}
+
+#[test]
+fn two_transports_of_the_same_names_keep_the_mark_until_both_drop() {
+    let tag = tag();
+    let names = Names::tagged(&tag);
+    assert!(!transport_alive(&names));
+    let first = SectionCamera::with_tag(size(), &tag).unwrap();
+    let second = SectionCamera::with_tag(size(), &tag).unwrap();
+    assert!(transport_alive(&names));
+    drop(first);
+    assert!(transport_alive(&names));
+    drop(second);
+    assert!(!transport_alive(&names));
+    let mark = TransportMark::new(&names);
+    assert!(transport_alive(&names));
+    drop(mark);
+    assert!(!transport_alive(&names));
+}
+
+/// Any process of the user can set `Wake`, and each `Wake` scans: the
+/// registry is read once for a run of them, and again only once the
+/// answer is a scan interval old (900 ms: a record still for 1000 ms
+/// would be freed and nothing read).
+#[test]
+fn a_storm_of_wake_reads_the_registry_at_most_once_a_scan_interval() {
+    let script = Script::new(Registered::Yes);
+    let watched = watched_checked(&tag(), script.check(), Seams::default());
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(9, 1);
+    for _ in 0..20 {
+        reader.set_wake();
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+        assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+    }
+    assert_eq!(script.calls(), 1);
+    watched.watch.set_now(at(900));
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+    assert_eq!(script.calls(), 2);
 }

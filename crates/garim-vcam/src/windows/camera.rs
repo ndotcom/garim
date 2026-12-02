@@ -10,7 +10,7 @@ use garim_core::{FrameSize, OutputLoan, Published, Recovery, Stage, StageError};
 use super::layout::{
     CAMERA_CLSID, HEIGHT, HOST_RUNNING, HOST_STOPPING, VIDEO_INPUT_CATEGORY, WIDTH,
 };
-use super::objects::{CreateError, Descriptors, FramesObject, Names};
+use super::objects::{CreateError, Descriptors, FramesObject, Names, TransportMark};
 use super::registered::{Registered, decide};
 use super::sys::{
     self, FramesView, Handle, MEDIUM_RID, RegistrationKeys, RegistryRoot, SysError, View,
@@ -88,6 +88,9 @@ pub struct SectionCamera {
     /// second is logged once.
     undecided: Option<u32>,
     feeding: Option<Feeding>,
+    /// Stands from `build` to the drop, so the reader watch of these names
+    /// leaves the registration to this transport's own check.
+    _mark: TransportMark,
     /// Real tries made: the tests' count of the create seam.
     #[cfg(test)]
     creates: usize,
@@ -128,12 +131,7 @@ impl SectionCamera {
     /// held by another program (ADR-0021 has it leave at start);
     /// `Restart` when the token cannot be read.
     pub fn new(size: FrameSize) -> Result<SectionCamera, StageError> {
-        let keys = RegistrationKeys::new(
-            RegistryRoot::ClassesRoot,
-            VIDEO_INPUT_CATEGORY,
-            CAMERA_CLSID,
-        );
-        SectionCamera::build(size, Names::product(), Some(keys))
+        SectionCamera::build(size, Names::product(), Some(product_registration()))
     }
 
     /// As [`SectionCamera::new`], with `.tag` appended to the three names,
@@ -163,6 +161,9 @@ impl SectionCamera {
             return Err(FATAL);
         }
         let user = sys::user_sid().map_err(|error| system_failure("user", error))?;
+        // A local until the value exists: a failure below drops it, so the
+        // mark never stands without a transport.
+        let mark = TransportMark::new(&names);
         Ok(SectionCamera {
             staging: Staging::new(size).map_err(|_| FATAL)?,
             names,
@@ -176,6 +177,7 @@ impl SectionCamera {
             registration,
             undecided: None,
             feeding: None,
+            _mark: mark,
             #[cfg(test)]
             creates: 0,
             #[cfg(test)]
@@ -287,6 +289,17 @@ impl SectionCamera {
         }
         Feeding::begin(FramesObject::create(&self.names, &self.descriptors)?)
     }
+}
+
+/// The keys of the product's registration: Garim Camera's CLSID under the
+/// video input category, in the merged classes root. The one place they
+/// are made, for the transport's check and the reader watch's.
+pub(super) fn product_registration() -> RegistrationKeys {
+    RegistrationKeys::new(
+        RegistryRoot::ClassesRoot,
+        VIDEO_INPUT_CATEGORY,
+        CAMERA_CLSID,
+    )
 }
 
 /// This system's transport for frames of `size`: [`SectionCamera::new`],
