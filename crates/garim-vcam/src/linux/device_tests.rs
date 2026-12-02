@@ -151,7 +151,7 @@ impl Counts {
 /// set and granted, `keep_format` 0, every output buffer mapped and filled
 /// with blue, all queued but the last. The count of buffers.
 fn writer_before_its_start(device: &Device) -> (RealNode, u32) {
-    let mut writer = RealNodes.open(device.number).unwrap();
+    let mut writer = RealNodes::new(None).open(device.number).unwrap();
     assert_eq!(writer.set_output_format(&ASKED), Ok(ASKED));
     writer.set_control(CID_KEEP_FORMAT, 0).unwrap();
     let buffers = writer.map_buffers().unwrap().get();
@@ -186,7 +186,7 @@ fn dequeue_without_a_stream(reader: &RealNode, exclusive: bool) {
 fn no_reader_streams_before_the_start(exclusive: bool) {
     let device = Device::add(exclusive);
     let (writer, buffers) = writer_before_its_start(&device);
-    let mut reader = RealNodes.open(device.number).unwrap();
+    let mut reader = RealNodes::new(None).open(device.number).unwrap();
     let granted = reader.map_capture_buffers(buffers);
     assert!(granted.is_ok_and(|count| count > 0), "{granted:?}");
     assert_eq!(
@@ -248,7 +248,7 @@ fn blocked_reader(number: u32, known: [u8; 4]) -> (Receiver<Got>, Receiver<()>) 
 fn buffers_of(camera: &Camera<RealNodes>) -> u32 {
     match &camera.state {
         State::Feeding { buffers, .. } => buffers.get(),
-        State::Stopped => panic!("not feeding"),
+        State::Stopped | State::Resting => panic!("not feeding"),
     }
 }
 
@@ -265,14 +265,14 @@ fn a_reader_blocked_in_dqbuf_across_a_take_gets_the_placeholder() {
     let device = Device::add(true);
     let red = [0, 0, 255, 255];
     let known: [u8; 4] = converted(red)[..4].try_into().unwrap();
-    let mut first = Camera::new(RealNodes).unwrap();
+    let mut first = Camera::new(RealNodes::new(None)).unwrap();
     first.start().unwrap();
     let mut frame = picture(red);
     assert_eq!(send_picture(&mut first, &mut frame), Ok(SendOutcome::Sent));
     let (frames, finished) = blocked_reader(device.number, known);
     let mut got = vec![frames.recv_timeout(PATIENCE).unwrap()];
     drop(first);
-    let mut second = Camera::new(RealNodes).unwrap();
+    let mut second = Camera::new(RealNodes::new(None)).unwrap();
     second.start().unwrap();
     let taken = Instant::now();
     let wanted = buffers_of(&second) as usize + 2;
@@ -326,7 +326,11 @@ fn ensure_creates_garims_device_once() {
     let again = ensure_device();
     let _again = Device::adopt(&again);
     assert_eq!(again, Ok(Ensured::Found(number)));
-    let caps = RealNodes.open(number).unwrap().capabilities().unwrap();
+    let caps = RealNodes::new(None)
+        .open(number)
+        .unwrap()
+        .capabilities()
+        .unwrap();
     assert!(field_is(&caps.driver, "v4l2 loopback"), "driver");
     assert!(field_is(&caps.card, LABEL), "card");
     assert!(caps.output && !caps.capture, "output only: {caps:?}");
@@ -348,7 +352,7 @@ fn ensure_creates_garims_device_once() {
             "{field}: {text}"
         );
     }
-    let mut camera = Camera::new(RealNodes).unwrap();
+    let mut camera = Camera::new(RealNodes::new(None)).unwrap();
     camera.start().unwrap();
     assert_eq!(buffers_of(&camera), 4);
     drop(camera);
@@ -387,7 +391,7 @@ fn a_shared_lock_held_elsewhere_makes_ensure_contended() {
     };
     assert_eq!(first, Err(EnsureError::Contended));
     let mut found = NodeNumbers::default();
-    RealNodes.labelled(LABEL, &mut found).unwrap();
+    RealNodes::new(None).labelled(LABEL, &mut found).unwrap();
     assert_eq!(found.found(), 0, "nothing created under the held lock");
     let second = ensure_device();
     devices.extend(Device::adopt(&second));

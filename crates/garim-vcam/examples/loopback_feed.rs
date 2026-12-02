@@ -8,20 +8,29 @@
 //! loopback_feed <red|green|blue> [--hold]
 //! ```
 //!
-//! It calls `start()` every 33 ms while it answers `WaitForDevice` (as the
-//! host's loop does on each pass), then feeds. `--hold`: a writer that
-//! took the device (and so primed it) and writes no frame of its own. It
+//! It calls `start()` and then sends, every 33 ms, as the host's output
+//! stage does on each pass. `--hold`: a writer that calls `start()` every
+//! 33 ms while it answers `WaitForDevice`, then, having taken the device
+//! (and so primed it), writes no frame of its own and starts no more. It
 //! does not reproduce the holder that answers a second `S_FMT` with
 //! `EBUSY` (a mapping that outlived its descriptor); only the unit test
-//! `a_locked_device_with_a_reader_is_not_taken` covers that. Every line on
-//! standard output is one of:
+//! `a_locked_device_with_a_reader_is_not_taken` covers that. Its camera
+//! reads the camera helper's holding lock under `XDG_CONFIG_HOME` (or
+//! `$HOME/.config`), so the device tests give each child a scratch one.
+//! Every line on standard output is one of:
 //! `start_error=<recovery>` when a start's error differs from the last one
-//! printed (`Restart` or `Fatal` end the run with exit status 5);
+//! printed since a start last succeeded or rested (`Restart` or `Fatal`
+//! end the run with exit status 5);
 //! `failed_start_us tries=<n> min=<us> median=<us> max=<us>`, the time of
-//! the failing starts, once the first start succeeds or the run ends;
-//! `start_us=<n>`, how long the succeeding `start()` took (the take,
-//! priming included); `started primed_monotonic_us=<n>`, `CLOCK_MONOTONIC`
-//! in microseconds when that `start()` returned; `session=<state>
+//! the failing starts, when a start next takes the device or the run ends
+//! (the median of the first 1024 of them);
+//! `start_us=<n>`, how long a `start()` that took the device took (the
+//! take, priming included), and `started primed_monotonic_us=<n>`,
+//! `CLOCK_MONOTONIC` in microseconds when it returned, both once per take
+//! (a start that answers `Ok` while the session reads `NotFeeding`, after
+//! one that did not feed); `resting` when a start answers `Ok` without a
+//! take (the session `Owner` while not fed because of a start: Garim's
+//! camera helper holds the device), once per entry into that state; `session=<state>
 //! readers=<count>` whenever either signal changes; `sent` after the first
 //! frame sent; `send_error=<recovery>` for each failed send; `stopped`
 //! when its standard input has closed and the camera was dropped (which
@@ -111,22 +120,50 @@ mod linux {
         seconds * 1_000_000 + nanos / 1_000
     }
 
-    /// One line with the failing starts' times, if there were any.
-    fn print_failed(out: &mut impl Write, failed: &mut [u128]) -> io::Result<()> {
-        if failed.is_empty() {
-            return Ok(());
+    /// The most failing starts' times kept for the median; the count, the
+    /// minimum and the maximum cover every one.
+    const FAILED_KEPT: usize = 1024;
+
+    /// The failing starts' times since the last line about them.
+    #[derive(Default)]
+    struct Failed {
+        tries: usize,
+        min: u128,
+        max: u128,
+        /// The first `FAILED_KEPT` times, for the median.
+        kept: Vec<u128>,
+    }
+
+    impl Failed {
+        fn push(&mut self, took: u128) {
+            self.min = if self.tries == 0 {
+                took
+            } else {
+                self.min.min(took)
+            };
+            self.max = self.max.max(took);
+            self.tries += 1;
+            if self.kept.len() < FAILED_KEPT {
+                self.kept.push(took);
+            }
         }
-        failed.sort_unstable();
-        let (min, median, max) = (
-            failed[0],
-            failed[failed.len() / 2],
-            failed[failed.len() - 1],
-        );
-        writeln!(
-            out,
-            "failed_start_us tries={} min={min} median={median} max={max}",
-            failed.len()
-        )
+
+        /// One line with the times, if there were any, and a fresh record.
+        /// The median is of the first `FAILED_KEPT` tries.
+        fn print(&mut self, out: &mut impl Write) -> io::Result<()> {
+            if self.tries == 0 {
+                return Ok(());
+            }
+            self.kept.sort_unstable();
+            let median = self.kept[self.kept.len() / 2];
+            writeln!(
+                out,
+                "failed_start_us tries={} min={} median={median} max={}",
+                self.tries, self.min, self.max
+            )?;
+            *self = Failed::default();
+            Ok(())
+        }
     }
 
     /// Calls `start()` every 33 ms while it answers `WaitForDevice`.
@@ -137,12 +174,12 @@ mod linux {
         ended: &AtomicBool,
         out: &mut impl Write,
     ) -> io::Result<Option<u8>> {
-        let mut failed = Vec::new();
+        let mut failed = Failed::default();
         let mut last_error = None;
         let mut last = None;
         loop {
             if ended.load(Ordering::Acquire) {
-                print_failed(out, &mut failed)?;
+                failed.print(out)?;
                 return Ok(Some(0));
             }
             let began = Instant::now();
@@ -151,7 +188,7 @@ mod linux {
             let took = began.elapsed().as_micros();
             let error = match started {
                 Ok(()) => {
-                    print_failed(out, &mut failed)?;
+                    failed.print(out)?;
                     writeln!(out, "start_us={took}")?;
                     writeln!(out, "started primed_monotonic_us={primed}")?;
                     return Ok(None);
@@ -163,7 +200,7 @@ mod linux {
                 last_error = Some(error.recovery);
             }
             if error.recovery != Recovery::WaitForDevice {
-                print_failed(out, &mut failed)?;
+                failed.print(out)?;
                 return Ok(Some(5));
             }
             failed.push(took);
@@ -179,36 +216,124 @@ mod linux {
         };
         let signals = camera.signals();
         let (ended, watcher) = watch_input();
-        if let Some(status) = start_until_fed(&mut camera, &signals, &ended, out)? {
-            drop(camera);
-            if status == 0 {
-                writeln!(out, "stopped")?;
-            }
+        let status = if hold {
+            hold_until_ended(&mut camera, &signals, &ended, watcher, out)?
+        } else {
+            feed_until_ended(&mut camera, &signals, pixel, &ended, out)?
+        };
+        drop(camera);
+        if status == 0 {
+            writeln!(out, "stopped")?;
+        }
+        Ok(status)
+    }
+
+    /// `--hold`: takes the device once, then waits for standard input to
+    /// close.
+    fn hold_until_ended(
+        camera: &mut LoopbackCamera,
+        signals: &Signals,
+        ended: &AtomicBool,
+        watcher: JoinHandle<()>,
+        out: &mut impl Write,
+    ) -> io::Result<u8> {
+        if let Some(status) = start_until_fed(camera, signals, ended, out)? {
             return Ok(status);
         }
-        let mut last = None;
-        report(out, &signals, &mut last)?;
-        if hold {
-            let _ = watcher.join();
-            drop(camera);
-            writeln!(out, "stopped")?;
-            return Ok(0);
-        }
-        send_until_ended(&mut camera, &signals, pixel, &ended, out)?;
-        drop(camera);
-        writeln!(out, "stopped")?;
+        report(out, signals, &mut None)?;
+        let _ = watcher.join();
         Ok(0)
     }
 
-    /// Sends the colour field about 30 times a second until standard input
-    /// closes.
-    fn send_until_ended(
+    /// What the feed loop printed last, so each line comes once per change.
+    struct Said {
+        /// A take succeeded and no start or send has failed since.
+        fed: bool,
+        /// Not fed because of a start (none has fed yet, or the last one
+        /// failed), not because a send failed: only then is an `Ok` with
+        /// the session `Owner` a rest. A send that failed with `Retry` on a
+        /// conversion leaves the transport feeding, and its next start
+        /// answers `Ok` with `Owner` too.
+        unfed_by_start: bool,
+        resting: bool,
+        /// Cleared when a start succeeds or rests, so a later waiting
+        /// period prints its error again.
+        last_error: Option<Recovery>,
+        failed: Failed,
+    }
+
+    impl Default for Said {
+        fn default() -> Said {
+            Said {
+                fed: false,
+                unfed_by_start: true,
+                resting: false,
+                last_error: None,
+                failed: Failed::default(),
+            }
+        }
+    }
+
+    /// One pass's `start()` and its lines; `Some(5)` when its error ends
+    /// the run.
+    fn start_pass(
+        camera: &mut LoopbackCamera,
+        signals: &Signals,
+        said: &mut Said,
+        out: &mut impl Write,
+    ) -> io::Result<Option<u8>> {
+        let began = Instant::now();
+        let started = camera.start();
+        let primed = monotonic_us();
+        let took = began.elapsed().as_micros();
+        match started {
+            Ok(()) if signals.session() == SessionState::NotFeeding => {
+                said.resting = false;
+                said.last_error = None;
+                if !said.fed {
+                    said.failed.print(out)?;
+                    writeln!(out, "start_us={took}")?;
+                    writeln!(out, "started primed_monotonic_us={primed}")?;
+                    said.fed = true;
+                }
+            }
+            Ok(())
+                if signals.session() == SessionState::Owner && !said.fed && said.unfed_by_start =>
+            {
+                said.last_error = None;
+                if !said.resting {
+                    writeln!(out, "resting")?;
+                    said.resting = true;
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                said.fed = false;
+                said.unfed_by_start = true;
+                said.resting = false;
+                if said.last_error != Some(error.recovery) {
+                    writeln!(out, "start_error={:?}", error.recovery)?;
+                    said.last_error = Some(error.recovery);
+                }
+                if error.recovery != Recovery::WaitForDevice {
+                    said.failed.print(out)?;
+                    return Ok(Some(5));
+                }
+                said.failed.push(took);
+            }
+        }
+        Ok(None)
+    }
+
+    /// A start and a send of the colour field, about 30 times a second,
+    /// until standard input closes.
+    fn feed_until_ended(
         camera: &mut LoopbackCamera,
         signals: &Signals,
         pixel: [u8; 4],
         ended: &AtomicBool,
         out: &mut impl Write,
-    ) -> io::Result<()> {
+    ) -> io::Result<u8> {
         let size = FrameSize::new(1280, 720).map_err(io::Error::other)?;
         let input = FrameBuffer::new(PixelFormat::Bgra8, size).map_err(io::Error::other)?;
         let time = CaptureTime::from_duration(Duration::ZERO);
@@ -221,7 +346,11 @@ mod linux {
         let mut cover = Fill(pixel);
         let mut sent = false;
         let mut last = None;
+        let mut said = Said::default();
         while !ended.load(Ordering::Acquire) {
+            if let Some(status) = start_pass(camera, signals, &mut said, out)? {
+                return Ok(status);
+            }
             let outcome = camera.send_with(|loan| {
                 let id = loan.id();
                 let frame = input.frame(fixed_generation(1), 0, time);
@@ -235,12 +364,17 @@ mod linux {
                     writeln!(out, "sent")?;
                 }
                 Ok(_) => {}
-                Err(error) => writeln!(out, "send_error={:?}", error.recovery)?,
+                Err(error) => {
+                    said.fed = false;
+                    said.unfed_by_start = false;
+                    writeln!(out, "send_error={:?}", error.recovery)?;
+                }
             }
             report(out, signals, &mut last)?;
             std::thread::sleep(Duration::from_millis(33));
         }
-        Ok(())
+        said.failed.print(out)?;
+        Ok(0)
     }
 
     pub(super) fn main() -> ExitCode {
