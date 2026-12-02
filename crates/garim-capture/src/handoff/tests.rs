@@ -417,6 +417,22 @@ fn the_published_count_grows_with_each_frame_handed_over() {
 }
 
 #[test]
+fn a_failure_sets_the_mark_to_the_published_count() {
+    let (mut publisher, _receivers) = open(TWO);
+    let (published, mark) = (publisher.published(), publisher.mark());
+    publish_fill(&mut publisher, 1);
+    publish_fill(&mut publisher, 2);
+    publisher.fail(other());
+    assert_eq!(mark.load(Ordering::SeqCst), 2);
+    publish_fill(&mut publisher, 3);
+    assert!(published.load(Ordering::SeqCst) > mark.load(Ordering::SeqCst));
+    // A refused picture (no centred crop of 3x3 to 2x2) fails through the
+    // same path.
+    publisher.publish(&picture(&[0; 36], 3), at(4));
+    assert_eq!(mark.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn trait_types_are_send_and_sync() {
     fn send<T: Send>() {}
     fn sync<T: Sync>() {}
