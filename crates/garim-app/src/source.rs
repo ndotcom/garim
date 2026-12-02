@@ -47,7 +47,13 @@
 //!   ([`LoopSource::readers`]) only when the source was made with reader
 //!   demand on ([`Source::with_reader_demand`], off by default), a value
 //!   its maker passes in (`platform::reader_demand`); without it `readers`
-//!   answers `None`.
+//!   answers `None`;
+//! - that count is `Unknown` while it is above zero and camera access is
+//!   not known to be granted (read once, without asking, at each reader's
+//!   arrival, or granted since), so a reader never starts a loop whose
+//!   request would raise the system's camera prompt with no Garim window
+//!   on screen: ADR-0012's amendment on a reader's demand leaves that to
+//!   the maintainer, and this guard holds until they answer.
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -138,7 +144,25 @@ pub struct Source<C: Capture, M> {
     /// only when it belongs to the latest, so one answer reaching several
     /// waiting starts calls the hook once.
     asked: Arc<AtomicU64>,
+    /// Counts the grants: each `Granted` that a start's request returned or
+    /// that an answer's callback wrote into `access`.
+    grants: Arc<AtomicU64>,
+    /// The reader count's guard ([`LoopSource::readers`]): `EDGE_NONE`
+    /// while the last count read was not a known count above zero, else
+    /// what the status read at that count's arrival said.
+    edge: AtomicU8,
+    /// `grants` as it stood just before the status read at the arrival.
+    grants_at_edge: AtomicU64,
 }
+
+/// [`Source::edge`]: the last count read was zero, unknown, or none yet.
+const EDGE_NONE: u8 = 0;
+/// [`Source::edge`]: a reader arrived and the status read then said
+/// `Granted`.
+const EDGE_GRANTED: u8 = 1;
+/// [`Source::edge`]: a reader arrived and the status read then said
+/// anything else.
+const EDGE_NOT_GRANTED: u8 = 2;
 
 /// What [`Source::on_access_answered`] keeps.
 type AnsweredHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -186,6 +210,9 @@ impl<C: Capture, M> Source<C, M> {
             access: Arc::new(AtomicU8::new(ACCESS_UNKNOWN)),
             answered: Arc::default(),
             asked: Arc::default(),
+            grants: Arc::default(),
+            edge: AtomicU8::new(EDGE_NONE),
+            grants_at_edge: AtomicU64::new(0),
         }
     }
 
@@ -229,6 +256,7 @@ impl<C: Capture, M> Source<C, M> {
         let state = Arc::clone(&self.access);
         let answered = Arc::clone(&self.answered);
         let asked = Arc::clone(&self.asked);
+        let grants = Arc::clone(&self.grants);
         let this_start = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
         let access = self.capture.request_access(Box::new(move |granted| {
             let answer = if granted {
@@ -237,6 +265,9 @@ impl<C: Capture, M> Source<C, M> {
                 Access::Refused
             };
             state.store(access_code(answer), Ordering::SeqCst);
+            if granted {
+                grants.fetch_add(1, Ordering::SeqCst);
+            }
             // An earlier start's waiter shares the answer of the latest.
             if asked.load(Ordering::SeqCst) != this_start {
                 return;
@@ -253,6 +284,7 @@ impl<C: Capture, M> Source<C, M> {
         match access {
             Access::Granted => {
                 self.access.store(access_code(access), Ordering::SeqCst);
+                self.grants.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
             Access::Refused => {
@@ -450,11 +482,68 @@ where
     }
 
     /// The watch's count, with reader demand on and a watch given; `None`
-    /// otherwise. Never blocks (`ReaderWatch::readers`).
+    /// otherwise, with no status read. A source that answers `Some` always
+    /// does: the guard below answers `Some(Unknown)`, never `None`.
+    ///
+    /// Guard: a count `Known(n > 0)` reads `Unknown` unless camera access is
+    /// known to be granted, because a start for a reader asks for access,
+    /// and on a system that has not decided that question the request
+    /// raises its camera prompt with no Garim window on screen. ADR-0012's
+    /// amendment on a reader's demand leaves to the maintainer whether
+    /// that may happen; until they answer, a reader starts nothing before
+    /// access is granted, and the prompt appears only from the window's
+    /// own start. Known to be granted: at the count's arrival (it enters
+    /// `Known(n > 0)` from zero, unknown or the first look) the source
+    /// notes its grant count and then reads `Capture::access_status`
+    /// once, which never asks; while the count stands it passes if that
+    /// read said `Granted` or a grant came after it (a start's request,
+    /// or the answer to the window's prompt). A grant from before the
+    /// arrival does not pass it, so a permission reset is seen at the next
+    /// arrival. `Known(0)` and `Unknown` pass untouched and read nothing.
+    /// One status read per arrival, never a poll: the read may be costly
+    /// on some systems, and Chromium too reads it on events only.
+    ///
+    /// Never blocks beyond `ReaderWatch::readers` and one
+    /// `access_status` call; allocates nothing.
     fn readers(&self) -> Option<ReaderCount> {
         self.watch
             .filter(|_| self.reader_demand)
-            .map(ReaderWatch::readers)
+            .map(|watch| self.guarded(watch.readers()))
+    }
+}
+
+impl<C: Capture, M> Source<C, M> {
+    /// `count` through the guard [`LoopSource::readers`] describes.
+    ///
+    /// The edge state is touched only by this function, which runs on the
+    /// keeper's thread; it is atomic so that `&self` can change it with no
+    /// lock.
+    /// `grants` is written by an answer's callback on any thread, so it is
+    /// read `SeqCst`; a grant landing between the note and the status read
+    /// counts as after the arrival, which is safe: it is a real grant.
+    fn guarded(&self, count: ReaderCount) -> ReaderCount {
+        if !matches!(count, ReaderCount::Known(n) if n > 0) {
+            self.edge.store(EDGE_NONE, Ordering::Relaxed);
+            return count;
+        }
+        let mut edge = self.edge.load(Ordering::Relaxed);
+        if edge == EDGE_NONE {
+            self.grants_at_edge
+                .store(self.grants.load(Ordering::SeqCst), Ordering::Relaxed);
+            edge = if self.capture.access_status() == Access::Granted {
+                EDGE_GRANTED
+            } else {
+                EDGE_NOT_GRANTED
+            };
+            self.edge.store(edge, Ordering::Relaxed);
+        }
+        let granted_since =
+            self.grants.load(Ordering::SeqCst) != self.grants_at_edge.load(Ordering::Relaxed);
+        if edge == EDGE_GRANTED || granted_since {
+            count
+        } else {
+            ReaderCount::Unknown
+        }
     }
 }
 
