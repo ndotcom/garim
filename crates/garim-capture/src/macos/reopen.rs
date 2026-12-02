@@ -7,16 +7,18 @@
 //! merges its cause into the request and queues one block. A block takes
 //! the strongest cause asked and makes one pass; requests made before its
 //! read, or during a pass that acted, join it, so a fresh session is never
-//! torn down by a request made while it started. A pass that did nothing
-//! clears only the cause it ran with, so a stronger cause asked after its
-//! read is run by a block queued behind it. The limit: a request of equal
-//! or weaker rank made after a declined pass read the cause is dropped
-//! with it, even if the camera's state changed meanwhile; the fact then
-//! reads false, and the user or the next retry can ask again. All three
-//! backends share this rule: a declined pass clears with a
-//! compare-exchange of the cause it ran with, here as in
-//! `linux/stream.rs` `after_wake` and `windows/owner.rs` `run_reopen`. A
-//! reopen that acts reuses the `AVCaptureSession`, as OBS
+//! torn down by a request made while it started. A user's request merged
+//! before the pass decides on a second lookup keeps its fall-back to the
+//! camera a start would open; one made after that, while the pass that
+//! acted finishes, is absorbed by it. A pass that did nothing clears only
+//! the cause it ran with, so a stronger cause asked after its read is run
+//! by a block queued behind it. The limit: a request of equal or weaker
+//! rank made after a declined pass read the cause is dropped with it, even
+//! if the camera's state changed meanwhile; the fact then reads false, and
+//! the user or the next retry can ask again. All three backends share this
+//! rule: a declined pass clears with a compare-exchange of the cause it ran
+//! with, here as in `linux/stream.rs` `after_wake` and `windows/owner.rs`
+//! `run_reopen`. A reopen that acts reuses the `AVCaptureSession`, as OBS
 //! (`plugins/mac-avcapture/OBSAVCapture.m` L193-251 at obs-studio
 //! 6b65810), libwebrtc (`sdk/objc/components/capturer/
 //! RTCCameraVideoCapturer.m` L542-565 at webrtc db2fab0) and Apple's AVCam
@@ -372,13 +374,38 @@ impl Inner {
         cause: ReopenCause,
     ) -> Result<([u8; 4], ActiveFormat), StageError> {
         let (id, _) = self.shared.device();
-        let found = (self.shared.find)(&id, cause)?
+        let found = self
+            .look_up(&id, cause)?
             .ok_or(StageError::capture(CaptureErrorKind::NotFound))?;
         super::check_permission()?;
         self.shared
             .begin_session(&found.id, Retained::as_ptr(&found.device).addr());
         let started = device.insert(found.device);
         super::start_device(parts, started, request)
+    }
+
+    /// The lookup for a pass that acts for `cause`. When it finds nothing
+    /// and a user's request joined this pass before the lookup answered,
+    /// it is asked once more as the user's, which may fall back to the
+    /// camera a start would open: the user did ask (as `windows/owner.rs`
+    /// `rebuild` reads the merged cause after its listing). The merged
+    /// cause (`self.cause`) is read after the first lookup answered, so a
+    /// request made while it ran counts; during a pass it is at least the
+    /// pass's own rank and only the block lowers it, after the pass.
+    /// `closed` is read after the merged cause: a drop whose first step
+    /// came before that read is seen, and no second lookup is made for it.
+    /// An error is returned as it is.
+    fn look_up(&self, id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
+        let found = (self.shared.find)(id, cause)?;
+        if found.is_some()
+            || cause == ReopenCause::User
+            || self.cause.load(SeqCst) != rank(ReopenCause::User)
+            || self.closed.load(SeqCst)
+        {
+            return Ok(found);
+        }
+        tracing::debug!(?cause, "a user's request joined; looking up as the user's");
+        (self.shared.find)(id, ReopenCause::User)
     }
 }
 
