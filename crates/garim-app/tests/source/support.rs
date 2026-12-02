@@ -9,10 +9,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use garim_app::artwork;
+use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::YUNET_SHA256;
 use garim_app::keeper::{LoopSource, Started};
 use garim_app::pipeline::{DetectorSource, Status};
@@ -231,16 +231,39 @@ pub fn transport(
     }
 }
 
-/// A source of `capture`, `detector` and the bundled pictures, with no
-/// detector check: the binaries on fakes must not load ONNX Runtime, and
-/// `onnx_runtime` keeps a loaded runtime for the process whatever path is
-/// asked next.
+/// The bundled cover pictures decoded once per test process, with NO
+/// whole-frame background: the tests of the two binaries that use this
+/// source (`source` and `source_yunet`) never look at the picture, and a
+/// background would be fitted to the frame size at every start, which in a
+/// test build costs most of a start (the fit is a pixel loop).
+fn artwork_without_background() -> Result<BundledArtwork, StageError> {
+    static ARTWORK: OnceLock<Result<BundledArtwork, StageError>> = OnceLock::new();
+    ARTWORK
+        .get_or_init(|| {
+            artwork::load().map(|artwork| BundledArtwork {
+                covers: artwork.covers,
+                background: None,
+            })
+        })
+        .clone()
+}
+
+/// A source of `capture`, `detector` and the bundled cover pictures with no
+/// whole-frame background, and no detector check. No background, because
+/// fitting it at every start makes a start in a test build slow enough under
+/// load to outlast a test's guard, and no test of the two binaries that use
+/// this source (`source` and `source_yunet`) looks at the picture (one that
+/// would builds its source with `Source::from_parts` and `artwork::load()`
+/// itself). No check, because the binaries on fakes must not load ONNX
+/// Runtime, and `onnx_runtime` keeps a loaded runtime for the
+/// process whatever path is asked next.
 pub fn source<M>(
     capture: TestCapture,
     detector: Result<DetectorSource, StageError>,
     make: M,
 ) -> Source<TestCapture, M> {
-    Source::from_parts(capture, detector, artwork::load(), make).without_detector_check()
+    Source::from_parts(capture, detector, artwork_without_background(), make)
+        .without_detector_check()
 }
 
 pub fn start(source: &mut impl LoopSource) -> Result<Started, StageError> {
@@ -253,7 +276,11 @@ pub fn camera_picture() -> FakePicture {
 }
 
 /// Waits for the first status that `until` holds for, at most `GUARD` per
-/// status change and `changes` changes.
+/// status change and `changes` changes. Every status update is a change,
+/// the inference side's capture timeout among them (one every 167 ms when
+/// no frame is delivered), so `changes` is in effect a bound in wall time:
+/// a test bounds what it expects in output passes (`composed_frames`) and
+/// keeps `changes` for a loop that hangs.
 pub fn wait(started: &Started, until: impl FnMut(&Status) -> bool, changes: u64) -> Option<Status> {
     started.pipeline.wait_for_status(until, GUARD, changes)
 }
