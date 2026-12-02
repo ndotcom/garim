@@ -387,7 +387,8 @@ is unused.
 
 `garim-app` names two crates directly that are already in the lock file
 through the tray: `objc2-app-kit` with the feature `NSWorkspace`, and
-`objc2-foundation` with `NSURL` (both MIT). On macOS
+`objc2-foundation` with `NSURL` (at 0.3.2 the first declares
+`Zlib OR Apache-2.0 OR MIT`, the second `MIT`; each offers MIT). On macOS
 `NSWorkspace::sharedWorkspace().openURL(..)` is a safe function there
 (Apple: callable from any thread), so opening the camera-privacy
 settings page, the homepage and a `mailto:` address needs no `unsafe`.
