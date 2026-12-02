@@ -164,8 +164,11 @@ pub fn entry_present(entry: &Path, said: &mut Option<ErrorKind>) -> bool {
 /// [`entry_present`] of the helper's entry when it was given one; a helper
 /// given none (a developer's run) has nothing to lose: always `true`.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
-    expect(dead_code, reason = "the helper's run exists on Linux only")
+    all(not(target_os = "linux"), not(all(test, unix))),
+    expect(
+        dead_code,
+        reason = "the helper's run exists on Linux only; its test runs on Unix"
+    )
 )]
 pub(crate) fn entry_present_of(entry: Option<&Path>, said: &mut Option<ErrorKind>) -> bool {
     entry.is_none_or(|entry| entry_present(entry, said))
@@ -729,830 +732,872 @@ mod tests {
         assert_eq!(locks(), None);
     }
 
-    // --- the autostart entry ----------------------------------------------
-
-    /// A fresh directory under the system's temporary directory, removed
-    /// when dropped: the configuration home of a test. Never the user's.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        /// Unique per call (a counter), so tests running at once, or one
-        /// test calling twice, never share a directory.
-        fn new(name: &str) -> Scratch {
-            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "garim-autostart-test-{}-{name}-{made}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).unwrap();
-            Scratch(path)
-        }
-
-        fn entry(&self) -> PathBuf {
-            entry_path(&self.0)
-        }
-
-        fn autostart(&self) -> PathBuf {
-            self.0.join("autostart")
-        }
-
-        /// The names in the `autostart` directory, sorted; none when it
-        /// does not exist.
-        fn listed(&self) -> Vec<String> {
-            let Ok(entries) = std::fs::read_dir(self.autostart()) else {
-                return Vec::new();
-            };
-            let mut names: Vec<String> = entries
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-                .collect();
-            names.sort();
-            names
-        }
-
-        /// The helper's lock file made and held exclusively, as a running
-        /// helper holds it.
-        fn hold_helper_lock(&self) -> File {
-            let dir = self.0.join(APP_DIR);
-            std::fs::create_dir_all(&dir).unwrap();
-            let file = File::create(dir.join(HELPER_LOCK)).unwrap();
-            file.try_lock().unwrap();
-            file
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// The calls of a test: the scratch home, a release build, the real
-    /// write unless replaced, and spawns recorded (program, then each
-    /// argument), never run.
-    struct Fake {
-        release: bool,
-        home: Result<PathBuf, AutostartError>,
-        write_error: Option<ErrorKind>,
-        /// The `autostart` directory's names seen while the write ran.
-        seen_while_writing: Vec<String>,
-        spawned: Vec<Vec<OsString>>,
-        /// Whether the entry existed at each probe of the helper's lock,
-        /// and at each spawn.
-        entry_at_probe: Vec<bool>,
-        entry_at_spawn: Vec<bool>,
-    }
-
-    impl Fake {
-        fn new(scratch: &Scratch) -> Fake {
-            Fake {
-                release: true,
-                home: Ok(scratch.0.clone()),
-                write_error: None,
-                seen_while_writing: Vec::new(),
-                spawned: Vec::new(),
-                entry_at_probe: Vec::new(),
-                entry_at_spawn: Vec::new(),
-            }
-        }
-
-        fn call<T>(&mut self, scratch: &Scratch, body: impl FnOnce(&mut Reach<'_>) -> T) -> T {
-            let write_error = self.write_error;
-            let seen = &mut self.seen_while_writing;
-            let mut write = |file: &mut File, bytes: &[u8]| {
-                *seen = scratch.listed();
-                match write_error {
-                    Some(kind) => Err(io::Error::from(kind)),
-                    None => write_all(file, bytes),
-                }
-            };
-            let at_probe = &mut self.entry_at_probe;
-            let mut probe = |lock: &Path| {
-                at_probe.push(scratch.entry().exists());
-                lock_held(lock)
-            };
-            let spawned = &mut self.spawned;
-            let at_spawn = &mut self.entry_at_spawn;
-            let mut spawn = |command: &mut Command| {
-                at_spawn.push(scratch.entry().exists());
-                let mut line = vec![command.get_program().to_os_string()];
-                line.extend(command.get_args().map(OsStr::to_os_string));
-                spawned.push(line);
-                Ok(())
-            };
-            body(&mut Reach {
-                release: self.release,
-                home: self.home.clone(),
-                write: &mut write,
-                probe: &mut probe,
-                spawn: &mut spawn,
-            })
-        }
-
-        fn enable(
-            &mut self,
-            scratch: &Scratch,
-            autostart: &Autostart,
-        ) -> Result<HelperStart, AutostartError> {
-            self.call(scratch, |reach| autostart.enable_with(reach))
-        }
-
-        fn start_helper(
-            &mut self,
-            scratch: &Scratch,
-            autostart: &Autostart,
-        ) -> Result<HelperStart, AutostartError> {
-            self.call(scratch, |reach| autostart.start_helper_with(reach))
-        }
-    }
-
-    fn autostart(helper: &str, host: &[&str]) -> Autostart {
-        Autostart::new(
-            PathBuf::from(helper),
-            host.iter().map(OsString::from).collect(),
-        )
-    }
-
-    fn garim() -> Autostart {
-        autostart(
-            "/opt/garim/garim-camera-helper",
-            &["/opt/garim/garim", "--tray"],
-        )
-    }
-
-    /// The `Exec` value as the Desktop Entry Specification reads it ("The
-    /// Exec key"): the string escapes undone, then split at unquoted
-    /// spaces, a backslash inside quotes escaping the next character, and
-    /// `%%` read as `%`. Written here, apart from the writer, so the two
-    /// do not share a mistake.
-    fn parse_exec(value: &str) -> Vec<String> {
-        let mut unescaped = String::new();
-        let mut chars = value.chars();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                unescaped.push(c);
-                continue;
-            }
-            match chars.next() {
-                Some('s') => unescaped.push(' '),
-                Some('n') => unescaped.push('\n'),
-                Some('t') => unescaped.push('\t'),
-                Some('r') => unescaped.push('\r'),
-                Some(other) => unescaped.push(other),
-                None => panic!("a lone backslash at the end: {value:?}"),
-            }
-        }
-        let mut arguments = Vec::new();
-        let mut current: Option<String> = None;
-        let mut quoted = false;
-        let mut chars = unescaped.chars();
-        while let Some(c) = chars.next() {
-            match (quoted, c) {
-                (false, ' ') => arguments.extend(current.take()),
-                (false, '"') => {
-                    quoted = true;
-                    current.get_or_insert_with(String::new);
-                }
-                (true, '"') => quoted = false,
-                (true, '\\') => {
-                    let next = chars.next().expect("an escaped character");
-                    assert!(matches!(next, '"' | '`' | '$' | '\\'), "{next:?}");
-                    current.get_or_insert_with(String::new).push(next);
-                }
-                (false, c) => {
-                    assert!(!" \t\n\"'\\><~|&;$*?#()`".contains(c), "unquoted {c:?}");
-                    current.get_or_insert_with(String::new).push(c);
-                }
-                (true, c) => current.get_or_insert_with(String::new).push(c),
-            }
-        }
-        assert!(!quoted, "an open quote: {value:?}");
-        arguments.extend(current);
-        arguments
-            .into_iter()
-            .map(|argument| {
-                assert!(!argument.replace("%%", "").contains('%'), "{argument:?}");
-                argument.replace("%%", "%")
-            })
-            .collect()
-    }
-
-    fn line<'a>(text: &'a str, key: &str) -> &'a str {
-        let prefix = format!("{key}=");
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|line| line.starts_with(&prefix))
-            .collect();
-        assert_eq!(lines.len(), 1, "{text}");
-        &lines[0][prefix.len()..]
-    }
-
+    /// Off Linux every public call answers `Unsupported` (or `None`, or a
+    /// development build's refusal first) and reaches nothing: no entry is
+    /// written, no lock probed, no helper spawned. Runs on every system
+    /// but Linux, Windows included; it touches no path.
+    #[cfg(not(target_os = "linux"))]
     #[test]
-    fn the_entry_has_the_helper_the_home_and_the_host_command() {
-        let text = garim().text(Path::new("/home/user/.config")).unwrap();
+    fn nothing_is_written_outside_linux() {
+        let garim = Autostart::new(
+            PathBuf::from("/opt/garim/garim-camera-helper"),
+            vec!["/opt/garim/garim".into()],
+        );
+        let reached = std::cell::Cell::new(0);
+        let mut write = |_: &mut File, _: &[u8]| {
+            reached.set(reached.get() + 1);
+            Ok(())
+        };
+        let mut probe = |_: &Path| {
+            reached.set(reached.get() + 1);
+            None
+        };
+        let mut spawn = |_: &mut Command| {
+            reached.set(reached.get() + 1);
+            Ok(())
+        };
+        let mut reach = Reach {
+            release: true,
+            home: system_home(),
+            write: &mut write,
+            probe: &mut probe,
+            spawn: &mut spawn,
+        };
+        let unsupported = Err(AutostartError::Unsupported);
+        assert_eq!(garim.enable_with(&mut reach), unsupported);
+        assert_eq!(garim.start_helper_with(&mut reach), unsupported);
         assert_eq!(
-            text,
-            "[Desktop Entry]\n\
+            disable_with(true, system_home()),
+            Err(AutostartError::Unsupported)
+        );
+        assert_eq!(reached.get(), 0);
+        // The public calls themselves.
+        assert_eq!(garim.state(), Err(AutostartError::Unsupported));
+        let refused = if cfg!(debug_assertions) {
+            AutostartError::DevelopmentBuild
+        } else {
+            AutostartError::Unsupported
+        };
+        assert_eq!(garim.enable(), Err(refused));
+        assert_eq!(garim.start_helper(), Err(refused));
+        assert_eq!(garim.disable(), Err(refused));
+        assert_eq!(helper_runs(), None);
+        assert_eq!(locks(), None);
+        #[cfg(not(unix))]
+        assert_eq!(
+            same_directory(Path::new("a"), Path::new("a")),
+            Err(ErrorKind::Unsupported)
+        );
+    }
+
+    /// The tests that write and read entries in scratch directories: the
+    /// entry's rules want absolute Unix paths without a backslash, which a
+    /// temporary directory on Windows is not. The feature exists on Linux
+    /// only; macOS runs these too, through the seam.
+    #[cfg(unix)]
+    mod on_unix {
+        use super::super::*;
+
+        /// A fresh directory under the system's temporary directory, removed
+        /// when dropped: the configuration home of a test. Never the user's.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            /// Unique per call (a counter), so tests running at once, or one
+            /// test calling twice, never share a directory.
+            fn new(name: &str) -> Scratch {
+                static MADE: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "garim-autostart-test-{}-{name}-{made}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Scratch(path)
+            }
+
+            fn entry(&self) -> PathBuf {
+                entry_path(&self.0)
+            }
+
+            fn autostart(&self) -> PathBuf {
+                self.0.join("autostart")
+            }
+
+            /// The names in the `autostart` directory, sorted; none when it
+            /// does not exist.
+            fn listed(&self) -> Vec<String> {
+                let Ok(entries) = std::fs::read_dir(self.autostart()) else {
+                    return Vec::new();
+                };
+                let mut names: Vec<String> = entries
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                names.sort();
+                names
+            }
+
+            /// The helper's lock file made and held exclusively, as a running
+            /// helper holds it.
+            fn hold_helper_lock(&self) -> File {
+                let dir = self.0.join(APP_DIR);
+                std::fs::create_dir_all(&dir).unwrap();
+                let file = File::create(dir.join(HELPER_LOCK)).unwrap();
+                file.try_lock().unwrap();
+                file
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// The calls of a test: the scratch home, a release build, the real
+        /// write unless replaced, and spawns recorded (program, then each
+        /// argument), never run.
+        struct Fake {
+            release: bool,
+            home: Result<PathBuf, AutostartError>,
+            write_error: Option<ErrorKind>,
+            /// The `autostart` directory's names seen while the write ran.
+            seen_while_writing: Vec<String>,
+            spawned: Vec<Vec<OsString>>,
+            /// Whether the entry existed at each probe of the helper's lock,
+            /// and at each spawn.
+            entry_at_probe: Vec<bool>,
+            entry_at_spawn: Vec<bool>,
+        }
+
+        impl Fake {
+            fn new(scratch: &Scratch) -> Fake {
+                Fake {
+                    release: true,
+                    home: Ok(scratch.0.clone()),
+                    write_error: None,
+                    seen_while_writing: Vec::new(),
+                    spawned: Vec::new(),
+                    entry_at_probe: Vec::new(),
+                    entry_at_spawn: Vec::new(),
+                }
+            }
+
+            fn call<T>(&mut self, scratch: &Scratch, body: impl FnOnce(&mut Reach<'_>) -> T) -> T {
+                let write_error = self.write_error;
+                let seen = &mut self.seen_while_writing;
+                let mut write = |file: &mut File, bytes: &[u8]| {
+                    *seen = scratch.listed();
+                    match write_error {
+                        Some(kind) => Err(io::Error::from(kind)),
+                        None => write_all(file, bytes),
+                    }
+                };
+                let at_probe = &mut self.entry_at_probe;
+                let mut probe = |lock: &Path| {
+                    at_probe.push(scratch.entry().exists());
+                    lock_held(lock)
+                };
+                let spawned = &mut self.spawned;
+                let at_spawn = &mut self.entry_at_spawn;
+                let mut spawn = |command: &mut Command| {
+                    at_spawn.push(scratch.entry().exists());
+                    let mut line = vec![command.get_program().to_os_string()];
+                    line.extend(command.get_args().map(OsStr::to_os_string));
+                    spawned.push(line);
+                    Ok(())
+                };
+                body(&mut Reach {
+                    release: self.release,
+                    home: self.home.clone(),
+                    write: &mut write,
+                    probe: &mut probe,
+                    spawn: &mut spawn,
+                })
+            }
+
+            fn enable(
+                &mut self,
+                scratch: &Scratch,
+                autostart: &Autostart,
+            ) -> Result<HelperStart, AutostartError> {
+                self.call(scratch, |reach| autostart.enable_with(reach))
+            }
+
+            fn start_helper(
+                &mut self,
+                scratch: &Scratch,
+                autostart: &Autostart,
+            ) -> Result<HelperStart, AutostartError> {
+                self.call(scratch, |reach| autostart.start_helper_with(reach))
+            }
+        }
+
+        fn autostart(helper: &str, host: &[&str]) -> Autostart {
+            Autostart::new(
+                PathBuf::from(helper),
+                host.iter().map(OsString::from).collect(),
+            )
+        }
+
+        fn garim() -> Autostart {
+            autostart(
+                "/opt/garim/garim-camera-helper",
+                &["/opt/garim/garim", "--tray"],
+            )
+        }
+
+        /// The `Exec` value as the Desktop Entry Specification reads it ("The
+        /// Exec key"): the string escapes undone, then split at unquoted
+        /// spaces, a backslash inside quotes escaping the next character, and
+        /// `%%` read as `%`. Written here, apart from the writer, so the two
+        /// do not share a mistake.
+        fn parse_exec(value: &str) -> Vec<String> {
+            let mut unescaped = String::new();
+            let mut chars = value.chars();
+            while let Some(c) = chars.next() {
+                if c != '\\' {
+                    unescaped.push(c);
+                    continue;
+                }
+                match chars.next() {
+                    Some('s') => unescaped.push(' '),
+                    Some('n') => unescaped.push('\n'),
+                    Some('t') => unescaped.push('\t'),
+                    Some('r') => unescaped.push('\r'),
+                    Some(other) => unescaped.push(other),
+                    None => panic!("a lone backslash at the end: {value:?}"),
+                }
+            }
+            let mut arguments = Vec::new();
+            let mut current: Option<String> = None;
+            let mut quoted = false;
+            let mut chars = unescaped.chars();
+            while let Some(c) = chars.next() {
+                match (quoted, c) {
+                    (false, ' ') => arguments.extend(current.take()),
+                    (false, '"') => {
+                        quoted = true;
+                        current.get_or_insert_with(String::new);
+                    }
+                    (true, '"') => quoted = false,
+                    (true, '\\') => {
+                        let next = chars.next().expect("an escaped character");
+                        assert!(matches!(next, '"' | '`' | '$' | '\\'), "{next:?}");
+                        current.get_or_insert_with(String::new).push(next);
+                    }
+                    (false, c) => {
+                        assert!(!" \t\n\"'\\><~|&;$*?#()`".contains(c), "unquoted {c:?}");
+                        current.get_or_insert_with(String::new).push(c);
+                    }
+                    (true, c) => current.get_or_insert_with(String::new).push(c),
+                }
+            }
+            assert!(!quoted, "an open quote: {value:?}");
+            arguments.extend(current);
+            arguments
+                .into_iter()
+                .map(|argument| {
+                    assert!(!argument.replace("%%", "").contains('%'), "{argument:?}");
+                    argument.replace("%%", "%")
+                })
+                .collect()
+        }
+
+        fn line<'a>(text: &'a str, key: &str) -> &'a str {
+            let prefix = format!("{key}=");
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| line.starts_with(&prefix))
+                .collect();
+            assert_eq!(lines.len(), 1, "{text}");
+            &lines[0][prefix.len()..]
+        }
+
+        #[test]
+        fn the_entry_has_the_helper_the_home_and_the_host_command() {
+            let text = garim().text(Path::new("/home/user/.config")).unwrap();
+            assert_eq!(
+                text,
+                "[Desktop Entry]\n\
              Type=Application\n\
              Name=Garim camera helper\n\
              Exec=/opt/garim/garim-camera-helper --config-home /home/user/.config -- /opt/garim/garim --tray\n\
              TryExec=/opt/garim/garim-camera-helper\n\
              NoDisplay=true\n\
              X-GNOME-Autostart-enabled=true\n"
-        );
-    }
-
-    #[test]
-    fn an_argument_with_a_space_a_quote_a_dollar_or_a_percent_is_quoted_by_the_exec_rules() {
-        let table: [(&str, &str); 8] = [
-            ("/home/a user/.config", r#""/home/a user/.config""#),
-            (r#"/x/"q""#, r#""/x/\\"q\\"""#),
-            ("/x/$HOME", r#""/x/\\$HOME""#),
-            ("/x/`id`", r#""/x/\\`id\\`""#),
-            ("/x/100%", "/x/100%%"),
-            ("/x/50% off", r#""/x/50%% off""#),
-            ("/x/it's", r#""/x/it's""#),
-            ("/x/a&b;(c)#d*e?f~g|h<i>j", r#""/x/a&b;(c)#d*e?f~g|h<i>j""#),
-        ];
-        for (home, written) in table {
-            let text = garim().text(Path::new(home)).unwrap();
-            let exec = line(&text, "Exec");
-            assert!(
-                exec.contains(&format!(" --config-home {written} -- ")),
-                "{exec}"
             );
+        }
+
+        #[test]
+        fn an_argument_with_a_space_a_quote_a_dollar_or_a_percent_is_quoted_by_the_exec_rules() {
+            let table: [(&str, &str); 8] = [
+                ("/home/a user/.config", r#""/home/a user/.config""#),
+                (r#"/x/"q""#, r#""/x/\\"q\\"""#),
+                ("/x/$HOME", r#""/x/\\$HOME""#),
+                ("/x/`id`", r#""/x/\\`id\\`""#),
+                ("/x/100%", "/x/100%%"),
+                ("/x/50% off", r#""/x/50%% off""#),
+                ("/x/it's", r#""/x/it's""#),
+                ("/x/a&b;(c)#d*e?f~g|h<i>j", r#""/x/a&b;(c)#d*e?f~g|h<i>j""#),
+            ];
+            for (home, written) in table {
+                let text = garim().text(Path::new(home)).unwrap();
+                let exec = line(&text, "Exec");
+                assert!(
+                    exec.contains(&format!(" --config-home {written} -- ")),
+                    "{exec}"
+                );
+                assert_eq!(
+                    parse_exec(exec),
+                    [
+                        "/opt/garim/garim-camera-helper",
+                        "--config-home",
+                        home,
+                        "--",
+                        "/opt/garim/garim",
+                        "--tray"
+                    ],
+                    "{exec}"
+                );
+            }
+            // The program and the host's arguments are quoted by the same rule,
+            // and an empty argument survives.
+            let odd = autostart("/opt/my garim/helper", &["/opt/my garim/garim", "", "a\"b"]);
+            let text = odd.text(Path::new("/h")).unwrap();
             assert_eq!(
-                parse_exec(exec),
+                parse_exec(line(&text, "Exec")),
                 [
-                    "/opt/garim/garim-camera-helper",
+                    "/opt/my garim/helper",
                     "--config-home",
-                    home,
+                    "/h",
                     "--",
-                    "/opt/garim/garim",
-                    "--tray"
-                ],
-                "{exec}"
-            );
-        }
-        // The program and the host's arguments are quoted by the same rule,
-        // and an empty argument survives.
-        let odd = autostart("/opt/my garim/helper", &["/opt/my garim/garim", "", "a\"b"]);
-        let text = odd.text(Path::new("/h")).unwrap();
-        assert_eq!(
-            parse_exec(line(&text, "Exec")),
-            [
-                "/opt/my garim/helper",
-                "--config-home",
-                "/h",
-                "--",
-                "/opt/my garim/garim",
-                "",
-                "a\"b"
-            ]
-        );
-        assert_eq!(line(&text, "TryExec"), "/opt/my garim/helper");
-    }
-
-    /// Asserts `autostart` is refused as `InvalidInput` by `enable` and
-    /// nothing is written or started.
-    fn assert_refused(autostart: &Autostart, home: &Path) {
-        let scratch = Scratch::new("refused");
-        let mut fake = Fake::new(&scratch);
-        fake.home = Ok(home.to_path_buf());
-        assert_eq!(
-            fake.enable(&scratch, autostart),
-            Err(AutostartError::Write {
-                kind: ErrorKind::InvalidInput
-            })
-        );
-        assert!(fake.spawned.is_empty());
-        assert!(!entry_path(home).exists());
-        assert!(!home.join("autostart").exists());
-    }
-
-    #[test]
-    fn a_path_with_a_newline_or_that_is_not_utf8_is_refused_and_nothing_is_written() {
-        let scratch = Scratch::new("newline");
-        assert_refused(
-            &autostart("/opt/garim/he\nlper", &["/opt/garim/garim"]),
-            &scratch.0,
-        );
-        assert_refused(
-            &autostart("/opt/garim/helper", &["/opt/garim/garim", "a\nb"]),
-            &scratch.0,
-        );
-        assert_refused(
-            &autostart("/opt/garim/helper", &["/opt/garim/\u{7}"]),
-            &scratch.0,
-        );
-        assert_refused(
-            &autostart("/opt/garim/helper", &["/opt/garim/\t"]),
-            &scratch.0,
-        );
-        let home_with_newline = scratch.0.join("a\nb");
-        std::fs::create_dir_all(&home_with_newline).unwrap();
-        assert_refused(&garim(), &home_with_newline);
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let not_utf8 = OsStr::from_bytes(b"/opt/garim/\xff");
-            assert_refused(
-                &Autostart::new(PathBuf::from(not_utf8), vec!["/opt/garim/garim".into()]),
-                &scratch.0,
-            );
-            assert_refused(
-                &Autostart::new("/opt/garim/helper".into(), vec![not_utf8.to_os_string()]),
-                &scratch.0,
-            );
-        }
-    }
-
-    #[test]
-    fn a_path_with_a_backslash_is_refused() {
-        let scratch = Scratch::new("backslash");
-        assert_refused(
-            &autostart(r"/opt/gar\im/helper", &["/opt/garim/garim"]),
-            &scratch.0,
-        );
-        assert_refused(
-            &autostart("/opt/garim/helper", &[r"/opt/gar\im"]),
-            &scratch.0,
-        );
-        let home = scratch.0.join(r"a\b");
-        std::fs::create_dir_all(&home).unwrap();
-        assert_refused(&garim(), &home);
-    }
-
-    #[cfg(unix)]
-    fn inode(path: &Path) -> u64 {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).unwrap().ino()
-    }
-
-    #[test]
-    fn enable_always_writes_and_start_helper_writes_nothing() {
-        let scratch = Scratch::new("always");
-        let mut fake = Fake::new(&scratch);
-        assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
-        let text = garim().text(&scratch.0).unwrap();
-        assert_eq!(std::fs::read_to_string(scratch.entry()).unwrap(), text);
-        #[cfg(unix)]
-        let first = inode(&scratch.entry());
-        assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
-        // Written again (renamed over), though the bytes were equal.
-        #[cfg(unix)]
-        assert_ne!(inode(&scratch.entry()), first);
-        assert_eq!(scratch.listed(), [ENTRY_NAME]);
-        #[cfg(unix)]
-        let second = inode(&scratch.entry());
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::Started)
-        );
-        #[cfg(unix)]
-        assert_eq!(inode(&scratch.entry()), second, "start_helper wrote");
-        assert_eq!(scratch.listed(), [ENTRY_NAME]);
-        assert_eq!(fake.spawned.len(), 3);
-        let home = scratch.0.as_os_str().to_os_string();
-        for spawned in &fake.spawned {
-            assert_eq!(
-                spawned,
-                &[
-                    "/opt/garim/garim-camera-helper".into(),
-                    "--config-home".into(),
-                    home.clone(),
-                    "--".into(),
-                    "/opt/garim/garim".into(),
-                    "--tray".into(),
+                    "/opt/my garim/garim",
+                    "",
+                    "a\"b"
                 ]
             );
+            assert_eq!(line(&text, "TryExec"), "/opt/my garim/helper");
         }
-    }
 
-    #[test]
-    fn enable_rewrites_an_entry_that_names_another_helper() {
-        let scratch = Scratch::new("other");
-        let mut fake = Fake::new(&scratch);
-        let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
-        fake.enable(&scratch, &other).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
-        fake.enable(&scratch, &garim()).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(scratch.entry()).unwrap(),
-            garim().text(&scratch.0).unwrap()
-        );
-    }
-
-    #[test]
-    fn a_write_that_fails_reports_its_kind_and_no_path() {
-        let scratch = Scratch::new("fails");
-        let mut fake = Fake::new(&scratch);
-        fake.write_error = Some(ErrorKind::StorageFull);
-        let error = fake.enable(&scratch, &garim()).unwrap_err();
-        assert_eq!(
-            error,
-            AutostartError::Write {
-                kind: ErrorKind::StorageFull
-            }
-        );
-        let said = error.to_string();
-        assert!(!said.contains('/'), "{said}");
-        assert!(!said.contains("garim-autostart-test"), "{said}");
-        assert!(fake.spawned.is_empty(), "a failed write starts nothing");
-        assert!(!scratch.entry().exists());
-    }
-
-    #[test]
-    fn the_temporary_name_does_not_end_in_desktop_and_is_removed_on_failure() {
-        let scratch = Scratch::new("temporary");
-        let mut fake = Fake::new(&scratch);
-        fake.write_error = Some(ErrorKind::Interrupted);
-        assert!(fake.enable(&scratch, &garim()).is_err());
-        let temporary = format!("{ENTRY_NAME}.{}", std::process::id());
-        assert_eq!(fake.seen_while_writing, std::slice::from_ref(&temporary));
-        assert!(!temporary.ends_with(".desktop"));
-        assert_eq!(scratch.listed(), Vec::<String>::new());
-        // And on success nothing but the entry is left.
-        fake.write_error = None;
-        fake.enable(&scratch, &garim()).unwrap();
-        assert_eq!(fake.seen_while_writing, [temporary]);
-        assert_eq!(scratch.listed(), [ENTRY_NAME]);
-    }
-
-    #[test]
-    fn enable_writes_the_entry_before_it_probes_or_spawns() {
-        let scratch = Scratch::new("order");
-        let mut fake = Fake::new(&scratch);
-        assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
-        assert_eq!(fake.entry_at_probe, [true]);
-        assert_eq!(fake.entry_at_spawn, [true]);
-    }
-
-    #[test]
-    fn start_helper_starts_nothing_unless_the_entry_is_garims() {
-        let scratch = Scratch::new("not-garims");
-        let mut fake = Fake::new(&scratch);
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::NotEnabled)
-        );
-        let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
-        Fake::new(&scratch).enable(&scratch, &other).unwrap();
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::NotEnabled)
-        );
-        assert!(fake.spawned.is_empty());
-        assert!(fake.entry_at_probe.is_empty(), "probed for nothing");
-        // Its own entry: started.
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::Started)
-        );
-    }
-
-    #[test]
-    fn a_helper_or_host_program_that_is_not_absolute_is_refused() {
-        let scratch = Scratch::new("relative");
-        for refused in [
-            autostart("garim-camera-helper", &["/opt/garim/garim"]),
-            autostart("/opt/garim/garim-camera-helper", &["garim", "--tray"]),
-            autostart("/opt/garim/garim-camera-helper", &[]),
-        ] {
-            assert_refused(&refused, &scratch.0);
+        /// Asserts `autostart` is refused as `InvalidInput` by `enable` and
+        /// nothing is written or started.
+        fn assert_refused(autostart: &Autostart, home: &Path) {
+            let scratch = Scratch::new("refused");
             let mut fake = Fake::new(&scratch);
+            fake.home = Ok(home.to_path_buf());
             assert_eq!(
-                fake.start_helper(&scratch, &refused),
+                fake.enable(&scratch, autostart),
                 Err(AutostartError::Write {
                     kind: ErrorKind::InvalidInput
                 })
             );
             assert!(fake.spawned.is_empty());
+            assert!(!entry_path(home).exists());
+            assert!(!home.join("autostart").exists());
         }
-        // A relative argument of the host is its own business.
-        assert!(
-            autostart("/h", &["/g", "relative"])
-                .text(&scratch.0)
-                .is_ok()
-        );
-    }
 
-    #[test]
-    fn whatever_is_at_the_temporary_name_is_replaced_not_followed() {
-        let scratch = Scratch::new("at-temporary");
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        let temporary = scratch
-            .autostart()
-            .join(format!("{ENTRY_NAME}.{}", std::process::id()));
-        std::fs::write(&temporary, "left").unwrap();
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
-        assert_eq!(scratch.listed(), [ENTRY_NAME]);
+        #[test]
+        fn a_path_with_a_newline_or_that_is_not_utf8_is_refused_and_nothing_is_written() {
+            let scratch = Scratch::new("newline");
+            assert_refused(
+                &autostart("/opt/garim/he\nlper", &["/opt/garim/garim"]),
+                &scratch.0,
+            );
+            assert_refused(
+                &autostart("/opt/garim/helper", &["/opt/garim/garim", "a\nb"]),
+                &scratch.0,
+            );
+            assert_refused(
+                &autostart("/opt/garim/helper", &["/opt/garim/\u{7}"]),
+                &scratch.0,
+            );
+            assert_refused(
+                &autostart("/opt/garim/helper", &["/opt/garim/\t"]),
+                &scratch.0,
+            );
+            let home_with_newline = scratch.0.join("a\nb");
+            std::fs::create_dir_all(&home_with_newline).unwrap();
+            assert_refused(&garim(), &home_with_newline);
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let not_utf8 = OsStr::from_bytes(b"/opt/garim/\xff");
+                assert_refused(
+                    &Autostart::new(PathBuf::from(not_utf8), vec!["/opt/garim/garim".into()]),
+                    &scratch.0,
+                );
+                assert_refused(
+                    &Autostart::new("/opt/garim/helper".into(), vec![not_utf8.to_os_string()]),
+                    &scratch.0,
+                );
+            }
+        }
+
+        #[test]
+        fn a_path_with_a_backslash_is_refused() {
+            let scratch = Scratch::new("backslash");
+            assert_refused(
+                &autostart(r"/opt/gar\im/helper", &["/opt/garim/garim"]),
+                &scratch.0,
+            );
+            assert_refused(
+                &autostart("/opt/garim/helper", &[r"/opt/gar\im"]),
+                &scratch.0,
+            );
+            let home = scratch.0.join(r"a\b");
+            std::fs::create_dir_all(&home).unwrap();
+            assert_refused(&garim(), &home);
+        }
+
         #[cfg(unix)]
-        {
-            let target = scratch.0.join("target");
-            std::fs::write(&target, "another file").unwrap();
-            std::os::unix::fs::symlink(&target, &temporary).unwrap();
-            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), "another file");
-            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
+        fn inode(path: &Path) -> u64 {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).unwrap().ino()
+        }
+
+        #[test]
+        fn enable_always_writes_and_start_helper_writes_nothing() {
+            let scratch = Scratch::new("always");
+            let mut fake = Fake::new(&scratch);
+            assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
+            let text = garim().text(&scratch.0).unwrap();
+            assert_eq!(std::fs::read_to_string(scratch.entry()).unwrap(), text);
+            #[cfg(unix)]
+            let first = inode(&scratch.entry());
+            assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
+            // Written again (renamed over), though the bytes were equal.
+            #[cfg(unix)]
+            assert_ne!(inode(&scratch.entry()), first);
+            assert_eq!(scratch.listed(), [ENTRY_NAME]);
+            #[cfg(unix)]
+            let second = inode(&scratch.entry());
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::Started)
+            );
+            #[cfg(unix)]
+            assert_eq!(inode(&scratch.entry()), second, "start_helper wrote");
+            assert_eq!(scratch.listed(), [ENTRY_NAME]);
+            assert_eq!(fake.spawned.len(), 3);
+            let home = scratch.0.as_os_str().to_os_string();
+            for spawned in &fake.spawned {
+                assert_eq!(
+                    spawned,
+                    &[
+                        "/opt/garim/garim-camera-helper".into(),
+                        "--config-home".into(),
+                        home.clone(),
+                        "--".into(),
+                        "/opt/garim/garim".into(),
+                        "--tray".into(),
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn enable_rewrites_an_entry_that_names_another_helper() {
+            let scratch = Scratch::new("other");
+            let mut fake = Fake::new(&scratch);
+            let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
+            fake.enable(&scratch, &other).unwrap();
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
+            fake.enable(&scratch, &garim()).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(scratch.entry()).unwrap(),
+                garim().text(&scratch.0).unwrap()
+            );
+        }
+
+        #[test]
+        fn a_write_that_fails_reports_its_kind_and_no_path() {
+            let scratch = Scratch::new("fails");
+            let mut fake = Fake::new(&scratch);
+            fake.write_error = Some(ErrorKind::StorageFull);
+            let error = fake.enable(&scratch, &garim()).unwrap_err();
+            assert_eq!(
+                error,
+                AutostartError::Write {
+                    kind: ErrorKind::StorageFull
+                }
+            );
+            let said = error.to_string();
+            assert!(!said.contains('/'), "{said}");
+            assert!(!said.contains("garim-autostart-test"), "{said}");
+            assert!(fake.spawned.is_empty(), "a failed write starts nothing");
+            assert!(!scratch.entry().exists());
+        }
+
+        #[test]
+        fn the_temporary_name_does_not_end_in_desktop_and_is_removed_on_failure() {
+            let scratch = Scratch::new("temporary");
+            let mut fake = Fake::new(&scratch);
+            fake.write_error = Some(ErrorKind::Interrupted);
+            assert!(fake.enable(&scratch, &garim()).is_err());
+            let temporary = format!("{ENTRY_NAME}.{}", std::process::id());
+            assert_eq!(fake.seen_while_writing, std::slice::from_ref(&temporary));
+            assert!(!temporary.ends_with(".desktop"));
+            assert_eq!(scratch.listed(), Vec::<String>::new());
+            // And on success nothing but the entry is left.
+            fake.write_error = None;
+            fake.enable(&scratch, &garim()).unwrap();
+            assert_eq!(fake.seen_while_writing, [temporary]);
             assert_eq!(scratch.listed(), [ENTRY_NAME]);
         }
-    }
 
-    /// A file of another name is never removed; nor, without `/proc`, a
-    /// sibling whose process cannot be told gone.
-    #[test]
-    fn a_file_with_another_name_is_left() {
-        let scratch = Scratch::new("other-names");
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        let others = [
-            "other.desktop".to_string(),
-            format!("{ENTRY_NAME}.tmp"),
-            format!("{ENTRY_NAME}."),
-            format!("{ENTRY_NAME}.12a"),
-            format!("x{ENTRY_NAME}.4194303"),
-        ];
-        for other in &others {
-            std::fs::write(scratch.autostart().join(other), "").unwrap();
+        #[test]
+        fn enable_writes_the_entry_before_it_probes_or_spawns() {
+            let scratch = Scratch::new("order");
+            let mut fake = Fake::new(&scratch);
+            assert_eq!(fake.enable(&scratch, &garim()), Ok(HelperStart::Started));
+            assert_eq!(fake.entry_at_probe, [true]);
+            assert_eq!(fake.entry_at_spawn, [true]);
         }
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        let mut expected: Vec<String> = others.to_vec();
-        expected.push(ENTRY_NAME.to_string());
-        expected.sort();
-        assert_eq!(scratch.listed(), expected);
-        assert!(!left_over(ENTRY_NAME));
-        assert!(!left_over(&format!("{ENTRY_NAME}.{}", std::process::id())));
-        #[cfg(not(target_os = "linux"))]
-        assert!(!left_over(&format!("{ENTRY_NAME}.4194303")));
-    }
 
-    /// A process id with no `/proc` entry, scanning down from the largest
-    /// a Linux kernel gives (`pid_max` at most 2^22).
-    #[cfg(target_os = "linux")]
-    fn dead_pid() -> u32 {
-        (2..=4_194_304u32)
-            .rev()
-            .find(|pid| !Path::new("/proc").join(pid.to_string()).exists())
-            .unwrap()
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_left_over_sibling_of_a_dead_process_is_removed() {
-        let scratch = Scratch::new("dead-sibling");
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        let sibling = format!("{ENTRY_NAME}.{}", dead_pid());
-        std::fs::write(scratch.autostart().join(&sibling), "").unwrap();
-        assert!(left_over(&sibling));
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(scratch.listed(), [ENTRY_NAME]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_sibling_of_a_live_other_process_is_left() {
-        let scratch = Scratch::new("live-sibling");
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        let live = std::os::unix::process::parent_id();
-        assert!(Path::new("/proc").join(live.to_string()).exists());
-        let sibling = format!("{ENTRY_NAME}.{live}");
-        std::fs::write(scratch.autostart().join(&sibling), "theirs").unwrap();
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        let mut expected = vec![ENTRY_NAME.to_string(), sibling.clone()];
-        expected.sort();
-        assert_eq!(scratch.listed(), expected);
-        assert_eq!(
-            std::fs::read_to_string(scratch.autostart().join(&sibling)).unwrap(),
-            "theirs"
-        );
-    }
-
-    #[test]
-    fn entry_present_of_no_entry_is_present_and_a_failed_check_too() {
-        let scratch = Scratch::new("present-of");
-        let mut said = None;
-        assert!(entry_present_of(None, &mut said));
-        assert!(!entry_present_of(Some(&scratch.entry()), &mut said));
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        std::fs::write(scratch.entry(), "").unwrap();
-        assert!(entry_present_of(Some(&scratch.entry()), &mut said));
-        let through_a_file = scratch.entry().join(ENTRY_NAME);
-        assert!(entry_present_of(Some(&through_a_file), &mut said));
-        assert!(said.is_some());
-    }
-
-    #[test]
-    fn disable_removes_the_entry_and_a_missing_entry_is_ok() {
-        let scratch = Scratch::new("disable");
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(disable_in(&scratch.0), Ok(()));
-        assert!(!scratch.entry().exists());
-        assert_eq!(disable_in(&scratch.0), Ok(()));
-        // An entry another installation wrote goes too.
-        let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
-        Fake::new(&scratch).enable(&scratch, &other).unwrap();
-        assert_eq!(disable_in(&scratch.0), Ok(()));
-        assert!(!scratch.entry().exists());
-        // A removal that fails says its kind: the entry is a directory.
-        std::fs::create_dir_all(scratch.entry()).unwrap();
-        assert!(matches!(
-            disable_in(&scratch.0),
-            Err(AutostartError::Write { .. })
-        ));
-    }
-
-    #[test]
-    fn a_development_build_writes_nothing() {
-        let scratch = Scratch::new("development");
-        let mut fake = Fake::new(&scratch);
-        fake.release = false;
-        assert_eq!(
-            fake.enable(&scratch, &garim()),
-            Err(AutostartError::DevelopmentBuild)
-        );
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Err(AutostartError::DevelopmentBuild)
-        );
-        assert_eq!(fake.spawned.len(), 0);
-        assert_eq!(scratch.listed(), Vec::<String>::new());
-        // Nor does it remove an entry an installed build wrote.
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(
-            disable_with(false, Ok(scratch.0.clone())),
-            Err(AutostartError::DevelopmentBuild)
-        );
-        assert!(scratch.entry().exists());
-        // This very build: the public calls answer before reaching anything.
-        #[cfg(debug_assertions)]
-        {
-            assert_eq!(garim().enable(), Err(AutostartError::DevelopmentBuild));
+        #[test]
+        fn start_helper_starts_nothing_unless_the_entry_is_garims() {
+            let scratch = Scratch::new("not-garims");
+            let mut fake = Fake::new(&scratch);
             assert_eq!(
-                garim().start_helper(),
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::NotEnabled)
+            );
+            let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
+            Fake::new(&scratch).enable(&scratch, &other).unwrap();
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::NotEnabled)
+            );
+            assert!(fake.spawned.is_empty());
+            assert!(fake.entry_at_probe.is_empty(), "probed for nothing");
+            // Its own entry: started.
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::Started)
+            );
+        }
+
+        #[test]
+        fn a_helper_or_host_program_that_is_not_absolute_is_refused() {
+            let scratch = Scratch::new("relative");
+            for refused in [
+                autostart("garim-camera-helper", &["/opt/garim/garim"]),
+                autostart("/opt/garim/garim-camera-helper", &["garim", "--tray"]),
+                autostart("/opt/garim/garim-camera-helper", &[]),
+            ] {
+                assert_refused(&refused, &scratch.0);
+                let mut fake = Fake::new(&scratch);
+                assert_eq!(
+                    fake.start_helper(&scratch, &refused),
+                    Err(AutostartError::Write {
+                        kind: ErrorKind::InvalidInput
+                    })
+                );
+                assert!(fake.spawned.is_empty());
+            }
+            // A relative argument of the host is its own business.
+            assert!(
+                autostart("/h", &["/g", "relative"])
+                    .text(&scratch.0)
+                    .is_ok()
+            );
+        }
+
+        #[test]
+        fn whatever_is_at_the_temporary_name_is_replaced_not_followed() {
+            let scratch = Scratch::new("at-temporary");
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            let temporary = scratch
+                .autostart()
+                .join(format!("{ENTRY_NAME}.{}", std::process::id()));
+            std::fs::write(&temporary, "left").unwrap();
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
+            assert_eq!(scratch.listed(), [ENTRY_NAME]);
+            #[cfg(unix)]
+            {
+                let target = scratch.0.join("target");
+                std::fs::write(&target, "another file").unwrap();
+                std::os::unix::fs::symlink(&target, &temporary).unwrap();
+                Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "another file");
+                assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
+                assert_eq!(scratch.listed(), [ENTRY_NAME]);
+            }
+        }
+
+        /// A file of another name is never removed; nor, without `/proc`, a
+        /// sibling whose process cannot be told gone.
+        #[test]
+        fn a_file_with_another_name_is_left() {
+            let scratch = Scratch::new("other-names");
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            let others = [
+                "other.desktop".to_string(),
+                format!("{ENTRY_NAME}.tmp"),
+                format!("{ENTRY_NAME}."),
+                format!("{ENTRY_NAME}.12a"),
+                format!("x{ENTRY_NAME}.4194303"),
+            ];
+            for other in &others {
+                std::fs::write(scratch.autostart().join(other), "").unwrap();
+            }
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            let mut expected: Vec<String> = others.to_vec();
+            expected.push(ENTRY_NAME.to_string());
+            expected.sort();
+            assert_eq!(scratch.listed(), expected);
+            assert!(!left_over(ENTRY_NAME));
+            assert!(!left_over(&format!("{ENTRY_NAME}.{}", std::process::id())));
+            #[cfg(not(target_os = "linux"))]
+            assert!(!left_over(&format!("{ENTRY_NAME}.4194303")));
+        }
+
+        /// A process id with no `/proc` entry, scanning down from the largest
+        /// a Linux kernel gives (`pid_max` at most 2^22).
+        #[cfg(target_os = "linux")]
+        fn dead_pid() -> u32 {
+            (2..=4_194_304u32)
+                .rev()
+                .find(|pid| !Path::new("/proc").join(pid.to_string()).exists())
+                .unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_left_over_sibling_of_a_dead_process_is_removed() {
+            let scratch = Scratch::new("dead-sibling");
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            let sibling = format!("{ENTRY_NAME}.{}", dead_pid());
+            std::fs::write(scratch.autostart().join(&sibling), "").unwrap();
+            assert!(left_over(&sibling));
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(scratch.listed(), [ENTRY_NAME]);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_sibling_of_a_live_other_process_is_left() {
+            let scratch = Scratch::new("live-sibling");
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            let live = std::os::unix::process::parent_id();
+            assert!(Path::new("/proc").join(live.to_string()).exists());
+            let sibling = format!("{ENTRY_NAME}.{live}");
+            std::fs::write(scratch.autostart().join(&sibling), "theirs").unwrap();
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            let mut expected = vec![ENTRY_NAME.to_string(), sibling.clone()];
+            expected.sort();
+            assert_eq!(scratch.listed(), expected);
+            assert_eq!(
+                std::fs::read_to_string(scratch.autostart().join(&sibling)).unwrap(),
+                "theirs"
+            );
+        }
+
+        #[test]
+        fn entry_present_of_no_entry_is_present_and_a_failed_check_too() {
+            let scratch = Scratch::new("present-of");
+            let mut said = None;
+            assert!(entry_present_of(None, &mut said));
+            assert!(!entry_present_of(Some(&scratch.entry()), &mut said));
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            std::fs::write(scratch.entry(), "").unwrap();
+            assert!(entry_present_of(Some(&scratch.entry()), &mut said));
+            let through_a_file = scratch.entry().join(ENTRY_NAME);
+            assert!(entry_present_of(Some(&through_a_file), &mut said));
+            assert!(said.is_some());
+        }
+
+        #[test]
+        fn disable_removes_the_entry_and_a_missing_entry_is_ok() {
+            let scratch = Scratch::new("disable");
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(disable_in(&scratch.0), Ok(()));
+            assert!(!scratch.entry().exists());
+            assert_eq!(disable_in(&scratch.0), Ok(()));
+            // An entry another installation wrote goes too.
+            let other = autostart("/usr/lib/garim/garim-camera-helper", &["/usr/bin/garim"]);
+            Fake::new(&scratch).enable(&scratch, &other).unwrap();
+            assert_eq!(disable_in(&scratch.0), Ok(()));
+            assert!(!scratch.entry().exists());
+            // A removal that fails says its kind: the entry is a directory.
+            std::fs::create_dir_all(scratch.entry()).unwrap();
+            assert!(matches!(
+                disable_in(&scratch.0),
+                Err(AutostartError::Write { .. })
+            ));
+        }
+
+        #[test]
+        fn a_development_build_writes_nothing() {
+            let scratch = Scratch::new("development");
+            let mut fake = Fake::new(&scratch);
+            fake.release = false;
+            assert_eq!(
+                fake.enable(&scratch, &garim()),
                 Err(AutostartError::DevelopmentBuild)
             );
-            assert_eq!(garim().disable(), Err(AutostartError::DevelopmentBuild));
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Err(AutostartError::DevelopmentBuild)
+            );
+            assert_eq!(fake.spawned.len(), 0);
+            assert_eq!(scratch.listed(), Vec::<String>::new());
+            // Nor does it remove an entry an installed build wrote.
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(
+                disable_with(false, Ok(scratch.0.clone())),
+                Err(AutostartError::DevelopmentBuild)
+            );
+            assert!(scratch.entry().exists());
+            // This very build: the public calls answer before reaching anything.
+            #[cfg(debug_assertions)]
+            {
+                assert_eq!(garim().enable(), Err(AutostartError::DevelopmentBuild));
+                assert_eq!(
+                    garim().start_helper(),
+                    Err(AutostartError::DevelopmentBuild)
+                );
+                assert_eq!(garim().disable(), Err(AutostartError::DevelopmentBuild));
+            }
         }
-    }
 
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn nothing_is_written_outside_linux() {
-        let scratch = Scratch::new("elsewhere");
-        let mut fake = Fake::new(&scratch);
-        fake.home = system_home();
-        assert_eq!(
-            fake.enable(&scratch, &garim()),
-            Err(AutostartError::Unsupported)
-        );
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Err(AutostartError::Unsupported)
-        );
-        assert!(fake.spawned.is_empty());
-        assert_eq!(scratch.listed(), Vec::<String>::new());
-        assert_eq!(garim().state(), Err(AutostartError::Unsupported));
-        assert_eq!(
-            disable_with(true, system_home()),
-            Err(AutostartError::Unsupported)
-        );
-        assert_eq!(helper_runs(), None);
-    }
+        #[test]
+        fn enable_starts_no_second_helper_while_one_holds_its_lock() {
+            let scratch = Scratch::new("second");
+            let mut fake = Fake::new(&scratch);
+            let helper = scratch.hold_helper_lock();
+            let lock = scratch.0.join(APP_DIR).join(HELPER_LOCK);
+            assert_eq!(lock_held(&lock), Some(true));
+            assert_eq!(
+                fake.enable(&scratch, &garim()),
+                Ok(HelperStart::AlreadyRunning)
+            );
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::AlreadyRunning)
+            );
+            assert!(fake.spawned.is_empty());
+            assert!(
+                scratch.entry().exists(),
+                "the entry is written all the same"
+            );
+            drop(helper);
+            assert_eq!(lock_held(&lock), Some(false));
+            // The probe let its own lock go at once.
+            let other = File::open(&lock).unwrap();
+            assert!(other.try_lock().is_ok());
+            drop(other);
+            assert_eq!(
+                fake.start_helper(&scratch, &garim()),
+                Ok(HelperStart::Started)
+            );
+            assert_eq!(fake.spawned.len(), 1);
+            // No lock file (no helper ever ran) is "not running"; one that
+            // cannot be opened (a path through a file) cannot be told and the
+            // helper is started.
+            std::fs::remove_file(&lock).unwrap();
+            assert_eq!(lock_held(&lock), Some(false));
+            assert_eq!(lock_held(&scratch.entry().join("lock")), None);
+        }
 
-    #[test]
-    fn enable_starts_no_second_helper_while_one_holds_its_lock() {
-        let scratch = Scratch::new("second");
-        let mut fake = Fake::new(&scratch);
-        let helper = scratch.hold_helper_lock();
-        let lock = scratch.0.join(APP_DIR).join(HELPER_LOCK);
-        assert_eq!(lock_held(&lock), Some(true));
-        assert_eq!(
-            fake.enable(&scratch, &garim()),
-            Ok(HelperStart::AlreadyRunning)
-        );
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::AlreadyRunning)
-        );
-        assert!(fake.spawned.is_empty());
-        assert!(
-            scratch.entry().exists(),
-            "the entry is written all the same"
-        );
-        drop(helper);
-        assert_eq!(lock_held(&lock), Some(false));
-        // The probe let its own lock go at once.
-        let other = File::open(&lock).unwrap();
-        assert!(other.try_lock().is_ok());
-        drop(other);
-        assert_eq!(
-            fake.start_helper(&scratch, &garim()),
-            Ok(HelperStart::Started)
-        );
-        assert_eq!(fake.spawned.len(), 1);
-        // No lock file (no helper ever ran) is "not running"; one that
-        // cannot be opened (a path through a file) cannot be told and the
-        // helper is started.
-        std::fs::remove_file(&lock).unwrap();
-        assert_eq!(lock_held(&lock), Some(false));
-        assert_eq!(lock_held(&scratch.entry().join("lock")), None);
-    }
-
-    #[test]
-    fn state_reads_absent_current_and_differs() {
-        let scratch = Scratch::new("state");
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Absent));
-        Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
-        let edited = garim().text(&scratch.0).unwrap() + "Hidden=true\n";
-        std::fs::write(scratch.entry(), edited).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
-        // An entry this installation could not have written differs.
-        let refused = autostart("/opt/garim/he\nlper", &["/opt/garim/garim"]);
-        assert_eq!(refused.state_in(&scratch.0), Ok(EntryState::Differs));
-        // A read that fails other than for a missing file says its kind:
-        // a path through a file (`ENOTDIR`).
-        std::fs::remove_dir_all(scratch.autostart()).unwrap();
-        std::fs::write(scratch.autostart(), "").unwrap();
-        assert!(matches!(
-            garim().state_in(&scratch.0),
-            Err(AutostartError::Read { .. })
-        ));
-    }
-
-    #[test]
-    fn state_reads_a_directory_or_a_fifo_as_differs_without_reading() {
-        let scratch = Scratch::new("special");
-        std::fs::create_dir_all(scratch.entry()).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
-        #[cfg(unix)]
-        {
-            std::fs::remove_dir(scratch.entry()).unwrap();
-            let made = Command::new("mkfifo")
-                .arg(scratch.entry())
-                .status()
-                .unwrap();
-            assert!(made.success());
-            // A read would block here for want of a writer.
+        #[test]
+        fn state_reads_absent_current_and_differs() {
+            let scratch = Scratch::new("state");
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Absent));
+            Fake::new(&scratch).enable(&scratch, &garim()).unwrap();
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Current));
+            let edited = garim().text(&scratch.0).unwrap() + "Hidden=true\n";
+            std::fs::write(scratch.entry(), edited).unwrap();
             assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
+            // An entry this installation could not have written differs.
+            let refused = autostart("/opt/garim/he\nlper", &["/opt/garim/garim"]);
+            assert_eq!(refused.state_in(&scratch.0), Ok(EntryState::Differs));
+            // A read that fails other than for a missing file says its kind:
+            // a path through a file (`ENOTDIR`).
+            std::fs::remove_dir_all(scratch.autostart()).unwrap();
+            std::fs::write(scratch.autostart(), "").unwrap();
+            assert!(matches!(
+                garim().state_in(&scratch.0),
+                Err(AutostartError::Read { .. })
+            ));
         }
-    }
 
-    /// An entry longer than this installation's text is read only that far
-    /// and one byte more, and differs.
-    #[test]
-    fn state_reads_a_long_entry_only_as_far_as_it_needs() {
-        let scratch = Scratch::new("long");
-        let text = garim().text(&scratch.0).unwrap();
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        std::fs::write(scratch.entry(), format!("{text}{}", "x".repeat(1 << 20))).unwrap();
-        assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
-        let read = read_regular(&scratch.entry(), text.len() + 1)
-            .unwrap()
-            .unwrap();
-        assert_eq!(read.len(), text.len() + 1);
-    }
+        #[test]
+        fn state_reads_a_directory_or_a_fifo_as_differs_without_reading() {
+            let scratch = Scratch::new("special");
+            std::fs::create_dir_all(scratch.entry()).unwrap();
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
+            #[cfg(unix)]
+            {
+                std::fs::remove_dir(scratch.entry()).unwrap();
+                let made = Command::new("mkfifo")
+                    .arg(scratch.entry())
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                // A read would block here for want of a writer.
+                assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
+            }
+        }
 
-    #[test]
-    fn entry_present_counts_a_failed_check_as_present() {
-        let scratch = Scratch::new("present");
-        let mut said = None;
-        assert!(!entry_present(&scratch.entry(), &mut said));
-        std::fs::create_dir_all(scratch.autostart()).unwrap();
-        std::fs::write(scratch.entry(), "").unwrap();
-        assert!(entry_present(&scratch.entry(), &mut said));
-        assert_eq!(said, None);
-        // A path through a file: the check fails, so it counts as present.
-        let through_a_file = scratch.entry().join(ENTRY_NAME);
-        assert!(entry_present(&through_a_file, &mut said));
-        assert!(said.is_some());
-    }
+        /// An entry longer than this installation's text is read only that far
+        /// and one byte more, and differs.
+        #[test]
+        fn state_reads_a_long_entry_only_as_far_as_it_needs() {
+            let scratch = Scratch::new("long");
+            let text = garim().text(&scratch.0).unwrap();
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            std::fs::write(scratch.entry(), format!("{text}{}", "x".repeat(1 << 20))).unwrap();
+            assert_eq!(garim().state_in(&scratch.0), Ok(EntryState::Differs));
+            let read = read_regular(&scratch.entry(), text.len() + 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(read.len(), text.len() + 1);
+        }
 
-    #[cfg(unix)]
-    #[test]
-    fn same_directory_is_by_identity() {
-        let scratch = Scratch::new("identity");
-        let home = scratch.0.join("home");
-        let other = scratch.0.join("other");
-        std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        let link = scratch.0.join("link");
-        std::os::unix::fs::symlink(&home, &link).unwrap();
-        let file = scratch.0.join("file");
-        std::fs::write(&file, "").unwrap();
-        assert_eq!(same_directory(&link, &home), Ok(true));
-        let mut slashed = home.as_os_str().to_os_string();
-        slashed.push("/");
-        assert_eq!(same_directory(Path::new(&slashed), &home), Ok(true));
-        assert_eq!(same_directory(&home.join("."), &home), Ok(true));
-        assert_eq!(same_directory(&other, &home), Ok(false));
-        assert_eq!(same_directory(&file, &file), Ok(false));
-        assert_eq!(
-            same_directory(&scratch.0.join("missing"), &home),
-            Err(ErrorKind::NotFound)
-        );
+        #[test]
+        fn entry_present_counts_a_failed_check_as_present() {
+            let scratch = Scratch::new("present");
+            let mut said = None;
+            assert!(!entry_present(&scratch.entry(), &mut said));
+            std::fs::create_dir_all(scratch.autostart()).unwrap();
+            std::fs::write(scratch.entry(), "").unwrap();
+            assert!(entry_present(&scratch.entry(), &mut said));
+            assert_eq!(said, None);
+            // A path through a file: the check fails, so it counts as present.
+            let through_a_file = scratch.entry().join(ENTRY_NAME);
+            assert!(entry_present(&through_a_file, &mut said));
+            assert!(said.is_some());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn same_directory_is_by_identity() {
+            let scratch = Scratch::new("identity");
+            let home = scratch.0.join("home");
+            let other = scratch.0.join("other");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&other).unwrap();
+            let link = scratch.0.join("link");
+            std::os::unix::fs::symlink(&home, &link).unwrap();
+            let file = scratch.0.join("file");
+            std::fs::write(&file, "").unwrap();
+            assert_eq!(same_directory(&link, &home), Ok(true));
+            let mut slashed = home.as_os_str().to_os_string();
+            slashed.push("/");
+            assert_eq!(same_directory(Path::new(&slashed), &home), Ok(true));
+            assert_eq!(same_directory(&home.join("."), &home), Ok(true));
+            assert_eq!(same_directory(&other, &home), Ok(false));
+            assert_eq!(same_directory(&file, &file), Ok(false));
+            assert_eq!(
+                same_directory(&scratch.0.join("missing"), &home),
+                Err(ErrorKind::NotFound)
+            );
+        }
     }
 }

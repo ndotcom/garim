@@ -418,10 +418,12 @@ mod tests {
             }
         }
 
+        #[cfg(unix)]
         fn entry(&self) -> PathBuf {
             helper::entry_path(&self.home())
         }
 
+        #[cfg(unix)]
         fn write_entry(&self) {
             std::fs::create_dir_all(self.entry().parent().unwrap()).unwrap();
             std::fs::write(self.entry(), "[Desktop Entry]\n").unwrap();
@@ -512,6 +514,9 @@ mod tests {
         assert_eq!(pauses, ATTEMPTS - 1);
     }
 
+    /// Unix only: the configuration home is compared by device and inode
+    /// (`same_directory`), which answers `Unsupported` elsewhere.
+    #[cfg(unix)]
     #[test]
     fn an_entry_rewritten_while_the_helper_ends_leaves_one_helper() {
         let home = Home::new("rewritten");
@@ -541,6 +546,9 @@ mod tests {
         assert_eq!(pauses, ATTEMPTS - 1);
     }
 
+    /// Unix only: the configuration home is compared by device and inode
+    /// (`same_directory`), which answers `Unsupported` elsewhere.
+    #[cfg(unix)]
     #[test]
     fn a_check_that_fails_in_main_and_in_run_counts_as_present() {
         let home = Home::new("failing");
