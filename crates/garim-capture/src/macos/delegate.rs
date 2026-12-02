@@ -33,7 +33,7 @@ use objc2_core_video::{
 };
 
 use super::choose::layout_for_code;
-use super::reopen::Find;
+use super::reopen::{Acted, Find, reopening};
 use crate::convert::{ColourRange, Layout, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::Publisher;
 
@@ -54,6 +54,15 @@ pub(crate) struct Shared {
     publisher: Mutex<Option<Publisher>>,
     /// The publisher's count of frames handed over.
     published: Arc<AtomicU64>,
+    /// The publisher's count of errors put in the mailboxes.
+    failed: Arc<AtomicU64>,
+    /// The last reopen whose session began ([`Acted`]); `None` before the
+    /// first. Never cleared: a later restart's reset (a failed one's
+    /// included) and every error move `failed` past its baseline, so an
+    /// older value reads as answered. One lock so a reader never pairs one reopen's counts
+    /// with another's time; held only for a copy, never across a system
+    /// call, never on the frame path.
+    acted: Mutex<Option<Acted>>,
     /// Frames AVFoundation dropped because the queue was busy.
     pub(crate) late: AtomicU64,
     /// Buffers whose pixel-format code has no layout.
@@ -96,6 +105,8 @@ impl Shared {
     pub(crate) fn new(publisher: Publisher, find: Find) -> Shared {
         Shared {
             published: publisher.published(),
+            failed: publisher.failed(),
+            acted: Mutex::new(None),
             mark: publisher.mark(),
             publisher: Mutex::new(Some(publisher)),
             late: AtomicU64::new(0),
@@ -132,7 +143,55 @@ impl Shared {
     /// From here on the stream counts as delivering only once a frame has
     /// been handed over.
     pub(crate) fn mark_not_delivering(&self) {
-        self.mark.store(self.published.load(SeqCst), SeqCst);
+        self.mark_at(self.published.load(SeqCst));
+    }
+
+    /// Moves the mark up to `published`, never back: between a silence
+    /// check's load of the count and this write, the capture side can
+    /// publish and `fail` (which stores the newer count); a plain store
+    /// would then put the mark back, and the ended stream would read as
+    /// delivering, so a request made before the next timeout would do
+    /// nothing. No test can pause between the load and the write; the
+    /// tests hand in a stale count instead.
+    pub(crate) fn mark_at(&self, published: u64) {
+        self.mark.fetch_max(published, SeqCst);
+    }
+
+    /// The reset of an acting reopen: fails every receiver with
+    /// `capture(Timeout)` and reads the counts of frames and errors, all
+    /// under the publisher's lock, so an error of the old session posted
+    /// meanwhile is counted before the baseline, not after it. The counts
+    /// are `(published, failed)`.
+    pub(crate) fn reset_and_count(&self) -> (u64, u64) {
+        let mut publisher = self.publisher();
+        if let Some(publisher) = publisher.as_mut() {
+            publisher.fail(StageError::capture(CaptureErrorKind::Timeout));
+        }
+        (self.published.load(SeqCst), self.failed.load(SeqCst))
+    }
+
+    /// Records that a reopen acted with the counts `reset_and_count` gave
+    /// and that its session began (`start_device` returned) at `began`.
+    pub(crate) fn note_acted(&self, (published, failed): (u64, u64), began: CaptureTime) {
+        *self.acted_lock() = Some(Acted {
+            published,
+            failed,
+            began,
+        });
+    }
+
+    /// A reopen acted and the stream has not answered it by `now`, inside
+    /// the warm-up ([`reopening`] with nothing requested).
+    pub(crate) fn acted_unanswered(&self, now: CaptureTime) -> bool {
+        let acted = *self.acted_lock();
+        let published = self.published.load(SeqCst);
+        let failed = self.failed.load(SeqCst);
+        reopening(false, acted, published, failed, now)
+    }
+
+    /// Only a copy is made under it, so a poisoned lock holds a whole value.
+    fn acted_lock(&self) -> MutexGuard<'_, Option<Acted>> {
+        self.acted.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A frame was handed over since the last error, timeout or reopen.

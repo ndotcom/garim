@@ -152,6 +152,20 @@ before:
   error, timeout or reopen; one caused by a device or a permission
   change also waits out an interruption unless the device is known to
   be gone. Windows and Linux follow.
+  The same item also says whether a reopen is under way (entered on the
+  maintainer's word of 2026-12-02 to proceed, wording to be reviewed):
+  from a request until its run decides it is not needed, or, once it has
+  acted, until a frame, an error the backend posts, or 4 seconds after
+  the restarted session began (libwebrtc on Android reports a camera as
+  frozen after 4000 ms without a frame, and does not restart it,
+  `sdk/android/api/org/webrtc/CameraVideoCapturer.java` L112 at db2fab0);
+  a receiver's own silence check (a timeout, or not found for a device
+  gone) does not end it, so a receiver can be handed such an error while
+  it still reads as under way: for at most those 4 seconds once the
+  reopen has acted, and while a request is queued or running (the
+  lookup, `startRunning`) for as long as that takes; within the
+  4 seconds a further request does nothing unless the device is known
+  to be gone.
   The shape follows OBS on macOS, whose source observes the device's
   disconnection and connection (`plugins/mac-avcapture/OBSAVCapture.m:52-58`
   at 6b65810), closes its device input on removal (`:1185-1218`) and

@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
 use crate::capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, RateRange, Reopen,
-    ReopenCause,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, RateRange,
+    ReopenCause, Reopener,
 };
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
@@ -263,6 +263,7 @@ impl Capture for FakeCapture {
                     publisher,
                     in_use,
                     reopens: Arc::default(),
+                    reopening: Arc::default(),
                 };
                 Ok((camera, receivers))
             }
@@ -289,19 +290,30 @@ impl Capture for FakeCapture {
     /// backend. It holds the record weakly, so it keeps nothing of the
     /// camera alive and a call after the camera dropped does nothing.
     /// The fake never has a reopen in flight, so it records every call.
-    fn reopener(&self, camera: &FakeCamera) -> Option<Reopen> {
+    /// Its `reopening` says what [`FakeCamera::set_reopening`] last set,
+    /// `false` before and once the camera dropped; no rule ties it to the
+    /// requests.
+    fn reopener(&self, camera: &FakeCamera) -> Option<Reopener> {
         if self.no_reopener {
             return None;
         }
         let reopens: Weak<Mutex<Vec<ReopenCause>>> = Arc::downgrade(&camera.reopens);
-        Some(Box::new(move |cause| {
-            if let Some(reopens) = reopens.upgrade() {
-                reopens
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(cause);
-            }
-        }))
+        let reopening = Arc::downgrade(&camera.reopening);
+        Some(Reopener {
+            ask: Box::new(move |cause| {
+                if let Some(reopens) = reopens.upgrade() {
+                    reopens
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(cause);
+                }
+            }),
+            reopening: Arc::new(move || {
+                reopening
+                    .upgrade()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            }),
+        })
     }
 
     /// Keeps `notify` for [`FakeCapture::arrive`], replacing an earlier
@@ -321,6 +333,8 @@ pub struct FakeCamera {
     in_use: Arc<AtomicBool>,
     /// What the handles of [`FakeCapture::reopener`] asked, in order.
     reopens: Arc<Mutex<Vec<ReopenCause>>>,
+    /// What the reopener's `reopening` says.
+    reopening: Arc<AtomicBool>,
 }
 
 impl FakeCamera {
@@ -339,6 +353,12 @@ impl FakeCamera {
     /// Pictures dropped because every pool slot was held.
     pub fn dropped_frames(&self) -> u64 {
         self.publisher.dropped_frames()
+    }
+
+    /// Sets what the reopener's `reopening` says from now on, as a
+    /// backend's reopen would; the test plays the backend.
+    pub fn set_reopening(&self, reopening: bool) {
+        self.reopening.store(reopening, Ordering::SeqCst);
     }
 
     /// The reopens asked of this camera since the last call, in order.
@@ -535,7 +555,7 @@ mod tests {
     fn a_reopen_request_reaches_the_camera_with_its_cause_in_order() {
         let capture = FakeCapture::new();
         let mut camera = opened(&capture);
-        let reopen = capture.reopener(&camera).unwrap();
+        let reopen = capture.reopener(&camera).unwrap().ask;
         reopen(ReopenCause::Device);
         reopen(ReopenCause::User);
         reopen(ReopenCause::Permission);
@@ -554,7 +574,7 @@ mod tests {
     fn a_request_after_the_camera_dropped_goes_nowhere() {
         let capture = FakeCapture::new();
         let camera = opened(&capture);
-        let reopen = capture.reopener(&camera).unwrap();
+        let reopen = capture.reopener(&camera).unwrap().ask;
         let list = Arc::downgrade(&camera.reopens);
         drop(camera);
         reopen(ReopenCause::User);
@@ -562,6 +582,21 @@ mod tests {
             list.upgrade().is_none(),
             "the handle kept the camera's state"
         );
+    }
+
+    #[test]
+    fn the_reopening_fact_follows_the_switch() {
+        let capture = FakeCapture::new();
+        let camera = opened(&capture);
+        let reopening = capture.reopener(&camera).unwrap().reopening;
+        assert!(!reopening());
+        camera.set_reopening(true);
+        assert!(reopening());
+        camera.set_reopening(false);
+        assert!(!reopening());
+        camera.set_reopening(true);
+        drop(camera);
+        assert!(!reopening(), "a closed camera is not reopening");
     }
 
     #[test]
@@ -591,6 +626,6 @@ mod tests {
     #[test]
     fn the_handle_is_send() {
         fn send<T: Send>() {}
-        send::<crate::capture::Reopen>();
+        send::<crate::capture::Reopener>();
     }
 }
