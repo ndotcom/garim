@@ -35,7 +35,7 @@ mod status;
 mod yunet;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -370,6 +370,16 @@ struct Shared {
     /// looked at a copy know whether it missed one.
     status: Mutex<(Status, u64)>,
     status_changed: Condvar,
+    /// Capture answers of kind `Timeout` handed over since the loop
+    /// started, whatever their recovery, for the log only (`Status` stays
+    /// what the view needs). A silence the backend names otherwise, the
+    /// macOS silence check's `NotFound` or a closed camera's `Other`, is not
+    /// counted here: `Status::capture_standing` shows that. Nor is every
+    /// `Timeout` a period of silence: on a reopen the Windows backend
+    /// advances its session number and puts `capture(Timeout)` in every
+    /// mailbox (`garim-capture`'s `windows/callback.rs`, `advance`), which
+    /// starts a new capture generation, and that one is counted too.
+    capture_timeouts: AtomicU64,
     slot: Slot,
 }
 
@@ -388,6 +398,7 @@ impl Shared {
             settings: Mutex::new(settings),
             status: Mutex::new((Status::STARTING, 0)),
             status_changed: Condvar::new(),
+            capture_timeouts: AtomicU64::new(0),
             slot,
         };
         // On Apple systems std's `Mutex` and `Condvar` box their pthread
@@ -425,16 +436,19 @@ impl Shared {
         *lock(&self.settings)
     }
 
-    /// Applies `change` to the status, logs a change of what was published
-    /// or of inference's state, and wakes [`Pipeline::wait_for_status`].
+    /// Applies `change` to the status, logs what changed
+    /// ([`status::log_change`]), and wakes [`Pipeline::wait_for_status`].
     fn update_status(&self, change: impl FnOnce(&mut Status)) {
         let mut status = lock(&self.status);
         let before = status.0;
         change(&mut status.0);
         status.1 = status.1.wrapping_add(1);
         let after = status.0;
+        // Read under the lock, so the count belongs to the same moment as
+        // `after` and grows in the order of the writes.
+        let capture_timeouts = self.capture_timeouts.load(Ordering::Relaxed);
         drop(status);
-        status::log_change(&before, &after);
+        status::log_change(&before, &after, capture_timeouts);
         self.status_changed.notify_all();
     }
 }
@@ -475,4 +489,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// hold anything.
 fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
     catch_unwind(AssertUnwindSafe(body)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use garim_core::CoverPlan;
+
+    use super::{InferenceState, Shared, Slot};
+
+    /// `update_status` hands the counter to the log, not a constant.
+    #[test]
+    fn a_status_write_logs_the_capture_timeouts_counted_so_far() {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let shared = Shared::new(settings, Slot::new([CoverPlan::new(), CoverPlan::new()]));
+        shared.capture_timeouts.fetch_add(3, Ordering::Relaxed);
+        let text = crate::test_log::captured(|| {
+            shared.update_status(|status| status.inference = InferenceState::Running);
+        });
+        assert!(text.contains("inference state changed"), "{text}");
+        assert!(text.contains("capture_timeouts=3"), "{text}");
+    }
 }
