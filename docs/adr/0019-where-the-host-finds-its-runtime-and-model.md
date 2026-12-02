@@ -142,8 +142,13 @@ passes (`--started-by-camera`) and ends silently when another instance
 runs; a host started that way quits by itself when no reader is known
 (ADR-0012 rule 2: 30 s); something on screen accounts for a running host
 (a tray); a start by hand while such a host runs is answered; and on
-Windows a reader's count may start the loop. Until the app accepts the
-argument a host started by the filter exits at once with a usage error.
+Windows a reader's count may start the loop; and the maintainer has
+decided what a host with no window and no tray does under "show as is",
+and that is built (a tray that could not be made is not covered by "a
+tray accounts for a running host"). The app accepts the argument since
+2026-12-02: a host started by the filter takes the one-instance lock and,
+until a host without a window is built, ends at once with one log line
+and nothing shown.
 The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else. The names are provisional until
 the installer's design, which may instead have the filter find the host
