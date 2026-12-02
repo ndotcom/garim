@@ -57,6 +57,21 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
     System::Linux
 };
 
+/// Whether, on `system`, an application that reads Garim Camera may start
+/// the frame loop while Garim's window is not shown (ADR-0012, amendment
+/// on a reader's demand). The window passes the answer to the loop's
+/// source as a value, so the source never asks this module itself.
+///
+/// macOS: yes. Windows: no, until its entry conditions are met: a feeder
+/// other than Garim is known there only after two seconds of refusals with
+/// the camera already open, a readers record can outlive a filter that
+/// was unregistered (`DriverAbsent` with a known count above zero), and
+/// whether another process of the same user can write a readers record is
+/// not checked. Linux: no; it has no reader watch.
+pub const fn reader_demand(system: System) -> bool {
+    matches!(system, System::Macos)
+}
+
 /// What start-up found about the display and buses the app may use.
 #[derive(Debug)]
 pub enum StartEnvironment {
@@ -376,6 +391,17 @@ mod tests {
                 ),
                 (x11, session_bus, accessibility)
             );
+        }
+    }
+
+    #[test]
+    fn reader_demand_table() {
+        for (system, on) in [
+            (System::Macos, true),
+            (System::Windows, false),
+            (System::Linux, false),
+        ] {
+            assert_eq!(reader_demand(system), on, "{system:?}");
         }
     }
 
