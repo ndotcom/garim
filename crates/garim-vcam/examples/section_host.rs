@@ -25,14 +25,20 @@
 //! looks every frame, so `max` and `last` cannot show a record that was
 //! freed and claimed again between two scans.
 //!
-//! At exit it prints `readers max=<n> last=<n|unknown> held=<bool>
-//! frees=<n|unknown>`: the largest count the watch reported, the last one,
-//! whether another program held the table's names, and how many records
-//! the watch's scans freed (a reader whose heartbeat stood still; a reader
-//! that pauses or stops clears its own record and is not counted here).
-//! Gives up with exit status 1 after ten seconds of `WaitForDevice` (the
-//! names held by another program) or on any other failure, with one line
-//! saying which; prints counts only.
+//! It feeds under the product's names, so it checks that Garim Camera's
+//! filter is registered (ADR-0021) as the host does. After feeding it
+//! prints `session=<state>`, the transport's session before it stops
+//! (`Owner` once a frame was sent). At exit it prints
+//! `readers max=<n> last=<n|unknown> held=<bool> frees=<n|unknown>`: the
+//! largest count the watch reported, the last one, whether another
+//! program held the table's names, and how many records the watch's scans
+//! freed (a reader whose heartbeat stood still; a reader that pauses or
+//! stops clears its own record and is not counted here). Gives up with
+//! exit status 1 after ten seconds of `WaitForDevice`, printing
+//! `section_host: Garim Camera is not installed` when the filter was not
+//! registered for those ten seconds and a line about the held names
+//! otherwise, or on any other failure, with one line saying which; prints
+//! counts and states only.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -64,7 +70,9 @@ mod host {
         OutputFrame, PixelFormat, PolicyConfig, PolicyOutput, Recovery, StageError, compose,
     };
     use garim_vcam::fake::reader_watch_frees;
-    use garim_vcam::{ReaderCount, ReaderWatch, SectionCamera, SendOutcome, VirtualCamera};
+    use garim_vcam::{
+        ReaderCount, ReaderWatch, SectionCamera, SendOutcome, SessionState, VirtualCamera,
+    };
 
     const FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
     const START_BOUND: Duration = Duration::from_secs(10);
@@ -72,6 +80,7 @@ mod host {
     const MOST_SECONDS: u64 = 86_400;
     /// The most pattern frames asked for: about 55 minutes.
     const MOST_FRAMES: u64 = 100_000;
+    const NOT_INSTALLED: &str = "Garim Camera is not installed";
     const USAGE: &str = "usage: section_host [seconds, 1 to 86400; 10 when none] | --pattern <frames, 1 to 100000> [--expect <max>,<last> --within <seconds, 1 to 86400>]";
 
     /// The pattern's field, BGRA; `kPatternBgra` in the probe's sink.
@@ -237,7 +246,12 @@ mod host {
             Mode::Neutral { seconds } => feed_neutral(&mut camera, seconds, watching)?,
             Mode::Pattern { frames } => feed_pattern(&mut camera, size, frames, watching)?,
         };
+        let session = camera.signals().session();
         camera.stop();
+        {
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "section_host: session={session:?}");
+        }
         if watching.expect.is_some() {
             while !watching.done()? {
                 std::thread::sleep(FRAME_INTERVAL);
@@ -366,6 +380,9 @@ mod host {
                 Ok(()) => return Ok(()),
                 Err(error) if error.recovery == Recovery::WaitForDevice => {
                     if since.elapsed() > START_BOUND {
+                        if camera.signals().session() == SessionState::DriverAbsent {
+                            return Err(String::from(NOT_INSTALLED));
+                        }
                         return Err(String::from("the names stayed held for ten seconds"));
                     }
                     std::thread::sleep(FRAME_INTERVAL);

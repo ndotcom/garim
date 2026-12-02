@@ -21,13 +21,16 @@
 //! array and stored into the mapping word by word, the magic last: the
 //! name is visible to other processes from its creation on.
 //!
-//! [`tries`] is the cadence of the host's real tries and `watch_plan` the
-//! watch's schedule, both pure as `layout`. The rest is the glue, under
+//! [`tries`] is the cadence of the host's real tries, `watch_plan` the
+//! watch's schedule and `registered` the reading of the filter's
+//! registration, all pure as `layout`. The rest is the glue, under
 //! `cfg(windows)`: `sys` is its only FFI, `objects` the three objects and
 //! their descriptors, `writer` the frame writes, `readers` the table's
 //! scan and beat, `watch` the reader watch, `camera` the [`SectionCamera`].
 
 pub(crate) mod layout;
+#[cfg(any(windows, test))]
+mod registered;
 #[cfg(any(windows, test))]
 mod tries;
 #[cfg(any(windows, test))]

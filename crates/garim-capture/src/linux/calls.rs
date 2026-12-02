@@ -6,7 +6,9 @@
 //! `uoctl`; the scripted implementation (tests only, `scripted.rs`) plays
 //! answers and records every call in order, as Chromium tests its V4L2
 //! capture against `fake_v4l2_impl.cc` (Chromium's
-//! `media/capture/video/linux/`, behind `v4l2_capture_device.h`).
+//! `media/capture/video/linux/`, behind `v4l2_capture_device.h`). The
+//! arrival watcher's inotify calls are [`Inotify`]'s; its seam is
+//! `arrival.rs`'s `ArrivalSystem`.
 //!
 //! `EINTR` is retried inside every call but `close`: on Linux the
 //! descriptor is released even when `close` reports `EINTR`, so a retry
@@ -16,7 +18,7 @@
 //! `OwnedFd::drop` do not retry it either).
 
 use std::ffi::CString;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -359,6 +361,41 @@ pub fn boottime_now() -> CaptureTime {
     let seconds = u64::try_from(time.tv_sec).unwrap_or(0);
     let nanos = u32::try_from(time.tv_nsec).unwrap_or(0);
     CaptureTime::from_duration(Duration::new(seconds, nanos))
+}
+
+/// One inotify instance, made with `IN_CLOEXEC` and without
+/// `IN_NONBLOCK`, so [`Inotify::read`] blocks; closed when dropped.
+#[derive(Debug)]
+pub(crate) struct Inotify(OwnedFd);
+
+impl Inotify {
+    pub(crate) fn new() -> CallResult<Inotify> {
+        // SAFETY: no argument is a pointer.
+        let fd = retrying(|| checked(unsafe { libc::inotify_init1(libc::IN_CLOEXEC) }))?;
+        // SAFETY: `fd` was just returned by the kernel and nothing else owns it.
+        Ok(Inotify(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// `inotify_add_watch(path, mask)`: the watch descriptor.
+    pub(crate) fn add_watch(&self, path: &Path, mask: u32) -> CallResult<i32> {
+        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno(libc::ENOENT))?;
+        let fd = self.0.as_raw_fd();
+        // SAFETY: `fd` is this instance's; `path` is a NUL-terminated string
+        // that lives across the call.
+        retrying(|| checked(unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) }))
+    }
+
+    /// Blocks until events are queued and reads whole events into
+    /// `buffer`: how many bytes.
+    pub(crate) fn read(&self, buffer: &mut [u8]) -> CallResult<usize> {
+        let fd = self.0.as_raw_fd();
+        retrying(|| {
+            // SAFETY: `buffer` is live and writable for its whole length,
+            // which is passed with it.
+            let read = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+            usize::try_from(read).map_err(|_| std::io::Error::last_os_error())
+        })
+    }
 }
 
 /// A buffer mapped by [`Real::mmap`]; `munmap` on drop.

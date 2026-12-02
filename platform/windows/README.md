@@ -8,16 +8,21 @@ the negotiated format, and sends a placeholder when it has no fresh frame
 (below). While its graph runs it keeps a record in the host's readers table
 and sets the host's wake event, so the host knows someone reads (below). It
 opens no camera, uses no network, writes no file and starts no process.
-Starting the host, the product CLSID and the registration check are not
-here yet (lane B2), nor the forwarder form of Arm64X and the two-CLSID
-listing check of ADR-0009.
+Starting the host is not here yet (lane B2), nor the forwarder form of
+Arm64X and the two-CLSID listing check of ADR-0009.
 
-Three DLLs share one CLSID, `{BD570375-D715-4A48-BE3A-45C3C14A4FC7}`, which is
-a development CLSID (the product filter takes a new one):
-`garim-camera-x86.dll` (32-bit consumers, registered in the 32-bit registry
-view), `garim-camera-x64.dll` (Intel and AMD) and `garim-camera-arm64x.dll`
-(Windows 11 on ARM: ARM64 code for native consumers and ARM64EC code for
-emulated x64 consumers in one image, ADR-0009).
+Three DLLs share Garim Camera's one CLSID,
+`{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}`, the product's, fixed for good
+(ADR-0021): `garim-camera-x86.dll` (32-bit consumers, registered in the
+32-bit registry view), `garim-camera-x64.dll` (Intel and AMD) and
+`garim-camera-arm64x.dll` (Windows 11 on ARM: ARM64 code for native
+consumers and ARM64EC code for emulated x64 consumers in one image,
+ADR-0009). Its text is defined once, as `GARIM_CAMERA_CLSID_TEXT` in the
+generated `src/garim_transport.h` (from `cbindgen.toml` in
+`crates/garim-vcam`, compared with the Rust constant `CAMERA_CLSID` by a
+garim-vcam test); `src/identity.h` writes the same GUID as `kCameraClsid`
+for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
+`scripts/register.ps1` reads the text from the header.
 
 ## Layout
 
@@ -65,7 +70,7 @@ overrides); CI pins clang-format 19.1.5, the version Visual Studio 17.14 ships.
 
 `src/garim_transport.h` is the layout of the transport of ADR-0021 (the
 frames section, its slots, the readers table, their constants and the
-objects' names), generated from `crates/garim-vcam/src/windows/layout.rs`
+objects' names) and the camera's CLSID, generated from `crates/garim-vcam/src/windows/layout.rs`
 and checked in; do not edit it. After a change to that file, run
 `scripts/generate_header.sh` (bash, from any directory) and commit the
 result; CI regenerates it and fails when it differs. The header asserts its
@@ -105,6 +110,41 @@ on the category's `Instance` key, which Chromium takes as the device id.
 DLL in place of the Arm64X one, runs one program and registers the Arm64X DLL
 again in all cases. On the Windows 11 on ARM guest the native `regsvr32`
 (an Arm64X image) registered the x64 DLL as well.
+
+A machine that registered a development build from before the product
+CLSID still has the keys of the development CLSID
+`{BD570375-D715-4A48-BE3A-45C3C14A4FC7}`, which the current DLLs no longer
+remove. Remove them, in an elevated shell, from both registry views:
+
+```powershell
+reg delete "HKLM\SOFTWARE\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{BD570375-D715-4A48-BE3A-45C3C14A4FC7}" /f /reg:64
+reg delete "HKLM\SOFTWARE\Classes\CLSID\{BD570375-D715-4A48-BE3A-45C3C14A4FC7}" /f /reg:64
+reg delete "HKLM\SOFTWARE\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{BD570375-D715-4A48-BE3A-45C3C14A4FC7}" /f /reg:32
+reg delete "HKLM\SOFTWARE\Classes\CLSID\{BD570375-D715-4A48-BE3A-45C3C14A4FC7}" /f /reg:32
+```
+
+`reg delete` answers "unable to find" for a key that is not there.
+
+## What the host checks
+
+Before each start (at most once a second), the host's transport
+(`crates/garim-vcam/src/windows/camera.rs`) checks that the filter is
+registered, reading two keys of its own registration under
+`HKEY_CLASSES_ROOT` in the 64-bit view and in the 32-bit view: the video
+input category's `CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{clsid}`,
+and `CLSID\{clsid}\InprocServer32` with a non-empty string default value
+(its type and size are asked for, never the path itself). Either view with
+both keys is enough; neither gives "Garim Camera missing" (`DriverAbsent`)
+and the host creates nothing; a read that fails otherwise is a start error
+with its Win32 code logged. No file is opened, so a registration whose DLL
+was deleted by hand reads as installed: applications list the camera from
+the instance key all the same and fail to open it. Over 1000 checks on the
+Windows 11 on ARM guest, one took a median of 69.8 µs and at most 346 µs
+with the filter registered, and a median of 31.3 µs and at most 434 µs
+without it. `section_host` without the filter registered gives up after
+its ten-second start bound with `section_host: Garim Camera is not
+installed` and exit status 1; with it registered it prints
+`section_host: session=Owner` after feeding.
 
 ## Frames from the host
 

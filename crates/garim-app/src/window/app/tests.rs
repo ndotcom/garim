@@ -245,6 +245,7 @@ impl ReadingSource {
             signals: Arc::new(CountSignals(Arc::clone(&self.count), self.keep_unknown)),
             camera: Box::new(Closes(Arc::clone(&self.camera))),
             reopen: None,
+            reopening: None,
         })
     }
 }

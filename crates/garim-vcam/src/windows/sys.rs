@@ -2,7 +2,8 @@
 //! The Windows transport's only FFI: owners for handles, descriptors and
 //! mapped views; creating the named objects; waiting, setting, the
 //! performance counter; the token's user and integrity level, and whether
-//! the thread impersonates.
+//! the thread impersonates; and the two registry keys of Garim Camera's own
+//! registration.
 //!
 //! Every other file of the transport uses the safe surface here. Shared
 //! words of a mapping are reached only as `&AtomicU32` (`AtomicU32::from_ptr`'s
@@ -17,9 +18,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
 
 use ::windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_HANDLE,
-    ERROR_INVALID_PARAMETER, ERROR_NO_TOKEN, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NO_TOKEN, ERROR_SUCCESS, GetLastError,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    WIN32_ERROR,
 };
 use ::windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -34,6 +36,10 @@ use ::windows::Win32::System::Memory::{
     PAGE_READWRITE, UnmapViewOfFile,
 };
 use ::windows::Win32::System::Performance::QueryPerformanceCounter;
+use ::windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, KEY_QUERY_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+};
 use ::windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetEvent,
     WaitForMultipleObjects, WaitForSingleObject,
@@ -44,6 +50,7 @@ use super::layout::{
     FRAMES_HEADER_SIZE, FRAMES_SECTION_SIZE, HEIGHT, READERS_SECTION_SIZE, ROW_STRIDE, SLOT_COUNT,
     SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE,
 };
+use super::registered::ViewAnswer;
 
 /// A Win32 error code (`GetLastError`), for the log and the tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -576,6 +583,161 @@ impl TableView {
     }
 }
 
+/// A registry view. ARM64 and emulated x64 processes share the 64-bit view
+/// (Microsoft, "How emulation works on Arm": x64 apps have no WOW64 layer);
+/// x86 processes use the 32-bit view on every 64-bit system. There is no
+/// ARM32 view to read: Windows 11 does not run ARM32 programs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum View {
+    Native64,
+    Wow32,
+}
+
+impl View {
+    /// The flag that opens a key in this view from a process of either
+    /// kind (Microsoft, "Accessing an Alternate Registry View").
+    fn flag(self) -> REG_SAM_FLAGS {
+        match self {
+            View::Native64 => KEY_WOW64_64KEY,
+            View::Wow32 => KEY_WOW64_32KEY,
+        }
+    }
+}
+
+/// Where the classes are read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum RegistryRoot {
+    /// `HKEY_CLASSES_ROOT`, the merged view of the machine's and the
+    /// user's classes that applications and COM resolve through.
+    ClassesRoot,
+    /// `HKEY_CURRENT_USER\Software\Classes`, where the tests write their
+    /// own keys without elevation.
+    #[cfg(test)]
+    UserClasses,
+}
+
+impl RegistryRoot {
+    fn key_and_prefix(self) -> (HKEY, &'static str) {
+        match self {
+            RegistryRoot::ClassesRoot => (HKEY_CLASSES_ROOT, ""),
+            #[cfg(test)]
+            RegistryRoot::UserClasses => (
+                ::windows::Win32::System::Registry::HKEY_CURRENT_USER,
+                "Software\\Classes\\",
+            ),
+        }
+    }
+}
+
+/// The two keys of one registration, as NUL-terminated UTF-16 built once,
+/// so a check allocates nothing: the category's instance key for the
+/// class, `CLSID\{category}\Instance\{class}`, which is what applications
+/// list cameras from; and the class's server key,
+/// `CLSID\{class}\InprocServer32`, which is what COM loads.
+pub(super) struct RegistrationKeys {
+    root: RegistryRoot,
+    instance: Vec<u16>,
+    server: Vec<u16>,
+}
+
+impl RegistrationKeys {
+    /// The keys of `class` in `category` (both GUIDs in braces) under
+    /// `root`.
+    pub(super) fn new(root: RegistryRoot, category: &str, class: &str) -> RegistrationKeys {
+        let (_, prefix) = root.key_and_prefix();
+        let wide = |path: String| path.encode_utf16().chain([0]).collect();
+        RegistrationKeys {
+            root,
+            instance: wide(format!("{prefix}CLSID\\{category}\\Instance\\{class}")),
+            server: wide(format!("{prefix}CLSID\\{class}\\InprocServer32")),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn instance(&self) -> &[u16] {
+        &self.instance
+    }
+
+    #[cfg(test)]
+    pub(super) fn server(&self) -> &[u16] {
+        &self.server
+    }
+}
+
+/// An open registry key, closed once when dropped.
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: the key was opened by `RegOpenKeyExW` and is owned by this
+        // value alone, so it is closed exactly once.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// Opens `path` under `root` in `view` for reading its values: `None` when
+/// the key is not there, the Win32 code when the open failed otherwise.
+fn open_key(root: HKEY, path: &[u16], view: View) -> Result<Option<Key>, u32> {
+    let path = terminated(path).map_err(|error| error.0)?;
+    let mut key = HKEY::default();
+    // SAFETY: a NUL-terminated path that outlives the call and a writable
+    // local; the key returned is owned by the `Key` made from it.
+    let status =
+        unsafe { RegOpenKeyExW(root, path, None, KEY_QUERY_VALUE | view.flag(), &mut key) };
+    match status {
+        ERROR_SUCCESS => Ok(Some(Key(key))),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        other => Err(other.0),
+    }
+}
+
+/// What `view` says of the registration `keys` names: present when the
+/// instance key exists and the server key's default value is a string
+/// (`REG_SZ` or `REG_EXPAND_SZ`) longer than its terminator. Only the
+/// value's type and size are asked for: its data, a path, is never read.
+/// No file is opened. `ERROR_FILE_NOT_FOUND` from any call reads as absent
+/// (a key or the default value is not there); any other failure is its
+/// code. Two key opens and one value query, all of them local registry
+/// calls; the caller makes them at most once a second, never per frame.
+pub(super) fn camera_registration(view: View, keys: &RegistrationKeys) -> ViewAnswer {
+    match registration_in(view, keys) {
+        Ok(true) => ViewAnswer::Present,
+        Ok(false) => ViewAnswer::Absent,
+        Err(code) => ViewAnswer::Failed(code),
+    }
+}
+
+fn registration_in(view: View, keys: &RegistrationKeys) -> Result<bool, u32> {
+    let (root, _) = keys.root.key_and_prefix();
+    if open_key(root, &keys.instance, view)?.is_none() {
+        return Ok(false);
+    }
+    let Some(server) = open_key(root, &keys.server, view)? else {
+        return Ok(false);
+    };
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut size = 0_u32;
+    // SAFETY: an open key; no value name (the default value), no data
+    // buffer, and writable locals for the type and the size.
+    let status = unsafe {
+        RegQueryValueExW(
+            server.0,
+            PCWSTR::null(),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+    };
+    match status {
+        // More than the two bytes of a lone terminator: COM cannot load an
+        // empty path.
+        ERROR_SUCCESS => Ok((kind == REG_SZ || kind == REG_EXPAND_SZ) && size > 2),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        other => Err(other.0),
+    }
+}
+
 /// What only the tests call: a reader's opens and read-only view, a mutex
 /// to hold a name with, the descriptors read back, and a thread at a
 /// lowered integrity level.
@@ -916,5 +1078,188 @@ pub(super) mod testing {
             set
         };
         set.map_err(|error| failed(&error))
+    }
+
+    /// Keys under `HKEY_CURRENT_USER\Software\Classes\CLSID` in one view,
+    /// for the tests of the registration check.
+    pub(in crate::windows) mod registry {
+        use ::windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
+        use ::windows::Win32::Security::DACL_SECURITY_INFORMATION;
+        use ::windows::Win32::System::Registry::{
+            HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_ALL_ACCESS, KEY_QUERY_VALUE,
+            REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_VALUE_TYPE, RegCreateKeyExW,
+            RegDeleteTreeW, RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
+        };
+        use ::windows::core::PCWSTR;
+
+        use super::super::{Descriptor, Key, SysError, View, terminated};
+
+        /// `WRITE_DAC`, the one right `set_class_key_dacl` asks for.
+        const WRITE_DAC: REG_SAM_FLAGS = REG_SAM_FLAGS(0x0004_0000);
+
+        fn wide(text: &str) -> Vec<u16> {
+            text.encode_utf16().chain([0]).collect()
+        }
+
+        fn checked(status: WIN32_ERROR) -> Result<(), SysError> {
+            if status == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(SysError(status.0))
+            }
+        }
+
+        /// Creates `CLSID\{path}` under the user's classes in `view`, and
+        /// sets its default value to `(type, bytes)` when one is given.
+        pub(in crate::windows) fn create_class_key(
+            view: View,
+            path: &str,
+            default: Option<(u32, &[u8])>,
+        ) -> Result<(), SysError> {
+            let path = wide(&format!("Software\\Classes\\CLSID\\{path}"));
+            let mut key = HKEY::default();
+            // SAFETY: a NUL-terminated path that outlives the call and a
+            // writable local, owned by the `Key` below.
+            checked(unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    terminated(&path)?,
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_ALL_ACCESS | view.flag(),
+                    None,
+                    &mut key,
+                    None,
+                )
+            })?;
+            let key = Key(key);
+            let Some((kind, bytes)) = default else {
+                return Ok(());
+            };
+            // SAFETY: an open key with `KEY_SET_VALUE`; the bytes outlive
+            // the call.
+            checked(unsafe {
+                RegSetValueExW(
+                    key.0,
+                    PCWSTR::null(),
+                    None,
+                    REG_VALUE_TYPE(kind),
+                    Some(bytes),
+                )
+            })
+        }
+
+        /// Opens `path` under `root` in `view`, asking for `access`: `None`
+        /// when it is not there.
+        fn open(
+            root: HKEY,
+            path: &str,
+            view: View,
+            access: REG_SAM_FLAGS,
+        ) -> Result<Option<Key>, SysError> {
+            let path = wide(path);
+            let mut key = HKEY::default();
+            // SAFETY: a NUL-terminated path and a writable local, owned by
+            // the `Key` made from it.
+            let status = unsafe {
+                RegOpenKeyExW(
+                    root,
+                    terminated(&path)?,
+                    None,
+                    access | view.flag(),
+                    &mut key,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            checked(status)?;
+            Ok(Some(Key(key)))
+        }
+
+        /// Sets the DACL of `CLSID\{path}` under the user's classes in
+        /// `view` to the one `sddl` describes, through a handle opened for
+        /// `WRITE_DAC` only.
+        pub(in crate::windows) fn set_class_key_dacl(
+            view: View,
+            path: &str,
+            sddl: &str,
+        ) -> Result<(), SysError> {
+            let full = format!("Software\\Classes\\CLSID\\{path}");
+            let key = open(HKEY_CURRENT_USER, &full, view, WRITE_DAC)?
+                .ok_or(SysError(ERROR_FILE_NOT_FOUND.0))?;
+            let descriptor = Descriptor::from_sddl(&wide(sddl))?;
+            // SAFETY: an open key with `WRITE_DAC` and a valid descriptor
+            // that outlives the call.
+            checked(unsafe { RegSetKeySecurity(key.0, DACL_SECURITY_INFORMATION, descriptor.0) })
+        }
+
+        /// Whether `CLSID\{name}` is under the user's classes in `view`.
+        pub(in crate::windows) fn class_key_exists(
+            view: View,
+            name: &str,
+        ) -> Result<bool, SysError> {
+            let full = format!("Software\\Classes\\CLSID\\{name}");
+            Ok(open(HKEY_CURRENT_USER, &full, view, KEY_QUERY_VALUE)?.is_some())
+        }
+
+        /// Whether `CLSID\{name}` is under `HKEY_CLASSES_ROOT` in `view`.
+        pub(in crate::windows) fn classes_root_key_exists(
+            view: View,
+            name: &str,
+        ) -> Result<bool, SysError> {
+            let full = format!("CLSID\\{name}");
+            Ok(open(HKEY_CLASSES_ROOT, &full, view, KEY_QUERY_VALUE)?.is_some())
+        }
+
+        /// Removes `CLSID\{name}` and everything under it from the user's
+        /// classes in `view`; nothing there is not an error.
+        pub(in crate::windows) fn delete_class_tree(
+            view: View,
+            name: &str,
+        ) -> Result<(), SysError> {
+            let parent = wide("Software\\Classes\\CLSID");
+            let mut key = HKEY::default();
+            // SAFETY: a NUL-terminated path and a writable local, owned by
+            // the `Key` below.
+            let status = unsafe {
+                RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    terminated(&parent)?,
+                    None,
+                    KEY_ALL_ACCESS | view.flag(),
+                    &mut key,
+                )
+            };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            checked(status)?;
+            let key = Key(key);
+            let name = wide(name);
+            // SAFETY: an open key, opened in `view` with the access the
+            // call needs, and a NUL-terminated subkey name.
+            let status = unsafe { RegDeleteTreeW(key.0, terminated(&name)?) };
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            checked(status)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::windows::Win32::System::Registry::HKEY_CLASSES_ROOT;
+
+    use super::RegistryRoot;
+
+    #[test]
+    fn the_product_root_is_classes_root_with_no_prefix() {
+        assert_eq!(
+            RegistryRoot::ClassesRoot.key_and_prefix(),
+            (HKEY_CLASSES_ROOT, "")
+        );
     }
 }
