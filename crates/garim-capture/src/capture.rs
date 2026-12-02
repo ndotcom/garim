@@ -55,15 +55,17 @@ pub trait Capture {
     /// names one and the backend's listing contains it, and the first
     /// listed otherwise; it never returns a camera its listing leaves out.
     /// Every backend's reopen, when a user's request finds the camera gone,
-    /// opens this same camera under [`WhenGone::OpenDefault`]; under
-    /// [`WhenGone::NotFound`] it opens none ([`Capture::reopener`];
-    /// ADR-0013: "the one a fresh start would open"). `Ok(None)` when
+    /// opens this same camera ([`Capture::reopener`]; ADR-0013: "the one a
+    /// fresh start would open") under [`WhenGone::OpenDefault`]; under
+    /// [`WhenGone::NotFound`] it opens none. `Ok(None)` when
     /// no camera is listed; an error of `devices` is returned as it is (a
     /// system without a backend returns `Fatal`). Garim's own camera is
     /// never returned, because no backend's listing contains it: macOS's
     /// listing leaves Garim Camera out, Linux's leaves Garim's v4l2loopback
     /// device out (`linux/nodes.rs`), and on Windows Garim Camera is a
-    /// DirectShow filter, which Media Foundation does not list. Which
+    /// DirectShow filter, which Media Foundation does not list (measured
+    /// for an ARM64 process on Windows 11 on ARM; the limits are stated at
+    /// `windows/owner.rs`'s `listed` and `choose`). Which
     /// backends return the system's choice is stated on each backend; on
     /// Windows and Linux it is a later task. Allocates; not for the frame
     /// path.
@@ -111,10 +113,12 @@ pub trait Capture {
     ///
     /// The open's [`CaptureRequest::when_gone`] decides what a reopen
     /// acting for [`ReopenCause::User`] (also when that cause is merged
-    /// into a reopen asked for another) does when it finds the camera gone:
-    /// under [`WhenGone::OpenDefault`] it opens [`Capture::default_device`];
-    /// under [`WhenGone::NotFound`] it opens no other camera and reports
-    /// `NotFound` through the receivers. A reopen that finds the camera
+    /// into a reopen asked for another before that reopen's look-up
+    /// decides) does when it finds the camera gone: under
+    /// [`WhenGone::OpenDefault`] it opens [`Capture::default_device`];
+    /// under [`WhenGone::NotFound`] it opens no other camera and reports an
+    /// error through the receivers (`NotFound`, or the loss already
+    /// reported). A reopen that finds the camera
     /// present, reopens for `Device` or `Permission`, and this method and
     /// [`Reopener::ask`] themselves, are the same under both. A backend
     /// that cannot reopen ignores the field.
@@ -254,8 +258,9 @@ pub enum WhenGone {
     /// ([`Capture::default_device`]): the behaviour when the user has
     /// chosen no camera.
     OpenDefault,
-    /// Open no other camera: the reopen reports `NotFound` through the
-    /// receivers, as a reopen for a device's or a permission's cause does.
+    /// Open no other camera: the reopen reports an error through the
+    /// receivers (`NotFound`, or the loss already reported), as a reopen
+    /// for a device's or a permission's cause does.
     /// For a camera the user chose.
     NotFound,
 }

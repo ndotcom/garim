@@ -810,6 +810,36 @@ fn when_gone_not_found_still_reopens_the_same_camera_on_a_user_reopen() {
     assert_eq!(streams(&calls), 2);
 }
 
+/// A refused user's reopen leaves the recorded node and identity as they
+/// were, so a device's request finds the chosen camera when it returns.
+#[test]
+fn when_gone_not_found_a_device_request_reopens_the_chosen_camera_when_it_returns() {
+    let _one = one_at_a_time();
+    let root = Root::new("chosen-returns", &[0, 1]);
+    let calls = Scripted::new();
+    let script = Script::yuyv();
+    script.push(&calls);
+    push_unplug(&calls);
+    calls.push(until_woken());
+    calls.push(until_woken());
+    script.push_again(&calls);
+    push_frame(&calls, 1, FRAME, 0);
+    // After `video0`'s answers, so its reopen takes its own.
+    push_another_camera(&calls);
+    spare_polls(&calls);
+    let (running, mut receivers) = begin_with(&calls, &root, request_not_found(), TESTING);
+    wait_parks(&calls, 1);
+    root.unplug(0);
+    ask(&running, User);
+    wait_parks(&calls, 2);
+    std::fs::write(root.node(0), b"").unwrap();
+    ask(&running, ReopenCause::Device);
+    let _ = next_picture(&mut receivers[0]);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(0))), 2);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(1))), 0);
+    assert_eq!(streams(&calls), 2);
+}
+
 #[test]
 fn a_failed_reopen_parks_and_a_later_request_tries_again() {
     let _one = one_at_a_time();
