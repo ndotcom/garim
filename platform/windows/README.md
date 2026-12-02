@@ -461,11 +461,47 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
   `lSampleSize` and `pUnk`. The base classes compare more:
   `CMediaType::operator==` (`baseclasses/mtype.cpp` L76-92) compares the
   three GUIDs, `cbFormat` and the whole format block with `memcmp` (it
-  leaves out the sample-size and temporal-compression fields itself), and
-  no project read admits a type that differs in those fields. Garim admits
-  it because Microsoft's contract is about the stream delivered, and these
-  fields change no byte of a sample: the subtype, `biCompression`, the
-  size and the rectangles fix the bytes, the interval their timing.
+  leaves out the sample-size and temporal-compression fields itself). What
+  each pin read compares in `QueryAccept` where it would be strict:
+  - the base classes: `CSourceStream::CheckMediaType` (`source.cpp`
+    L258-270 at 434f6002) is `CMediaType::operator==` against its one
+    type, the whole block;
+  - softcam inherits that function (fa38d892);
+  - UnityCapture: `*pMediaType != m_mt` (`UnityCaptureFilter.cpp`
+    L840-849 at 3ed54c32), the same operator;
+  - screen-capture-recorder, after `SetFormat`: `m_mt == *pMediaType`
+    (`source_code/PushSourceDesktopAccessories.cpp`,
+    `CPushPinDesktop::CheckMediaType` L72-78 at c89929db), the same
+    operator;
+  - `CTransInPlaceOutputPin::CheckMediaType` while not stopped:
+    `*pmt == m_mt` (`transip.cpp` L925-930 at 434f6002), the same
+    operator.
+
+  The others compare less than Garim, so they admit such a type, and
+  more besides:
+  - libdshowcapture (OBS's virtual camera) answers `S_OK` to everything
+    (`OutputPin::QueryAccept`, `source/output-filter.cpp` L225-230 at
+    c13d4b7b);
+  - akvirtualcamera's `QueryAccept` (`pin.cpp` L1038-1055) calls
+    `EnumMediaTypes::contains` (`enummediatypes.cpp` L84-99), which uses
+    `isEqualMediaType` with `exact` defaulting to false
+    (`PlatformUtils/src/utils.h` L72-74, `utils.cpp` L707-746, at
+    9cf77ae6): the three GUIDs and `biWidth` and `biHeight`, not the
+    interval or the rectangles;
+  - obs-virtual-cam's `CVCamStream::CheckMediaType`
+    (`src/virtual-source/virtual-cam.cpp` L294-321 at 28fda816) checks the
+    major type, format type, YUY2, an interval range and
+    `ValidateResolution(biWidth, biHeight)`, whatever the state.
+
+  So no strict pin read admits a type that differs in those fields; Garim
+  admits it because Microsoft's contract is about the stream delivered,
+  and these fields change no byte of a sample (the subtype,
+  `biCompression`, the size and the rectangles fix the bytes, the interval
+  their timing). Which consumer a stricter comparison would refuse is not
+  observed: no consumer read sends such a type (a renderer echoing the
+  connection's type with `biSizeImage` recomputed or `dwBitRate` filled in
+  would be one). Which consumers call `QueryAccept` on the camera, and
+  with what, is a hands-on row.
 
   Not checked: a renderer that asks while the filter is fully stopped and
   attaches the type only after a later run without reconnecting. Microsoft
