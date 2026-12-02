@@ -52,7 +52,12 @@ paths:
   main thread, once, when the drawing surface cannot be made, with a
   title and a text that are fixed strings from the translations (nothing
   is formatted into them), after which the process exits as it did
-  (issue #262). macOS needs no `unsafe` for opening an address
+  (issue #262); and only after two read-only calls have said that the
+  process's window station is visible (`GetProcessWindowStation`, then
+  `GetUserObjectInformationW` with `UOI_FLAGS`, the bit `WSF_VISIBLE`):
+  when the query fails or the bit is clear no box is shown, so a process
+  with no desktop anyone sees (a service session, an SSH log-in) never
+  waits for a click. macOS needs no `unsafe` for opening an address
   (ADR-0007).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
