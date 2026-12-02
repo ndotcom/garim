@@ -237,6 +237,18 @@ made; issue #262), a system message box says so ("가림 창을 열 수 없어�
 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.", a draft), only
 where somebody can see it, and Garim then ends as before.
 
+While the tray's menu is open, the icon and the menu's first line are not
+updated on Windows: the menu is tracked on the thread that also updates
+them, and nothing of it runs until the menu closes (measured on the
+tray's code in a windowless example, 2026-12-02: four due updates skipped
+while a menu was held open for 20 s). A change of state in that time, a
+bare face being sent included, shows when the menu is closed. The camera
+loop is on another thread and goes on. On macOS this has not been
+measured (the window library's loop is built to keep turning while a menu
+is tracked, so the icon is expected to go on updating; whether an open
+menu's line is redrawn is not known). A stated limit, entered on the
+maintainer's word of 2026-12-02 to proceed; to be reviewed by them.
+
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
