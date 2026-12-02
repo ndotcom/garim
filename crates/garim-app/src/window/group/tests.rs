@@ -17,6 +17,11 @@ struct Window {
     chosen: Vec<usize>,
     looks: Vec<(usize, usize, ItemLook)>,
     ctx: egui::Context,
+    /// `Some`: the groups run through [`group_asking`] with these items
+    /// asking first; `None`: through [`group`].
+    asks: Option<[bool; 4]>,
+    /// Every index a group returned, by group, in order.
+    returned: Vec<(usize, usize)>,
 }
 
 fn window(groups: usize) -> Window {
@@ -24,6 +29,16 @@ fn window(groups: usize) -> Window {
         chosen: vec![1; groups],
         looks: Vec::new(),
         ctx: themed(),
+        asks: None,
+        returned: Vec::new(),
+    }
+}
+
+/// A window whose groups run through [`group_asking`] with `asks`.
+fn asking(groups: usize, asks: [bool; 4]) -> Window {
+    Window {
+        asks: Some(asks),
+        ..window(groups)
     }
 }
 
@@ -57,17 +72,22 @@ impl Window {
                 })
                 .collect();
             let looks = &mut self.looks;
-            let chosen = group(
-                ui,
-                group_id(group_index),
-                area(group_index),
-                LABELS[group_index],
-                &items,
-                self.chosen[group_index],
-                |_, index, _, look| looks.push((group_index, index, look)),
-            );
+            let id = group_id(group_index);
+            let label = LABELS[group_index];
+            let (area, now) = (area(group_index), self.chosen[group_index]);
+            let paint = |_: &Painter, index, _: &Item<'_>, look| {
+                looks.push((group_index, index, look));
+            };
+            let chosen = match self.asks {
+                None => group(ui, id, area, label, &items, now, paint),
+                Some(asks) => group_asking(ui, id, area, label, &items, now, |at| asks[at], paint),
+            };
             if let Some(chosen) = chosen {
-                self.chosen[group_index] = chosen;
+                self.returned.push((group_index, chosen));
+                // An item that asks first is the caller's to confirm.
+                if !self.asks.is_some_and(|asks| asks[chosen]) {
+                    self.chosen[group_index] = chosen;
+                }
             }
         }
     }
@@ -395,4 +415,90 @@ fn the_ring_is_round_the_item_two_points_out() {
     assert_eq!(ring.stroke.width, 2.0);
     assert_eq!(ring.stroke_kind, egui::StrokeKind::Outside);
     assert_eq!(ring.rect, item.expand(2.0));
+}
+
+/// The items painted as chosen on the last pass, by group and item.
+fn chosen_looks(window: &Window) -> Vec<(usize, usize)> {
+    window
+        .looks
+        .iter()
+        .filter(|(_, _, look)| look.chosen)
+        .map(|(group, index, _)| (*group, *index))
+        .collect()
+}
+
+/// The names of the toggled items in `tree`.
+fn toggled_names(tree: &Tree) -> Vec<String> {
+    items_of(tree)
+        .iter()
+        .filter(|node| node.toggled() == Some(Toggled::True))
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
+type Step = Box<dyn Fn(&mut Window) -> Tree>;
+
+/// The same input through `group` and through `group_asking` with nothing
+/// asking gives the same choices, looks, focus and tree on every pass.
+#[test]
+fn group_asking_with_nothing_asking_is_group() {
+    let mut plain = window(2);
+    let mut asked = asking(2, [false; 4]);
+    let script: Vec<Step> = vec![
+        Box::new(|w| w.pass(Vec::new())),
+        Box::new(|w| w.pass(key(Key::Tab))),
+        Box::new(|w| w.pass(arrow(Key::ArrowRight))),
+        Box::new(|w| w.pass(arrow(Key::ArrowDown))),
+        Box::new(|w| w.click(item_rect(0, 0).center())),
+        Box::new(|w| w.pass(arrow(Key::ArrowLeft))),
+        Box::new(|w| w.pass(key(Key::Tab))),
+        Box::new(|w| w.pass(arrow(Key::ArrowUp))),
+        Box::new(|w| w.click(item_rect(1, 3).center())),
+        Box::new(|w| w.pass(key(Key::Escape))),
+        Box::new(|w| w.pass(Vec::new())),
+    ];
+    for (step, run) in script.iter().enumerate() {
+        let (one, two) = (run(&mut plain), run(&mut asked));
+        assert_eq!(plain.chosen, asked.chosen, "step {step}");
+        assert_eq!(plain.looks, asked.looks, "step {step}");
+        assert_eq!(plain.returned, asked.returned, "step {step}");
+        assert_eq!(plain.focused_group(), asked.focused_group(), "step {step}");
+        assert_eq!(toggled_names(&one), toggled_names(&two), "step {step}");
+        assert_eq!(focused_label(&one), focused_label(&two), "step {step}");
+    }
+    assert!(!plain.returned.is_empty(), "the script chose nothing");
+}
+
+/// An arrow, a click or an accessibility click onto an item that asks
+/// first returns it, but no pass paints or describes it as chosen.
+#[test]
+fn an_item_that_asks_first_is_returned_but_never_shown_chosen() {
+    let mut window = asking(1, [false, false, true, false]);
+    window.pass(Vec::new());
+    window.pass(key(Key::Tab));
+    let tree = window.pass(arrow(Key::ArrowRight));
+    assert_eq!(window.returned, [(0, 2)]);
+    assert_eq!(chosen_looks(&window), [(0, 1)]);
+    assert_eq!(window.rings(), [(0, 1)], "the ring left the chosen item");
+    assert_eq!(toggled_names(&tree), [NAMES[1]]);
+    let group = tree.of_role(Role::RadioGroup).expect("no group");
+    let active = group.active_descendant().and_then(|id| tree.node(id));
+    assert_eq!(active.and_then(|node| node.label()), Some(NAMES[1]));
+    let tree = window.click(item_rect(0, 2).center());
+    assert_eq!(window.returned, [(0, 2), (0, 2)]);
+    assert_eq!(chosen_looks(&window), [(0, 1)]);
+    assert_eq!(toggled_names(&tree), [NAMES[1]]);
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: group_id(0).with(2).accesskit_id(),
+        data: None,
+    };
+    let tree = window.pass(vec![Event::AccessKitActionRequest(request)]);
+    assert_eq!(window.returned, [(0, 2), (0, 2), (0, 2)]);
+    assert_eq!(chosen_looks(&window), [(0, 1)]);
+    assert_eq!(toggled_names(&tree), [NAMES[1]]);
+    // An item that does not ask is chosen as `group` chooses it.
+    window.pass(arrow(Key::ArrowLeft));
+    assert_eq!(window.chosen[0], 0);
 }

@@ -813,6 +813,47 @@ mod tests {
         }
     }
 
+    /// The Settings list's Korean is ui-spec 7's or the maintainer's
+    /// accepted text (2026-12-02), character for character, with no draft
+    /// mark; every English line of it is a draft.
+    #[test]
+    fn the_settings_list_text_is_exact_and_its_drafts_marked() {
+        let korean = Strings::new(Locale::Ko);
+        for (id, text) in [
+            ("settings-face-lost", "영상에서 얼굴을 못 찾을 때"),
+            ("settings-face-lost-blur", "화면 전체를 강하게 흐리기"),
+            ("settings-face-lost-cover", "화면 전체를 가리기"),
+            ("settings-face-lost-as-is", "그대로 보여주기"),
+            (
+                "settings-face-lost-note",
+                "잠깐 놓친 정도면 마스크를 그대로 둬요.",
+            ),
+            (
+                "settings-as-is-detail",
+                "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요.",
+            ),
+            (
+                "confirm-as-is-title",
+                "얼굴을 못 찾으면 화면을 그대로 보여줄까요?",
+            ),
+            (
+                "confirm-as-is-body",
+                "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의 앱에 그대로 나가요.",
+            ),
+            ("confirm-as-is-keep", "가린 채로 두기"),
+            ("confirm-as-is-show", "그대로 보여주기"),
+            ("settings-margin", "가리는 범위"),
+            ("settings-margin-generous", "넉넉하게"),
+            ("settings-margin-snug", "딱 맞게"),
+            ("settings-margin-very-generous", "아주 넉넉하게"),
+            ("settings-about", "가림 정보"),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+            assert!(!marked_draft(KO_SETTINGS, id), "{id} is marked a draft");
+            assert!(marked_draft(EN_SETTINGS, id), "en {id} is not marked");
+        }
+    }
+
     /// ui-spec section 4's row "Garim Camera cannot be fed": the Korean is
     /// the accepted text, the English a draft.
     #[test]

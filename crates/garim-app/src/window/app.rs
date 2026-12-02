@@ -44,7 +44,13 @@
 //!   dialog is open and no widget had the focus at the end of the last
 //!   drawn pass (egui drops the focus on Escape before any app code runs,
 //!   so the focus has to be read one pass earlier). Nothing navigates
-//!   under the refused Quit's dialog.
+//!   and nothing is chosen under a dialog (the refused Quit's or the
+//!   confirmation below), by the app's own state.
+//! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
+//!   stored only by its confirmation's 그대로 보여주기 button. Every other
+//!   way the confirmation closes (its other button, Escape, the backdrop,
+//!   hiding the window, the window losing focus, leaving Settings, the
+//!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -54,7 +60,7 @@ use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 use crate::i18n::Strings;
 use crate::keeper::{Keeper, LoopSource};
 use crate::platform::{self, NoTray, Settled, System, TrayLabels};
-use crate::settings::{self, UserSettings};
+use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
@@ -64,7 +70,7 @@ use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
-use crate::window::settings_view::{self, settings_view};
+use crate::window::settings_view::{self, SettingsOutput, settings_view};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -93,6 +99,28 @@ const TRAY_POLL: Duration = Duration::from_millis(500);
 
 /// The widest the refused Quit's dialog grows; its sentence wraps inside.
 const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
+
+/// How long, from the first pass in which the confirmation is shown in a
+/// focused window, its 그대로 보여주기 button is disabled, as Firefox holds
+/// the accept button of its security-sensitive prompts for a delay and
+/// restarts it when the window regains focus, while Cancel stays enabled.
+/// Where the system does not report the window's focus, a drawn pass
+/// without focus starts the wait again ([`App::on_logic`] closes the
+/// confirmation instead where it does). The button can
+/// appear under a pointer that is still clicking the row that asked, and a
+/// second click slower than egui's 300 ms double click but within the
+/// system's double-click time would otherwise store a bare face. A double
+/// click is defined by when its second press comes, and egui attributes a
+/// press from the previous pass's widgets, in which a disabled widget
+/// senses nothing (`hit_test`): so a click can only come from a press
+/// made after the button was enabled, however late it is released.
+/// Chromium's dialogs ignore mouse and touch input on their buttons for
+/// one double-click interval after the dialog becomes visible: the
+/// system's double-click time on Windows, and a fixed 500 ms on the
+/// systems where it does not ask for the value; 500 ms is also the default
+/// double-click time Microsoft documents. The keyboard and accessibility
+/// clients wait too: a disabled egui widget takes no focus and no action.
+const CONFIRM_ARMS_AFTER: Duration = Duration::from_millis(500);
 
 /// How long a choice must stand before the settings file is written, so a
 /// held arrow key writes once, not once per repeat: Firefox's delay for
@@ -199,6 +227,20 @@ struct Refusal {
     focus_pending: bool,
 }
 
+/// The question asked before 그대로 보여주기 is stored, while it is open.
+/// Every way to close it but its 그대로 보여주기 button keeps the cover.
+struct Confirm {
+    /// 가린 채로 두기 has yet to take keyboard focus: it takes it once, so
+    /// an Enter pressed by habit keeps the cover, and the user may then Tab
+    /// away.
+    focus_pending: bool,
+    /// The time of the first pass in which the dialog was shown in a
+    /// focused window (not of the one that asked, nor of its measuring
+    /// pass), cleared by a pass without focus: 그대로 보여주기 is enabled
+    /// from [`CONFIRM_ARMS_AFTER`] later.
+    shown_at: Option<Instant>,
+}
+
 /// What the window shows under its top bar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 enum Screen {
@@ -208,13 +250,6 @@ enum Screen {
     /// Settings, reached from the main screen's Settings button.
     Settings,
     /// About, reached from Settings.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the Settings list's row that opens it comes with the list"
-        )
-    )]
     About,
 }
 
@@ -329,6 +364,12 @@ struct App {
     /// tells the tray, so a pass without `ui` never leaves it behind.
     ui_ran: bool,
     refusal: Option<Refusal>,
+    /// The confirmation before 그대로 보여주기, on Settings only; never open
+    /// together with `refusal`.
+    confirm: Option<Confirm>,
+    /// The confirmation closed by its own buttons, Escape or the backdrop:
+    /// the next Settings pass gives its group the focus back.
+    refocus_face_lost: bool,
     /// What the window shows; changed only by [`App::set_screen`]. Hiding
     /// keeps it.
     screen: Screen,
@@ -360,6 +401,8 @@ impl App {
             quitting: false,
             ui_ran: false,
             refusal: None,
+            confirm: None,
+            refocus_face_lost: false,
             screen: Screen::Main,
             left_main: false,
             focused_at_end: None,
@@ -370,10 +413,15 @@ impl App {
     /// source says where it should land after a navigation inside one
     /// window, so the first Tab enters from the top), and leaving the main
     /// screen marks the window's demand to be ended on the next drawn pass.
+    /// Leaving Settings closes its confirmation as "keep the cover".
     fn set_screen(&mut self, ctx: &egui::Context, next: Screen) {
         if self.screen == Screen::Main && next != Screen::Main {
             self.left_main = true;
         }
+        if next != Screen::Settings {
+            self.confirm = None;
+        }
+        self.refocus_face_lost = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -422,9 +470,13 @@ impl App {
     /// lets Garim quit, the tray's events are handled, a window that is not
     /// visible ends its demand, and the next pass is asked for.
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
-        let (reported, close_requested) = ctx.input(|input| {
+        let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
-            (viewport.visible(), viewport.close_requested())
+            (
+                viewport.visible(),
+                viewport.close_requested(),
+                viewport.focused,
+            )
         });
         if !self.ui_ran {
             self.tell_tray_unseen(now, reported);
@@ -432,6 +484,15 @@ impl App {
         self.ui_ran = false;
         if close_requested {
             self.on_close_request(ctx);
+        }
+        // The window lost focus: the confirmation closes as "keep the cover",
+        // so the click that brings the window back finds no button to press,
+        // even when no drawn pass ran while it was unfocused (minimised,
+        // covered, on another Space). `None` (the system cannot tell)
+        // closes nothing; `armed` then disables the button instead.
+        if focused == Some(false) {
+            self.confirm = None;
+            self.refocus_face_lost = false;
         }
         self.drain_tray(ctx, now);
         self.saved.write_if_due(now);
@@ -458,13 +519,13 @@ impl App {
         } else {
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
-            if first_escape(ui) && self.refusal.is_none() && self.focused_at_end.is_none() {
+            if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
                 self.go_back(ui.ctx());
             }
             // Only where it acts is the shortcut taken from the widgets. As
-            // in `draw`, the app's own state keeps it from acting under the
-            // refused Quit's dialog.
-            let main = self.screen == Screen::Main && self.refusal.is_none();
+            // in `draw`, the app's own state keeps it from acting under a
+            // dialog.
+            let main = self.screen == Screen::Main && !self.dialog_open();
             if self.system == System::Macos && main && take_command_comma(ui) {
                 self.set_screen(ui.ctx(), Screen::Settings);
             }
@@ -506,23 +567,59 @@ impl App {
     /// one included, can be sent only while a loop is live, and a reader
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
+    ///
+    /// What the user did in the list is taken only when no dialog was open
+    /// as the pass began (as in `draw`, the app's own state decides: egui
+    /// blocks the layer under a modal only from the pass after the one that
+    /// first shows it), and after the dialogs ran, so a confirmation asked
+    /// for here is first shown in the next pass.
     fn draw_sub(&mut self, ui: &mut Ui, now: Instant) {
         if std::mem::take(&mut self.left_main) {
             self.preview.idle(&self.keeper, Some(false));
         }
         let facts = self.preview.unseen_facts(&self.keeper, now);
-        let bar = paint_sub(ui, self.system, &self.strings, self.screen, &facts);
+        let user = self.saved.user;
+        let (bar, list) = paint_sub(ui, self.system, &self.strings, self.screen, &facts, &user);
+        let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
-        // As in `draw`: the app's own state decides under the dialog.
-        if bar.back_clicked && self.refusal.is_none() {
+        if bar.back_clicked && !blocked {
             self.go_back(ui.ctx());
         }
         self.after_facts(&facts, false);
         self.refusal_dialog(ui.ctx());
+        self.confirm_dialog(ui.ctx(), now);
+        if !blocked {
+            self.take_settings(ui.ctx(), list, now);
+        }
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
+        }
+    }
+
+    /// Whether the refused Quit's dialog or the confirmation is open.
+    fn dialog_open(&self) -> bool {
+        self.refusal.is_some() || self.confirm.is_some()
+    }
+
+    /// Applies what the user did in the Settings list at `now`: a choice as
+    /// the controls' choices are applied, 그대로 보여주기 as a question
+    /// (shown from the next pass, which is asked for now), the 가림 정보 row
+    /// as a move to About.
+    fn take_settings(&mut self, ctx: &egui::Context, list: SettingsOutput, now: Instant) {
+        if let Some(next) = list.chosen {
+            self.choose(next, now);
+        }
+        if list.ask_as_is {
+            self.confirm = Some(Confirm {
+                focus_pending: true,
+                shown_at: None,
+            });
+            ctx.request_repaint();
+        }
+        if list.about_clicked {
+            self.set_screen(ctx, Screen::About);
         }
     }
 
@@ -567,6 +664,8 @@ impl App {
     fn hide(&mut self, ctx: &egui::Context) {
         self.hidden = true;
         self.refusal = None;
+        self.confirm = None;
+        self.refocus_face_lost = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -637,6 +736,8 @@ impl App {
             ctx.request_repaint();
         } else {
             self.show_window(ctx);
+            // One dialog at a time: the question closes as "keep the cover".
+            self.confirm = None;
             let text = self.strings.quit_refused(facts.garim_camera_app.as_ref());
             self.refusal = Some(Refusal {
                 text,
@@ -697,6 +798,145 @@ impl App {
             self.refusal = None;
         }
     }
+
+    /// The question before 그대로 보여주기 is stored, in egui's modal like
+    /// the refused Quit's dialog: its title, its sentence, 가린 채로 두기 and
+    /// 그대로 보여주기. Only the second button stores it (at `now`, as any
+    /// choice); the first, Escape and a click on the backdrop keep the cover.
+    /// 그대로 보여주기 is disabled for [`CONFIRM_ARMS_AFTER`] after the dialog
+    /// is first shown in a focused window, as Firefox holds the accept
+    /// button of its security-sensitive prompts for a delay, while Cancel
+    /// stays enabled: egui attributes a press from the previous pass's
+    /// widgets, so a click can only come from a press made after the
+    /// button was enabled. When the window loses focus the confirmation
+    /// closes, keeping the cover, so the click that brings the window back
+    /// finds no button (egui sets the click flag only on a widget drawn in
+    /// that pass). Where the system does not report focus, the button is
+    /// disabled while the window is unfocused instead, and the delay starts
+    /// again when focus returns.
+    ///
+    /// The safe button comes first on every system, as Apple's and GNOME's
+    /// guidance and Signal Desktop put the cancelling button first, while
+    /// Microsoft's guidance and Firefox on Windows order the two the other
+    /// way. It also holds the initial focus, so an Enter keeps the cover.
+    ///
+    /// 가린 채로 두기 takes the keyboard focus when the dialog appears: the
+    /// WAI-ARIA dialog (modal) pattern advises focus "on the least
+    /// destructive action" (<https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/>),
+    /// and in egui the focused button is the one Enter presses, so an Enter
+    /// pressed by habit keeps the cover. Apple's alert guidance differs (no
+    /// Cancel button as the default); Garim follows WAI-ARIA here. When the
+    /// dialog closes, either way, the focus goes back to the group that
+    /// opened it, as the same pattern and the HTML Standard's "close the
+    /// dialog" steps return it to the element that opened a modal dialog.
+    ///
+    /// That focus is asked for in the pass after the one that closes the
+    /// dialog, once the group has been drawn. A request made in the closing
+    /// pass is dropped: in the next pass the group is created under the
+    /// previous pass's top modal layer, and egui takes the focus from a
+    /// widget created there (`Context::create_widget` calls
+    /// `Memory::ignore_focus`, egui 0.37). Asked for after the group is
+    /// drawn in that next pass, it holds.
+    fn confirm_dialog(&mut self, ctx: &egui::Context, now: Instant) {
+        if std::mem::take(&mut self.refocus_face_lost) {
+            let group = settings_view::face_lost_group();
+            ctx.memory_mut(|memory| memory.request_focus(group));
+        }
+        let Some(confirm) = self.confirm.as_mut() else {
+            return;
+        };
+        let strings = &self.strings;
+        let response = Modal::new(Id::unique("garim-confirm-as-is"))
+            .show(ctx, |ui| confirm_body(ui, strings, confirm, now));
+        // Arrows move nothing in the dialog: egui would move the focus to
+        // the button beside, and an arrow held from the list would carry it
+        // from 가린 채로 두기 to 그대로 보여주기. Cancelled after the buttons
+        // ran, because egui moves the focus for an arrow at the end of the
+        // pass (`Focus::end_pass`) but for Tab and Shift+Tab while each
+        // button registers (`Focus::interested_in_focus`), which a cancel
+        // before them would stop too.
+        ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+        let (keep, show) = response.inner;
+        if show {
+            let as_is = UserSettings {
+                face_lost: FaceLost::AsIs,
+                ..self.saved.user
+            };
+            self.choose(as_is, now);
+        }
+        if keep || show || response.should_close() {
+            self.confirm = None;
+            self.refocus_face_lost = true;
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Whether 그대로 보여주기 is enabled in this pass at `now`: once
+/// [`CONFIRM_ARMS_AFTER`] has passed since the first pass that showed the
+/// dialog in a focused window. This is the second line, for a system that
+/// does not report focus in the viewport's information (where it does,
+/// [`App::on_logic`] closes the confirmation first): a drawn pass without
+/// focus starts the wait again, so the click that brings the window back
+/// to the front (which macOS and Windows deliver to the window) is judged
+/// against a pass that drew the button disabled. While it waits, a pass is
+/// asked for at the moment it arms; without focus none is needed, as
+/// regaining it brings a pass.
+fn armed(ui: &Ui, confirm: &mut Confirm, now: Instant) -> bool {
+    if !ui.input(|input| input.focused) {
+        confirm.shown_at = None;
+        return false;
+    }
+    // Not from egui's invisible measuring pass of a newly shown area.
+    if ui.is_sizing_pass() {
+        return false;
+    }
+    let shown = *confirm.shown_at.get_or_insert(now);
+    let since = now.saturating_duration_since(shown);
+    if since < CONFIRM_ARMS_AFTER {
+        ui.ctx().request_repaint_after(CONFIRM_ARMS_AFTER - since);
+        return false;
+    }
+    true
+}
+
+/// The confirmation's content at `now`: the title (`t5-bold`), the
+/// sentence, then 가린 채로 두기 and 그대로 보여주기, the first taking the
+/// focus once when `confirm` asks for it, the second disabled until
+/// [`CONFIRM_ARMS_AFTER`] after the dialog was first shown, with a pass
+/// asked for at the moment it arms. Whether each button was activated; the
+/// second not on the second or third click of a multi-click.
+fn confirm_body(
+    ui: &mut Ui,
+    strings: &Strings,
+    confirm: &mut Confirm,
+    now: Instant,
+) -> (bool, bool) {
+    ui.set_max_width(DIALOG_WIDTH);
+    let title = strings.label(settings_view::CONFIRM_TITLE_ID);
+    let title = theme::fonts::rich(title, &tokens::T5_BOLD);
+    ui.add(egui::Label::new(title).wrap());
+    ui.add_space(space::X2);
+    ui.label(strings.label(settings_view::CONFIRM_BODY_ID));
+    ui.add_space(space::X3);
+    ui.horizontal_wrapped(|ui| {
+        let keep = ui.button(strings.label(settings_view::CONFIRM_KEEP_ID));
+        // egui measures a newly shown area invisibly on its first pass: the
+        // focus is taken from the next.
+        if confirm.focus_pending && !ui.is_sizing_pass() {
+            keep.request_focus();
+            confirm.focus_pending = false;
+        }
+        let label = strings.label(settings_view::CONFIRM_SHOW_ID);
+        let show = ui.add_enabled(armed(ui, confirm, now), egui::Button::new(label));
+        // egui counts clicks for the whole input by time and place, not by
+        // widget (`InputState::click_count`): a button that appeared under
+        // a pointer still clicking the row that asked sees that click as
+        // the first of a double click.
+        let multi = show.double_clicked() || show.triple_clicked();
+        (keep.clicked(), show.clicked() && !multi)
+    })
+    .inner
 }
 
 /// Paints the window for one pass from `shown` alone: the frame, the top
@@ -779,8 +1019,9 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// the sub-screen's top bar with `screen`'s title, the resize zones, and
 /// the body on the layer's background, with the bare-face warning when
 /// the facts' row is one of the three that say a bare face is sent or
-/// shown (the sentence the main view's strip has for that row). Returns
-/// what the user did in the bar. Paints nothing below the bar for
+/// shown (the sentence the main view's strip has for that row); Settings
+/// shows `user`. Returns what the user did in the bar and in the Settings
+/// list (nothing on About). Paints nothing below the bar for
 /// [`Screen::Main`], which is never passed.
 fn paint_sub(
     ui: &mut Ui,
@@ -788,7 +1029,8 @@ fn paint_sub(
     strings: &Strings,
     screen: Screen,
     facts: &Facts,
-) -> BarOutput {
+    user: &UserSettings,
+) -> (BarOutput, SettingsOutput) {
     chrome::frame(ui, system);
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
@@ -803,18 +1045,22 @@ fn paint_sub(
         .map(|message| strings.text(message));
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
-    egui::Frame::NONE
+    let list = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match screen {
-                Screen::Settings => settings_view(ui, warning.as_deref()),
-                Screen::About => about_view(ui, warning.as_deref()),
-                Screen::Main => {}
+                Screen::Settings => settings_view(ui, strings, user, warning.as_deref()),
+                Screen::About => {
+                    about_view(ui, warning.as_deref());
+                    SettingsOutput::default()
+                }
+                Screen::Main => SettingsOutput::default(),
             }
-        });
-    bar
+        })
+        .inner;
+    (bar, list)
 }
 
 impl eframe::App for App {

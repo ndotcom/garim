@@ -13,11 +13,12 @@ use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::view_model::tray::Glyph;
 use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID, window_view};
-use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
+use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use crate::window::tray::recording::{Record, Recording};
-use egui::accesskit::Role;
+use egui::accesskit::{Node, NodeId, Role};
 use egui::{
-    Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, vec2,
+    Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, pos2,
+    vec2,
 };
 use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
@@ -308,6 +309,17 @@ fn screen() -> Rect {
 /// Input for one pass: the window's visibility as eframe reports it
 /// (`Some(false)` minimised), a close request, and `events`.
 fn input(visible: Option<bool>, close: bool, events: Vec<Event>) -> RawInput {
+    input_focused(visible, close, None, events)
+}
+
+/// [`input`] with the window's focus as the system reports it (`None`: it
+/// cannot tell).
+fn input_focused(
+    visible: Option<bool>,
+    close: bool,
+    focused: Option<bool>,
+    events: Vec<Event>,
+) -> RawInput {
     let (minimized, occluded) = match visible {
         Some(true) => (Some(false), Some(false)),
         Some(false) => (Some(true), Some(false)),
@@ -316,6 +328,7 @@ fn input(visible: Option<bool>, close: bool, events: Vec<Event>) -> RawInput {
     let info = ViewportInfo {
         minimized,
         occluded,
+        focused,
         events: if close {
             vec![ViewportEvent::Close]
         } else {
@@ -373,9 +386,14 @@ impl App {
 
     /// `logic` then `ui`, as one full pass of eframe.
     fn both(&mut self, ui: &mut Ui) {
-        let at = now();
-        self.on_logic(ui.ctx(), at.0);
-        self.on_ui(ui, at);
+        self.both_at(ui, Instant::now());
+    }
+
+    /// [`App::both`] with the pass's time `at`, for the tests that need a
+    /// time they control.
+    fn both_at(&mut self, ui: &mut Ui, at: Instant) {
+        self.on_logic(ui.ctx(), at);
+        self.on_ui(ui, (at, SystemTime::now()));
     }
 }
 
@@ -1818,7 +1836,14 @@ fn bare_facts() -> [(Row, Facts); 3] {
 /// One pass of a sub-screen painted from `facts` alone.
 fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
     frame(&themed(), Vec::new(), |ui| {
-        paint_sub(ui, System::Macos, strings, screen, facts);
+        paint_sub(
+            ui,
+            System::Macos,
+            strings,
+            screen,
+            facts,
+            &UserSettings::default(),
+        );
     })
 }
 
@@ -1872,20 +1897,6 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
         assert_eq!(run.app.screen, screen);
     }
-}
-
-#[test]
-fn no_warning_strip_on_settings_for_a_covered_state() {
-    let strings = Strings::for_system(Locale::En, System::Macos);
-    let tree = sub_tree(&strings, Screen::Settings, &covered_facts());
-    let mut texts = tree.texts();
-    texts.sort();
-    let mut expected = vec![
-        strings.label("window-back"),
-        strings.label("settings-title"),
-    ];
-    expected.sort();
-    assert_eq!(texts, expected);
 }
 
 #[test]
@@ -2371,4 +2382,1334 @@ fn a_plain_comma_does_nothing() {
         assert_eq!(app.screen, Screen::Main, "{system:?}");
         assert!(!app.left_main);
     }
+}
+
+// The Settings list.
+
+type Starts = Arc<Mutex<Vec<pipeline::Settings>>>;
+
+/// An app on a [`Remembers`] source with a tray, holding `user`, shown on
+/// Settings with no Main pass before, so no loop has started; its context
+/// and what the source remembers.
+fn on_settings(user: UserSettings) -> (egui::Context, App, Starts) {
+    let ctx = themed();
+    let (mut app, seen) = remembering();
+    // As `run` starts the keeper with the loaded settings.
+    app.keeper.set_settings(user.pipeline());
+    app.saved = Saved::new(user, None);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    (ctx, app, seen)
+}
+
+/// The settings the keeper holds: what the next start is given, asked for
+/// with no pass of the app after the last one.
+fn next_start(app: &App, seen: &Mutex<Vec<pipeline::Settings>>) -> pipeline::Settings {
+    let before = seen.lock().expect("the list").len();
+    app.keeper.not_shown();
+    app.keeper.shown(Instant::now());
+    start_number(app, seen, before + 1)
+}
+
+fn face_lost(face_lost: FaceLost) -> UserSettings {
+    UserSettings {
+        face_lost,
+        ..UserSettings::default()
+    }
+}
+
+fn margin(margin: CoverMargin) -> UserSettings {
+    UserSettings {
+        margin,
+        ..UserSettings::default()
+    }
+}
+
+/// The node of `role` named `name`, and its id.
+fn node_of<'a>(tree: &'a Tree, role: Role, name: &str) -> Option<(NodeId, &'a Node)> {
+    let at = tree
+        .nodes
+        .iter()
+        .position(|node| node.role() == role && node.label() == Some(name))?;
+    Some((tree.ids[at], &tree.nodes[at]))
+}
+
+/// Whether the radio item named by the message `id` is toggled in `tree`.
+fn is_on(tree: &Tree, app: &App, id: &str) -> bool {
+    let name = app.strings.label(id);
+    let (_, node) = node_of(tree, Role::RadioButton, &name).unwrap_or_else(|| panic!("no {id}"));
+    node.toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+const AS_IS_ID: &str = "settings-face-lost-as-is";
+const FACE_LOST_GROUP: &str = "When no face is found";
+
+/// Tab until the node named `name` has the focus; panics after eight.
+fn tab_to(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..8 {
+        let tree = frame(ctx, key(Key::Tab), |ui| app.both(ui));
+        if tree.focus.as_ref().and_then(|node| node.label()) == Some(name) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// Clicks the radio item named by the message `id`.
+fn choose_item(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
+    let at = item_at(ctx, app, &name);
+    click(ctx, at, |ui| app.both(ui));
+}
+
+/// Clicks 그대로 보여주기 and lets the confirmation be laid out; its tree.
+fn open_confirmation(ctx: &egui::Context, app: &mut App) -> Tree {
+    choose_item(ctx, app, AS_IS_ID);
+    assert!(app.confirm.is_some(), "no confirmation");
+    shown_twice(ctx, |ui| app.both(ui))
+}
+
+/// Clicks the dialog button named by the message `id`, in passes timed
+/// after the confirm button's pointer delay, as a user who read the dialog.
+fn press_button(ctx: &egui::Context, app: &mut App, id: &str) {
+    let name = app.strings.label(id);
+    let tree = pass_of(ctx, app);
+    let (_, node) = node_of(&tree, Role::Button, &name).unwrap_or_else(|| panic!("no {id}"));
+    let later = Instant::now() + CONFIRM_ARMS_AFTER;
+    click(ctx, bounds(node).center(), |ui| app.both_at(ui, later));
+}
+
+#[test]
+fn the_margin_group_shows_the_stored_choice() {
+    let ids = [
+        (CoverMargin::Generous, "settings-margin-generous"),
+        (CoverMargin::Snug, "settings-margin-snug"),
+        (CoverMargin::VeryGenerous, "settings-margin-very-generous"),
+    ];
+    for (stored, chosen_id) in ids {
+        let (ctx, mut app, _) = on_settings(margin(stored));
+        let tree = pass_of(&ctx, &mut app);
+        for (_, id) in ids {
+            assert_eq!(is_on(&tree, &app, id), id == chosen_id, "{stored:?} {id}");
+        }
+        let (_, group) = node_of(&tree, Role::RadioGroup, "Cover size").expect("no group");
+        let active = group.active_descendant().and_then(|id| tree.node(id));
+        let name = app.strings.label(chosen_id);
+        assert_eq!(active.and_then(|node| node.label()), Some(name.as_str()));
+    }
+}
+
+#[test]
+fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
+    let scratch = Scratch::new("margin");
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    app.saved = Saved::new(UserSettings::default(), Some(scratch.file()));
+    choose_item(&ctx, &mut app, "settings-margin-snug");
+    assert_eq!(app.saved.user, margin(CoverMargin::Snug));
+    assert_eq!(
+        next_start(&app, &seen),
+        margin(CoverMargin::Snug).pipeline()
+    );
+    assert_eq!(written(&scratch.file()), None, "written before it stood");
+    logic_at(&ctx, &mut app, Instant::now() + SAVE_AFTER);
+    assert_eq!(written(&scratch.file()), Some(margin(CoverMargin::Snug)));
+}
+
+#[test]
+fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    choose_item(&ctx, &mut app, "settings-margin-very-generous");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(seen.lock().expect("the list").is_empty(), "a loop started");
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    let expected = margin(CoverMargin::VeryGenerous).pipeline();
+    assert_eq!(start_number(&app, &seen, 1), expected);
+}
+
+#[test]
+fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    for id in ["settings-margin-snug", AS_IS_ID, "settings-about"] {
+        run.app.refusal = None;
+        click_as_quit_is_refused(&mut run, id);
+        assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
+        assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
+        assert_eq!(run.app.screen, Screen::Settings, "{id}");
+        // With the dialog shown, a click there is the dialog's.
+        shown_twice(&run.ctx, |ui| run.app.both(ui));
+        let at = centre_of(&run.ctx, &mut run.app, id);
+        click(&run.ctx, at, |ui| run.app.both(ui));
+        assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
+        assert_eq!(run.app.screen, Screen::Settings, "{id}");
+    }
+}
+
+#[test]
+fn the_about_row_is_a_link_and_enter_opens_it() {
+    let ctx = themed();
+    let mut app = app(System::Linux);
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    let name = app.strings.label("settings-about");
+    let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+    assert_eq!(link.description(), Some(env!("CARGO_PKG_VERSION")));
+    for activate in [Key::Enter, Key::Space] {
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, key(activate), |ui| app.both(ui));
+        assert_eq!(app.screen, Screen::About, "{activate:?}");
+        press(&ctx, &mut app, "window-back");
+        assert_eq!(app.screen, Screen::Settings, "{activate:?}");
+    }
+    let at = centre_of(&ctx, &mut app, "settings-about");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::About);
+}
+
+#[test]
+fn escape_that_drops_group_focus_does_not_leave_settings() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    tab_to(&ctx, &mut app, "Cover size");
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+#[test]
+fn keyboard_only_main_to_settings_to_about_and_back() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    pass_of(&ctx, &mut app);
+    let settings = app.strings.label("window-settings");
+    tab_to(&ctx, &mut app, &settings);
+    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    let about = app.strings.label("settings-about");
+    tab_to(&ctx, &mut app, &about);
+    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::About);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Settings);
+    escape(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+/// The mouse wheel over the list, `points` up (negative: the content moves
+/// up, showing what is below).
+fn wheel(points: f32) -> Vec<Event> {
+    let over = Pos2::new(
+        tokens::size::WINDOW_WIDTH / 2.0,
+        tokens::WINDOW_HEIGHT / 2.0,
+    );
+    vec![
+        Event::PointerMoved(over),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, points),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn settings_fits_and_scrolls_at_588_points_in_the_pseudo_locale() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    app.strings = Strings::for_system(Locale::Pseudo, System::Windows);
+    app.set_screen(&ctx, Screen::Settings);
+    let tree = pass_of(&ctx, &mut app);
+    let width = tokens::size::WINDOW_WIDTH;
+    for node in &tree.nodes {
+        let rect = bounds(node);
+        assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
+    }
+    let about = app.strings.label("settings-about");
+    let inside = |tree: &Tree| {
+        let (_, link) = node_of(tree, Role::Link, &about).expect("no link");
+        let rect = bounds(link);
+        rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
+    };
+    let mut tree = tree;
+    for _ in 0..20 {
+        if inside(&tree) {
+            break;
+        }
+        frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+        tree = pass_of(&ctx, &mut app);
+    }
+    assert!(inside(&tree), "the last row cannot be reached");
+    let at = centre_of(&ctx, &mut app, "settings-about");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::About);
+}
+
+#[test]
+fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let tree = pass_of(&ctx, &mut app);
+    let label = |id: &str| app.strings.label(id);
+    let groups = [
+        (
+            "settings-face-lost",
+            [
+                "settings-face-lost-blur",
+                "settings-face-lost-cover",
+                AS_IS_ID,
+            ],
+        ),
+        (
+            "settings-margin",
+            [
+                "settings-margin-generous",
+                "settings-margin-snug",
+                "settings-margin-very-generous",
+            ],
+        ),
+    ];
+    let mut above = f32::NEG_INFINITY;
+    for (group_id, item_ids) in groups {
+        let (_, group) = node_of(&tree, Role::RadioGroup, &label(group_id)).expect("no group");
+        assert!(bounds(group).top() >= above, "{group_id} out of order");
+        above = bounds(group).bottom();
+        let names: Vec<_> = group
+            .children()
+            .iter()
+            .filter_map(|id| tree.node(*id))
+            .map(|node| (node.role(), node.label().map(str::to_owned)))
+            .collect();
+        let expected: Vec<_> = item_ids
+            .iter()
+            .map(|id| (Role::RadioButton, Some(label(id))))
+            .collect();
+        assert_eq!(names, expected, "{group_id}");
+    }
+    let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
+    let detail = label("settings-as-is-detail");
+    assert_eq!(as_is.description(), Some(detail.as_str()));
+    assert!(tree.texts().contains(&label("settings-face-lost-note")));
+    let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
+    assert!(bounds(link).top() >= above, "the link is not last");
+}
+
+#[test]
+fn no_warning_strip_on_settings_for_a_covered_state() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let texts = sub_tree(&strings, Screen::Settings, &covered_facts()).texts();
+    for (row, facts) in bare_facts() {
+        let view = window_view(&facts);
+        let warning = strings.text(view.bare_output_warning().expect("a warning"));
+        assert!(!texts.contains(&warning), "{row:?}");
+    }
+}
+
+// 영상에서 얼굴을 못 찾을 때 and its confirmation.
+
+#[test]
+fn the_face_lost_group_shows_the_stored_choice() {
+    let ids = [
+        (FaceLost::Blur, "settings-face-lost-blur"),
+        (FaceLost::Cover, "settings-face-lost-cover"),
+        (FaceLost::AsIs, AS_IS_ID),
+    ];
+    for (stored, chosen_id) in ids {
+        let (ctx, mut app, _) = on_settings(face_lost(stored));
+        let tree = pass_of(&ctx, &mut app);
+        for (_, id) in ids {
+            assert_eq!(is_on(&tree, &app, id), id == chosen_id, "{stored:?} {id}");
+        }
+        let detail = app.strings.label("settings-as-is-detail");
+        let name = app.strings.label(AS_IS_ID);
+        let (_, as_is) = node_of(&tree, Role::RadioButton, &name).expect("no item");
+        assert_eq!(as_is.description(), Some(detail.as_str()), "{stored:?}");
+        assert!(app.confirm.is_none(), "{stored:?}");
+    }
+}
+
+#[test]
+fn choosing_blur_or_cover_asks_nothing_and_reaches_the_keeper() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    choose_item(&ctx, &mut app, "settings-face-lost-cover");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert_eq!(
+        next_start(&app, &seen),
+        face_lost(FaceLost::Cover).pipeline()
+    );
+    choose_item(&ctx, &mut app, "settings-face-lost-blur");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Blur));
+    assert_eq!(
+        next_start(&app, &seen),
+        face_lost(FaceLost::Blur).pipeline()
+    );
+}
+
+/// One pass of `app` with `events`, which must not show 그대로 보여주기 as
+/// chosen.
+fn watched(ctx: &egui::Context, app: &mut App, events: Vec<Event>) {
+    let tree = frame(ctx, events, |ui| app.both(ui));
+    assert!(!is_on(&tree, app, AS_IS_ID), "a pass shows as-is chosen");
+}
+
+/// The stored value, the keeper's settings and the open confirmation after
+/// a case of `show_as_is_is_not_chosen_by_an_arrow_alone`; two more passes
+/// with the dialog shown, watched too.
+fn still_covered(ctx: &egui::Context, app: &mut App, seen: &Starts, stored: FaceLost) {
+    for _ in 0..2 {
+        watched(ctx, app, Vec::new());
+    }
+    assert!(app.confirm.is_some(), "no confirmation");
+    assert_eq!(app.saved.user, face_lost(stored));
+    assert_eq!(next_start(app, seen), face_lost(stored).pipeline());
+}
+
+#[test]
+fn show_as_is_is_not_chosen_by_an_arrow_alone() {
+    // One arrow from 가리기, down or right.
+    for arrow in [Key::ArrowDown, Key::ArrowRight] {
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+        watched(&ctx, &mut app, key(arrow));
+        still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    }
+    // ArrowDown held from 흐리기: the first repeat stores 가리기, the
+    // second asks, the third reaches the pass that first shows the dialog.
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
+    tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+    watched(&ctx, &mut app, pressed(Key::ArrowDown, false));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert!(app.confirm.is_none());
+    watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
+    assert!(app.confirm.is_some(), "the second did not ask");
+    watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
+    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    // Arrows after a click in the focused group.
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
+    tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+    choose_item(&ctx, &mut app, "settings-face-lost-cover");
+    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    watched(&ctx, &mut app, key(Key::ArrowDown));
+    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    // An accessibility client's click on the item.
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
+    let tree = pass_of(&ctx, &mut app);
+    let name = app.strings.label(AS_IS_ID);
+    let (target, _) = node_of(&tree, Role::RadioButton, &name).expect("no item");
+    let request = egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    };
+    watched(&ctx, &mut app, vec![Event::AccessKitActionRequest(request)]);
+    still_covered(&ctx, &mut app, &seen, FaceLost::Blur);
+}
+
+#[test]
+fn a_click_on_show_as_is_opens_the_confirmation_and_chooses_nothing() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    let tree = open_confirmation(&ctx, &mut app);
+    assert_eq!(app.saved.user, UserSettings::default());
+    assert!(!is_on(&tree, &app, AS_IS_ID));
+    let texts = tree.texts();
+    for id in ["confirm-as-is-title", "confirm-as-is-body"] {
+        assert!(texts.contains(&app.strings.label(id)), "no {id}");
+    }
+    for id in ["confirm-as-is-keep", "confirm-as-is-show"] {
+        let name = app.strings.label(id);
+        assert!(node_of(&tree, Role::Button, &name).is_some(), "no {id}");
+    }
+    assert_eq!(next_start(&app, &seen), settings());
+}
+
+#[test]
+fn escape_a_click_outside_and_the_default_button_keep_the_cover() {
+    for way in ["escape", "outside", "keep"] {
+        let (ctx, mut app, seen) = on_settings(UserSettings::default());
+        open_confirmation(&ctx, &mut app);
+        match way {
+            "escape" => escape(&ctx, &mut app),
+            "outside" => {
+                let beside = Pos2::new(8.0, tokens::WINDOW_HEIGHT - 8.0);
+                click(&ctx, beside, |ui| app.both(ui));
+            }
+            _ => press_button(&ctx, &mut app, "confirm-as-is-keep"),
+        }
+        assert!(app.confirm.is_none(), "{way}: still open");
+        assert_eq!(app.saved.user, UserSettings::default(), "{way}");
+        assert!(!app.saved.unsaved, "{way}");
+        assert_eq!(app.screen, Screen::Settings, "{way}");
+        assert_eq!(next_start(&app, &seen), settings(), "{way}");
+    }
+}
+
+#[test]
+fn only_the_confirm_button_stores_as_is_and_tells_the_keeper() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    press_button(&ctx, &mut app, "confirm-as-is-show");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::AsIs));
+    let start = next_start(&app, &seen);
+    assert_eq!(start.face_lost, FaceLostSetting::ShowAsIs);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(
+        is_on(&tree, &app, AS_IS_ID),
+        "the stored as-is is not shown"
+    );
+}
+
+#[test]
+fn leaving_as_is_asks_nothing() {
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::AsIs));
+    choose_item(&ctx, &mut app, "settings-face-lost-blur");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Blur));
+    assert_eq!(next_start(&app, &seen), settings());
+    let (ctx, mut app, _) = on_settings(face_lost(FaceLost::AsIs));
+    tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+    frame(&ctx, key(Key::ArrowUp), |ui| app.both(ui));
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+}
+
+#[test]
+fn the_confirmation_opens_with_keep_focused_and_enter_keeps_the_cover() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let tree = open_confirmation(&ctx, &mut app);
+    let focus = tree.focus.expect("nothing has focus");
+    let keep = app.strings.label("confirm-as-is-keep");
+    assert_eq!(focus.label(), Some(keep.as_str()));
+    assert_eq!(focus.role(), Role::Button);
+    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    assert!(app.confirm.is_none(), "Enter did not close it");
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn focus_returns_to_the_group_after_the_confirmation_closes() {
+    for show in [false, true] {
+        let (ctx, mut app, _) = on_settings(UserSettings::default());
+        open_confirmation(&ctx, &mut app);
+        if show {
+            press_button(&ctx, &mut app, "confirm-as-is-show");
+        } else {
+            frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        }
+        assert!(app.confirm.is_none(), "show: {show}");
+        // The first pass with no dialog gives the focus back, and it stays.
+        for _ in 0..2 {
+            let tree = pass_of(&ctx, &mut app);
+            let focused = tree.focus.as_ref().and_then(|node| node.label());
+            assert_eq!(focused, Some(FACE_LOST_GROUP), "show: {show}");
+        }
+        let tree = pass_of(&ctx, &mut app);
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_eq!(focused, Some(FACE_LOST_GROUP), "show: {show}");
+        let group = settings_view::face_lost_group();
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(group));
+    }
+}
+
+#[test]
+fn closing_to_the_tray_with_the_confirmation_open_keeps_the_cover() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, UserSettings::default());
+    // The tray's 가림 열기 leaves Settings, and the question with it.
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let record = tray_on(&mut app);
+    open_confirmation(&ctx, &mut app);
+    record.borrow_mut().queued.push(TrayEvent::Open);
+    pass_of(&ctx, &mut app);
+    assert_eq!(app.screen, Screen::Main);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn the_confirmation_and_the_refusal_dialog_never_show_together() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    open_confirmation(&run.ctx, &mut run.app);
+    run.quit(Some(true));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert!(run.app.confirm.is_none(), "both dialogs are open");
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let texts = tree.texts();
+    assert!(texts.contains(&run.app.strings.quit_refused(None)));
+    let title = run.app.strings.label("confirm-as-is-title");
+    assert!(!texts.contains(&title), "the confirmation is drawn");
+    assert_eq!(run.app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn nothing_navigates_or_is_chosen_under_the_confirmation() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    press(&ctx, &mut app, "window-back");
+    assert_eq!(app.screen, Screen::Settings, "back left under the dialog");
+    open_confirmation(&ctx, &mut app);
+    escape(&ctx, &mut app);
+    assert!(app.confirm.is_none(), "Escape did not close it");
+    assert_eq!(app.screen, Screen::Settings, "Escape went on to leave");
+    open_confirmation(&ctx, &mut app);
+    choose_item(&ctx, &mut app, "settings-margin-snug");
+    assert_eq!(app.saved.user, UserSettings::default());
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// The label of the node with the keyboard focus in `tree`.
+fn focused_name(tree: &Tree) -> Option<String> {
+    tree.focus
+        .as_ref()
+        .and_then(|node| node.label())
+        .map(str::to_owned)
+}
+
+#[test]
+fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
+    for arrow in [Key::ArrowRight, Key::ArrowDown] {
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+        frame(&ctx, pressed(arrow, false), |ui| app.both(ui));
+        assert!(app.confirm.is_some(), "{arrow:?} did not ask");
+        let mut tree = None;
+        for _ in 0..4 {
+            tree = Some(frame(&ctx, pressed(arrow, true), |ui| app.both(ui)));
+        }
+        let keep = app.strings.label("confirm-as-is-keep");
+        let tree = tree.expect("four passes ran");
+        assert_eq!(focused_name(&tree), Some(keep), "{arrow:?}");
+        frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+        assert!(app.confirm.is_none(), "{arrow:?}: Enter did not close it");
+        assert_eq!(app.saved.user, face_lost(FaceLost::Cover), "{arrow:?}");
+        let cover = face_lost(FaceLost::Cover).pipeline();
+        assert_eq!(next_start(&app, &seen), cover, "{arrow:?}");
+    }
+}
+
+/// Shift and Tab pressed together, then released.
+fn shift_tab() -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        })
+        .collect()
+}
+
+#[test]
+fn tab_moves_between_the_confirmations_buttons() {
+    let height = tokens::WINDOW_HEIGHT;
+    let start = Instant::now();
+    let (ctx, mut app, _, _) = confirmation_at(height, start, as_is_row());
+    let keep = app.strings.label("confirm-as-is-keep");
+    let show = app.strings.label("confirm-as-is-show");
+    // While 그대로 보여주기 is disabled, Tab skips it: egui offers no focus
+    // to a disabled widget, so the focus stays on the only one left.
+    let pass = |app: &mut App, events| pass_high(&ctx, app, height, start, events);
+    assert_eq!(
+        focused_name(&pass(&mut app, Vec::new())),
+        Some(keep.clone())
+    );
+    pass(&mut app, key(Key::Tab));
+    assert_eq!(
+        focused_name(&pass(&mut app, Vec::new())),
+        Some(keep.clone())
+    );
+    // Once it is enabled, Tab and Shift+Tab move between the two.
+    let armed = start + CONFIRM_ARMS_AFTER;
+    let pass = |app: &mut App, events| pass_high(&ctx, app, height, armed, events);
+    pass(&mut app, Vec::new());
+    pass(&mut app, key(Key::Tab));
+    assert_eq!(focused_name(&pass(&mut app, Vec::new())), Some(show));
+    pass(&mut app, shift_tab());
+    assert_eq!(focused_name(&pass(&mut app, Vec::new())), Some(keep));
+    assert!(app.confirm.is_some());
+    assert_eq!(app.saved.user, UserSettings::default());
+}
+
+/// One pass of `app` at window `height` and app time `time`, with
+/// `events`; its tree. egui's own time still moves 1/60 s a pass, as no
+/// input time is given: that is the clock of its double click.
+fn pass_high(
+    ctx: &egui::Context,
+    app: &mut App,
+    height: f32,
+    time: Instant,
+    events: Vec<Event>,
+) -> Tree {
+    frame_high(ctx, (height, true), events, |ui| app.both_at(ui, time))
+}
+
+/// [`pass_high`] with the window not focused: another application is in
+/// front.
+fn pass_unfocused(
+    ctx: &egui::Context,
+    app: &mut App,
+    height: f32,
+    time: Instant,
+    events: Vec<Event>,
+) -> Tree {
+    frame_high(ctx, (height, false), events, |ui| app.both_at(ui, time))
+}
+
+/// A click at `at` over three passes, as [`click`] does, at window
+/// `height` and app time `time`.
+fn click_high(ctx: &egui::Context, app: &mut App, height: f32, time: Instant, at: Pos2) {
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    pass_high(ctx, app, height, time, vec![Event::PointerMoved(at)]);
+    pass_high(ctx, app, height, time, vec![button(true)]);
+    pass_high(ctx, app, height, time, vec![button(false)]);
+}
+
+/// An app on Settings at window `height` whose confirmation was opened by
+/// a click on the 그대로 보여주기 row at `at`, all at app time `start`,
+/// and shown once after its measuring pass; the button's centre, and what
+/// the source remembers.
+fn confirmation_at(height: f32, start: Instant, at: Pos2) -> (egui::Context, App, Starts, Pos2) {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    pass_high(&ctx, &mut app, height, start, Vec::new());
+    click_high(&ctx, &mut app, height, start, at);
+    assert!(app.confirm.is_some(), "the row did not ask");
+    pass_high(&ctx, &mut app, height, start, Vec::new());
+    let tree = pass_high(&ctx, &mut app, height, start, Vec::new());
+    let show = app.strings.label("confirm-as-is-show");
+    let (_, button) = node_of(&tree, Role::Button, &show).expect("no button");
+    (ctx, app, seen, bounds(button).center())
+}
+
+/// The centre of the 그대로 보여주기 row at the window's first height.
+fn as_is_row() -> Pos2 {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let name = app.strings.label(AS_IS_ID);
+    item_at(&ctx, &mut app, &name)
+}
+
+/// The window height at which the confirmation's 그대로 보여주기 button
+/// appears over the 그대로 보여주기 row, and that point. The list is laid
+/// out from the top and the dialog is centred, so the button moves by half
+/// of a change of height: measured at the first height, then solved.
+fn height_with_the_button_on_the_row() -> (f32, Pos2) {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let name = app.strings.label(AS_IS_ID);
+    let tree = pass_of(&ctx, &mut app);
+    let (_, row) = node_of(&tree, Role::RadioButton, &name).expect("no row");
+    let row = bounds(row);
+    let tree = open_confirmation(&ctx, &mut app);
+    let show = app.strings.label("confirm-as-is-show");
+    let (_, button) = node_of(&tree, Role::Button, &show).expect("no button");
+    let button = bounds(button);
+    let height = tokens::WINDOW_HEIGHT + 2.0 * (row.center().y - button.center().y);
+    (height, pos2(button.center().x, row.center().y))
+}
+
+#[test]
+fn the_second_click_of_a_double_click_does_not_confirm() {
+    let (height, at) = height_with_the_button_on_the_row();
+    let start = Instant::now();
+    // The first click asks; the second, released 5 passes (83 ms of egui's
+    // 1/60 s a pass) later at the same point, is the second click of a
+    // double click to egui (300 ms, 6 points). The app's own clock is put
+    // past the button's pointer delay, so only the double-click rule can
+    // refuse it.
+    let (ctx, mut app, seen, button) = confirmation_at(height, start, at);
+    assert!((button - at).length() < 1.0, "{button:?} {at:?}");
+    let armed = start + CONFIRM_ARMS_AFTER;
+    click_high(&ctx, &mut app, height, armed, at);
+    assert_eq!(
+        app.saved.user,
+        UserSettings::default(),
+        "the double click stored"
+    );
+    assert!(app.confirm.is_some(), "the dialog closed");
+    assert_eq!(next_start(&app, &seen), settings());
+    // Long after, a single click on the button stores.
+    for _ in 0..30 {
+        pass_high(&ctx, &mut app, height, armed, Vec::new());
+    }
+    click_high(&ctx, &mut app, height, armed, at);
+    assert_eq!(app.saved.user, face_lost(FaceLost::AsIs));
+}
+
+/// egui counts a second click as a double click only within 300 ms
+/// (`InputState::click_count`); a system's double-click time is often
+/// longer, so a second click 400 ms after the dialog appeared on the
+/// button under the pointer is, to egui, a single click.
+#[test]
+fn a_slow_double_click_on_the_row_does_not_confirm() {
+    let (height, at) = height_with_the_button_on_the_row();
+    let start = Instant::now();
+    let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
+    // 24 passes: 400 ms of egui's time, past its double-click window.
+    let slow = start + Duration::from_millis(400);
+    for _ in 0..24 {
+        pass_high(&ctx, &mut app, height, slow, Vec::new());
+    }
+    click_high(&ctx, &mut app, height, slow, at);
+    assert_eq!(
+        app.saved.user,
+        UserSettings::default(),
+        "the slow click stored"
+    );
+    assert!(app.confirm.is_some(), "the dialog closed");
+    assert_eq!(next_start(&app, &seen), settings());
+}
+
+/// A primary press (`down`) or release at `at`.
+fn primary(at: Pos2, down: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: down,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// On the dialog shown at app time `start` with the button over the row:
+/// a move and a press on the button at `start + press`, the release at
+/// `start + release`, after enough passes that egui counts no double
+/// click; the app and what the source remembers.
+fn press_then_release(press: u64, release: u64) -> (App, Starts) {
+    let (height, at) = height_with_the_button_on_the_row();
+    let start = Instant::now();
+    let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
+    let press_at = start + Duration::from_millis(press);
+    for _ in 0..24 {
+        pass_high(&ctx, &mut app, height, press_at, Vec::new());
+    }
+    let moved = vec![Event::PointerMoved(at)];
+    pass_high(&ctx, &mut app, height, press_at, moved);
+    pass_high(&ctx, &mut app, height, press_at, vec![primary(at, true)]);
+    let release_at = start + Duration::from_millis(release);
+    pass_high(&ctx, &mut app, height, release_at, vec![primary(at, false)]);
+    (app, seen)
+}
+
+#[test]
+fn a_press_inside_the_delay_released_after_it_does_not_confirm() {
+    let (app, seen) = press_then_release(450, 560);
+    assert_eq!(
+        app.saved.user,
+        UserSettings::default(),
+        "the late release stored"
+    );
+    assert!(app.confirm.is_some(), "the dialog closed");
+    assert_eq!(next_start(&app, &seen), settings());
+}
+
+/// The dialog shown at S with the button over the row, empty passes up to
+/// one at S + `before` ms (enough of them that egui counts no double
+/// click), then one pass at S + `pass` ms that delivers `events` built
+/// with the button's point; the test window.
+struct Late {
+    ctx: egui::Context,
+    app: App,
+    seen: Starts,
+    height: f32,
+    at: Pos2,
+    start: Instant,
+}
+
+impl Late {
+    fn new(before: u64) -> Late {
+        let (height, at) = height_with_the_button_on_the_row();
+        let start = Instant::now();
+        let (ctx, mut app, seen, _) = confirmation_at(height, start, at);
+        let then = start + Duration::from_millis(before);
+        for _ in 0..24 {
+            pass_high(&ctx, &mut app, height, then, Vec::new());
+        }
+        Late {
+            ctx,
+            app,
+            seen,
+            height,
+            at,
+            start,
+        }
+    }
+
+    /// One pass at S + `millis` with `events`; its tree.
+    fn pass(&mut self, millis: u64, events: Vec<Event>) -> Tree {
+        let then = self.start + Duration::from_millis(millis);
+        pass_high(&self.ctx, &mut self.app, self.height, then, events)
+    }
+
+    /// One pass at S + `millis` with the window not focused; its tree.
+    fn pass_unfocused(&mut self, millis: u64) -> Tree {
+        let then = self.start + Duration::from_millis(millis);
+        pass_unfocused(&self.ctx, &mut self.app, self.height, then, Vec::new())
+    }
+
+    /// Empty passes from S + `from` to S + `to` ms, 20 ms apart: as many
+    /// as egui needs to count no double click with a click before them.
+    fn wait(&mut self, from: u64, to: u64) {
+        for millis in (from..=to).step_by(20) {
+            self.pass(millis, Vec::new());
+        }
+    }
+
+    /// A move, a press and a release on the button, in one pass at S +
+    /// `millis`.
+    fn click_in_one_pass(&mut self, millis: u64) {
+        let at = self.at;
+        let click = vec![
+            Event::PointerMoved(at),
+            primary(at, true),
+            primary(at, false),
+        ];
+        self.pass(millis, click);
+    }
+
+    /// Whether the button is disabled in `tree`.
+    fn disabled(&self, tree: &Tree) -> bool {
+        let show = self.app.strings.label("confirm-as-is-show");
+        let (_, button) = node_of(tree, Role::Button, &show).expect("no button");
+        button.is_disabled()
+    }
+
+    fn stored(&self) -> bool {
+        self.app.saved.user == face_lost(FaceLost::AsIs)
+    }
+}
+
+/// The second line, for a system that does not report the window's focus
+/// in its viewport information (here `None`, as in every pass of
+/// [`pass_high`]): only egui's own input says the window is unfocused,
+/// the confirmation stays open, and its button is disabled meanwhile.
+#[test]
+fn a_click_that_refocuses_the_window_does_not_confirm() {
+    let mut late = Late::new(2000);
+    late.pass_unfocused(2100);
+    // The pass that brings the window back delivers the click that did it.
+    let at = late.at;
+    let click = vec![
+        Event::WindowFocused(true),
+        Event::PointerMoved(at),
+        primary(at, true),
+        primary(at, false),
+    ];
+    late.pass(2200, click);
+    assert!(!late.stored(), "the activating click stored");
+    assert!(late.app.confirm.is_some(), "the dialog closed");
+    assert_eq!(next_start(&late.app, &late.seen), settings());
+    // 500 ms after the window came back, a click stores.
+    late.wait(2220, 2700);
+    late.pass(2700, vec![Event::PointerMoved(at)]);
+    late.pass(2700, vec![primary(at, true)]);
+    late.pass(2700, vec![primary(at, false)]);
+    assert!(late.stored(), "no click stored after the delay");
+}
+
+/// The second line, as [`a_click_that_refocuses_the_window_does_not_confirm`]:
+/// the viewport's focus is unknown, egui's input says unfocused.
+#[test]
+fn losing_focus_disables_the_button_and_it_arms_again_after_the_delay() {
+    let mut late = Late::new(1000);
+    let tree = late.pass(1000, Vec::new());
+    assert!(
+        !late.disabled(&tree),
+        "not enabled before the window lost focus"
+    );
+    let tree = late.pass_unfocused(1100);
+    assert!(late.disabled(&tree), "enabled in a window without focus");
+    let tree = late.pass(1200, Vec::new());
+    assert!(late.disabled(&tree), "enabled at once on refocus");
+    let seen = repaints(&late.ctx);
+    let tree = late.pass(1500, Vec::new());
+    assert!(late.disabled(&tree));
+    let remaining = Duration::from_millis(200);
+    assert!(
+        asked(&seen, remaining),
+        "{:?}",
+        seen.lock().expect("the list")
+    );
+    let tree = late.pass(1700, Vec::new());
+    assert!(!late.disabled(&tree), "not enabled 500 ms after refocus");
+}
+
+#[test]
+fn losing_focus_closes_the_confirmation_as_keep() {
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let _ = ctx.run_logic(&unfocused, |ctx| app.on_logic(ctx, Instant::now()));
+    assert!(app.confirm.is_none(), "the dialog stayed open");
+    assert!(!app.refocus_face_lost, "the group is refocused later");
+    assert_eq!(app.saved.user, UserSettings::default());
+    assert_eq!(next_start(&app, &seen), settings());
+}
+
+/// The window loses focus while it is not drawn: only a logic pass runs.
+/// The click that brings it back is matched against the last drawn pass,
+/// in which the button was enabled; the button is no longer drawn.
+#[test]
+fn a_click_with_focus_regained_and_no_unfocused_pass_drawn_does_not_confirm() {
+    let mut late = Late::new(2000);
+    let tree = late.pass(2000, Vec::new());
+    assert!(!late.disabled(&tree), "not armed");
+    let unfocused = input_focused(Some(true), false, Some(false), Vec::new());
+    let then = late.start + Duration::from_millis(2100);
+    let app = &mut late.app;
+    let _ = late
+        .ctx
+        .run_logic(&unfocused, |ctx| app.on_logic(ctx, then));
+    let at = late.at;
+    let mut back = input_focused(
+        Some(true),
+        false,
+        Some(true),
+        vec![
+            Event::WindowFocused(true),
+            Event::PointerMoved(at),
+            primary(at, true),
+            primary(at, false),
+        ],
+    );
+    back.screen_rect = Some(Rect::from_min_size(
+        Pos2::ZERO,
+        vec2(tokens::size::WINDOW_WIDTH, late.height),
+    ));
+    let then = late.start + Duration::from_millis(2200);
+    let mut output = late.ctx.run_ui(back, |ui| late.app.both_at(ui, then));
+    output.textures_delta.clear();
+    assert!(!late.stored(), "the activating click stored");
+    assert!(late.app.confirm.is_none(), "the dialog is still open");
+    assert_eq!(next_start(&late.app, &late.seen), settings());
+}
+
+#[test]
+fn focus_unknown_keeps_the_confirmation_open() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    open_confirmation(&ctx, &mut app);
+    for focused in [None, Some(true)] {
+        let given = input_focused(Some(true), false, focused, Vec::new());
+        let _ = ctx.run_logic(&given, |ctx| app.on_logic(ctx, Instant::now()));
+        assert!(app.confirm.is_some(), "{focused:?} closed it");
+    }
+}
+
+#[test]
+fn a_click_in_a_pass_long_after_a_disabled_one_does_not_confirm() {
+    let mut late = Late::new(100);
+    let tree = late.pass(100, Vec::new());
+    assert!(late.disabled(&tree));
+    late.click_in_one_pass(2000);
+    assert!(
+        !late.stored(),
+        "a click judged against a disabled pass stored"
+    );
+    assert!(late.app.confirm.is_some(), "the dialog closed");
+}
+
+/// A fast click whose press and release reach the app in one pass is
+/// judged by the time of the pass before it, the latest time its press
+/// can be known not to have come before.
+#[test]
+fn a_press_and_release_in_one_pass_is_judged_as_a_press() {
+    for (before, stores) in [(450, false), (500, true), (700, true)] {
+        let mut late = Late::new(before);
+        let at = late.at;
+        let click = vec![
+            Event::PointerMoved(at),
+            primary(at, true),
+            primary(at, false),
+        ];
+        late.pass(before + 10, click);
+        assert_eq!(late.stored(), stores, "the pass before at {before} ms");
+    }
+}
+
+#[test]
+fn a_press_and_release_in_one_late_pass_do_not_confirm() {
+    let mut late = Late::new(450);
+    let at = late.at;
+    let click = vec![
+        Event::PointerMoved(at),
+        primary(at, true),
+        primary(at, false),
+    ];
+    late.pass(560, click);
+    assert!(!late.stored(), "a press from inside the delay stored");
+    assert!(late.app.confirm.is_some(), "the dialog closed");
+    assert_eq!(next_start(&late.app, &late.seen), settings());
+}
+
+#[test]
+fn a_release_and_a_new_press_in_one_pass_are_judged_by_the_first_press() {
+    let mut late = Late::new(440);
+    let at = late.at;
+    late.pass(445, vec![Event::PointerMoved(at)]);
+    late.pass(450, vec![primary(at, true)]);
+    // A pass while the button is held, past the delay: a press in the next
+    // pass is armed, so only the order of that pass's events keeps the
+    // unarmed press's release from being judged as the new press.
+    late.pass(560, Vec::new());
+    late.pass(600, vec![primary(at, false), primary(at, true)]);
+    assert!(!late.stored(), "the release of an unarmed press stored");
+    assert!(late.app.confirm.is_some(), "the dialog closed");
+    // The new press came armed: its own release confirms, once it is held
+    // past egui's double-click time (a release 33 ms after the first click
+    // at the same point would be the second click of a double).
+    for millis in (610..=1000).step_by(20) {
+        late.pass(millis, Vec::new());
+    }
+    late.pass(1000, vec![primary(at, false)]);
+    assert!(late.stored(), "the armed press's release did not store");
+}
+
+#[test]
+fn an_unarmed_press_released_then_a_later_press_confirms() {
+    let mut late = Late::new(440);
+    let at = late.at;
+    late.pass(445, vec![Event::PointerMoved(at)]);
+    late.pass(450, vec![primary(at, true)]);
+    late.pass(560, vec![primary(at, false)]);
+    assert!(!late.stored());
+    for millis in (600..=900).step_by(20) {
+        late.pass(millis, Vec::new());
+    }
+    late.pass(900, vec![primary(at, true)]);
+    late.pass(950, vec![primary(at, false)]);
+    assert!(late.stored(), "a dead end: no later click confirms");
+}
+
+#[test]
+fn an_armed_press_dragged_off_does_not_confirm_and_a_later_click_does() {
+    let mut late = Late::new(590);
+    let at = late.at;
+    let away = pos2(at.x, at.y + 150.0);
+    late.pass(595, vec![Event::PointerMoved(at)]);
+    late.pass(600, vec![primary(at, true)]);
+    late.pass(620, vec![Event::PointerMoved(away)]);
+    late.pass(640, vec![primary(away, false)]);
+    assert!(!late.stored(), "a press dragged off stored");
+    assert!(late.app.confirm.is_some(), "the dialog closed");
+    for millis in (660..=1000).step_by(20) {
+        late.pass(millis, Vec::new());
+    }
+    late.pass(1000, vec![Event::PointerMoved(at)]);
+    late.pass(1010, vec![primary(at, true)]);
+    late.pass(1020, vec![primary(at, false)]);
+    assert!(late.stored(), "a later click did not store");
+}
+
+#[test]
+fn a_press_after_the_delay_confirms_on_release() {
+    let (app, seen) = press_then_release(500, 600);
+    assert_eq!(app.saved.user, face_lost(FaceLost::AsIs));
+    assert!(app.confirm.is_none());
+    assert_eq!(next_start(&app, &seen).face_lost, FaceLostSetting::ShowAsIs);
+}
+
+#[test]
+fn a_pointer_click_after_the_delay_confirms() {
+    let (height, row) = (tokens::WINDOW_HEIGHT, as_is_row());
+    for after in [CONFIRM_ARMS_AFTER, Duration::from_millis(1500)] {
+        let start = Instant::now();
+        let (ctx, mut app, _, button) = confirmation_at(height, start, row);
+        click_high(&ctx, &mut app, height, start + after, button);
+        assert_eq!(app.saved.user, face_lost(FaceLost::AsIs), "{after:?}");
+        assert!(app.confirm.is_none(), "{after:?}");
+    }
+}
+
+#[test]
+fn the_keyboard_confirms_once_the_button_is_armed() {
+    let height = tokens::WINDOW_HEIGHT;
+    let row = as_is_row();
+    let start = Instant::now();
+    for (after, stores) in [(100, false), (500, true)] {
+        let then = start + Duration::from_millis(after);
+        // Tab towards 그대로 보여주기, then Enter: inside the delay Tab skips
+        // the disabled button and Enter presses 가린 채로 두기.
+        let (ctx, mut app, _, _) = confirmation_at(height, start, row);
+        pass_high(&ctx, &mut app, height, then, Vec::new());
+        pass_high(&ctx, &mut app, height, then, key(Key::Tab));
+        pass_high(&ctx, &mut app, height, then, key(Key::Enter));
+        let stored = app.saved.user == face_lost(FaceLost::AsIs);
+        assert_eq!(stored, stores, "Enter at {after} ms");
+        // An accessibility client's click on it.
+        let (ctx, mut app, _, _) = confirmation_at(height, start, row);
+        let tree = pass_high(&ctx, &mut app, height, then, Vec::new());
+        let show = app.strings.label("confirm-as-is-show");
+        let (target, _) = node_of(&tree, Role::Button, &show).expect("no button");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        let events = vec![Event::AccessKitActionRequest(request)];
+        pass_high(&ctx, &mut app, height, then, events);
+        let stored = app.saved.user == face_lost(FaceLost::AsIs);
+        assert_eq!(stored, stores, "AccessKit at {after} ms");
+        assert_eq!(app.confirm.is_some(), !stores, "AccessKit at {after} ms");
+    }
+}
+
+/// The button arms with no input: the pass that draws it disabled asks
+/// for the next pass no later than the moment it arms.
+#[test]
+fn the_dialog_asks_for_a_pass_by_the_time_the_button_arms() {
+    let height = tokens::WINDOW_HEIGHT;
+    let start = Instant::now();
+    let (ctx, mut app, _, _) = confirmation_at(height, start, as_is_row());
+    let seen = repaints(&ctx);
+    pass_high(
+        &ctx,
+        &mut app,
+        height,
+        start + Duration::from_millis(100),
+        Vec::new(),
+    );
+    let remaining = Duration::from_millis(400);
+    assert!(
+        asked(&seen, remaining),
+        "{:?}",
+        seen.lock().expect("the list")
+    );
+    let tree = pass_high(
+        &ctx,
+        &mut app,
+        height,
+        start + CONFIRM_ARMS_AFTER,
+        Vec::new(),
+    );
+    let show = app.strings.label("confirm-as-is-show");
+    let (_, button) = node_of(&tree, Role::Button, &show).expect("no button");
+    assert!(!button.is_disabled(), "not enabled when armed");
+}
+
+#[test]
+fn keep_is_never_delayed() {
+    let height = tokens::WINDOW_HEIGHT;
+    let row = as_is_row();
+    let start = Instant::now();
+    let (ctx, mut app, _, _) = confirmation_at(height, start, row);
+    let tree = pass_high(&ctx, &mut app, height, start, Vec::new());
+    let keep = app.strings.label("confirm-as-is-keep");
+    let (_, node) = node_of(&tree, Role::Button, &keep).expect("no button");
+    click_high(&ctx, &mut app, height, start, bounds(node).center());
+    assert!(app.confirm.is_none(), "the keep click waited");
+    let beside = pos2(8.0, height - 8.0);
+    for close in [key(Key::Escape), Vec::new()] {
+        let (ctx, mut app, _, _) = confirmation_at(height, start, row);
+        if close.is_empty() {
+            click_high(&ctx, &mut app, height, start, beside);
+        } else {
+            pass_high(&ctx, &mut app, height, start, close);
+        }
+        assert!(app.confirm.is_none(), "Escape or the backdrop waited");
+        assert_eq!(app.saved.user, UserSettings::default());
+    }
+}
+
+#[test]
+fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
+    // An arrow to the focused group in that pass.
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+    tab_to(&ctx, &mut app, FACE_LOST_GROUP);
+    choose_item(&ctx, &mut app, AS_IS_ID);
+    assert!(app.confirm.is_some(), "no confirmation");
+    frame(&ctx, key(Key::ArrowUp), |ui| app.both(ui));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert!(!app.saved.unsaved);
+    let cover = face_lost(FaceLost::Cover).pipeline();
+    assert_eq!(next_start(&app, &seen), cover);
+    // A click on a margin row released in that pass, the ask made by an
+    // accessibility client in the pass of the press.
+    let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    let snug = app.strings.label("settings-margin-snug");
+    let at = item_at(&ctx, &mut app, &snug);
+    let tree = frame(&ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+    let (target, _) =
+        node_of(&tree, Role::RadioButton, &app.strings.label(AS_IS_ID)).expect("no item");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let ask = Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    });
+    frame(&ctx, vec![ask, button(true)], |ui| app.both(ui));
+    assert!(app.confirm.is_some(), "no confirmation");
+    frame(&ctx, vec![button(false)], |ui| app.both(ui));
+    assert_eq!(app.saved.user, UserSettings::default());
+    assert!(!app.saved.unsaved);
+    assert_eq!(next_start(&app, &seen), settings());
+}
+
+#[test]
+fn asking_while_the_refusal_dialog_is_open_opens_no_confirmation() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_of(&run.ctx, &mut run.app);
+    // The refusal opens in the pass of the click's release.
+    click_as_quit_is_refused(&mut run, AS_IS_ID);
+    assert!(run.app.confirm.is_none(), "asked under the refusal");
+    // And with the refusal already shown, an accessibility click.
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    let name = run.app.strings.label(AS_IS_ID);
+    let (target, _) = node_of(&tree, Role::RadioButton, &name).expect("no item");
+    let ask = Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::Click,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: target,
+        data: None,
+    });
+    frame(&run.ctx, vec![ask], |ui| run.app.both(ui));
+    let tree = shown_twice(&run.ctx, |ui| run.app.both(ui));
+    assert!(run.app.confirm.is_none(), "asked under the refusal");
+    let title = run.app.strings.label("confirm-as-is-title");
+    assert!(!tree.texts().contains(&title));
+    assert!(run.app.refusal.is_some());
+    assert_eq!(run.app.saved.user, UserSettings::default());
+}
+
+#[test]
+fn hiding_right_after_the_confirmation_closed_does_not_refocus_on_a_later_visit() {
+    let (ctx, mut app, _) = on_settings(UserSettings::default());
+    let record = tray_on(&mut app);
+    open_confirmation(&ctx, &mut app);
+    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    assert!(app.confirm.is_none());
+    // Closed to the tray before any drawn pass, then shown on Settings.
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Settings);
+    for _ in 0..2 {
+        let tree = pass_of(&ctx, &mut app);
+        assert_eq!(focused_name(&tree), None);
+    }
+    assert_eq!(ctx.memory(|memory| memory.focused()), None);
 }
