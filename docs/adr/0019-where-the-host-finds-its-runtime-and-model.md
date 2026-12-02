@@ -135,9 +135,15 @@ directory that carries no low integrity label (a program whose file is
 labelled low starts at low integrity whoever starts it). Garim Camera's
 filter starts the host from that value and from nowhere else (ADR-0021,
 amendment "the filter starts the host"). Order of work: the installer
-writes the value only once the app accepts the argument the filter passes
-(`--started-by-camera`) and ends silently when another instance runs;
-until then a host started by the filter exits at once with a usage error.
+writes the value only once ALL of these hold (amended on 2026-12-02: the
+first alone would let an installer start a host that never quits and that
+nothing on screen accounts for): the app accepts the argument the filter
+passes (`--started-by-camera`) and ends silently when another instance
+runs; a host started that way quits by itself when no reader is known
+(ADR-0012 rule 2: 30 s); something on screen accounts for a running host
+(a tray); a start by hand while such a host runs is answered; and on
+Windows a reader's count may start the loop. Until the app accepts the
+argument a host started by the filter exits at once with a usage error.
 The value names a file on a fixed local disk by drive letter; the filter
 refuses anything else. The names are provisional until
 the installer's design, which may instead have the filter find the host
