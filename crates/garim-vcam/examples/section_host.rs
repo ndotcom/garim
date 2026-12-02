@@ -25,11 +25,14 @@
 //! looks every frame, so `max` and `last` cannot show a record that was
 //! freed and claimed again between two scans.
 //!
-//! At exit it prints `readers max=<n> last=<n|unknown> held=<bool>`: the
-//! largest count the watch reported, the last one, and whether another
-//! program held the table's names. Gives up with exit status 1 after ten
-//! seconds of `WaitForDevice` (the names held by another program) or on
-//! any other failure, with one line saying which; prints counts only.
+//! At exit it prints `readers max=<n> last=<n|unknown> held=<bool>
+//! frees=<n|unknown>`: the largest count the watch reported, the last one,
+//! whether another program held the table's names, and how many records
+//! the watch's scans freed (a reader whose heartbeat stood still; a reader
+//! that pauses or stops clears its own record and is not counted here).
+//! Gives up with exit status 1 after ten seconds of `WaitForDevice` (the
+//! names held by another program) or on any other failure, with one line
+//! saying which; prints counts only.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -60,6 +63,7 @@ mod host {
         CaptureGeneration, CaptureTime, Cover, CoverInput, FrameBuffer, FrameMut, FrameSize,
         OutputFrame, PixelFormat, PolicyConfig, PolicyOutput, Recovery, StageError, compose,
     };
+    use garim_vcam::fake::reader_watch_frees;
     use garim_vcam::{ReaderCount, ReaderWatch, SectionCamera, SendOutcome, VirtualCamera};
 
     const FRAME_INTERVAL: Duration = Duration::from_micros(33_333);
@@ -209,7 +213,15 @@ mod host {
                 ReaderCount::Unknown => String::from("unknown"),
             };
             let held = self.watch.as_ref().is_some_and(ReaderWatch::held);
-            format!("readers max={} last={last} held={held}", self.max)
+            let frees = self
+                .watch
+                .as_ref()
+                .and_then(reader_watch_frees)
+                .map_or_else(|| String::from("unknown"), |n| n.to_string());
+            format!(
+                "readers max={} last={last} held={held} frees={frees}",
+                self.max
+            )
         }
     }
 

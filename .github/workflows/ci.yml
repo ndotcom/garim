@@ -501,7 +501,7 @@ jobs:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     # The sum of the step limits below, with room for the C++ build.
-    timeout-minutes: 90
+    timeout-minutes: 110
     defaults:
       run:
         shell: pwsh
@@ -577,14 +577,28 @@ jobs:
       # Per reader the probe starts the test host itself, one short-lived
       # host per pass, in a job object that kills them when it exits. Under
       # --report-timing only content and state fail a pass; cadence and
-      # skipped ticks are printed. Worst case about 6 min per reader.
+      # skipped ticks are printed. The readers-table passes read the count
+      # the host prints at its exit (content only). Each reader's probe gets
+      # 12 min, then is killed (its job kills its hosts) and the step fails
+      # naming it: the passes' fixed waits add up to about 1.5 min (the
+      # 1 fps graph's 20 s and its 3 s heartbeat look, 2.5 s per count to
+      # be scanned, 4 s per short-lived host's life), and each reader took
+      # 1.4 to 1.5 min on the Windows guest; 12 leaves room for the waits
+      # that end early when things go well and run to their limits (20 s
+      # and 30 s each) on a slow runner.
       - name: graph with the test host
-        timeout-minutes: 20
+        timeout-minutes: 40
         run: |
           $hostExe = Join-Path '${{ github.workspace }}' 'target/debug/examples/section_host.exe'
           foreach ($reader in '${{ steps.register.outputs.readers }}' -split ',') {
-            & "build/$reader/Release/garim-camera-probe.exe" --host-frames 60 --host-exe $hostExe --report-timing
-            if ($LASTEXITCODE -ne 0) { Write-Output "::error::probe ($reader) with the host: exit $LASTEXITCODE"; exit $LASTEXITCODE }
+            $probe = Start-Process -FilePath "build/$reader/Release/garim-camera-probe.exe" -ArgumentList '--host-frames', '60', '--host-exe', "`"$hostExe`"", '--report-timing' -NoNewWindow -PassThru
+            $null = $probe.Handle # keeps the exit code readable after the exit
+            if (-not $probe.WaitForExit(12 * 60 * 1000)) {
+              $probe | Stop-Process -Force
+              Write-Output "::error::probe ($reader) with the host: still running after 12 min, killed"
+              exit 1
+            }
+            if ($probe.ExitCode -ne 0) { Write-Output "::error::probe ($reader) with the host: exit $($probe.ExitCode)"; exit $probe.ExitCode }
           }
       - name: stop any test host
         if: always()

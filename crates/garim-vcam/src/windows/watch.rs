@@ -138,8 +138,9 @@ struct WatchShared {
     /// `Seams::quick_waits`.
     #[cfg(test)]
     quick_waits: bool,
-    /// Records the scans freed.
-    #[cfg(test)]
+    /// Records the scans freed, for the tests and the test host's printout
+    /// (`fake::reader_watch_frees`): one relaxed add per scan that freed
+    /// one, read by nothing in the product.
     frees: AtomicU64,
     /// Real tries at creating the objects made.
     #[cfg(test)]
@@ -247,7 +248,6 @@ impl Watch {
             fail_waits: AtomicBool::new(false),
             #[cfg(test)]
             quick_waits: seams.quick_waits,
-            #[cfg(test)]
             frees: AtomicU64::new(0),
             #[cfg(test)]
             creates: AtomicU64::new(0),
@@ -483,10 +483,11 @@ fn scan(
 ) {
     match readers::scan(table, memory, now) {
         Ok(found) => {
-            #[cfg(test)]
-            shared
-                .frees
-                .fetch_add(u64::from(found.freed), Ordering::AcqRel);
+            if found.freed != 0 {
+                shared
+                    .frees
+                    .fetch_add(u64::from(found.freed), Ordering::Relaxed);
+            }
             // The count is published before the scan time, so a fresh time
             // never comes with an older count (`readers` loads the time
             // with `Acquire`, then the count).
@@ -506,6 +507,14 @@ fn scan(
     }
 }
 
+#[cfg(any(test, feature = "fake"))]
+impl Watch {
+    /// The records this watch's scans have freed.
+    pub(crate) fn frees(&self) -> u64 {
+        self.shared.frees.load(Ordering::Relaxed)
+    }
+}
+
 #[cfg(test)]
 impl Watch {
     pub(super) fn set_now(&self, now: Duration) {
@@ -514,10 +523,6 @@ impl Watch {
 
     pub(super) fn fail_waits(&self, fail: bool) {
         self.shared.fail_waits.store(fail, Ordering::Release);
-    }
-
-    pub(super) fn frees(&self) -> u64 {
-        self.shared.frees.load(Ordering::Acquire)
     }
 
     pub(super) fn creates(&self) -> u64 {

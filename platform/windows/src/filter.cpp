@@ -119,7 +119,7 @@ Filter *Filter::create(const wchar_t *frames_name) noexcept {
 Filter::Filter(const wchar_t *frames_name) noexcept
     : stop_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
       run_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      source_(frames_name) {}
+      source_(frames_name, GARIM_READERS_NAME, GARIM_WAKE_NAME) {}
 
 Filter::~Filter() { stop_streaming(); }
 
@@ -209,7 +209,9 @@ STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
     }
   }
   // After pause_locked, which suspends the source on the way from Stopped.
-  source_.resume();
+  // The run is the generation: Pause then Run keeps it, Stop then Run has
+  // advanced it before any new thread exists.
+  source_.resume(generation_);
   start_time_ = start;
   state_ = State_Running;
   SetEvent(run_event_.get());
@@ -420,21 +422,36 @@ Filter::Resume Filter::wait_while_paused(uint64_t generation) noexcept {
   }
 }
 
-// Waits until `deadline` (QPC ticks) or Stop. False on Stop.
-bool Filter::wait_until(HANDLE timer, int64_t deadline,
-                        int64_t frequency) noexcept {
-  const int64_t due = deadline - qpc_now();
-  if (due <= 0) {
-    return !stop_requested();
+// Waits until `deadline` (QPC ticks) or Stop, in slices of at most `slice`
+// (GARIM_HOST_BEAT_PERIOD_MS): every slice but the last beats the readers
+// table for `run`, so the record's heartbeat does not depend on the frame
+// interval (ADR-0021's amendment of 2026-12-02). The last slice does not
+// beat (the frame tick does) and returns when its timer fires, early or
+// not: the next deadline is absolute. False on Stop.
+bool Filter::wait_until(HANDLE timer, int64_t deadline, int64_t frequency,
+                        int64_t slice, uint64_t run) noexcept {
+  for (;;) {
+    const int64_t now = qpc_now();
+    const SliceStep step = next_slice(now, deadline, slice);
+    const int64_t due = step.due - now;
+    if (due <= 0) {
+      return !stop_requested();
+    }
+    LARGE_INTEGER relative; // negative: relative, in 100 ns units
+    relative.QuadPart = -std::max<int64_t>(due * 10000000 / frequency, 1);
+    if (!SetWaitableTimer(timer, &relative, 0, nullptr, nullptr, FALSE)) {
+      return false;
+    }
+    const HANDLE events[] = {stop_event_.get(), timer};
+    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) !=
+        WAIT_OBJECT_0 + 1) {
+      return false;
+    }
+    if (step.last) {
+      return true;
+    }
+    source_.beat(run);
   }
-  LARGE_INTEGER relative; // negative: relative, in 100 ns units
-  relative.QuadPart = -std::max<int64_t>(due * 10000000 / frequency, 1);
-  if (!SetWaitableTimer(timer, &relative, 0, nullptr, nullptr, FALSE)) {
-    return false;
-  }
-  const HANDLE events[] = {stop_event_.get(), timer};
-  return WaitForMultipleObjects(2, events, FALSE, INFINITE) ==
-         WAIT_OBJECT_0 + 1;
 }
 
 // Stream time from the graph's clock, so a renderer schedules the sample
@@ -533,6 +550,8 @@ void Filter::stream() noexcept {
   LARGE_INTEGER frequency;
   QueryPerformanceFrequency(&frequency);
   const int64_t period = s.interval * frequency.QuadPart / 10000000;
+  const auto slice = static_cast<int64_t>(ms_to_ticks(
+      static_cast<uint64_t>(frequency.QuadPart), GARIM_HOST_BEAT_PERIOD_MS));
   if (!timer || !s.input || !s.allocator || period <= 0) {
     debug_log(L"stream not started");
     return;
@@ -542,13 +561,18 @@ void Filter::stream() noexcept {
   uint64_t skipped = 0;
   int64_t deadline = qpc_now();
   for (;;) {
-    if (!wait_until(timer.get(), deadline, frequency.QuadPart)) {
+    if (!wait_until(timer.get(), deadline, frequency.QuadPart, slice,
+                    s.generation)) {
       break;
     }
     const Resume resume = wait_while_paused(s.generation);
     if (resume == Resume::Stop) {
       break;
     }
+    // Once per frame tick, before GetBuffer, so the count does not depend
+    // on a buffer or a frame, and the first claim of a run comes before
+    // its first open of Frames.
+    source_.beat(s.generation);
     const int64_t now = qpc_now();
     if (resume == Resume::AfterPause) {
       deadline = now;
@@ -570,12 +594,14 @@ void Filter::stream() noexcept {
       break;
     }
   }
-  // Whatever ended the loop, this run lets go of the section. If a newer
-  // run streams already (this thread was stopped from inside Receive), its
-  // next tick opens the section again. A loop ended by the consumer (a
-  // short sample, a failed Receive) delivers nothing more: what the
-  // consumer shows then is its own last frame, until Pause, Stop or Run.
-  source_.close();
+  // Whatever ended the loop, this run lets go of the section, and clears
+  // its record if it is still the current run. If a newer run streams
+  // already (this thread was stopped from inside Receive), its next tick
+  // opens the section again and its record is left alone. A loop ended by
+  // the consumer (a short sample, a failed Receive) delivers nothing more:
+  // what the consumer shows then is its own last frame, until Pause, Stop
+  // or Run.
+  source_.close(s.generation);
   debug_log(L"stream stop: %llu ticks skipped",
             static_cast<unsigned long long>(skipped));
 }

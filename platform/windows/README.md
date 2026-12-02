@@ -5,10 +5,12 @@ list and read: 1280x720 in I420, YUY2 or NV12, at 30 frames per second by
 default (a consumer may ask for down to 1 per second). It reads the frames
 the Garim host writes into its shared section (ADR-0021), converts each to
 the negotiated format, and sends a placeholder when it has no fresh frame
-(below). It opens no camera, uses no network, writes no file and starts no
-process. The readers table and `Wake`, starting the host, the product CLSID
-and the registration check are not here yet (lane B2), nor the forwarder
-form of Arm64X and the two-CLSID listing check of ADR-0009.
+(below). While its graph runs it keeps a record in the host's readers table
+and sets the host's wake event, so the host knows someone reads (below). It
+opens no camera, uses no network, writes no file and starts no process.
+Starting the host, the product CLSID and the registration check are not
+here yet (lane B2), nor the forwarder form of Arm64X and the two-CLSID
+listing check of ADR-0009.
 
 Three DLLs share one CLSID, `{BD570375-D715-4A48-BE3A-45C3C14A4FC7}`, which is
 a development CLSID (the product filter takes a new one):
@@ -22,7 +24,7 @@ emulated x64 consumers in one image, ADR-0009).
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `cmake/arm64x.cmake` | one tree per architecture; the Arm64X image from an ARM64 tree and an ARM64EC tree |
-| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's section), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
+| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
 | `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does) and `load_dll` |
 | `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1` |
@@ -149,10 +151,96 @@ rules are ADR-0021's and ADR-0012 rule 1's):
 The driver code holds no user-visible text; the not-running picture, made
 from the fluent strings by lane A4, is issue #163.
 
+## Readers
+
+What the filter does in the host's readers table (`reader_record.*`,
+`frame_source.*`, the streaming thread in `filter.cpp`; the rules are
+ADR-0021's "Readers" and its two amendments of 2026-12-02):
+
+- While its graph runs (never while paused or stopped) it opens
+  `Local\GarimCamera.2.Readers` for reading and writing (`FILE_MAP_READ |
+  FILE_MAP_WRITE | READ_CONTROL`) and `Local\GarimCamera.2.Wake`
+  (`EVENT_MODIFY_STATE | READ_CONTROL`), each trusted as `Frames` is (owner,
+  label), and checks the table's header (garim-vcam's readers identity
+  check mirrored). It claims the first free record from record 0 by
+  compare-and-swap of a nonzero token, which is a mix of the performance
+  counter, the process and thread ids and a counter (the output function
+  of splitmix's `next()`, `THIRD_PARTY.md`), not random data from the
+  system and no address (the table can be read by processes that cannot
+  read the reader's memory). It sets
+  `Wake` after every claim and every reopen, always after the token is
+  stored.
+- Its streaming thread counts the record's heartbeat (an interlocked
+  increment, only while the record still holds its token; claimed anew
+  with `Wake` once the host has freed it) on every wake-up: once per frame
+  tick, before `GetBuffer`, and on every slice of its wait for the next
+  tick, which is cut into slices of at most 250 ms
+  (`GARIM_HOST_BEAT_PERIOD_MS`). So the heartbeat moves at least every
+  250 ms plus the time one delivery takes, at any frame rate, also at 1
+  frame per second.
+- On every such wake-up it looks at the host's beat. When the beat has not
+  changed for more than 1000 ms on its own clock
+  (`GARIM_HOST_BEAT_TIMEOUT_MS`) it lets go of `Readers` and `Wake`,
+  without clearing its record, and remembers the beat. From then on, at
+  most once per 250 ms, it opens both, sets `Wake`, and compares: while the
+  beat equals the remembered value it closes them again at once; once it
+  differs it holds again, counting on, or claiming anew if its token is
+  gone. The first open of a run, and the first after Pause and Run, comes
+  at once; on a dead table it holds for the timeout and one look.
+- Pause and Stop clear the record (compare-and-swap of its own token) and
+  close both, from the control thread; a stream that ends clears the record
+  its own run claimed, never a newer run's. A reader that had let go and
+  is then paused or stopped writes nothing.
+- `Frames` keeps its own rule (above): the beat never opens or closes it,
+  and freshness never closes the table.
+- A reader that cannot open the table for writing (below medium
+  integrity), finds it refused (owner, label, header) or finds every
+  record taken shows frames and is not counted. With `Readers` open and
+  `Wake` not, it claims and counts, and tries `Wake` again at most once
+  per 250 ms.
+
+Bounds:
+
+- A dead host's `Readers` and `Wake` are released by every running reader
+  within about 1.75 s of the host's death (a beat period, a look, the
+  timeout, a look), at any frame rate.
+- A reader counts again within two looks (about 0.5 s) of a recovered
+  host's first beat, before that host's next scan.
+- A lost `Wake` costs one let-go and at most one claim anew.
+- A consumer blocked downstream (in its renderer or its allocator) for
+  longer than the host's timeout stops counting and is freed by the host;
+  when it moves again it claims anew and sets `Wake`.
+- A running consumer stuck downstream holds `Readers` and `Wake` as it
+  holds `Frames` (the exception under "Frames from the host").
+- A consumer killed outright clears nothing: the host frees its record once
+  its heartbeat stood still.
+- On Windows before 10 1803 (no high-resolution waitable timer) a very
+  short last slice can last a timer tick.
+
+Atomic operations across processes of different architectures: the table
+is touched only with `ReadAcquire`, `ReadNoFence` and the `Interlocked*`
+functions on aligned 32-bit words. Microsoft documents those for memory
+shared between processes ("Interlocked Variable Access": "The threads of
+different processes can use these functions if the variable is in shared
+memory."), and says nothing either way about processes of different
+architectures sharing one variable (an ARM64 host with an emulated x64 or
+x86 reader); "How emulation works on Arm" does not state it either. LGMP
+relies on the same across a host and a guest. The graph tests run ARM64,
+x64 and x86 readers against one ARM64 host and show that each claims,
+counts and clears; they do not show atomicity under contention, which
+needs two writers on one word at once and is not tested. What the unit
+tests cannot show either: a missing barrier (the tests run on one thread)
+and the real low-integrity reader (the open is refused through a seam).
+That the streaming thread beats on its slices is checked by the probe's
+`a_graph_at_one_frame_a_second_is_never_freed`: at 1 frame per second the
+record's heartbeat must grow by at least 7 in 3 s (slices and ticks give
+about 12, ticks alone about 3).
+
 ## The probe
 
 `garim-camera-probe [--placeholder | --host-frames N --host-exe <exe>]
-[--report-timing] [--frames N] [--list]` (default 300 frames) lists the
+[--report-timing] [--frames N] [--list]` (default 300 frames; `--child-reader`
+is for the probe's own use) lists the
 video input devices and picks "Garim Camera". With `--placeholder` (the
 default, no host running) it runs these passes, one line each with counters
 and timings, and every sample must be the neutral frame:
@@ -186,6 +274,18 @@ object that kills them when the probe exits:
 | `stream-ends-lets-go` | `Receive` fails at the fifth sample: the graph still runs, the name goes with the host |
 | `run-after-pause-reads-again` | paused, the first host goes; a new host's frames arrive after Run |
 | `stop-in-receive-then-run` | ten times: the sink calls `Stop` from inside `Receive`, the probe calls Run at once on its own thread, and host frames follow |
+| `the_host_counts_one_reader_per_running_graph` | two graphs fed at once: the host's count reached 2 (never more), then 0 after both stopped |
+| `the_count_returns_to_zero_after_pause_and_after_stop` | one graph counted, then paused: the count goes to 0 while it stays paused; a second host counts it again after Run, and 0 after Stop |
+| `a_killed_readers_record_is_freed` | the probe started as `--child-reader` reads host frames and is ended with `TerminateProcess`: counted 1, then 0, with at least one record freed by the host |
+| `a_graph_at_one_frame_a_second_is_never_freed` | 20 s at 1 frame per second: one record whose heartbeat grows by at least 7 in 3 s with the same token (read from the table), counted 1, then 0 after Stop, and the host freed nothing (`frees=0`) |
+| `a_host_restarted_while_readers_stream_feeds_them_again` | the host is killed while the graph runs; a new host, started at once, gets every name, feeds that graph and counts it (`held=false`) |
+| `a_paused_graph_does_not_keep_a_new_host_out` | paused, the host is killed: all three names go; a new host feeds the graph after Run and counts it |
+| `a_stop_inside_receive_then_run_keeps_the_new_runs_record` | ten Stop-from-`Receive` and Run rounds: afterwards one record, the same token over 1.5 s while its heartbeat moves (read from the table), counted 1, then 0, nothing freed |
+
+The readers-table passes start `section_host --pattern 100000 --expect
+<max>,<last> --within <s>` and read the line it prints at its exit
+(`readers max= last= held= frees=`); they judge the values it reached,
+never when.
 
 Which checks depend on the machine's scheduling: in a streamed pass, at
 most one skipped tick per hundred frames (rounded up), a median interval
@@ -316,11 +416,11 @@ timings and HRESULTs only; they are development tools and are not translated.
 | `a_section_of_another_layout_is_refused` | `section_check_test` (and `the_seed_verdicts_hold`) |
 | `a_section_owned_by_someone_else_or_labelled_low_is_refused` | `frame_source_test` |
 | `the_filter_cannot_map_frames_for_writing` | `frame_source_test` |
-| `a_host_restarted_while_readers_stream_feeds_them_again` | the frames half here: `frame_source_test`'s `a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything` and the probe's `run-after-pause-reads-again`; the readers and `Wake` half later: the readers table |
-| `a_paused_graph_does_not_keep_a_new_host_out` | the frames half here: the probe's `pause-lets-go` and `stop-lets-go`; the readers and `Wake` half later: the readers table |
+| `a_host_restarted_while_readers_stream_feeds_them_again` | the probe's pass of that name (all three objects); also `frame_source_test`'s `a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything` and `a_host_restarted_while_readers_stream_is_counted_in_its_new_table`, and the probe's `run-after-pause-reads-again` |
+| `a_paused_graph_does_not_keep_a_new_host_out` | the probe's pass of that name (all three objects), and `pause-lets-go` and `stop-lets-go` (`Frames`) |
 | `a_host_started_below_medium_exits_before_the_instance_check` | later: starting the host |
 | `a_filter_below_medium_starts_no_host` | later: starting the host |
-| `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | later: the readers table |
+| `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | in two parts (ADR-0021's amendment): the probe's `a_killed_readers_record_is_freed`, and `reader_record_test`'s `a_freed_record_is_claimed_anew_with_wake`; a slow reader is not freed in a graph, which the probe's `a_graph_at_one_frame_a_second_is_never_freed` asserts |
 | the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
 
 ## What was shown
@@ -342,3 +442,20 @@ same day the x86 `--placeholder` run without the flag had failed the bound
 of one skipped tick per hundred frames in some passes, as had main's filter
 at 4080c49 run as x86 then (tick lag up to 335 ms); a tick that finds no
 section costs a median of 0.2 ms as x86.
+
+On the same guest, 2026-12-02, with the filter keeping its record in the
+readers table: the four trees build without warnings; the unit tests pass
+as ARM64, x64 and x86 (10 programs each); with the Arm64X and x86 DLLs
+registered, every host-mode pass, the readers-table passes among them,
+passes as ARM64, x64 and x86 with `--report-timing`, and `--placeholder`
+passes as all three with it. Without `--report-timing` the timing checks
+(skipped ticks, a placeholder between host frames) and, now and then,
+`pause-lets-go` and `run-after-pause-reads-again` ("the name went with the
+host 0") failed in some runs, mostly as x86; main's filter at 6f5dd1a, run
+as x86 in alternation with this one under the same load, failed the same
+checks, and a second round of this filter passed every pass without the
+flag. One beat costs, as ARM64, x64 and x86 readers (median, 2000 beats):
+0.04, 0.08 and 0.08 µs while holding; 31, 35 and 46 µs while let go (open
+both objects, read their owners and labels, map 288 bytes, compare, close).
+Over 60 s an ARM64 reader at 30 and at 1 frame per second was counted
+`max=1`, then `last=0` after Stop, with `frees=0`.
