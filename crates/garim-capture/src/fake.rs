@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
 use crate::capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, Reopen, ReopenCause,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, RateRange, Reopen,
+    ReopenCause,
 };
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
@@ -27,13 +28,33 @@ const DEVICE: &str = "fake-camera";
 
 /// A camera system with one device, `fake-camera`, which one camera at a
 /// time may hold. Its cameras can be asked to reopen unless
-/// [`FakeCapture::without_reopener`] said otherwise.
-#[derive(Debug, Default)]
+/// [`FakeCapture::without_reopener`] said otherwise. A clone is the same
+/// system: it shares the device, the access and the arrival callback.
+#[derive(Clone, Debug, Default)]
 pub struct FakeCapture {
     open_error: Option<StageError>,
     in_use: Arc<AtomicBool>,
     access: FakeAccess,
     no_reopener: bool,
+    arrival: ArrivalSlot,
+}
+
+/// The callback [`Capture::on_arrival`] left, shared by every clone.
+#[derive(Clone, Default)]
+struct ArrivalSlot(Arc<Mutex<Option<Arrival>>>);
+
+type Arrival = Arc<dyn Fn() + Send + Sync>;
+
+/// Says whether a callback is kept, not what it is.
+impl std::fmt::Debug for ArrivalSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kept = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        f.debug_tuple("ArrivalSlot").field(&kept).finish()
+    }
 }
 
 /// The fake system's camera access, shared by every clone: what it says,
@@ -165,6 +186,22 @@ impl FakeCapture {
         }
     }
 
+    /// A camera arrives: calls the callback [`Capture::on_arrival`] left,
+    /// on this thread with no lock held; nothing when none was left. The
+    /// fake lists the same one device before and after: a test that needs
+    /// a device to appear scripts its own listing.
+    pub fn arrive(&self) {
+        let notify = self
+            .arrival
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
     /// The id of the one device.
     pub fn device() -> DeviceId {
         DeviceId(String::from(DEVICE))
@@ -265,6 +302,16 @@ impl Capture for FakeCapture {
                     .push(cause);
             }
         }))
+    }
+
+    /// Keeps `notify` for [`FakeCapture::arrive`], replacing an earlier
+    /// one. Announces nothing at the call.
+    fn on_arrival(&self, notify: OnArrival) {
+        *self
+            .arrival
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::from(notify));
     }
 }
 
@@ -521,6 +568,24 @@ mod tests {
     fn a_system_without_a_reopener_gives_none() {
         let capture = FakeCapture::new().without_reopener();
         assert!(capture.reopener(&opened(&capture)).is_none());
+    }
+
+    #[test]
+    fn an_arrival_reaches_the_callback() {
+        use std::sync::atomic::AtomicU64;
+
+        let capture = FakeCapture::new();
+        // Nothing registered: an arrival goes nowhere.
+        capture.arrive();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        capture.on_arrival(Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        // A clone is the same system.
+        capture.clone().arrive();
+        capture.arrive();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
