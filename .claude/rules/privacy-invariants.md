@@ -43,8 +43,9 @@ that weakens one needs an ADR and explicit user approval.
   last attempt to send (plus the time the system takes to wake the
   loop); after the bound it is the neutral frame. A device switch or a
   resolution change still gives the neutral frame from its first
-  capture error or the first frame of the new capture; a frame sent
-  again covers at most the capture timeout before that (maintainer,
+  capture error or the first frame of the new capture; a frame is sent
+  again for at most the capture timeout before that, plus the time the
+  system takes to wake the loop (maintainer,
   2026-12-03; ADR-0004's amendment of that day; for macOS and Windows,
   not built for Linux, issue #327).
   A process that dies (an abort inside a capture backend, ADR-0008) is an

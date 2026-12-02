@@ -287,7 +287,7 @@ picture of a host that is absent, hung in its output or stopped within
 333 ms. ADR-0011's and ADR-0021's sentences on the host's duty ("never
 leave a reader on a stale picture") are amended by this one: with a
 host that sends again, a consumer sees a frame at most the bound plus
-that window old, plus scheduling and send time. ADR-0022's `timeout` stays 333 ms; the
+the driver's 333 ms window old, plus scheduling and send time. ADR-0022's `timeout` stays 333 ms; the
 hold is for macOS and Windows and is not built for Linux (issue #327),
 where a late loop goes neutral as before.
 
