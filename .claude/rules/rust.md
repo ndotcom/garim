@@ -24,12 +24,11 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Eight exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Seven exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
-  2026-12-02 on their word to proceed; the seventh and the eighth
-  approved on 2026-12-03; the wording of the last four to be reviewed
-  by them):
+  2026-12-02 on their word to proceed; the seventh approved on
+  2026-12-03; the wording of the last three to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -63,10 +62,7 @@ paths:
   class of the loop's own threads: one `pthread_set_qos_class_self_np`
   call through `libc`, made by a thread on itself as it starts, with a
   class from a closed list in the binary (macOS has no safe way to
-  raise a thread that is already running); and it may end the activity
-  it began with `NSProcessInfo` while the loop runs: one
-  `endActivity` call through `objc2-foundation`, on the token its own
-  `beginActivity` returned, once, when the loop stops.
+  raise a thread that is already running).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
