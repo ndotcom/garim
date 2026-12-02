@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! A radio group that is one Tab stop: the segmented controls and the
 //! swatch and emoji rows under the preview (`docs/ui-spec.md` sections 4
-//! and 8).
+//! and 8). It also holds the focus and activation helpers the window's
+//! other controls share ([`focus_ring`], [`bring_into_view`], [`pressed`]).
 //!
 //! Why one focusable node for the whole group, with the items clickable
 //! but not focusable: ui-spec 8 asks for "single tab stops with arrow
@@ -34,8 +35,8 @@
 
 use egui::accesskit::Role;
 use egui::{
-    CornerRadius, Event, Id, Key, Painter, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder,
-    WidgetInfo,
+    CornerRadius, Event, Id, Key, Painter, PointerButton, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, WidgetInfo, accesskit,
 };
 
 use crate::theme::tokens::Palette;
@@ -227,6 +228,37 @@ fn focus_arrived(ui: &Ui, id: Id) -> bool {
 /// Without a scroll area egui ignores the request.
 pub(crate) fn bring_into_view(ui: &Ui, rect: Rect) {
     ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+}
+
+/// Whether the control of `response` was activated on this pass: by the
+/// primary pointer button, by an assistive client's click, or by a first
+/// press of Enter or Space while it has the focus. Shared by the window's
+/// controls whose action must not repeat while a key is held (the strip's
+/// 다시 시도, About's address rows). `Response::clicked` is not used: it
+/// counts a held key's repeats too, and a control can stay on screen with
+/// the focus after it acted (a start that fails before the next pass, an
+/// address handed to the system), so each repeat would act once more.
+/// Modifiers do not matter, as for egui's own activation of a focused
+/// widget (`Context::get_response` reads `InputState::key_pressed`, which
+/// ignores them).
+pub(crate) fn pressed(ui: &Ui, response: &Response) -> bool {
+    let (id, focused) = (response.id, response.has_focus());
+    response.clicked_by(PointerButton::Primary)
+        || ui.input(|input| {
+            let first_key = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            input.has_accesskit_action_request(id, accesskit::Action::Click)
+                || (focused && first_key)
+        })
 }
 
 /// Whether the pointer was pressed or released inside `area` this pass.

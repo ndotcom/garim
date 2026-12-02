@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
-//! the system's colour scheme, and the tray ([`build_tray`]).
+//! the system's colour scheme, the tray ([`build_tray`]), and handing an
+//! address to the system's own handler for it ([`open`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -22,6 +23,12 @@ use crate::window::tray::TrayHandle;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "the address opener's system calls (rust.md, the fifth exception)"
+)]
+mod windows;
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -278,6 +285,61 @@ pub(crate) fn build_tray(
     Err(NoTray::NotOnThisSystem)
 }
 
+/// An address Garim may hand to the system's own handler. A closed list:
+/// the text of each is a constant in the binary; nothing is formatted
+/// into it and none comes from input or a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Address {
+    /// The maker's homepage, opened in the browser.
+    Homepage,
+    /// The maker's e-mail address, opened in the mail client.
+    Email,
+}
+
+impl Address {
+    /// The address itself, with its scheme.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
+    )]
+    pub(crate) const fn text(self) -> &'static str {
+        match self {
+            Address::Homepage => "https://netwalk.me",
+            Address::Email => "mailto:sh@netwalk.me",
+        }
+    }
+}
+
+/// Hands `address` to the system's handler for it (the browser, the mail
+/// client). On Windows it returns at once (the call runs on a thread of
+/// its own); on macOS it waits for the system's answer. A failure is one
+/// warning line that names the kind of address and never its text;
+/// nothing is retried. On Linux it does nothing (ADR-0010) and the
+/// window offers no link.
+///
+/// Never call this from an elevated process (the installer must not):
+/// the handler for an address is looked up per user, which is a known
+/// way to run a chosen program with an elevated caller's rights.
+pub fn open(address: Address) {
+    #[cfg(target_os = "macos")]
+    macos::open(address);
+    #[cfg(windows)]
+    windows::open(address);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = address;
+}
+
+/// The one line a failed open writes: the address's kind and the
+/// system's code, if any; never the address, which is the user's
+/// business with the program it opens in.
+#[cfg_attr(
+    all(target_os = "linux", not(test)),
+    expect(dead_code, reason = "Linux opens nothing (ADR-0010)")
+)]
+fn log_failure(address: Address, code: Option<i64>) {
+    tracing::warn!(kind = ?address, code, "could not open an address");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +356,43 @@ mod tests {
                 ),
                 (x11, session_bus, accessibility)
             );
+        }
+    }
+
+    const ADDRESSES: [Address; 2] = [Address::Homepage, Address::Email];
+
+    #[test]
+    fn the_opened_addresses_are_the_shown_ones() {
+        use crate::window::about_view::{EMAIL, HOMEPAGE};
+        assert_eq!(Address::Homepage.text(), format!("https://{HOMEPAGE}"));
+        assert_eq!(Address::Email.text(), format!("mailto:{EMAIL}"));
+    }
+
+    #[test]
+    fn the_addresses_have_their_schemes() {
+        for address in ADDRESSES {
+            let text = address.text();
+            let scheme = ["https://", "mailto:"]
+                .iter()
+                .filter(|scheme| text.starts_with(**scheme))
+                .count();
+            assert_eq!(scheme, 1, "{text}");
+            assert!(!text.contains("http://"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_failure_line_names_the_kind_and_not_the_address() {
+        use crate::window::about_view::{EMAIL, HOMEPAGE};
+        for address in ADDRESSES {
+            let line = crate::test_log::captured(|| log_failure(address, Some(31)));
+            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains("could not open an address"), "{line}");
+            assert!(line.contains(&format!("kind={address:?}")), "{line}");
+            assert!(line.contains("code=31"), "{line}");
+            for shown in [HOMEPAGE, EMAIL, address.text()] {
+                assert!(!line.contains(shown), "{line}");
+            }
         }
     }
 }
