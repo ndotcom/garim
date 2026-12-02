@@ -96,24 +96,26 @@ fn the_end_of_an_interruption_clears_it() {
     parts.tear_down();
 }
 
-/// A removed observer's block cannot be called from a test, so the serial
-/// is shown through the silence check, which carries it the same way.
+/// A removed observer's block cannot be called from a test. The silence
+/// check shows the serial instead: the hook reads the serial when it
+/// starts, so the check that matters is the one under the device lock,
+/// when a session began while the query ran. Its answer for the old
+/// session (`NotFound`) is a plain finding; it must not mark the new
+/// session's device as gone.
 #[test]
 fn a_block_of_an_old_session_does_nothing() {
     let (shared, _receivers) = new_shared(size(64, 32), 1);
     let old = shared.serial();
-    shared.begin_session();
-    let test = bgra();
-    on_pixel_buffer(&shared, &test.buffer, at(1));
+    shared.begin_session("new", 1);
     assert_eq!(check_silence(&shared, old), None);
-    assert!(shared.delivering(), "an old check set the mark");
     assert!(!shared.disconnected.load(Ordering::SeqCst));
-    // The current session's check does act: the lookup finds nothing.
+    // The old check used the once-a-second query; let the next one query.
+    shared.last_query.store(0, Ordering::Relaxed);
+    // The current session's check does mark it: the lookup finds nothing.
     assert_eq!(
         check_silence(&shared, shared.serial()),
         Some(StageError::capture(CaptureErrorKind::NotFound))
     );
-    assert!(!shared.delivering());
     assert!(shared.disconnected.load(Ordering::SeqCst));
 }
 
@@ -166,14 +168,26 @@ struct Lookup {
     publish_into: Option<(Arc<Shared>, FrameReceiver)>,
     generations: Vec<garim_core::CaptureGeneration>,
     panic: bool,
+    /// A `Shared` whose silence check the lookup runs once, recording the
+    /// serial it ran under and its answer.
+    check: Option<Arc<Shared>>,
+    checked: Vec<(u64, Option<StageError>)>,
 }
 
-static LOOKUP: Mutex<Lookup> = Mutex::new(Lookup {
-    calls: Vec::new(),
-    publish_into: None,
-    generations: Vec::new(),
-    panic: false,
-});
+impl Lookup {
+    const fn new() -> Lookup {
+        Lookup {
+            calls: Vec::new(),
+            publish_into: None,
+            generations: Vec::new(),
+            panic: false,
+            check: None,
+            checked: Vec::new(),
+        }
+    }
+}
+
+static LOOKUP: Mutex<Lookup> = Mutex::new(Lookup::new());
 
 fn lookup() -> MutexGuard<'static, Lookup> {
     LOOKUP.lock().unwrap_or_else(PoisonError::into_inner)
@@ -183,12 +197,7 @@ fn lookup() -> MutexGuard<'static, Lookup> {
 /// process (`cargo test` runs them on threads) away from it.
 fn recorder() -> MutexGuard<'static, ()> {
     let flag = open_flag();
-    *lookup() = Lookup {
-        calls: Vec::new(),
-        publish_into: None,
-        generations: Vec::new(),
-        panic: false,
-    };
+    *lookup() = Lookup::new();
     flag
 }
 
@@ -213,6 +222,13 @@ fn recording(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> 
         panic!("planted in the lookup");
     }
     publish_and_record(&mut record);
+    if let Some(shared) = record.check.take() {
+        // The check looks the device up through this lookup: unlock first.
+        drop(record);
+        let serial = shared.serial();
+        let answer = check_silence(&shared, serial);
+        lookup().checked.push((serial, answer));
+    }
     Ok(None)
 }
 
@@ -241,7 +257,7 @@ fn camera(
     let (publisher, receivers) =
         hand_off(size(64, 32), NonZeroU8::new(consumers).unwrap(), None).unwrap();
     let shared = Arc::new(Shared::new(publisher, recording));
-    shared.set_device(NO_SUCH_DEVICE, 0);
+    shared.begin_session(NO_SUCH_DEVICE, 0);
     let session = new_session();
     let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
     autoreleasepool(|_| parts.observers = observe(&session, None, &shared));
@@ -300,7 +316,9 @@ fn a_reopen_for_a_missing_device_fails_the_receivers_with_not_found() {
     for next in take_all(&mut receivers) {
         assert_eq!(next.err(), Some(not_found()));
     }
-    assert_eq!(inner.shared.serial(), serial + 1);
+    // Nothing was found, so no session began.
+    assert_eq!(inner.shared.serial(), serial);
+    assert!(!inner.shared.delivering());
 }
 
 #[test]
@@ -374,8 +392,8 @@ fn a_user_reopen_during_an_interruption_acts() {
         receivers[0].next_frame(Duration::ZERO).err(),
         Some(not_found())
     );
-    // The reopen's start cleared the interruption.
-    assert!(!inner.shared.interrupted());
+    // Nothing was found, so no session began: the interruption stands.
+    assert!(inner.shared.interrupted());
 }
 
 // --- the queue and the handle ------------------------------------------------------
@@ -494,6 +512,11 @@ fn a_panicking_reopen_still_closes_on_drop() {
     flush(&inner);
     assert!(inner.state.is_poisoned());
     assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(other()));
+    // The panicking run ended: a later request runs again.
+    lookup().panic = false;
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls().len(), 2);
     drop(camera);
     assert!(inner.lock().parts.is_none());
     // Closed, not one error: every later call says `Other`.
@@ -596,20 +619,103 @@ fn the_publisher_outlives_a_reopen() {
     assert!(inner.lock().parts.is_some());
 }
 
-/// The reopen's step that records the device it chose cannot be driven
-/// without a device (a lookup must return one); this shows the half that
-/// can: the hook asks for the id the session records, not the one the
-/// camera was opened with.
 #[test]
-fn the_timeout_hook_asks_for_the_device_the_session_records() {
+fn the_timeout_hook_follows_the_device_a_session_begins_with() {
     let _flag = recorder();
     let (shared, mut receivers) = new_hand_off(size(64, 32), NonZeroU8::MIN, recording).unwrap();
-    shared.set_device("first", 0);
-    shared.begin_session();
-    shared.set_device("chosen", 0);
+    shared.begin_session("first", 1);
+    shared.begin_session("chosen", 2);
+    assert_eq!(shared.device(), ("chosen".to_owned(), 2));
     assert_eq!(
         receivers[0].next_frame(Duration::ZERO).err(),
         Some(not_found())
     );
     assert_eq!(calls(), [("chosen".to_owned(), ReopenCause::Device)]);
+}
+
+#[test]
+fn a_refused_picture_marks_the_stream_as_not_delivering() {
+    let _flag = recorder();
+    let (camera, inner, mut receivers) = camera(1, |_| {});
+    let good = bgra();
+    on_pixel_buffer(&inner.shared, &good.buffer, at(1));
+    assert!(inner.shared.delivering());
+    // 30x30 has no centred crop to the 64x32 output: the publisher refuses
+    // it with `FormatNotOffered`, through its own `fail`.
+    let small = bars(Layout::Bgra, size(30, 30), ColourRange::Full);
+    let refused = packed_buffer(&small.picture(), *b"BGRA");
+    on_pixel_buffer(&inner.shared, &refused.buffer, at(2));
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(StageError::capture(CaptureErrorKind::FormatNotOffered))
+    );
+    assert!(!inner.shared.delivering());
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls().len(), 1);
+}
+
+/// Holds every reopen pass at the pause point until the returned sender is
+/// dropped; the receiver hears of each arrival. Dropping (not sending)
+/// releases every later pass too, so a pass a wrong version adds cannot
+/// hang the test.
+fn pause_until_released(
+    inner: &Inner,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (arrived, arrived_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let pause: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        let _ = arrived.send(());
+        let _ = release_rx.lock().unwrap().recv();
+    });
+    assert!(inner.pause.set(pause).is_ok());
+    (arrived_rx, release)
+}
+
+#[test]
+fn a_request_during_a_running_reopen_joins_it() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let reopen = reopener(&camera);
+    let (arrived, release) = pause_until_released(&inner);
+    reopen(ReopenCause::User);
+    arrived.recv().unwrap();
+    reopen(ReopenCause::User);
+    reopen(ReopenCause::Device);
+    drop(release);
+    flush(&inner);
+    flush(&inner);
+    assert_eq!(calls().len(), 1);
+}
+
+#[test]
+fn a_stronger_request_during_a_reopen_that_did_nothing_runs_after_it() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    post_interrupted(&session_of(&inner));
+    let reopen = reopener(&camera);
+    let (arrived, release) = pause_until_released(&inner);
+    // A device's request during an interruption does nothing.
+    reopen(ReopenCause::Device);
+    arrived.recv().unwrap();
+    reopen(ReopenCause::User);
+    drop(release);
+    flush(&inner);
+    flush(&inner);
+    assert_eq!(calls(), [(NO_SUCH_DEVICE.to_owned(), ReopenCause::User)]);
+}
+
+/// The lookup runs before the new session begins: a silence check made
+/// during it belongs to the old session, never to the one about to start.
+#[test]
+fn the_lookup_runs_before_the_new_session_begins() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let before = inner.shared.serial();
+    lookup().check = Some(Arc::clone(&inner.shared));
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    let checked = std::mem::take(&mut lookup().checked);
+    assert_eq!(checked, [(before, Some(not_found()))]);
 }

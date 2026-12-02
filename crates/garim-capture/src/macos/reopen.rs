@@ -4,13 +4,16 @@
 //! The camera's session parts live behind one lock in [`Inner`], shared by
 //! the owner (`camera_diagnostics`, `Drop`) and the camera's private serial
 //! reopen queue, so start, stop and reconfigure never overlap. A handle
-//! only queues a request; requests made while one is queued or running
-//! join it, with the strongest cause. A reopen that acts reuses the
-//! `AVCaptureSession`, as OBS (`plugins/mac-avcapture/OBSAVCapture.m`
-//! L193-251 at obs-studio 6b65810), libwebrtc (`sdk/objc/components/
-//! capturer/RTCCameraVideoCapturer.m` L542-565 at webrtc db2fab0) and
-//! Apple's AVCam sample (`CaptureService.swift`, `reconnectVideoInput`) do,
-//! and replaces its input and output as Chromium does
+//! only queues a request. A run takes the strongest cause asked; requests
+//! made while a run is queued or running join it, so a fresh session is
+//! never torn down by a request made while it started. Only a stronger
+//! cause asked during a pass that did nothing gets one more pass. A
+//! reopen that acts reuses the `AVCaptureSession`, as OBS
+//! (`plugins/mac-avcapture/OBSAVCapture.m` L193-251 at obs-studio
+//! 6b65810), libwebrtc (`sdk/objc/components/capturer/
+//! RTCCameraVideoCapturer.m` L542-565 at webrtc db2fab0) and Apple's AVCam
+//! sample (`CaptureService.swift`, `reconnectVideoInput`) do, and replaces
+//! its input and output as Chromium does
 //! (`media/capture/video/apple/video_capture_device_avfoundation.mm`
 //! L452-478 at chromium 345b502), through the one start path `open` uses.
 //! The blocking `startRunning` runs on a serial queue, as Apple asks
@@ -20,20 +23,25 @@
 //! In order, a reopen that acts: stops the session and drains its
 //! delegate, so no callback of the old run publishes after; puts
 //! `capture(Timeout)` in every mailbox, which displaces a waiting frame
-//! and makes the next frame start a new capture generation; raises the
-//! session serial and clears the session's flags; looks the device up and
-//! starts. A frame a receiver took just before the reset can still be
-//! shown; it passes the cover policy as every frame does. A runtime error
-//! of the old run that AVFoundation posts late, on the same session
-//! object, reaches the new run's observers: it gives the neutral frame
-//! and a standing error, which a further reopen answers. A reopen that
-//! fails stops the session again and reports its error through the
-//! receivers; the camera stays open but stopped until a later reopen or
-//! its drop.
+//! and makes the next frame start a new capture generation; looks the
+//! device up and checks access; begins the new session's state (serial,
+//! device id and instance, flags) with what it found; starts. A frame a
+//! receiver took just before the reset can still be shown; it passes the
+//! cover policy as every frame does. A runtime error of the old run that
+//! AVFoundation posts late, on the same session object, reaches the new
+//! run's observers: it gives the neutral frame and a standing error, which
+//! a further reopen answers. A reopen that fails stops the session again
+//! and reports its error through the receivers; the camera stays open but
+//! stopped until a later reopen or its drop. When the lookup or the access
+//! check failed, no session began: the serial, the device and the flags
+//! stay the old session's.
 //!
 //! No precedent coalesces reopen requests; the nearest shapes are
 //! libwebrtc's one-retry latch (`RTCCameraVideoCapturer.m` L404-431) and
-//! Firefox's single pending permission request.
+//! Firefox's single pending permission request ("If we are already
+//! waiting ... don't start a new request", `widget/cocoa/nsCocoaUtils.mm`
+//! L1466-1520, `RequestCapturePermission`, at mozilla-firefox/firefox
+//! 229b0fe).
 
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -130,9 +138,9 @@ pub(crate) struct Inner {
     /// Set first thing in the close; a request or a queued reopen that
     /// sees it does nothing.
     closed: AtomicBool,
-    /// A reopen is queued and has not yet begun.
+    /// A run is queued or running; requests made meanwhile join it.
     pending: AtomicBool,
-    /// The strongest cause asked since the last reopen began ([`rank`]).
+    /// The strongest cause asked since the last run ended ([`rank`]).
     cause: AtomicU8,
     /// "me.netwalk.garim.reopen", serial, private to this camera.
     pub(crate) queue: DispatchRetained<DispatchQueue>,
@@ -176,24 +184,46 @@ impl Inner {
         drop(parts);
     }
 
-    /// The reopen block's body, on the reopen queue. `pending` is cleared
-    /// before the cause is taken, so a request arriving now queues one more
-    /// run rather than being lost.
+    /// The reopen block's body, on the reopen queue: one pass for the
+    /// strongest cause asked. A request made during a pass joins it, so a
+    /// fresh session is never torn down by a request made while it
+    /// started; only a stronger cause asked during a pass that did nothing
+    /// gets one more pass (at most one per strength).
     fn run_reopen(&self) {
+        let mut ran = 0;
+        loop {
+            let asked = self.cause.load(SeqCst);
+            let Some(cause) = cause_of(asked).filter(|_| asked > ran) else {
+                return;
+            };
+            ran = asked;
+            if self.reopen_once(cause) {
+                return;
+            }
+        }
+    }
+
+    /// Ends a run, after `run_reopen` returned or panicked: the requests
+    /// made during it are dropped with it, and the next request queues a
+    /// new run. A request arriving while this runs joins the run that ends.
+    fn end_run(&self) {
+        self.cause.store(0, SeqCst);
         self.pending.store(false, SeqCst);
-        let Some(cause) = cause_of(self.cause.swap(0, SeqCst)) else {
-            return;
-        };
+    }
+
+    /// One pass for `cause`: nothing once closed, else the rule decides.
+    /// Returns whether it acted.
+    fn reopen_once(&self, cause: ReopenCause) -> bool {
         let mut state = self.lock();
         if self.closed.load(SeqCst) {
-            return;
+            return false;
         }
         #[cfg(test)]
         if let Some(pause) = self.pause.get() {
             pause();
         }
         if state.parts.is_none() {
-            return;
+            return false;
         }
         // `interrupted` before `delivering`: a frame arriving between the
         // two reads then shows as delivering, so a stream that has just
@@ -203,9 +233,10 @@ impl Inner {
         let disconnected = self.shared.disconnected.load(SeqCst);
         if !reopen_acts(cause, delivering, interrupted, disconnected) {
             tracing::debug!(?cause, delivering, interrupted, "reopen not needed");
-            return;
+            return false;
         }
         self.act(&mut state, cause);
+        true
     }
 
     /// The reopen itself, in the module's order.
@@ -223,7 +254,6 @@ impl Inner {
         parts.stop_session();
         self.shared
             .fail(StageError::capture(CaptureErrorKind::Timeout));
-        self.shared.begin_session();
         match self.restart(parts, device, *request, cause) {
             Ok((code, format)) => {
                 (*requested_code, *active) = (code, format);
@@ -237,8 +267,13 @@ impl Inner {
         }
     }
 
-    /// Looks the device up from the session's id, records what was found,
-    /// checks access and starts.
+    /// Looks the device up from the session's id and checks access, then
+    /// begins the new session's state with the device found (its id and
+    /// instance together, so a silence check never pairs the new id with
+    /// the old instance), then starts. When the lookup or the access check
+    /// fails no session begins: the serial, the device and the flags stay
+    /// the old session's (an unplugged device stays `disconnected`); the
+    /// mark was set by the reset and is set again by the caller's `fail`.
     fn restart(
         &self,
         parts: &mut SessionParts,
@@ -249,10 +284,10 @@ impl Inner {
         let (id, _) = self.shared.device();
         let found = (self.shared.find)(&id, cause)?
             .ok_or(StageError::capture(CaptureErrorKind::NotFound))?;
-        self.shared
-            .set_device(&found.id, Retained::as_ptr(&found.device).addr());
-        let started = device.insert(found.device);
         super::check_permission()?;
+        self.shared
+            .begin_session(&found.id, Retained::as_ptr(&found.device).addr());
+        let started = device.insert(found.device);
         super::start_device(parts, started, request)
     }
 }
@@ -264,7 +299,7 @@ pub(crate) fn handle(inner: &Arc<Inner>) -> Reopen {
     Box::new(move |cause| request(&weak, cause))
 }
 
-/// Remembers `cause` and queues one reopen unless one is already queued.
+/// Remembers `cause` and queues one run unless one is queued or running.
 /// Never blocks: `dispatch_async` returns at once.
 fn request(weak: &Weak<Inner>, cause: ReopenCause) {
     let Some(inner) = weak.upgrade() else {
@@ -285,5 +320,6 @@ fn request(weak: &Weak<Inner>, cause: ReopenCause) {
         // A panic must not unwind into libdispatch; it fails the receivers
         // with `capture(Other)` instead.
         autoreleasepool(|_| guarded(&inner.shared, || inner.run_reopen()));
+        inner.end_run();
     });
 }

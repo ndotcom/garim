@@ -360,7 +360,7 @@ fn timeout_hook_reports_not_found_for_a_missing_device() {
     // (never the user's cause), so no other camera is looked up.
     let (shared, mut receivers) =
         new_hand_off(size(64, 32), NonZeroU8::MIN, super::find_camera).unwrap();
-    shared.set_device(NO_SUCH_DEVICE, 0);
+    shared.begin_session(NO_SUCH_DEVICE, 0);
     assert_eq!(
         receivers[0].next_frame(Duration::ZERO).err(),
         Some(not_found)

@@ -356,19 +356,20 @@ pub(crate) fn new_hand_off(
     Ok((shared, receivers))
 }
 
-/// The receivers' check of a silence, for the session numbered `serial`;
-/// a check made for an earlier session does nothing. It marks the stream
-/// as not delivering, then: `NotFound` once the device was reported
+/// The receivers' check of a silence, for the session numbered `serial`
+/// (the hook passes the serial it reads when it starts). It marks the
+/// stream as not delivering, then: `NotFound` once the device was reported
 /// unplugged, or when a query (at most one a second) finds no device with
 /// the session's id, a disconnected one, or another instance than the one
 /// opened (a replugged device is a new instance, `AVCaptureDevice.h`
 /// `connected`). Otherwise `None`, a plain timeout. The query allocates,
 /// once per timeout, not per frame; its cost and thread-safety are
-/// undocumented, hence the limit.
+/// undocumented, hence the limit. A session that began while the query
+/// ran is not marked: `NotFound` and `disconnected` are written only if
+/// `serial` is still the session's under the device lock
+/// ([`Shared::note_disconnected`]), which [`Shared::begin_session`] also
+/// holds while it raises the serial.
 pub(crate) fn check_silence(shared: &Shared, serial: u64) -> Option<StageError> {
-    if shared.serial() != serial {
-        return None;
-    }
     shared.mark_not_delivering();
     let not_found = Some(StageError::capture(CaptureErrorKind::NotFound));
     if shared.disconnected.load(SeqCst) {

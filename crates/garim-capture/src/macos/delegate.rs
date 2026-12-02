@@ -66,13 +66,15 @@ pub(crate) struct Shared {
     /// The last buffer's matrix attachment: 0 none, 1 BT.601, 2 BT.709.
     pub(crate) last_matrix: AtomicU8,
     /// This session's device was reported unplugged (the notification or
-    /// the timeout hook's query); cleared when a reopen starts a session.
+    /// the timeout hook's query); cleared when a session begins.
     pub(crate) disconnected: AtomicBool,
-    /// `published` when the stream last stopped counting as delivering:
-    /// an error, a receiver's timeout, a reopen's start. Frames published
-    /// since mean it delivers again; no clock is read.
-    mark: AtomicU64,
-    /// The session's number, raised by each reopen; a notification block
+    /// The publisher's mark: `published` when the stream last stopped
+    /// counting as delivering. Set by every `Publisher::fail` (each error,
+    /// a refused picture's included), a receiver's timeout and a session's
+    /// begin. Frames published since mean it delivers again; no clock is
+    /// read.
+    mark: Arc<AtomicU64>,
+    /// The session's number, raised when a session begins; a notification block
     /// or a timeout check made for another number does nothing.
     serial: AtomicU64,
     /// `published` when the session was interrupted, or
@@ -94,6 +96,7 @@ impl Shared {
     pub(crate) fn new(publisher: Publisher, find: Find) -> Shared {
         Shared {
             published: publisher.published(),
+            mark: publisher.mark(),
             publisher: Mutex::new(Some(publisher)),
             late: AtomicU64::new(0),
             unknown_code: AtomicU64::new(0),
@@ -101,7 +104,6 @@ impl Shared {
             last_code: AtomicU32::new(0),
             last_matrix: AtomicU8::new(0),
             disconnected: AtomicBool::new(false),
-            mark: AtomicU64::new(0),
             serial: AtomicU64::new(0),
             interrupted_at: AtomicU64::new(NOT_INTERRUPTED),
             device: Mutex::new((String::new(), 0)),
@@ -119,12 +121,10 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts `error` in every mailbox, unless the camera has closed, and
-    /// marks the stream as not delivering.
+    /// Puts `error` in every mailbox, unless the camera has closed; the
+    /// publisher's `fail` marks the stream as not delivering.
     pub(crate) fn fail(&self, error: StageError) {
-        let mut publisher = self.publisher();
-        self.mark_not_delivering();
-        if let Some(publisher) = publisher.as_mut() {
+        if let Some(publisher) = self.publisher().as_mut() {
             publisher.fail(error);
         }
     }
@@ -165,23 +165,20 @@ impl Shared {
         self.device.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts a new session's state: the serial raised first, so a check
-    /// made for the old one writes nothing after the flags are cleared;
-    /// then the mark, the interruption and the unplugged flag.
-    pub(crate) fn begin_session(&self) {
-        let _device = self.device_lock();
+    /// Begins a new session's state for the device `id` whose instance
+    /// is at `opened`, all under the device lock: the serial raised first,
+    /// so a silence check made for the old session writes nothing after
+    /// (`note_disconnected`); then the device, the mark, the interruption
+    /// and the unplugged flag.
+    pub(crate) fn begin_session(&self, id: &str, opened: usize) {
+        let mut device = self.device_lock();
         self.serial.fetch_add(1, SeqCst);
+        id.clone_into(&mut device.0);
+        device.1 = opened;
         self.mark_not_delivering();
         self.note_interruption_ended();
         self.disconnected.store(false, SeqCst);
         self.last_query.store(0, Relaxed);
-    }
-
-    /// Records the session's device: its id and its instance's address.
-    pub(crate) fn set_device(&self, id: &str, opened: usize) {
-        let mut device = self.device_lock();
-        id.clone_into(&mut device.0);
-        device.1 = opened;
     }
 
     /// The session's device id and the address of the instance opened.

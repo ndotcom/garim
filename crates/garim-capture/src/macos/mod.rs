@@ -155,13 +155,16 @@ impl Capture for AvFoundation {
 
     /// A handle that reopens `camera` on its private serial queue
     /// (`reopen`'s module doc has the order of the steps and what the
-    /// receivers see). A request acts only while no frame has been handed
-    /// over since the last error, timeout or reopen; one for a device or
-    /// permission cause also waits out an interruption of the session
-    /// (AVFoundation restarts it itself) unless the device is known to be
-    /// gone. It reopens the device with the session's unique id; when that
-    /// is gone, a request of the user's opens the camera a fresh start
-    /// would ([`Capture::default_device`]), the others leave `NotFound`
+    /// receivers see). Requests made while a run is queued or running join
+    /// it, with the strongest cause; only a stronger cause asked during a
+    /// pass that did nothing gets one more pass. A run acts only while no
+    /// frame has been handed over since the last error (a refused picture
+    /// included), timeout or reopen; a device or permission cause also
+    /// waits out an interruption of the session (AVFoundation restarts it
+    /// itself) unless the device is known to be gone. It reopens the
+    /// device with the session's unique id; when that is gone, a request
+    /// of the user's opens the camera a fresh start would
+    /// ([`Capture::default_device`]), the others leave `NotFound`
     /// standing. A frame the receiver took just before the reset can still
     /// be shown; it passes the cover policy as every frame does. A late
     /// notification of the old run on the reused session gives the neutral
@@ -324,7 +327,7 @@ fn open(
     let device = find_device(&id.0).ok_or(capture(CaptureErrorKind::NotFound))?;
     check_permission()?;
     let (shared, receivers) = new_hand_off(request.output_size, request.consumers, find_camera)?;
-    shared.set_device(&id.0, Retained::as_ptr(&device).addr());
+    shared.begin_session(&id.0, Retained::as_ptr(&device).addr());
     // SAFETY: a plain constructor.
     let session = unsafe { AVCaptureSession::new() };
     // From here on, every exit, a panic included, drops `parts`, which
