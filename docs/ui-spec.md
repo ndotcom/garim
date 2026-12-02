@@ -20,6 +20,9 @@ behaviour are in section 10 and need ADRs.
   lives in Settings or Help, or is not shown at all.
 - One sentence and one action at a time. Help for a failure appears only
   when that failure happens.
+  A panel's body may be two sentences where the second says what to do
+  next, as the strips for the last bare frame and for another feeder
+  already are.
 - UI copy says "cover" (가리다). It never claims anonymity.
 - Copy is written the way people talk (Korean in 해요체), says what the
   user gets or must do next, and does not advertise product virtues such
@@ -178,7 +181,7 @@ The window in each state (the controls stay usable in all of them):
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
 | Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
-| Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기. Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
+| Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | A start found no camera listed, no loop live | "카메라 없음" / "No camera" | no picture; "연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요." / "No camera is connected. Connect one, then press Try again." Both strings are drafts: an interim, self-approved by the coordinator under the maintainer's delegation on 2026-12-02, in place of the sentence accepted earlier ("…카메라를 연결하면 바로 시작해요", no button), which promises a start that no arrival notice backs on Windows, that is unproven for an iPhone on macOS and only partly true on Linux; where an arrival is reported the start still happens by itself, and the accepted sentence can return on macOS once the hands-on rows show an iPhone's arrival. Not measured: whether Windows' listing is empty when its camera switch is off (the row would then say none is connected). A machine without a capture subsystem keeps the general stopped row. Action: 다시 시도. The tray: the dot glyph with the badge while a loop is wanted; resting otherwise |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
@@ -296,7 +299,7 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | Windows: UAC cancelled | "설치가 취소됐어요. Windows가 물을 때 '예'를 눌러 주세요." | 다시 설치 |
 | No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있어요." | 관리자에게 보낼 안내문 복사 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
-| Camera permission off | the two sentences of section 4's permission panel, joined (one wording per system for one situation) | 카메라 설정 열기 |
+| Camera permission off | the sentences of section 4's permission panel, joined (three on macOS; one wording per system for one situation) | 카메라 설정 열기 |
 | No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
 | First window close after setup (once) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
