@@ -104,6 +104,19 @@ these two files from its installation.
 - The release check opens the built bundle or archive and asserts both
   files are at their places and nowhere else.
 
+## Amendment, 2026-12-02: the Linux camera helper
+
+The helper's program is to lie beside the host's (`garim-camera-helper`
+in the executable's directory), and the host is to name it from there
+and from nowhere else: not from an argument, a variable or the
+settings file (the app's `install` module, with the setting itself;
+not built yet).
+Its autostart entry is not installed: the host writes it when the user
+turns the start by a reader on and removes it when they turn it off
+(ADR-0022). Garim has no uninstaller; a package's removal leaves a
+user's entry behind, which starts nothing once the helper's program is
+gone (`TryExec`).
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
