@@ -989,8 +989,9 @@ fn a_device_retry_after_an_unplug_acts_during_a_warm_up() {
 }
 
 /// The drop's first step makes the fact `false`, even while a run it waits
-/// for is still under way (`pending`). The waits are bounded only to turn
-/// a hang into a failure; no timing decides the result.
+/// for is still under way (its cause not yet cleared). The waits are
+/// bounded only to turn a hang into a failure; no timing decides the
+/// result.
 #[test]
 fn a_camera_whose_drop_has_begun_is_not_reopening() {
     let _flag = recorder();
@@ -1124,7 +1125,7 @@ fn a_drop_during_a_later_block_opens_nothing() {
 /// asks `Device` again. A request of equal rank after the last read is
 /// dropped with the run (the stated limit): nothing runs.
 #[test]
-fn an_equal_cause_after_the_last_read_is_joined() {
+fn an_equal_cause_after_a_declined_read_is_dropped_with_it() {
     let _flag = recorder();
     let (camera, inner, _receivers) = camera(1, |_| {});
     post_interrupted(&session_of(&inner));
@@ -1167,4 +1168,37 @@ fn a_request_joined_by_a_pass_that_acted_leaves_no_rank_behind() {
         ]
     );
     assert!(!fact(&camera)());
+}
+
+/// A `Device` pass whose lookup panics; during it, under the state lock
+/// at the pause point, a `User` request merges (the pause asks once and
+/// takes no other lock). The panic's clear drops the joined `User` with
+/// the pass, so a later `Permission` request runs as `Permission`.
+#[test]
+fn a_request_during_a_panicking_pass_leaves_no_rank_behind() {
+    let _flag = recorder();
+    lookup().panic = true;
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let once = Mutex::new(Some(reopener(&camera)));
+    let pause: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        let ask = once.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(ask) = ask {
+            ask(ReopenCause::User);
+        }
+    });
+    assert!(inner.pause.set(pause).is_ok());
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    flush(&inner);
+    assert!(!fact(&camera)());
+    lookup().panic = false;
+    reopener(&camera)(ReopenCause::Permission);
+    flush(&inner);
+    assert_eq!(
+        calls(),
+        [
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Device),
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Permission),
+        ]
+    );
 }
