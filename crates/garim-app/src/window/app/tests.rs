@@ -4150,9 +4150,18 @@ fn await_failure(run: &Reading) {
     assert!(run.app.keeper.wait_for_turn(GUARD));
 }
 
-/// Waits until a start is running.
-fn await_starting(run: &Reading) {
-    await_view(run, |view| view.phase == crate::keeper::Phase::Starting);
+/// Waits until the `n`th start is running, and asserts exactly `n` began.
+/// Both are waited on because the keeper publishes `Starting` before it
+/// calls the source, so the phase alone can be seen before the count
+/// moves. A [`Scripted`] start counts when called and then blocks until
+/// the test sends its step, so once the count has reached `n` it cannot
+/// move again before the test acts. No keeper turn is awaited: the turn
+/// does not end while the start blocks.
+fn await_start(run: &Reading, starts: &AtomicU64, n: u64) {
+    await_view(run, |view| {
+        view.phase == crate::keeper::Phase::Starting && starts.load(Ordering::SeqCst) >= n
+    });
+    assert_eq!(starts.load(Ordering::SeqCst), n);
 }
 
 /// Waits until a loop runs.
@@ -4232,8 +4241,7 @@ fn try_again_calls_one_retry_per_click_and_the_button_leaves_while_starting() {
     let tree = pass_run(&mut run);
     let at = try_again_at(&tree, &run.app.strings).expect("no button");
     click(&run.ctx, at, |ui| run.app.both(ui));
-    await_starting(&run);
-    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    await_start(&run, &starts, 2);
     // A pass during the start: 준비 중, no button, and a click where it
     // was finds nothing.
     let tree = pass_run(&mut run);
@@ -4258,9 +4266,9 @@ fn try_again_calls_one_retry_per_click_and_the_button_leaves_while_starting() {
 
 #[test]
 fn no_button_while_starting() {
-    let (mut run, steps, _) = scripted(System::Macos, settings());
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
     show(&mut run);
-    await_starting(&run);
+    await_start(&run, &starts, 1);
     let tree = pass_run(&mut run);
     assert!(badge_is(&run, &tree, "state-badge-preparing"));
     assert!(try_again_at(&tree, &run.app.strings).is_none());
@@ -4379,8 +4387,7 @@ fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered
     // The restart, held before it answers: no new frame has gone out, so
     // the warning stays (unclosable) while the button leaves.
     click_try_again(&mut run);
-    await_starting(&run);
-    assert_eq!(starts.load(Ordering::SeqCst), 3);
+    await_start(&run, &starts, 3);
     let tree = pass_run(&mut run);
     assert_eq!(run.app.keeper.view().published, Some(AS_IS));
     assert!(tree.texts().contains(&warning), "the warning went");
@@ -4490,8 +4497,7 @@ fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() 
         let name = run.app.strings.label("state-action-try-again");
         tab_to(&run.ctx, &mut run.app, &name);
         frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
-        await_starting(&run);
-        assert_eq!(starts.load(Ordering::SeqCst), 2, "{system:?}");
+        await_start(&run, &starts, 2);
         let tree = pass_run(&mut run);
         assert!(
             try_again_at(&tree, &run.app.strings).is_none(),
