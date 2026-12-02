@@ -211,6 +211,8 @@ mod tests {
             normal_camera_app: None,
             start_failure: None,
             camera_unavailable: false,
+            can_reopen: false,
+            reopening: false,
         }
     }
 
@@ -471,6 +473,25 @@ mod tests {
         assert_eq!(shown.sentence, Message::plain("state-badge-check-camera"));
     }
 
+    /// The tray maps the row: a reopen of a running loop's camera reads as
+    /// any start does, whether or not the window is shown.
+    #[test]
+    fn the_tray_of_a_reopening_loop_reads_as_starting() {
+        let input = Facts {
+            camera_unavailable: true,
+            can_reopen: true,
+            reopening: true,
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(window_row(&input), Row::Starting);
+        for wanted in [true, false] {
+            let shown = tray_view(&input, wanted);
+            assert_eq!(shown.glyph, Glyph::HollowMask, "{wanted}");
+            let preparing = Message::plain("state-badge-preparing");
+            assert_eq!(shown.sentence, preparing, "{wanted}");
+        }
+    }
+
     fn is_covered_row(row: Row) -> bool {
         matches!(
             row,
@@ -549,6 +570,8 @@ mod tests {
                 normal_camera_app,
                 start_failure: None,
                 camera_unavailable: false,
+                can_reopen: false,
+                reopening: false,
             };
             (facts, pick(&[false, true], &mut i))
         })

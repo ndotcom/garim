@@ -34,7 +34,7 @@ use std::fs;
 use std::num::NonZeroU8;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -136,6 +136,37 @@ struct ReadingSource {
     clock: Arc<AtomicU64>,
     /// The signals keep the loop while the count is unknown too.
     keep_unknown: bool,
+    /// What each loop's `reopen` and `reopening` are wired to; with `None`
+    /// loops come with neither, as on a backend that cannot reopen.
+    reopens: Option<Reopens>,
+}
+
+/// The test's side of [`Started::reopen`] and [`Started::reopening`]: every
+/// cause a loop's `reopen` is called with is sent on `causes`, and every
+/// `reopening` reads `reopening`, which the test sets and clears as the
+/// capture side would. `reopen` does not set it: a test sets it only once
+/// it has received the cause, so the switch never runs ahead of the
+/// request.
+#[derive(Clone)]
+struct Reopens {
+    causes: std::sync::mpsc::Sender<RetryCause>,
+    reopening: Arc<AtomicBool>,
+}
+
+impl Reopens {
+    fn reopen(&self) -> Box<dyn FnMut(RetryCause) + Send> {
+        let causes = self.causes.clone();
+        Box::new(move |cause| {
+            // The receiver outlives the loop in every test; a send after it
+            // went is a test that ended, and nothing waits for the cause.
+            let _ = causes.send(cause);
+        })
+    }
+
+    fn reopening(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let reopening = Arc::clone(&self.reopening);
+        Arc::new(move || reopening.load(Ordering::SeqCst))
+    }
 }
 
 /// Closes the loop's camera when dropped.
@@ -244,8 +275,8 @@ impl ReadingSource {
             pipeline,
             signals: Arc::new(CountSignals(Arc::clone(&self.count), self.keep_unknown)),
             camera: Box::new(Closes(Arc::clone(&self.camera))),
-            reopen: None,
-            reopening: None,
+            reopen: self.reopens.as_ref().map(Reopens::reopen),
+            reopening: self.reopens.as_ref().map(Reopens::reopening),
         })
     }
 }
@@ -302,6 +333,7 @@ fn reading_source(
         driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown,
+        reopens: None,
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -349,6 +381,19 @@ impl Reading {
     fn refuse_frames(&self) {
         let driver = self.driver.lock().expect("the driver slot");
         driver.as_ref().expect("a virtual camera").set_room(false);
+    }
+
+    /// Posts a capture error of `kind` into the running loop, as a backend
+    /// does when its camera fails. Marked `Retry` so the loop's inference
+    /// thread does not pause the rig's capture timeout before it reads the
+    /// next delivered frame; the window reads only the kind.
+    fn fail_capture(&self, kind: CaptureErrorKind) {
+        let error = StageError {
+            stage: Stage::Capture(kind),
+            recovery: Recovery::Retry,
+        };
+        let mut camera = self.camera.lock().expect("the camera slot");
+        camera.as_mut().expect("the camera is open").fail(error);
     }
 
     /// Sets the reader count and waits until the keeper reports it.
@@ -638,6 +683,8 @@ fn covered_facts() -> Facts {
         normal_camera_app: None,
         start_failure: None,
         camera_unavailable: false,
+        can_reopen: false,
+        reopening: false,
     }
 }
 
@@ -4577,6 +4624,16 @@ fn scripted(
     system: System,
     settings: pipeline::Settings,
 ) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    scripted_with(system, settings, None)
+}
+
+/// As [`scripted`], with loops whose `reopen` and `reopening` are wired to
+/// `reopens` when given.
+fn scripted_with(
+    system: System,
+    settings: pipeline::Settings,
+    reopens: Option<Reopens>,
+) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
     let (steps, script) = std::sync::mpsc::channel();
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
@@ -4589,6 +4646,7 @@ fn scripted(
         driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown: false,
+        reopens,
     };
     let source = Box::new(Scripted {
         steps: script,
@@ -5014,4 +5072,243 @@ fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() 
         let next = at.and_then(|at| order.get(at + 1));
         assert_eq!(next, Some(&Some(name)), "{system:?}: {order:?}");
     }
+}
+
+// 다시 시도 on a running loop's camera row, and 준비 중 while the reopen is
+// unanswered.
+
+/// A shown [`Scripted`] app whose loop can reopen its camera, standing on a
+/// busy camera.
+struct Reopenable {
+    run: Reading,
+    /// Kept so the source's script stays open while the test runs.
+    _steps: std::sync::mpsc::Sender<Step>,
+    starts: Arc<AtomicU64>,
+    /// The causes the loop's `reopen` was called with.
+    causes: std::sync::mpsc::Receiver<RetryCause>,
+    /// What the loop's `reopening` reads; the test plays the capture side.
+    reopening: Arc<AtomicBool>,
+    /// The capture time of the next frame to deliver.
+    millis: u64,
+}
+
+/// The loop runs and has sent frames; then its capture reports a busy
+/// camera, and this waits on the keeper's view until that error stands and
+/// the last composed frame is nothing or the neutral one, which is what the
+/// running camera row needs.
+fn standing_on_a_busy_camera() -> Reopenable {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopening = Arc::new(AtomicBool::new(false));
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::clone(&reopening),
+    };
+    let (mut run, steps, starts) = scripted_with(System::Macos, settings(), Some(reopens));
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    let millis = deliver_until(&run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+    run.fail_capture(CaptureErrorKind::Busy);
+    await_view(&run, |view| {
+        view.status.is_some_and(|status| {
+            status.capture_standing == Some(CaptureErrorKind::Busy)
+                && matches!(status.composed, None | Some(PolicyOutput::Neutral))
+        })
+    });
+    Reopenable {
+        run,
+        _steps: steps,
+        starts,
+        causes,
+        reopening,
+        millis,
+    }
+}
+
+impl Reopenable {
+    /// Waits until the loop's `reopen` is called with the user's cause
+    /// (another cause, such as the keeper's own for a device event, may come
+    /// first and is passed over), then until the keeper finished a turn.
+    fn await_user_reopen(&self) {
+        loop {
+            match self.causes.recv_timeout(GUARD) {
+                Ok(RetryCause::User) => break,
+                Ok(_) => {}
+                Err(error) => panic!("no reopen with the user's cause: {error}"),
+            }
+        }
+        assert!(self.run.app.keeper.wait_for_turn(GUARD));
+    }
+
+    /// Sets what the loop's `reopening` reads, as the capture side would.
+    fn set_reopening(&self, reopening: bool) {
+        self.reopening.store(reopening, Ordering::SeqCst);
+    }
+
+    /// A pass; whether it drew the camera row with its strip and button.
+    fn camera_row_with_button(&mut self) -> bool {
+        let tree = pass_run(&mut self.run);
+        let strip = self.run.app.strings.label("state-strip-cannot-open-camera");
+        badge_is(&self.run, &tree, "state-badge-check-camera")
+            && tree.texts().contains(&strip)
+            && try_again_at(&tree, &self.run.app.strings).is_some()
+    }
+
+    /// A pass; whether it drew 준비 중 with no strip and no button.
+    fn starting_without_button(&mut self) -> bool {
+        let tree = pass_run(&mut self.run);
+        let strip = self.run.app.strings.label("state-strip-cannot-open-camera");
+        badge_is(&self.run, &tree, "state-badge-preparing")
+            && !tree.texts().contains(&strip)
+            && try_again_at(&tree, &self.run.app.strings).is_none()
+    }
+
+    /// Delivers frames until the error no longer stands and a composed
+    /// frame that is not the neutral one is on the keeper's view.
+    fn deliver_until_answered(&mut self) {
+        for _ in 0..40 {
+            self.run.deliver(self.millis);
+            self.millis += 300;
+            let answered = self.run.app.keeper.wait_for_view(
+                |view| {
+                    view.status.is_some_and(|status| {
+                        status.capture_standing.is_none()
+                            && status
+                                .composed
+                                .is_some_and(|policy| policy != PolicyOutput::Neutral)
+                    })
+                },
+                5,
+            );
+            if answered.is_some() {
+                return;
+            }
+        }
+        panic!("the frames never cleared the error");
+    }
+
+    /// Delivers frames, a pass after each, until a pass draws a picture
+    /// that is not the neutral frame; that pass's tree. The preview stopped
+    /// copying while the row drew no picture, so the first pass that asks
+    /// again finds none yet. Each step waits for a frame composed after its
+    /// delivery.
+    fn pictured(&mut self) -> Tree {
+        for _ in 0..40 {
+            let view = self.run.app.keeper.view();
+            let before = view.status.map_or(0, |status| status.composed_frames);
+            self.run.deliver(self.millis);
+            self.millis += 300;
+            await_view(&self.run, |view| {
+                view.status
+                    .is_some_and(|status| status.composed_frames > before)
+            });
+            let tree = pass_run(&mut self.run);
+            let picture = self.run.app.preview.picture_policy();
+            if picture.is_some_and(|policy| policy != PolicyOutput::Neutral) {
+                return tree;
+            }
+        }
+        panic!("no picture came back");
+    }
+}
+
+#[test]
+fn try_again_on_a_running_loops_camera_row_asks_for_one_reopen_with_the_users_cause() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    // The same loop runs on: a reopen, not a restart.
+    let view = rig.run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Running);
+    assert_eq!(view.generation, 1);
+    assert_eq!(rig.starts.load(Ordering::SeqCst), 1);
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "one click, a second reopen");
+}
+
+#[test]
+fn after_the_press_the_row_reads_starting_until_the_stream_answers() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    // The warm-up bound passed with the error still standing.
+    rig.set_reopening(false);
+    assert!(rig.camera_row_with_button(), "the row did not return");
+    // Another press; then the stream answers with frames.
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    rig.deliver_until_answered();
+    rig.set_reopening(false);
+    let tree = rig.pictured();
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    assert!(!badge_is(&rig.run, &tree, "state-badge-check-camera"));
+    assert!(!badge_is(&rig.run, &tree, "state-badge-preparing"));
+}
+
+/// As on a failed start's row: the dialog opens in the pass that releases
+/// the click, so the app's own state must refuse it.
+#[test]
+fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen() {
+    let mut rig = standing_on_a_busy_camera();
+    let tree = pass_run(&mut rig.run);
+    let at = try_again_at(&tree, &rig.run.app.strings).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let run = &mut rig.run;
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "reopened under the dialog");
+}
+
+/// Enter on the focused button asks once; the button then leaves with the
+/// row, so a second Enter has nothing to press.
+#[test]
+fn enter_on_the_running_camera_rows_button_asks_once() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    let name = rig.run.app.strings.label("state-action-try-again");
+    tab_to(&rig.run.ctx, &mut rig.run.app, &name);
+    frame(&rig.run.ctx, key(Key::Enter), |ui| rig.run.app.both(ui));
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    frame(&rig.run.ctx, key(Key::Enter), |ui| rig.run.app.both(ui));
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "the second Enter reopened");
+}
+
+/// The tray's facts, built without a drawn pass, carry the two facts from
+/// the same view as the rest.
+#[test]
+fn unseen_facts_carry_the_two_reopen_facts() {
+    let mut rig = standing_on_a_busy_camera();
+    let now = Instant::now();
+    let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
+    assert!(facts.can_reopen && !facts.reopening, "{facts:?}");
+    assert_eq!(window_view(&facts).row, Row::CameraCannotOpen);
+    rig.set_reopening(true);
+    let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
+    assert!(facts.can_reopen && facts.reopening, "{facts:?}");
+    assert_eq!(window_view(&facts).row, Row::Starting);
 }

@@ -481,7 +481,9 @@ impl App {
             self.choose(next, now.0);
         }
         // Not under a dialog either, for the same reason. One press is one
-        // retry; the row and its button leave while the start runs.
+        // retry: after a failed start it starts the loop again, and on a
+        // running loop's camera row it asks that loop to reopen its camera.
+        // Either way the row and its button leave while that runs.
         if main.try_again && !self.dialog_open() {
             self.keeper.retry(RetryCause::User);
         }

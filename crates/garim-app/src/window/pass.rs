@@ -85,6 +85,8 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
             status.and_then(|status| status.capture_standing),
             Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound)
         ),
+        can_reopen: view.can_reopen,
+        reopening: view.reopening,
     }
 }
 
@@ -774,6 +776,27 @@ mod tests {
             assert_eq!(read, unavailable, "{kind:?}");
         }
         assert!(!facts(&running(), Liveness::Live, None).camera_unavailable);
+    }
+
+    #[test]
+    fn facts_carry_whether_the_loop_can_reopen_and_is_reopening() {
+        for (can_reopen, reopening) in [(false, false), (true, false), (true, true)] {
+            let view = LoopView {
+                can_reopen,
+                reopening,
+                ..standing(CaptureErrorKind::Busy)
+            };
+            let read = facts(&view, Liveness::Live, None);
+            assert_eq!((read.can_reopen, read.reopening), (can_reopen, reopening));
+        }
+        let view = LoopView {
+            can_reopen: true,
+            reopening: true,
+            ..standing(CaptureErrorKind::Busy)
+        };
+        assert_eq!(row_of(&view), Row::Starting);
+        let read = facts(&idle(), Liveness::NotStarted, None);
+        assert!(!read.can_reopen && !read.reopening);
     }
 
     #[test]

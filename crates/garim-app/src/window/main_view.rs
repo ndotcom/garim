@@ -479,6 +479,8 @@ mod tests {
             normal_camera_app: None,
             start_failure: None,
             camera_unavailable: false,
+            can_reopen: false,
+            reopening: false,
         }
     }
 
