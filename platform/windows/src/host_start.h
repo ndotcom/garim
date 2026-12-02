@@ -2,21 +2,25 @@
 //
 // The filter starts the host (ADR-0012 item 2, ADR-0021 "Starting the
 // host"): once per streaming run that finds no readers table, as a detached
-// process, from a thread-pool work item, never from a COM call or the
-// streaming thread itself.
+// process. The creation of the process runs off the streaming thread, as a
+// thread-pool work item, and never in a COM call. The decision runs on the
+// streaming thread, once per run and only after the pacing gap allowed it:
+// the token's facts (the shell window's process among them; the first such
+// read loads user32 on that thread and makes it a GUI thread), one registry
+// read and one allocation of the request.
 //
 // What decides, in order: one start per kStartGapMs per process (one word
 // shared by every filter of the process, as launchd spawns a job at most
 // once per ThrottleInterval, 10 s, launchd.plist(5)); then the consumer's
 // own token, row by row (first_refusal); then the host's path, a REG_SZ
 // value under HKLM in the 64-bit view whose names the generated header
-// holds. No value, no start: the value is the switch, and only the
-// installer writes it. A refusal starts nothing and the placeholder says
-// "Garim is not running".
+// holds, naming a file on a fixed local disk. No value, no start: the value is
+// the switch, and only the installer writes it. A refusal starts nothing and
+// the placeholder says "Garim is not running".
 //
-// Every target is a parameter (registry root, key, the facts, the
-// submitter), so tests call the same code the product does; the product's
-// one call site is Filter::stream, through product_start_step.
+// Every target is a parameter (registry root, key, the facts, the drive
+// type, the submitter), so tests call the same code the product does; the
+// product's one call site is Filter::stream, through product_start_step.
 #pragma once
 
 #include <windows.h>
@@ -110,15 +114,21 @@ struct StartRequest {
 bool read_host_path(HKEY root, const wchar_t *key, const wchar_t *value,
                     StartRequest &request) noexcept;
 
+// The product's drive lookup: GetDriveTypeW of `root` (`X:\`) is
+// DRIVE_FIXED.
+bool drive_is_fixed(const wchar_t *root) noexcept;
+
 // Fills line and directory from path. False: the path is not `X:\...` (a
-// letter, a colon, a backslash) or `\\server\share\...` (a device path
-// `\\?\` or `\\.\` and a UNC path without a share are refused); a quote in
-// it; a last component that is not `file_name` (ignoring case); or the line
-// with its NUL exceeds kLineChars. The directory is the path up to its last
-// backslash, keeping that backslash when what is left is a drive's or a
-// share's root.
-bool build_command_line(StartRequest &request,
-                        const wchar_t *file_name) noexcept;
+// letter, a colon, a backslash; so nothing starting with `\\`: a share,
+// `\\?\`, `\\.\`); a quote in it; a last component that is not `file_name`
+// (ignoring case); `is_fixed` says the drive's root `X:\` is not a fixed
+// disk (a mapped network drive or a removable one: a host on a share would
+// make the consumer open a network connection, which Garim's no-network
+// rule forbids); or the line with its NUL exceeds kLineChars. The directory
+// is the path up to its last backslash, keeping that backslash when what is
+// left is the drive's root.
+bool build_command_line(StartRequest &request, const wchar_t *file_name,
+                        bool (*is_fixed)(const wchar_t *root)) noexcept;
 
 // CreateProcessW: the path as the application and quoted in the line, no
 // handle inherited, the environment of the filter's own token as a new
@@ -162,8 +172,9 @@ StepOutcome start_step(uint64_t now, uint64_t gap_ticks,
                        std::atomic<uint64_t> &under_way, const StartDeps &deps,
                        uint64_t &stamp, Refusal &reason) noexcept;
 
-// The product's dependencies: the process token, HKLM with the generated
-// names, submit_start, the module's two words.
+// The product's dependencies: the process token, opened by the session row
+// (so a step inside the pacing gap opens nothing), HKLM with the generated
+// names, drive_is_fixed, submit_start, the module's two words.
 struct ProductTarget {
   HKEY root;
   const wchar_t *key;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The child host_start_test starts under the host's file name: it reports
-// its command line, directory, environment, error mode, priority class, job
-// and whether the test's inheritable handle is usable in it, then waits for
+// its command line, directory, environment, error mode, priority class, job,
+// parent, standard handles and whether the test's inheritable handle is
+// usable in it, then waits for
 // the test's "done" event or the test's exit and leaves with a fixed code,
 // so a test that dies leaves no child behind.
 //
@@ -11,6 +12,8 @@
 // need the window station to initialise.
 
 #include "start_report.h"
+
+#include <tlhelp32.h>
 
 #include <cstdlib>
 #include <cwchar>
@@ -46,8 +49,49 @@ bool has_variable(const wchar_t *name) {
          GetLastError() != ERROR_ENVVAR_NOT_FOUND;
 }
 
+DWORD parent_pid() {
+  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  PROCESSENTRY32W entry{};
+  entry.dwSize = sizeof(entry);
+  DWORD parent = 0;
+  for (BOOL more = Process32FirstW(snapshot, &entry); more;
+       more = Process32NextW(snapshot, &entry)) {
+    if (entry.th32ProcessID == GetCurrentProcessId()) {
+      parent = entry.th32ParentProcessID;
+      break;
+    }
+  }
+  CloseHandle(snapshot);
+  return parent;
+}
+
+// Each standard handle's value, and whether that value is a handle in this
+// process (a value copied from the parent without inheritance is not; one
+// that collides with a handle of this process's own fails the test falsely,
+// never passes it falsely).
+void fill_standard_handles(StartReport &r) {
+  const DWORD which[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+                          STD_ERROR_HANDLE};
+  r.std_valid = 0;
+  for (int i = 0; i < 3; ++i) {
+    HANDLE handle = GetStdHandle(which[i]);
+    r.std_handles[i] =
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    DWORD flags = 0;
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE &&
+        GetHandleInformation(handle, &flags)) {
+      r.std_valid |= 1u << i;
+    }
+  }
+}
+
 void fill(StartReport &r) {
   r.pid = GetCurrentProcessId();
+  r.parent_pid = parent_pid();
+  fill_standard_handles(r);
   r.error_mode = GetErrorMode();
   r.priority_class = GetPriorityClass(GetCurrentProcess());
   BOOL in_job = FALSE;

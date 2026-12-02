@@ -687,14 +687,19 @@ This replaces the provisional "Starting the host" of the decision and
 narrows three of its sentences. Wording entered on the maintainer's word of
 2026-12-02 to proceed, to be reviewed by them. The measurements are in
 `docs/roadmap.md`; they were taken in session 0 of the test guest, with
-built tokens, and the rows that need a logged-on desktop are listed there
-as hands-on.
+built tokens, and the token rows again on a logged-on desktop of the
+guest, as a standard user and as an administrator with account control on
+(both halves of the split token), where each row answered as written
+here. A reader's graph starting a real host has not been run.
 
 - **Where the host is.** The installer writes the full path of the host's
   executable as a `REG_SZ` value `HostPath` under
   `HKEY_LOCAL_MACHINE\SOFTWARE\Garim`. The filter reads it in the 64-bit
   view from every architecture, with no expansion of environment strings,
-  and uses it only when it is absolute, holds no quotation mark and ends in
+  and uses it only when it names a file on a fixed local disk by drive
+  letter (a network path would make the reader's process open a network
+  connection, which Garim's rule on networking forbids; a removable or
+  mapped drive is refused with it), holds no quotation mark and ends in
   the host's file name. The names are provisional until the installer's
   design (ADR-0019) and are defined once, in the generated header
   (`GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE`, `GARIM_HOST_FILE_NAME`,
@@ -737,7 +742,10 @@ as hands-on.
   L121, L140-144; Raymond Chen, "The Old New Thing", 2013-11-07). One
   `CreateProcessW`: the path as the application name, the command line the
   quoted path and the argument, which carries nothing else (ADR-0012); no
-  handles inherited; the path's directory as the working directory; an
+  handles inherited (the host's parent is the reader, so the reader's
+  process id can be read by the host: the host never looks at its parent;
+  starting it with the shell as its parent would hide that and is a
+  possible later design); the path's directory as the working directory; an
   environment built for the user and not the reader's
   (`CreateEnvironmentBlock` with the process's own token and no
   inheritance, as Firefox's `PostUpdateEnvironment.cpp` L19-30 at
@@ -810,7 +818,15 @@ as hands-on.
   seen a header say "starting" does not start the host itself. A filter of
   an older layout kept loaded across an upgrade finds its own table's name
   absent while a newer host runs and starts a second host at each run; a
-  host started with the argument that finds another instance writes one
-  log line and ends, with no window and no notice. While the session's
-  shell has no window (it is restarting, or the session has another kind
-  of shell) nothing is started.
+  host started with the argument that finds another instance is to write
+  one log line and end, with no window and no notice. That, and accepting
+  the argument at all, is the app's half, which does not exist yet: until
+  it does, a host started by the filter ends at once with a usage error,
+  and the reader shows the neutral frame for the allowance and then
+  "Garim is not running"; the installer writes the value only after the
+  app's half exists. A host that could not leave the reader's job (the
+  second try) lives under that job's limits and ends with the reader if
+  the job kills on close. While the session's shell has no window (it is
+  restarting, or the session has another kind of shell) nothing is
+  started, and a refusal lasts for the run: such a reader starts no host
+  until its next run.

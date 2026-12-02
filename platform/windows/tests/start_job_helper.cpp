@@ -19,7 +19,8 @@ int wmain(int argc, wchar_t **argv) {
   }
   std::unique_ptr<garim::StartRequest> request(new garim::StartRequest);
   wcsncpy_s(request->path, argv[1], _TRUNCATE);
-  if (!garim::build_command_line(*request, GARIM_HOST_FILE_NAME)) {
+  if (!garim::build_command_line(*request, GARIM_HOST_FILE_NAME,
+                                 garim::drive_is_fixed)) {
     std::printf("start_job_helper: path refused\n");
     return 65;
   }

@@ -6,16 +6,24 @@
 // registry keys under test names, and starts a real child (start_child.exe,
 // copied under the host's file name) that reports what it was given.
 //
-// What no test here can show, and why: a medium process reading the shell's
-// token user as its own needs a logged-on desktop (the runners and the test
-// guest run in session 0); TokenElevationTypeFull needs a split token; a real
-// consumer starting a real host needs both. The module reference a start in
-// flight holds is kept by review: a test executable links the code
-// statically, so the pin would be the test's own image.
+// Where each row is read: the hosted CI runners are a logged-on desktop
+// (session 2, a shell window) with account control off, at high integrity
+// with the elevation type Default, so no row refuses there and the product
+// step runs end to end (HKLM written, a child started through the thread
+// pool); the Full type and a filtered medium token are not present there.
+// The test guest runs this over SSH in session 0 (no shell window: the
+// shell-less row) and, through an interactive scheduled task, on a logged-on
+// desktop as an administrator with account control on (run level Limited:
+// medium, the Limited type, the session's user; Highest: high, the Full
+// type, refused). A real consumer's graph starting a real host is not run.
+// The module reference a start in flight holds is kept by review: a test
+// executable links the code statically, so the pin would be the test's own
+// image.
 
 #include "check.h"
 #include "garim_transport.h"
 #include "host_start.h"
+#include "module.h"
 #include "start_report.h"
 
 #include <aclapi.h>
@@ -243,12 +251,30 @@ void two_callers_sharing_a_word_share_the_gap() {
 
 const wchar_t *const kFile = GARIM_HOST_FILE_NAME;
 
+// The drive lookup the pure tests pass: M: is a mapped network drive, R: a
+// removable one, every other letter a fixed disk. It keeps the root it was
+// last asked about.
+wchar_t g_asked_root[4] = {};
+
+bool fake_is_fixed(const wchar_t *root) {
+  wcsncpy_s(g_asked_root, root, _TRUNCATE);
+  switch (root[0]) {
+  case L'M':
+    return false; // GetDriveTypeW: DRIVE_REMOTE
+  case L'R':
+    return false; // GetDriveTypeW: DRIVE_REMOVABLE
+  default:
+    return true;
+  }
+}
+
 struct Request {
   std::unique_ptr<StartRequest> r{new StartRequest};
   explicit Request(const std::wstring &path) {
     wcsncpy_s(r->path, path.c_str(), _TRUNCATE);
+    g_asked_root[0] = L'\0';
   }
-  bool build() { return build_command_line(*r, kFile); }
+  bool build() { return build_command_line(*r, kFile, fake_is_fixed); }
 };
 
 void the_line_quotes_the_path_and_ends_with_the_argument() {
@@ -271,10 +297,14 @@ void a_rooted_path_without_a_drive_is_refused() {
   CHECK(!Request(L"\\Garim\\garim-app.exe").build());
 }
 
-void a_unc_path_is_accepted() {
-  Request q(L"\\\\server\\share\\Garim\\garim-app.exe");
-  CHECK(q.build());
-  CHECK(std::wstring(q.r->directory) == L"\\\\server\\share\\Garim");
+// A host on a share would make the consumer open a network connection.
+void a_unc_path_is_refused() {
+  CHECK(!Request(L"\\\\server\\share\\Garim\\garim-app.exe").build());
+  CHECK(!Request(L"\\\\server\\share\\garim-app.exe").build());
+}
+
+void a_long_unc_path_is_refused() {
+  CHECK(!Request(L"\\\\?\\UNC\\server\\share\\garim-app.exe").build());
 }
 
 void a_quote_in_the_path_is_refused() {
@@ -320,21 +350,43 @@ void a_host_at_a_drives_root_runs_in_the_root() {
   CHECK(std::wstring(q.r->directory) == L"D:\\");
 }
 
-void a_host_at_a_shares_root_runs_in_the_share() {
-  Request q(L"\\\\server\\share\\garim-app.exe");
-  CHECK(q.build());
-  CHECK(std::wstring(q.r->directory) == L"\\\\server\\share\\");
-}
-
 void a_device_path_is_refused() {
   CHECK(!Request(L"\\\\?\\C:\\Garim\\garim-app.exe").build());
   CHECK(!Request(L"\\\\.\\C:\\Garim\\garim-app.exe").build());
 }
 
-void a_unc_path_without_a_share_is_refused() {
-  CHECK(!Request(L"\\\\server\\garim-app.exe").build());
-  CHECK(!Request(L"\\\\server\\\\garim-app.exe").build());
-  CHECK(!Request(L"\\\\\\share\\garim-app.exe").build());
+void a_mapped_network_drive_is_refused() {
+  CHECK(!Request(L"M:\\Garim\\garim-app.exe").build());
+  CHECK(std::wstring(g_asked_root) == L"M:\\");
+}
+
+void a_removable_drive_is_refused() {
+  CHECK(!Request(L"R:\\Garim\\garim-app.exe").build());
+  CHECK(std::wstring(g_asked_root) == L"R:\\");
+}
+
+void a_fixed_drive_is_accepted() {
+  Request q(L"C:\\Garim\\garim-app.exe");
+  CHECK(q.build());
+  CHECK(std::wstring(g_asked_root) == L"C:\\");
+}
+
+// The product's own lookup: the system drive is a fixed disk, and a letter
+// with no drive behind it is not.
+void the_products_lookup_finds_the_system_drive_fixed() {
+  wchar_t windows[MAX_PATH];
+  CHECK(GetSystemWindowsDirectoryW(windows, MAX_PATH) >= 3);
+  const wchar_t system_root[] = {windows[0], L':', L'\\', L'\0'};
+  CHECK(drive_is_fixed(system_root));
+  const DWORD drives = GetLogicalDrives();
+  for (int i = 25; i >= 0; --i) {
+    if ((drives & (1u << i)) == 0) {
+      const wchar_t absent[] = {static_cast<wchar_t>(L'A' + i), L':', L'\\',
+                                L'\0'};
+      CHECK(!drive_is_fixed(absent));
+      break;
+    }
+  }
 }
 
 // --- The per-run step -------------------------------------------------------
@@ -518,6 +570,23 @@ void a_value_of_the_largest_size_is_read_and_one_more_refused() {
   CHECK(!key.read(*request));
 }
 
+// RegGetValueW returns the whole value; the path is what precedes the first
+// NUL, and that string passes or fails the command line on its own merits.
+void a_value_with_an_embedded_nul_is_cut_at_it() {
+  TestKey key(L"nul");
+  const wchar_t passes[] = L"C:\\Garim\\garim-app.exe\0D:\\other.exe";
+  CHECK(key.write(REG_SZ, passes, sizeof(passes)) == ERROR_SUCCESS);
+  Request q(L"");
+  CHECK(key.read(*q.r));
+  CHECK(std::wstring(q.r->path) == L"C:\\Garim\\garim-app.exe");
+  CHECK(q.build());
+  const wchar_t fails[] = L"C:\\Garim\\cmd.exe\0\\garim-app.exe";
+  CHECK(key.write(REG_SZ, fails, sizeof(fails)) == ERROR_SUCCESS);
+  CHECK(key.read(*q.r));
+  CHECK(std::wstring(q.r->path) == L"C:\\Garim\\cmd.exe");
+  CHECK(!q.build());
+}
+
 bool in_ci() {
   char value[8] = {};
   size_t length = 0;
@@ -559,7 +628,7 @@ void with_no_path_value_nothing_is_submitted() {
                        [](void *c, StartRequest &r) {
                          auto *ctx = static_cast<Context *>(c);
                          return ctx->key->read(r) &&
-                                build_command_line(r, kFile);
+                                build_command_line(r, kFile, fake_is_fixed);
                        },
                        [](void *c, StartRequest *r) {
                          ++static_cast<Context *>(c)->step->submits;
@@ -770,16 +839,32 @@ void the_tokens_integrity_is_what_the_job_measured() {
   CHECK(facts.ok[1] && facts.rid == expected);
 }
 
-void a_session_without_a_shell_reads_as_another_user() {
+// Session 0 over SSH (the guest's service runs): no shell window, so the
+// row reads "another user".
+void without_a_shell_the_user_reads_as_another() {
   Owned token(own_token(TOKEN_QUERY));
   if (a_shell_window_exists()) {
     std::printf("  NOT TESTED here: a shell window exists (a logged-on "
-                "desktop); session_user_is read %d\n",
-                session_user_is(token.handle));
-    CHECK(!in_ci()); // until the runner's facts are recorded
+                "desktop), so there is no shell-less session to read\n");
     return;
   }
   CHECK(!session_user_is(token.handle));
+}
+
+// A logged-on desktop (the hosted CI runners, the guest's desktop session):
+// the test runs as the shell's user, so its own token is the session's user.
+// The runners are such a desktop (shell window 1, session 2), so under CI a
+// missing shell window fails.
+void on_a_desktop_the_users_own_token_is_the_sessions_user() {
+  Owned token(own_token(TOKEN_QUERY));
+  if (!a_shell_window_exists()) {
+    std::printf("  %s: no shell window (session 0 or no logged-on "
+                "desktop), so the positive row cannot be read\n",
+                in_ci() ? "FAILED" : "NOT TESTED here");
+    CHECK(!in_ci());
+    return;
+  }
+  CHECK(session_user_is(token.handle));
 }
 
 std::wstring child_directory();
@@ -980,9 +1065,15 @@ std::wstring child_image() {
   return child_directory() + L"\\" + GARIM_HOST_FILE_NAME;
 }
 
-std::wstring with_backslashes(std::wstring path) {
-  std::replace(path.begin(), path.end(), L'/', L'\\');
-  return path;
+// The helper executables are found beside this test's own image (the build
+// puts them there; a copy of the three elsewhere, as the guest's desktop
+// runs make, works the same way).
+std::wstring beside_this_test(const wchar_t *file_name) {
+  wchar_t path[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+  std::wstring directory(path, length < MAX_PATH ? length : 0);
+  directory.resize(directory.find_last_of(L'\\') + 1);
+  return directory + file_name;
 }
 
 bool g_image_ready = false;
@@ -1023,7 +1114,7 @@ bool prepare_child_image() {
   }
   remove_ended_runs_directories(); // a leftover of this pid's name included
   if (!CreateDirectoryW(child_directory().c_str(), nullptr) ||
-      !CopyFileW(with_backslashes(L"" GARIM_START_CHILD).c_str(),
+      !CopyFileW(beside_this_test(L"" GARIM_START_CHILD).c_str(),
                  child_image().c_str(), FALSE)) {
     std::printf("  cannot copy the child: error %lu\n", GetLastError());
     return false;
@@ -1137,7 +1228,7 @@ bool start_child(test::StartReport &out) {
   const uint32_t number = next_start();
   auto request = std::make_unique<StartRequest>();
   wcsncpy_s(request->path, child_image().c_str(), _TRUNCATE);
-  CHECK(build_command_line(*request, kFile));
+  CHECK(build_command_line(*request, kFile, drive_is_fixed));
   const StartResult result = start(*request);
   if (result.step != StartStep::None) {
     std::printf("  start failed at step %d, error %lu\n",
@@ -1156,6 +1247,41 @@ void the_child_gets_only_the_argument() {
     std::printf("  got %ls\n", r.command_line);
   }
   CHECK(expected == r.command_line);
+}
+
+// The test's own standard handles are made inheritable objects first, so a
+// start that passed STARTF_USESTDHANDLES or inherited handles would hand
+// them down.
+void the_child_gets_no_standard_handle_of_the_consumer() {
+  SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+  HANDLE read_end = nullptr;
+  HANDLE write_end = nullptr;
+  CHECK(CreatePipe(&read_end, &write_end, &inherit, 0));
+  Owned in(read_end);
+  Owned out(write_end);
+  const DWORD which[3] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+                          STD_ERROR_HANDLE};
+  const HANDLE mine[3] = {read_end, write_end, g_children.inheritable};
+  HANDLE saved[3] = {};
+  for (int i = 0; i < 3; ++i) {
+    saved[i] = GetStdHandle(which[i]);
+    SetStdHandle(which[i], mine[i]);
+  }
+  test::StartReport r{};
+  const bool started = start_child(r);
+  for (int i = 0; i < 3; ++i) {
+    SetStdHandle(which[i], saved[i]);
+  }
+  CHECK(started);
+  for (int i = 0; i < 3; ++i) {
+    const auto value = static_cast<uintptr_t>(r.std_handles[i]);
+    std::printf("  standard handle %d: 0x%llx, a handle in the child: %u\n", i,
+                static_cast<unsigned long long>(value),
+                (r.std_valid >> i) & 1u);
+    CHECK(value == 0 ||
+          value == reinterpret_cast<uintptr_t>(INVALID_HANDLE_VALUE) ||
+          ((r.std_valid >> i) & 1u) == 0);
+  }
 }
 
 void the_child_does_not_get_the_consumers_environment() {
@@ -1200,7 +1326,7 @@ void a_failed_start_clears_the_word() {
   auto *request = new StartRequest;
   swprintf_s(request->path, kLineChars, L"%ls\\missing\\%ls",
              child_directory().c_str(), kFile);
-  CHECK(build_command_line(*request, kFile));
+  CHECK(build_command_line(*request, kFile, drive_is_fixed));
   request->stamp = 7;
   request->under_way = &word;
   run_start(request); // deletes it
@@ -1212,11 +1338,150 @@ void a_failed_start_leaves_another_stamp_alone() {
   auto *request = new StartRequest;
   swprintf_s(request->path, kLineChars, L"%ls\\missing\\%ls",
              child_directory().c_str(), kFile);
-  CHECK(build_command_line(*request, kFile));
+  CHECK(build_command_line(*request, kFile, drive_is_fixed));
   request->stamp = 7;
   request->under_way = &word;
   run_start(request);
   CHECK(word.load() == 9);
+}
+
+// Static: if the wait below gives up, the work item may still write it.
+std::atomic<uint64_t> g_pool_word{0};
+
+void a_submitted_start_that_fails_clears_the_word_from_the_pool() {
+  g_pool_word = 11;
+  auto *request = new StartRequest;
+  swprintf_s(request->path, kLineChars, L"%ls\\missing\\%ls",
+             child_directory().c_str(), kFile);
+  CHECK(build_command_line(*request, kFile, drive_is_fixed));
+  request->stamp = 11;
+  request->under_way = &g_pool_word;
+  if (!submit_start(request)) {
+    delete request;
+    CHECK(false);
+    return;
+  }
+  // Bounded, as the other waits on a child: 30 s, yielding, never sleeping.
+  const ULONGLONG deadline = GetTickCount64() + 30000;
+  while (g_pool_word.load() != 0 && GetTickCount64() < deadline) {
+    SwitchToThread();
+  }
+  CHECK(g_pool_word.load() == 0);
+}
+
+// It writes HKEY_LOCAL_MACHINE\SOFTWARE\Garim and starts a process, so it
+// runs only on a CI runner: `CI` set and `GITHUB_ACTIONS` "true". Anywhere
+// else it prints why and does nothing, so no real machine is left a
+// HostPath naming a test child.
+bool on_a_ci_runner() {
+  char value[8] = {};
+  size_t length = 0;
+  return in_ci() && getenv_s(&length, value, "GITHUB_ACTIONS") == 0 &&
+         std::strcmp(value, "true") == 0;
+}
+
+// The product's key, created by this test or not touched at all: a key that
+// exists already (and so any value in it) is never opened for writing. What
+// it created, it deletes on every exit path.
+struct ProductKey {
+  HKEY key = nullptr;
+  LSTATUS status = ERROR_SUCCESS;
+  bool created = false;
+  ProductKey() {
+    DWORD disposition = 0;
+    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, GARIM_HOST_PATH_KEY, 0,
+                             nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                             nullptr, &key, &disposition);
+    created = status == ERROR_SUCCESS && disposition == REG_CREATED_NEW_KEY;
+    if (status == ERROR_SUCCESS && !created) {
+      RegCloseKey(key); // it existed: opened, nothing written
+      key = nullptr;
+    }
+  }
+  ProductKey(const ProductKey &) = delete;
+  ProductKey &operator=(const ProductKey &) = delete;
+  LSTATUS set(const std::wstring &path) const {
+    return RegSetValueExW(
+        key, GARIM_HOST_PATH_VALUE, 0, REG_SZ,
+        reinterpret_cast<const BYTE *>(path.c_str()),
+        static_cast<DWORD>((path.size() + 1) * sizeof(wchar_t)));
+  }
+  ~ProductKey() {
+    if (!created) {
+      return;
+    }
+    RegDeleteValueW(key, GARIM_HOST_PATH_VALUE);
+    RegCloseKey(key);
+    const LSTATUS removed = RegDeleteKeyExW(
+        HKEY_LOCAL_MACHINE, GARIM_HOST_PATH_KEY, KEY_WOW64_64KEY, 0);
+    if (removed != ERROR_SUCCESS) {
+      std::printf("  could not delete HKLM\\%ls: error %ld\n",
+                  GARIM_HOST_PATH_KEY, static_cast<long>(removed));
+      ++test::failures;
+    }
+  }
+};
+
+// The product's whole path: product_start_step reads the HKLM value, decides
+// on this process's token, stamps g_start_under_way and submits to the
+// thread pool, whose work item starts the child. g_start_pacing is the
+// module's process-wide word and this is the only test that uses it (every
+// other test passes a word of its own), so nothing before it has used the
+// gap; the second call, inside the gap, must be NotYet.
+void the_product_step_starts_the_child_named_by_hklm() {
+  if (!on_a_ci_runner()) {
+    std::printf("  NOT TESTED here: it writes HKEY_LOCAL_MACHINE\\SOFTWARE\\"
+                "Garim, only done on a CI runner (CI and GITHUB_ACTIONS=true)"
+                "\n");
+    return;
+  }
+  Owned token(own_token(TOKEN_QUERY));
+  const ReadFacts facts(token.handle);
+  if (facts.refusal != Refusal::None || g_children.view == nullptr) {
+    facts.print("this process refuses or has no children's objects");
+    CHECK(false);
+    return;
+  }
+  ProductKey key;
+  if (!key.created) {
+    std::printf(
+        "  HKLM\\%ls %ls (error %ld): nothing written\n", GARIM_HOST_PATH_KEY,
+        key.status == ERROR_SUCCESS ? L"exists already" : L"cannot be created",
+        static_cast<long>(key.status));
+    CHECK(false);
+    return;
+  }
+  if (key.set(child_image()) != ERROR_SUCCESS) {
+    CHECK(false);
+    return;
+  }
+  LARGE_INTEGER frequency{};
+  LARGE_INTEGER now{};
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&now);
+  const uint64_t gap =
+      static_cast<uint64_t>(frequency.QuadPart) * kStartGapMs / 1000;
+  const uint32_t number = next_start();
+  uint64_t stamp = 0;
+  Refusal reason = Refusal::None;
+  const StepOutcome outcome = product_start_step(
+      static_cast<uint64_t>(now.QuadPart), gap, stamp, reason);
+  std::printf("  outcome %d, refusal %d\n", static_cast<int>(outcome),
+              static_cast<int>(reason));
+  CHECK(outcome == StepOutcome::Submitted);
+  test::StartReport r{};
+  if (outcome != StepOutcome::Submitted || !await_report(number, r)) {
+    CHECK(false);
+    return;
+  }
+  const std::wstring expected =
+      L"\"" + child_image() + L"\" " GARIM_STARTED_BY_CAMERA_ARGUMENT;
+  CHECK(expected == r.command_line);
+  CHECK(r.parent_pid == GetCurrentProcessId());
+  CHECK(stamp != 0 && g_start_under_way.load() == stamp);
+  uint64_t again = 0;
+  CHECK(product_start_step(static_cast<uint64_t>(now.QuadPart) + 1, gap, again,
+                           reason) == StepOutcome::NotYet);
 }
 
 // Starts start_job_helper, suspended, inside `job`, lets it call start()
@@ -1226,7 +1491,7 @@ bool start_through_helper(HANDLE job, test::StartReport &out) {
     return false;
   }
   const uint32_t number = next_start();
-  const std::wstring helper = with_backslashes(L"" GARIM_START_JOB_HELPER);
+  const std::wstring helper = beside_this_test(L"" GARIM_START_JOB_HELPER);
   std::wstring line = L"\"" + helper + L"\" \"" + child_image() + L"\"";
   STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
@@ -1367,7 +1632,8 @@ int main(int argc, char **argv) {
   RUN(a_restricted_copy_of_the_token_reads_as_restricted);
   RUN(a_low_copy_of_the_token_reads_as_low);
   RUN(the_tokens_integrity_is_what_the_job_measured);
-  RUN(a_session_without_a_shell_reads_as_another_user);
+  RUN(without_a_shell_the_user_reads_as_another);
+  RUN(on_a_desktop_the_users_own_token_is_the_sessions_user);
   RUN(the_elevation_type_agrees_with_the_linked_token);
   RUN(a_filtered_copy_reads_a_valid_elevation_type);
   RUN(the_virtualization_reader_reads_an_enabled_token);
@@ -1389,16 +1655,19 @@ int main(int argc, char **argv) {
   RUN(a_relative_path_is_refused);
   RUN(a_drive_relative_path_is_refused);
   RUN(a_rooted_path_without_a_drive_is_refused);
-  RUN(a_unc_path_is_accepted);
+  RUN(a_unc_path_is_refused);
+  RUN(a_long_unc_path_is_refused);
   RUN(a_quote_in_the_path_is_refused);
   RUN(a_path_to_another_file_name_is_refused);
   RUN(the_file_name_is_compared_ignoring_case);
   RUN(a_line_of_exactly_the_limit_is_accepted_and_one_more_refused);
   RUN(the_directory_is_the_path_up_to_its_last_backslash);
   RUN(a_host_at_a_drives_root_runs_in_the_root);
-  RUN(a_host_at_a_shares_root_runs_in_the_share);
   RUN(a_device_path_is_refused);
-  RUN(a_unc_path_without_a_share_is_refused);
+  RUN(a_mapped_network_drive_is_refused);
+  RUN(a_removable_drive_is_refused);
+  RUN(a_fixed_drive_is_accepted);
+  RUN(the_products_lookup_finds_the_system_drive_fixed);
   RUN(pacing_is_asked_before_anything_is_read);
   RUN(a_refusal_reads_no_path_and_submits_nothing);
   RUN(no_path_is_a_refusal);
@@ -1412,6 +1681,7 @@ int main(int argc, char **argv) {
   RUN(an_expand_string_value_is_no_path);
   RUN(a_value_without_its_terminator_is_read_terminated);
   RUN(a_value_of_the_largest_size_is_read_and_one_more_refused);
+  RUN(a_value_with_an_embedded_nul_is_cut_at_it);
   RUN(the_64_bit_view_is_read_from_an_x86_build);
   RUN(an_app_container_childs_token_reads_as_app_container);
   const bool children = set_up_children();
@@ -1422,11 +1692,14 @@ int main(int argc, char **argv) {
   }
   RUN(the_child_gets_only_the_argument);
   RUN(the_child_does_not_get_the_consumers_environment);
+  RUN(the_child_gets_no_standard_handle_of_the_consumer);
   RUN(no_handle_is_inherited);
   RUN(the_child_has_the_default_error_mode_and_normal_priority);
   RUN(the_child_runs_in_the_paths_directory);
   RUN(a_failed_start_clears_the_word);
   RUN(a_failed_start_leaves_another_stamp_alone);
+  RUN(a_submitted_start_that_fails_clears_the_word_from_the_pool);
+  RUN(the_product_step_starts_the_child_named_by_hklm);
   RUN(a_start_refused_for_breakaway_is_tried_once_without);
   RUN(the_child_outlives_a_kill_on_close_job);
   tear_down_children();

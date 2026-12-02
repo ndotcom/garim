@@ -375,11 +375,16 @@ bool FrameSource::trusted_locked(HANDLE object) noexcept {
 // Under the lock. Absent, or refused for writing (a reader below medium
 // integrity): nothing held, nothing counted. Of the three virtual cameras
 // read, none tells an absent mapping from a refused one (akvirtualcamera
-// VCamUtils/src/sharedmemory.cpp L342-348 logs and fails; softcam
-// src/softcamcore/Misc.cpp L142-144 and UnityCapture Source/shared.inl
-// L133-134 test the handle only), as none acts on absence; Firefox tells
-// "is not there" from every other failure by exactly ERROR_FILE_NOT_FOUND
-// (browser/app/winlauncher/LauncherProcessWin.cpp L152-156 @124a6f50).
+// VCamUtils/src/sharedmemory.cpp L342-348 @9cf77ae6 logs and fails; softcam
+// src/softcamcore/Misc.cpp L142-144 @fa38d892 and UnityCapture
+// Source/shared.inl L133-134 @3ed54c32 test the handle only), as none acts
+// on absence; Firefox tells "is not there" from every other failure by
+// exactly ERROR_FILE_NOT_FOUND, for a file it loads
+// (browser/app/winlauncher/LauncherProcessWin.cpp L152-156 @124a6f50). What
+// decides here is the measured behaviour of a named object, pinned by
+// an_absent_table_an_event_of_that_name_and_a_refused_table_are_told_apart:
+// a name nobody created gives 2, an event of that name 6, a table that may
+// only be read 5.
 DWORD FrameSource::open_table_locked() noexcept {
   DWORD error = ERROR_SUCCESS;
   UniqueHandle section(open_table_(readers_name_, &error));

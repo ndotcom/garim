@@ -112,7 +112,8 @@ set_tests_properties(connect PROPERTIES TIMEOUT 60)
 # Starting the host: start_child is the host host_start_test starts (it
 # imports kernel32 alone, so it can start on winsta0\Default from session 0),
 # start_job_helper calls start() from inside a job the test makes. Their
-# paths reach the test by compile definitions.
+# file names reach the test by compile definitions; it finds them beside
+# its own image.
 add_executable(start_child tests/start_child.cpp)
 garim_flags(start_child)
 add_executable(start_job_helper tests/start_job_helper.cpp)
@@ -121,7 +122,7 @@ garim_flags(start_job_helper)
 add_dependencies(host_start_test start_child start_job_helper)
 target_link_libraries(host_start_test PRIVATE userenv)
 target_compile_definitions(host_start_test PRIVATE
-  "GARIM_START_CHILD=\"$<TARGET_FILE:start_child>\""
-  "GARIM_START_JOB_HELPER=\"$<TARGET_FILE:start_job_helper>\"")
+  "GARIM_START_CHILD=\"$<TARGET_FILE_NAME:start_child>\""
+  "GARIM_START_JOB_HELPER=\"$<TARGET_FILE_NAME:start_job_helper>\"")
 # A child that never reports must not hold the job.
 set_tests_properties(host_start PROPERTIES TIMEOUT 120)

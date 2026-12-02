@@ -380,14 +380,25 @@ own beat, outside every lock. The decision then reads, in order:
    UAC off the type is Default and is not refused); a restricted token;
    registry virtualization enabled;
 3. the host's path: `HKLM\SOFTWARE\Garim`, value `HostPath`, `REG_SZ` only,
-   read in the 64-bit view (also from the x86 DLL); an absolute path
-   (`X:\...` or `\\server\share\...`), no quote, ending in `garim-app.exe`.
-   The names are `GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE` and
-   `GARIM_HOST_FILE_NAME` in the generated header, provisional until
-   ADR-0019's installer design.
+   read in the 64-bit view (also from the x86 DLL); a drive-letter path
+   (`X:\...`) on a fixed local disk (`GetDriveTypeW` of `X:\` is
+   `DRIVE_FIXED`), no quote, ending in `garim-app.exe`. Nothing starting
+   with `\\` (a share, `\\?\`, `\\.\`), no mapped network drive and no
+   removable drive: a host on a share would make the consumer open a
+   network connection. The names are `GARIM_HOST_PATH_KEY`,
+   `GARIM_HOST_PATH_VALUE` and `GARIM_HOST_FILE_NAME` in the generated
+   header, provisional until ADR-0019's installer design.
+
+The pacing word is asked first, and the process token is opened only by the
+session row, so a run inside another filter's gap reads nothing. The
+decision (token facts, the shell window's process, one registry read, one
+allocation) runs on the streaming thread once per run; the first look at
+the shell window loads user32 there and makes that thread a GUI thread.
+Only the creation of the process runs off it, on the thread pool.
 
 A refusal, a missing path and a failed submit are final for the run: it
-reads nothing again until the next Run. Otherwise the decision stamps the
+reads nothing again until the next Run, so a reader refused while the shell
+had no window starts no host until its next run. Otherwise the decision stamps the
 process's "start under way" word and queues the start on the thread pool,
 holding a reference to the DLL until the work item has returned. The work
 item calls `CreateProcessW` with the path as the application, the line
@@ -398,8 +409,15 @@ token (not the consumer's), the path's directory, `winsta0\Default`, and
 `DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE |
 NORMAL_PRIORITY_CLASS | CREATE_BREAKAWAY_FROM_JOB`; refused with
 `ERROR_ACCESS_DENIED` (a job without breakaway), it tries once more without
-breakaway. It waits for nothing. If anything fails it clears the word, if
-the word still holds its stamp. userenv and user32 are loaded from System32
+breakaway; a host created that way lives under the consumer's job and ends
+with it if the job kills on close. It waits for nothing. If anything fails it
+clears the word, if the word still holds its stamp.
+
+The app's half (accepting `--started-by-camera`, and ending silently when
+another instance runs) is not built yet: until it is, a host the filter
+starts exits at once with a usage error, and the reader shows the neutral
+frame for the allowance and then "Garim is not running". The installer
+writes the value only after the app's half exists. userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
 
 The placeholder while a start is under way: a run shows the neutral frame
@@ -421,18 +439,29 @@ What is tested where:
   after the first refusal), the pacing word, the command line and
   directory, the per-run step with fakes.
 - `host_start_test`, system: the registry reader on test keys (in HKCU, and
-  in HKLM's 64-bit view for the x86 build); the token readers on tokens the
-  test builds (restricted, low, LUA-filtered, an AppContainer child) and on
-  its own; real starts of `start_child`, copied as `%TEMP%\garim-start-<pid>\garim-app.exe`,
-  which reports its command line, environment, handles, error mode,
-  priority class, directory and job; a start from inside a job without
-  breakaway and from inside a kill-on-close job, through
-  `start_job_helper`; a failed start clearing the word. Every reader's value
-  for the runner is printed on every run. CI sets
-  `GARIM_TEST_EXPECT_INTEGRITY` from `whoami /groups`; with `CI` set, a
-  missing variable, a shell window, an AppContainer that cannot be made, an
-  HKLM key that cannot be written or a job that allows no breakaway fails
-  the test instead of skipping it.
+  in HKLM's 64-bit view for the x86 build; a value with an embedded NUL is
+  cut at it and judged on what precedes it); the drive lookup with a fake
+  (network, removable, fixed) and the product's own on the system drive;
+  the token readers on tokens the test builds (restricted, low,
+  LUA-filtered, an AppContainer child) and on its own; real starts of
+  `start_child`, copied as `%TEMP%\garim-start-<pid>\garim-app.exe`, which
+  reports its command line, environment, inherited handle, standard
+  handles, parent, error mode, priority class, directory and job; a start
+  from inside a job without breakaway and from inside a kill-on-close job,
+  through `start_job_helper`; a failed start clearing the word, also through
+  the thread pool. Every reader's value for the runner is printed on every
+  run. CI sets `GARIM_TEST_EXPECT_INTEGRITY` from `whoami /groups`; with
+  `CI` set, a missing variable, no shell window, an AppContainer that
+  cannot be made, an HKLM key that cannot be written or a job that allows
+  no breakaway fails the test instead of skipping it.
+- `host_start_test`, the product's whole step, on a CI runner only (`CI`
+  set and `GITHUB_ACTIONS` `true`; elsewhere it prints "NOT TESTED here"):
+  it creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
+  failing without writing anything if the key exists already, and deletes
+  both on every exit path; `product_start_step` must submit, the child must
+  report the argument alone and this process as its parent, the word must
+  hold the stamp, and a second step inside the gap must be "not yet".
+  It is the only test that uses the module's process-wide pacing word.
 - `frame_source_test`: when a run wants a start, and what decides it
   (absence, served, decided, a new run); `frame_reader_test`: which
   placeholder, over the wait state and the word.
@@ -440,14 +469,27 @@ What is tested where:
   reader (a token with virtualization enabled cannot be built by a test);
   the guest asserts it in a process started with such a token
   (`host_start_test --expect-virtualized`).
-- Not tested in CI or the guest, which run in session 0 with no logged-on
-  desktop: a medium process reading the shell's user as its own, a
-  `TokenElevationTypeFull` token, and a real consumer starting a real host.
-  These are hands-on rows on a logged-on desktop. The DLL reference a start
-  in flight holds is kept by review (a test links the code statically).
+- Where the rows are read. The hosted CI runners (`windows-latest`,
+  `windows-11-arm`) are a logged-on desktop (session 2, a shell window, in a
+  job that kills on close and allows breakaway) with account control off:
+  high integrity, elevation type Default, the session's user; no row
+  refuses there, and the Full type and a filtered medium token are not
+  present. The test guest runs the tests over SSH in session 0 (no shell
+  window: the session row, and the shell-less "another user"), and on a
+  logged-on desktop through an interactive scheduled task: as a standard
+  user (medium, elevation type Default, the session's user, no
+  refusal; a copy with virtualization enabled refuses at that row), and as
+  an administrator with account control on, at run level Limited (medium,
+  the Limited type, the session's user, no refusal) and Highest (high, the
+  Full type, refused). A real consumer's graph starting a real host is not
+  run. The DLL reference a start in flight holds is kept by review (a test
+  links the code statically).
 
 `start_child` imports kernel32 alone, so it starts on `winsta0\Default` from
-a runner in session 0, which has no window station of its own to give it.
+a process in session 0 (the guest's SSH runs), which has no window station
+of its own to give it. `host_start_test` finds `start_child.exe` and
+`start_job_helper.exe` beside its own image, so the three can be copied
+elsewhere together and run there.
 
 ## Behaviour and where it comes from
 

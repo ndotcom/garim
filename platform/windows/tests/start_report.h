@@ -27,6 +27,9 @@ struct StartReport {
   uint32_t has_system_root;   // SystemRoot is set
   uint64_t inherited_handle;  // the test's inheritable event, by value
   uint32_t set_inherited;     // SetEvent on that value succeeded
+  uint32_t parent_pid;        // the process that created the child
+  uint64_t std_handles[3];    // GetStdHandle: input, output, error
+  uint32_t std_valid;         // bit i: std_handles[i] is a handle here
   uint32_t reserved;
   wchar_t command_line[1024];
   wchar_t directory[1024];

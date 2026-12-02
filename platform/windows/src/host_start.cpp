@@ -203,25 +203,11 @@ bool is_letter(wchar_t c) noexcept {
   return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
 }
 
-// The index of the backslash that ends the path's root (`X:\` or
-// `\\server\share\`), or SIZE_MAX when the path has no such root.
-size_t root_end(const wchar_t *path, size_t length) noexcept {
-  if (length >= 3 && is_letter(path[0]) && path[1] == L':' &&
-      path[2] == L'\\') {
-    return 2;
-  }
-  if (length < 3 || path[0] != L'\\' || path[1] != L'\\' || path[2] == L'?' ||
-      path[2] == L'.' || path[2] == L'\\') {
-    return SIZE_MAX;
-  }
-  const wchar_t *server_end = wcschr(path + 2, L'\\');
-  if (server_end == nullptr || server_end[1] == L'\\' ||
-      server_end[1] == L'\0') {
-    return SIZE_MAX;
-  }
-  const wchar_t *share_end = wcschr(server_end + 1, L'\\');
-  return share_end == nullptr ? SIZE_MAX
-                              : static_cast<size_t>(share_end - path);
+// `X:\...`: a letter, a colon, a backslash. Nothing that starts with `\\`
+// (a share, `\\?\`, `\\.\`) has this form.
+bool has_drive_root(const wchar_t *path, size_t length) noexcept {
+  return length >= 3 && is_letter(path[0]) && path[1] == L':' &&
+         path[2] == L'\\';
 }
 
 // `"<path>" <argument>` into request.line; false when it does not fit.
@@ -261,12 +247,36 @@ void CALLBACK run_queued(PTP_CALLBACK_INSTANCE instance,
 bool product_read_path(void *, StartRequest &request) noexcept {
   const ProductTarget target = product_target();
   return read_host_path(target.root, target.key, target.value, request) &&
-         build_command_line(request, target.file_name);
+         build_command_line(request, target.file_name, drive_is_fixed);
 }
 
 bool product_submit(void *, StartRequest *request) noexcept {
   return submit_start(request);
 }
+
+// The product's session row, the first fact start_step reads and only after
+// the pacing word allowed a decision: it opens the process token (never the
+// thread's: the host runs as the process) and reads its session, so a step
+// inside the gap opens nothing. A token that cannot be opened or read fails
+// this row, and the session row refuses; the rows after it are not read.
+bool open_and_read_session(void *context, DWORD &id) noexcept {
+  auto *facts = static_cast<TokenFacts *>(context);
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &facts->token)) {
+    facts->token = nullptr;
+    return false;
+  }
+  return read_dword(facts->token, TokenSessionId, id);
+}
+
+// Closes the token the session row opened, if it opened one.
+struct TokenCloser {
+  TokenFacts &facts;
+  ~TokenCloser() {
+    if (facts.token != nullptr) {
+      CloseHandle(facts.token);
+    }
+  }
+};
 
 } // namespace
 
@@ -333,26 +343,29 @@ bool read_host_path(HKEY root, const wchar_t *key, const wchar_t *value,
   return true;
 }
 
-bool build_command_line(StartRequest &request,
-                        const wchar_t *file_name) noexcept {
+bool drive_is_fixed(const wchar_t *root) noexcept {
+  return GetDriveTypeW(root) == DRIVE_FIXED;
+}
+
+bool build_command_line(StartRequest &request, const wchar_t *file_name,
+                        bool (*is_fixed)(const wchar_t *root)) noexcept {
   const size_t length = wcsnlen(request.path, kLineChars);
   if (length == kLineChars || wcschr(request.path, L'"') != nullptr) {
     return false;
   }
-  const size_t root = root_end(request.path, length);
-  if (root == SIZE_MAX) {
+  if (!has_drive_root(request.path, length)) {
     return false;
   }
   const wchar_t *last = wcsrchr(request.path, L'\\');
   const auto last_at = static_cast<size_t>(last - request.path);
-  if (last_at < root ||
-      CompareStringOrdinal(last + 1, -1, file_name, -1, TRUE) != CSTR_EQUAL ||
-      !write_line(request)) {
+  const wchar_t root[] = {request.path[0], L':', L'\\', L'\0'};
+  if (CompareStringOrdinal(last + 1, -1, file_name, -1, TRUE) != CSTR_EQUAL ||
+      !is_fixed(root) || !write_line(request)) {
     return false;
   }
   // The root keeps its backslash: `C:` alone is the drive's current
   // directory, not its root.
-  const size_t directory = last_at == root ? last_at + 1 : last_at;
+  const size_t directory = last_at == 2 ? last_at + 1 : last_at;
   wmemcpy(request.directory, request.path, directory);
   request.directory[directory] = L'\0';
   return true;
@@ -491,20 +504,11 @@ ProductTarget product_target() noexcept {
 
 StepOutcome product_start_step(uint64_t now, uint64_t gap_ticks,
                                uint64_t &stamp, Refusal &reason) noexcept {
-  // The process token, never the thread's: the host runs as the process.
-  // Opened once per decision; if it cannot be, every reader fails and the
-  // session row refuses.
-  HANDLE raw = nullptr;
-  TokenFacts facts{nullptr, 0};
-  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
-    facts.token = raw;
-    if (!read_dword(raw, TokenSessionId, facts.session)) {
-      facts.token = nullptr;
-    }
-  }
-  UniqueHandle token(raw);
-  const StartDeps deps{token_fact_source(facts), nullptr, product_read_path,
-                       product_submit};
+  TokenFacts token{nullptr, 0};
+  const TokenCloser closer{token};
+  FactSource facts = token_fact_source(token);
+  facts.session = open_and_read_session;
+  const StartDeps deps{facts, nullptr, product_read_path, product_submit};
   const StepOutcome outcome = start_step(
       now, gap_ticks, g_start_pacing, g_start_under_way, deps, stamp, reason);
 #ifndef NDEBUG
