@@ -136,7 +136,7 @@ below as Garim's own) has a precedent.
   fails it tries the newest slot once more and then delivers nothing for
   this tick, as long as the last frame this reader delivered is younger
   than the limit by its stamp (a run the host has not served yet may
-  also deliver nothing once, while it waits for a resting host's proof:
+  also deliver nothing for one stretch, bounded by the same limit, while it waits for a resting host's proof:
   the amendment "a resting host's beat is proof of a start"); after that it delivers the neutral frame
   while the published value still moves, so a reader lapped by a live
   host is never told that Garim is not running (added 2026-12-02). Numbers are compared for equality only. Three slots are
@@ -904,9 +904,15 @@ running"; no picture is involved and nothing is started.
 - A beat that flaps (changes, stalls past the timeout, changes again)
   gets one allowance of the neutral frame and no more.
 - A host that dies and is started again in the middle of a run by
-  something else is not shown the neutral frame for its beat; the run
-  says "Garim is not running" until that host's `Frames` appears, as
-  before.
+  something else is not shown the neutral frame for its beat once the
+  run's one count from a proof is spent or its first look is more than
+  the allowance ago; the run then says "Garim is not running" until that
+  host's `Frames` appears, as before. A run that never saw the beat
+  change (its first look met a dead table) and holds a new host's table
+  again inside the allowance counts that proof from its first look.
+- A run that counts from another filter's start, uses up a proof
+  meanwhile and then finds the word cleared says "Garim is not running"
+  for up to one beat period, until the resting host's next beat counts.
 - New: a run whose count from a proof ran out no longer counts from a
   "starting" header that comes later. Since `Frames` appears with that
   header and the host's own neutral frame at once, this shows only for a
