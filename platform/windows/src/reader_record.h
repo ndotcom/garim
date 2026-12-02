@@ -53,6 +53,10 @@ struct RecordState {
 struct StepResult {
   Link link;
   bool set_wake; // the caller sets Wake, after the step (the token stored)
+  // The beat differs from a value this record state saw before (the first
+  // value seen is no change): proof that the host lives (ADR-0021,
+  // "Freshness").
+  bool beat_changed;
 };
 
 // The token source and the tests' seam.

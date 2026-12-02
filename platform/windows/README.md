@@ -422,7 +422,8 @@ The app's half (accepting `--started-by-camera`, and ending silently when
 another instance runs) is not built yet: until it is, a host the filter
 starts exits at once with a usage error, and the reader shows the neutral
 frame for the allowance and then "Garim is not running". The installer
-writes the value only after the app's half exists. userenv and user32 are loaded from System32
+writes the value only once every gate ADR-0019 lists for it is met (its note
+of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
 
 The placeholder while a start is under way: a run shows the neutral frame
@@ -432,6 +433,42 @@ counting from a stamp that finds it cleared, having seen no header say
 "starting", says "Garim is not running" at once and may count again; once an
 allowance has run out, only the run's own start shows the neutral frame
 again (ADR-0021, "Freshness").
+
+A resting host's beat is proof of a start (ADR-0021, "Freshness", and its
+amendment of that name). A host resting in the tray holds the readers table
+and creates Frames only once its camera is open, so a reader that starts
+streaming then finds `Readers` and no `Frames`. The run's first look is its
+first step on a table it holds (a full table counts; a refused one does
+not); a proof is a change of the host's beat seen after that, which a
+resting host gives at once when the claim sets `Wake`. A run counts from a
+proof once, from its first look (not from the proof), only while the
+first look is inside the allowance and only while the host has not served
+the run; a count from the word, a header or the run's own start is not
+moved by it. When the filter lets go of the table (the beat stood still
+past its timeout), a count from a proof ends and the run says "Garim is not
+running" until a header or a start counts.
+
+Until the proof can be seen, a tick that would say "Garim is not running"
+is withheld: no sample is delivered, and the buffer it did not send holds
+the neutral frame. Only at the run's first look, once in a run, for at most
+the freshness limit plus one tick interval from that look, never for a run
+the host has served (a "starting" header, a host frame delivered, or a
+lapped reader), and never under a header that says "stopping" (a proof seen
+then begins no count). A host frame, the lapped reader's neutral frame and
+a neutral tick go out as before. At 30 frames a second normally the first
+tick alone is withheld; at one frame a second the first sample is the
+second tick.
+
+Stated limits. A beat that flaps (changes, stands still past the timeout,
+changes again) gets one allowance and no more. A host that dies and is
+started again in the middle of a run by something else is shown "Garim is
+not running" until its `Frames` appears, with its "starting" header and its
+first frame. A proof still pending when the filter lets go of the table is
+dropped, so a beat that stood still is never shown as a start on the
+strength of an older change. Pause and Run begin a new run with a new first
+look: if the host has gone to rest meanwhile, the consumer may keep the last
+host frame of the run before for up to the freshness limit plus one tick
+more.
 
 The switch. The HKLM value is the switch: nothing writes it until the
 installer does, so a filter on a machine without it starts nothing. There is

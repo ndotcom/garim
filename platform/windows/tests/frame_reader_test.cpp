@@ -658,6 +658,219 @@ void served_is_said_for_a_starting_header_and_a_host_frame_only() {
   CHECK(!stale.tick().served);
 }
 
+// --- A resting host's beat (ADR-0021, "Freshness": a resting host's beat
+// is proof of a start) --------------------------------------------------------
+//
+// The run's first look at a held table is Rig::look; a change of the host's
+// beat seen while the run is not served is Rig::prove.
+
+struct Waking : Rig {
+  using Rig::Rig;
+  uint64_t looked_at = 0;
+  void look() {
+    looked_at = now;
+    note_first_look(wait, now);
+  }
+  void prove() { note_proof(wait, false); }
+};
+
+void a_proof_inside_the_allowance_counts_from_the_first_look() {
+  Waking rig;
+  rig.look();
+  rig.now += 100000;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.wait == Wait::Counting && rig.wait.since == rig.looked_at);
+  rig.now = rig.looked_at + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = rig.looked_at + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void a_proof_after_the_allowance_leaves_the_run_fresh() {
+  Waking rig;
+  rig.look();
+  rig.now += kAllowance;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Fresh && !rig.wait.proof);
+  // A later "starting" header still counts, as for a run with no proof.
+  rig.now += 1000;
+  test::set_state(rig.view, GARIM_HOST_STARTING);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+}
+
+void the_allowance_counts_from_the_first_look_not_from_the_proof() {
+  Waking rig;
+  rig.look();
+  rig.now += 2000000;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = rig.looked_at + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_word_and_a_proof_on_one_tick_count_from_the_word() {
+  Waking rig;
+  rig.look();
+  rig.now += 1000;
+  rig.word = rig.now - 500;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.since == rig.word && rig.wait.remembered == rig.word);
+  CHECK(!rig.wait.proof && !rig.wait.proof_spent);
+}
+
+void a_starting_header_and_a_proof_on_one_tick_count_from_the_header() {
+  Waking rig(GARIM_HOST_STARTING);
+  rig.look();
+  rig.now += 1000;
+  rig.prove();
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.since == rig.now && rig.wait.header_said);
+  CHECK(!rig.wait.proof && !rig.wait.proof_spent);
+}
+
+void a_proof_does_not_move_a_count_from_the_runs_own_start() {
+  Waking rig;
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  rig.now += 1000;
+  rig.look();
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.since == t && rig.wait.remembered == t);
+}
+
+void a_proof_under_a_stopping_header_is_not_kept_after_the_header_goes() {
+  Waking rig(GARIM_HOST_STOPPING);
+  rig.look();
+  rig.prove();
+  const TickResult r = rig.tick();
+  CHECK(r.delivered == Delivered::NotRunning && r.stopping);
+  CHECK(rig.wait.wait == Wait::Fresh && !rig.wait.proof);
+  test::set_state(rig.view, GARIM_HOST_RUNNING);
+  rig.now += 1000;
+  const TickResult after = rig.tick();
+  CHECK(after.delivered == Delivered::NotRunning && !after.stopping);
+  CHECK(rig.wait.wait == Wait::Fresh);
+}
+
+void a_let_go_ends_a_count_from_a_proof_and_no_other() {
+  Waking proved;
+  proved.look();
+  proved.prove();
+  CHECK(proved.absent() == Delivered::Neutral);
+  note_let_go(proved.wait);
+  CHECK(proved.wait.wait == Wait::Fresh);
+  CHECK(proved.absent() == Delivered::NotRunning);
+  // The run's own start, the word and a header each keep their count.
+  Waking own;
+  own.start_own(own.now);
+  note_let_go(own.wait);
+  CHECK(own.absent() == Delivered::Neutral);
+  Waking word;
+  word.word = word.now;
+  CHECK(word.absent() == Delivered::Neutral);
+  note_let_go(word.wait);
+  CHECK(word.absent() == Delivered::Neutral);
+  Waking header(GARIM_HOST_STARTING);
+  CHECK(header.tick().delivered == Delivered::Neutral);
+  note_let_go(header.wait);
+  CHECK(header.absent() == Delivered::Neutral);
+}
+
+void a_flapping_beat_gets_one_allowance_and_no_more() {
+  Waking rig;
+  rig.look();
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1500000;
+  note_let_go(rig.wait);
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.now += 250000;
+  rig.prove(); // the beat moves again, well inside the allowance
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Fresh);
+}
+
+void a_starting_header_after_the_proof_does_not_move_the_count() {
+  Waking rig;
+  rig.look();
+  rig.now += 1000;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 2000000;
+  test::set_state(rig.view, GARIM_HOST_STARTING);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.since == rig.looked_at);
+  rig.now = rig.looked_at + kAllowance;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+// A proof dropped (under "stopping", or pending at a let-go) is not the
+// run's one count: a later proof inside the allowance still counts.
+void a_dropped_proof_does_not_spend_the_count() {
+  Waking stopping(GARIM_HOST_STOPPING);
+  stopping.look();
+  stopping.prove();
+  CHECK(stopping.tick().delivered == Delivered::NotRunning);
+  test::set_state(stopping.view, GARIM_HOST_RUNNING);
+  stopping.now += 1000;
+  stopping.prove();
+  CHECK(stopping.tick().delivered == Delivered::Neutral);
+  CHECK(stopping.wait.since == stopping.looked_at);
+  Waking let_go;
+  let_go.look();
+  let_go.prove();
+  note_let_go(let_go.wait);
+  CHECK(!let_go.wait.proof && let_go.wait.proved);
+  let_go.now += 1000;
+  let_go.prove();
+  CHECK(let_go.absent() == Delivered::Neutral);
+  CHECK(let_go.wait.since == let_go.looked_at);
+}
+
+// Each condition of withholding, alone, turned off; the bound's edge.
+void withheld_is_true_only_inside_the_bound_fresh_holding_and_not_stopping() {
+  const uint64_t t = 1000000000;
+  WaitState looked;
+  note_first_look(looked, t);
+  CHECK(withheld(looked, Delivered::NotRunning, true, false, t, kLimit));
+  CHECK(withheld(looked, Delivered::NotRunning, true, false, t + kLimit - 1,
+                 kLimit));
+  CHECK(!withheld(looked, Delivered::NotRunning, true, false, t + kLimit,
+                  kLimit));
+  for (const Delivered kind :
+       {Delivered::HostFrame, Delivered::Neutral, Delivered::Nothing}) {
+    CHECK(!withheld(looked, kind, true, false, t, kLimit));
+  }
+  CHECK(!withheld(looked, Delivered::NotRunning, false, false, t, kLimit));
+  CHECK(!withheld(looked, Delivered::NotRunning, true, true, t, kLimit));
+  CHECK(!withheld(WaitState{}, Delivered::NotRunning, true, false, t, kLimit));
+  for (const Wait state : {Wait::Counting, Wait::Over}) {
+    WaitState w = looked;
+    w.wait = state;
+    CHECK(!withheld(w, Delivered::NotRunning, true, false, t, kLimit));
+  }
+  WaitState proved = looked;
+  proved.proved = true;
+  CHECK(!withheld(proved, Delivered::NotRunning, true, false, t, kLimit));
+}
+
+void a_clock_that_steps_back_withholds_nothing() {
+  WaitState w;
+  note_first_look(w, 1000000000);
+  CHECK(
+      !withheld(w, Delivered::NotRunning, true, false, 1000000000 - 1, kLimit));
+  Waking rig;
+  rig.look();
+  rig.now -= 1;
+  rig.prove();
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
 } // namespace
 
 int main() {
@@ -712,5 +925,18 @@ int main() {
   RUN(a_starting_header_while_over_leaves_over);
   RUN(a_clear_first_seen_after_the_allowance_is_over_not_fresh);
   RUN(served_is_said_for_a_starting_header_and_a_host_frame_only);
+  RUN(a_proof_inside_the_allowance_counts_from_the_first_look);
+  RUN(a_proof_after_the_allowance_leaves_the_run_fresh);
+  RUN(the_allowance_counts_from_the_first_look_not_from_the_proof);
+  RUN(a_word_and_a_proof_on_one_tick_count_from_the_word);
+  RUN(a_starting_header_and_a_proof_on_one_tick_count_from_the_header);
+  RUN(a_proof_does_not_move_a_count_from_the_runs_own_start);
+  RUN(a_proof_under_a_stopping_header_is_not_kept_after_the_header_goes);
+  RUN(a_let_go_ends_a_count_from_a_proof_and_no_other);
+  RUN(a_flapping_beat_gets_one_allowance_and_no_more);
+  RUN(a_starting_header_after_the_proof_does_not_move_the_count);
+  RUN(a_dropped_proof_does_not_spend_the_count);
+  RUN(withheld_is_true_only_inside_the_bound_fresh_holding_and_not_stopping);
+  RUN(a_clock_that_steps_back_withholds_nothing);
   return TEST_EXIT_CODE();
 }

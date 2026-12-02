@@ -524,7 +524,9 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // keep delivering, as akvirtualcamera does, rather than stop for good as the
 // base classes do, which would freeze the picture). S_FALSE: no buffer this
 // tick, or no frame for it (the source read nothing consistent while its
-// last frame is still fresh), so the tick is skipped. A failure ends the
+// last frame is still fresh, or withheld the tick while a resting host's
+// beat may still prove a start; FrameSource::fill), so the tick is skipped.
+// A failure ends the
 // stream; nothing is delivered after that, so the consumer may keep showing
 // the last frame it got until it pauses, stops or runs the graph again.
 //
