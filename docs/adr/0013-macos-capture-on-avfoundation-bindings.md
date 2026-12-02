@@ -343,8 +343,9 @@ passes on and never reads as `NoCamera`. On Windows
 (`windows/owner.rs`): Media Foundation lists no video capture source,
 or only sources whose symbolic link cannot be read; a listing that
 times out or panics is an error, not an empty list; a source is never
-activated while listing; and, until the Windows lane's task lands,
-Media Foundation being absent also reads as an empty list. The Windows
+activated while listing. Media Foundation being absent is an error
+(`NO_MEDIA_FOUNDATION`), as for `formats` and `open`, and no longer an
+empty list (2026-12-02). The Windows
 listing does not leave Garim Camera out; that Media Foundation's listing
 does not show Garim's DirectShow filter is recorded as measured in pull
 request #177, and is to be measured again through the listing itself in
