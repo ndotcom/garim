@@ -3318,3 +3318,26 @@ fn a_count_flapping_every_turn_starts_at_most_once_per_spacing() {
     rig.turns(2);
     assert_eq!(rig.starts(), 2);
 }
+
+/// A reader's start, with the window never shown, that found no camera:
+/// the tray reads the "no camera" row with the dotted mask, not resting.
+#[test]
+fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
+    use garim_app::view_model::Row;
+    use garim_app::view_model::tray::{Glyph, tray_view};
+    use garim_app::window::pass::{facts, shown_liveness};
+    let rig = reader_rig_attempting(
+        Arc::new(|_| Attempt::Fail(NO_CAMERA)),
+        ReaderCount::Known(1),
+    );
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.start_error, Some(start_failed(NO_CAMERA)));
+    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+    assert_eq!(
+        garim_app::view_model::window_view(&facts).row,
+        Row::NoCamera
+    );
+    let shown = tray_view(&facts, false);
+    assert_eq!(shown.glyph, Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-no-camera");
+}

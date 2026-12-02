@@ -71,7 +71,7 @@ The tray decides in this order; the first match wins.
 Row 4 does not cover this state: an application is known to read Garim
 Camera, no loop runs, and the last start failed, or the loop was released
 because it fed nothing (ADR-0012, amendment on a reader's demand). That
-state shows the failed start's row, by rule 5 or by the failure's own row,
+state shows the failed start's row, by row 5 or by the failure's own row,
 and is not resting. A start that waits out the 10 s pacing of reader
 starts reads as starting (row 6) when no failed start stands; with one
 standing, the row stays the failure's. While a reader's start is held

@@ -992,7 +992,16 @@ mod tests {
             start_failure: Some(StartFailure::CameraUnavailable),
             ..base.clone()
         };
-        for input in [base, busy] {
+        // A reader's start that found no camera: its own row's badge.
+        let no_camera = Facts {
+            capture_error: Some(CaptureErrorKind::NoCamera),
+            start_failure: Some(StartFailure::NoCamera),
+            ..base.clone()
+        };
+        let shown = tray_view(&no_camera, false);
+        assert_eq!(shown.glyph, Glyph::MaskWithDot);
+        assert_eq!(shown.sentence.id(), "state-badge-no-camera");
+        for input in [base, busy, no_camera] {
             let shown = tray_view(&input, false);
             assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
             assert_ne!(shown.sentence.id(), RESTING, "{input:?}");
