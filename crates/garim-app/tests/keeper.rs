@@ -1757,9 +1757,13 @@ fn a_start_after_a_dead_loop_that_fails_at_detect_says_no_camera_was_opened() {
     let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
     assert_eq!(view.start_error, Some(ended_by_itself(OUTPUT_FATAL)));
     rig.retry(RetryCause::User);
-    let view = rig
-        .wait(|view| rig.starts() == 2 && view.phase == Phase::Idle && view.start_error.is_some());
+    // The wait names a record that only the new start can leave, and the
+    // count is read after it: a wait's closure sees a view taken before
+    // anything else it reads, and the retry wakes the wait before the view
+    // has changed.
+    let view = rig.wait(|view| view.start_error.is_some_and(|error| !error.ended_by_itself));
     assert_eq!(view.start_error, Some(start_failed(MODEL)));
+    assert_eq!(rig.starts(), 2);
 }
 
 #[test]

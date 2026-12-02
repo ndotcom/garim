@@ -791,7 +791,7 @@ timings and HRESULTs only; they are development tools and are not translated.
 | `the_filter_cannot_map_frames_for_writing` | `frame_source_test` |
 | `a_host_restarted_while_readers_stream_feeds_them_again` | the probe's pass of that name (all three objects); also `frame_source_test`'s `a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything` and `a_host_restarted_while_readers_stream_is_counted_in_its_new_table`, and the probe's `run-after-pause-reads-again` |
 | `a_paused_graph_does_not_keep_a_new_host_out` | the probe's pass of that name (all three objects), and `pause-lets-go` and `stop-lets-go` (`Frames`) |
-| `a_host_started_below_medium_exits_before_the_instance_check` | the app's half (the host) |
+| `a_host_started_below_medium_exits_before_the_instance_check` | `garim-app`: `start.rs`'s test of that name (a start refused below medium exits with 1 and opens no window) and `main.rs`'s `the_lock_is_not_tried_below_medium` (the refusal comes before the lock is tried) |
 | `a_filter_below_medium_starts_no_host` | `host_start_test` |
 | `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | in two parts (ADR-0021's amendment): the probe's `a_killed_readers_record_is_freed`, and `reader_record_test`'s `a_freed_record_is_claimed_anew_with_wake`; a slow reader is not freed in a graph, which the probe's `a_graph_at_one_frame_a_second_is_never_freed` asserts |
 | the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |

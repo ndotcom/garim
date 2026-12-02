@@ -634,6 +634,7 @@ impl RegistryRoot {
 /// class, `CLSID\{category}\Instance\{class}`, which is what applications
 /// list cameras from; and the class's server key,
 /// `CLSID\{class}\InprocServer32`, which is what COM loads.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct RegistrationKeys {
     root: RegistryRoot,
     instance: Vec<u16>,
@@ -698,7 +699,11 @@ fn open_key(root: HKEY, path: &[u16], view: View) -> Result<Option<Key>, u32> {
 /// No file is opened. `ERROR_FILE_NOT_FOUND` from any call reads as absent
 /// (a key or the default value is not there); any other failure is its
 /// code. Two key opens and one value query, all of them local registry
-/// calls; the caller makes them at most once a second, never per frame.
+/// calls, never per frame. Two callers read both views: the transport at
+/// each real try of a start (at most once a second), and the reader watch
+/// on a scan that found a record while this process's transport of those
+/// names is not started, reusing an answer younger than its scan interval
+/// (so about once a second at most).
 pub(super) fn camera_registration(view: View, keys: &RegistrationKeys) -> ViewAnswer {
     match registration_in(view, keys) {
         Ok(true) => ViewAnswer::Present,

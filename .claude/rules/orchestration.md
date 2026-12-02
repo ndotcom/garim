@@ -84,6 +84,13 @@ the lanes, the paths each owns and the session that holds each.
   lane's accepted design needs in the root `Cargo.toml` is the one
   shared change a lane makes in its own pull request; it tells the
   coordinator, who orders the merges.
+- By the owner's leave (maintainer, 2026-12-03): a session, a lane's or
+  the coordinator's, may change lines in a path another lane owns when
+  that lane's session has said yes to that change, named by file and by
+  what changes, and reads the hunk before the merge. The leave is for
+  that one change; it is asked and given in messages, and the pull
+  request says who gave it. Without it the rule above holds. The
+  coordinator's shared files stay the coordinator's to change.
 - The coordinator owns the shared files, the roadmap and the ADRs,
   decides the order of merges where two lanes meet, keeps the lanes'
   work from colliding, and is the one voice to the maintainer: a lane
@@ -126,7 +133,10 @@ the lanes, the paths each owns and the session that holds each.
   packages, loading and unloading kernel modules, changing the guest's
   settings (maintainer, 2026-12-01 and again 2026-12-02). What was
   changed in a guest is recorded where the run is reported.
-- This is for the guests only. No `sudo` on the Mac host.
+- This is for the guests. On the Mac host an agent may change system
+  settings and click system prompts for Garim's work (maintainer,
+  2026-12-03; `engineering.md`, "Development with a real camera");
+  `sudo` there asks for a password, which no agent types.
 - A password is never typed by an agent, and the maintainer's and the
   Mac's are never read or stored either (a guest's own credentials: the
   last item of this list). When a guest
@@ -155,7 +165,7 @@ the lanes, the paths each owns and the session that holds each.
   account without a password), and a guest's credentials are never
   printed, logged or put into the repository, an issue or a pull
   request. A guest still belongs to its lane, and nothing of this
-  reaches the Mac host: no `sudo` there, and no password of the
+  reaches the Mac host beyond what is said above: no password of the
   maintainer's or of the Mac is ever handled.
 
 ## Review
