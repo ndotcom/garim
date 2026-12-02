@@ -475,6 +475,16 @@ Garim ships no unit.
   removes it for both. A package's removal cannot remove a user's
   entry: `TryExec` keeps a left-over entry from starting anything.
   In a development build nothing is written or started.
+  A check of the entry that fails (an `autostart` directory that
+  cannot be read) counts as "present": an error must not end a helper
+  the user did not turn off; so with such a directory "off" does not
+  act at once, and the helper stays as it is until the check works
+  again or the session ends. Not verified: whether systemd's generator
+  (Plasma's default) reads the quoted `Exec` line as the
+  specification's rules do (the entry is tested against those rules
+  only; a hands-on row). If it reads the line differently, the
+  configuration home the helper is given does not compare equal and
+  the helper exits: no helper, nothing started.
 
 What a reader sees while "a reader is there, a host is running, and
 nobody is writing" (a host that is starting, or one that hangs): the
