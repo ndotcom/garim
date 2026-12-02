@@ -54,6 +54,7 @@
 //!   hiding the window, the window losing focus, leaving Settings, the
 //!   refused Quit's dialog taking its place) keeps the cover. The two dialogs are never open together.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -171,18 +172,25 @@ pub(crate) struct Desktop {
 ///
 /// # Errors
 ///
-/// What eframe reports when the window or its GL context cannot be made,
-/// and `eframe::Error::AppCreation` when the keeper thread cannot be
-/// spawned. A tray that cannot be built is not an error: closing the
-/// window then quits.
-pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
+/// Every error eframe reports (the window, its GL context, the event loop),
+/// `eframe::Error::AppCreation` among them when the keeper thread cannot be
+/// spawned. [`Failed::opened`] tells a window that could not be made
+/// (`false`) from a failure after it was open (`true`: a lost context, a
+/// failed swap, the creator's own error). A tray that cannot be built is
+/// not an error: closing the window then quits.
+pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
     // Taking it is the proof of order; what it holds is not used yet.
     let _ = settled;
     let options = native_options(platform::SYSTEM, &parts.strings);
+    let opened = Cell::new(false);
+    let seen = &opened;
     eframe::run_native(
         chrome::APP_ID,
         options,
         Box::new(move |cc| {
+            // eframe calls the creator once its drawing surface exists, so
+            // this is the first moment the window is known to be open.
+            mark_opened(seen);
             install_theme(&cc.egui_ctx, &parts);
             let keeper =
                 Keeper::spawn(parts.source, parts.user.pipeline(parts.whole_frame_picture))?;
@@ -211,6 +219,52 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
+    .map_err(|error| Failed {
+        error,
+        opened: opened.get(),
+    })
+}
+
+/// Why [`run`] returned without the window having closed normally.
+pub struct Failed {
+    /// eframe's error (window system, drawing surface, event loop).
+    pub error: eframe::Error,
+    /// Whether the window had been opened: eframe had made its drawing
+    /// surface and called the app's creator. `false` means the window
+    /// never existed for the user.
+    pub opened: bool,
+}
+
+impl Failed {
+    /// Whether the user should be told the window could not be opened:
+    /// only when it never opened, and only for a failure to make the
+    /// drawing surface.
+    ///
+    /// Every variant is named, with no `_` arm, so a renderer feature that
+    /// adds one breaks the build until it is placed. `Winit` is not told:
+    /// on Windows glutin-winit makes the first window while it looks for a
+    /// GL configuration, and any failure there arrives as `NoGlutinConfigs`
+    /// (eframe 0.37, `native/glow_integration.rs:1256`); `Winit` comes from
+    /// a window made after that (`create_window_for_viewport`, `:218`), and the event loop and the app's creator
+    /// are not the drawing surface.
+    pub fn drawing_surface_could_not_be_made(&self) -> bool {
+        if self.opened {
+            return false;
+        }
+        match self.error {
+            eframe::Error::OpenGL(_)
+            | eframe::Error::Glutin(_)
+            | eframe::Error::NoGlutinConfigs(..) => true,
+            eframe::Error::Winit(_)
+            | eframe::Error::WinitEventLoop(_)
+            | eframe::Error::AppCreation(_) => false,
+        }
+    }
+}
+
+/// The creator's first step: the window is open from here on.
+fn mark_opened(opened: &Cell<bool>) {
+    opened.set(true);
 }
 
 /// Installs Garim's theme into the window's context, with the fallback

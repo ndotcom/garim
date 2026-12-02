@@ -185,6 +185,11 @@ const USAGE_EXIT: u8 = 2;
 /// standard error (`src/uu/cat/src/cat.rs` with `locales/en-US.ftl`). A
 /// write that fails is ignored; the exit code stands.
 ///
+/// Only `open_window` may tell the user that the window could not be
+/// opened (`platform::tell_window_failed`); a mode that asks for no window
+/// must never reach that call, so a run without a desktop never waits on
+/// a message box.
+///
 /// The self-check opens no camera and no window and handles no frame. A
 /// failed load logs the runtime library's path (`RuntimeError`'s text), on
 /// this machine only; a usage error logs the argument's position, never

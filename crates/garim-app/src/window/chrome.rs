@@ -45,7 +45,16 @@ use crate::theme::tokens::{self, Palette, radius, size, space};
 /// The identifiers of `window.ftl`, for the tests that hold the files and
 /// the code to the same list.
 #[cfg(test)]
-pub(crate) const WINDOW_IDS: &[&str] = &[APP_NAME_ID, CLOSE_ID, SETTINGS_ID, BACK_ID];
+pub(crate) const WINDOW_IDS: &[&str] = &[
+    APP_NAME_ID,
+    CLOSE_ID,
+    SETTINGS_ID,
+    BACK_ID,
+    // The text of the message shown when the window cannot be opened
+    // (`platform::tell_window_failed`, read by `main`; its title is
+    // `APP_NAME_ID`).
+    "window-failed-text",
+];
 
 /// The app's name in the top bar and the window's title.
 const APP_NAME_ID: &str = "window-app-name";
