@@ -251,6 +251,7 @@ impl Capture for FakeCapture {
     /// [`FakeCamera::take_reopens`]; it reopens nothing; the test plays the
     /// backend. It holds the record weakly, so it keeps nothing of the
     /// camera alive and a call after the camera dropped does nothing.
+    /// The fake never has a reopen in flight, so it records every call.
     fn reopener(&self, camera: &FakeCamera) -> Option<Reopen> {
         if self.no_reopener {
             return None;

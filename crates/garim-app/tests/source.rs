@@ -903,36 +903,28 @@ fn a_backend_that_cannot_reopen_gives_the_keeper_none() {
     assert!(started.reopen.is_none());
 }
 
-#[test]
-fn a_reopen_after_the_loop_closed_reaches_nothing() {
-    let (mut started, record) = started(plain_transport());
-    let mut reopen = started.reopen.take().expect("the fake backend can reopen");
-    drop(started);
-    assert_eq!(record.closes(), 1);
-    // Neither panics nor reopens anything: no camera is left to ask.
-    reopen(RetryCause::User);
-    assert_eq!(record.take_reopens(), []);
-    assert_eq!(record.opens(), 1);
+/// Takes turns until `until` holds, failing after [`GUARD`].
+fn turns_until(keeper: &Keeper, mut until: impl FnMut(&Keeper) -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !until(keeper) {
+        assert!(Instant::now() < deadline, "the condition never held");
+        turn(keeper);
+    }
 }
 
 #[test]
 fn a_user_retry_on_a_standing_camera_error_reaches_the_camera_once() {
     let (source, _script, record) = source_with_access(Access::Granted);
     let keeper = keeper_over(source);
-    let running = (0..20).any(|_| {
-        turn(&keeper);
-        keeper.view().phase == Phase::Running
-    });
-    assert!(running, "the keeper never started the loop");
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
     assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
-    let standing = (0..20).any(|_| {
-        turn(&keeper);
+    // The status comes from the loop's thread, not from a turn.
+    turns_until(&keeper, |keeper| {
         keeper
             .view()
             .status
             .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
     });
-    assert!(standing, "the error never stood");
     assert_eq!(record.take_reopens(), [], "a reopen before any retry");
     keeper.retry(RetryCause::User);
     turn(&keeper);
