@@ -354,6 +354,13 @@ minimised, covered, or on Settings or About).
 - **For the maintainer, not decided here.** A reader's start before Garim
   has camera permission raises the system's prompt with no Garim window
   on screen (first use from the menu bar). Should Garim allow that?
+- **For the maintainer, not decided here.** Under the setting "show as
+  is", a reader can now start a loop that may send a bare face without
+  the user having opened Garim's window in that run; the menu-bar icon
+  with its warning is then the only surface that says so (the same
+  surface a loop kept by a reader after the window was hidden already
+  relied on; what is new is that a meeting app, not the user, is the
+  trigger). Is the menu-bar icon enough for that case?
 - Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
   `the_camera_is_closed_when_the_last_reader_leaves` now exist
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
