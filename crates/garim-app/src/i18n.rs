@@ -792,6 +792,30 @@ mod tests {
         at > 0 && lines[at - 1].starts_with("# draft")
     }
 
+    #[test]
+    fn the_no_camera_strings_carry_their_draft_marks() {
+        for id in ["state-badge-no-camera", "state-strip-no-camera"] {
+            assert!(
+                marked_draft(EN_STATE, id) && marked_draft(KO_STATE, id),
+                "{id}"
+            );
+        }
+    }
+
+    /// The no-camera strip tells the user to press the button, so in each
+    /// language it holds the button's label: a renamed label fails here,
+    /// and whoever renames it rewrites the sentence. A label shortened to
+    /// a part of itself would still pass.
+    #[test]
+    fn the_no_camera_strip_names_the_button_by_its_label() {
+        for locale in [Locale::En, Locale::Ko] {
+            let strings = Strings::new(locale);
+            let label = strings.label("state-action-try-again");
+            let strip = strings.label("state-strip-no-camera");
+            assert!(strip.contains(&label), "{locale:?}: {strip:?} {label:?}");
+        }
+    }
+
     /// The accepted Korean sentence carries no draft mark; the other tray
     /// strings that are drafts keep theirs.
     #[test]

@@ -10,9 +10,11 @@
 //! and a request is never lost. A run takes the strongest cause asked;
 //! requests made while it runs join it, and only a stronger cause asked
 //! during a pass that did nothing gets one more pass. The merge and the
-//! fact follow the macOS half (`macos/reopen.rs`); its run ends with a
-//! plain store, while this one ends with a compare-and-swap so a stronger
-//! cause merged after the run's last read is not cleared unrun.
+//! fact follow the macOS half (`macos/reopen.rs`); both end a pass that
+//! acted with a plain store and a pass that did nothing with a
+//! compare-and-swap, so a stronger cause merged after the run's last read
+//! is not cleared unrun. Here a failed swap runs that cause in the same
+//! run; on macOS it is left for the block queued behind.
 //!
 //! A reopen that acts rebuilds the whole device, as Chromium
 //! (`media/capture/video/win/video_capture_device_mf_win.cc` L2647-2685 and

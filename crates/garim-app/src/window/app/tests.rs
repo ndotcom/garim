@@ -5308,6 +5308,74 @@ fn a_second_failure_shows_the_row_and_the_button_again() {
     assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
 }
 
+#[test]
+fn try_again_on_the_no_camera_row_starts_again() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::NoCamera))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-no-camera"));
+    assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "retried by itself");
+    steps.send(Step::Start).expect("sent");
+    click_try_again(&mut run);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_second_no_camera_failure_shows_the_row_and_the_button_again() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    for _ in 0..2 {
+        steps
+            .send(Step::Fail(CaptureErrorKind::NoCamera))
+            .expect("sent");
+    }
+    show(&mut run);
+    await_failure(&run);
+    click_try_again(&mut run);
+    await_view(&run, |_| starts.load(Ordering::SeqCst) == 2);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-no-camera"));
+    let strip = run.app.strings.label("state-strip-no-camera");
+    assert!(tree.texts().contains(&strip), "not the no-camera row");
+    assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
+}
+
+/// A camera that arrives re-arms a "no camera" start as the source's
+/// arrival callback does (`RetryCause::Device`): the start runs without a
+/// press, and while it runs the row reads 준비 중 with no button, so a
+/// click where the button was starts nothing more.
+#[test]
+fn an_arrival_while_the_no_camera_row_is_up_starts_again_and_the_button_is_gone() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::NoCamera))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-no-camera"));
+    let at = try_again_at(&tree, &run.app.strings).expect("no button");
+    run.app.keeper.retry(RetryCause::Device);
+    await_start(&run, &starts, 2);
+    let tree = pass_run(&mut run);
+    let preparing = badge_is(&run, &tree, "state-badge-preparing");
+    assert!(preparing, "{:?}", badge_of(&tree));
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    steps
+        .send(Step::Fail(CaptureErrorKind::NoCamera))
+        .expect("sent");
+    await_failure(&run);
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 2, "the click started one");
+}
+
 /// The refused Quit's dialog opened in the pass that releases the click
 /// (by the tray's Quit in that pass's `logic`): egui blocks the layer under
 /// a modal only from the next pass, so the app's own state must refuse it.

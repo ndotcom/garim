@@ -36,6 +36,8 @@ state-badge-other-feeder = Another program's picture
 state-badge-not-connected = Not connected
 # draft (A4-7): not yet confirmed by the maintainer
 state-badge-check-camera = Check camera
+# draft (K2c): not yet confirmed by the maintainer
+state-badge-no-camera = No camera
 
 ## Strips
 
@@ -65,6 +67,8 @@ state-strip-other-feeder = Another program is feeding Garim Camera. This is not 
 state-strip-not-feeding = Garim can't send the picture to Garim Camera. Nothing is going out to meeting apps
 # draft (A4-7): not yet confirmed by the maintainer
 state-strip-cannot-open-camera = Can't open the camera. Another app may be using it, or it was disconnected
+# draft (K2c): not yet confirmed by the maintainer
+state-strip-no-camera = No camera is connected. Connect one, then press Try again
 # draft (A4-7): not yet confirmed by the maintainer
 state-strip-camera-format = Garim can't use this camera's picture format
 # draft (A4-7): not yet confirmed by the maintainer
