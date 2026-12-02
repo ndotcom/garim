@@ -39,15 +39,13 @@
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use garim_capture::{
     Capture, CaptureRequest, DeviceId, FrameReceiver, ReopenCause, SystemCapture, V4l2Camera,
     camera_diagnostics,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, CaptureTime, FrameSize, Stage};
-
-const RUN: Duration = Duration::from_secs(2);
 
 fn request() -> CaptureRequest {
     CaptureRequest {
@@ -107,26 +105,18 @@ fn check_diagnostics(camera: &V4l2Camera) {
     assert_eq!(diagnostics.undecoded, 0, "undecoded frames were skipped");
 }
 
-/// Opens `device`, takes frames for two seconds, checks the diagnostics
-/// and closes; returns how many frames arrived.
-fn stream(device: &DeviceId) -> usize {
+/// Frames the listing row takes per round.
+const STREAMED: usize = 10;
+
+/// Opens `device`, takes [`STREAMED`] frames with [`take`], checks the
+/// diagnostics and closes.
+fn stream(device: &DeviceId) {
     let (camera, mut receivers) = SystemCapture.open(device, request()).unwrap();
     assert!(holds(&device.0), "the device is not open");
-    let started = Instant::now();
-    let mut frames = 0;
-    let mut last = None;
-    while started.elapsed() < RUN {
-        let frame = receivers[0].next_frame(Duration::from_secs(1)).unwrap();
-        assert_eq!(frame.frame().size(), request().output_size);
-        let stamp = frame.stamp();
-        assert!(last < Some(stamp.time()), "stamps go back");
-        last = Some(stamp.time());
-        frames += 1;
-    }
+    take(&mut receivers[0], STREAMED, None, &mut None);
     check_diagnostics(&camera);
     drop(camera);
     assert!(!holds(&device.0), "the descriptor outlived the camera");
-    frames
 }
 
 #[test]
@@ -134,15 +124,20 @@ fn stream(device: &DeviceId) -> usize {
 fn vivid_lists_opens_streams_and_closes() {
     let device = vivid_device();
     for round in 0..2 {
-        let frames = stream(&device);
-        report(&format!("round={round} frames={frames}"));
-        assert!(frames >= 10, "too few frames in two seconds");
+        stream(&device);
+        report(&format!("round={round} frames={STREAMED}"));
     }
 }
 
-/// How long the reopen row takes frames at each step.
-const STEP: Duration = Duration::from_secs(1);
-/// How long a receiver waits for a frame before its wait ends empty.
+// The rows must not depend on the test machine's speed (vivid's delivery
+// varies a lot in a virtual machine with a desktop session): they take a
+// number of frames, each waited for generously, and assert no rate. Only
+// the reopen row's step 3 has a short wait: it detects the silence.
+/// Frames the reopen row takes at each step.
+const FRAMES: usize = 5;
+/// How long the reopen row waits for a frame that should arrive.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a receiver waits before its wait ends empty in the silence.
 const WAIT: Duration = Duration::from_millis(500);
 /// The most frames or waits a step takes before it fails instead of hangs.
 const BOUND: usize = 60;
@@ -170,26 +165,26 @@ impl Drop for Dropping<'_> {
     }
 }
 
-/// Frames taken for `STEP`, every one of `generation` (the first one's
-/// when `None`) and each stamped later than the last: the generation and
-/// how many frames arrived.
-fn take_for(
+/// Takes `n` frames, each waited for up to [`PATIENCE`], every one of the
+/// output size and of `generation` (the first one's when `None`) and each
+/// stamped later than the last: the generation.
+fn take(
     receiver: &mut FrameReceiver,
+    n: usize,
     generation: Option<CaptureGeneration>,
     last: &mut Option<CaptureTime>,
-) -> (CaptureGeneration, usize) {
-    let started = Instant::now();
+) -> CaptureGeneration {
     let mut generation = generation;
-    let mut frames = 0;
-    while started.elapsed() < STEP {
-        let stamp = receiver.next_frame(STEP).unwrap().stamp();
+    for _ in 0..n {
+        let frame = receiver.next_frame(PATIENCE).unwrap();
+        assert_eq!(frame.frame().size(), request().output_size);
+        let stamp = frame.stamp();
         let current = *generation.get_or_insert(stamp.generation());
         assert_eq!(stamp.generation(), current, "the generation changed");
         assert!(*last < Some(stamp.time()), "stamps go back");
         *last = Some(stamp.time());
-        frames += 1;
     }
-    (generation.unwrap(), frames)
+    generation.unwrap()
 }
 
 #[test]
@@ -206,15 +201,13 @@ fn vivid_reopens_after_a_silence_and_not_while_frames_arrive() {
     let receiver = &mut receivers[0];
     let mut last = None;
     // 1. Frames arrive in one generation.
-    let (old, frames) = take_for(receiver, None, &mut last);
-    report(&format!("step=1 frames={frames}"));
-    assert!(frames >= 5, "too few frames in a second");
+    let old = take(receiver, FRAMES, None, &mut last);
 
     // 2. A request while frames arrive does nothing: no error reaches the
     // receiver, the generation stays, and the fact ends within a bound.
     (reopener.ask)(ReopenCause::User);
     let settled = (0..BOUND).position(|_| {
-        let stamp = receiver.next_frame(STEP).unwrap().stamp();
+        let stamp = receiver.next_frame(PATIENCE).unwrap().stamp();
         assert_eq!(
             stamp.generation(),
             old,
@@ -224,9 +217,8 @@ fn vivid_reopens_after_a_silence_and_not_while_frames_arrive() {
     });
     report(&format!("step=2 frames_until_settled={settled:?}"));
     assert!(settled.is_some(), "still reopening after {BOUND} frames");
-    let (generation, frames) = take_for(receiver, Some(old), &mut last);
+    let generation = take(receiver, FRAMES, Some(old), &mut last);
     assert_eq!((generation, descriptors(node)), (old, 1));
-    assert!(frames >= 5, "frames stopped after the request");
 
     // 3. Silence: every buffer dropped, until a receiver's wait ends empty.
     assert!(dropping.set(100), "v4l2-ctl could not set the control");
@@ -245,7 +237,7 @@ fn vivid_reopens_after_a_silence_and_not_while_frames_arrive() {
 
     // 5. The reopened stream: a new generation, frames again, the fact
     // ended, stamps that do not go back.
-    let first = (0..BOUND).find_map(|_| receiver.next_frame(STEP).ok());
+    let first = (0..BOUND).find_map(|_| receiver.next_frame(PATIENCE).ok());
     let first = first.expect("no frame after the reopen").stamp();
     report(&format!(
         "step=5 first_frame_after_reopen={:?}",
@@ -257,12 +249,10 @@ fn vivid_reopens_after_a_silence_and_not_while_frames_arrive() {
         "the reopen kept the old generation"
     );
     let mut last = Some(first.time());
-    let (new, frames) = take_for(receiver, Some(first.generation()), &mut last);
-    // Read after a later frame: the count of the first one is raised just
+    let new = take(receiver, FRAMES, Some(first.generation()), &mut last);
+    // Read after later frames: the count of the first one is raised just
     // after it is handed over.
     assert!(!(reopener.reopening)(), "still reopening after frames");
-    report(&format!("step=5 frames={frames}"));
-    assert!(frames >= 5, "too few frames after the reopen");
     assert_eq!((new, descriptors(node)), (first.generation(), 1));
     check_diagnostics(&camera);
 
