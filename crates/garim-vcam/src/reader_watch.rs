@@ -120,6 +120,22 @@ impl ReaderWatch {
     }
 }
 
+impl ReaderWatch {
+    /// The records the watch's scans have freed: `Some` for the Windows
+    /// watch, `None` for the others and for a fake. For tests and the test
+    /// host's printout (`fake::reader_watch_frees`).
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn frees(&self) -> Option<u64> {
+        match self.inner {
+            #[cfg(target_os = "macos")]
+            Inner::System(_) => None,
+            #[cfg(windows)]
+            Inner::Windows(ref watch) => Some(watch.frees()),
+            Inner::Fixed(_) => None,
+        }
+    }
+}
+
 /// This system's reader watch: `None` here, since this system has no
 /// watch yet (Linux gets its own with its host-start task, ADR-0012); the
 /// host then behaves as it did without one.

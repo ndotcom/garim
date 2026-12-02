@@ -495,3 +495,101 @@ names; LGMP raises its protocol version on every change,
 - **Crate features.** No change to the list above: the watch uses the same
   calls the transport used.
 
+
+## Amendment, 2026-12-02: the filter's record, its heartbeat and the host's beat
+
+Accepted by the maintainer on 2026-12-02. It replaces, in "Readers" above,
+"counts a 32-bit heartbeat up on every tick" and the word "random" of the
+token, and gives the reader's side of the amendment before it.
+
+- **The heartbeat does not depend on the frame rate.** The filter counts
+  its heartbeat at least every 250 ms while its streaming thread runs,
+  whatever the frame interval (plus the time one delivery takes: the
+  slices start when the frame has been handed over): the thread cuts its own wait for the next
+  frame into slices of at most that length and counts on each wake-up (no
+  second thread, no timer of its own). The filter offers rates down to one
+  frame a second, and the host frees a record whose heartbeat stood still
+  for a second: a slow reader counting once per frame would be freed
+  whenever a tick came a little late, and the camera would close and open
+  again under it. softcam keeps its liveness signal apart from frames with
+  a thread of its own that beats every 20 ms
+  (`src/softcamcore/Watchdog.cpp` L29-33, `FrameBuffer.cpp` L129-141 at
+  fa38d892); Looking Glass's client asks whether its session is valid on
+  every pass of a loop that waits 100 ms (`client/src/main.c` L4120-4135
+  at 1b485305); akvirtualcamera, OBS's filter and UnityCapture send no
+  periodic signal. Cutting the frame wait into slices is Garim's own.
+- **A consumer blocked downstream is freed.** The count is made by the
+  streaming thread, so a consumer blocked in its renderer or allocator for
+  more than the host's timeout stops counting and its record is freed;
+  when it moves again it claims anew and sets `Wake`. softcam,
+  akvirtualcamera (a client from the pin's run to its stop, `pin.cpp`
+  L266-304 at 9cf77ae6) and v4l2loopback (from `STREAMON` to `STREAMOFF`)
+  all keep such a consumer counted. Garim does not, because its count
+  opens a physical camera (ADR-0012): a consumer that has taken no frame
+  for a second is not looking at one. Such a consumer still holds the
+  objects it has open, as the exception under "Freshness" says of the
+  view.
+- **Claiming.** The token is nonzero and unique enough among 32 readers;
+  it is not random data from the system (a mix of the performance counter,
+  the process and thread ids and a counter; no address, which a process
+  that can read the table but not the reader's memory could otherwise
+  narrow down): the
+  filter lives inside other programs' sandboxes, where random-number calls
+  can fail or need a library loaded (Chromium, `base/rand_util_win.cc`
+  L28-31, and Mozilla's bug 1718348 say why they preload theirs), and
+  nothing here needs secrecy; LGMP's ids are not cryptographic either
+  (`lgmp/src/host.c` L135-141, `client.c` L377-381 at e38c140c). The claim
+  takes the first free record from the start of the table (LGMP,
+  `client.c` L482-581), by compare-and-swap; a lost swap moves on. `Wake`
+  is set after every claim, after the token is stored.
+- **Judging the host.** While it holds `Readers` and `Wake` the reader
+  looks at `host_beat` on every wake-up and notes its own clock when the
+  value changed. When it has not changed for more than
+  `HOST_BEAT_TIMEOUT_MS` it lets go: it closes `Readers` and `Wake` and
+  does not clear its record, and remembers the beat's value. (Clearing it
+  would turn a host that merely stood still for a second, or a resume from
+  sleep, into a count of zero and a closed camera.) From then on, at most
+  once per `HOST_BEAT_PERIOD_MS`, it opens the two objects, sets `Wake`,
+  and compares: while the beat equals the remembered value it closes them
+  again in the same step, so nothing of a dead host is held for longer
+  than an instant and readers whose looks interleave cannot keep its table
+  alive between them; once the beat differs it holds again, counting on if
+  its token is still in its record and claiming anew if not. A live host
+  beats when `Wake` wakes it, so the look after next sees the change; no
+  session word is needed for this (LGMP has one, since its client does not
+  wake its host). The first open of a run has nothing remembered: it
+  claims, sets `Wake`, and holds for at most the timeout and one look.
+- **Letting go for good.** Pause and stop clear the record (by
+  compare-and-swap of its own token) and close everything, from the
+  control thread, as they close the view; a stream that ends clears the
+  record its own run claimed. A reader that had let go and is then paused
+  or stopped writes nothing: the host frees the record.
+- **Readers that cannot be counted.** A reader that cannot open `Readers`
+  for writing (low integrity), or finds every record taken, shows frames
+  and is not counted; `Frames` never depends on the other two objects.
+  With `Readers` open and `Wake` not, it claims and counts, and the host
+  finds the record at its next scan.
+- **Bounds.** A dead host's `Readers` and `Wake` are released by every
+  running reader within about 1.75 s of its death, at any frame rate
+  (a beat period, the reader's look, the timeout, a look), so a host
+  restarted at once usually meets no taken name within its two seconds
+  and at worst a notice that clears on its next try: where "Who may feed"
+  says readers of a dead host let go within the freshness limit, that
+  holds for `Frames`; for `Readers` and `Wake` it is this bound. A reader
+  counts again within two looks (about half a second) of a recovered
+  host's first beat, before that host's next scan. A `Wake` that is lost
+  costs one let-go and at most one claim anew. A consumer killed outright
+  clears nothing: the host frees its record after its timeout.
+- **What the reader writes.** A token word it read as zero (claim) or as
+  its own (clear), and the heartbeat of a record whose token it read as
+  its own just before; an increment can land in a record that was freed
+  and claimed by another reader in that instant, where it reads as a
+  change and nothing more. Operations on the table are interlocked;
+  Microsoft documents them for variables in memory shared between
+  processes ("Interlocked Variable Access"); for processes of different
+  architectures sharing one variable it documents nothing either way.
+- **Confirmation.** `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again`
+  is shown in two parts: the graph test `a_killed_readers_record_is_freed`,
+  and the unit test `a_freed_record_is_claimed_anew_with_wake` (with the
+  heartbeat no longer tied to the frame rate, a slow reader is not freed
+  in a graph, which a 1 fps graph test asserts instead).

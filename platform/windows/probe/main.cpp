@@ -13,7 +13,11 @@
 // (`section_host --pattern`, given by --host-exe) for each pass that needs
 // one: per format at least N of its frames, then the passes in which the
 // filter must let go of the section (the name goes when the host exits)
-// and read a new host again. --report-timing prints the checks that depend
+// and read a new host again, then the passes on the readers table, which
+// read the count the test host prints at its exit (`section_host --expect`,
+// content only: the values reached, never when). --child-reader is the
+// probe started by itself as a reader process that one of those passes
+// kills. --report-timing prints the checks that depend
 // on the machine's scheduling (cadence, intervals, skipped ticks, distance
 // from stream time, Stop's duration) without failing on them; content and
 // state are judged as always.
@@ -36,7 +40,9 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
+#include <string>
 
 using namespace garim;
 using garim::probe::Sink;
@@ -66,6 +72,9 @@ const wchar_t *g_host_exe = nullptr;
 // failing on them: the checks that depend on the machine's scheduling.
 // CI passes it; on the guest the probe runs without it.
 bool g_report_timing = false;
+// --child-reader: the probe started by itself as a reader process that
+// a_killed_readers_record_is_freed ends.
+bool g_child_reader = false;
 
 // A timing check: holds, or is only reported under --report-timing.
 bool timing_ok(bool ok) { return ok || g_report_timing; }
@@ -213,7 +222,8 @@ struct Graph {
   ComPtr<Sink> sink;
 };
 
-HRESULT set_caps(IPin *out, int index) {
+// `interval` 0: the listed one.
+HRESULT set_caps(IPin *out, int index, REFERENCE_TIME interval = 0) {
   ComPtr<IAMStreamConfig> config;
   HRESULT hr = out->QueryInterface(IID_PPV_ARGS(&config));
   if (!call("IAMStreamConfig", hr)) {
@@ -226,22 +236,29 @@ HRESULT set_caps(IPin *out, int index) {
   if (!call("GetStreamCaps", hr)) {
     return hr;
   }
+  if (interval != 0) {
+    reinterpret_cast<VIDEOINFOHEADER *>(type.get()->pbFormat)->AvgTimePerFrame =
+        interval;
+  }
   hr = config->SetFormat(type.get());
   call("SetFormat", hr);
   return hr;
 }
 
 // caps_index < 0: no SetFormat. intelligent: IGraphBuilder::Connect rather
-// than ConnectDirect.
+// than ConnectDirect. interval: the frame interval SetFormat asks for (0:
+// the listed one).
 HRESULT build_graph(IMoniker *moniker, const SinkOptions &options,
-                    int caps_index, bool intelligent, Graph &g) {
+                    int caps_index, bool intelligent, Graph &g,
+                    REFERENCE_TIME interval = 0) {
   HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&g.graph));
   if (!call("CoCreateInstance(FilterGraph)", hr) ||
       FAILED(hr = new_camera(moniker, g.camera, g.out))) {
     return hr;
   }
-  if (caps_index >= 0 && FAILED(hr = set_caps(g.out.Get(), caps_index))) {
+  if (caps_index >= 0 &&
+      FAILED(hr = set_caps(g.out.Get(), caps_index, interval))) {
     return hr;
   }
   g.sink.Attach(Sink::create(options));
@@ -827,24 +844,39 @@ HANDLE host_job() {
   return job;
 }
 
-// `section_host --pattern <frames>`, started for one or more passes and
-// killed when it goes out of scope (a host that dies without saying
-// "stopping"), if it has not exited by then.
-class TestHost {
+// A child process of the probe (the test host, or the probe itself as a
+// reader), in the job, so none outlives the probe; killed when it goes out
+// of scope if it has not exited by then. With `capture` its output and
+// errors go to a pipe the probe reads (counts and fixed text only).
+class Child {
 public:
-  explicit TestHost(uint64_t frames) {
-    wchar_t line[1024];
-    swprintf_s(line, L"\"%ls\" --pattern %llu", g_host_exe,
-               static_cast<unsigned long long>(frames));
+  Child(const wchar_t *line, bool capture) {
+    wchar_t copy[1024];
+    wcsncpy_s(copy, line, _TRUNCATE);
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
+    UniqueHandle write;
+    if (capture) {
+      SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+      HANDLE r = nullptr;
+      HANDLE w = nullptr;
+      if (!CreatePipe(&r, &w, &inherit, 0)) {
+        std::printf("  call CreatePipe failed: %lu\n", GetLastError());
+        return;
+      }
+      read_.reset(r);
+      write.reset(w);
+      SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+      startup.dwFlags = STARTF_USESTDHANDLES;
+      startup.hStdOutput = w;
+      startup.hStdError = w;
+    }
     PROCESS_INFORMATION info{};
     const HANDLE job = host_job();
     if (job == nullptr ||
-        !CreateProcessW(nullptr, line, nullptr, nullptr, FALSE,
+        !CreateProcessW(nullptr, copy, nullptr, nullptr, capture ? TRUE : FALSE,
                         CREATE_SUSPENDED, nullptr, nullptr, &startup, &info)) {
-      std::printf("  call CreateProcess(section_host) failed: %lu\n",
-                  GetLastError());
+      std::printf("  call CreateProcess failed: %lu\n", GetLastError());
       return;
     }
     process_.reset(info.hProcess);
@@ -856,26 +888,105 @@ public:
     }
     ResumeThread(info.hThread);
   }
-  TestHost(const TestHost &) = delete;
-  TestHost &operator=(const TestHost &) = delete;
-  ~TestHost() {
+  Child(const Child &) = delete;
+  Child &operator=(const Child &) = delete;
+  ~Child() {
     if (!process_) {
       return;
     }
     DWORD code = STILL_ACTIVE;
     GetExitCodeProcess(process_.get(), &code);
     if (code == STILL_ACTIVE) {
-      TerminateProcess(process_.get(), 1);
-      WaitForSingleObject(process_.get(), 10000);
-    } else if (code != 0) {
+      kill();
+    } else if (code != 0 && !read_ && !killed_) {
       // Its own line ("section_host: send: ...") went to the console too.
-      std::printf("  section_host exited with %lu\n", code);
+      std::printf("  child exited with %lu\n", code);
     }
   }
   bool started() const { return static_cast<bool>(process_); }
+  // Ends it at once, as a crash would: nothing of its own runs.
+  void kill() {
+    killed_ = true;
+    TerminateProcess(process_.get(), 1);
+    WaitForSingleObject(process_.get(), 10000);
+  }
+  // Waits up to `ms` for it to exit, reading its output meanwhile; its exit
+  // code, or STILL_ACTIVE.
+  DWORD finish(DWORD ms) {
+    const ULONGLONG end = GetTickCount64() + ms;
+    DWORD code = STILL_ACTIVE;
+    while (GetExitCodeProcess(process_.get(), &code) && code == STILL_ACTIVE &&
+           GetTickCount64() < end) {
+      drain();
+      pump_until(nullptr, 50);
+    }
+    drain();
+    return code;
+  }
+  // Waits up to `ms` for `text` in its output.
+  bool wait_for(const char *text, DWORD ms) {
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+      drain();
+      if (std::strstr(output_, text) != nullptr) {
+        return true;
+      }
+      if (GetTickCount64() >= end) {
+        return false;
+      }
+      pump_until(nullptr, 50);
+    }
+  }
+  const char *output() const { return output_; }
+  // Whether it has exited, waiting up to `ms`.
+  bool exited(DWORD ms) const {
+    return process_ && WaitForSingleObject(process_.get(), ms) == WAIT_OBJECT_0;
+  }
 
 private:
+  // Reads what the pipe holds now, without blocking.
+  void drain() {
+    DWORD available = 0;
+    while (
+        read_ &&
+        PeekNamedPipe(read_.get(), nullptr, 0, nullptr, &available, nullptr) &&
+        available > 0 && used_ + 1 < sizeof(output_)) {
+      DWORD got = 0;
+      const DWORD room = static_cast<DWORD>(sizeof(output_) - used_ - 1);
+      if (!ReadFile(read_.get(), output_ + used_,
+                    available < room ? available : room, &got, nullptr) ||
+          got == 0) {
+        return;
+      }
+      used_ += got;
+      output_[used_] = '\0';
+    }
+  }
+
   UniqueHandle process_;
+  UniqueHandle read_;
+  bool killed_ = false;
+  char output_[8192] = {};
+  size_t used_ = 0;
+};
+
+// `section_host --pattern <frames>`, started for one or more passes and
+// killed when it goes out of scope (a host that dies without saying
+// "stopping"), if it has not exited by then.
+class TestHost {
+public:
+  explicit TestHost(uint64_t frames)
+      : child_(pattern_line(frames).c_str(), false) {}
+  bool started() const { return child_.started(); }
+  void kill() { child_.kill(); }
+  bool exited(DWORD ms) const { return child_.exited(ms); }
+
+private:
+  static std::wstring pattern_line(uint64_t frames) {
+    return L"\"" + std::wstring(g_host_exe) + L"\" --pattern " +
+           std::to_wstring(frames);
+  }
+  Child child_;
 };
 
 // Whether the frames section's name still names an object; the handle
@@ -970,9 +1081,16 @@ Outcome format_passes(IMoniker *moniker) {
   return Outcome::Ok;
 }
 
-void print_lets_go(const char *name, bool fed, bool gone) {
-  std::printf("pass %s: host frames %d, the name went with the host %d: %s\n",
-              name, fed, gone, fed && gone ? "ok" : "FAILED");
+// How long a short-lived host is given to finish its frames and exit.
+constexpr DWORD kHostExitMs = 30000;
+
+// `exited`: the test host had exited (waited for first, up to kHostExitMs),
+// so a host that is slow to finish is told apart from a reader holding
+// Frames after it.
+void print_lets_go(const char *name, bool fed, bool exited, bool gone) {
+  std::printf("pass %s: host frames %d, the host exited %d, the name went "
+              "with the host %d: %s\n",
+              name, fed, exited, gone, fed && gone ? "ok" : "FAILED");
 }
 
 // Run until host frames arrive, then Pause against a sink that blocks in
@@ -993,11 +1111,12 @@ Outcome pause_lets_go_pass(IMoniker *moniker) {
     tear_down(g);
     return Outcome::ComError;
   }
+  const bool exited = host.exited(kHostExitMs);
   const bool gone = wait_name_gone();
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
   }
-  print_lets_go("pause-lets-go", fed, gone);
+  print_lets_go("pause-lets-go", fed, exited, gone);
   return fed && gone ? Outcome::Ok : Outcome::Failed;
 }
 
@@ -1024,13 +1143,14 @@ Outcome stop_lets_go_pass(IMoniker *moniker) {
   const bool held = WaitForSingleObject(sink->held_event(), 5000) == 0;
   UniqueHandle stopping(
       CreateThread(nullptr, 0, stop_camera, camera.Get(), 0, nullptr));
+  const bool exited = host.exited(kHostExitMs);
   const bool gone = wait_name_gone();
   sink->release_hold();
   const bool joined =
       stopping && WaitForSingleObject(stopping.get(), 10000) == WAIT_OBJECT_0;
   out->Disconnect();
   sink->input()->Disconnect();
-  print_lets_go("stop-lets-go", fed && held && joined, gone);
+  print_lets_go("stop-lets-go", fed && held && joined, exited, gone);
   return fed && held && joined && gone ? Outcome::Ok : Outcome::Failed;
 }
 
@@ -1061,11 +1181,12 @@ Outcome stream_ends_lets_go_pass(IMoniker *moniker) {
     return Outcome::ComError;
   }
   const bool fed = wait_host_frames(g.sink.Get(), 5);
+  const bool exited = host.exited(kHostExitMs);
   const bool gone = wait_name_gone();
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
   }
-  print_lets_go("stream-ends-lets-go", fed, gone);
+  print_lets_go("stream-ends-lets-go", fed, exited, gone);
   return fed && gone ? Outcome::Ok : Outcome::Failed;
 }
 
@@ -1074,6 +1195,7 @@ Outcome stream_ends_lets_go_pass(IMoniker *moniker) {
 Outcome run_after_pause_pass(IMoniker *moniker) {
   Graph g;
   bool fed = false;
+  bool exited = false;
   bool gone = false;
   {
     TestHost first(kShortHost);
@@ -1087,6 +1209,7 @@ Outcome run_after_pause_pass(IMoniker *moniker) {
       tear_down(g);
       return Outcome::ComError;
     }
+    exited = first.exited(kHostExitMs);
     gone = wait_name_gone();
   }
   TestHost second(600);
@@ -1100,9 +1223,10 @@ Outcome run_after_pause_pass(IMoniker *moniker) {
     return Outcome::ComError;
   }
   const bool ok = fed && gone && again;
-  std::printf("pass run-after-pause-reads-again: fed %d, the name went while "
-              "paused %d, a new host read after Run %d: %s\n",
-              fed, gone, again, ok ? "ok" : "FAILED");
+  std::printf("pass run-after-pause-reads-again: fed %d, the host exited %d, "
+              "the name went while paused %d, a new host read after Run %d: "
+              "%s\n",
+              fed, exited, gone, again, ok ? "ok" : "FAILED");
   return ok ? Outcome::Ok : Outcome::Failed;
 }
 
@@ -1146,6 +1270,438 @@ Outcome stop_in_receive_then_run_pass(IMoniker *moniker) {
               "rounds: %s\n",
               fed, fed == 10 ? "ok" : "FAILED");
   return fed == 10 ? Outcome::Ok : Outcome::Failed;
+}
+
+// --- The readers table: what the host counts (ADR-0021, "Readers") -------
+
+// What `section_host --expect` printed at its exit.
+struct HostCount {
+  bool found = false;
+  unsigned max = 0;
+  char last[16] = {};
+  char held[8] = {};
+  char frees[16] = {};
+  DWORD exit = STILL_ACTIVE;
+};
+
+// A test host that feeds the pattern and exits once its count has been
+// `max` (never more) and then `last`, or fails after `within` seconds.
+std::wstring expecting_line(unsigned max, unsigned last, unsigned within) {
+  return L"\"" + std::wstring(g_host_exe) + L"\" --pattern 100000 --expect " +
+         std::to_wstring(max) + L"," + std::to_wstring(last) + L" --within " +
+         std::to_wstring(within);
+}
+
+// Waits for the host's exit and reads its line; prints what it printed.
+HostCount finish_host(Child &host, DWORD ms) {
+  HostCount count;
+  count.exit = host.finish(ms);
+  for (const char *line = host.output(); *line != '\0';) {
+    const char *end = std::strchr(line, '\n');
+    const int length = static_cast<int>(end ? end - line : std::strlen(line));
+    std::printf("  | %.*s\n", length, line);
+    line += length + (end ? 1 : 0);
+  }
+  const char *at = std::strstr(host.output(), "readers max=");
+  count.found =
+      at != nullptr &&
+      sscanf_s(at, "readers max=%u last=%15s held=%7s frees=%15s", &count.max,
+               count.last, static_cast<unsigned>(sizeof(count.last)),
+               count.held, static_cast<unsigned>(sizeof(count.held)),
+               count.frees, static_cast<unsigned>(sizeof(count.frees))) == 4;
+  return count;
+}
+
+bool counted(const HostCount &c, unsigned max, const char *last) {
+  return c.found && c.exit == 0 && c.max == max &&
+         std::strcmp(c.last, last) == 0;
+}
+
+void print_count(const char *name, const HostCount &c, bool ok,
+                 const char *extra) {
+  std::printf("pass %s: %s; host exit %lu, readers max=%u last=%s held=%s "
+              "frees=%s: %s\n",
+              name, extra, c.exit, c.max, c.last, c.held, c.frees,
+              ok ? "ok" : "FAILED");
+}
+
+// Time for the watch to scan what changed (it scans at once on Wake, and
+// about once a second while a record is claimed). Content is judged, not
+// when it arrived.
+constexpr DWORD kScanMs = 2500;
+// How long a host with an expectation is given after the graph stopped.
+constexpr DWORD kExitMs = 30000;
+
+Outcome the_host_counts_one_reader_per_running_graph(IMoniker *moniker) {
+  Child host(expecting_line(2, 0, 120).c_str(), true);
+  Graph a;
+  Graph b;
+  if (!host.started() || !wait_name_exists() ||
+      FAILED(build_graph(moniker, {}, -1, false, a)) ||
+      FAILED(build_graph(moniker, {}, -1, false, b)) ||
+      !call("Run", a.control->Run()) || !call("Run", b.control->Run())) {
+    tear_down(a);
+    tear_down(b);
+    return Outcome::ComError;
+  }
+  const bool fed =
+      wait_host_frames(a.sink.Get(), 10) && wait_host_frames(b.sink.Get(), 10);
+  pump_until(nullptr, kScanMs);
+  if (FAILED(tear_down(a)) || FAILED(tear_down(b))) {
+    return Outcome::ComError;
+  }
+  const HostCount c = finish_host(host, kExitMs);
+  const bool ok = fed && counted(c, 2, "0");
+  print_count("the_host_counts_one_reader_per_running_graph", c, ok,
+              fed ? "two graphs fed" : "two graphs NOT fed");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// One graph counted, then paused (it stays paused): the host's count goes
+// to zero. A second host: Run counts it again, and Stop takes it to zero.
+Outcome
+the_count_returns_to_zero_after_pause_and_after_stop(IMoniker *moniker) {
+  Graph g;
+  bool fed = false;
+  HostCount paused;
+  {
+    Child host(expecting_line(1, 0, 60).c_str(), true);
+    if (!host.started() || !wait_name_exists() ||
+        FAILED(build_graph(moniker, {}, -1, false, g)) ||
+        !call("Run", g.control->Run())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    fed = wait_host_frames(g.sink.Get(), 10);
+    pump_until(nullptr, kScanMs);
+    if (!call("Pause", g.control->Pause())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    paused = finish_host(host, kExitMs);
+  }
+  Child host(expecting_line(1, 0, 60).c_str(), true);
+  g.sink->reset_stats();
+  if (!host.started() || !wait_name_exists() ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool again = wait_host_frames(g.sink.Get(), 10);
+  pump_until(nullptr, kScanMs);
+  if (!call("Stop", g.control->Stop())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const HostCount stopped = finish_host(host, kExitMs);
+  tear_down(g);
+  const bool pause_ok = fed && counted(paused, 1, "0");
+  const bool stop_ok = again && counted(stopped, 1, "0");
+  print_count("the_count_returns_to_zero_after_pause_and_after_stop (pause)",
+              paused, pause_ok, fed ? "fed" : "NOT fed");
+  print_count("the_count_returns_to_zero_after_pause_and_after_stop (stop)",
+              stopped, stop_ok, again ? "fed after Run" : "NOT fed after Run");
+  return pause_ok && stop_ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// A reader process killed outright clears nothing: the host frees its
+// record once its heartbeat stood still.
+Outcome a_killed_readers_record_is_freed() {
+  Child host(expecting_line(1, 0, 60).c_str(), true);
+  wchar_t self[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
+  if (!host.started() || !wait_name_exists() || length == 0 ||
+      length >= MAX_PATH) {
+    return Outcome::ComError;
+  }
+  const std::wstring line = L"\"" + std::wstring(self) + L"\" --child-reader";
+  Child reader(line.c_str(), true);
+  const bool streaming = reader.wait_for("child: streaming", kTimeoutMs);
+  pump_until(nullptr, kScanMs);
+  reader.kill();
+  const HostCount c = finish_host(host, kExitMs);
+  const bool ok = streaming && counted(c, 1, "0") &&
+                  std::strcmp(c.frees, "0") != 0 &&
+                  std::strcmp(c.frees, "unknown") != 0;
+  print_count("a_killed_readers_record_is_freed", c, ok,
+              streaming ? "the child read host frames, then was killed"
+                        : "the child did NOT stream");
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// --child-reader: one graph that reads host frames until it is killed.
+int child_reader(IMoniker *moniker) {
+  Graph g;
+  if (FAILED(build_graph(moniker, {}, -1, false, g)) ||
+      !call("Run", g.control->Run())) {
+    return 3;
+  }
+  if (!wait_host_frames(g.sink.Get(), 10)) {
+    std::printf("child: no host frames\n");
+    return 1;
+  }
+  std::printf("child: streaming\n");
+  pump_until(nullptr, 120000);
+  tear_down(g);
+  return 0;
+}
+
+// The table's tokens and heartbeats, read through a read-only view.
+struct TableLook {
+  bool read = false;
+  uint32_t claimed = 0;
+  uint32_t record = 0;
+  uint32_t token = 0;
+  uint32_t heartbeat = 0;
+};
+
+TableLook look_at_table() {
+  TableLook look;
+  UniqueHandle section(
+      OpenFileMappingW(FILE_MAP_READ, FALSE, GARIM_READERS_NAME));
+  const auto *view = section
+                         ? static_cast<const uint8_t *>(MapViewOfFile(
+                               section.get(), FILE_MAP_READ, 0, 0,
+                               static_cast<SIZE_T>(GARIM_READERS_SECTION_SIZE)))
+                         : nullptr;
+  if (view == nullptr) {
+    return look;
+  }
+  look.read = true;
+  for (uint32_t i = 0; i < GARIM_RECORD_COUNT; ++i) {
+    const uint8_t *record =
+        view + GARIM_READERS_HEADER_SIZE + i * GARIM_RECORD_SIZE;
+    const auto token = static_cast<uint32_t>(
+        ReadAcquire(reinterpret_cast<const volatile LONG *>(
+            record + GARIM_RECORD_OFFSET_TOKEN)));
+    if (token != 0) {
+      ++look.claimed;
+      look.record = i;
+      look.token = token;
+      look.heartbeat = static_cast<uint32_t>(
+          ReadAcquire(reinterpret_cast<const volatile LONG *>(
+              record + GARIM_RECORD_OFFSET_HEARTBEAT)));
+    }
+  }
+  UnmapViewOfFile(view);
+  return look;
+}
+
+// At one frame a second the record's heartbeat still moves every quarter
+// second: it grows by at least 7 in 3 s (the slices of the frame wait beat,
+// not only the ticks), the host never frees it in 20 s (frees=0), and Stop
+// clears it.
+Outcome a_graph_at_one_frame_a_second_is_never_freed(IMoniker *moniker) {
+  Child host(expecting_line(1, 0, 120).c_str(), true);
+  Graph g;
+  if (!host.started() || !wait_name_exists() ||
+      FAILED(build_graph(moniker, {}, 0, false, g, 10000000)) ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  // The heartbeat over 3 s: slices and ticks give about 12, ticks alone
+  // about 3, so 7 proves it counts materially more often than once per
+  // frame, i.e. the frame wait's slices beat. It does not pin the 250 ms
+  // itself: next_slice's unit tests and the constant do. A count, not a
+  // cadence, so it holds under --report-timing.
+  wait_host_frames(g.sink.Get(), 1);
+  const TableLook before = look_at_table();
+  pump_until(nullptr, 3000);
+  const TableLook after = look_at_table();
+  const uint32_t grown = after.heartbeat - before.heartbeat;
+  const bool beats = before.read && after.read && before.claimed == 1 &&
+                     after.claimed == 1 && before.token == after.token &&
+                     grown >= 7;
+  pump_until(nullptr, 17000);
+  const SinkStats s = g.sink->stats();
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const HostCount c = finish_host(host, kExitMs);
+  const bool fed = s.host_frames >= 5;
+  const bool ok =
+      fed && beats && counted(c, 1, "0") && std::strcmp(c.frees, "0") == 0;
+  char extra[128];
+  std::snprintf(extra, sizeof(extra),
+                "%llu frames in 20 s, %llu host frames, heartbeat +%u in 3 s "
+                "(one record, same token %d)",
+                static_cast<unsigned long long>(s.frames),
+                static_cast<unsigned long long>(s.host_frames), grown,
+                before.token == after.token && after.claimed == 1);
+  print_count("a_graph_at_one_frame_a_second_is_never_freed", c, ok, extra);
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// The host is killed while a graph streams; a new host, started at once,
+// gets the names (the reader lets go of all three) and feeds and counts
+// that same graph.
+Outcome
+a_host_restarted_while_readers_stream_feeds_them_again(IMoniker *moniker) {
+  Graph g;
+  bool fed = false;
+  {
+    TestHost first(100000);
+    if (!first.started() || FAILED(build_graph(moniker, {}, -1, false, g)) ||
+        !call("Run", g.control->Run())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    fed = wait_host_frames(g.sink.Get(), 10);
+    first.kill();
+  }
+  const bool gone = wait_name_gone();
+  g.sink->reset_stats();
+  Child second(expecting_line(1, 0, 60).c_str(), true);
+  const bool again = second.started() && wait_host_frames(g.sink.Get(), 10);
+  pump_until(nullptr, kScanMs);
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const HostCount c = finish_host(second, kExitMs);
+  const bool ok = fed && gone && again && counted(c, 1, "0") &&
+                  std::strcmp(c.held, "false") == 0;
+  char extra[96];
+  std::snprintf(extra, sizeof(extra),
+                "fed %d, frames name gone %d, the new host fed the graph %d",
+                fed, gone, again);
+  print_count("a_host_restarted_while_readers_stream_feeds_them_again", c, ok,
+              extra);
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// Whether `name` names an object now (the handle opened to look is closed
+// at once). Frames and Readers are sections, Wake an event.
+bool section_exists(const wchar_t *name) {
+  UniqueHandle section(OpenFileMappingW(FILE_MAP_READ, FALSE, name));
+  return static_cast<bool>(section) || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+bool event_exists(const wchar_t *name) {
+  UniqueHandle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name));
+  return static_cast<bool>(event) || GetLastError() != ERROR_FILE_NOT_FOUND;
+}
+
+bool wait_all_names_gone() {
+  const ULONGLONG end = GetTickCount64() + 15000;
+  while (section_exists(GARIM_FRAMES_NAME) ||
+         section_exists(GARIM_READERS_NAME) || event_exists(GARIM_WAKE_NAME)) {
+    if (GetTickCount64() >= end) {
+      return false;
+    }
+    pump_until(nullptr, 100);
+  }
+  return true;
+}
+
+// Paused, the filter holds none of the three objects: a killed host's
+// names all go, and a new host gets them, feeds the graph after Run and
+// counts it.
+Outcome a_paused_graph_does_not_keep_a_new_host_out(IMoniker *moniker) {
+  Graph g;
+  bool fed = false;
+  {
+    TestHost first(100000);
+    if (!first.started() || FAILED(build_graph(moniker, {}, -1, false, g)) ||
+        !call("Run", g.control->Run())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    fed = wait_host_frames(g.sink.Get(), 10);
+    pump_until(nullptr, 500);
+    if (!call("Pause", g.control->Pause())) {
+      tear_down(g);
+      return Outcome::ComError;
+    }
+    first.kill();
+  }
+  const bool gone = wait_all_names_gone();
+  Child second(expecting_line(1, 0, 60).c_str(), true);
+  g.sink->reset_stats();
+  if (!second.started() || !wait_name_exists() ||
+      !call("Run", g.control->Run())) {
+    tear_down(g);
+    return Outcome::ComError;
+  }
+  const bool again = wait_host_frames(g.sink.Get(), 10);
+  pump_until(nullptr, kScanMs);
+  if (FAILED(tear_down(g))) {
+    return Outcome::ComError;
+  }
+  const HostCount c = finish_host(second, kExitMs);
+  const bool ok = fed && gone && again && counted(c, 1, "0") &&
+                  std::strcmp(c.held, "false") == 0;
+  char extra[96];
+  std::snprintf(
+      extra, sizeof(extra),
+      "fed %d, all three names gone while paused %d, fed after Run %d", fed,
+      gone, again);
+  print_count("a_paused_graph_does_not_keep_a_new_host_out", c, ok, extra);
+  return ok ? Outcome::Ok : Outcome::Failed;
+}
+
+// Ten times the sink calls Stop from inside Receive and the probe calls Run
+// at once: the new run's record is the one counted afterwards (one record,
+// the same token over 1.5 s while its heartbeat moves), the host counted
+// one reader and freed none, and Stop takes the count to zero.
+Outcome
+a_stop_inside_receive_then_run_keeps_the_new_runs_record(IMoniker *moniker) {
+  Child host(expecting_line(1, 0, 120).c_str(), true);
+  ComPtr<IBaseFilter> camera;
+  ComPtr<IPin> out;
+  if (!host.started() || !wait_name_exists() ||
+      FAILED(new_camera(moniker, camera, out))) {
+    return Outcome::ComError;
+  }
+  SinkOptions options;
+  options.stop_in_receive = camera.Get();
+  ComPtr<Sink> sink;
+  sink.Attach(Sink::create(options));
+  if (!sink || !call("Connect", out->Connect(sink->input(), nullptr)) ||
+      !call("sink Run", sink->Run(0)) || !call("Run", camera->Run(0))) {
+    return Outcome::ComError;
+  }
+  int fed = 0;
+  for (int round = 0; round < 10; ++round) {
+    HRESULT stop = E_FAIL;
+    const ULONGLONG end = GetTickCount64() + 5000;
+    while (!sink->stopped_in_receive(stop) && GetTickCount64() < end) {
+      SwitchToThread();
+    }
+    if (!call("Run", camera->Run(0))) {
+      break;
+    }
+    if (round < 9) {
+      fed += wait_host_frames(sink.Get(), sink->stats().host_frames + 5, 3000)
+                 ? 1
+                 : 0;
+      sink->rearm_stop_in_receive();
+    }
+  }
+  fed +=
+      wait_host_frames(sink.Get(), sink->stats().host_frames + 5, 3000) ? 1 : 0;
+  pump_until(nullptr, 500);
+  const TableLook before = look_at_table();
+  pump_until(nullptr, 1500);
+  const TableLook after = look_at_table();
+  camera->Stop();
+  out->Disconnect();
+  sink->input()->Disconnect();
+  const HostCount c = finish_host(host, kExitMs);
+  const bool steady = before.read && after.read && before.claimed == 1 &&
+                      after.claimed == 1 && before.token == after.token &&
+                      before.record == after.record &&
+                      after.heartbeat != before.heartbeat;
+  const bool ok = fed == 10 && steady && counted(c, 1, "0") &&
+                  std::strcmp(c.frees, "0") == 0;
+  char extra[128];
+  std::snprintf(extra, sizeof(extra),
+                "host frames after %d of 10 rounds, one record kept and "
+                "counting %d",
+                fed, steady);
+  print_count("a_stop_inside_receive_then_run_keeps_the_new_runs_record", c, ok,
+              extra);
+  return ok ? Outcome::Ok : Outcome::Failed;
 }
 
 int exit_code(const Outcome *outcomes, size_t count) {
@@ -1193,6 +1749,8 @@ bool parse(int argc, wchar_t **argv, bool &list) {
       }
     } else if (wcscmp(argv[i], L"--report-timing") == 0) {
       g_report_timing = true;
+    } else if (wcscmp(argv[i], L"--child-reader") == 0) {
+      g_child_reader = true;
     } else {
       return false;
     }
@@ -1230,11 +1788,24 @@ int wmain(int argc, wchar_t **argv) {
     return 0;
   }
   IMoniker *m = moniker.Get();
+  if (g_child_reader) {
+    return child_reader(m);
+  }
   if (g_host_frames != 0) {
     const Outcome host[] = {
-        format_passes(m),        pause_lets_go_pass(m),
-        stop_lets_go_pass(m),    stream_ends_lets_go_pass(m),
-        run_after_pause_pass(m), stop_in_receive_then_run_pass(m),
+        format_passes(m),
+        pause_lets_go_pass(m),
+        stop_lets_go_pass(m),
+        stream_ends_lets_go_pass(m),
+        run_after_pause_pass(m),
+        stop_in_receive_then_run_pass(m),
+        the_host_counts_one_reader_per_running_graph(m),
+        the_count_returns_to_zero_after_pause_and_after_stop(m),
+        a_killed_readers_record_is_freed(),
+        a_graph_at_one_frame_a_second_is_never_freed(m),
+        a_host_restarted_while_readers_stream_feeds_them_again(m),
+        a_paused_graph_does_not_keep_a_new_host_out(m),
+        a_stop_inside_receive_then_run_keeps_the_new_runs_record(m),
     };
     return exit_code(host, _countof(host));
   }

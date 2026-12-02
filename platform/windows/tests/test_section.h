@@ -205,6 +205,53 @@ struct NamedSection {
   }
 };
 
+// garim-vcam's readers_sddl and wake_sddl (objects.rs) for `owner`, with
+// `label` as the SACL.
+inline std::wstring readers_sddl(const std::wstring &owner,
+                                 const std::wstring &label) {
+  const std::wstring user = user_sid_text();
+  return L"O:" + owner + L"D:P(A;;0x00020007;;;" + user +
+         L")(A;;0x00020007;;;SY)(A;;0x00020007;;;OW)" + label;
+}
+
+inline std::wstring wake_sddl(const std::wstring &owner,
+                              const std::wstring &label) {
+  const std::wstring user = user_sid_text();
+  return L"O:" + owner + L"D:P(A;;0x00020002;;;" + user +
+         L")(A;;0x00020002;;;SY)(A;;0x00020002;;;OW)" + label;
+}
+
+// The readers header as the host stores it (garim-vcam readers.rs,
+// init_table): every identity word, then the magic; the beat left alone.
+inline void write_readers_header(uint8_t *view) {
+  store32(view, GARIM_READERS_OFFSET_LAYOUT_VERSION, GARIM_LAYOUT_VERSION);
+  store32(view, GARIM_READERS_OFFSET_HEADER_SIZE, GARIM_READERS_HEADER_SIZE);
+  store32(view, GARIM_READERS_OFFSET_RECORD_COUNT, GARIM_RECORD_COUNT);
+  store32(view, GARIM_READERS_OFFSET_RECORD_SIZE, GARIM_RECORD_SIZE);
+  store32(view, GARIM_READERS_OFFSET_MAGIC, GARIM_READERS_MAGIC);
+}
+
+// A named auto-reset event created with `sddl`, as the host creates Wake.
+struct NamedEvent {
+  UniqueHandle handle;
+  bool ok = false;
+  NamedEvent(const std::wstring &name, const std::wstring &sddl) {
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+      return;
+    }
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
+    handle.reset(CreateEventW(&attributes, FALSE, FALSE, name.c_str()));
+    ok = handle && GetLastError() != ERROR_ALREADY_EXISTS;
+    LocalFree(descriptor);
+  }
+  // Whether the event is set; consumes it, as the host's wait does.
+  bool was_set() const {
+    return WaitForSingleObject(handle.get(), 0) == WAIT_OBJECT_0;
+  }
+};
+
 // Whether a section of that name could be created anew now: no handle to
 // the old one is held anywhere. The new one is closed again.
 inline bool name_is_free(const std::wstring &name) {

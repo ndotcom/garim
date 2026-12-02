@@ -533,6 +533,16 @@ pub fn reader_watch() -> (ReaderWatch, FakeReaders) {
     (ReaderWatch::fixed(signals.clone()), FakeReaders { signals })
 }
 
+/// The records `watch`'s scans have freed (ADR-0021: the host frees a
+/// record whose heartbeat stood still); `None` off Windows and for a fake
+/// watch. For the filter's graph tests, through the test host
+/// (`examples/section_host.rs`). Hidden from the docs; not part of the fake
+/// transport.
+#[doc(hidden)]
+pub fn reader_watch_frees(watch: &ReaderWatch) -> Option<u64> {
+    watch.frees()
+}
+
 /// The handle that sets what a fake [`ReaderWatch`] reports; usable from
 /// any thread.
 pub struct FakeReaders {

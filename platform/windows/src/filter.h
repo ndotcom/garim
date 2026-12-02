@@ -20,11 +20,16 @@
 //   Receive), Stop does not join: that thread ends after the Receive
 //   returns, and holds a reference to the filter and to the DLL until it
 //   has left their code.
-// - Frames come from the host's section through a FrameSource (ADR-0021).
-//   Pause and Stop suspend it (it lets go of the section and opens nothing
-//   until Run), so a paused or stopped filter holds nothing of the host's
-//   even while its thread is blocked in GetBuffer or in the renderer's
-//   Receive; a streaming run that ends closes it.
+// - Frames come from the host's section through a FrameSource (ADR-0021),
+//   which also keeps the filter's record in the host's readers table. Pause
+//   and Stop suspend it (it clears the record, lets go of all three objects
+//   and opens nothing until Run), so a paused or stopped filter holds
+//   nothing of the host's even while its thread is blocked in GetBuffer or
+//   in the renderer's Receive; a streaming run that ends closes it. The
+//   streaming thread beats the record on every wake-up: once per frame
+//   tick, and on every slice of at most GARIM_HOST_BEAT_PERIOD_MS of its
+//   wait for the next tick, so at least every 250 ms plus the time one
+//   delivery takes.
 // - Every method is noexcept; nothing inside can throw (allocation is
 //   new (std::nothrow), no STL containers on COM paths).
 #pragma once
@@ -161,7 +166,8 @@ private:
   };
   void stream() noexcept;
   Resume wait_while_paused(uint64_t generation) noexcept;
-  bool wait_until(HANDLE timer, int64_t deadline, int64_t frequency) noexcept;
+  bool wait_until(HANDLE timer, int64_t deadline, int64_t frequency,
+                  int64_t slice, uint64_t run) noexcept;
   HRESULT deliver(Stream &stream, uint64_t index) noexcept;
   void stamp(IMediaSample *sample, Stream &stream) noexcept;
   bool stop_requested() const noexcept;

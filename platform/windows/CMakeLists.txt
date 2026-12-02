@@ -49,6 +49,7 @@ add_library(garim_camera_core OBJECT
   src/frame_source.cpp
   src/media_types.cpp
   src/module.cpp
+  src/reader_record.cpp
   src/registration.cpp
   src/section_check.cpp
 )
@@ -94,7 +95,7 @@ set(GARIM_SEEDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../fuzz/seeds" CACHE PATH
 
 enable_testing()
 foreach(name media_types pin connect registration transport_layout
-        section_check convert frame_reader frame_source)
+        section_check convert frame_reader frame_source reader_record)
   add_executable(${name}_test tests/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE garim_probe_sink garim_camera_core ${GARIM_SYSTEM_LIBS})
   garim_flags(${name}_test)

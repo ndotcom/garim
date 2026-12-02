@@ -7,6 +7,7 @@
 
 #include <aclapi.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cwchar>
 
@@ -24,6 +25,31 @@ uint64_t qpc_frequency() noexcept {
   LARGE_INTEGER frequency;
   QueryPerformanceFrequency(&frequency);
   return static_cast<uint64_t>(frequency.QuadPart);
+}
+
+HANDLE open_readers(const wchar_t *name) noexcept {
+  return OpenFileMappingW(kReadersAccess, FALSE, name);
+}
+
+// A part of every token, so two claims of one reader in one counter tick
+// differ.
+std::atomic<uint32_t> g_token_counter{0};
+
+// A token for a claim (RecordHooks; the context is unused).
+uint32_t new_token(void *) noexcept {
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  return mix_token(static_cast<uint64_t>(now.QuadPart), GetCurrentProcessId(),
+                   GetCurrentThreadId(),
+                   g_token_counter.fetch_add(1, std::memory_order_relaxed));
+}
+
+// A name it cannot keep whole stays empty and opens nothing: a truncated
+// name could be another object's.
+void copy_name(wchar_t (&to)[128], const wchar_t *name) noexcept {
+  if (name != nullptr && wcslen(name) < _countof(to)) {
+    wcscpy_s(to, name);
+  }
 }
 
 const uint8_t *map_for_reading(HANDLE section) noexcept {
@@ -112,23 +138,36 @@ bool section_is_trusted(PSID owner, const ACL *sacl, PSID user) noexcept {
   return false;
 }
 
+FrameSource::FrameSource(const wchar_t *frames, const wchar_t *readers,
+                         const wchar_t *wake) noexcept
+    : FrameSource(frames, readers, wake,
+                  Clock{qpc_now, nullptr, qpc_frequency()}, nullptr, nullptr) {}
+
 FrameSource::FrameSource(const wchar_t *name) noexcept
-    : FrameSource(name, Clock{qpc_now, nullptr, qpc_frequency()},
-                  map_for_reading) {}
+    : FrameSource(name, nullptr, nullptr,
+                  Clock{qpc_now, nullptr, qpc_frequency()}, nullptr, nullptr) {}
 
 FrameSource::FrameSource(const wchar_t *name, const Clock &clock,
                          MapView map) noexcept
+    : FrameSource(name, nullptr, nullptr, clock, map, nullptr) {}
+
+FrameSource::FrameSource(const wchar_t *frames, const wchar_t *readers,
+                         const wchar_t *wake, const Clock &clock, MapView map,
+                         OpenTable open_table) noexcept
     : clock_(clock), map_(map != nullptr ? map : map_for_reading),
-      allowance_ticks_(clock.frequency / 1000 * kStartAllowanceMs +
-                       clock.frequency % 1000 * kStartAllowanceMs / 1000) {
-  // A name it cannot keep whole stays empty and opens nothing: a truncated
-  // name could be another object's.
-  if (name != nullptr && wcslen(name) < _countof(name_)) {
-    wcscpy_s(name_, name);
-  }
+      open_table_(open_table != nullptr ? open_table : open_readers),
+      allowance_ticks_(ms_to_ticks(clock.frequency, kStartAllowanceMs)),
+      timeout_ticks_(ms_to_ticks(clock.frequency, GARIM_HOST_BEAT_TIMEOUT_MS)),
+      period_ticks_(ms_to_ticks(clock.frequency, GARIM_HOST_BEAT_PERIOD_MS)) {
+  copy_name(name_, frames);
+  copy_name(readers_name_, readers);
+  copy_name(wake_name_, wake);
 }
 
-FrameSource::~FrameSource() { close_locked(); }
+FrameSource::~FrameSource() {
+  close_locked();
+  release_record_locked();
+}
 
 Delivered FrameSource::fill(Format format, uint8_t *dst,
                             ReaderState &state) noexcept {
@@ -149,22 +188,72 @@ void FrameSource::suspend() noexcept {
   ExclusiveLock lock(lock_);
   suspended_ = true;
   close_locked();
+  release_record_locked();
 }
 
-void FrameSource::resume() noexcept {
+void FrameSource::resume(uint64_t run) noexcept {
   ExclusiveLock lock(lock_);
   suspended_ = false;
+  if (run != run_) {
+    release_record_locked();
+    run_ = run;
+  }
 }
 
-void FrameSource::close() noexcept {
+void FrameSource::close(uint64_t run) noexcept {
   ExclusiveLock lock(lock_);
   close_locked();
+  if (run == run_) {
+    release_record_locked();
+  }
+}
+
+// From closed or let go the two objects are opened at most once a beat
+// period: a host beats no faster, so nothing new could be seen sooner, and
+// a reader of a dead host costs at most four failed opens a second. The
+// first beat of a run, and the first after Pause and Run, opens at once.
+void FrameSource::beat(uint64_t run) noexcept {
+  ExclusiveLock lock(lock_);
+  if (suspended_ || run != run_ || readers_name_[0] == L'\0') {
+    return;
+  }
+  const uint64_t now = clock_.now(clock_.context);
+  if (record_.link != Link::Holding) {
+    if (now < record_.next_try) {
+      return;
+    }
+    if (!open_table_locked()) {
+      record_.next_try = now + period_ticks_;
+      return;
+    }
+  }
+  if (!wake_) {
+    open_wake_locked(now);
+  }
+  const RecordHooks hooks{new_token, nullptr, this};
+  const StepResult result =
+      record_.link == Link::LetGo
+          ? step_reopened(table_, record_, run, now, hooks)
+          : step_open(table_, record_, run, now, timeout_ticks_, hooks);
+  record_.link = result.link;
+  // After the step, so after any token store.
+  if (result.set_wake && wake_) {
+    SetEvent(wake_.get());
+    ++counters_.wake_set;
+  }
+  if (result.link == Link::LetGo) {
+    close_table_locked();
+    record_.next_try = now + period_ticks_;
+  }
 }
 
 FrameSource::Counters FrameSource::counters() const noexcept {
   ExclusiveLock lock(lock_);
   Counters copy = counters_;
   copy.holding = view_ != nullptr;
+  copy.table_held = table_ != nullptr;
+  copy.wake_held = static_cast<bool>(wake_);
+  copy.counted = record_.counted;
   return copy;
 }
 
@@ -178,18 +267,7 @@ bool FrameSource::open_locked() noexcept {
   if (!section) {
     return false; // absent, or not ours to open
   }
-  if (!has_user_) {
-    has_user_ = effective_user(user_);
-  }
-  PSID owner = nullptr;
-  PACL sacl = nullptr;
-  LocalMemory descriptor;
-  if (!has_user_ ||
-      GetSecurityInfo(section.get(), SE_KERNEL_OBJECT,
-                      OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
-                      &owner, nullptr, nullptr, &sacl,
-                      &descriptor.descriptor) != ERROR_SUCCESS ||
-      !section_is_trusted(owner, sacl, user_)) {
+  if (!trusted_locked(section.get())) {
     ++counters_.refused_trust;
     return false;
   }
@@ -216,6 +294,90 @@ void FrameSource::close_locked() noexcept {
     view_ = nullptr;
   }
   section_.reset();
+}
+
+// Under the lock: owner and label of the object behind `object`, read from
+// the handle, so what was checked is what is used.
+bool FrameSource::trusted_locked(HANDLE object) noexcept {
+  if (!has_user_) {
+    has_user_ = effective_user(user_);
+  }
+  PSID owner = nullptr;
+  PACL sacl = nullptr;
+  LocalMemory descriptor;
+  return has_user_ &&
+         GetSecurityInfo(object, SE_KERNEL_OBJECT,
+                         OWNER_SECURITY_INFORMATION |
+                             LABEL_SECURITY_INFORMATION,
+                         &owner, nullptr, nullptr, &sacl,
+                         &descriptor.descriptor) == ERROR_SUCCESS &&
+         section_is_trusted(owner, sacl, user_);
+}
+
+// Under the lock. Absent, or refused for writing (a reader below medium
+// integrity): nothing held, nothing counted.
+bool FrameSource::open_table_locked() noexcept {
+  UniqueHandle section(open_table_(readers_name_));
+  if (!section) {
+    return false;
+  }
+  if (!trusted_locked(section.get())) {
+    ++counters_.table_refused;
+    return false;
+  }
+  auto *view = static_cast<uint8_t *>(
+      MapViewOfFile(section.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                    static_cast<SIZE_T>(GARIM_READERS_SECTION_SIZE)));
+  if (view == nullptr || !readers_header_ok(view, GARIM_READERS_SECTION_SIZE)) {
+    if (view != nullptr) {
+      UnmapViewOfFile(view);
+    }
+    ++counters_.table_refused;
+    return false;
+  }
+  readers_.reset(section.release());
+  table_ = view;
+  ++counters_.table_opened;
+  return true;
+}
+
+// Under the lock. Without Wake the record is still claimed and counted;
+// the host finds it at its next scan, and Wake is tried again at most once
+// a beat period (a suspend or a new run tries at once).
+void FrameSource::open_wake_locked(uint64_t now) noexcept {
+  if (wake_name_[0] == L'\0' || now < record_.wake_next_try) {
+    return;
+  }
+  // Set before every try, from the same `now` the table's next_try is later
+  // set from, so it is never later than next_try: a reopen always tries Wake.
+  record_.wake_next_try = now + period_ticks_;
+  UniqueHandle wake(OpenEventW(kWakeAccess, FALSE, wake_name_));
+  if (!wake) {
+    return;
+  }
+  if (!trusted_locked(wake.get())) {
+    ++counters_.wake_refused;
+    return;
+  }
+  wake_.reset(wake.release());
+  ++counters_.wake_opened;
+}
+
+void FrameSource::close_table_locked() noexcept {
+  if (table_ != nullptr) {
+    UnmapViewOfFile(table_);
+    table_ = nullptr;
+  }
+  readers_.reset();
+  wake_.reset();
+}
+
+void FrameSource::release_record_locked() noexcept {
+  if (table_ != nullptr) {
+    clear(table_, record_, run_);
+  }
+  close_table_locked();
+  record_ = RecordState{};
 }
 
 } // namespace garim
