@@ -1317,7 +1317,7 @@ fn the_backend_makes_no_media_foundation_call_without_the_libraries() {
     let (trace, seen) = traced();
     assert_eq!(
         devices_with(None, trace.clone(), OPEN_BOUND),
-        Ok(Vec::new())
+        Err(NO_MEDIA_FOUNDATION)
     );
     assert_eq!(
         formats_with(None, &missing(), trace.clone(), OPEN_BOUND),

@@ -377,15 +377,15 @@ fn find(ready: Ready, id: &str) -> Result<IMFActivate, StageError> {
 }
 
 /// The cameras listed now, by symbolic link and friendly name, each on a
-/// thread of its own. Without the gate: an empty list, and no call.
+/// thread of its own. Without the gate: `NO_MEDIA_FOUNDATION` (`Fatal`),
+/// and no call, so that a missing system feature is not read as "no
+/// camera".
 pub(crate) fn devices_with(
     gate: Option<Ready>,
     trace: Trace,
     bound: Duration,
 ) -> Result<Vec<Device>, StageError> {
-    let Some(ready) = gate else {
-        return Ok(Vec::new());
-    };
+    let ready = gate.ok_or(NO_MEDIA_FOUNDATION)?;
     on_own_thread(ready, trace, bound, |ready| {
         Ok(listed(ready)?
             .into_iter()
