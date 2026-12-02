@@ -3,7 +3,7 @@
 //! its placeholder, the state badge at its top left, the strip along its
 //! bottom edge, or the permission panel in place of the picture
 //! (`docs/ui-spec.md` sections 4, 6 and 8; `design/components.css`
-//! `.media`, `.badge.solid`, `.iconbtn`, `.callout.warning`).
+//! `.media`, `.badge.solid`, `.iconbtn`, `.btn.solid.s`, `.callout.warning`).
 //!
 //! Invariants:
 //! - What is drawn comes from one [`PassOutput`]: its texture only for
@@ -20,24 +20,29 @@
 //!   `Image` node with no name or value of its own, labelled by the badge's
 //!   node and the strip's (for a panel: its title's and body's), as egui
 //!   relates a widget to its label (`Response::labelled_by`); no pixel, and
-//!   no string is built from two messages.
-//! - No action button is drawn: what each row's action opens belongs to a
-//!   later step, so [`crate::view_model::StateView::action`] is ignored here.
+//!   no string is built from two messages. The 다시 시도 button is a node of
+//!   its own, not one of the frame's labels.
+//! - Of the rows' actions only [`Action::TryAgain`] is drawn, as a button at
+//!   the strip's trailing end; what the other actions open belongs to a
+//!   later step. Only a strip with that button changes its layout: its row
+//!   is at least the button's height, and the text wraps beside it.
 
 use std::sync::Arc;
 
-use egui::accesskit::Live;
+use egui::accesskit::{self, Live};
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align, Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Role,
-    Sense, Stroke, StrokeKind, TextureHandle, Ui, WidgetInfo, WidgetText, pos2, vec2,
+    Align, Color32, CornerRadius, Event, FontSelection, Galley, Id, Key, Margin, Painter,
+    PointerButton, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
+    WidgetInfo, WidgetText, pos2, vec2,
 };
 
 use crate::i18n::Strings;
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
-use crate::view_model::{Picture, STRIP_CLOSE_ID, Tone, strip_can_close};
+use crate::view_model::{Action, Picture, STRIP_CLOSE_ID, StateView, Tone, strip_can_close};
+use crate::window::group::focus_ring;
 use crate::window::pass::PassOutput;
 
 /// What the user did in the preview block on this pass.
@@ -45,6 +50,10 @@ use crate::window::pass::PassOutput;
 pub struct MainOutput {
     /// The strip's close button was activated (click, Enter or Space).
     pub strip_closed: bool,
+    /// 다시 시도 was pressed: a primary click, an assistive client's click,
+    /// or a first press of Enter or Space while it has the focus (a held
+    /// key's repeats do not count).
+    pub try_again: bool,
 }
 
 /// Draws the preview block for one pass: the frame with the pass's picture
@@ -82,11 +91,11 @@ fn preview_frame(ui: &mut Ui, shown: &PassOutput, strings: &Strings) -> MainOutp
     );
     let mut output = MainOutput::default();
     if let Some(message) = view.strip().filter(|_| shown.strip_shown) {
-        let closable = strip_can_close(view.row);
+        let trailing = trailing_for(ui, view, strings, palette);
         let text = strings.text(message);
-        let (label, closed) = strip(ui, rect, &text, closable, strings, palette);
+        let (label, strip_output) = strip(ui, rect, &text, trailing, strings, palette);
         labels.push(label);
-        output.strip_closed = closed;
+        output = strip_output;
     }
     frame.widget_info(|| WidgetInfo::new(Role::Image));
     labels
@@ -198,31 +207,83 @@ fn badge(ui: &Ui, frame: Rect, text: &str, tone: Tone, palette: &Palette) -> Id 
     id
 }
 
+/// What the strip ends with. The two controls never share a strip: the rows
+/// that offer 다시 시도 cannot be closed.
+enum Trailing {
+    Nothing,
+    /// The close control, `.iconbtn`.
+    Close,
+    /// 다시 시도: its accessible name and its laid-out label.
+    TryAgain(String, Arc<Galley>),
+}
+
+impl Trailing {
+    /// The width it takes from the text's row, the gap before it included.
+    fn width(&self) -> f32 {
+        match self {
+            Trailing::Nothing => 0.0,
+            Trailing::Close => size::BUTTON_SMALL + space::X2,
+            Trailing::TryAgain(_, label) => button_size(label).x + space::X2,
+        }
+    }
+
+    /// The least height of the strip's inner row.
+    fn min_height(&self) -> f32 {
+        match self {
+            Trailing::TryAgain(_, label) => button_size(label).y,
+            Trailing::Nothing | Trailing::Close => 0.0,
+        }
+    }
+}
+
+/// What the strip of `view` ends with: the close control when it may be
+/// closed, 다시 시도 when the row offers it. The view model's other actions
+/// are not drawn: nothing they would open exists yet.
+fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
+    if strip_can_close(view.row) {
+        Trailing::Close
+    } else if view.action == Some(Action::TryAgain) {
+        let name = strings.label(Action::TryAgain.label_id());
+        // One row at its full width, never cut: the strip's text wraps
+        // beside it instead (the window's width is fixed).
+        let style = Style {
+            token: &tokens::T4_BOLD,
+            colour: palette.fg_neutral_inverted.color32(),
+            width: f32::INFINITY,
+            one_row: false,
+            halign: Align::Min,
+        };
+        let label = layout(ui, &name, &style);
+        Trailing::TryAgain(name, label)
+    } else {
+        Trailing::Nothing
+    }
+}
+
 /// The strip along the frame's bottom edge, inside it, growing upward as
-/// far as its text needs; with a close button when `closable`. Returns the
-/// text node's id and whether the close button was activated.
+/// far as its text needs, with `trailing` at its end. With 다시 시도 the
+/// inner row is at least the button's height and a shorter text is centred
+/// on it; every other strip is as tall as its text. Returns the text node's
+/// id and what was activated.
 fn strip(
     ui: &Ui,
     frame: Rect,
     text: &str,
-    closable: bool,
+    trailing: Trailing,
     strings: &Strings,
     palette: &Palette,
-) -> (Id, bool) {
-    let close = if closable {
-        size::BUTTON_SMALL + space::X2
-    } else {
-        0.0
-    };
+) -> (Id, MainOutput) {
     let style = Style {
         token: &tokens::T4_REGULAR,
         colour: palette.fg_neutral.color32(),
-        width: frame.width() - 2.0 * space::X4 - close,
+        width: frame.width() - 2.0 * space::X4 - trailing.width(),
         one_row: false,
         halign: Align::Min,
     };
     let galley = layout(ui, text, &style);
-    let height = galley.size().y + 2.0 * space::X3;
+    let text_height = galley.size().y;
+    let inner = text_height.max(trailing.min_height());
+    let height = inner + 2.0 * space::X3;
     let rect = Rect::from_min_max(pos2(frame.left(), frame.bottom() - height), frame.max);
     let r3 = radius::R3 as u8;
     let corners = CornerRadius {
@@ -233,10 +294,93 @@ fn strip(
     };
     ui.painter()
         .rect_filled(rect, corners, palette.bg_layer_floating.color32());
-    let pos = rect.min + vec2(space::X4, space::X3);
+    let pos = rect.min + vec2(space::X4, space::X3 + (inner - text_height) / 2.0);
     let key = ui.scope_id().with("garim-strip");
     let id = text_node(ui, ui.painter(), (key, pos), galley, Role::Label, text);
-    (id, closable && close_button(ui, rect, strings, palette))
+    let mut output = MainOutput::default();
+    match trailing {
+        Trailing::Nothing => {}
+        Trailing::Close => output.strip_closed = close_button(ui, rect, strings, palette),
+        Trailing::TryAgain(name, label) => {
+            output.try_again = try_again_button(ui, rect, (&name, label), palette);
+        }
+    }
+    (id, output)
+}
+
+/// `.btn.s`'s box round `label`: padding 8 by 14, at least 36 high.
+fn button_size(label: &Galley) -> Vec2 {
+    // `.btn.s`'s horizontal padding; no token holds 14.
+    let padding = vec2(14.0, space::X2);
+    let outer = label.size() + 2.0 * padding;
+    vec2(outer.x, outer.y.max(size::BUTTON_SMALL))
+}
+
+/// `.btn.solid.s` at the strip's trailing end, `space::X4` in (the text's
+/// inset on the other side), vertically centred: a focusable button with
+/// the accessible name `name`, its fill the pressed token while hovered or
+/// held (the design system has no hover rule of its own), its focus ring
+/// the controls'. Whether it was pressed ([`pressed`]).
+fn try_again_button(
+    ui: &Ui,
+    strip: Rect,
+    (name, label): (&str, Arc<Galley>),
+    palette: &Palette,
+) -> bool {
+    let size = button_size(&label);
+    let min = pos2(
+        strip.right() - space::X4 - size.x,
+        strip.center().y - size.y / 2.0,
+    );
+    let rect = Rect::from_min_size(min, size);
+    let key = ui.scope_id().with("garim-strip-try-again");
+    let response = ui.interact(rect, key, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let fill = if response.hovered() || response.is_pointer_button_down_on() {
+        palette.bg_neutral_solid_pressed
+    } else {
+        palette.bg_neutral_solid
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(radius::R2 as u8), fill.color32());
+    painter.galley(
+        rect.center() - label.size() / 2.0,
+        label,
+        Color32::PLACEHOLDER,
+    );
+    if response.has_focus() {
+        focus_ring(painter, rect, radius::R2, palette);
+    }
+    pressed(ui, &response)
+}
+
+/// Whether the button of `response` was pressed on this pass: by the
+/// primary pointer button, by an assistive client's click, or by a first
+/// press of Enter or Space while it has the focus. `Response::clicked` is
+/// not used: it counts a held key's repeats too, and a start can fail
+/// before the next pass (a detector that cannot be built fails before any
+/// camera is asked for), leaving the button on screen with the focus, so
+/// each repeat would be one more start. Modifiers do not matter, as for
+/// egui's own activation of a focused widget (`Context::get_response`
+/// reads `InputState::key_pressed`, which ignores them).
+fn pressed(ui: &Ui, response: &Response) -> bool {
+    let (id, focused) = (response.id, response.has_focus());
+    response.clicked_by(PointerButton::Primary)
+        || ui.input(|input| {
+            let first_key = input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            });
+            input.has_accesskit_action_request(id, accesskit::Action::Click)
+                || (focused && first_key)
+        })
 }
 
 /// `.iconbtn` at the strip's right end: a focusable button named by
@@ -302,11 +446,12 @@ mod tests {
     use crate::i18n::Locale;
     use crate::platform::System;
     use crate::view_model::{
-        Facts, Liveness, Readers, Row, StateView, one_view_per_row, window_view,
+        Action, Facts, Liveness, Readers, Row, StartFailure, StateView, one_view_per_row,
+        window_view,
     };
     use crate::window::picture::PreviewTexture;
     use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
-    use egui::accesskit::Node;
+    use egui::accesskit::{Node, NodeId};
     use egui::epaint::Shape;
     use egui::{ColorImage, Galley, Key, TextureId, TextureOptions};
     use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput};
@@ -741,11 +886,431 @@ mod tests {
         let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
         let text = label_bounds(tree, &sentence, case);
         assert!(frame.contains_rect(text), "{case}: strip outside the frame");
-        let top = text.top() - space::X3;
+        let fill = strip_fill(tree).unwrap_or_else(|| panic!("{case}: no strip fill"));
+        assert!(fill.contains_rect(text), "{case}: text outside the strip");
+        let top = fill.top();
         assert!(
             top >= badge.bottom(),
             "{case}: strip at {top} reaches the badge {badge:?}"
         );
+    }
+
+    /// The strip's fill: the one rectangle rounded at its bottom corners
+    /// only, which is how the strip is painted. `None` without a strip.
+    fn strip_fill(tree: &Tree) -> Option<Rect> {
+        let r3 = radius::R3 as u8;
+        let strip = CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: r3,
+            se: r3,
+        };
+        let mut found = Vec::new();
+        visit(tree, &mut |shape| {
+            if let Shape::Rect(rect) = shape
+                && rect.corner_radius == strip
+            {
+                found.push(rect.rect);
+            }
+        });
+        assert!(found.len() <= 1, "{} strip fills", found.len());
+        found.first().copied()
+    }
+
+    // 다시 시도.
+
+    /// No loop after a start that failed as `failure` says; `None` for a
+    /// start that failed without a row of its own, which reads stopped.
+    fn failed(failure: Option<StartFailure>) -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            start_failed: true,
+            start_failure: failure,
+            ..facts()
+        }
+    }
+
+    /// The four views that offer 다시 시도: the camera that could not be
+    /// opened, the cover that did not start, stopped, and the last bare
+    /// frame sent, each after a failed start.
+    fn try_again_views() -> [StateView; 4] {
+        let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+        let views = [
+            window_view(&failed(Some(StartFailure::CameraUnavailable))),
+            window_view(&failed(Some(StartFailure::Detector))),
+            window_view(&failed(None)),
+            window_view(&Facts {
+                published: Some(as_is),
+                ..failed(None)
+            }),
+        ];
+        let rows = views.each_ref().map(|view| view.row);
+        let expected = [
+            Row::CameraCannotOpen,
+            Row::CoverNotStarted,
+            Row::Stopped,
+            Row::BareFaceLastSent,
+        ];
+        assert_eq!(rows, expected);
+        for view in &views {
+            assert_eq!(view.action, Some(Action::TryAgain), "{:?}", view.row);
+        }
+        views
+    }
+
+    fn try_again_label(strings: &Strings) -> String {
+        strings.label(Action::TryAgain.label_id())
+    }
+
+    /// The 다시 시도 button's node in `tree`, and its id.
+    fn try_again_node<'a>(tree: &'a Tree, strings: &Strings) -> Option<(NodeId, &'a Node)> {
+        let name = try_again_label(strings);
+        let at = tree
+            .nodes
+            .iter()
+            .position(|node| node.label() == Some(name.as_str()))?;
+        Some((tree.ids[at], &tree.nodes[at]))
+    }
+
+    fn try_again_bounds(tree: &Tree, strings: &Strings, case: &str) -> Rect {
+        let (_, node) =
+            try_again_node(tree, strings).unwrap_or_else(|| panic!("{case}: no button"));
+        bounds(node)
+    }
+
+    /// One press of `key` with `modifiers` and no release; `repeat` false
+    /// for the first press of a key held down, true for its repeats.
+    fn held(key: Key, repeat: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        }]
+    }
+
+    /// A context whose 다시 시도 button in `shown` has the keyboard focus.
+    fn focused_on_try_again(shown: &PassOutput, strings: &Strings) -> egui::Context {
+        let ctx = themed();
+        draw(&ctx, Vec::new(), shown, strings);
+        let (tree, _) = draw(&ctx, key(Key::Tab), shown, strings);
+        let focused = tree.focus.as_ref().and_then(|node| node.label());
+        assert_eq!(focused, Some(try_again_label(strings).as_str()));
+        ctx
+    }
+
+    #[test]
+    fn the_try_again_button_is_drawn_in_the_strip_with_its_name() {
+        let strings = english();
+        for view in try_again_views() {
+            let case = format!("{:?}", view.row);
+            let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
+            let (_, node) = try_again_node(&tree, &strings).expect("no button");
+            assert_eq!(node.role(), Role::Button, "{case}");
+            let button = bounds(node);
+            let fill = strip_fill(&tree).expect("no strip");
+            assert!(fill.contains_rect(button), "{case}: {button:?} {fill:?}");
+            let sentence = strings.text(view.strip().expect("a strip"));
+            let text = label_bounds(&tree, &sentence, &case);
+            let gap = button.left() - text.right();
+            assert!(
+                gap >= space::X2 - 0.5,
+                "{case}: the button overlaps the text"
+            );
+        }
+    }
+
+    #[test]
+    fn the_button_is_not_a_label_of_the_image_node() {
+        let strings = english();
+        for view in try_again_views() {
+            let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
+            let (id, _) = try_again_node(&tree, &strings).expect("no button");
+            let image = image(&tree);
+            assert!(!image.labelled_by().contains(&id), "{:?}", view.row);
+            assert_eq!(image.labelled_by().len(), 2, "{:?}", view.row);
+        }
+    }
+
+    /// Only 다시 시도 is drawn: the permission panel's and the normal
+    /// camera's actions open nothing yet. Every view of every row draws
+    /// the button exactly when its action is 다시 시도.
+    #[test]
+    fn no_button_is_drawn_for_actions_not_built_yet() {
+        let strings = english();
+        let normal = window_view(&Facts {
+            normal_camera_in_use: true,
+            normal_camera_app: Some(crate::view_model::AppName("Teams".to_owned())),
+            ..facts()
+        });
+        for (view, action) in [
+            (permission(), Action::OpenCameraSettings),
+            (normal, Action::HowToSwitch),
+        ] {
+            assert_eq!(view.action, Some(action));
+            let tree = shown(&view, &strings);
+            let label = strings.label(action.label_id());
+            assert!(tree.named(&label).is_none(), "{action:?} drawn");
+        }
+        for view in one_view_per_row() {
+            let tree = shown(&view, &strings);
+            let drawn = try_again_node(&tree, &strings).is_some();
+            let offered = view.action == Some(Action::TryAgain);
+            assert_eq!(drawn, offered, "{:?} {:?}", view.row, view.action);
+        }
+    }
+
+    /// The four strips with the button, in the pseudo-locale (the longest
+    /// label) worded for each system: the sentence and the label are whole,
+    /// the label on one row, both inside the strip, apart by `space::X2`.
+    #[test]
+    fn the_strip_text_is_not_cut_beside_the_button_in_the_pseudo_locale() {
+        let ctx = themed();
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let label = try_again_label(&strings);
+            for view in try_again_views() {
+                let case = format!("{system:?} {:?}", view.row);
+                let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
+                strip_fits(&tree, &view, &strings, &case);
+                let galley = one_galley(&tree, &label, &case);
+                assert!(!galley.elided, "{case}: label cut");
+                assert_eq!(galley.rows.len(), 1, "{case}: label wrapped");
+                let button = try_again_bounds(&tree, &strings, &case);
+                let fill = strip_fill(&tree).expect("no strip");
+                assert!(fill.contains_rect(button), "{case}: button outside");
+                let sentence = strings.text(view.strip().expect("a strip"));
+                let text = label_bounds(&tree, &sentence, &case);
+                assert!(text.right() <= button.left() - space::X2 + 0.5, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_longest_strip_with_the_button_stays_clear_of_the_badge() {
+        let ctx = themed();
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let mut tallest: Option<(Rect, Rect, String)> = None;
+            for view in try_again_views() {
+                let case = format!("{system:?} {:?}", view.row);
+                let (tree, _) = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings);
+                let fill = strip_fill(&tree).expect("no strip");
+                let badge = bounds(tree.of_role(Role::Status).expect("no badge node"));
+                if tallest
+                    .as_ref()
+                    .is_none_or(|(t, ..)| fill.height() > t.height())
+                {
+                    tallest = Some((fill, badge, case));
+                }
+            }
+            let (fill, badge, case) = tallest.expect("four strips");
+            // More than one row, so the button made the text wrap here.
+            assert!(
+                fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,
+                "{case}"
+            );
+            assert!(fill.top() >= badge.bottom(), "{case}: {fill:?} {badge:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_is_tall_enough_for_the_button_on_a_one_line_message() {
+        let strings = english();
+        let view = window_view(&failed(None));
+        let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
+        let sentence = strings.text(view.strip().expect("a strip"));
+        assert_eq!(one_galley(&tree, &sentence, "stopped").rows.len(), 1);
+        let fill = strip_fill(&tree).expect("no strip");
+        assert_eq!(fill.height(), size::BUTTON_SMALL + 2.0 * space::X3);
+        let button = try_again_bounds(&tree, &strings, "stopped");
+        assert_eq!(button.height(), size::BUTTON_SMALL);
+        assert!((button.center().y - fill.center().y).abs() < 0.5);
+        let text = label_bounds(&tree, &sentence, "stopped");
+        assert!((text.center().y - fill.center().y).abs() < 0.5, "{text:?}");
+    }
+
+    /// Strips without the button: as tall as their text and `space::X3`
+    /// above and below it, the text at the top inset.
+    #[test]
+    fn the_notice_strips_keep_their_height() {
+        let strings = english();
+        let format = window_view(&failed(Some(StartFailure::CameraFormat)));
+        for view in [blurred(), other_feeder(), stopped(), format] {
+            let case = format!("{:?}", view.row);
+            let (tree, _) = draw(&themed(), Vec::new(), &pass(&view, None, true), &strings);
+            assert!(try_again_node(&tree, &strings).is_none(), "{case}");
+            let sentence = strings.text(view.strip().expect("a strip"));
+            let galley = one_galley(&tree, &sentence, &case);
+            let fill = strip_fill(&tree).expect("no strip");
+            assert_eq!(fill.height(), galley.size().y + 2.0 * space::X3, "{case}");
+            let text = label_bounds(&tree, &sentence, &case);
+            assert_eq!(text.top(), fill.top() + space::X3, "{case}");
+        }
+    }
+
+    #[test]
+    fn the_bare_face_strip_with_the_button_still_has_no_close() {
+        let strings = english();
+        let [.., bare] = try_again_views();
+        assert!(bare.bare_output_warning().is_some());
+        let tree = shown(&bare, &strings);
+        assert!(try_again_node(&tree, &strings).is_some(), "no button");
+        assert!(tree.named(&strings.label(STRIP_CLOSE_ID)).is_none());
+    }
+
+    #[test]
+    fn the_button_has_a_focus_ring_when_focused() {
+        let strings = english();
+        let palette = tokens::palette(egui::Theme::Light);
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let rings = |tree: &Tree| {
+            let mut found = Vec::new();
+            visit(tree, &mut |shape| {
+                if let Shape::Rect(rect) = shape
+                    && rect.stroke.color == palette.stroke_focus_ring.color32()
+                {
+                    found.push(rect.rect);
+                }
+            });
+            found
+        };
+        let ctx = themed();
+        let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        assert!(rings(&tree).is_empty(), "a ring before any focus");
+        let ctx = focused_on_try_again(&shown, &strings);
+        let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        let button = try_again_bounds(&tree, &strings, "focused");
+        assert_eq!(rings(&tree), [button.expand(2.0)]);
+    }
+
+    #[test]
+    fn enter_and_space_press_try_again() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        for pressed in [Key::Enter, Key::Space] {
+            let ctx = focused_on_try_again(&shown, &strings);
+            let (_, output) = draw(&ctx, Vec::new(), &shown, &strings);
+            assert!(!output.try_again, "{pressed:?}: pressed with no key");
+            let (_, output) = draw(&ctx, key(pressed), &shown, &strings);
+            assert!(output.try_again, "{pressed:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_enter_presses_try_again_once() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let ctx = focused_on_try_again(&shown, &strings);
+        let none = egui::Modifiers::NONE;
+        let (_, output) = draw(&ctx, held(Key::Enter, false, none), &shown, &strings);
+        assert!(output.try_again, "the first press");
+        for _ in 0..3 {
+            let (_, output) = draw(&ctx, held(Key::Enter, true, none), &shown, &strings);
+            assert!(!output.try_again, "a repeat pressed it");
+        }
+    }
+
+    /// Enter and Space press the button only while it has the focus: drawn
+    /// with nothing focused, a key press goes nowhere.
+    #[test]
+    fn enter_without_the_focus_does_not_press_try_again() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let ctx = themed();
+        let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        assert!(try_again_node(&tree, &strings).is_some(), "no button");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None);
+        for pressed in [Key::Enter, Key::Space] {
+            let (_, output) = draw(&ctx, key(pressed), &shown, &strings);
+            assert!(!output.try_again, "{pressed:?} pressed it unfocused");
+        }
+    }
+
+    /// egui activates a focused widget on Enter or Space whatever the
+    /// modifiers (`InputState::key_pressed` in `Context::get_response`),
+    /// and the window's other buttons follow it, so 다시 시도 does too.
+    #[test]
+    fn enter_with_a_modifier_presses_try_again_as_egui_does() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
+            let ctx = focused_on_try_again(&shown, &strings);
+            let (_, output) = draw(&ctx, held(Key::Enter, false, modifiers), &shown, &strings);
+            assert!(output.try_again, "{modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn an_accesskit_click_presses_try_again() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let ctx = themed();
+        let (tree, output) = draw(&ctx, Vec::new(), &shown, &strings);
+        assert!(!output.try_again);
+        let (id, _) = try_again_node(&tree, &strings).expect("no button");
+        let request = egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: id,
+            data: None,
+        });
+        let (_, output) = draw(&ctx, vec![request], &shown, &strings);
+        assert!(output.try_again);
+    }
+
+    /// A pointer click is one press even while Enter is held on the
+    /// focused button and its repeats arrive in the same passes.
+    #[test]
+    fn a_pointer_click_during_a_held_key_still_counts() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let ctx = focused_on_try_again(&shown, &strings);
+        let (tree, first) = draw(
+            &ctx,
+            held(Key::Enter, false, egui::Modifiers::NONE),
+            &shown,
+            &strings,
+        );
+        assert!(first.try_again, "the first press");
+        let at = try_again_bounds(&tree, &strings, "held").center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut outputs = Vec::new();
+        for pointer in [egui::Event::PointerMoved(at), button(true), button(false)] {
+            let mut events = held(Key::Enter, true, egui::Modifiers::NONE);
+            events.push(pointer);
+            outputs.push(draw(&ctx, events, &shown, &strings).1.try_again);
+        }
+        assert_eq!(outputs, [false, false, true]);
+    }
+
+    #[test]
+    fn a_pointer_click_presses_try_again() {
+        let strings = english();
+        let [cannot_open, ..] = try_again_views();
+        let shown = pass(&cannot_open, None, true);
+        let ctx = themed();
+        let (tree, _) = draw(&ctx, Vec::new(), &shown, &strings);
+        let at = try_again_bounds(&tree, &strings, "click").center();
+        let mut pressed = false;
+        click(&ctx, at, |ui| {
+            pressed |= main_view(ui, &shown, &strings).try_again;
+        });
+        assert!(pressed);
     }
 
     /// Exactly one `[...]` unit of the pseudo-locale.
