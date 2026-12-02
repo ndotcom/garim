@@ -235,9 +235,14 @@ impl Capture for AvFoundation {
     /// itself) unless the device is known to be gone. It reopens the
     /// device with the session's unique id; when that is gone, a request
     /// of the user's opens the camera a fresh start would
-    /// ([`Capture::default_device`]), the others leave `NotFound`
-    /// standing. A frame the receiver took just before the reset can still
-    /// be shown; it passes the cover policy as every frame does. A late
+    /// ([`Capture::default_device`]) if the camera was opened with
+    /// `WhenGone::OpenDefault`; opened with `WhenGone::NotFound` it opens
+    /// no other camera; a device's or a permission's request leaves
+    /// `NotFound` standing. A USB camera's id can contain its port (see
+    /// `find_camera`), so under `WhenGone::NotFound` the same camera
+    /// plugged into another port stays not found until it is chosen again.
+    /// A frame the receiver took just before the reset can still be shown;
+    /// it passes the cover policy as every frame does. A late
     /// notification of the old run on the reused session gives the neutral
     /// frame and a standing error. Its `reopening` is `true` while a
     /// request is queued or running, and after a reopen that started the
@@ -403,7 +408,9 @@ fn start_request() {
 /// as containing its port (`libavdevice/avfoundation.m` L940 at FFmpeg
 /// abbe8ec), so the same camera in another port has another id. No
 /// precedent falls back to another camera; Garim does so only on the
-/// user's request, and only to what a start would open anyway. Never
+/// user's request for a camera opened with `WhenGone::OpenDefault` (for
+/// one opened with `WhenGone::NotFound` the reopen asks as a device's:
+/// `reopen::find_cause`), and only to what a start would open anyway. Never
 /// returns Garim Camera.
 fn find_camera(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
     let found = |id: String| find_device(&id).map(|device| Found { device, id });

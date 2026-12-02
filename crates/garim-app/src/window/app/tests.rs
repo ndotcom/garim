@@ -6351,3 +6351,88 @@ fn run_marks_the_window_opened_first_and_reports_the_flag() {
     assert!(run.contains("opened:opened.get()"), "run is: {run}");
     assert!(!run.contains("/*"), "run is: {run}");
 }
+
+// 카메라 설정 열기 on the permission panel (macOS).
+
+/// A shown app on macOS whose start was refused camera access, so the
+/// permission panel stands, with a fresh recording opener; what it records.
+fn refused_on_macos() -> (Reading, Asked) {
+    let (mut run, steps, _starts) = scripted(System::Macos, settings());
+    steps.send(Step::Asked(Access::Refused)).expect("sent");
+    show(&mut run);
+    await_view(&run, |view| {
+        view.access == Some(Access::Refused) && view.start_error.is_some()
+    });
+    let asked = opener_on(&mut run.app);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-setup-needed"));
+    (run, asked)
+}
+
+fn settings_button_name(app: &App) -> String {
+    app.strings.label("state-action-open-camera-settings")
+}
+
+/// The 카메라 설정 열기 button's centre in `tree`, if drawn.
+fn settings_button_at(tree: &Tree, app: &App) -> Option<Pos2> {
+    let (_, node) = node_of(tree, Role::Button, &settings_button_name(app))?;
+    Some(bounds(node).center())
+}
+
+#[test]
+fn pressing_the_settings_button_opens_the_camera_pane_once() {
+    let (mut run, asked) = refused_on_macos();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), [Address::CameraSettings], "click");
+    for pressed in [Key::Enter, Key::Space] {
+        let (mut run, asked) = refused_on_macos();
+        let name = settings_button_name(&run.app);
+        tab_to(&run.ctx, &mut run.app, &name);
+        assert!(asked.borrow().is_empty(), "{pressed:?}: asked by Tab");
+        frame(&run.ctx, key(pressed), |ui| run.app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::CameraSettings], "{pressed:?}");
+    }
+}
+
+/// The refused Quit's dialog opened in the pass that releases the click,
+/// as for 다시 시도: the app's own state must refuse it.
+#[test]
+fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
+    let (mut run, asked) = refused_on_macos();
+    let tree = pass_run(&mut run);
+    let at = settings_button_at(&tree, &run.app).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(asked.borrow().is_empty(), "opened under the dialog");
+}
+
+/// Tab visits the bar first (on macOS its one stop is Settings; the close
+/// control is the system's) and then the settings button, as for 다시 시도.
+#[test]
+fn the_settings_button_is_the_first_tab_stop_after_the_bar() {
+    let (mut run, _asked) = refused_on_macos();
+    let name = Some(settings_button_name(&run.app));
+    let last = Some(run.app.strings.label("window-settings"));
+    let order = tab_order(&mut run, 6);
+    assert_eq!(
+        order.first(),
+        Some(&last),
+        "the bar is not first: {order:?}"
+    );
+    assert_eq!(order.get(1), Some(&name), "{order:?}");
+}

@@ -181,6 +181,13 @@ impl Strings {
         self.locale
     }
 
+    /// The system these strings are worded for, so a test draws a view
+    /// for the system its strings are worded for.
+    #[cfg(test)]
+    pub(crate) fn system(&self) -> System {
+        self.system
+    }
+
     /// The text of a view-model message, its application name as `$app`.
     /// A message that is missing or fails to format (an argument missing)
     /// in the locale is taken from `en`; failing there too, the identifier
@@ -588,11 +595,11 @@ mod tests {
                 System::Macos,
                 [
                     "Camera access is off",
-                    "Turn on camera access for Garim in System Settings",
+                    "Turn on camera access for Garim in System Settings. Then quit Garim and open it again",
                 ],
                 [
                     "카메라 권한이 꺼져 있어요",
-                    "시스템 설정에서 가림의 카메라 사용을 켜 주세요",
+                    "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요",
                 ],
             ),
             (
@@ -724,7 +731,7 @@ mod tests {
         assert_eq!(korean.label("state-badge-resting"), "쉬는 중");
         assert_eq!(
             korean.label("state-panel-permission-body"),
-            "시스템 설정에서 가림의 카메라 사용을 켜 주세요"
+            "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요"
         );
         assert_eq!(
             korean.label("state-strip-as-is-last-sent"),
@@ -790,6 +797,22 @@ mod tests {
         let at = lines.iter().position(|line| scanned_id(line) == Some(id));
         let at = at.unwrap_or_else(|| panic!("{id} missing"));
         at > 0 && lines[at - 1].starts_with("# draft")
+    }
+
+    /// The macOS body's second sentence is a draft in both locales, and its
+    /// mark says so (the mark is per message).
+    #[test]
+    fn the_permission_body_carries_its_draft_mark() {
+        for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+            assert!(marked_draft(source, PERMISSION_BODY), "{tag}");
+            let lines: Vec<&str> = source.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| scanned_id(line) == Some(PERMISSION_BODY));
+            let mark = at.map(|at| lines[at - 1]).unwrap_or_default();
+            assert!(mark.contains("K2b2a-1"), "{tag}: {mark}");
+            assert!(mark.contains("second sentence"), "{tag}: {mark}");
+        }
     }
 
     #[test]

@@ -91,10 +91,10 @@ state-panel-permission-title =
         [windows] Camera access is off
        *[linux] No permission to open the camera
     }
-# draft (M6): not yet confirmed by the maintainer
+# draft (M6, and K2b2a-1: the macos variant's second sentence): not yet confirmed by the maintainer
 state-panel-permission-body =
     { $system ->
-        [macos] Turn on camera access for Garim in System Settings
+        [macos] Turn on camera access for Garim in System Settings. Then quit Garim and open it again
         [windows] Turn on camera access for desktop apps in Settings
        *[linux] Check that your account may use the camera
     }

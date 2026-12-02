@@ -141,6 +141,7 @@ fn request(output: FrameSize) -> CaptureRequest {
         output_size: output,
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
+        when_gone: crate::capture::WhenGone::OpenDefault,
     }
 }
 

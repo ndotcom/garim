@@ -56,19 +56,19 @@ pub trait Capture {
     /// listed otherwise; it never returns a camera its listing leaves out.
     /// Every backend's reopen, when a user's request finds the camera gone,
     /// opens this same camera ([`Capture::reopener`]; ADR-0013: "the one a
-    /// fresh start would open"). `Ok(None)` when
+    /// fresh start would open") under [`WhenGone::OpenDefault`]; under
+    /// [`WhenGone::NotFound`] it opens none. `Ok(None)` when
     /// no camera is listed; an error of `devices` is returned as it is (a
-    /// system without a backend returns `Fatal`). Garim's own camera is not
-    /// returned where the backend's listing leaves it out: on macOS the
-    /// listing leaves Garim Camera out. On Linux the listing must leave
-    /// Garim's v4l2loopback node out, and on Windows Garim's device (issue
-    /// #148: the Linux lane's task once its virtual camera lands, the
-    /// Windows lane's with the filter's registration); until a virtual
-    /// camera of Garim's exists on those systems, nothing can be picked
-    /// wrongly. Which backends return the system's choice is stated on each
-    /// backend; on Windows and Linux it is a later task. Allocates; not for
-    /// the frame path.
-    // TODO(#148): the Linux and Windows listings leave Garim's own device out.
+    /// system without a backend returns `Fatal`). Garim's own camera is
+    /// never returned, because no backend's listing contains it: macOS's
+    /// listing leaves Garim Camera out, Linux's leaves Garim's v4l2loopback
+    /// device out (`linux/nodes.rs`), and on Windows Garim Camera is a
+    /// DirectShow filter, which Media Foundation does not list (measured
+    /// for an ARM64 process on Windows 11 on ARM; the limits are stated at
+    /// `windows/owner.rs`'s `listed` and `choose`). Which
+    /// backends return the system's choice is stated on each backend; on
+    /// Windows and Linux it is a later task. Allocates; not for the frame
+    /// path.
     fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
         Ok(self.devices()?.into_iter().next().map(|device| device.id))
     }
@@ -110,6 +110,18 @@ pub trait Capture {
     /// See [`Reopener`] for what its two halves may do: one asks, the
     /// other says whether a reopen is under way. `None` when this backend
     /// cannot reopen, the default. Opens nothing by itself; never fails.
+    ///
+    /// The open's [`CaptureRequest::when_gone`] decides what a reopen
+    /// acting for [`ReopenCause::User`] (also when that cause is merged
+    /// into a reopen asked for another before that reopen's look-up
+    /// decides) does when it finds the camera gone: under
+    /// [`WhenGone::OpenDefault`] it opens [`Capture::default_device`];
+    /// under [`WhenGone::NotFound`] it opens no other camera and reports an
+    /// error through the receivers (`NotFound`, or the loss already
+    /// reported). A reopen that finds the camera
+    /// present, reopens for `Device` or `Permission`, and this method and
+    /// [`Reopener::ask`] themselves, are the same under both. A backend
+    /// that cannot reopen ignores the field.
     fn reopener(&self, camera: &Self::Camera) -> Option<Reopener> {
         let _ = camera;
         None
@@ -233,6 +245,24 @@ pub struct CaptureRequest {
     pub fps: NonZeroU32,
     /// How many consumer threads receive frames (inference, output).
     pub consumers: NonZeroU8,
+    /// What a user's reopen does when this camera is gone; fixed for the
+    /// camera's life.
+    pub when_gone: WhenGone,
+}
+
+/// What a reopen for the user's request does when it finds the opened
+/// camera gone. Fixed at [`Capture::open`] for the life of that camera.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WhenGone {
+    /// Open the camera a fresh start would open
+    /// ([`Capture::default_device`]): the behaviour when the user has
+    /// chosen no camera.
+    OpenDefault,
+    /// Open no other camera: the reopen reports an error through the
+    /// receivers (`NotFound`, or the loss already reported), as a reopen
+    /// for a device's or a permission's cause does.
+    /// For a camera the user chose.
+    NotFound,
 }
 
 /// A device format, as the device runs it.
