@@ -323,8 +323,11 @@ disallowed methods; the gungraun job. Telemetry, on every pull request:
 
 `garim-vcam` names `dirs` on Linux, to find the directory of the locks
 the camera helper and the transport share (ADR-0010's lock paragraph,
-ADR-0022); no new package: it is the crate approved below for
-`garim-app`, already in the lock file. The directory and the three
+ADR-0022). It is the crate approved below for `garim-app`: no new
+package in the root lock; the fuzz workspace's own lock gains the
+same packages (`dirs`, `dirs-sys`, `option-ext`, `libredox`,
+`redox_users`, `windows-sys`, each at the root lock's version and
+checksum), because it depends on `garim-vcam`. The directory and the three
 lock file names are defined once, in `garim-vcam`
 (`helper::locks()`), and the helper's program uses that definition.
 Self-approved by the coordinator under the maintainer's delegation of
