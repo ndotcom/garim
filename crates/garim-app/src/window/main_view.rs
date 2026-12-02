@@ -452,6 +452,7 @@ mod tests {
             can_reopen: false,
             reopening: false,
             access: None,
+            loop_exists_or_starting: true,
         }
     }
 

@@ -109,6 +109,72 @@ impl Capture for AvFoundation {
         Ok(autoreleasepool(|_| list_devices()))
     }
 
+    /// The system's preferred camera when this backend's listing contains
+    /// it, else the first listed; never a camera the listing leaves out
+    /// (maintainer, 2026-12-02: "the system's default camera where the
+    /// system names one, else the first listed, never Garim Camera"). The
+    /// system's choice is `systemPreferredCamera`, which weighs the user's
+    /// preferred camera, "camera suspension" and Apple cameras that appear
+    /// (`AVCaptureDevice.h`). Apple's Continuity Camera sample follows it
+    /// (the article "Supporting Continuity Camera in your macOS app"), and
+    /// so does FaceTime (WWDC22 session 10018). Chromium takes the
+    /// listing's order without suspended cameras, reordered by its own
+    /// stored ranking of the user's picks
+    /// (`media/capture/video/apple/video_capture_device_factory_apple.mm`
+    /// and `chrome/browser/media/prefs/capture_device_ranking.h` at chromium
+    /// 4fd1c12); Firefox
+    /// (`dom/media/systemservices/objc_video_capture/device_info_avfoundation.mm`
+    /// at mozilla-firefox/firefox 5704be9) enumerates in the listing's
+    /// order; the user's final choice is made in its permission prompt.
+    /// FFmpeg (`libavdevice/avfoundation.m` at FFmpeg 34ea6f7) and GStreamer
+    /// (`subprojects/gst-plugins-bad/sys/applemedia/avfvideosrc.m` at
+    /// GStreamer/gstreamer 05b3780) take `defaultDeviceWithMediaType:`,
+    /// whose header text names the built-in camera and says nothing of
+    /// suspension or of the user's preference; OBS
+    /// (`plugins/mac-avcapture/plugin-main.m` at obs-studio 6b65810) opens
+    /// none until the user picks.
+    ///
+    /// The header asks adopters to "always key-value observe this property
+    /// and update their AVCaptureSession’s input device", as Apple's
+    /// sample, FaceTime and WebKit do. Garim departs from that: it reads
+    /// the property once per call and does not follow it, because
+    /// switching a running camera would be a reopen with neutral frames and
+    /// another camera opened without the user asking; following it is left
+    /// to a later design.
+    ///
+    /// Normally read after access is granted (a start asks first); what it
+    /// returns otherwise is not documented. A command-line process outside
+    /// an app bundle, with access granted, read nil with cameras listed
+    /// (2026-12-02), where the header says only "If no camera is available
+    /// nil is returned"; such a process opens the first listed, as it does for a
+    /// camera named outside the listing. Read off the main thread, where
+    /// `find_device` and the listing run, as WebKit does on its serial work
+    /// queue (`Source/WebCore/platform/mediastream/mac/AVCaptureDeviceManager.mm`
+    /// at apple-oss-distributions/WebKit 2331c43); a slow read delays a
+    /// start, a reopen or a close waiting on it, never a frame. macOS before
+    /// 13 has no such property; there, the first listed. Never fails.
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        Ok(autoreleasepool(|_| {
+            let preferred = if objc2::available!(macos = 13.0) {
+                // SAFETY: a class property getter, present from macOS 13,
+                // which the check above ensures; the device is retained.
+                unsafe { AVCaptureDevice::systemPreferredCamera() }
+            } else {
+                None
+            };
+            // SAFETY: a property getter on a live device.
+            let preferred = preferred.map(|device| unsafe { device.uniqueID() }.to_string());
+            let chosen = choose::default_of(list_devices(), preferred.as_deref());
+            let branch = match &preferred {
+                None => "none",
+                Some(id) if chosen.as_ref().is_some_and(|DeviceId(c)| c == id) => "listed",
+                Some(_) => "not listed",
+            };
+            tracing::debug!(preferred = branch, "default camera chosen");
+            chosen
+        }))
+    }
+
     /// Every format the device lists, its code as the device states it
     /// (`dmb1` included). Configures nothing. `NotFound` for an unknown id
     /// or Garim Camera.
@@ -323,16 +389,17 @@ fn start_request() {
 
 /// The product's lookup ([`reopen::Find`]): the device with `id`; when it
 /// is gone and the user asked, the camera a fresh start would open
-/// ([`Capture::default_device`], the first listed that is not Garim
-/// Camera). OBS reopens only the device whose `uniqueID` it stored
-/// (`plugins/mac-avcapture/OBSAVCapture.m` L1141-1183 at obs-studio
-/// 6b65810) and Apple says the id "persists on one system across device
-/// connections and disconnections" (`AVCaptureDevice.h`, `uniqueID`); but
-/// FFmpeg reads a USB camera's id as containing its port
-/// (`libavdevice/avfoundation.m` L940 at FFmpeg abbe8ec), so the same camera
-/// in another port has another id. No precedent falls back to another
-/// camera; Garim does so only on the user's request, and only to what a
-/// start would open anyway. Never returns Garim Camera.
+/// ([`Capture::default_device`]: the system's preferred camera when
+/// listed, else the first listed). OBS reopens only the device whose
+/// `uniqueID` it stored (`plugins/mac-avcapture/OBSAVCapture.m`
+/// L1141-1183 at obs-studio 6b65810) and Apple says the id "persists on
+/// one system across device connections and disconnections"
+/// (`AVCaptureDevice.h`, `uniqueID`); but FFmpeg reads a USB camera's id
+/// as containing its port (`libavdevice/avfoundation.m` L940 at FFmpeg
+/// abbe8ec), so the same camera in another port has another id. No
+/// precedent falls back to another camera; Garim does so only on the
+/// user's request, and only to what a start would open anyway. Never
+/// returns Garim Camera.
 fn find_camera(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
     let found = |id: String| find_device(&id).map(|device| Found { device, id });
     if let Some(same) = found(id.to_owned()) {
