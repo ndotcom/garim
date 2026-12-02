@@ -85,8 +85,8 @@ mod tests {
             assert_eq!(built.last(), Some(&0), "{text}");
             assert_eq!(built.iter().filter(|unit| **unit == 0).count(), 1, "{text}");
             let back = String::from_utf16(&built[..built.len() - 1]);
-            assert_eq!(back.as_deref(), Ok(text));
+            assert_eq!(back.ok().as_deref(), Some(text));
         }
-        assert_eq!(String::from_utf16(&OPEN[..4]).as_deref(), Ok("open"));
+        assert_eq!(String::from_utf16(&OPEN[..4]).ok().as_deref(), Some("open"));
     }
 }
