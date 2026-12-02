@@ -30,7 +30,7 @@ use garim_app::keeper::{Keeper, LoopSource, LoopView, Phase, RetryCause, Started
 use garim_app::pipeline::InferenceState;
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
-use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause};
+use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause, WhenGone};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::fake::FakeReaders;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
@@ -337,6 +337,7 @@ fn the_source_opens_one_consumer_at_1280x720_30() {
         output_size: FrameSize::new(1280, 720).unwrap(),
         fps: std::num::NonZeroU32::new(30).unwrap(),
         consumers: std::num::NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
     };
     assert_eq!(
         *record.requests.lock().unwrap(),

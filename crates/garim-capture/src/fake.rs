@@ -17,7 +17,7 @@ use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
 use crate::capture::{
     Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, OnArrival, RateRange,
-    ReopenCause, Reopener,
+    ReopenCause, Reopener, WhenGone,
 };
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
@@ -287,7 +287,9 @@ impl Capture for FakeCapture {
 
     /// A handle that records each cause with `camera`, for
     /// [`FakeCamera::take_reopens`]; it reopens nothing; the test plays the
-    /// backend. It holds the record weakly, so it keeps nothing of the
+    /// backend. It opens no other camera under either
+    /// [`WhenGone`] policy: it reopens nothing. It holds
+    /// the record weakly, so it keeps nothing of the
     /// camera alive and a call after the camera dropped does nothing.
     /// The fake never has a reopen in flight, so it records every call.
     /// Its `reopening` says what [`FakeCamera::set_reopening`] last set,
@@ -529,6 +531,7 @@ pub fn open_fake(
         output_size,
         fps: std::num::NonZeroU32::MIN.saturating_add(29),
         consumers,
+        when_gone: WhenGone::OpenDefault,
     };
     capture.open(&FakeCapture::device(), request)
 }
