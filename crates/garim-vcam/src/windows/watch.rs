@@ -3,7 +3,8 @@
 //! 2026-12-02): `Readers` and `Wake`, created once on the caller's thread
 //! and kept for the life of the process, and one worker thread that beats
 //! and scans them. The transport creates only `Frames`; the count comes
-//! from here alone.
+//! from here alone. The watch creates and adopts nothing under the
+//! `Frames` name; it only looks at whether that name exists.
 //!
 //! The worker waits on a private stop event and `Wake`, the stop event
 //! first, so a stream of `Wake` cannot starve it (`WaitForMultipleObjects`
@@ -40,15 +41,43 @@
 //! scan interval, so a storm of `Wake` reads the registry about once a
 //! second at most, also when the registry cannot be read.
 //!
+//! The same scan, under the same condition, looks at whether the `Frames`
+//! name exists (`sys::section_exists`: an open for query, closed at
+//! once): while it does, another holder has it (another program, an
+//! earlier Garim that is stuck, a consumer still holding the section
+//! after a host closed it; ADR-0021: the host cannot tell them apart), so
+//! a record claimed in this host's table is not a reader this host can
+//! feed (ADR-0012). The look is made on every such scan, never reused:
+//! it is one kernel call (an open and its close) beside a scan of the
+//! table, and it is not bounded apart from the scan, which already runs
+//! on every `Wake`; the registry is read less often because a view's
+//! answer takes two to four key opens. Its warning is logged once per
+//! change to present, and only when no transport of these names started
+//! while the scan asked (that `Frames` is this host's own).
+//!
+//! A count withheld for either reason is kept as `Withheld(n)` and read
+//! as `Known(n)` only while a transport of these names is started at the
+//! moment of the read, so a transport that starts just after a scan
+//! withheld (a consumer still holding this host's earlier section) has
+//! its count at once instead of up to a scan later, which could stop a
+//! loop that only a reader keeps (ADR-0012). It counts a record only
+//! while a transport is started, and a transport starts only after its
+//! own check found the filter registered; a filter unregistered after
+//! that start is counted until the transport stops and is noticed at its
+//! next start (ADR-0021), as for any count while a transport is started.
+//!
 //! Invariant: no path gives `Known` without a scan of a table this watch
 //! created; a scan that found records gives `Known(n)` with `n > 0` only
 //! when the last registration answer, read at most one claimed scan
-//! interval before, said registered, or when it did not ask (a watch
-//! without a check, or a transport of its names started); and a
-//! count older than two scan intervals on the watch's own clock reads
-//! `Unknown`. Nothing is zeroed on drop: readers judge a host
-//! by its beat. Only fixed text and Win32 codes are logged, never a SID, a
-//! name, a registry path or a token.
+//! interval before, said registered and the `Frames` name was absent at
+//! that scan, or when it did not ask (a transport of its names started);
+//! a withheld count reads `Known(n)` only while such a transport is
+//! started; and a count older than two scan intervals on the watch's own
+//! clock reads `Unknown`. Every store of the published state goes through
+//! one word, so a failed step or a damaged header clears a withheld count
+//! too. Nothing is zeroed on drop: readers judge a host by its beat. Only
+//! fixed text and Win32 codes are logged, never a SID, a name, a registry
+//! path or a token.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -58,12 +87,14 @@ use std::time::{Duration, Instant};
 
 use super::camera::product_registration;
 use super::layout::{HOST_BEAT_PERIOD_MS, ReaderMemory};
-use super::objects::{CreateError, Descriptors, Names, TableObjects, transport_started};
+use super::objects::{
+    CreateError, Descriptors, Names, TableObjects, transport_started, transport_started_now,
+};
 use super::readers;
 use super::registered::{Registered, decide};
 use super::sys::{self, Handle, RegistrationKeys, SysError, View, Waited};
 use super::tries::{Held, TRY_INTERVAL_MS, Tries};
-use super::watch_plan::{self, Turn, WatchPlan, Woke};
+use super::watch_plan::{self, Exists, ScanCount, Turn, WatchPlan, Woke};
 use crate::camera::{ReaderCount, Signals};
 use crate::reader_watch::ReaderWatch;
 
@@ -83,9 +114,10 @@ pub(super) static PROCESS_WATCH: AtomicBool = AtomicBool::new(false);
 /// reads `Unknown` and whose worker tries again once a second; after two
 /// seconds of held names [`ReaderWatch::held`] is true. A scan that finds
 /// a record while Garim Camera's filter is not registered, or while its
-/// registration cannot be read, gives `Unknown` instead of the count,
-/// except while a transport of this process is started (its start's
-/// check covers it, ADR-0021). `None` too when
+/// registration cannot be read, or while another holder has the
+/// `Frames` name, gives `Unknown` instead of the count, except while a
+/// transport of this process is started (its start's check covers it
+/// and the `Frames` is its own, ADR-0021). `None` too when
 /// the token, the stop event or the thread cannot be had; the process has
 /// then used its one watch. With `None` the host has no reader count on
 /// Windows: the transport reports none.
@@ -161,6 +193,9 @@ impl Default for Seams {
 /// objects.
 pub(crate) struct Watch {
     shared: Arc<WatchShared>,
+    /// The names it watches, for `readers()`'s question whether a
+    /// transport of them is started.
+    names: Names,
     /// `None` only inside `drop`.
     worker: Option<JoinHandle<()>>,
 }
@@ -174,6 +209,9 @@ struct WatchShared {
     stop: Handle,
     /// Microseconds from `born` to the last successful scan, or `NEVER`.
     last_scan: AtomicU64,
+    /// The published state ([`ScanCount::to_bits`]); every store goes
+    /// through [`WatchShared::publish`].
+    published: AtomicU64,
     born: Instant,
     hook: Hook,
     /// Microseconds the tests fix the clock at, or `NEVER`.
@@ -192,6 +230,9 @@ struct WatchShared {
     /// Real tries at creating the objects made.
     #[cfg(test)]
     creates: AtomicU64,
+    /// Looks made at whether the `Frames` name exists.
+    #[cfg(test)]
+    looks: AtomicU64,
 }
 
 fn micros(time: Duration) -> u64 {
@@ -207,6 +248,15 @@ impl WatchShared {
             fixed => return Duration::from_micros(fixed),
         }
         self.born.elapsed()
+    }
+
+    /// Stores `published`, and what the outside sees of it into the
+    /// signals (a withheld count is `Unknown` there). `readers()` reads
+    /// the word alone; the signals are kept written as the tests' record
+    /// of what the outside sees at each store.
+    fn publish(&self, published: ScanCount) {
+        self.published.store(published.to_bits(), Ordering::Release);
+        self.signals.set_readers(published.seen());
     }
 
     fn last_scan(&self) -> Option<Duration> {
@@ -288,6 +338,7 @@ impl Watch {
             stopping: AtomicBool::new(false),
             stop,
             last_scan: AtomicU64::new(NEVER),
+            published: AtomicU64::new(ScanCount::Unknown.to_bits()),
             born: Instant::now(),
             hook: seams.hook,
             #[cfg(test)]
@@ -299,10 +350,12 @@ impl Watch {
             frees: AtomicU64::new(0),
             #[cfg(test)]
             creates: AtomicU64::new(0),
+            #[cfg(test)]
+            looks: AtomicU64::new(0),
         });
         let mut worker = Worker::new(
             Arc::clone(&shared),
-            names,
+            names.clone(),
             Descriptors::for_user(&user),
             Check::new(check),
         );
@@ -315,6 +368,7 @@ impl Watch {
             .ok()?;
         Some(Watch {
             shared,
+            names,
             worker: Some(thread),
         })
     }
@@ -322,19 +376,22 @@ impl Watch {
     /// `Known(n)` from the last scan; `Unknown` while the names are held,
     /// before the first scan, after a failed step until the next scan,
     /// when the last scan is more than two seconds old, and when the last
-    /// scan found a record while no transport of these names was started
-    /// and the last registration answer, read at most one claimed scan
-    /// interval before, said not registered or could not be read. Two
-    /// atomic loads and a clock read; any thread; never blocks.
+    /// scan withheld its count (it found a record while no transport of
+    /// these names was started, and the last registration answer, read at
+    /// most one claimed scan interval before, said not registered or could
+    /// not be read, or the `Frames` name was present) unless a transport
+    /// of these names is started now. Three atomic loads and a clock read,
+    /// and for a withheld count one try of the marks' lock that does not
+    /// wait (a lock busy at that instant reads as not started); any
+    /// thread; never blocks.
     pub(crate) fn readers(&self) -> ReaderCount {
         let shared = &self.shared;
-        if shared.held.load(Ordering::Acquire) {
-            return ReaderCount::Unknown;
-        }
-        if watch_plan::stale(shared.last_scan(), shared.now()) {
-            return ReaderCount::Unknown;
-        }
-        shared.signals.readers()
+        let held = shared.held.load(Ordering::Acquire);
+        let stale = watch_plan::stale(shared.last_scan(), shared.now());
+        let published = ScanCount::from_bits(shared.published.load(Ordering::Acquire));
+        watch_plan::read(published, stale, held, || {
+            transport_started_now(&self.names)
+        })
     }
 
     /// Whether `Readers` or `Wake` has been held by another object for two
@@ -524,7 +581,7 @@ impl Worker {
     /// that begins after this store cannot read a `Known` from before it
     /// (a later `Known` comes only from a later scan).
     fn recover(&mut self) {
-        self.shared.signals.set_readers(ReaderCount::Unknown);
+        self.shared.publish(ScanCount::Unknown);
         if let Some(objects) = &self.objects {
             readers::beat(&objects.table);
         }
@@ -542,6 +599,9 @@ struct Check {
     /// The last answer read, with the time it was read on the watch's
     /// clock.
     answered: Option<(Duration, Registered)>,
+    /// The last look at the `Frames` name, kept only so its warning is
+    /// logged once per change, never reused as an answer.
+    frames: Option<Exists>,
 }
 
 impl Check {
@@ -549,7 +609,31 @@ impl Check {
         Check {
             how,
             answered: None,
+            frames: None,
         }
+    }
+
+    /// Whether an object has the `Frames` name of `names` now: looked at on
+    /// every call, since a remembered answer would be up to a scan
+    /// interval stale both ways (a stale "absent" right after this host's
+    /// own stop). A transport of `names` that started after the scan's
+    /// own check (while the registration was read) may be what the look
+    /// met: then nothing is warned or remembered, so the first look after
+    /// that transport stops warns about a holder present then.
+    fn frames(&mut self, names: &Names) -> Exists {
+        let exists = sys::section_exists(names.frames());
+        if exists == Exists::Present && transport_started(names) {
+            self.frames = None;
+            return exists;
+        }
+        if exists == Exists::Present && self.frames != Some(Exists::Present) {
+            tracing::warn!(
+                stage = "output",
+                "another holder has the camera's frames name: its readers are not counted"
+            );
+        }
+        self.frames = Some(exists);
+        exists
     }
 
     /// Whether the filter is registered at `now`: the last answer while
@@ -603,8 +687,9 @@ fn log_registration(answer: Registered) {
 }
 
 /// One scan at `now`, its result published. A scan that found records
-/// asks `check` first unless a transport of `names` is started, and its
-/// count is stored only with that answer. A damaged header makes the
+/// asks `check` and looks at the `Frames` name first unless a transport
+/// of `names` is started, and its count is stored only with those
+/// answers, withheld when either is in doubt. A damaged header makes the
 /// count `Unknown`, has its identity words written again (the beat kept)
 /// and the next turn scan again.
 fn scan(
@@ -626,14 +711,20 @@ fn scan(
             // The count is published before the scan time, so a fresh time
             // never comes with an older count (`readers` loads the time
             // with `Acquire`, then the count).
-            let answer = if found.count != 0 && !transport_started(names) {
-                check.answer(now)
+            let (registered, frames) = if found.count == 0 {
+                (None, None)
+            } else if transport_started(names) {
+                // Not looked at while started: the last look is forgotten,
+                // so a holder found after this transport stops is warned
+                // about again.
+                check.frames = None;
+                (None, None)
             } else {
-                None
+                #[cfg(test)]
+                shared.looks.fetch_add(1, Ordering::AcqRel);
+                (check.answer(now), Some(check.frames(names)))
             };
-            shared
-                .signals
-                .set_readers(watch_plan::publishable(found.count, answer));
+            shared.publish(watch_plan::publishable(found.count, registered, frames));
             shared.last_scan.store(micros(now), Ordering::Release);
             plan.scanned(now, found.any_claimed);
         }
@@ -642,7 +733,7 @@ fn scan(
                 stage = "output",
                 "the readers header is damaged; written again"
             );
-            shared.signals.set_readers(ReaderCount::Unknown);
+            shared.publish(ScanCount::Unknown);
             plan.scan_failed();
             let _ = readers::init_table(table);
         }
@@ -669,6 +760,10 @@ impl Watch {
 
     pub(super) fn creates(&self) -> u64 {
         self.shared.creates.load(Ordering::Acquire)
+    }
+
+    pub(super) fn looks(&self) -> u64 {
+        self.shared.looks.load(Ordering::Acquire)
     }
 
     pub(super) fn signals(&self) -> Signals {

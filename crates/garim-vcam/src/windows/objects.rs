@@ -23,7 +23,7 @@
 //! may label lower than itself without a privilege (Microsoft, "Windows
 //! Integrity Mechanism Design").
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, TryLockError};
 
 use super::layout::{
     FRAMES_NAME, FRAMES_SECTION_SIZE, READERS_NAME, READERS_SECTION_SIZE, WAKE_NAME,
@@ -64,7 +64,7 @@ impl Names {
         }
     }
 
-    #[cfg(test)]
+    /// The `Frames` name, which the reader watch looks at.
     pub(super) fn frames(&self) -> &[u16] {
         &self.frames
     }
@@ -80,11 +80,12 @@ impl Names {
     }
 }
 
-/// The names of every live transport of this process, once per transport.
-/// Touched when a transport is built or dropped and once per scan that
-/// found a record; never held across a system call. The list is only
-/// pushed to and removed from, so a panic cannot leave it half changed,
-/// and a poisoned lock is used as it is.
+/// The names of every started transport of this process, once per
+/// transport. Locked when a transport starts or stops and once per scan
+/// that found a record; tried without waiting by the watch's `readers()`
+/// for a withheld count ([`transport_started_now`]); never held across a
+/// system call. The list is only pushed to and removed from, so a panic
+/// cannot leave it half changed, and a poisoned lock is used as it is.
 static LIVE: Mutex<Vec<Names>> = Mutex::new(Vec::new());
 
 /// Marks a transport of `names` as started (holding `Frames`) in this
@@ -93,9 +94,11 @@ static LIVE: Mutex<Vec<Names>> = Mutex::new(Vec::new());
 /// check) and `Frames` was created, and dropped when the session ends:
 /// while it stands the reader watch of those names does not ask for the
 /// filter's registration, because a filter unregistered while the host
-/// feeds is noticed at its next start (ADR-0021). A transport that is not
-/// started (the filter absent, its registration unreadable, `Frames` held
-/// by another program) has no mark, so the watch asks.
+/// feeds is noticed at its next start (ADR-0021), nor does it look at
+/// whether the `Frames` name exists, since that `Frames` is the
+/// transport's own. A transport that is not started (the filter absent,
+/// its registration unreadable, `Frames` held by another program) has no
+/// mark, so the watch asks and looks.
 #[derive(Debug)]
 pub(super) struct TransportMark {
     names: Names,
@@ -129,6 +132,23 @@ fn live() -> std::sync::MutexGuard<'static, Vec<Names>> {
 /// process.
 pub(super) fn transport_started(names: &Names) -> bool {
     live().contains(names)
+}
+
+/// As [`transport_started`], without waiting: a lock another thread holds
+/// at this instant reads as not started, so a caller that must not block
+/// fails closed.
+pub(super) fn transport_started_now(names: &Names) -> bool {
+    match LIVE.try_lock() {
+        Ok(live) => live.contains(names),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().contains(names),
+        Err(TryLockError::WouldBlock) => false,
+    }
+}
+
+/// The marks' lock, held by a test to find what waits for it.
+#[cfg(test)]
+pub(super) fn hold_marks() -> std::sync::MutexGuard<'static, Vec<Names>> {
+    live()
 }
 
 /// `Frames`: `READ_CONTROL | SECTION_MAP_READ | SECTION_QUERY` for the
