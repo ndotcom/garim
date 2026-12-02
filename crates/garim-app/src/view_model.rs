@@ -3162,9 +3162,39 @@ mod tests {
             {
                 assert_eq!(row, start_row(failure), "{f:?}");
             }
+            assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
         assert_eq!(count, 4 * 221_184);
+    }
+
+    /// Whether the rows between the recovery rows and the running camera
+    /// row's rule apply to `f`, from their own conditions as `window_row`
+    /// writes them: a transport start in flight (rule 9's session part),
+    /// the Garim Camera missing, not fed after a failed transport start, or
+    /// fed by another program while a reader may hold it.
+    fn session_row_applies(f: &Facts) -> bool {
+        let reader_may_hold = f.readers != Readers::NoReader;
+        f.session == SessionState::NotStarted
+            || (f.session == SessionState::NotFeeding && !f.transport_start_failed)
+            || f.session == SessionState::DriverAbsent
+            || (f.session == SessionState::NotFeeding && f.transport_start_failed)
+            || (f.session == SessionState::NotOwner && reader_may_hold)
+    }
+
+    /// The reverse of [`assert_recovery_row`]'s check on a live loop: when
+    /// nothing above applies and the running camera row's facts hold, the
+    /// row is that rule's, 준비 중 while reopening.
+    fn assert_running_camera_row_is_reached(f: &Facts, row: Row) {
+        if row_above_recovery(f).is_none() && running_camera_row_facts(f) && !session_row_applies(f)
+        {
+            let expected = if f.reopening {
+                Row::Starting
+            } else {
+                Row::CameraCannotOpen
+            };
+            assert_eq!(row, expected, "{f:?}");
+        }
     }
 
     /// The new English lines are drafts, and of the Korean only the format
