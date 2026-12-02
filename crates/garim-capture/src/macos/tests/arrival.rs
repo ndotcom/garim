@@ -14,7 +14,7 @@ use objc2_av_foundation::AVCaptureDeviceWasConnectedNotification;
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 
 use super::super::AvFoundation;
-use super::super::arrival::{self, Slot, arrival_of, counts, dispatch};
+use super::super::arrival::{self, Slot, arrival_of, counts, dispatch, on_note};
 use super::log_count::count_warnings;
 use crate::capture::Capture;
 
@@ -105,21 +105,55 @@ fn a_later_callback_replaces_the_earlier() {
     assert_eq!(second.load(Ordering::SeqCst), 1);
 }
 
+/// A reading that lets every note pass. Used only with a slot of the
+/// test's own: [`on_note`] leaves the global counters alone.
+fn passes(_: &NSNotification) -> bool {
+    true
+}
+
+fn panics(_: &NSNotification) -> bool {
+    panic!("planted in the reading")
+}
+
 #[test]
 fn a_panicking_callback_goes_no_further() {
     let slot = Slot::new();
     slot.set(Arc::new(|| panic!("planted")));
-    let ((), warnings) = count_warnings(|| {
-        dispatch(&slot, true);
-        dispatch(&slot, true);
-    });
+    let note = connected(None);
+    let (answers, warnings) =
+        count_warnings(|| [on_note(&note, &slot, passes), on_note(&note, &slot, passes)]);
+    assert_eq!(answers, [None, None]);
     assert_eq!(warnings, 2, "one warning per panic");
     // The slot's lock was released before the call: it is not poisoned
     // and takes a new callback.
     let calls = Arc::new(AtomicU64::new(0));
     slot.set(counting(&calls));
-    dispatch(&slot, true);
+    assert_eq!(on_note(&note, &slot, passes), Some(true));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_panicking_reading_goes_no_further() {
+    let slot = Slot::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    slot.set(counting(&calls));
+    let (answer, warnings) = count_warnings(|| on_note(&connected(None), &slot, panics));
+    assert_eq!(answer, None);
+    assert_eq!(warnings, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_body_reads_with_the_real_rule_without_a_device() {
+    let slot = Slot::new();
+    let calls = Arc::new(AtomicU64::new(0));
+    slot.set(counting(&calls));
+    let object = NSObject::new();
+    assert_eq!(
+        on_note(&connected(Some(&object)), &slot, arrival_of),
+        Some(false)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

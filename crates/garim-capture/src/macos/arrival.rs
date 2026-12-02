@@ -28,8 +28,14 @@
 //! reaches `garim-app`'s process, and on which thread, is checked by hand
 //! with the debug line below (`camera arrived`, which names no device).
 //!
-//! Invariants: no device id or name is logged or kept; a callback's panic
-//! stops at [`dispatch`]; the block takes no lock while the callback runs.
+//! The listing lets the discovery session pick devices by media type,
+//! while this rule asks the device `hasMediaType:`; for a muxed device the
+//! two could differ (checked by hand).
+//!
+//! Invariants: no device id or name is logged or kept; a panic anywhere in
+//! the block's body (the reading, the log line, the callback) stops at
+//! [`on_note`] with one warning; the block takes no lock while the
+//! callback runs.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
@@ -90,12 +96,9 @@ fn register() {
     let block = RcBlock::new(|note: NonNull<NSNotification>| {
         SEEN.fetch_add(1, Relaxed);
         // SAFETY: the centre passes a live notification for the call.
-        let passed = arrival_of(unsafe { note.as_ref() });
-        tracing::debug!(passed, "camera arrived");
-        if passed {
+        if on_note(unsafe { note.as_ref() }, &SLOT, arrival_of) == Some(true) {
             PASSED.fetch_add(1, Relaxed);
         }
-        dispatch(&SLOT, passed);
     });
     // SAFETY: AVFoundation's constant string.
     let name = unsafe { AVCaptureDeviceWasConnectedNotification };
@@ -116,9 +119,30 @@ fn register() {
     std::mem::forget(observer);
 }
 
+/// The block's body: reads `note` with `read`, logs whether it passed,
+/// and wakes `slot`'s callback when it did, all inside one
+/// `catch_unwind`, because the block is called by Foundation and nothing
+/// may unwind into its frame. Returns whether the note passed; `None`
+/// after a panic, which is logged as one warning and goes no further.
+pub(super) fn on_note(
+    note: &NSNotification,
+    slot: &Slot,
+    read: fn(&NSNotification) -> bool,
+) -> Option<bool> {
+    let body = catch_unwind(AssertUnwindSafe(|| {
+        let passed = read(note);
+        tracing::debug!(passed, "camera arrived");
+        dispatch(slot, passed);
+        passed
+    }));
+    if body.is_err() {
+        tracing::warn!("the camera-arrival observer panicked");
+    }
+    body.ok()
+}
+
 /// Calls the slot's callback when `arrival` holds, with the lock
-/// released and inside `catch_unwind`: the block is called by the system,
-/// so a panic is logged once per call and goes no further.
+/// released. A panic of the callback unwinds to [`on_note`].
 pub(super) fn dispatch(slot: &Slot, arrival: bool) {
     if !arrival {
         return;
@@ -131,9 +155,7 @@ pub(super) fn dispatch(slot: &Slot, arrival: bool) {
     let Some(callback) = callback else {
         return;
     };
-    if catch_unwind(AssertUnwindSafe(|| callback())).is_err() {
-        tracing::warn!("the camera-arrival callback panicked");
-    }
+    callback();
 }
 
 /// Whether `note` announces a camera that `list_devices` would list:
