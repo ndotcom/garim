@@ -299,20 +299,22 @@ bool Filter::stop_streaming() noexcept {
     // stop-in-receive-then-run pass exercises the order and passes either
     // way); review keeps it.
     source_.suspend();
-    // Still under lock_: a later Pause or Run commits the allocator and
-    // resets the stop event under the same lock, so both calls here come
-    // before it. Outside the lock, a stop made from inside Receive (which
-    // nobody joins) could land both on a run started in between, ending its
-    // new thread at once or leaving its allocator decommitted, so every tick
-    // is skipped (issue #229). The base classes hold the filter lock across
-    // the stop too (CBaseFilter::Stop, CSourceStream::Inactive), and
-    // Microsoft's "Stopping" says the Stop method holds the filter lock. The
-    // join stays outside, since the streaming thread takes lock_ shared.
+    // Still under lock_: a later Pause or Run commits the allocator, and a
+    // Run resets the stop event, under the same lock, so both calls here
+    // come before it. Outside the lock, a stop made from inside Receive
+    // (which nobody joins) could land both on a run started in between,
+    // ending its new thread at once or leaving its allocator decommitted, so
+    // every tick is skipped (issue #229). The base classes hold the filter
+    // lock across the stop too (CBaseFilter::Stop, CSourceStream::Inactive),
+    // and Microsoft's "Stopping" says the Stop method holds the filter lock;
+    // their lock is a critical section, which a thread may take again, and
+    // lock_ is not. So a consumer's Decommit that called back into a method
+    // of ours that takes lock_ would deadlock here, as its Commit
+    // (pause_locked) always could: QueryAccept takes no lock for that reason.
+    // The join stays outside, since the streaming thread takes lock_ shared.
     // connect_test checks that Decommit runs under the lock; the stop
     // event's place here has no test (nothing calls back from SetEvent to
-    // ask), and review keeps it. A consumer's Decommit that called back into
-    // a method of ours that takes lock_ would deadlock, as its Commit
-    // (pause_locked) always could: QueryAccept takes no lock for that reason.
+    // ask), and review keeps it.
     SetEvent(stop_event_.get());
     if (allocator) {
       allocator->Decommit();

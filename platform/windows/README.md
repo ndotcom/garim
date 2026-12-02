@@ -749,9 +749,7 @@ elsewhere together and run there.
   filter will obtain in its next call to IMemAllocator::GetBuffer"
   ("QueryAccept (Upstream)"), which needs a committed allocator; no source
   read asks otherwise. What Zoom and Teams
-  do with `QueryAccept` is not known. A stop from inside `Receive` that a
-  `Run` on another thread overtakes is a separate allocator race,
-  [issue #229](https://github.com/ndotcom/garim/issues/229).
+  do with `QueryAccept` is not known.
 - The pin has its own COM identity but shares the filter's reference count,
   as `CBasePin` does; `DllCanUnloadNow` counts every object (factory,
   filter, enumerators) and `LockServer` (OBS issue 10566); an unlock

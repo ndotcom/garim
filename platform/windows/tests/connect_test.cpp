@@ -420,6 +420,16 @@ void ask_whether_the_lock_is_free(void *context) {
   SetEvent(ask->asked.get());
 }
 
+// For a streaming test that failed half-way: lets a Receive parked in the
+// sink's hold go (the release event is auto-reset, so a hold not reached yet
+// returns at once), stops the filter, which may still run or be paused, and
+// disconnects, so the filter's destructor has no thread to wait for.
+void give_up_streaming(Pair &p) {
+  p.sink->release_hold();
+  p.filter->Stop();
+  disarm_and_disconnect(p);
+}
+
 // A Stop made by the sink from inside Receive decommits while the stopping
 // thread still holds the filter's lock, so a Run from another thread cannot
 // slip in between and have its stream decommitted (issue #229). The streaming
@@ -453,15 +463,15 @@ void a_stop_from_receive_decommits_while_holding_the_filters_lock() {
   const HRESULT run = p.filter->Run(0);
   CHECK(run == S_OK);
   if (run != S_OK) {
-    disarm_and_disconnect(p);
+    give_up_streaming(p);
     return;
   }
   // No filter method is called until the hook has answered: even a shared
   // hold of the lock here would make its try fail on any code.
-  const DWORD wait = WaitForSingleObject(ask.asked.get(), 5000);
+  DWORD wait = WaitForSingleObject(ask.asked.get(), 5000);
   CHECK(wait == WAIT_OBJECT_0);
   if (wait != WAIT_OBJECT_0) {
-    disarm_and_disconnect(p);
+    give_up_streaming(p);
     return;
   }
   CHECK(!ask.was_free);
@@ -469,7 +479,12 @@ void a_stop_from_receive_decommits_while_holding_the_filters_lock() {
 
   // Signalled after Stop has returned inside Receive, when the streaming
   // thread holds its own reference to the filter.
-  WaitForSingleObject(p.sink->held_event(), INFINITE);
+  wait = WaitForSingleObject(p.sink->held_event(), 5000);
+  CHECK(wait == WAIT_OBJECT_0);
+  if (wait != WAIT_OBJECT_0) {
+    give_up_streaming(p);
+    return;
+  }
   HRESULT stopped = E_FAIL;
   CHECK(p.sink->stopped_in_receive(stopped) && stopped == S_OK);
   // Before the releases, while the thread is held: Disconnect lets the

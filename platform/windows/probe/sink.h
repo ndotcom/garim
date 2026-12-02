@@ -65,7 +65,8 @@ struct AskingOptions {
   // again after it returned.
   bool around_stop_in_receive = false;
   // Called at the start of the allocator's Decommit, on the thread that
-  // decommits, before the inner allocator is asked.
+  // decommits, before the inner allocator is asked. Sink::disarm_asking()
+  // does not affect it.
   void (*in_decommit)(void *context) = nullptr;
   void *in_decommit_context = nullptr;
 };
