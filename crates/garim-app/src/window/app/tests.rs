@@ -171,6 +171,21 @@ impl Cover for Grey {
 
 impl LoopSource for ReadingSource {
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.start_loop(settings, false, None)
+    }
+}
+
+impl ReadingSource {
+    /// Starts the loop; with `output_fails` its virtual camera cannot be
+    /// made, so the loop ends by itself once it runs. With `held`, the
+    /// output thread makes its virtual camera, and so sends its first
+    /// (neutral) frame, only once the test sends on that gate.
+    fn start_loop(
+        &mut self,
+        settings: pipeline::Settings,
+        output_fails: bool,
+        held: Option<std::sync::mpsc::Receiver<()>>,
+    ) -> Result<Started, StageError> {
         let capture = garim_capture::fake::FakeCapture::new();
         let (camera, mut receivers) =
             garim_capture::fake::open_fake(&capture, loop_size(), NonZeroU8::MIN)?;
@@ -179,7 +194,15 @@ impl LoopSource for ReadingSource {
         let pipeline = Pipeline::start(
             receiver,
             loop_size(),
-            || garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL),
+            move || {
+                if let Some(gate) = held {
+                    gate.recv_timeout(GUARD).map_err(|_| FATAL)?;
+                }
+                if output_fails {
+                    return Err(FATAL);
+                }
+                garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL)
+            },
             || Ok(NoFaces),
             |_| Ok(Grey),
             settings,
@@ -4036,4 +4059,470 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     assert_eq!(moved, strip, "the strip scrolled");
     let last = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
     assert!(last(&after) < last(&before), "nothing scrolled");
+}
+
+// 다시 시도 on the rows of a failed start.
+
+/// What one start of a [`Scripted`] source does.
+enum Step {
+    /// Fails with a capture error of this kind, with no camera opened.
+    Fail(CaptureErrorKind),
+    /// Starts a loop as [`ReadingSource`] does.
+    Start,
+    /// Starts a loop whose output fails, so it ends by itself.
+    StartThenEnd,
+    /// Starts a loop whose output sends nothing until the gate is sent on.
+    StartHeld(std::sync::mpsc::Receiver<()>),
+}
+
+/// A source whose every start waits for the test's next [`Step`], so a
+/// pass can be drawn while a start runs; it counts the starts begun. A
+/// start never released within [`GUARD`] fails rather than hang the test.
+struct Scripted {
+    steps: std::sync::mpsc::Receiver<Step>,
+    loops: ReadingSource,
+    starts: Arc<AtomicU64>,
+}
+
+impl LoopSource for Scripted {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        match self.steps.recv_timeout(GUARD) {
+            Ok(Step::Fail(kind)) => Err(StageError {
+                stage: Stage::Capture(kind),
+                recovery: Recovery::Fatal,
+            }),
+            Ok(Step::Start) => self.loops.start_loop(settings, false, None),
+            Ok(Step::StartThenEnd) => self.loops.start_loop(settings, true, None),
+            Ok(Step::StartHeld(gate)) => self.loops.start_loop(settings, false, Some(gate)),
+            Err(_) => Err(FATAL),
+        }
+    }
+}
+
+/// A [`Scripted`] app on `system` with loops under `settings` and one known
+/// reader, not yet shown; the sender of its steps and its start count.
+fn scripted(
+    system: System,
+    settings: pipeline::Settings,
+) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    let (steps, script) = std::sync::mpsc::channel();
+    let starts = Arc::new(AtomicU64::new(0));
+    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let camera = CameraSlot::default();
+    let clock = Arc::new(AtomicU64::new(0));
+    let loops = ReadingSource {
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+    };
+    let source = Box::new(Scripted {
+        steps: script,
+        loops,
+        starts: Arc::clone(&starts),
+    });
+    let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
+    let strings = Strings::for_system(Locale::En, system);
+    let mut app = App::new(keeper, strings, system, None, unsaved(), false);
+    let record = tray_on(&mut app);
+    let run = Reading {
+        app,
+        count,
+        camera,
+        clock,
+        record,
+        ctx: themed(),
+    };
+    (run, steps, starts)
+}
+
+/// Waits until the keeper's view meets `until`.
+fn await_view(run: &Reading, until: impl FnMut(&crate::keeper::LoopView) -> bool) {
+    let seen = run.app.keeper.wait_for_view(until, 100);
+    assert!(seen.is_some(), "the keeper never got there");
+}
+
+/// Waits until a start has failed (or a loop ended) and the keeper has
+/// taken one more turn.
+fn await_failure(run: &Reading) {
+    await_view(run, |view| view.start_error.is_some());
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+}
+
+/// Waits until the `n`th start is running, and asserts exactly `n` began.
+/// Both are waited on because the keeper publishes `Starting` before it
+/// calls the source, so the phase alone can be seen before the count
+/// moves. A [`Scripted`] start counts when called and then blocks until
+/// the test sends its step, so once the count has reached `n` it cannot
+/// move again before the test acts. No keeper turn is awaited: the turn
+/// does not end while the start blocks.
+fn await_start(run: &Reading, starts: &AtomicU64, n: u64) {
+    await_view(run, |view| {
+        view.phase == crate::keeper::Phase::Starting && starts.load(Ordering::SeqCst) >= n
+    });
+    assert_eq!(starts.load(Ordering::SeqCst), n);
+}
+
+/// Waits until a loop runs.
+fn await_running(run: &Reading) {
+    await_view(run, |view| view.phase == crate::keeper::Phase::Running);
+}
+
+/// The 다시 시도 button's centre in `tree`, if drawn.
+fn try_again_at(tree: &Tree, strings: &Strings) -> Option<Pos2> {
+    let name = strings.label("state-action-try-again");
+    let (_, node) = node_of(tree, Role::Button, &name)?;
+    Some(bounds(node).center())
+}
+
+/// A drawn pass of `run`; its tree.
+fn pass_run(run: &mut Reading) -> Tree {
+    pass_of(&run.ctx, &mut run.app)
+}
+
+/// Clicks 다시 시도, which must be drawn.
+fn click_try_again(run: &mut Reading) {
+    let tree = pass_run(run);
+    let at = try_again_at(&tree, &run.app.strings).expect("no 다시 시도");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+}
+
+/// Shows the window; its first start takes the next step.
+fn show(run: &mut Reading) {
+    full(&run.ctx, &mut run.app, Some(true), false);
+}
+
+fn badge_is(run: &Reading, tree: &Tree, id: &str) -> bool {
+    badge_of(tree) == Some(run.app.strings.label(id))
+}
+
+#[test]
+fn try_again_starts_again_after_a_failed_start() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-check-camera"));
+    assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "retried by itself");
+    steps.send(Step::Start).expect("sent");
+    click_try_again(&mut run);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    // The picture comes back, and the row and its button are gone.
+    let mut millis = 0;
+    while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
+        millis += 300;
+        run.deliver(millis);
+        run.app.keeper.wait_for_view(
+            |view| view.status.is_some_and(|status| status.composed_frames > 0),
+            5,
+        );
+        pass_run(&mut run);
+    }
+    assert!(run.app.preview.picture_policy().is_some(), "no picture");
+    let tree = pass_run(&mut run);
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    assert!(!badge_is(&run, &tree, "state-badge-check-camera"));
+}
+
+#[test]
+fn try_again_calls_one_retry_per_click_and_the_button_leaves_while_starting() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    let at = try_again_at(&tree, &run.app.strings).expect("no button");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    await_start(&run, &starts, 2);
+    // A pass during the start: 준비 중, no button, and a click where it
+    // was finds nothing.
+    let tree = pass_run(&mut run);
+    let preparing = badge_is(&run, &tree, "state-badge-preparing");
+    assert!(preparing, "{:?}", badge_of(&tree));
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    await_failure(&run);
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 2, "one click, one start");
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    click_try_again(&mut run);
+    await_view(&run, |_| starts.load(Ordering::SeqCst) == 3);
+    await_failure(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn no_button_while_starting() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    show(&mut run);
+    await_start(&run, &starts, 1);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-preparing"));
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    await_failure(&run);
+    assert!(try_again_at(&pass_run(&mut run), &run.app.strings).is_some());
+}
+
+#[test]
+fn a_second_failure_shows_the_row_and_the_button_again() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    for _ in 0..2 {
+        steps
+            .send(Step::Fail(CaptureErrorKind::Busy))
+            .expect("sent");
+    }
+    show(&mut run);
+    await_failure(&run);
+    click_try_again(&mut run);
+    await_view(&run, |_| starts.load(Ordering::SeqCst) == 2);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-check-camera"));
+    let strip = run.app.strings.label("state-strip-cannot-open-camera");
+    assert!(tree.texts().contains(&strip), "not the camera row");
+    assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
+}
+
+/// The refused Quit's dialog opened in the pass that releases the click
+/// (by the tray's Quit in that pass's `logic`): egui blocks the layer under
+/// a modal only from the next pass, so the app's own state must refuse it.
+#[test]
+fn try_again_under_the_refusal_dialog_does_nothing() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    let at = try_again_at(&tree, &run.app.strings).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "retried under the dialog");
+}
+
+#[test]
+fn try_again_on_the_stopped_row_after_a_loop_ended_by_itself_starts_again() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps.send(Step::StartThenEnd).expect("sent");
+    show(&mut run);
+    await_view(&run, |view| {
+        view.start_error.is_some_and(|start| start.ended_by_itself)
+    });
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    let tree = pass_run(&mut run);
+    let stopped = badge_is(&run, &tree, "state-badge-stopped");
+    assert!(stopped, "{:?}", badge_of(&tree));
+    steps.send(Step::Start).expect("sent");
+    click_try_again(&mut run);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// The last frame a reader took went out as is; the loop stopped, and the
+/// next start failed: the row is the last-sent warning, with 다시 시도. The
+/// restart does not end the warning, which stays while the last frame
+/// sent is a bare one, during the start and on the running loop until it
+/// sends a frame of its own (its output is held until then); once a frame
+/// that is not a bare one has gone out, the warning goes.
+#[test]
+fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered_frame_goes_out() {
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    let (mut run, steps, starts) = scripted(System::Macos, as_is);
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    deliver_until(&run, 300, |published| published == Some(AS_IS));
+    // Settings ends the window's demand; with no reader the loop stops.
+    *run.count.lock().expect("the count") = ReaderCount::Known(0);
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    pass_run(&mut run);
+    await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    *run.count.lock().expect("the count") = ReaderCount::Known(1);
+    run.app.set_screen(&run.ctx, Screen::Main);
+    pass_run(&mut run);
+    await_failure(&run);
+    let warning = run.app.strings.label("state-strip-as-is-last-sent");
+    let close = run.app.strings.label(STRIP_CLOSE_ID);
+    let tree = pass_run(&mut run);
+    assert!(tree.texts().contains(&warning), "not the last-sent row");
+    assert!(try_again_at(&tree, &run.app.strings).is_some(), "no button");
+    // The restart, held before it answers: no new frame has gone out, so
+    // the warning stays (unclosable) while the button leaves.
+    click_try_again(&mut run);
+    await_start(&run, &starts, 3);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.keeper.view().published, Some(AS_IS));
+    assert!(tree.texts().contains(&warning), "the warning went");
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    assert!(tree.named(&close).is_none(), "the warning can be closed");
+    // The loop runs, its output held: nothing new has gone out.
+    let (release, held) = std::sync::mpsc::channel();
+    steps.send(Step::StartHeld(held)).expect("sent");
+    await_running(&run);
+    let tree = pass_run(&mut run);
+    assert_eq!(run.app.keeper.view().published, Some(AS_IS));
+    let sent = run.app.strings.label("state-strip-face-lost-as-is");
+    assert!(
+        tree.texts().contains(&sent),
+        "the warning went while running"
+    );
+    assert!(tree.named(&close).is_none(), "the warning can be closed");
+    // Frames that are not bare go out: the warning goes.
+    run.app.keeper.set_settings(settings());
+    release.send(()).expect("released");
+    deliver_until(&run, 300, |published| published != Some(AS_IS));
+    let tree = pass_run(&mut run);
+    let texts = tree.texts();
+    assert!(
+        !texts.contains(&warning) && !texts.contains(&sent),
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn the_running_camera_row_has_no_button() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let facts = Facts {
+        picture: Some(PolicyOutput::Neutral),
+        composed: Some(PolicyOutput::Neutral),
+        camera_unavailable: true,
+        ..covered_facts()
+    };
+    let shown = output_of(facts, true);
+    assert_eq!(shown.view.row, Row::CameraCannotOpen);
+    let mut pictures = EmojiPictures::new();
+    let user = UserSettings::default();
+    let tree = frame(&themed(), Vec::new(), |ui| {
+        paint(ui, System::Macos, &strings, &shown, (&user, &mut pictures));
+    });
+    let strip = strings.label("state-strip-cannot-open-camera");
+    assert!(tree.texts().contains(&strip), "not the camera row");
+    assert!(try_again_at(&tree, &strings).is_none());
+}
+
+#[test]
+fn the_format_row_has_no_button() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    let format = Step::Fail(CaptureErrorKind::FormatNotOffered);
+    steps.send(format).expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    let tree = pass_run(&mut run);
+    let strip = run.app.strings.label("state-strip-camera-format");
+    assert!(tree.texts().contains(&strip), "not the format row");
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+/// Enter on another focused button presses that button only: the keeper
+/// is asked for no start, taken right after the pass and before Settings'
+/// first pass ends the window's demand.
+#[test]
+fn enter_on_the_bars_settings_button_after_a_failed_start_does_not_retry() {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps
+        .send(Step::Fail(CaptureErrorKind::Busy))
+        .expect("sent");
+    show(&mut run);
+    await_failure(&run);
+    assert!(try_again_at(&pass_run(&mut run), &run.app.strings).is_some());
+    let name = run.app.strings.label("window-settings");
+    tab_to(&run.ctx, &mut run.app, &name);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert!(run.app.keeper.wait_for_turn(GUARD), "a start is running");
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "Enter retried");
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+/// The names focused by `tabs` presses of Tab from where the focus is.
+fn tab_order(run: &mut Reading, tabs: usize) -> Vec<Option<String>> {
+    (0..tabs)
+        .map(|_| {
+            let tree = frame(&run.ctx, key(Key::Tab), |ui| run.app.both(ui));
+            focused_name(&tree)
+        })
+        .collect()
+}
+
+/// Nothing takes the focus back when the row returns: the keyboard user
+/// reaches the button again by Tab, as the first stop after the top bar's
+/// last button (Settings on macOS, Close elsewhere).
+#[test]
+fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() {
+    for system in SYSTEMS {
+        let (mut run, steps, starts) = scripted(system, settings());
+        steps
+            .send(Step::Fail(CaptureErrorKind::Busy))
+            .expect("sent");
+        show(&mut run);
+        await_failure(&run);
+        let name = run.app.strings.label("state-action-try-again");
+        tab_to(&run.ctx, &mut run.app, &name);
+        frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+        await_start(&run, &starts, 2);
+        let tree = pass_run(&mut run);
+        assert!(
+            try_again_at(&tree, &run.app.strings).is_none(),
+            "{system:?}"
+        );
+        let focused = run.ctx.memory(|memory| memory.focused());
+        assert_eq!(focused, None, "{system:?}");
+        steps
+            .send(Step::Fail(CaptureErrorKind::Busy))
+            .expect("sent");
+        await_failure(&run);
+        let tree = pass_run(&mut run);
+        assert!(
+            try_again_at(&tree, &run.app.strings).is_some(),
+            "{system:?}"
+        );
+        assert_eq!(focused_name(&tree), None, "{system:?}: focus taken back");
+        let last = match system {
+            System::Macos => "window-settings",
+            System::Windows | System::Linux => "window-close",
+        };
+        let last = Some(run.app.strings.label(last));
+        let order = tab_order(&mut run, 6);
+        let at = order.iter().position(|focused| *focused == last);
+        let next = at.and_then(|at| order.get(at + 1));
+        assert_eq!(next, Some(&Some(name)), "{system:?}: {order:?}");
+    }
 }

@@ -37,6 +37,9 @@
 //!   with `V4L2_CID_USER_BASE` (0x00980900) from
 //!   `include/uapi/linux/v4l2-controls.h` and `V4L2_EVENT_PRIVATE_START`
 //!   (0x08000000) from `videodev2.h`, both at the commit above.
+//! - `struct v4l2_loopback_config` and `V4L2LOOPBACK_CTL_ADD`: v4l2loopback
+//!   `v4l2loopback.h` at v0.15.4, the request's number worked out with the
+//!   same encoding (write bit 1 << 30, size 72 << 16, type `'~'` << 8, 1).
 //!
 //! Only 64-bit targets with the generic ioctl encoding (x86_64, aarch64,
 //! riscv64 and the like) build this. On 32-bit targets `v4l2_buffer` and
@@ -388,6 +391,26 @@ impl Event {
     };
 }
 
+/// `struct v4l2_loopback_config` (v4l2loopback `v4l2loopback.h`, the same
+/// in v0.15.0 and v0.15.4): ten 32-bit fields and a 32-byte label, 72
+/// bytes with no padding.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct LoopbackConfig {
+    pub(super) output_nr: i32,
+    /// `unused` in the header; `capture_nr` in a build with split devices.
+    pub(super) capture_nr: i32,
+    pub(super) card_label: [u8; 32],
+    pub(super) min_width: u32,
+    pub(super) max_width: u32,
+    pub(super) min_height: u32,
+    pub(super) max_height: u32,
+    pub(super) max_buffers: i32,
+    pub(super) max_openers: i32,
+    pub(super) debug: i32,
+    pub(super) announce_all_caps: i32,
+}
+
 pub(super) const VIDIOC_QUERYCAP: Ioctl<*mut Capability> = _IOR(b'V', 0);
 pub(super) const VIDIOC_ENUM_FMT: Ioctl<*mut FmtDesc> = _IOWR(b'V', 2);
 pub(super) const VIDIOC_G_FMT: Ioctl<*mut Format> = _IOWR(b'V', 4);
@@ -403,6 +426,10 @@ pub(super) const VIDIOC_S_PARM: Ioctl<*mut StreamParm> = _IOWR(b'V', 22);
 pub(super) const VIDIOC_S_CTRL: Ioctl<*mut Control> = _IOWR(b'V', 28);
 pub(super) const VIDIOC_DQEVENT: Ioctl<*mut Event> = _IOR(b'V', 89);
 pub(super) const VIDIOC_SUBSCRIBE_EVENT: Ioctl<*const EventSubscription> = _IOW(b'V', 90);
+/// `V4L2LOOPBACK_CTL_ADD`, `_IOW('~', 1, struct v4l2_loopback_config)`
+/// (`v4l2loopback.h` at v0.15.4), on the control device
+/// `/dev/v4l2loopback`; it returns the new device's number.
+pub(super) const V4L2LOOPBACK_CTL_ADD: Ioctl<*const LoopbackConfig> = _IOW(b'~', 1);
 
 // The values of the sources in the module comment; a mismatch does not
 // build.
@@ -457,6 +484,20 @@ const _: () = {
     assert!(offset_of!(Event, timestamp) == 80);
     assert!(offset_of!(Event, id) == 96);
 
+    // The size leaves no room for padding, so these offsets and the size
+    // pin every byte the module copies.
+    assert!(size_of::<LoopbackConfig>() == 72);
+    assert!(offset_of!(LoopbackConfig, capture_nr) == 4);
+    assert!(offset_of!(LoopbackConfig, card_label) == 8);
+    assert!(offset_of!(LoopbackConfig, min_width) == 40);
+    assert!(offset_of!(LoopbackConfig, max_width) == 44);
+    assert!(offset_of!(LoopbackConfig, min_height) == 48);
+    assert!(offset_of!(LoopbackConfig, max_height) == 52);
+    assert!(offset_of!(LoopbackConfig, max_buffers) == 56);
+    assert!(offset_of!(LoopbackConfig, max_openers) == 60);
+    assert!(offset_of!(LoopbackConfig, debug) == 64);
+    assert!(offset_of!(LoopbackConfig, announce_all_caps) == 68);
+
     assert!(VIDIOC_QUERYCAP.request() == 0x8068_5600);
     assert!(VIDIOC_ENUM_FMT.request() == 0xc040_5602);
     assert!(VIDIOC_G_FMT.request() == 0xc0d0_5604);
@@ -470,6 +511,7 @@ const _: () = {
     assert!(VIDIOC_S_CTRL.request() == 0xc008_561c);
     assert!(VIDIOC_DQEVENT.request() == 0x8088_5659);
     assert!(VIDIOC_SUBSCRIBE_EVENT.request() == 0x4020_565a);
+    assert!(V4L2LOOPBACK_CTL_ADD.request() == 0x4048_7e01);
     #[cfg(test)]
     assert!(VIDIOC_DQBUF.request() == 0xc058_5611);
 

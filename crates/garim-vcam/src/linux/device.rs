@@ -2,15 +2,17 @@
 //! The seam between the take and the kernel: [`Nodes`] finds and opens
 //! device nodes, [`Node`] is one open descriptor. [`RealNodes`] makes the
 //! system calls; the unit tests script both traits, which is the only way to
-//! test the readings of each `errno` without a kernel.
+//! test the readings of each `errno` without a kernel. [`Creator`] and
+//! [`ControlDevice`] are the same seam for creating the device (`create`),
+//! [`RealCreator`] and [`RealControl`] their system calls.
 //!
-//! Invariants: no node is opened unless its sysfs `name` was just read as
-//! the label; a node closes when dropped; nothing here logs a path, a
-//! buffer address or a byte of a picture.
+//! Invariants: no video node is opened unless its sysfs `name` was just
+//! read as the label; a node closes when dropped; nothing here logs a path,
+//! a buffer address or a byte of a picture.
 
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
@@ -142,6 +144,32 @@ impl fmt::Debug for ModuleVersion {
     }
 }
 
+/// What creating Garim Camera's device needs of the system (`create`).
+pub(super) trait Creator {
+    type Control: ControlDevice;
+    /// The numbers of the video nodes labelled "Garim Camera"
+    /// ([`Nodes::labelled`] with `take::LABEL`).
+    fn labelled(&mut self, found: &mut NodeNumbers) -> Result<(), Errno>;
+    /// Whether `/sys/module/v4l2loopback` exists: false only when it is
+    /// known to be absent; when it cannot be told, true, and the open's own
+    /// error decides.
+    fn module_loaded(&mut self) -> bool;
+    /// As [`Nodes::module_version`].
+    fn module_version(&mut self) -> Result<ModuleVersion, Errno>;
+    /// `open("/dev/v4l2loopback", O_RDWR | O_CLOEXEC)`.
+    fn open_control(&mut self) -> Result<Self::Control, Errno>;
+}
+
+/// The module's control device, open. Dropping it closes it, which
+/// releases the lock.
+pub(super) trait ControlDevice {
+    /// A non-blocking exclusive lock on the open file description:
+    /// `Ok(false)` when another open file description holds a lock.
+    fn try_lock(&mut self) -> Result<bool, Errno>;
+    /// `V4L2LOOPBACK_CTL_ADD`; the new node's number.
+    fn add(&mut self, config: &sys::LoopbackConfig) -> Result<u32, Errno>;
+}
+
 /// One open descriptor of a node; it closes when dropped.
 pub(super) trait Node {
     /// `VIDIOC_QUERYCAP`.
@@ -203,6 +231,10 @@ const FRAME_BYTES: u32 = crate::yuyv::YUYV_LEN as u32;
 const SYSFS_VIDEO4LINUX: &str = "/sys/class/video4linux";
 /// The loaded v4l2loopback module's version (ADR-0022).
 const MODULE_VERSION: &str = "/sys/module/v4l2loopback/version";
+/// Present while the v4l2loopback module is loaded.
+const MODULE: &str = "/sys/module/v4l2loopback";
+/// The module's control device (ADR-0022, "Who creates the device").
+const CONTROL_DEVICE: &str = "/dev/v4l2loopback";
 
 /// The number of a sysfs entry named `video<digits>`; `None` for every
 /// other entry (vbi, radio, v4l-subdev, swradio, v4l-touch).
@@ -352,6 +384,71 @@ impl Nodes for RealNodes {
         let mut contents = [0; 64];
         let len = read_attribute(Path::new(MODULE_VERSION), &mut contents)?;
         Ok(ModuleVersion::new(contents, len))
+    }
+}
+
+/// The system, for creating Garim Camera's device; the scan and the
+/// version are [`RealNodes`]'.
+pub(super) struct RealCreator;
+
+impl Creator for RealCreator {
+    type Control = RealControl;
+
+    fn labelled(&mut self, found: &mut NodeNumbers) -> Result<(), Errno> {
+        RealNodes.labelled(super::take::LABEL, found)
+    }
+
+    fn module_loaded(&mut self) -> bool {
+        Path::new(MODULE).try_exists().unwrap_or(true)
+    }
+
+    fn module_version(&mut self) -> Result<ModuleVersion, Errno> {
+        RealNodes.module_version()
+    }
+
+    fn open_control(&mut self) -> Result<RealControl, Errno> {
+        // `std` adds `O_CLOEXEC` itself.
+        let file = retrying(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(CONTROL_DEVICE)
+        })?;
+        Ok(RealControl { file })
+    }
+}
+
+/// `/dev/v4l2loopback`, open; closing it releases the lock.
+pub(super) struct RealControl {
+    file: File,
+}
+
+impl ControlDevice for RealControl {
+    /// `std`'s `try_lock`, which on Linux currently is
+    /// `flock(LOCK_EX | LOCK_NB)`;
+    /// the lock belongs to this open file description, so a second open in
+    /// the same process is refused too.
+    fn try_lock(&mut self) -> Result<bool, Errno> {
+        match self.file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(error)) => Err(errno_of(&error)),
+        }
+    }
+
+    /// A number that does not fit a `u32` is `EOVERFLOW`; the module
+    /// returns the new node's `vdev->num`, so it does not happen.
+    fn add(&mut self, config: &sys::LoopbackConfig) -> Result<u32, Errno> {
+        let arg = ptr::from_ref(config);
+        // SAFETY: `self.file` is an open descriptor of the control device
+        // and `arg` points at a live `v4l2_loopback_config`, whose layout
+        // and the request's size are asserted in `sys`; the module copies
+        // it in and keeps no pointer. Retrying on `EINTR` cannot add twice:
+        // the module's only `EINTR` comes from waiting for its control
+        // mutex, before anything is made (`v4l2loopback.c` at v0.15.4,
+        // L3047).
+        let number = retrying(|| unsafe { sys::V4L2LOOPBACK_CTL_ADD.ioctl(&self.file, arg) })?;
+        u32::try_from(number).map_err(|_| Errno(libc::EOVERFLOW))
     }
 }
 

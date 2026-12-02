@@ -58,7 +58,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
-use crate::keeper::{Keeper, LoopSource};
+use crate::keeper::{Keeper, LoopSource, RetryCause};
 use crate::platform::{self, NoTray, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
@@ -466,6 +466,11 @@ impl App {
         // `logic`, so the app's own state decides.
         if let Some(next) = chosen.filter(|_| self.refusal.is_none()) {
             self.choose(next, now.0);
+        }
+        // Not under a dialog either, for the same reason. One press is one
+        // retry; the row and its button leave while the start runs.
+        if main.try_again && !self.dialog_open() {
+            self.keeper.retry(RetryCause::User);
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);

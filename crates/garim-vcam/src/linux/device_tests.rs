@@ -13,8 +13,9 @@
 //! cargo test --release -p garim-vcam --lib -- --ignored --test-threads=1 linux::device_tests
 //! ```
 //!
-//! Each test makes its own device with `v4l2loopback-ctl add` and deletes
-//! it at the end. Every wait is bounded: commands run under coreutils'
+//! Each test makes its own device, with `v4l2loopback-ctl add` or, in the
+//! two tests of `ensure_device`, through it, and deletes it at the end with
+//! `v4l2loopback-ctl delete`. Every wait is bounded: commands run under coreutils'
 //! `timeout`; the reader's descriptor is non-blocking except in the row
 //! that needs a blocked `DQBUF`, where the reader runs on its own thread
 //! and the test waits with `recv_timeout`. Frames are reduced to counts of
@@ -22,16 +23,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use super::device::{Errno, Node, Nodes, RealNode, RealNodes};
+use super::device::{Errno, Node, NodeNumbers, Nodes, RealNode, RealNodes, field_is};
 use super::sys::CID_KEEP_FORMAT;
-use super::take::ASKED;
+use super::take::{ASKED, LABEL};
 use super::tests::{converted, picture, send_picture};
 use super::{Camera, State};
+use super::{EnsureError, Ensured, ensure_device};
 use crate::camera::SendOutcome;
 use crate::yuyv::YUYV_LEN;
 
@@ -64,13 +67,32 @@ impl Device {
         let device = Device {
             number: number.parse().unwrap(),
         };
-        // The node is root's until udev has applied its rule for `video`.
-        let path = format!("/dev/video{}", device.number);
+        Device::wait_until_usable(device.number);
+        device
+    }
+
+    /// A node just created is root's until udev has applied its rule for
+    /// group `video`. `udevadm settle` alone is not enough: it can return
+    /// before the new node's event is queued, and an open then failed with
+    /// `EACCES` in the guest (`tests/loopback.rs`). `udevadm wait --settle`
+    /// returns once udev has initialised this node; then the node must open
+    /// read-write. An open with no flag set has no effect on the device.
+    fn wait_until_usable(number: u32) {
+        let path = format!("/dev/video{number}");
         let settled = bounded("udevadm")
             .args(["wait", "--settle", &path])
             .status();
         assert!(settled.is_ok_and(|status| status.success()), "udevadm wait");
-        device
+        let opened = OpenOptions::new().read(true).write(true).open(&path);
+        assert!(opened.is_ok(), "{path} after udevadm wait: {opened:?}");
+    }
+
+    /// The device `ensure_device` created, to be deleted when dropped.
+    fn adopt(ensured: &Result<Ensured, EnsureError>) -> Option<Device> {
+        match ensured {
+            Ok(Ensured::Created(number)) => Some(Device { number: *number }),
+            _ => None,
+        }
     }
 }
 
@@ -279,4 +301,95 @@ fn a_reader_blocked_in_dqbuf_across_a_take_gets_the_placeholder() {
     drop(second);
     drop(frames);
     let _ = finished.recv_timeout(PATIENCE);
+}
+
+/// The value `v4l2loopback-ctl query` prints for `field` (its lines read
+/// `<tab><field><spaces>: <value>`).
+fn queried(text: &str, field: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == field).then(|| value.trim().to_owned())
+    })
+}
+
+/// `ensure_device` creates the device once with Garim's values, finds it
+/// on the second call, and the take feeds it at its 4 buffers.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn ensure_creates_garims_device_once() {
+    let created = ensure_device();
+    let device = Device::adopt(&created);
+    let Ok(Ensured::Created(number)) = created else {
+        panic!("{created:?}");
+    };
+    Device::wait_until_usable(number);
+    let again = ensure_device();
+    let _again = Device::adopt(&again);
+    assert_eq!(again, Ok(Ensured::Found(number)));
+    let caps = RealNodes.open(number).unwrap().capabilities().unwrap();
+    assert!(field_is(&caps.driver, "v4l2 loopback"), "driver");
+    assert!(field_is(&caps.card, LABEL), "card");
+    assert!(caps.output && !caps.capture, "output only: {caps:?}");
+    let query = bounded("v4l2loopback-ctl")
+        .args(["query", &number.to_string()])
+        .output()
+        .unwrap();
+    assert!(query.status.success(), "query: {query:?}");
+    let text = String::from_utf8(query.stdout).unwrap();
+    for (field, wanted) in [
+        ("max_buffers", "4"),
+        ("max_openers", "10"),
+        ("max_width", "8192"),
+        ("max_height", "8192"),
+    ] {
+        assert_eq!(
+            queried(&text, field).as_deref(),
+            Some(wanted),
+            "{field}: {text}"
+        );
+    }
+    let mut camera = Camera::new(RealNodes).unwrap();
+    camera.start().unwrap();
+    assert_eq!(buffers_of(&camera), 4);
+    drop(camera);
+    drop(device);
+}
+
+/// Another open file description of the control device holding a shared
+/// lock makes `ensure_device` answer `Contended` without waiting and
+/// create nothing; once it lets go, `ensure_device` creates. A shared
+/// try-lock would create in the first half; a waiting lock would time out.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_shared_lock_held_elsewhere_makes_ensure_contended() {
+    let control = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/v4l2loopback")
+        .unwrap();
+    control.lock_shared().unwrap();
+    let (sender, results) = channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(ensure_device());
+    });
+    let mut devices = Vec::new();
+    let first = results.recv_timeout(PATIENCE);
+    if let Ok(ensured) = &first {
+        devices.extend(Device::adopt(ensured));
+    }
+    drop(control);
+    let Ok(first) = first else {
+        let late = results.recv_timeout(PATIENCE);
+        if let Ok(ensured) = &late {
+            devices.extend(Device::adopt(ensured));
+        }
+        panic!("ensure_device waited for the lock; then: {late:?}");
+    };
+    assert_eq!(first, Err(EnsureError::Contended));
+    let mut found = NodeNumbers::default();
+    RealNodes.labelled(LABEL, &mut found).unwrap();
+    assert_eq!(found.found(), 0, "nothing created under the held lock");
+    let second = ensure_device();
+    devices.extend(Device::adopt(&second));
+    assert!(matches!(second, Ok(Ensured::Created(_))), "{second:?}");
 }

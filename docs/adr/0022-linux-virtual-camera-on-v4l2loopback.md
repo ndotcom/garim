@@ -316,6 +316,96 @@ label (RPM Fusion's package, for one, creates "OBS Virtual Camera" at
 boot). A user outside group `video` and without the seat's ACL is told
 so.
 
+**What the device is created with (amendment, 2026-12-02).** Garim gives
+every value of the module's configuration itself: exclusive caps, the
+label, 4 buffers, 10 openers, a maximum of 8192x8192, no fixed number.
+Four of its fields, when left at zero, do not get a fixed default: the
+module fills `max_buffers`, `max_openers`, `max_width` and `max_height`
+from the options it was loaded with (`v4l2loopback.c` v0.15.4,
+`DEFAULT_FROM_CONF` L2771-2775, applied to them at L2793-2800).
+Measured on 0.15.3: with the module loaded under `max_buffers=1 max_width=640
+max_height=480 max_openers=1`, a device added with every field zero
+has exactly those limits, and with the values given it has Garim's.
+What Garim's take does on a device with one such limit (measured,
+0.15.3, devices made with `v4l2loopback-ctl add`): at 1 opener the
+take's start is refused, every time; at a maximum width of 640 or a
+maximum height of 480 the start answers "wait for the device" for good,
+as if another writer held it; at 1 buffer the take succeeds, on the one
+buffer that tears most. The device tests create Garim's device under
+those load options and find Garim's values (0.15.3 and Debian 13's
+0.15.0), and fail when any one of the four fields is zeroed. 10 openers
+and 8192x8192 are the module's own stock defaults (L201, L240, L245).
+
+**Four buffers.** The programs that create loopback devices were read
+and are not followed in the value. `v4l2loopback-ctl add`
+(`utils/v4l2loopback-ctl.c` v0.15.4 L1248-1254, L555-579), OBS Studio
+33.0.3 (`plugins/linux-v4l2/v4l2-output.c` L103-107), Webcamoid 9.4.0
+(`vcamv4l2lb.cpp` L702-707) and AJA's `ntv2vcam` (libajantv2 b0b992e,
+L1045-1051) leave the count to the load option, 2 unless the user
+changed it; opticd (19c0da5, `src/v4l2loopbacksink.cpp` L41-50) and
+Droidian's droidcam2v4l2 (117205b, `src/droidcam2v4l2.c` L91-99) ask
+for 1. Garim asks for 4, for three reasons.
+- Tearing. With the writer cycling mapped buffers at 30 frames a
+  second, torn frames of 150 read, three runs each (0.15.3, the Ubuntu
+  guest, which is noisy: tears came in runs where the writer stalled
+  and caught up):
+
+  | Buffers | Reader that takes each frame at once | Reader that is slow to take it |
+  | --- | --- | --- |
+  | 1 | 55, 3, 0 | 59, 27, 7 |
+  | 2 | 2, 0, 3 | 17, 20, 12 |
+  | 4 | 0, 0, 1 | 2, 1, 0 |
+  | 8 | 0, 0, 0 | 0, 0, 0 |
+
+  A torn frame is part one of Garim's pictures and part the next: a
+  matter of picture quality, not of the cover.
+- Readers are built for 4. The module cuts a request to the device's
+  count and grants a second owner the first owner's count whatever it
+  asked (`vidioc_reqbufs` L1668-1669, L1736-1738), and Garim has its
+  buffers first, so a reader is granted the device's whole count.
+  libwebrtc, Firefox's V4L2 path (mozilla-firefox/firefox f8af3e0,
+  `third_party/libwebrtc/modules/video_capture/linux/video_capture_v4l2.cc`
+  L362-377 with the constant 4 at `video_capture_v4l2.h` L37), maps at
+  most 4 buffers and then indexes them by the number `DQBUF` returns
+  (L463-474); on a device of more than 4 it would be handed numbers
+  past what it mapped (read in the two sources, not measured). Chromium
+  (1466127, `v4l2_capture_delegate.cc` L58-63) and OBS's capture
+  (`v4l2-helpers.c` L108) ask for 4 too.
+- A reader that lags is served oldest first within the granted count
+  (`get_capture_buffer` L1966-1982): at most about 133 ms behind at 4,
+  267 at 8.
+Cost: 4 buffers of 1,843,200 bytes each (1280x720 YUYV; the module
+rounds each up to whole pages), about 7.4 MB of kernel memory while the
+device has buffers, against about 3.7 MB at 2; one take 4.8 to 13.3 ms
+at 4 (0.15.3, five takes; 3.8 to 6.1 at 2 and 8.1 to 20.9 at 8 in the
+same run). A device Garim finds and did not create
+keeps the count it has. Garim never asks for more than the module's
+array of 32: modules before v0.15.4 do not check a larger request and
+index past it (kernel log on 0.15.3, measured with 64; v0.15.4 clamps
+at L2806).
+
+**Two creators.** The module accepts a second device with the same
+label (measured). Garim's creator looks for the label first, and only
+when there is none opens the control device, takes a non-blocking
+exclusive file lock on it, looks again, and adds; a process that finds
+the lock held does not create. The lock is advisory and keeps Garim's
+own processes apart (two users' helpers, or an autostart entry beside
+the unit); the convention is the one systemd documents for block
+devices (https://systemd.io/BLOCK_DEVICE_LOCKING/), used here by
+analogy. Measured on the control device on 0.15.3 and 0.15.0. The lock
+does not stop another program from making a device with Garim's label.
+When more than one device carries the label, Garim takes none of them
+and creates none: the creator reports the label as ambiguous with the
+count, and the writer's take refuses as it already does for two nodes,
+until the user has removed the extra device.
+
+**Who may create.** The control device is `root:video 0660` by the
+module package's udev rule and has no access list for the seat's user
+(measured, Ubuntu 26.04): a seat user outside group `video` can write
+a device that exists and cannot create one. For 7 to 19 ms after a
+device is added its node answers `EACCES`, until udev has applied the
+group (measured, 10 devices).
+
 **Where the code lives.** `crates/garim-vcam/src/linux/`: the
 `VirtualCamera` implementation (the writer, whose reader signal comes
 from the module's usage event), with the own V4L2
