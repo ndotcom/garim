@@ -126,7 +126,9 @@ pub trait LoopSource: Send {
     /// Opens the camera and starts a loop with the preview on. May block (a
     /// permission prompt); the keeper calls it on its own thread only. An
     /// `Err` is reported in [`LoopView::start_error`]; a panic is caught and
-    /// reported as stage `Output`, `Fatal`.
+    /// reported as stage `Output`, `Fatal`. An error of stage `Detect` is
+    /// returned only before any camera is opened: the window says "the
+    /// camera was not turned on" from it.
     ///
     /// On `Err`, and when it unwinds, it has closed anything it opened:
     /// holding the camera in a local until it is moved into
@@ -282,7 +284,20 @@ pub struct LoopView {
     pub published: Option<PolicyOutput>,
     /// Why the last start failed or the last loop ended by itself; cleared
     /// when a start begins.
-    pub start_error: Option<StageError>,
+    pub start_error: Option<StartError>,
+}
+
+/// Why no loop runs after the last try: a start that failed, or a loop
+/// that ended by itself. Copied from the keeper's one record of it in the
+/// same critical section that writes that record, so the error and the
+/// flag never disagree.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StartError {
+    /// The error the start returned, or the one the loop ended with.
+    pub error: StageError,
+    /// A loop that ended by itself, so its camera had been opened; `false`
+    /// for a start that failed, which may have opened no camera at all.
+    pub ended_by_itself: bool,
 }
 
 /// The window's handle on the keeper thread. Owned by the window on the
@@ -321,7 +336,7 @@ struct State {
     settings: pipeline::Settings,
     settings_dirty: bool,
     last_published: Option<PolicyOutput>,
-    start_error: Option<StageError>,
+    start_error: Option<StartError>,
     quit: bool,
     /// Something changed that the keeper thread should look at now.
     poked: bool,
@@ -1016,7 +1031,10 @@ fn failed(
     };
     let mut state = shared.lock();
     state.phase = Phase::Idle;
-    state.start_error = Some(error);
+    state.start_error = Some(StartError {
+        error,
+        ended_by_itself,
+    });
     state.failed = Some(failed);
     shared.announce(state);
     failed

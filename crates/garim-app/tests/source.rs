@@ -24,11 +24,13 @@ mod support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use garim_app::keeper::Started;
+use garim_app::keeper::{Keeper, Phase, RetryCause, Started};
 use garim_app::pipeline::InferenceState;
+use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
-use garim_capture::{Access, CaptureRequest, Device, DeviceId};
+use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::fake::FakeReaders;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState};
@@ -783,4 +785,150 @@ fn the_answered_hook_is_called_once_per_answer_and_not_for_a_refusal() {
     script.answer(true);
     script.answer(true);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// A keeper over `source`, under the default settings.
+fn keeper_over(source: AccessSource) -> Keeper {
+    Keeper::spawn(Box::new(source), UserSettings::default().pipeline()).unwrap()
+}
+
+/// A pass dated an hour ahead, as the keeper tests' `show`: the window
+/// counts as shown however long the keeper thread stalls.
+fn show(keeper: &Keeper) {
+    keeper.shown(Instant::now() + Duration::from_secs(3600));
+}
+
+/// One full turn of the keeper with the window shown.
+fn turn(keeper: &Keeper) {
+    show(keeper);
+    assert!(keeper.wait_for_turn(GUARD), "the keeper took no turn");
+}
+
+/// Turns until the first start asked for access.
+fn first_start(keeper: &Keeper, script: &FakeAccess) {
+    for _ in 0..20 {
+        if script.requests() == 1 {
+            return;
+        }
+        turn(keeper);
+    }
+    panic!("the keeper never started");
+}
+
+#[test]
+fn an_answered_access_question_starts_again() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    show(&keeper);
+    script.answer(true);
+    turn(&keeper);
+    assert_eq!(script.requests(), 2);
+    assert_eq!(record.opens(), 1);
+    assert_eq!(keeper.view().phase, Phase::Running);
+}
+
+#[test]
+fn a_refused_answer_starts_once_more_and_stops() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    show(&keeper);
+    script.answer(false);
+    for _ in 0..3 {
+        turn(&keeper);
+    }
+    assert_eq!(script.requests(), 2);
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn an_answer_inside_the_request_starts_again() {
+    let (source, script, record) = source_with_access(Access::Pending);
+    script.answer_inside_the_request(true);
+    let keeper = keeper_over(source);
+    for _ in 0..20 {
+        if script.requests() == 2 {
+            break;
+        }
+        turn(&keeper);
+    }
+    assert_eq!(script.requests(), 2, "the answer started nothing");
+    assert_eq!(record.opens(), 1);
+    assert_eq!(keeper.view().phase, Phase::Running);
+}
+
+/// A refusal read at the start is no answer, so nothing retries it. (A
+/// start that reads `Granted` is left out: its loop runs, and a retry
+/// while a loop runs starts nothing, so that case could not fail.)
+#[test]
+fn a_start_that_needs_no_question_raises_no_retry() {
+    let (source, script, _) = source_with_access(Access::Refused);
+    let keeper = keeper_over(source);
+    first_start(&keeper, &script);
+    for _ in 0..3 {
+        turn(&keeper);
+    }
+    assert_eq!(script.requests(), 1);
+}
+
+#[test]
+fn a_started_loop_can_ask_its_camera_to_reopen() {
+    let (mut started, record) = started(plain_transport());
+    let reopen = started
+        .reopen
+        .as_mut()
+        .expect("the fake backend can reopen");
+    reopen(RetryCause::Permission);
+    reopen(RetryCause::Device);
+    reopen(RetryCause::User);
+    assert_eq!(
+        record.take_reopens(),
+        [
+            ReopenCause::Permission,
+            ReopenCause::Device,
+            ReopenCause::User
+        ]
+    );
+}
+
+#[test]
+fn a_backend_that_cannot_reopen_gives_the_keeper_none() {
+    let capture = TestCapture {
+        inner: FakeCapture::new().without_reopener(),
+        ..capture()
+    };
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    let started = start(&mut source).expect("the source started");
+    assert!(started.reopen.is_none());
+}
+
+/// Takes turns until `until` holds, failing after [`GUARD`].
+fn turns_until(keeper: &Keeper, mut until: impl FnMut(&Keeper) -> bool) {
+    let deadline = Instant::now() + GUARD;
+    while !until(keeper) {
+        assert!(Instant::now() < deadline, "the condition never held");
+        turn(keeper);
+    }
+}
+
+#[test]
+fn a_user_retry_on_a_standing_camera_error_reaches_the_camera_once() {
+    let (source, _script, record) = source_with_access(Access::Granted);
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
+    // The status comes from the loop's thread, not from a turn.
+    turns_until(&keeper, |keeper| {
+        keeper
+            .view()
+            .status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
+    });
+    assert_eq!(record.take_reopens(), [], "a reopen before any retry");
+    keeper.retry(RetryCause::User);
+    turn(&keeper);
+    assert_eq!(record.take_reopens(), [ReopenCause::User]);
+    turn(&keeper);
+    assert_eq!(record.take_reopens(), []);
 }

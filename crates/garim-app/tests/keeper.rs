@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    Keeper, LoopSignals, LoopSource, LoopView, Phase, RetryCause, RetryHandle, Started,
+    Keeper, LoopSignals, LoopSource, LoopView, Phase, RetryCause, RetryHandle, StartError, Started,
 };
 use garim_app::pipeline::Settings;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
@@ -366,6 +366,22 @@ const ABSENT: StageError = StageError {
     recovery: Recovery::WaitForDevice,
 };
 
+/// What the view says of a start that returned `error`.
+const fn start_failed(error: StageError) -> StartError {
+    StartError {
+        error,
+        ended_by_itself: false,
+    }
+}
+
+/// What the view says of a loop that ended by itself with `error`.
+const fn ended_by_itself(error: StageError) -> StartError {
+    StartError {
+        error,
+        ended_by_itself: true,
+    }
+}
+
 impl Rig {
     fn keeper(&self) -> &Keeper {
         self.keeper.as_ref().unwrap()
@@ -636,7 +652,10 @@ fn a_start_that_fails_after_opening_the_camera_leaves_it_closed() {
     let rig = rig_attempting(Arc::new(|_| Attempt::FailAfterOpen(ABSENT)));
     rig.show();
     let view = rig.wait(|view| view.start_error.is_some());
-    assert_eq!((view.phase, view.start_error), (Phase::Idle, Some(ABSENT)));
+    assert_eq!(
+        (view.phase, view.start_error),
+        (Phase::Idle, Some(start_failed(ABSENT)))
+    );
     assert_eq!(rig.closed(), 1);
 }
 
@@ -649,7 +668,7 @@ fn a_start_that_panics_after_opening_the_camera_leaves_it_closed() {
     let rig = rig_attempting(Arc::new(|_| Attempt::PanicAfterOpen));
     rig.show();
     let view = rig.wait(|view| view.start_error.is_some());
-    assert_eq!(view.start_error, Some(OUTPUT_FATAL));
+    assert_eq!(view.start_error, Some(start_failed(OUTPUT_FATAL)));
     assert_eq!(rig.closed(), 1);
 }
 
@@ -1047,7 +1066,7 @@ fn a_start_that_fails_is_reported_and_no_reader_exists() {
     let rig = rig_attempting(Arc::new(|_| Attempt::Fail(ABSENT)));
     rig.show();
     let view = rig.wait(|view| view.start_error.is_some());
-    assert_eq!(view.start_error, Some(ABSENT));
+    assert_eq!(view.start_error, Some(start_failed(ABSENT)));
     assert_eq!(view.phase, Phase::Idle);
     assert_eq!(view.status, None);
     assert_eq!(view.generation, 0);
@@ -1124,7 +1143,7 @@ fn a_loop_that_died_shows_its_error_and_waits_for_the_demand_to_return() {
     rig.show();
     rig.feed();
     let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
-    assert_eq!(view.start_error, Some(OUTPUT_FATAL));
+    assert_eq!(view.start_error, Some(ended_by_itself(OUTPUT_FATAL)));
     assert_eq!(view.status, None);
     for _ in 0..3 {
         rig.wait_turn();
@@ -1263,7 +1282,7 @@ fn a_panicking_source_is_reported_not_fatal_to_the_keeper() {
     }));
     rig.show();
     let view = rig.wait(|view| view.start_error.is_some());
-    assert_eq!(view.start_error, Some(OUTPUT_FATAL));
+    assert_eq!(view.start_error, Some(start_failed(OUTPUT_FATAL)));
     assert_eq!(view.phase, Phase::Idle);
     rig.keeper().not_shown();
     rig.show();
@@ -1466,11 +1485,50 @@ fn a_user_retry_rearms_a_loop_that_ended_by_itself() {
 #[test]
 fn a_device_event_does_not_rearm_a_loop_that_ended_by_itself() {
     let rig = died_with(NOT_FOUND);
-    assert_eq!(rig.view().start_error, Some(NOT_FOUND));
+    assert_eq!(rig.view().start_error, Some(ended_by_itself(NOT_FOUND)));
     does_not_rearm(&rig, RetryCause::Device);
     does_not_rearm(&rig, RetryCause::Permission);
     rig.retry(RetryCause::User);
     rig.running(2);
+}
+
+/// A failed start and a loop that ended by itself carry the same kind of
+/// error, and the view tells them apart: only the start may have opened
+/// no camera at all.
+#[test]
+fn the_view_says_a_failed_start_from_a_loop_that_ended_by_itself() {
+    let died = died_with(BUSY);
+    assert_eq!(died.view().start_error, Some(ended_by_itself(BUSY)));
+    let failed = failed_with(BUSY);
+    assert_eq!(failed.view().start_error, Some(start_failed(BUSY)));
+}
+
+/// A dead loop's record is replaced by the next start's, so the view
+/// says the camera was not opened when that start fails at the detector.
+#[test]
+fn a_start_after_a_dead_loop_that_fails_at_detect_says_no_camera_was_opened() {
+    let mut rig = rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Start
+            } else {
+                Attempt::Fail(MODEL)
+            }
+        }),
+        Arc::new(|k| Setup {
+            camera_fails: (k == 0).then_some(OUTPUT_FATAL),
+            ..Setup::default()
+        }),
+        settings(FaceLostSetting::StrongBlur),
+    );
+    rig.show();
+    rig.feed();
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert_eq!(view.start_error, Some(ended_by_itself(OUTPUT_FATAL)));
+    rig.retry(RetryCause::User);
+    let view = rig
+        .wait(|view| rig.starts() == 2 && view.phase == Phase::Idle && view.start_error.is_some());
+    assert_eq!(view.start_error, Some(start_failed(MODEL)));
 }
 
 #[test]

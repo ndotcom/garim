@@ -55,7 +55,7 @@ pub use windows::media_foundation_libraries_loaded;
 
 pub use capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    RateRange,
+    RateRange, Reopen, ReopenCause,
 };
 pub use convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 pub use handoff::{FrameReceiver, PooledFrame, output_for};
