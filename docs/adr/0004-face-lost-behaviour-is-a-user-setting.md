@@ -129,3 +129,71 @@ including "inference errors or times out" (never the raw frame) and
   new face with no free record gets the neutral frame; no record is dropped.
 - `docs/ui-spec.md` (v3) and `docs/ui-review/` (reviews written under the
   earlier premise).
+
+## Amendment, 2026-12-02: two more choices for a face that is not found
+
+The maintainer asked for both.
+
+**A picture as the whole-frame cover** (issue #50). The setting
+"whole-frame cover" with the fill "image" now draws a picture, scaled
+and cropped about its centre to fill the frame; no pixel of the camera
+picture is sent. Until the user can choose one, the picture is a bundled
+default (`assets/backgrounds/photos/living-room.jpg`, CC0). A picture
+that cannot be read means the solid fill, and the status says the solid
+cover is being sent. The picture is whatever it shows: a user's own
+picture of a person is theirs to choose.
+
+**The last covered frame held still.** A fourth outcome for
+`FaceNotFound`: Garim sends again the last frame its cover drew covered
+(whether or not a consumer took it then), unchanged, for at most 60 seconds from that frame's capture, and then
+the solid whole-frame cover. Rules that keep it inside invariant 1:
+
+- A frame is kept only when the output was `Covered` and every cover
+  region in it came from a detection in that same frame. A `Holding`
+  frame, or a `Covered` one that also carries a remembered face at its
+  last place, is not kept: its covers sit where a face was, not where
+  one was seen.
+- A frame sent under "show as is", `NoPerson` or as the neutral frame is
+  never kept. The kept frame carries its capture generation and is not
+  used in another one (a camera that failed and came back starts anew).
+- The kept frame carries its capture time and is judged against the
+  bound by that time, so it can never be older than 60 seconds whatever
+  happened in between. With no kept frame, or one too old, the solid
+  cover is sent and the reported state is the solid cover's.
+- One covered output frame is held for re-sending, in memory only, in a
+  buffer the cover owns; it is never written, logged or sent anywhere
+  but as output. (The window's preview and the capture pool also hold
+  frames for a moment; this is the one held to be sent again.)
+
+The stated limit: holding one frame still stretches whatever that frame
+did not cover (a person who had just entered and was not yet detected,
+a face at the edge, or part of a face whose head had begun to turn)
+from one frame to as long as the hold lasts. That is why
+the bound exists and why it ends in the solid cover, not in the blur.
+
+Neither choice asks for confirmation when chosen (only "show as is"
+does): neither sends a bare face on purpose.
+
+Considered and not taken: keeping `Holding` frames too (the last one is
+the likeliest to have missed the face); no bound (a frozen picture of a
+room the user has left); ending in the strong blur (it would send live
+camera pixels after a state that sent none). Precedents (read 2026-12-02; pinned links in
+the pull request that builds this): holding
+the last frame is common, a bound on it is not. OBS keeps a source's
+last frame for as long as the device stays silent (no timeout in
+libobs; an explicit stop clears the picture); WebRTC's zero-hertz mode
+re-sends the last frame every second without end, for screen sharing;
+the obs-freeze-filter's duration is optional and live video returns
+when it ends; FrostCam holds its frame until the user resumes. Where a
+hold does end, what follows is black or a placeholder (the W3C
+specification for a muted track; OBS's virtual camera), never a blur.
+obs-backgroundremoval reuses its last mask with no age limit when
+inference fails, and passes the raw frame through when rendering fails:
+the behaviour Garim's invariant exists to avoid. None of these bounds a
+hold in seconds, and none says that a held frame can show what the user
+did not mean to show: the 60 seconds, and the rule on which frame may
+be kept, are Garim's own.
+
+Entered on the maintainer's word of 2026-12-02 to proceed with the
+wording still to be reviewed by them; they asked for both choices, the
+60 seconds and the solid cover that follows.
