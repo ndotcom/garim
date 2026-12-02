@@ -88,7 +88,11 @@ fn open_window(
         .map_or_else(UserSettings::default, settings::load);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
-    let source = garim_app::source::RealSource::new(paths);
+    // The system's answer is passed in as a value; the source does not ask
+    // the `platform` module.
+    let source = garim_app::source::RealSource::new(paths).with_reader_demand(
+        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
+    );
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
@@ -349,6 +353,48 @@ mod tests {
         // The window-station query: its definition and its one call, so no
         // test reaches the real query either.
         assert_eq!(count(concat!("station", "_flags(")), 2);
+    }
+
+    /// A reader's demand is the system's answer, passed to the real source
+    /// in one place, `open_window`. Scanned: every `.rs` file under `src`,
+    /// `examples` and `benches` other than a `tests.rs`, each cut at its
+    /// first `#[cfg(test)]` (`compact_outside_tests`); in that text the
+    /// method form occurs once and the path form (`Type::with_reader_demand(`)
+    /// never, so no second call there can hard-code the value. The names
+    /// are assembled with `concat!` so this test's own text does not count.
+    #[test]
+    fn the_source_is_given_the_systems_reader_demand() {
+        let call = concat!(".with_reader", "_demand(");
+        let path_call = concat!("::with_reader", "_demand(");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending: Vec<_> = ["src", "examples", "benches"]
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        let (mut count, mut path_count) = (0, 0);
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
+            {
+                let text = compact_outside_tests(&std::fs::read_to_string(&path).unwrap());
+                count += text.matches(call).count();
+                path_count += text.matches(path_call).count();
+            }
+        }
+        assert_eq!(count, 1, "{call} outside tests");
+        assert_eq!(path_count, 0, "{path_call} outside tests");
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let end = start + file[start..].find("fnfallback_theme_for(").unwrap();
+        let expected = concat!(
+            "letsource=garim_app::source::RealSource::new(paths)",
+            ".with_reader",
+            "_demand(garim_app::platform::reader_demand(garim_app::platform::SYSTEM));"
+        );
+        // rustfmt adds a trailing comma when it wraps the argument.
+        let body = file[start..end].replace(",)", ")");
+        assert!(body.contains(expected), "{body}");
     }
 
     #[test]
