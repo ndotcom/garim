@@ -134,6 +134,48 @@ fn tilted(regions: &[CoverRegion]) -> Vec<CoverRegion> {
         .collect()
 }
 
+fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
+    RenderSettings {
+        style,
+        colour: Bgr {
+            blue: 0x21,
+            green: 0x43,
+            red: 0x65,
+        },
+        mosaic: MosaicSize::Medium,
+        emoji: EmojiChoice::default(),
+        keep_covered,
+    }
+}
+
+/// 마지막 화면에서 멈추기 at 720p with 얼굴 전체: a covered frame of one
+/// detected face with the frame kept (the copy into the kept frame on
+/// every call), and the freeze sending that kept frame.
+fn freeze(c: &mut Criterion) {
+    let camera = pattern(size());
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let covered = fake_plan(frame.stamp(), PolicyOutput::Covered, &tilted(&one_face()));
+    let frozen = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    let freeze = fake_plan(frame.stamp(), frozen, &[]);
+    let keeping = settings(CoverStyle::WholeFace, true);
+    let mut cover = FrameCover::new(size(), keeping, artwork()).unwrap();
+    let mut group = c.benchmark_group("cover");
+    group.bench_function("720p_whole_face_1_face_kept", |b| {
+        b.iter(|| run_cover(&mut cover, black_box(frame), &covered, out.frame_mut()).unwrap());
+    });
+    // Kept here too, so a filtered run that skips the bench above still
+    // freezes the kept frame rather than drawing the solid cover.
+    run_cover(&mut cover, frame, &covered, out.frame_mut()).unwrap();
+    group.bench_function("720p_freeze", |b| {
+        b.iter(|| run_cover(&mut cover, black_box(frame), &freeze, out.frame_mut()).unwrap());
+    });
+}
+
 /// `bench_in` at 720p with 보통.
 fn bench_one(
     c: &mut Criterion,
@@ -163,14 +205,8 @@ fn bench_in(
     );
     let plan = fake_plan(frame.stamp(), policy, regions);
     let settings = RenderSettings {
-        style,
-        colour: Bgr {
-            blue: 0x21,
-            green: 0x43,
-            red: 0x65,
-        },
         mosaic,
-        emoji: EmojiChoice::default(),
+        ..settings(style, false)
     };
     let image = PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
     let whole_frame = (policy == image).then(|| FittedPicture::fit(&picture(), size).unwrap());
@@ -190,6 +226,7 @@ fn covers(c: &mut Criterion) {
     use PolicyOutput::{Covered, FaceNotFound, NoPerson};
     let blur = FaceNotFound(FaceLostSetting::StrongBlur);
     bench_one(c, "720p_whole_face_1_face", WholeFace, Covered, &one_face());
+    freeze(c);
     bench_one(
         c,
         "720p_whole_face_8_faces",

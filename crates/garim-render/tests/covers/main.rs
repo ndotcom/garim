@@ -11,6 +11,7 @@ mod artwork;
 mod common;
 mod failure_modes;
 mod fills;
+mod freeze;
 mod goldens;
 mod mosaic;
 mod strong_blur;
