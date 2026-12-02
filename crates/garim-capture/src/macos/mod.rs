@@ -468,6 +468,8 @@ fn start_device(
         chosen_code = ?chosen.code,
         active_size = ?active.map(|active| active.size),
         active_code = ?active.map(|active| active.code),
+        active_min_fps = ?active.map(|active| active.min_fps),
+        active_max_fps = ?active.map(|active| active.max_fps),
         "camera started"
     );
     choose::check_active(active.map(|active| active.size), request.output_size)?;
