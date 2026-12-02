@@ -42,7 +42,12 @@
 //!   this system has one (ADR-0012, amendment of 2026-12-02), and from the
 //!   virtual camera's own signals elsewhere, and is `Unknown` while the
 //!   virtual camera feeds nothing, so no reader keeps such a loop; the
-//!   session is always the virtual camera's.
+//!   session is always the virtual camera's;
+//! - the keeper is given the watch's count with no loop
+//!   ([`LoopSource::readers`]) only when the source was made with reader
+//!   demand on ([`Source::with_reader_demand`], off by default), a value
+//!   its maker passes in (`platform::reader_demand`); without it `readers`
+//!   answers `None`.
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -118,6 +123,9 @@ pub struct Source<C: Capture, M> {
     make_camera: M,
     /// The process's reader watch, where this system has one.
     watch: Option<&'static ReaderWatch>,
+    /// Whether a reader may start a loop while the window is not shown
+    /// ([`Source::with_reader_demand`]).
+    reader_demand: bool,
     /// Run on each start after the file check and before any camera is
     /// asked for.
     check_detector: fn(&DetectorSource) -> Result<(), StageError>,
@@ -173,6 +181,7 @@ impl<C: Capture, M> Source<C, M> {
             artwork,
             make_camera,
             watch: None,
+            reader_demand: false,
             check_detector: detector_builds,
             access: Arc::new(AtomicU8::new(ACCESS_UNKNOWN)),
             answered: Arc::default(),
@@ -287,6 +296,25 @@ impl<C: Capture, M> Source<C, M> {
             ..self
         }
     }
+
+    /// This source with reader demand `on` or off. Off by default
+    /// ([`Source::from_parts`], [`RealSource::new`]). With it on and a
+    /// watch given ([`Source::with_reader_watch`]), [`LoopSource::readers`]
+    /// answers the watch's count from the first turn, so the keeper starts
+    /// and keeps a loop for a reader while the window is not shown;
+    /// otherwise it answers `None` and the keeper asks a running loop's
+    /// [`LoopSignals::keeps_loop`] instead. The value is meant to be the
+    /// system's answer, `platform::reader_demand`, passed in by the caller;
+    /// this module never asks `platform` itself. Whether it is on is the
+    /// caller's choice (`main`, from `platform::reader_demand`). Cannot
+    /// fail.
+    #[must_use]
+    pub fn with_reader_demand(self, on: bool) -> Self {
+        Source {
+            reader_demand: on,
+            ..self
+        }
+    }
 }
 
 /// The source `main` gives the window: this system's camera and virtual
@@ -302,7 +330,8 @@ impl RealSource {
     /// Makes the process's reader watch where this system has one
     /// (`garim_vcam::system_reader_watch`); its loops then read their
     /// count from it ([`Source::with_reader_watch`]). Call it once per
-    /// process: each call makes, and keeps, another watch.
+    /// process: each call makes, and keeps, another watch. Reader demand is
+    /// off ([`Source::with_reader_demand`] turns it on).
     pub fn new(paths: Option<Paths>) -> RealSource {
         let detector = paths
             .map_or_else(install::installed, Ok)
@@ -419,6 +448,14 @@ where
     fn access(&self) -> Option<Access> {
         self.access_state()
     }
+
+    /// The watch's count, with reader demand on and a watch given; `None`
+    /// otherwise. Never blocks (`ReaderWatch::readers`).
+    fn readers(&self) -> Option<ReaderCount> {
+        self.watch
+            .filter(|_| self.reader_demand)
+            .map(ReaderWatch::readers)
+    }
 }
 
 /// The keeper's cause as the capture crate names it.
@@ -511,9 +548,9 @@ impl LoopSignals for SlotSignals {
             SessionState::NotFeeding | SessionState::NotStarted
         ) {
             // A loop that feeds nothing is not kept by a reader, as the
-            // transports report `Unknown` here themselves; whether a
-            // waiting reader should keep it is the keeper's design
-            // (ADR-0012: "Not decided here").
+            // transports report `Unknown` here themselves. With reader
+            // demand on, the keeper gives such a loop its start allowance
+            // instead (ADR-0012, amendment on a reader's demand).
             return ReaderCount::Unknown;
         }
         self.watch
@@ -526,17 +563,14 @@ impl LoopSignals for SlotSignals {
             .map_or(SessionState::NotStarted, Signals::session)
     }
 
-    /// True only for a known count above zero. False on `Unknown` is
-    /// PROVISIONAL until phase 3 decides what an unknown count means
-    /// (`ReaderCount::Unknown`'s doc in `garim-vcam`; ADR-0012 rule 3).
-    /// Consequence: with the window hidden, one `Unknown` reading stops the
-    /// loop, and nothing starts it again until the window is shown, since a
-    /// stopped loop has no signals and `garim-app` does not watch the
-    /// camera's use yet. On macOS the count comes from the reader watch, so
-    /// it also turns `Unknown` when the watch's queue stalls (two looks
-    /// missed, 10 s) or a look runs past 5 s; a hidden-window loop then
-    /// stops while a meeting may still read, until the keeper reads the
-    /// watch itself (ADR-0012: "Not decided here").
+    /// True only for a known count above zero. The keeper asks it only of a
+    /// source with no reader demand ([`Source::with_reader_demand`] off):
+    /// there, with the window hidden, one `Unknown` reading stops the loop,
+    /// and nothing starts it again until the window is shown, since a
+    /// stopped loop has no signals. With reader demand on the keeper reads
+    /// the watch itself, stops a loop on an unknown count and starts it
+    /// again when the count is known above zero (ADR-0012, amendment on a
+    /// reader's demand).
     fn keeps_loop(&self) -> bool {
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
     }
