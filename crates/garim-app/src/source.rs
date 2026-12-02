@@ -46,8 +46,8 @@
 //! - the keeper is given the watch's count with no loop
 //!   ([`LoopSource::readers`]) only when the source was made with reader
 //!   demand on ([`Source::with_reader_demand`], off by default), a value
-//!   its maker passes in (`platform::reader_demand`). Nothing in the
-//!   product turns it on yet, so `readers` answers `None` on every system.
+//!   its maker passes in (`platform::reader_demand`); without it `readers`
+//!   answers `None`.
 
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -305,9 +305,9 @@ impl<C: Capture, M> Source<C, M> {
     /// otherwise it answers `None` and the keeper asks a running loop's
     /// [`LoopSignals::keeps_loop`] instead. The value is meant to be the
     /// system's answer, `platform::reader_demand`, passed in by the caller;
-    /// this module never asks `platform` itself. Nothing in the product
-    /// calls this yet, so `readers` answers `None` on every system; the
-    /// next step turns it on for macOS. Cannot fail.
+    /// this module never asks `platform` itself. Whether it is on is the
+    /// caller's choice (`main`, from `platform::reader_demand`). Cannot
+    /// fail.
     #[must_use]
     pub fn with_reader_demand(self, on: bool) -> Self {
         Source {
@@ -564,13 +564,13 @@ impl LoopSignals for SlotSignals {
     }
 
     /// True only for a known count above zero. The keeper asks it only of a
-    /// source with no reader demand ([`Source::with_reader_demand`] off,
-    /// which is every system until a caller turns it on): there, with the
-    /// window hidden, one `Unknown` reading stops the loop, and nothing
-    /// starts it again until the window is shown, since a stopped loop has
-    /// no signals. With reader demand on the keeper reads the watch itself,
-    /// stops a loop on an unknown count and starts it again when the count
-    /// is known above zero (ADR-0012, amendment on a reader's demand).
+    /// source with no reader demand ([`Source::with_reader_demand`] off):
+    /// there, with the window hidden, one `Unknown` reading stops the loop,
+    /// and nothing starts it again until the window is shown, since a
+    /// stopped loop has no signals. With reader demand on the keeper reads
+    /// the watch itself, stops a loop on an unknown count and starts it
+    /// again when the count is known above zero (ADR-0012, amendment on a
+    /// reader's demand).
     fn keeps_loop(&self) -> bool {
         matches!(self.readers(), ReaderCount::Known(count) if count > 0)
     }

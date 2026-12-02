@@ -699,7 +699,10 @@ fn readers_is_some_exactly_with_reader_demand_and_a_watch() {
     assert_eq!(both.readers(), Some(ReaderCount::Known(2)));
     readers.set(ReaderCount::Unknown);
     assert_eq!(both.readers(), Some(ReaderCount::Unknown));
-    let off = plain().with_reader_watch(watch).with_reader_demand(false);
+    let off = plain()
+        .with_reader_watch(watch)
+        .with_reader_demand(true)
+        .with_reader_demand(false);
     assert_eq!(off.readers(), None, "turned off again");
 }
 
