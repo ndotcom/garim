@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Windows transport's only FFI: owners for handles, descriptors and
-//! mapped views; creating the named objects; waiting, setting, the
+//! mapped views; creating the named objects, and opening a section by name
+//! (the reader watch's look at whether `Frames` exists); waiting, setting, the
 //! performance counter; the token's user and integrity level, and whether
 //! the thread impersonates; and the two registry keys of Garim Camera's own
 //! registration.
@@ -33,7 +34,7 @@ use ::windows::Win32::Security::{
 };
 use ::windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    PAGE_READWRITE, UnmapViewOfFile,
+    OpenFileMappingW, PAGE_READWRITE, SECTION_QUERY, UnmapViewOfFile,
 };
 use ::windows::Win32::System::Performance::QueryPerformanceCounter;
 use ::windows::Win32::System::Registry::{
@@ -51,6 +52,7 @@ use super::layout::{
     SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE, SLOT_OFFSET_STAMP, SLOT_SIZE,
 };
 use super::registered::ViewAnswer;
+use super::watch_plan::{Exists, exists_from};
 
 /// A Win32 error code (`GetLastError`), for the log and the tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -222,6 +224,32 @@ pub(super) fn create_section(name: &[u16], len: u64, sddl: &[u16]) -> Result<Cre
         (result, GetLastError())
     };
     created_or_taken(result, last)
+}
+
+/// Opens the section `name` asking for `access` (`FILE_MAP_*` or
+/// `SECTION_QUERY`): the tests open it as the filter will, and
+/// [`section_exists`] looks at the name with it. Any failure is its code.
+pub(super) fn open_section(name: &[u16], access: u32) -> Result<Handle, SysError> {
+    let name = terminated(name)?;
+    // SAFETY: a NUL-terminated name that outlives the call; the handle
+    // returned is owned by the `Handle` made from it.
+    unsafe { OpenFileMappingW(access, false, name) }
+        .map(Handle)
+        .map_err(|error| SysError(code_of(&error)))
+}
+
+/// Whether an object has the name `name`: an open of a section by that
+/// name for `SECTION_QUERY` alone, whose handle is closed at once; nothing
+/// is mapped or read. Decided by [`exists_from`]: only
+/// `ERROR_FILE_NOT_FOUND` is absent, every other answer (an object that
+/// opens or refuses, another kind of object, a name that is not
+/// NUL-terminated) present.
+pub(super) fn section_exists(name: &[u16]) -> Exists {
+    exists_from(
+        open_section(name, SECTION_QUERY.0)
+            .err()
+            .map(|error| error.0),
+    )
 }
 
 /// Creates an auto-reset, unset event named `name` with the descriptor
@@ -764,9 +792,7 @@ pub(super) mod testing {
         TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
         TokenImpersonation, TokenIntegrityLevel, TokenUser,
     };
-    use ::windows::Win32::System::Memory::{
-        FILE_MAP_READ, MEMORY_BASIC_INFORMATION, OpenFileMappingW, VirtualQuery,
-    };
+    use ::windows::Win32::System::Memory::{FILE_MAP_READ, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use ::windows::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, OpenEventW, OpenProcessToken,
         SYNCHRONIZATION_ACCESS_RIGHTS, SetThreadToken,
@@ -780,16 +806,6 @@ pub(super) mod testing {
 
     fn failed(error: &::windows::core::Error) -> SysError {
         SysError(code_of(error))
-    }
-
-    /// Opens the section `name` asking for `access` (`FILE_MAP_*`), as the
-    /// filter will.
-    pub(in crate::windows) fn open_section(name: &[u16], access: u32) -> Result<Handle, SysError> {
-        let name = terminated(name)?;
-        // SAFETY: a NUL-terminated name that outlives the call.
-        unsafe { OpenFileMappingW(access, false, name) }
-            .map(Handle)
-            .map_err(|error| failed(&error))
     }
 
     /// Opens the event `name` asking for `access`.
