@@ -1500,6 +1500,8 @@ dependencies = [
  "garim-vcam",
  "garim-vision",
  "libc",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "proptest",
  "serde_json",
  "sha2",

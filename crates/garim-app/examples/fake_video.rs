@@ -19,8 +19,9 @@
 //! Not product code: start-up failures end it with `expect` and a message
 //! (the harness itself uses `unwrap`). It sets no environment
 //! variable, so the ONNX Runtime switches of `main` do not matter here: no
-//! runtime is loaded. It asks nothing of the desktop: where the system
-//! reports no theme, the window is light.
+//! runtime is loaded. Where the system reports no theme, the window is
+//! light. It is the real window, so on macOS and Windows a click on an
+//! address in About hands it to the system's browser or mail client.
 
 #![expect(
     clippy::unwrap_used,

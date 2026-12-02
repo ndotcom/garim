@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The macOS tray: a status item in the menu bar, made with tray-icon.
+//! The macOS tray, and the address opener ([`open`]).
+//!
+//! The tray is a status item in the menu bar, made with tray-icon:
 //!
 //! - The glyph is the committed 32 px render at scale 2.0, a 16-point
 //!   image (tray-icon 0.27 `src/platform_impl/macos/mod.rs` caps the
@@ -13,14 +15,18 @@
 //! - The status item has no accessibility label of its own (tray-icon
 //!   offers none): the tooltip is the state sentence and the menu's first
 //!   line repeats it as text, as tray-icon, Qt and Electron do there.
-//! - No `unsafe`: tray-icon's API is safe.
+//! - No `unsafe`: tray-icon's API is safe, and so are the two calls that
+//!   open an address.
 
 use std::sync::{Arc, mpsc};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use super::{NoTray, TrayLabels};
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSString, NSURL};
+
+use super::{Address, NoTray, TrayLabels, log_failure};
 use crate::view_model::tray::Glyph;
 use crate::window::tray::{Shown, TrayEvent, TrayHandle};
 
@@ -207,9 +213,31 @@ impl TrayHandle for MacTray {
     }
 }
 
+/// Hands `address` to the handler macOS has for its scheme. Plain
+/// `openURL:` on the calling (UI) thread, as Firefox does
+/// (`xpcom/io/CocoaFileUtils.mm`); its answer is read only for the
+/// warning.
+pub(super) fn open(address: Address) {
+    let url = NSURL::URLWithString(&NSString::from_str(address.text()));
+    let opened = url.is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    if !opened {
+        log_failure(address, None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_address_parses_as_a_url() {
+        for address in [Address::Homepage, Address::Email] {
+            let parsed = NSURL::URLWithString(&NSString::from_str(address.text()));
+            let parsed = parsed.unwrap_or_else(|| panic!("{address:?}"));
+            let text = parsed.absoluteString().map(|text| text.to_string());
+            assert_eq!(text.as_deref(), Some(address.text()), "{address:?}");
+        }
+    }
 
     const GLYPHS: [Glyph; 4] = [
         Glyph::Camera,

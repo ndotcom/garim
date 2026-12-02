@@ -29,20 +29,19 @@
 
 use std::sync::Arc;
 
-use egui::accesskit::{self, Live};
+use egui::accesskit::Live;
 use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align, Color32, CornerRadius, Event, FontSelection, Galley, Id, Key, Margin, Painter,
-    PointerButton, Pos2, Rect, Response, Role, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2,
-    WidgetInfo, WidgetText, pos2, vec2,
+    Align, Color32, CornerRadius, FontSelection, Galley, Id, Margin, Painter, Pos2, Rect, Role,
+    Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, WidgetText, pos2, vec2,
 };
 
 use crate::i18n::Strings;
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
 use crate::view_model::{Action, Picture, STRIP_CLOSE_ID, StateView, Tone, strip_can_close};
-use crate::window::group::focus_ring;
+use crate::window::group::{focus_ring, pressed};
 use crate::window::pass::PassOutput;
 
 /// What the user did in the preview block on this pass.
@@ -352,35 +351,6 @@ fn try_again_button(
         focus_ring(painter, rect, radius::R2, palette);
     }
     pressed(ui, &response)
-}
-
-/// Whether the button of `response` was pressed on this pass: by the
-/// primary pointer button, by an assistive client's click, or by a first
-/// press of Enter or Space while it has the focus. `Response::clicked` is
-/// not used: it counts a held key's repeats too, and a start can fail
-/// before the next pass (a detector that cannot be built fails before any
-/// camera is asked for), leaving the button on screen with the focus, so
-/// each repeat would be one more start. Modifiers do not matter, as for
-/// egui's own activation of a focused widget (`Context::get_response`
-/// reads `InputState::key_pressed`, which ignores them).
-fn pressed(ui: &Ui, response: &Response) -> bool {
-    let (id, focused) = (response.id, response.has_focus());
-    response.clicked_by(PointerButton::Primary)
-        || ui.input(|input| {
-            let first_key = input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::Key {
-                        key: Key::Enter | Key::Space,
-                        pressed: true,
-                        repeat: false,
-                        ..
-                    }
-                )
-            });
-            input.has_accesskit_action_request(id, accesskit::Action::Click)
-                || (focused && first_key)
-        })
 }
 
 /// `.iconbtn` at the strip's right end: a focusable button named by
