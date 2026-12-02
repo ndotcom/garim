@@ -3745,3 +3745,295 @@ fn hiding_right_after_the_confirmation_closed_does_not_refocus_on_a_later_visit(
     }
     assert_eq!(ctx.memory(|memory| memory.focused()), None);
 }
+
+// About.
+
+/// An app on About on `system` in `locale`, after one drawn pass.
+fn on_about(system: System, locale: Locale) -> (egui::Context, App) {
+    let ctx = themed();
+    let mut app = app(system);
+    app.strings = Strings::for_system(locale, system);
+    app.set_screen(&ctx, Screen::About);
+    pass_of(&ctx, &mut app);
+    (ctx, app)
+}
+
+/// The first node whose name or value is `text`.
+fn showing<'a>(tree: &'a Tree, text: &str) -> Option<&'a Node> {
+    tree.nodes.iter().find(|node| shows(node, text))
+}
+
+/// Whether `node` is named `text` or holds it as its value; a text run,
+/// which is the text inside such a node, is not one of its own.
+fn shows(node: &Node, text: &str) -> bool {
+    node.role() != Role::TextRun && (node.label() == Some(text) || node.value() == Some(text))
+}
+
+/// The addresses each `OpenUrl` of `trees` asks for.
+fn opened(trees: &[Tree]) -> Vec<String> {
+    trees
+        .iter()
+        .flat_map(|tree| &tree.commands)
+        .filter_map(|command| match command {
+            egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A click at `pos` (move, press, release); the tree of every pass.
+fn click_all(ctx: &egui::Context, app: &mut App, pos: Pos2) -> Vec<Tree> {
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    [Event::PointerMoved(pos), button(true), button(false)]
+        .into_iter()
+        .map(|event| frame(ctx, vec![event], |ui| app.both(ui)))
+        .collect()
+}
+
+#[test]
+fn about_shows_the_builds_own_version() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let tree = pass_of(&ctx, &mut app);
+        let name = app.strings.label("about-version");
+        assert!(tree.texts().contains(&name), "{system:?}");
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(showing(&tree, version).is_some(), "{system:?}");
+    }
+}
+
+/// ui-spec 7.1's Korean, character for character.
+const ABOUT_KOREAN: [(&str, &str); 10] = [
+    ("about-story", "가림을 만든 이야기"),
+    (
+        "about-story-1",
+        "소개팅에서 만난 분이 계세요. 하루에 일곱 시간씩 화상 수업을 듣는데, 수업 내내 마스크를 쓰고 있다 보니 피부가 자꾸 상한다고 하시더라고요.",
+    ),
+    (
+        "about-story-2",
+        "그 얘기를 듣고 참 안타까웠어요. 마스크를 직접 쓰지 않아도 화면에서는 쓴 것처럼 보이면 되지 않을까 싶어서 가림을 만들었어요.",
+    ),
+    (
+        "about-story-3",
+        "같은 고민을 하는 분이 분명 더 계실 것 같아, 누구나 무료로 쓸 수 있게 했어요. 편하게 써 주세요.",
+    ),
+    ("about-author", "만든이"),
+    ("about-author-name", "윤성훈"),
+    (
+        "about-author-line",
+        "웹사이트와 응용프로그램 개발, 컨설팅을 하고 있어요. 개발 문의는 언제든 환영해요.",
+    ),
+    ("about-homepage", "홈페이지"),
+    ("about-email", "이메일"),
+    ("about-version", "버전"),
+];
+
+#[test]
+fn about_shows_the_story_the_author_and_the_two_addresses() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app) = on_about(System::Macos, locale);
+        let tree = pass_of(&ctx, &mut app);
+        let texts = tree.texts();
+        for (id, _) in ABOUT_KOREAN {
+            let text = app.strings.label(id);
+            assert_ne!(text, id, "{locale:?}");
+            assert!(texts.contains(&text), "{locale:?} {id}");
+        }
+        for data in [about_view::HOMEPAGE, about_view::EMAIL] {
+            assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
+        }
+    }
+    let korean = Strings::for_system(Locale::Ko, System::Macos);
+    for (id, text) in ABOUT_KOREAN {
+        assert_eq!(korean.label(id), text, "{id}");
+    }
+}
+
+/// What a drag from `from` to `to` and then the copy key put on the
+/// clipboard: the text of every `CopyText` in those passes.
+fn copied(ctx: &egui::Context, app: &mut App, from: Pos2, to: Pos2) -> Vec<String> {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let passes = [
+        vec![Event::PointerMoved(from)],
+        vec![button(from, true)],
+        vec![Event::PointerMoved(to)],
+        vec![button(to, false)],
+        vec![Event::Copy],
+    ];
+    passes
+        .into_iter()
+        .map(|events| frame(ctx, events, |ui| app.both(ui)))
+        .flat_map(|tree| tree.commands)
+        .filter_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn nothing_on_about_can_be_selected_or_copied() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let tree = pass_of(&ctx, &mut app);
+        let texts = [
+            about_view::HOMEPAGE.to_owned(),
+            about_view::EMAIL.to_owned(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+            app.strings.label("about-story-1"),
+        ];
+        for text in texts {
+            let rect = bounds(showing(&tree, &text).expect("no text"));
+            let (from, to) = (rect.left_center() + vec2(1.0, 0.0), rect.right_center());
+            let got = copied(&ctx, &mut app, from, to);
+            assert_eq!(got, Vec::<String>::new(), "{system:?} {text}");
+        }
+    }
+}
+
+#[test]
+fn about_has_no_licences_or_diagnostics_row() {
+    for locale in [Locale::En, Locale::Ko] {
+        let (ctx, mut app) = on_about(System::Macos, locale);
+        let tree = pass_of(&ctx, &mut app);
+        for text in tree.texts() {
+            let lower = text.to_lowercase();
+            for absent in ["오픈소스 라이선스", "문제 진단", "licen", "diagnos"] {
+                assert!(!lower.contains(absent), "{locale:?}: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn tab_on_about_reaches_only_the_bars_buttons() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let mut reached = 0;
+        for _ in 0..12 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            // With nothing focused, AccessKit reports the window itself.
+            let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+                continue;
+            };
+            reached += 1;
+            assert_eq!(node.role(), Role::Button, "{system:?} {:?}", node.label());
+            let rect = bounds(&node);
+            assert!(rect.bottom() <= tokens::size::TOPBAR, "{system:?} {rect:?}");
+        }
+        assert!(reached > 0, "{system:?}: Tab reached nothing");
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
+}
+
+#[test]
+fn the_addresses_are_plain_text_on_every_system() {
+    for system in SYSTEMS {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let tree = pass_of(&ctx, &mut app);
+        for address in [about_view::HOMEPAGE, about_view::EMAIL] {
+            let node = showing(&tree, address).expect("no address");
+            assert_eq!(node.role(), Role::Label, "{system:?} {address}");
+        }
+        assert!(tree.of_role(Role::Link).is_none(), "{system:?}: a link");
+    }
+}
+
+/// Clicks every node of Main, Settings and About whose name or value is
+/// one of the two addresses, whatever its role, on `system`; how many
+/// clicks were made and what they asked to open.
+fn click_every_address(system: System) -> (usize, Vec<String>) {
+    let mut clicks = 0;
+    let mut asked = Vec::new();
+    for screen in [Screen::Main, Screen::Settings, Screen::About] {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        app.set_screen(&ctx, screen);
+        let tree = pass_of(&ctx, &mut app);
+        let centres: Vec<Pos2> = tree
+            .nodes
+            .iter()
+            .filter(|node| {
+                [about_view::HOMEPAGE, about_view::EMAIL]
+                    .iter()
+                    .any(|text| shows(node, text))
+            })
+            .map(|node| bounds(node).center())
+            .collect();
+        for at in centres {
+            clicks += 1;
+            asked.extend(opened(&click_all(&ctx, &mut app, at)));
+        }
+    }
+    (clicks, asked)
+}
+
+#[test]
+fn no_screen_emits_an_open_url() {
+    for system in SYSTEMS {
+        let (clicks, asked) = click_every_address(system);
+        assert!(clicks >= 2, "{system:?}: only {clicks} clicks");
+        assert_eq!(asked, Vec::<String>::new(), "{system:?}");
+    }
+}
+
+#[test]
+fn about_scrolls_in_the_pseudo_locale() {
+    let (ctx, mut app) = on_about(System::Windows, Locale::Pseudo);
+    let version = env!("CARGO_PKG_VERSION");
+    let inside = |tree: &Tree| {
+        let rect = bounds(showing(tree, version).expect("no version"));
+        rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT
+    };
+    let mut tree = pass_of(&ctx, &mut app);
+    assert!(!inside(&tree), "the text fits: this test proves nothing");
+    let width = tokens::size::WINDOW_WIDTH;
+    for node in &tree.nodes {
+        let rect = bounds(node);
+        assert!(rect.right() <= width + 0.5, "{:?} {rect:?}", node.label());
+    }
+    for _ in 0..40 {
+        if inside(&tree) {
+            break;
+        }
+        frame(&ctx, wheel(-120.0), |ui| app.both(ui));
+        tree = pass_of(&ctx, &mut app);
+    }
+    assert!(inside(&tree), "the last line cannot be reached");
+}
+
+#[test]
+fn the_warning_strip_stays_above_the_scrolling_text() {
+    let strings = Strings::for_system(Locale::Pseudo, System::Macos);
+    let (_, facts) = bare_facts().into_iter().next().expect("a row");
+    let view = window_view(&facts);
+    let warning = strings.text(view.bare_output_warning().expect("a warning"));
+    let header = strings.label("about-story");
+    let version = env!("CARGO_PKG_VERSION");
+    let ctx = themed();
+    let mut paint = |ui: &mut Ui| {
+        let user = UserSettings::default();
+        paint_sub(ui, System::Macos, &strings, Screen::About, &facts, &user);
+    };
+    let before = frame(&ctx, Vec::new(), &mut paint);
+    let strip = bounds(showing(&before, &warning).expect("no warning"));
+    let first = bounds(showing(&before, &header).expect("no header"));
+    assert!(first.top() >= strip.bottom(), "{first:?} under {strip:?}");
+    for _ in 0..3 {
+        frame(&ctx, wheel(-120.0), &mut paint);
+    }
+    let after = frame(&ctx, Vec::new(), &mut paint);
+    let moved = bounds(showing(&after, &warning).expect("no warning"));
+    assert_eq!(moved, strip, "the strip scrolled");
+    let last = |tree: &Tree| bounds(showing(tree, version).expect("no version")).top();
+    assert!(last(&after) < last(&before), "nothing scrolled");
+}

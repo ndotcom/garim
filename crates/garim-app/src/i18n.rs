@@ -854,6 +854,29 @@ mod tests {
         }
     }
 
+    /// ui-spec 7.1's English source text for the maker's note, copied from
+    /// the spec: the three English paragraphs are that text, split.
+    #[test]
+    fn the_english_note_is_ui_specs_text() {
+        let spec = "I met someone on a blind date. She sits through seven hours of online classes a day, and wearing a mask the whole time was giving her skin trouble. It stayed with me. I thought: what if she did not have to wear one, as long as the screen showed one? So I made Garim. Others must have the same trouble, so it is free for anyone. I hope it helps.";
+        let english = Strings::new(Locale::En);
+        let paragraphs = ["about-story-1", "about-story-2", "about-story-3"];
+        let joined: Vec<String> = paragraphs.iter().map(|id| english.label(id)).collect();
+        assert_eq!(joined.join(" "), spec);
+    }
+
+    /// The English note is ui-spec's own text and every Korean line is
+    /// ui-spec's: neither carries a draft mark. Every other English line
+    /// is a draft.
+    #[test]
+    fn the_about_drafts_are_marked() {
+        let note = ["about-story-1", "about-story-2", "about-story-3"];
+        for id in ABOUT_IDS {
+            assert!(!marked_draft(KO_ABOUT, id), "ko {id} is marked a draft");
+            assert_eq!(marked_draft(EN_ABOUT, id), !note.contains(id), "en {id}");
+        }
+    }
+
     /// ui-spec section 4's row "Garim Camera cannot be fed": the Korean is
     /// the accepted text, the English a draft.
     #[test]
