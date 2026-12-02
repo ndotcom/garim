@@ -115,6 +115,7 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
         | Row::FaceNotFoundImage
+        | Row::FaceNotFoundFrozen
         | Row::NoPerson => Glyph::SolidMask,
     }
 }
@@ -166,7 +167,7 @@ pub fn close_action(tray: TrayPresence) -> CloseAction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::{AppName, StartFailure, StateView, window_row};
+    use crate::view_model::{AppName, StartFailure, StateView, Tone, strip_can_close, window_row};
     use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use garim_vcam::SessionState;
 
@@ -176,6 +177,7 @@ mod tests {
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
     const IMAGE: PolicyOutput =
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+    const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     const COVERED: Option<PolicyOutput> = Some(PolicyOutput::Covered);
     const READERS: [Readers; 3] = [Readers::NoReader, Readers::Reading, Readers::Unknown];
     const LIVENESS: [Liveness; 3] = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
@@ -236,7 +238,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 21] = [
+    const ALL_ROWS: [Row; 22] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -258,6 +260,7 @@ mod tests {
         Row::CameraCannotOpen,
         Row::CameraFormatUnusable,
         Row::CoverNotStarted,
+        Row::FaceNotFoundFrozen,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -284,6 +287,7 @@ mod tests {
             Row::CameraCannotOpen => 18,
             Row::CameraFormatUnusable => 19,
             Row::CoverNotStarted => 20,
+            Row::FaceNotFoundFrozen => 21,
         }
     }
 
@@ -349,6 +353,7 @@ mod tests {
             Row::FaceNotFoundBlurred => showing(BLUR),
             Row::FaceNotFoundSolid => showing(SOLID),
             Row::FaceNotFoundImage => showing(IMAGE),
+            Row::FaceNotFoundFrozen => showing(FREEZE),
             Row::NoPerson => showing(PolicyOutput::NoPerson),
             Row::Preparing => showing(PolicyOutput::Neutral),
             Row::CameraCannotOpen => failed_start(StartFailure::CameraUnavailable),
@@ -378,6 +383,7 @@ mod tests {
             | Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
             | Row::FaceNotFoundImage
+            | Row::FaceNotFoundFrozen
             | Row::NoPerson => Glyph::SolidMask,
         }
     }
@@ -472,6 +478,7 @@ mod tests {
                 | Row::FaceNotFoundBlurred
                 | Row::FaceNotFoundSolid
                 | Row::FaceNotFoundImage
+                | Row::FaceNotFoundFrozen
                 | Row::NoPerson
         )
     }
@@ -502,6 +509,7 @@ mod tests {
             Some(BLUR),
             Some(SOLID),
             Some(IMAGE),
+            Some(FREEZE),
             Some(AS_IS),
             Some(PolicyOutput::NoPerson),
             Some(PolicyOutput::Neutral),
@@ -522,7 +530,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * 8 * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 2;
+        let count = 3 * pictures.len() * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {
@@ -846,5 +854,54 @@ mod tests {
         assert_eq!(close_action(TrayPresence::Present), CloseAction::Hide);
         assert_eq!(close_action(TrayPresence::Absent), CloseAction::Quit);
         assert_eq!(close_action(TrayPresence::Unknown), CloseAction::Quit);
+    }
+
+    /// 마지막 화면에서 멈추기 sends a frame its cover drew covered: wherever
+    /// the freeze is on screen, composed or published, under every liveness
+    /// and reader count, no bare-face predicate holds: no bare-face row, no
+    /// bare-face warning, no camera glyph (the tray's bare-face state), no
+    /// warning tone on its own row, and its strip is a notice without a
+    /// close, as the other face-lost notices are.
+    #[test]
+    fn the_freeze_is_never_a_bare_face_state() {
+        let slots = [None, Some(FREEZE)];
+        for liveness in LIVENESS {
+            for readers in READERS {
+                for (picture, composed, published) in slots
+                    .iter()
+                    .flat_map(|p| slots.iter().map(move |c| (*p, *c)))
+                    .flat_map(|(p, c)| slots.iter().map(move |s| (p, c, *s)))
+                {
+                    let input = Facts {
+                        liveness,
+                        readers,
+                        picture,
+                        composed,
+                        published,
+                        ..facts()
+                    };
+                    let case = format!("{input:?}");
+                    let shown = window_view(&input);
+                    assert!(!BARE_ROWS.contains(&shown.row), "{case}");
+                    assert_eq!(shown.bare_output_warning(), None, "{case}");
+                    for wanted in [false, true] {
+                        let tray = tray_view(&input, wanted);
+                        assert_ne!(tray.glyph, Glyph::Camera, "{case}");
+                    }
+                    if shown.row == Row::FaceNotFoundFrozen {
+                        assert_eq!(shown.tone, Tone::Neutral, "{case}");
+                        assert!(!strip_can_close(shown.row), "{case}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            strip_can_close(Row::FaceNotFoundFrozen),
+            strip_can_close(Row::FaceNotFoundImage)
+        );
+        assert_eq!(
+            strip_can_close(Row::FaceNotFoundFrozen),
+            strip_can_close(Row::FaceNotFoundBlurred)
+        );
     }
 }

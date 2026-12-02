@@ -2470,6 +2470,7 @@ fn is_on(tree: &Tree, app: &App, id: &str) -> bool {
 }
 
 const AS_IS_ID: &str = "settings-face-lost-as-is";
+const FREEZE_ID: &str = "settings-face-lost-freeze";
 const FACE_LOST_GROUP: &str = "When no face is found";
 
 /// Tab until the node named `name` has the focus; panics after eight.
@@ -2591,9 +2592,27 @@ fn the_about_row_is_a_link_and_enter_opens_it() {
         press(&ctx, &mut app, "window-back");
         assert_eq!(app.screen, Screen::Settings, "{activate:?}");
     }
+    // With four face-lost options the link sits below the 588-point
+    // window, as in the pseudo locale: a mouse user scrolls to it first.
+    wheel_until_inside(&ctx, &mut app, &name);
     let at = centre_of(&ctx, &mut app, "settings-about");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.screen, Screen::About);
+}
+
+/// Turns the mouse wheel over the list until the link named `name` lies
+/// wholly between the top bar and the window's bottom; panics after 20.
+fn wheel_until_inside(ctx: &egui::Context, app: &mut App, name: &str) {
+    for _ in 0..20 {
+        let tree = pass_of(ctx, app);
+        let (_, link) = node_of(&tree, Role::Link, name).expect("no link");
+        let rect = bounds(link);
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            return;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    panic!("the link cannot be reached");
 }
 
 #[test]
@@ -2688,15 +2707,16 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let groups = [
         (
             "settings-face-lost",
-            [
+            vec![
                 "settings-face-lost-blur",
                 "settings-face-lost-cover",
+                FREEZE_ID,
                 AS_IS_ID,
             ],
         ),
         (
             "settings-margin",
-            [
+            vec![
                 "settings-margin-generous",
                 "settings-margin-snug",
                 "settings-margin-very-generous",
@@ -2723,6 +2743,9 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
     let detail = label("settings-as-is-detail");
     assert_eq!(as_is.description(), Some(detail.as_str()));
+    let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
+    let detail = label("settings-freeze-detail");
+    assert_eq!(freeze.description(), Some(detail.as_str()));
     assert!(tree.texts().contains(&label("settings-face-lost-note")));
     let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
     assert!(bounds(link).top() >= above, "the link is not last");
@@ -2746,6 +2769,7 @@ fn the_face_lost_group_shows_the_stored_choice() {
     let ids = [
         (FaceLost::Blur, "settings-face-lost-blur"),
         (FaceLost::Cover, "settings-face-lost-cover"),
+        (FaceLost::Freeze, FREEZE_ID),
         (FaceLost::AsIs, AS_IS_ID),
     ];
     for (stored, chosen_id) in ids {
@@ -2829,31 +2853,31 @@ fn still_covered(ctx: &egui::Context, app: &mut App, seen: &Starts, stored: Face
 
 #[test]
 fn show_as_is_is_not_chosen_by_an_arrow_alone() {
-    // One arrow from 가리기, down or right.
+    // One arrow from 멈추기, the item before 그대로 보여주기, down or right.
     for arrow in [Key::ArrowDown, Key::ArrowRight] {
-        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
         tab_to(&ctx, &mut app, FACE_LOST_GROUP);
         watched(&ctx, &mut app, key(arrow));
-        still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+        still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     }
-    // ArrowDown held from 흐리기: the first repeat stores 가리기, the
+    // ArrowDown held from 가리기: the first repeat stores 멈추기, the
     // second asks, the third reaches the pass that first shows the dialog.
-    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
     watched(&ctx, &mut app, pressed(Key::ArrowDown, false));
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
     assert!(app.confirm.is_none());
     watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
     assert!(app.confirm.is_some(), "the second did not ask");
     watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
-    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     // Arrows after a click in the focused group.
     let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
-    choose_item(&ctx, &mut app, "settings-face-lost-cover");
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    choose_item(&ctx, &mut app, FREEZE_ID);
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
     watched(&ctx, &mut app, key(Key::ArrowDown));
-    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     // An accessibility client's click on the item.
     let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
     let tree = pass_of(&ctx, &mut app);
@@ -2934,7 +2958,35 @@ fn leaving_as_is_asks_nothing() {
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
     frame(&ctx, key(Key::ArrowUp), |ui| app.both(ui));
     assert!(app.confirm.is_none());
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+}
+
+#[test]
+fn choosing_the_freeze_from_show_as_is_asks_nothing_and_reaches_the_keeper() {
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::AsIs));
+    choose_item(&ctx, &mut app, FREEZE_ID);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    let start = next_start(&app, &seen);
+    assert_eq!(start, face_lost(FaceLost::Freeze).pipeline(false));
+    assert_eq!(start.face_lost, FaceLostSetting::Freeze);
+    assert!(start.render.keep_covered);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(is_on(&tree, &app, FREEZE_ID));
+}
+
+#[test]
+fn choosing_show_as_is_from_the_freeze_still_asks_first() {
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
+    let tree = open_confirmation(&ctx, &mut app);
+    assert!(!is_on(&tree, &app, AS_IS_ID));
+    assert!(is_on(&tree, &app, FREEZE_ID));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    let freeze = face_lost(FaceLost::Freeze).pipeline(false);
+    assert_eq!(next_start(&app, &seen), freeze);
 }
 
 #[test]
@@ -3038,7 +3090,7 @@ fn focused_name(tree: &Tree) -> Option<String> {
 #[test]
 fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
     for arrow in [Key::ArrowRight, Key::ArrowDown] {
-        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
         tab_to(&ctx, &mut app, FACE_LOST_GROUP);
         frame(&ctx, pressed(arrow, false), |ui| app.both(ui));
         assert!(app.confirm.is_some(), "{arrow:?} did not ask");
@@ -3051,9 +3103,9 @@ fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
         assert_eq!(focused_name(&tree), Some(keep), "{arrow:?}");
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
         assert!(app.confirm.is_none(), "{arrow:?}: Enter did not close it");
-        assert_eq!(app.saved.user, face_lost(FaceLost::Cover), "{arrow:?}");
-        let cover = face_lost(FaceLost::Cover).pipeline(false);
-        assert_eq!(next_start(&app, &seen), cover, "{arrow:?}");
+        assert_eq!(app.saved.user, face_lost(FaceLost::Freeze), "{arrow:?}");
+        let freeze = face_lost(FaceLost::Freeze).pipeline(false);
+        assert_eq!(next_start(&app, &seen), freeze, "{arrow:?}");
     }
 }
 

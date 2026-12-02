@@ -10,10 +10,14 @@ settings-face-lost = When no face is found
 settings-face-lost-blur = Blur the whole picture strongly
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-cover = Cover the whole picture
+# draft (F3): not yet confirmed by the maintainer
+settings-face-lost-freeze = Freeze on the last picture
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-as-is = Show as is
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost-note = A brief loss keeps the mask in place.
+# draft (F3): not yet confirmed by the maintainer
+settings-freeze-detail = Stays on the last picture sent. A face, or part of one, that the picture did not cover stays visible for up to a minute; after a minute the whole picture is covered.
 # draft (A4-6): not yet confirmed by the maintainer
 settings-as-is-detail = When no face is found, the picture goes out uncovered.
 # draft (A4-6): not yet confirmed by the maintainer

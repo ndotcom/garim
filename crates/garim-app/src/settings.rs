@@ -14,7 +14,7 @@
 //! | `colour` | `white`, `beige`, `pink`, `blue`, `sky`, `black` |
 //! | `mosaic` | `medium`, `fine`, `coarse` |
 //! | `emoji` | `grinning`, `joy`, `sunglasses`, `cat`, `dog`, `panda` |
-//! | `face-lost` | `blur`, `cover`, `as-is` |
+//! | `face-lost` | `blur`, `cover`, `freeze`, `as-is` |
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //!
@@ -119,6 +119,7 @@ impl UserSettings {
                 WholeFrameFill::Image if whole_frame_picture => WholeFrameFill::Image,
                 _ => WholeFrameFill::Solid,
             }),
+            FaceLost::Freeze => FaceLostSetting::Freeze,
             FaceLost::AsIs => FaceLostSetting::ShowAsIs,
         };
         pipeline::Settings {
@@ -129,13 +130,14 @@ impl UserSettings {
                 colour: self.colour.bgr(),
                 mosaic: self.mosaic,
                 emoji: self.emoji,
-                keep_covered: false, // F3 part 2: true for the freeze
+                // The cover holds a frame-sized copy only for the freeze.
+                keep_covered: self.face_lost == FaceLost::Freeze,
             },
         }
     }
 }
 
-/// The three choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
+/// The four choices of 영상에서 얼굴을 못 찾을 때 (ADR-0004), without the
 /// whole-frame cover's fill, which is [`UserSettings::face_lost_fill`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceLost {
@@ -143,6 +145,9 @@ pub enum FaceLost {
     Blur,
     /// 화면 전체를 가리기.
     Cover,
+    /// 마지막 화면에서 멈추기: the last covered frame, for at most
+    /// `garim_core::FREEZE_BOUND`, then the solid cover.
+    Freeze,
     /// 그대로 보여주기.
     AsIs,
 }
@@ -434,12 +439,18 @@ const fn emoji_name(emoji: EmojiChoice) -> &'static str {
     }
 }
 
-const ALL_FACE_LOST: [FaceLost; 3] = [FaceLost::Blur, FaceLost::Cover, FaceLost::AsIs];
+const ALL_FACE_LOST: [FaceLost; 4] = [
+    FaceLost::Blur,
+    FaceLost::Cover,
+    FaceLost::Freeze,
+    FaceLost::AsIs,
+];
 
 const fn face_lost_name(face_lost: FaceLost) -> &'static str {
     match face_lost {
         FaceLost::Blur => "blur",
         FaceLost::Cover => "cover",
+        FaceLost::Freeze => "freeze",
         FaceLost::AsIs => "as-is",
     }
 }
