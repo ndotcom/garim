@@ -19,10 +19,13 @@ scripts=$(cd "$(dirname "$0")/.." && pwd)
 check=$scripts/check-bundle.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-bundle-test.XXXXXX")
 # A case that makes a file unreadable restores it; chmod again in case it
-# stopped half-way.
+# stopped half-way. Either step may fail without failing the run (its error
+# still shows): a clean-up error is not a test result.
 cleanup() {
-    chmod -R u+rwX "$tmp"
-    rm -r "$tmp"
+    local final=$?
+    chmod -R u+rwX "$tmp" || true
+    rm -r "$tmp" || true
+    exit "$final"
 }
 trap cleanup EXIT
 
@@ -152,7 +155,7 @@ run_check() {
 # verdict <case> <status> [text | !text]...: every text must appear in the
 # output, every !text must not.
 verdict() {
-    local name=$1 want=$2 ok=1 p
+    local name=$1 want=$2 ok=1 p line
     shift 2
     [[ $status -eq $want ]] || ok=0
     for p in "$@"; do
@@ -166,7 +169,7 @@ verdict() {
         echo "ok   $name"
     else
         echo "FAIL $name (status $status, wanted $want)"
-        [[ -z $out ]] || sed 's/^/     | /' <<<"$out"
+        [[ -z $out ]] || while IFS= read -r line; do printf '     | %s\n' "$line"; done <<<"$out"
         failures=$((failures + 1))
     fi
 }
@@ -266,12 +269,14 @@ run_check
 verdict a_wrong_identifier_fails 1 'check-bundle: plist:'
 
 fresh an_unexpanded_placeholder_fails
+# shellcheck disable=SC2016 # the literal placeholder is the test's input
 plutil -replace CFBundleName -string '$(PRODUCT_NAME)' "$app/Contents/Info.plist"
 run_check
 verdict an_unexpanded_placeholder_fails 1 'check-bundle: plist:'
 
 fresh an_unexpanded_placeholder_in_the_extension_fails
 plutil -insert CMIOExtension -dictionary "$ext/Contents/Info.plist"
+# shellcheck disable=SC2016 # the literal placeholder is the test's input
 plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string '$(TeamIdentifierPrefix)x' "$ext/Contents/Info.plist"
 run_check
 verdict an_unexpanded_placeholder_in_the_extension_fails 1 'check-bundle: plist:'

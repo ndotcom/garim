@@ -18,6 +18,14 @@
 //! Camera nothing is released after [`START_ALLOWANCE`]. Starting the host
 //! process itself is not this module's.
 //!
+//! The keeper starts no loop for a reader while the app has not allowed it
+//! ([`Keeper::allow_reader_starts`]), which the app does only while its
+//! tray is present, so a reader never starts a loop with no surface on
+//! screen to say what it sends; that a tray was built does not mean the
+//! user can see it. Whether a Garim with no tray may start a loop for a
+//! reader is left open by ADR-0012's amendment on a reader's demand;
+//! removing this guard needs that decision.
+//!
 //! Why a lease: the toolkit cannot always say that the window was
 //! minimised. egui-winit 0.37 refreshes its `minimized` field on every
 //! system but macOS (`src/lib.rs`, the `viewport_info.minimized` refresh
@@ -85,7 +93,8 @@
 //!
 //! Invariants:
 //! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
-//!   [`Keeper::set_settings`], [`Keeper::retry`], [`Keeper::view`],
+//!   [`Keeper::set_settings`], [`Keeper::retry`],
+//!   [`Keeper::allow_reader_starts`], [`Keeper::view`],
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
 //!   move small values, never across [`LoopSource::start`],
@@ -538,6 +547,8 @@ struct State {
     /// reset: a source that answered once is a source with reader demand
     /// for the life of the process (`Keeper::not_shown`).
     source_answers: bool,
+    /// [`Keeper::allow_reader_starts`]; false until the app allows it.
+    reader_starts_allowed: bool,
     failed: Option<Failed>,
     retries: Retries,
     settings: pipeline::Settings,
@@ -903,6 +914,24 @@ impl Keeper {
         self.shared.retry(cause);
     }
 
+    /// Whether a loop may be *started* for a reader while the window is not
+    /// shown; off until the app calls this. The app turns it on only while
+    /// its tray is present, since the tray is then the surface that says
+    /// what the loop sends. Off: a known reader count starts nothing, the
+    /// restart of a loop that died or was released included; a loop that
+    /// runs is kept or stopped by the count exactly as with the switch on.
+    /// Never waits behind a start, a stop or a join (a short lock, as
+    /// [`Keeper::not_shown`]); wakes the keeper only when the value
+    /// changes, so a switch turned on with a reader already counted starts
+    /// the loop on the next turn.
+    pub fn allow_reader_starts(&self, allowed: bool) {
+        let mut state = self.shared.lock();
+        if state.reader_starts_allowed != allowed {
+            state.reader_starts_allowed = allowed;
+            self.shared.poke(state);
+        }
+    }
+
     /// New settings for the running loop and for loops started later.
     pub fn set_settings(&self, settings: pipeline::Settings) {
         let mut state = self.shared.lock();
@@ -1040,6 +1069,7 @@ impl State {
             last_pass: None,
             demand_epoch: 0,
             source_answers: false,
+            reader_starts_allowed: false,
             failed: None,
             retries: Retries::default(),
             settings,
@@ -1164,6 +1194,7 @@ struct Look {
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
+    reader_starts_allowed: bool,
     quit: bool,
 }
 
@@ -1235,6 +1266,7 @@ fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
         demand_epoch: state.demand_epoch,
         failed: state.failed,
         retries: state.retries,
+        reader_starts_allowed: state.reader_starts_allowed,
         quit: state.quit,
     }
 }
@@ -1271,8 +1303,12 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         }
         StartLeave::Demand => true,
     };
-    // With no loop a reader keeps nothing: a known count asks for one.
-    let by_a_reader = kept || (turn.current.is_none() && count.is_some_and(reader_wants));
+    // With no loop a reader keeps nothing: a known count asks for one, if
+    // the app allows reader starts (`Keeper::allow_reader_starts`).
+    let by_a_reader = kept
+        || (turn.current.is_none()
+            && look.reader_starts_allowed
+            && count.is_some_and(reader_wants));
     let wanted = loop_wanted(look.shown, by_a_reader);
     match step(wanted, look.shown, turn.current.is_some(), allowed) {
         Step::Start => {
