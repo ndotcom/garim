@@ -107,8 +107,10 @@ HRESULT negotiate_allocator(IPin *receive, long size,
 // ---------------------------------------------------------------------------
 // Filter: lifetime and identity
 
-Filter *Filter::create(const wchar_t *frames_name) noexcept {
-  Filter *filter = new (std::nothrow) Filter(frames_name);
+Filter *Filter::create(const wchar_t *frames_name, const wchar_t *readers_name,
+                       const wchar_t *wake_name) noexcept {
+  Filter *filter =
+      new (std::nothrow) Filter(frames_name, readers_name, wake_name);
   if (filter != nullptr && (!filter->stop_event_ || !filter->run_event_)) {
     filter->Release();
     return nullptr;
@@ -116,12 +118,25 @@ Filter *Filter::create(const wchar_t *frames_name) noexcept {
   return filter;
 }
 
-Filter::Filter(const wchar_t *frames_name) noexcept
+Filter::Filter(const wchar_t *frames_name, const wchar_t *readers_name,
+               const wchar_t *wake_name) noexcept
     : stop_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
       run_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      source_(frames_name, GARIM_READERS_NAME, GARIM_WAKE_NAME) {}
+      source_(frames_name, readers_name, wake_name) {}
 
 Filter::~Filter() { stop_streaming(); }
+
+// An exclusive try, the documented one: "If a thread tries to acquire a lock
+// that it already holds, that attempt will fail (for
+// TryAcquireSRWLockExclusive)" (Microsoft Learn, "Slim Reader/Writer (SRW)
+// Locks").
+bool Filter::lock_is_free_for_test() const noexcept {
+  if (!TryAcquireSRWLockExclusive(&lock_)) {
+    return false;
+  }
+  ReleaseSRWLockExclusive(&lock_);
+  return true;
+}
 
 STDMETHODIMP Filter::QueryInterface(REFIID iid, void **out) noexcept {
   if (out == nullptr) {
@@ -219,7 +234,10 @@ STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
   // The run is the generation: Pause then Run keeps it, Stop then Run has
   // advanced it before any new thread exists.
   source_.resume(generation_);
-  start_time_ = start;
+  {
+    ExclusiveLock time_lock(time_lock_);
+    start_time_ = start;
+  }
   state_ = State_Running;
   SetEvent(run_event_.get());
   // A stream that ended by itself (a short sample or a failed Receive) left its
@@ -248,8 +266,9 @@ STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
 
 // Microsoft's order for a source stopping (CSourceStream::Inactive): state
 // first, then wake the thread, decommit so a blocked GetBuffer returns, and
-// join. The graph has stopped the downstream filters already, so a Receive
-// in progress returns; no Receive starts after this returns.
+// join; all but the join holding the filter's lock. The graph has stopped
+// the downstream filters already, so a Receive in progress returns; no
+// Receive starts after this returns.
 // Called on the streaming thread itself (a sink that stops the filter from
 // inside Receive), it cannot join: it returns at once, and the thread ends
 // after that Receive returns, since its run is no longer the current one.
@@ -274,17 +293,32 @@ bool Filter::stop_streaming() noexcept {
     // Under lock_, so a Run that follows at once (also after a Stop called
     // from inside Receive) resumes the source after this, never before; and
     // before the join, which may wait for a Receive that blocks. suspend()
-    // waits for at most one tick's read: fill() takes only the source's
-    // lock, and the streaming thread takes lock_ (stamp(), shared) only
-    // after fill() has returned. No test can hit the window this closes if
-    // the call were moved after the lock is released (the probe's
+    // waits for at most one tick's read, since fill() takes only the
+    // source's lock. No test can hit the window this closes if the call
+    // were moved after the lock is released (the probe's
     // stop-in-receive-then-run pass exercises the order and passes either
     // way); review keeps it.
     source_.suspend();
-  }
-  SetEvent(stop_event_.get());
-  if (allocator) {
-    allocator->Decommit();
+    // Still under lock_: a later Pause or Run commits the allocator, and a
+    // Run resets the stop event, under the same lock, so both calls here
+    // come before it. Outside the lock, a stop made from inside Receive
+    // (which nobody joins) could land both on a run started in between,
+    // ending its new thread at once or leaving its allocator decommitted, so
+    // every tick is skipped (issue #229). The base classes hold the filter
+    // lock across the stop too (CBaseFilter::Stop, CSourceStream::Inactive),
+    // and Microsoft's "Stopping" says the Stop method holds the filter lock;
+    // their lock is a critical section, which a thread may take again, and
+    // lock_ is not. So a consumer's Decommit that called back into a method
+    // of ours that takes lock_ would deadlock here, as its Commit
+    // (pause_locked) always could: QueryAccept takes no lock for that reason.
+    // The join stays outside, since the streaming thread takes lock_ shared.
+    // connect_test checks that Decommit runs under the lock; the stop
+    // event's place here has no test (nothing calls back from SetEvent to
+    // ask), and review keeps it.
+    SetEvent(stop_event_.get());
+    if (allocator) {
+      allocator->Decommit();
+    }
   }
   if (thread && !on_streaming_thread) {
     WaitForSingleObject(thread.get(), INFINITE);
@@ -314,6 +348,7 @@ STDMETHODIMP Filter::GetState(DWORD, FILTER_STATE *state) noexcept {
 
 STDMETHODIMP Filter::SetSyncSource(IReferenceClock *clock) noexcept {
   ExclusiveLock lock(lock_);
+  ExclusiveLock time_lock(time_lock_);
   clock_ = clock;
   return S_OK;
 }
@@ -504,7 +539,7 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
   ComPtr<IReferenceClock> clock;
   REFERENCE_TIME base = 0;
   {
-    SharedLock lock(lock_);
+    SharedLock lock(time_lock_);
     clock = clock_;
     base = start_time_;
   }
