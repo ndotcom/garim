@@ -186,9 +186,9 @@ const USAGE_EXIT: u8 = 2;
 /// write that fails is ignored; the exit code stands.
 ///
 /// Only `open_window` may tell the user that the window could not be
-/// opened (`platform::tell_window_failed`); a mode that asks for no window
-/// must never reach that call, so a run without a desktop never waits on
-/// a message box.
+/// opened (`platform::tell_window_failed`): a start that asks for no window
+/// must never reach that call. A run on a window station nobody can see is
+/// kept from waiting by the check inside it.
 ///
 /// The self-check opens no camera and no window and handles no frame. A
 /// failed load logs the runtime library's path (`RuntimeError`'s text), on

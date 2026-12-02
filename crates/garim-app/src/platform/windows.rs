@@ -153,7 +153,7 @@ mod tests {
         assert!(station_is_visible(Some(VISIBLE)));
         assert!(station_is_visible(Some(VISIBLE | 0b110)));
         assert!(!station_is_visible(Some(0b110)));
-        assert!(!station_is_visible(Some(u32::MAX & !VISIBLE)));
+        assert!(!station_is_visible(Some(!VISIBLE)));
     }
 
     #[test]

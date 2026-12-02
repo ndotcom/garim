@@ -316,6 +316,9 @@ mod tests {
         ] {
             assert_eq!(count(call), 1, "{call}");
         }
+        // The window-station query: its definition and its one call, so no
+        // test reaches the real query either.
+        assert_eq!(count(concat!("station", "_flags(")), 2);
     }
 
     #[test]
