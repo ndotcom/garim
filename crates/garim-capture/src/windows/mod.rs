@@ -51,9 +51,9 @@ use crate::open_guard::OpenGuard;
 /// The Windows camera system, through Media Foundation.
 ///
 /// On a system without Media Foundation (Windows N without the Media
-/// Feature Pack, a server without the feature) `devices` lists nothing and
-/// `formats` and `open` fail with `capture(Other)` and `Recovery::Fatal`,
-/// having called nothing.
+/// Feature Pack, a server without the feature) `devices`, `formats` and
+/// `open` fail with `capture(Other)` and `Recovery::Fatal`, having called
+/// nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MediaFoundation;
 
@@ -61,7 +61,8 @@ impl Capture for MediaFoundation {
     type Camera = MediaFoundationCamera;
 
     /// The video capture devices Media Foundation lists, by symbolic link
-    /// and friendly name. Activates nothing. `Other` when listing fails.
+    /// and friendly name. Activates nothing. `Other` when listing fails or
+    /// when Media Foundation is absent (`Fatal`).
     fn devices(&self) -> Result<Vec<Device>, StageError> {
         owner::devices_with(available::ready(), Trace::default(), OPEN_BOUND)
     }
