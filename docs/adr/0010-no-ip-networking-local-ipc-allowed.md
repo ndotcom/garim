@@ -73,6 +73,24 @@ on 2026-12-02 on the maintainer's word to proceed, the wording to be
 reviewed by them. Considered and not taken: a socket between the two,
 which would be a channel; signalling by process id.)
 
+On Linux Garim writes one file outside its own directory: the
+autostart entry `<configuration home>/autostart/
+garim-camera-helper.desktop` (ADR-0022; `privacy-invariants.md`,
+review item 2), and what writing it takes: the `autostart` directory,
+created when it is missing and left in place; and a sibling
+`garim-camera-helper.desktop.<pid>` until the rename, removed on
+failure, and a left-over one at the next write. One file, written and
+removed only on the user's act;
+watched by the helper for its removal; never read for anything but
+its presence and whether its text is Garim's. It carries a command
+line (the helper's program, the configuration home it was written
+under, the host's command) and no data; it is not a channel: nothing
+is sent through it, and the helper's command-line value is compared
+with the helper's own configuration home and used for nothing else.
+The watch is inotify on the `autostart` directory, a kernel interface
+with no peer. (Entered on 2026-12-02 on the maintainer's word to
+proceed, the wording to be reviewed by them.)
+
 Handing a web or mail address to the system's browser or mail client is a
 request to an operating-system service; Garim opens no connection.
 

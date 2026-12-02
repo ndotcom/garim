@@ -236,3 +236,13 @@ count there too; it answers "unknown" while another program holds those
 names, before its first scan and when its last scan is over two seconds
 old. Its stated bound is ADR-0021's (about three seconds with no reader
 at worst). Linux still has none.
+
+## Amendment, 2026-12-02 (maintainer): on Linux rule 2 needs the user's switch
+
+On Linux a reader can start the host only through the camera helper
+(ADR-0022), and the helper runs only while its autostart entry exists.
+That entry is a setting of the user's, off until they turn it on
+(`privacy-invariants.md`, review item 2: "응"; wording to be reviewed
+by the maintainer). So on Linux rule 2's "the first reader starts the
+host" holds while that setting is on, and with it off Garim runs only
+when the user starts it. The other systems are unchanged.

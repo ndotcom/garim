@@ -23,7 +23,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
@@ -1012,6 +1012,10 @@ pub(super) struct Changes {
     pub(super) node: bool,
     /// The host's lock file was made or closed after writing.
     pub(super) host_lock: bool,
+    /// The helper's autostart entry was removed, renamed away, renamed
+    /// over or made, or the watch on its directory was lost: whether it
+    /// exists is to be checked.
+    pub(super) entry: bool,
 }
 
 impl Changes {
@@ -1019,6 +1023,7 @@ impl Changes {
         dev: true,
         node: true,
         host_lock: true,
+        entry: true,
     };
 }
 
@@ -1068,6 +1073,25 @@ pub(super) trait HelperSystem {
     /// reaped), whether or not it has taken its lock.
     fn started_host_running(&mut self) -> bool;
     fn start_host(&mut self) -> Result<(), Errno>;
+    /// How many hosts this helper started have ended, since the last
+    /// call, with a status other than success: an exit code other than 0,
+    /// or a signal. Reaps first.
+    fn failed_hosts(&mut self) -> usize;
+    /// Whether the helper's autostart entry exists
+    /// ([`crate::helper::entry_present`]: a failed check is "yes"); always
+    /// `true` for a helper given no entry.
+    fn entry_present(&mut self) -> bool;
+    /// Whether the environment names a display (`WAYLAND_DISPLAY` or
+    /// `DISPLAY` set and not empty), without which a host cannot open its
+    /// window. Asked once, at start. An empty value counts as unset, as
+    /// the app reads its own environment (`garim-app`'s `linux_env.rs`:
+    /// `Found::wayland_display` is documented "an empty value counts as
+    /// unset", and `decide` takes Wayland as present only for a value that
+    /// is not empty; an empty `DISPLAY` is not of the local forms
+    /// `display_for` accepts and is withheld). The app's check is stricter
+    /// (a local display whose socket exists); this one only avoids
+    /// starting a host that cannot have any display.
+    fn has_display(&mut self) -> bool;
     /// Waits for the next thing, never past `until`.
     fn wait(&mut self, until: Option<Instant>) -> Wake;
     fn now(&mut self) -> Instant;
@@ -1090,13 +1114,16 @@ pub(super) fn writer_holds_from(
     Ok(keep_format()? == 0)
 }
 
-/// The watch descriptors of the helper's inotify instance and the name
-/// of the host's lock file.
+/// The watch descriptors of the helper's inotify instance and the names
+/// of the host's lock file and of the helper's autostart entry.
 pub(super) struct Watches {
     pub(super) dev: i32,
     pub(super) node: Option<i32>,
     pub(super) dir: Option<i32>,
     pub(super) lock_name: OsString,
+    /// The `autostart` directory that holds the helper's entry.
+    pub(super) autostart: Option<i32>,
+    pub(super) entry_name: OsString,
 }
 
 /// What one read of the inotify descriptor said.
@@ -1110,6 +1137,9 @@ pub(super) struct WatchRead {
     pub(super) dir_lost: bool,
     /// The kernel dropped the watch on `/dev`.
     pub(super) dev_lost: bool,
+    /// The watch on the `autostart` directory was dropped, or the
+    /// directory moved.
+    pub(super) autostart_lost: bool,
 }
 
 /// The size of `struct inotify_event` before its name (16, asserted in
@@ -1148,6 +1178,7 @@ impl Watches {
             // kernel answers the same descriptor).
             seen.changes = Changes::ALL;
             seen.dir_lost = true;
+            seen.autostart_lost = true;
         } else if self.node == Some(wd) {
             seen.node_lost |= lost || mask & sys::IN_DELETE_SELF != 0;
             seen.changes.node = true;
@@ -1157,6 +1188,16 @@ impl Watches {
             let gone = lost || mask & (sys::IN_MOVE_SELF | sys::IN_DELETE_SELF) != 0;
             seen.dir_lost |= gone;
             seen.changes.host_lock |= gone || name == self.lock_name.as_bytes();
+        } else if self.autostart == Some(wd) {
+            // Only the entry's own events, or the directory's loss, call for
+            // a check; whether it exists then decides, as systemd's path
+            // units treat an event only as a wake (`src/core/path.c` at
+            // v257, L201-211) and gpg-agent filters its socket's directory
+            // by name (`common/sysutils.c` at gnupg-2.4.7, L1725-1765).
+            let gone = lost || mask & (sys::IN_MOVE_SELF | sys::IN_DELETE_SELF) != 0;
+            seen.autostart_lost |= gone;
+            seen.changes.entry |=
+                gone || (name == self.entry_name.as_bytes() && mask & ENTRY_EVENTS != 0);
         } else if self.dev == wd {
             seen.dev_lost |= lost;
             seen.changes.dev |= lost || name.starts_with(b"video") || name == b"v4l2loopback";
@@ -1176,6 +1217,12 @@ const NODE_EVENTS: u32 = sys::IN_CLOSE_WRITE | sys::IN_CLOSE_NOWRITE | sys::IN_D
 /// the directory itself moved or removed, to watch the path again.
 const DIR_EVENTS: u32 =
     sys::IN_CREATE | sys::IN_CLOSE_WRITE | sys::IN_MOVE_SELF | sys::IN_DELETE_SELF;
+/// In the `autostart` directory: the helper's entry removed, renamed away,
+/// renamed over (the host's own rewrite) or made; and the directory itself
+/// moved or removed, to watch the path again.
+const AUTOSTART_EVENTS: u32 = ENTRY_EVENTS | sys::IN_MOVE_SELF | sys::IN_DELETE_SELF;
+/// The events that name the entry.
+const ENTRY_EVENTS: u32 = sys::IN_DELETE | sys::IN_MOVED_FROM | sys::IN_MOVED_TO | sys::IN_CREATE;
 /// The most usage events read per wake (see `EVENTS_PER_SEND` in `mod`).
 const EVENTS_PER_WAKE: usize = 4;
 
@@ -1346,6 +1393,13 @@ pub(super) struct RealHelper {
     host: Vec<OsString>,
     /// Started hosts not yet reaped.
     children: Vec<Child>,
+    /// How many reaped hosts failed, until [`HelperSystem::failed_hosts`]
+    /// takes the count.
+    failed: usize,
+    /// The helper's autostart entry, if it was started by one.
+    entry: Option<PathBuf>,
+    /// The kind of the last failed check of the entry, as warned.
+    said_entry: Option<io::ErrorKind>,
 }
 
 impl RealHelper {
@@ -1357,11 +1411,16 @@ impl RealHelper {
     /// `inotify_init1` ends its monitor, a failed watch leaves that one node
     /// unwatched (`spa/plugins/v4l2/v4l2-udev.c` at b7779e8, L485-486 and
     /// L608-609; L102 and L107).
+    ///
+    /// With `entry`, its directory is watched too (never made: the host
+    /// makes it when it writes the entry); a watch that fails is warned and
+    /// leaves the entry checked before each start of a host.
     pub(super) fn new(
         camera: super::LoopbackCamera,
         host: Vec<OsString>,
         host_lock: PathBuf,
         holding_lock: PathBuf,
+        entry: Option<PathBuf>,
     ) -> Result<RealHelper, Errno> {
         let (Some(lock_dir), Some(lock_name)) = (host_lock.parent(), host_lock.file_name()) else {
             return Err(Errno(libc::EINVAL));
@@ -1377,6 +1436,15 @@ impl RealHelper {
                 );
             })
             .ok();
+        let entry_name = entry
+            .as_deref()
+            .and_then(Path::file_name)
+            .unwrap_or_default()
+            .to_os_string();
+        let autostart = entry
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|dir| watch_autostart(&inotify, dir));
         Ok(RealHelper {
             camera,
             watches: Watches {
@@ -1384,6 +1452,8 @@ impl RealHelper {
                 node: None,
                 dir,
                 lock_name: lock_name.to_os_string(),
+                autostart,
+                entry_name,
             },
             inotify,
             lock_dir,
@@ -1392,15 +1462,23 @@ impl RealHelper {
             keep_alive: None,
             host,
             children: Vec::new(),
+            failed: 0,
+            entry,
+            said_entry: None,
         })
     }
 
-    /// Reaps the started hosts that have ended.
+    /// Reaps the started hosts that have ended, counting those that
+    /// failed.
     fn reap(&mut self) {
+        let failed = &mut self.failed;
         self.children.retain_mut(|child| match child.try_wait() {
             Ok(None) => true,
             Ok(Some(status)) => {
                 tracing::info!(code = status.code(), "a started host ended");
+                if ended_failed(status) {
+                    *failed += 1;
+                }
                 false
             }
             Err(error) => {
@@ -1430,6 +1508,8 @@ impl RealHelper {
                     seen.node_lost |= read.node_lost;
                     seen.dir_lost |= read.dir_lost;
                     seen.dev_lost |= read.dev_lost;
+                    seen.changes.entry |= read.changes.entry;
+                    seen.autostart_lost |= read.autostart_lost;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => break,
@@ -1463,7 +1543,35 @@ impl RealHelper {
                 ),
             }
         }
+        if seen.autostart_lost {
+            if let Some(old) = self.watches.autostart.take() {
+                remove_watch(&self.inotify, old);
+            }
+            if let Some(dir) = self.entry.as_deref().and_then(Path::parent) {
+                self.watches.autostart = watch_autostart(&self.inotify, dir);
+            }
+        }
     }
+}
+
+/// The watch on the `autostart` directory `dir`, which is never made here;
+/// a failure is warned and leaves none.
+fn watch_autostart(inotify: &File, dir: &Path) -> Option<i32> {
+    add_watch(inotify, dir, AUTOSTART_EVENTS)
+        .inspect_err(|errno| {
+            tracing::warn!(
+                errno = errno.0,
+                "the autostart directory cannot be watched; the entry is checked before each start of a host"
+            );
+        })
+        .ok()
+}
+
+/// Whether a reaped host failed: an exit code other than 0, or a signal.
+/// An exit 0 (the host's "already running", `garim-app`'s `start.rs`) is
+/// not a failure.
+fn ended_failed(status: ExitStatus) -> bool {
+    !status.success()
 }
 
 impl HelperSystem for RealHelper {
@@ -1551,6 +1659,20 @@ impl HelperSystem for RealHelper {
         Ok(())
     }
 
+    fn failed_hosts(&mut self) -> usize {
+        self.reap();
+        std::mem::take(&mut self.failed)
+    }
+
+    fn entry_present(&mut self) -> bool {
+        crate::helper::entry_present_of(self.entry.as_deref(), &mut self.said_entry)
+    }
+
+    fn has_display(&mut self) -> bool {
+        let named = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+        named("WAYLAND_DISPLAY") || named("DISPLAY")
+    }
+
     fn wait(&mut self, until: Option<Instant>) -> Wake {
         loop {
             self.reap();
@@ -1600,7 +1722,7 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
 
-    use super::{HoldingLock, LockTry, Mapping, Nodes, RealNodes};
+    use super::{HoldingLock, LockTry, Mapping, Nodes, RealNodes, ended_failed};
 
     /// A fresh directory under the system's temporary directory, removed
     /// when dropped.
@@ -1672,6 +1794,18 @@ mod tests {
         let scratch = Scratch::new("none");
         let _helper = scratch.held();
         assert!(!RealNodes::new(None).helper_holds());
+    }
+
+    /// A host killed by a signal failed as much as one that exited non-zero;
+    /// an exit 0 did not fail (wait statuses as `waitpid` gives them).
+    #[test]
+    fn a_host_ended_by_a_signal_counts_as_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        assert!(ended_failed(ExitStatus::from_raw(libc::SIGKILL)));
+        assert!(ended_failed(ExitStatus::from_raw(libc::SIGSEGV)));
+        assert!(ended_failed(ExitStatus::from_raw(1 << 8)));
+        assert!(!ended_failed(ExitStatus::from_raw(0)));
     }
 
     #[test]

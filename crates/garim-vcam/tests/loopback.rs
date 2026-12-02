@@ -1079,13 +1079,15 @@ const HELD: &str = "Garim Camera's device is held with the placeholder";
 const LET_GO: &str = "Garim Camera's device is let go to the host";
 /// Its line when another writer streams to the device.
 const WAITING: &str = "another writer feeds Garim Camera's device";
+/// Its line when its autostart entry is gone and it ends.
+const ENDED: &str = "the camera helper's autostart entry is gone; the helper ends";
 /// The line the stand-in host's shell prints first.
 const HOST_STARTED: &str = "host-started pid=";
 
 #[test]
 fn the_helper_log_lines_these_rows_match_are_its_own() {
     let helper = include_str!("../src/linux/helper.rs");
-    for line in [HELD, LET_GO, WAITING] {
+    for line in [HELD, LET_GO, WAITING, ENDED] {
         assert!(helper.contains(&format!("\"{line}")), "{line:?}");
     }
 }
@@ -1108,6 +1110,18 @@ impl Home {
         assert!(path.is_absolute(), "{}", path.display());
         std::fs::create_dir_all(path.join("garim")).unwrap();
         Home { path }
+    }
+
+    /// The helper's autostart entry in this configuration home.
+    fn entry(&self) -> PathBuf {
+        self.path.join("autostart/garim-camera-helper.desktop")
+    }
+
+    /// Writes the entry as the host does when the setting is turned on
+    /// (its text does not matter to the helper: only its existence).
+    fn write_entry(&self) {
+        std::fs::create_dir_all(self.path.join("autostart")).unwrap();
+        std::fs::write(self.entry(), "[Desktop Entry]\n").unwrap();
     }
 
     /// The host's one-instance lock file in this directory.
@@ -1187,9 +1201,34 @@ impl HelperRun {
 
     /// As [`HelperRun::start`], with a start allowance of `allowance_ms`.
     fn start_with(home: &Home, allowance_ms: u64, host: &[String]) -> HelperRun {
-        let mut child = Command::new(helper_binary())
+        HelperRun::spawn(home, allowance_ms, None, true, host)
+    }
+
+    /// The helper with `--config-home config_home` when given (then it
+    /// compares that directory with its own and watches its entry), and
+    /// with `DISPLAY` set when `display` (a helper with no display variable
+    /// starts no host). `WAYLAND_DISPLAY` is never passed on.
+    fn spawn(
+        home: &Home,
+        allowance_ms: u64,
+        config_home: Option<&Path>,
+        display: bool,
+        host: &[String],
+    ) -> HelperRun {
+        let mut command = Command::new(helper_binary());
+        command
             .env("XDG_CONFIG_HOME", &home.path)
-            .args(["--start-allowance-ms", &allowance_ms.to_string(), "--"])
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY");
+        if display {
+            command.env("DISPLAY", ":garim-test");
+        }
+        command.args(["--start-allowance-ms", &allowance_ms.to_string()]);
+        if let Some(dir) = config_home {
+            command.arg("--config-home").arg(dir);
+        }
+        let mut child = command
+            .arg("--")
             .args(host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1276,8 +1315,39 @@ impl HelperRun {
         self.seen.iter().filter(|line| line.contains(text)).count()
     }
 
-    /// Ends the helper alone with `SIGTERM`, as the service manager does,
-    /// and waits for it.
+    /// Waits, at most `PATIENCE`, for the helper to exit by itself; its
+    /// exit code. Its standard error closes when it exits (the rows that
+    /// call this start no host to share it), which ends `lines`; the exit
+    /// is then collected with `try_wait`, which may need a few tries while
+    /// the kernel finishes the exit. Fails after `PATIENCE` in either part.
+    fn exit_code(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    panic!(
+                        "the helper did not exit within {PATIENCE:?}: {:?}",
+                        self.seen
+                    )
+                }
+            }
+        }
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the helper closed its output but did not exit within {PATIENCE:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Ends the helper alone with `SIGTERM` and waits for it.
     fn terminate(&mut self) {
         signal(self.child.id(), libc::SIGTERM);
         self.child.wait().unwrap();
@@ -1694,4 +1764,93 @@ fn a_host_beside_a_foreign_writer_does_not_rest() {
     host.wait_for("start_error=WaitForDevice");
     host.assert_no_line("resting", Duration::from_millis(ALLOWANCE_MS));
     assert_eq!(helper.count(HELD), 0, "{:?}", helper.seen);
+}
+
+// --- the start by a reader: the autostart entry and the display -------------
+
+/// The module's sysfs `state` of `device`: `capture` while a writer
+/// streams (or `keep_format` is set, which the helper's take clears),
+/// `output` with no writer.
+fn device_state(device: &Device) -> String {
+    let state = format!("/sys/class/video4linux/video{}/state", device.number);
+    std::fs::read_to_string(state).unwrap().trim().to_string()
+}
+
+/// The helper started as its entry starts it, with its own configuration
+/// home: it holds the device; removing the entry lets the device go and
+/// the helper exits 0. The state is read after the `ENDED` line and before
+/// the exit is collected; the helper says that line only after it has let
+/// the device go (`Helper::end`), so the order "let go, then the line" is
+/// proven by the scripted test
+/// `a_helper_whose_entry_is_gone_lets_the_device_go_and_ends` and this row
+/// shows the device free while the process may still be there.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn removing_the_entry_lets_the_device_go_and_ends_the_helper() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    home.write_entry();
+    let mut helper = HelperRun::spawn(&home, ALLOWANCE_MS, Some(&home.path), true, &idle_host());
+    helper.wait_for(HELD);
+    std::fs::remove_file(home.entry()).unwrap();
+    helper.wait_for(ENDED);
+    assert_eq!(device_state(&device), "output", "a writer is left");
+    assert_eq!(helper.exit_code(), Some(0), "{:?}", helper.seen);
+    assert_eq!(helper.count(HOST_STARTED), 0, "{:?}", helper.seen);
+}
+
+/// The host's own rewrite: a sibling renamed over the entry. The entry
+/// exists at every instant, so the helper goes on holding the device.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn an_entry_rewritten_by_rename_does_not_end_the_helper() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    home.write_entry();
+    let mut helper = HelperRun::spawn(&home, ALLOWANCE_MS, Some(&home.path), true, &idle_host());
+    helper.wait_for(HELD);
+    let sibling = home.path.join("autostart/garim-camera-helper.desktop.123");
+    std::fs::write(&sibling, "[Desktop Entry]\nHidden=false\n").unwrap();
+    std::fs::rename(&sibling, home.entry()).unwrap();
+    helper.assert_no_line(ENDED, Duration::from_millis(ALLOWANCE_MS));
+    assert_eq!(device_state(&device), "capture", "the device is not held");
+    assert_eq!(helper.count(LET_GO), 0, "{:?}", helper.seen);
+}
+
+/// The `autostart` directory removed with the entry in it: the helper's
+/// watch on it is lost, the entry is checked, and the helper ends.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_removed_autostart_directory_ends_the_helper() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    home.write_entry();
+    let mut helper = HelperRun::spawn(&home, ALLOWANCE_MS, Some(&home.path), true, &idle_host());
+    helper.wait_for(HELD);
+    std::fs::remove_dir_all(home.path.join("autostart")).unwrap();
+    helper.wait_for(ENDED);
+    assert_eq!(device_state(&device), "output", "a writer is left");
+    assert_eq!(helper.exit_code(), Some(0), "{:?}", helper.seen);
+}
+
+/// With no display variable the helper holds the device for a reader and
+/// starts no host: the reader gets the placeholder for longer than the
+/// allowance.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn with_no_display_a_reader_gets_the_placeholder_and_no_host_is_started() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut helper = HelperRun::spawn(&home, ALLOWANCE_MS, None, false, &idle_host());
+    helper.wait_for(HELD);
+    let reader = Reader::start(&device, 90);
+    let frames = reader.until(Instant::now() + Duration::from_millis(2 * ALLOWANCE_MS));
+    assert!(
+        frames.iter().all(|frame| frame.counts.whole(NEUTRAL)),
+        "{}",
+        timeline(&frames, NEUTRAL)
+    );
+    assert!(!frames.is_empty());
+    assert_eq!(helper.count(HOST_STARTED), 0, "{:?}", helper.seen);
+    assert_eq!(helper.count(LET_GO), 0, "{:?}", helper.seen);
 }
