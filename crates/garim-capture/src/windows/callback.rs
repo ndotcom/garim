@@ -3,19 +3,36 @@
 //! Foundation's work-queue threads run for each sample, and the state they
 //! share with the owner thread and the timeout hook.
 //!
+//! The state is in two layers. One [`Shared`] lives as long as the camera:
+//! the publisher, the layout, the counters, the lost word and the number of
+//! the current session. Each reader the owner builds gets a fresh
+//! [`Session`] of its own (its number, `stopped`, `pending`, the running
+//! count and the flush), held by that reader's callback object, so a late
+//! callback of a reader a reopen replaced writes only its own session's
+//! cells. Where the layers meet, the session number decides: `publish` and
+//! `lose` compare it with the current one under the publisher's lock, which
+//! the owner advances under that same lock (`Shared::advance`), and the
+//! reader slot holds the number beside the reader, compared under the
+//! slot's lock. No project read fences an old reader's callbacks on a
+//! restart; holding one lock across a delivery is Chromium's idea
+//! (`media/capture/video/win/video_capture_device_mf_win.cc` L847-911 at
+//! 7d89ae6), applied here to the session number.
+//!
 //! Invariants:
 //! - the next sample is requested only while the reader slot's lock is
-//!   held, and close sets `closing` and takes the reader under that same
-//!   lock, so no request is made after the take;
+//!   held, and only for the session whose number is beside the reader, while
+//!   that session is not stopped and the camera's drop has not begun;
 //! - a callback entered again on a thread already inside one never takes a
-//!   lock: it sets `closing` and stores why the stream is `lost`, and the
+//!   lock: it stops its session and stores why the stream is lost, and the
 //!   stream ends through the timeout hook instead of deadlocking;
 //! - every callback body runs inside `catch_unwind`: a panic publishes
-//!   nothing, sets `closing`, stores `Other` as `lost` (unless a kind is
-//!   stored already), fails the receivers and returns;
-//! - every error that ends the stream (`lose`) sets `closing` as well, so
-//!   no later callback publishes or requests;
-//! - the first kind stored in `lost` stays, and the receivers and the
+//!   nothing, stops its session, stores `Other` as lost for it (unless a
+//!   kind is stored already), fails the receivers and returns;
+//! - every error that ends a session (`lose`) stops it as well, so no later
+//!   callback of it publishes or requests;
+//! - an old session neither publishes, fails the receivers, marks the lost
+//!   word of the current session, nor drives the current reader;
+//! - the first kind stored for a session stays, and the receivers and the
 //!   timeout hook both report that kind;
 //! - every lock is taken with poison recovered: each write under one is a
 //!   single statement or a `Publisher` call that leaves it consistent;
@@ -27,7 +44,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
@@ -46,6 +63,8 @@ use windows_core::implement;
 
 use super::available::Ready;
 use super::clock::capture_now;
+use super::owner::Configured;
+use super::reopen::Counts;
 use super::sample::with_picture;
 use super::types::{SampleLayout, sample_layout};
 use crate::handoff::{Publisher, TimeoutHook};
@@ -90,14 +109,15 @@ pub(crate) fn kind_of_status(status: HRESULT) -> CaptureErrorKind {
     }
 }
 
-/// Why the stream is lost, or that it is not: one cell shared by the
-/// callback, the owner thread and the timeout hook, which exists before the
-/// publisher does.
+/// Why a session's stream ended, and which session is current: shared by
+/// the callbacks, the owner thread and the timeout hook, which exists
+/// before the publisher does. Lock-free, so a re-entered callback, which
+/// must take none of Garim's locks, may store a kind.
 ///
-/// The first kind stored stays: the first error is the cause, and the
-/// errors after it are its consequences. Go's `errgroup` `Group.Wait`
-/// likewise "returns the first non-nil error (if any) from them"
-/// (<https://pkg.go.dev/golang.org/x/sync/errgroup>), and Java's
+/// The first kind stored for a session stays: the first error is the
+/// cause, and the errors after it are its consequences. Go's `errgroup`
+/// `Group.Wait` likewise "returns the first non-nil error (if any) from
+/// them" (<https://pkg.go.dev/golang.org/x/sync/errgroup>), and Java's
 /// `CompletableFuture.completeExceptionally` acts only "If not already
 /// completed"
 /// (<https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/CompletableFuture.html>).
@@ -105,26 +125,195 @@ pub(crate) fn kind_of_status(status: HRESULT) -> CaptureErrorKind {
 /// agree because `lose` sends the kind stored here, not the one it was
 /// given.
 ///
-/// `OnceLock::get` "never blocks" (std's documentation), which the hook,
-/// on a consumer thread, needs. `set` "May block if another thread is
-/// currently attempting to initialize the cell", and that thread is only
-/// ever storing a kind here: it calls out to nothing and holds the cell for
-/// that store alone, so the re-entered callback, which must take none of
-/// Garim's locks, may use it.
+/// A kind belongs to one session, so a reopen needs no reset: a kind of
+/// another session reads as none, and an old session's late error cannot
+/// mark the current one.
 #[derive(Default)]
-pub(crate) struct Lost(OnceLock<CaptureErrorKind>);
+pub(crate) struct Lost {
+    /// `(session << 8) | code`; code 0 is "not lost", 1 to 6 the kinds.
+    /// Wraps after 2^56 sessions, which no camera reaches (one per reopen).
+    word: AtomicU64,
+    /// The current session's number; advanced by the owner thread only,
+    /// under the publisher's lock (`Shared::advance`).
+    current: AtomicU64,
+}
 
 impl Lost {
-    /// Stores `kind` if nothing was lost yet, and returns the kind that is
-    /// stored: `kind`, or the one stored before it.
-    pub(crate) fn set(&self, kind: CaptureErrorKind) -> CaptureErrorKind {
-        let _ = self.0.set(kind);
-        self.0.get().copied().unwrap_or(kind)
+    /// Stores `kind` for `session` unless a kind is stored for it already
+    /// (the first error is the cause) or the word holds a later session's.
+    /// Returns the kind stored for `session`: `kind`, or the earlier one.
+    pub(crate) fn set(&self, session: u64, kind: CaptureErrorKind) -> CaptureErrorKind {
+        let mut word = self.word.load(SeqCst);
+        loop {
+            let held = word >> 8;
+            if held > session {
+                return kind;
+            }
+            if let Some(stored) = kind_of_code(word & 0xFF).filter(|_| held == session) {
+                return stored;
+            }
+            let new = (session << 8) | code(kind);
+            match self.word.compare_exchange_weak(word, new, SeqCst, SeqCst) {
+                Ok(_) => return kind,
+                Err(now) => word = now,
+            }
+        }
     }
 
-    /// The kind stored, or `None` while the stream is not lost.
+    /// The current session's kind, or `None` while it is not lost.
     pub(crate) fn get(&self) -> Option<CaptureErrorKind> {
-        self.0.get().copied()
+        let word = self.word.load(SeqCst);
+        if word >> 8 != self.current() {
+            return None;
+        }
+        kind_of_code(word & 0xFF)
+    }
+
+    /// The current session's number.
+    pub(crate) fn current(&self) -> u64 {
+        self.current.load(SeqCst)
+    }
+
+    /// Makes the next session current; the owner thread calls it only
+    /// under the publisher's lock (`Shared::advance`).
+    pub(crate) fn advance(&self) {
+        self.current.fetch_add(1, SeqCst);
+    }
+}
+
+/// Each kind's code in the lost word, 0 being "not lost" and every code
+/// below 256. Both directions come from this one list, and `code`'s match
+/// is exhaustive, so a new kind does not compile until it has its line
+/// here.
+macro_rules! lost_codes {
+    ($($kind:ident = $code:literal),+ $(,)?) => {
+        fn code(kind: CaptureErrorKind) -> u64 {
+            match kind {
+                $(CaptureErrorKind::$kind => $code,)+
+            }
+        }
+
+        /// The kind of `code`, `None` for 0 ("not lost") or an unknown code.
+        fn kind_of_code(code: u64) -> Option<CaptureErrorKind> {
+            match code {
+                $($code => Some(CaptureErrorKind::$kind),)+
+                _ => None,
+            }
+        }
+    };
+}
+
+lost_codes! {
+    Permission = 1,
+    NotFound = 2,
+    Busy = 3,
+    FormatNotOffered = 4,
+    Timeout = 5,
+    Other = 6,
+}
+
+/// One session's cells: made fresh by the owner thread for each reader it
+/// builds and held by that reader's callback object; written only by that
+/// callback and the owner, so a late callback of an old reader cannot stop,
+/// un-pend or flush a newer session.
+///
+/// `stopped` and `running` are a Dekker pair: the owner stores `stopped`
+/// and then reads `running` (`wait_drained`), a callback adds itself to
+/// `running` and then reads `stopped` (`read_sample`). Both are `SeqCst`,
+/// so either the owner sees the callback counted or the callback sees the
+/// stop; the session comparison under the publisher's lock is the
+/// backstop.
+pub(crate) struct Session {
+    number: u64,
+    /// Set by the owner before a drain, by `lose`, or by a re-entered
+    /// callback.
+    stopped: AtomicBool,
+    /// A `ReadSample` was made whose `OnReadSample` has not come yet.
+    pending: AtomicBool,
+    /// `OnReadSample` calls of this session running now, on any thread.
+    running: AtomicUsize,
+    /// Set by this session's `OnFlush`; with `changed`, what a drain waits
+    /// on. A callback that leaves a stopped session also notifies it.
+    flushed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Session {
+    pub(crate) fn new(number: u64) -> Session {
+        Session {
+            number,
+            stopped: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            running: AtomicUsize::new(0),
+            flushed: Mutex::new(false),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// No callback of this session publishes or requests after it sees
+    /// this.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, SeqCst);
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped.load(SeqCst)
+    }
+
+    /// Whether a `ReadSample` is outstanding (no `OnReadSample` for it yet).
+    pub(crate) fn pending(&self) -> bool {
+        self.pending.load(Acquire)
+    }
+
+    /// How many `OnReadSample` calls of this session are running now.
+    pub(crate) fn running(&self) -> usize {
+        self.running.load(SeqCst)
+    }
+
+    /// Whether `OnFlush` has come.
+    #[cfg(test)]
+    pub(crate) fn flushed(&self) -> bool {
+        *lock(&self.flushed)
+    }
+
+    /// `OnFlush`'s body: marks the flush come and wakes the drain.
+    pub(crate) fn note_flushed(&self) {
+        *lock(&self.flushed) = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `bound` until this session's flush has come and none of
+    /// its callbacks runs; whether both hold. Microsoft says `OnFlush` is
+    /// "called when the IMFSourceReader::Flush method completes"
+    /// (`IMFSourceReaderCallback::OnFlush`) and nothing about a callback
+    /// already running, so the running count is waited for too.
+    ///
+    /// No wake-up is lost: the predicate is read holding the flush's
+    /// mutex; `leave` takes that mutex before it notifies; and a `leave`
+    /// that read `stopped` as false comes before the owner's stop in the
+    /// `SeqCst` order, so the owner's later read sees the lower count.
+    pub(crate) fn wait_drained(&self, bound: Duration) -> bool {
+        let flushed = lock(&self.flushed);
+        let (flushed, _) = self
+            .changed
+            .wait_timeout_while(flushed, bound, |flushed| {
+                !*flushed || self.running.load(SeqCst) > 0
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        *flushed && self.running.load(SeqCst) == 0
+    }
+
+    /// Counts a callback out. Only after a stop does anyone wait, so the
+    /// frame path takes no lock here.
+    fn leave(&self) {
+        if self.running.fetch_sub(1, SeqCst) == 1 && self.stopped.load(SeqCst) {
+            drop(lock(&self.flushed));
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -143,8 +332,13 @@ pub(crate) struct Reader(pub(crate) IMFSourceReader);
 // otherwise (tested by
 // `the_owner_thread_fails_outside_the_multithreaded_apartment`). Calls are
 // serialised besides: the owner thread configures the reader before it
-// enters `Shared`'s slot; while it is there every call to it is made under
-// the slot's mutex; once taken out only the owner thread holds it.
+// enters `Shared`'s slot; while it is in the slot, beside its session's
+// number, every call to it is made under the slot's mutex; once taken out
+// only the owner thread holds it. The owner's first request of a session
+// is made under that mutex too, and relies on asynchronous delivery: Media
+// Foundation runs `OnReadSample` on its work-queue threads, never
+// synchronously inside that `ReadSample` on the owner thread (a callback
+// re-entered on a callback thread is handled by `INSIDE`).
 // Nothing else in the backend is shared this way: the activation object
 // and the media source never leave the owner thread.
 unsafe impl Send for Reader {}
@@ -229,47 +423,58 @@ impl Requester {
     }
 }
 
+/// Where the tests stall a callback (test builds only).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stall {
+    /// At the very start, before the callback counts itself as running.
+    Entered,
+    /// After the count, before the stop is read.
+    Counted,
+    /// Just before `publish` or `lose` takes the publisher's lock.
+    Publishing,
+}
+
 /// What the callback's threads, the owner thread and the timeout hook
-/// share. Counters are `Relaxed`: read for diagnostics only.
+/// share for the camera's whole life, across every reopen. Counters are
+/// `Relaxed`: read for diagnostics only.
 pub(crate) struct Shared {
     ready: Ready,
     /// `None` once closed; a late callback publishes nothing.
     publisher: Mutex<Option<Publisher>>,
-    /// `None` before open and from close on; empty means closing.
-    pub(crate) reader: Mutex<Option<Requester>>,
+    /// The current reader and its session's number; `None` before open,
+    /// between a reopen's take and its build, and from close on.
+    pub(crate) reader: Mutex<Option<(u64, Requester)>>,
     /// How samples of the current type are read.
     layout: Mutex<SampleLayout>,
-    /// Set by close (under the reader lock) or by a re-entered callback.
-    pub(crate) closing: AtomicBool,
-    /// A sample reached `publish` while the publisher was in place (set
-    /// before the sample is read, so a refused sample counts; a callback
-    /// after the publisher was taken does not). That last case is only a
-    /// race inside close: after a real close `closing` stops the callback
-    /// before `publish`, and no camera is left to ask the diagnostics of.
-    /// A refused sample counts because `Diagnostics::last_buffer_code`
-    /// names "the last buffer that arrived", as the other two backends
-    /// record it, before the buffer is checked: `macos/delegate.rs`
-    /// `on_pixel_buffer` stores the code (`note_code`) and the matrix
-    /// before the buffer is locked, and `linux/stream.rs` `dequeue` sets
-    /// `seen` once a dequeued buffer's index is known, before the picture
-    /// is read or refused.
+    /// The configuration of the current session, for the diagnostics;
+    /// `Some` from the first session's first request on.
+    configured: Mutex<Option<Configured>>,
+    /// The camera's drop has begun (the owner's `close_asked`): no sample
+    /// is requested from then on.
+    closed: Arc<AtomicBool>,
+    /// A sample reached `publish` while the publisher was in place and its
+    /// session was current (set before the sample is read, so a refused
+    /// sample counts; a callback after the publisher was taken does not).
+    /// Cleared when a reopen advances the session. A refused sample counts
+    /// because `Diagnostics::last_buffer_code` names "the last buffer that
+    /// arrived", as the other two backends record it, before the buffer is
+    /// checked: `macos/delegate.rs` `on_pixel_buffer` stores the code
+    /// (`note_code`) and the matrix before the buffer is locked, and
+    /// `linux/stream.rs` `dequeue` sets `seen` once a dequeued buffer's
+    /// index is known, before the picture is read or refused.
     arrived: AtomicBool,
-    /// Why the stream ended, once it has; shared with the timeout hook.
+    /// Why a session ended, and which session is current; shared with the
+    /// timeout hook.
     lost: Arc<Lost>,
-    /// Set by `OnFlush`; close waits on it.
-    flushed: Mutex<bool>,
-    flush_done: Condvar,
-    /// Samples the frame path could not read.
+    /// Samples the frame path could not read, over every session.
     pub(crate) skipped: AtomicU64,
-    /// Callbacks entered on a thread already inside one.
+    /// Callbacks entered on a thread already inside one, over every session.
     pub(crate) re_entered: AtomicU64,
-    /// A `ReadSample` was made whose `OnReadSample` has not come yet.
-    pending: AtomicBool,
-    /// `OnReadSample` calls running now, on any thread.
-    in_callback: AtomicUsize,
-    /// Run at the start of every callback's work (tests stall it there).
+    /// Run at the callback's stall points with the session's number (tests
+    /// block it there). `OnceLock::get` takes no lock and allocates nothing.
     #[cfg(test)]
-    pub(crate) on_callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    pub(crate) stall: OnceLock<Box<dyn Fn(Stall, u64) + Send + Sync>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -282,38 +487,85 @@ impl Shared {
         publisher: Publisher,
         layout: SampleLayout,
         lost: Arc<Lost>,
+        closed: Arc<AtomicBool>,
     ) -> Shared {
         Shared {
             ready,
             publisher: Mutex::new(Some(publisher)),
             reader: Mutex::new(None),
             layout: Mutex::new(layout),
-            closing: AtomicBool::new(false),
+            configured: Mutex::new(None),
+            closed,
             arrived: AtomicBool::new(false),
             lost,
-            flushed: Mutex::new(false),
-            flush_done: Condvar::new(),
             skipped: AtomicU64::new(0),
             re_entered: AtomicU64::new(0),
-            pending: AtomicBool::new(false),
-            in_callback: AtomicUsize::new(0),
             #[cfg(test)]
-            on_callback: Mutex::new(None),
+            stall: OnceLock::new(),
         }
     }
 
-    /// The layout samples are read by from now on (open, after the read-back
-    /// and before the first request).
+    #[cfg(test)]
+    fn stall_at(&self, at: Stall, session: u64) {
+        if let Some(stall) = self.stall.get() {
+            stall(at, session);
+        }
+    }
+
+    /// The current session's number: the one the owner thread gives the
+    /// next session it builds.
+    pub(crate) fn current_session(&self) -> u64 {
+        self.lost.current()
+    }
+
+    /// The reset of a reopen, under the publisher's lock: the session
+    /// number advances, `arrived` is cleared, `capture(Timeout)` goes in
+    /// every mailbox (which starts a new capture generation), and the
+    /// counts are read, so an old session's error posted before is counted
+    /// before the baseline. Returns `(published, failed)`.
+    pub(crate) fn advance(&self, counts: &Counts) -> (u64, u64) {
+        let mut publisher = lock(&self.publisher);
+        self.lost.advance();
+        self.arrived.store(false, Release);
+        if let Some(publisher) = publisher.as_mut() {
+            publisher.fail(StageError::capture(CaptureErrorKind::Timeout));
+        }
+        counts.now()
+    }
+
+    /// Puts `error` in every mailbox while the publisher is in place.
+    pub(crate) fn fail(&self, error: StageError) {
+        if let Some(publisher) = lock(&self.publisher).as_mut() {
+            publisher.fail(error);
+        }
+    }
+
+    /// The configuration a session was built with: its layout is what
+    /// samples are read by from now on (before the first request), and the
+    /// diagnostics report it.
+    pub(crate) fn set_configured(&self, configured: Configured) {
+        self.set_layout(configured.layout);
+        *lock(&self.configured) = Some(configured);
+    }
+
+    /// The configuration of the current session, or of the last one built
+    /// when a reopen's build failed; `None` before the first. A copy, made
+    /// under its own lock.
+    pub(crate) fn configured(&self) -> Option<Configured> {
+        *lock(&self.configured)
+    }
+
+    /// The layout samples are read by from now on.
     pub(crate) fn set_layout(&self, layout: SampleLayout) {
         *lock(&self.layout) = layout;
     }
 
     /// The layout samples are read by, for the diagnostics: `None` until a
-    /// sample reached `publish` with the publisher in place; then the
-    /// layout that sample was read by and, after a type change, the new
-    /// type from that change on, whether or not a sample of it has arrived
-    /// yet. The layout's lock is taken for a copy and released here, so it
-    /// never nests in another.
+    /// sample of the current session reached `publish` with the publisher
+    /// in place; then the layout that sample was read by and, after a type
+    /// change, the new type from that change on, whether or not a sample
+    /// of it has arrived yet. The layout's lock is taken for a copy and
+    /// released here, so it never nests in another.
     ///
     /// This backend reads every sample by the reader's current type, which
     /// `follow_type_change` re-reads on the type-changed flags. Microsoft
@@ -343,37 +595,19 @@ impl Shared {
             .map_or(0, Publisher::dropped_frames)
     }
 
-    /// Waits up to `bound` for `OnFlush`; whether it came.
-    pub(crate) fn wait_flushed(&self, bound: Duration) -> bool {
-        let flushed = lock(&self.flushed);
-        let (flushed, _) = self
-            .flush_done
-            .wait_timeout_while(flushed, bound, |flushed| !*flushed)
-            .unwrap_or_else(PoisonError::into_inner);
-        *flushed
+    /// Fills the reader slot with `session`'s reader (before its first
+    /// request).
+    pub(crate) fn put_reader(&self, session: u64, requester: Requester) {
+        *lock(&self.reader) = Some((session, requester));
     }
 
-    /// Whether a `ReadSample` is outstanding (no `OnReadSample` for it yet).
-    pub(crate) fn pending(&self) -> bool {
-        self.pending.load(Acquire)
-    }
-
-    /// How many `OnReadSample` calls are running now.
-    pub(crate) fn in_callback(&self) -> usize {
-        self.in_callback.load(Acquire)
-    }
-
-    /// Fills the reader slot (open, before the first request).
-    pub(crate) fn put_reader(&self, requester: Requester) {
-        *lock(&self.reader) = Some(requester);
-    }
-
-    /// Close's first step: sets `closing` and takes the reader under the
-    /// slot's lock, so no callback requests a sample after this returns.
+    /// Takes the reader out of its slot, under the lock every request is
+    /// made under, so no request follows the take. It stops nothing: every
+    /// caller stops the reader's session first (`stop_session`,
+    /// `release_built`), since a taken reader's callbacks of a session not
+    /// stopped could still publish.
     pub(crate) fn take_reader(&self) -> Option<Requester> {
-        let mut slot = lock(&self.reader);
-        self.closing.store(true, Release);
-        slot.take()
+        lock(&self.reader).take().map(|(_, requester)| requester)
     }
 
     /// Takes the publisher; dropping it closes every receiver.
@@ -387,29 +621,36 @@ impl Shared {
         lock(&self.publisher).is_some()
     }
 
-    /// Whether `OnFlush` has come.
-    #[cfg(test)]
-    pub(crate) fn flushed(&self) -> bool {
-        *lock(&self.flushed)
-    }
-
-    /// The stream is over: `closing` so no later callback publishes or
-    /// requests; `kind` stored in `lost` unless a kind is stored already;
-    /// and the stored kind, which the timeout hook also reports, for every
-    /// receiver.
-    fn lose(&self, kind: CaptureErrorKind) {
-        self.closing.store(true, Release);
-        let stored = self.lost.set(kind);
-        if let Some(publisher) = lock(&self.publisher).as_mut() {
+    /// `session`'s stream is over: it is stopped so no later callback of it
+    /// publishes or requests; `kind` is stored for it unless a kind is
+    /// stored already; and, while it is still the current session, the
+    /// stored kind, which the timeout hook also reports, goes to every
+    /// receiver. An old session fails nothing.
+    fn lose(&self, session: &Session, kind: CaptureErrorKind) {
+        session.stop();
+        let stored = self.lost.set(session.number(), kind);
+        #[cfg(test)]
+        self.stall_at(Stall::Publishing, session.number());
+        let mut publisher = lock(&self.publisher);
+        if self.lost.current() != session.number() {
+            return;
+        }
+        if let Some(publisher) = publisher.as_mut() {
             publisher.fail(StageError::capture(stored));
         }
     }
 
-    /// Publishes the picture in `sample`, which arrived at `time`; a sample
-    /// that cannot be read is counted and skipped, never published.
-    fn publish(&self, sample: &IMFSample, time: CaptureTime) {
+    /// Publishes the picture in `sample`, which arrived at `time`, while
+    /// `session` is current; a sample that cannot be read is counted and
+    /// skipped, never published.
+    fn publish(&self, session: &Session, sample: &IMFSample, time: CaptureTime) {
         let layout = *lock(&self.layout);
+        #[cfg(test)]
+        self.stall_at(Stall::Publishing, session.number());
         let mut publisher = lock(&self.publisher);
+        if self.lost.current() != session.number() {
+            return;
+        }
         let Some(publisher) = publisher.as_mut() else {
             return;
         };
@@ -426,44 +667,46 @@ impl Shared {
     }
 
     /// Reads the current type again after a type change. False when the
-    /// callback must stop: the slot is empty (closing) or the type cannot
-    /// be read (lost).
-    fn follow_type_change(&self) -> bool {
+    /// callback must stop: the slot holds no reader of `session` (taken, or
+    /// replaced by a reopen) or the type cannot be read (lost).
+    fn follow_type_change(&self, session: &Session) -> bool {
         let slot = lock(&self.reader);
-        let Some(requester) = slot.as_ref() else {
+        let Some((_, requester)) = slot.as_ref().filter(|(n, _)| *n == session.number()) else {
             return false;
         };
         let current = requester.current_layout(self.ready);
         drop(slot);
         let Some(layout) = current else {
-            self.lose(CaptureErrorKind::Other);
+            self.lose(session, CaptureErrorKind::Other);
             return false;
         };
         *lock(&self.layout) = layout;
         true
     }
 
-    /// Requests the next sample while holding the slot's lock, which close
-    /// takes the reader under, so no request follows the take. True
-    /// when a request was made; a failed request ends the stream.
-    pub(crate) fn request_next(&self) -> bool {
+    /// Requests `session`'s next sample while holding the slot's lock,
+    /// which the reader is taken under, so no request follows the take.
+    /// Nothing is requested once the camera's drop has begun, once the
+    /// session is stopped, or when the slot holds another session's reader.
+    /// True when a request was made; a failed request ends the session.
+    pub(crate) fn request_next(&self, session: &Session) -> bool {
         let slot = lock(&self.reader);
-        if self.closing.load(Acquire) {
+        if self.closed.load(SeqCst) || session.stopped() {
             return false;
         }
-        let Some(requester) = slot.as_ref() else {
+        let Some((_, requester)) = slot.as_ref().filter(|(n, _)| *n == session.number()) else {
             return false;
         };
         // Set before the call: the callback may come on another thread
         // before `ReadSample` returns, and it clears the flag.
-        self.pending.store(true, Release);
+        session.pending.store(true, Release);
         let requested = requester.request();
         if requested.is_err() {
-            self.pending.store(false, Release);
+            session.pending.store(false, Release);
         }
         drop(slot);
         if requested.is_err() {
-            self.lose(CaptureErrorKind::Other);
+            self.lose(session, CaptureErrorKind::Other);
         }
         requested.is_ok()
     }
@@ -474,20 +717,27 @@ impl Shared {
 const ASK_INTERVAL_MS: u64 = 1000;
 
 /// The timeout hook's answer for a silent receiver: `NotFound` once the
-/// owner thread found the device no longer listed, the kind stored in
-/// `lost` once the stream is lost, else a plain timeout. Until the device
-/// is found missing it calls `ask` at most once a second, a lost stream
-/// included (an unplug ends the stream before it is found missing), and
-/// `ask` must only post a request to the owner thread, since it runs on a
-/// consumer thread. Never blocks, never calls Media Foundation.
+/// owner thread found the device no longer listed, the kind stored for the
+/// current session once it is lost, else a plain timeout. Every call first
+/// marks the stream as not delivering (`counts`, filled once the hand-off
+/// exists), as the macOS backend's hook does, so a reopen asked after a
+/// silence acts. Until the device is found missing it calls `ask` at most
+/// once a second, a lost stream included (an unplug ends the stream before
+/// it is found missing), and `ask` must only post a request to the owner
+/// thread, since it runs on a consumer thread. Never blocks, never calls
+/// Media Foundation, never fails a receiver itself.
 pub(crate) fn timeout_hook(
     lost: Arc<Lost>,
     listed: Arc<AtomicBool>,
+    counts: Arc<OnceLock<Counts>>,
     ask: Box<dyn Fn() + Send + Sync>,
 ) -> TimeoutHook {
     let last_ask = AtomicU64::new(0);
     Arc::new(move || {
-        if !listed.load(Acquire) {
+        if let Some(counts) = counts.get() {
+            counts.mark_not_delivering();
+        }
+        if !listed.load(SeqCst) {
             return Some(StageError::capture(CaptureErrorKind::NotFound));
         }
         let now = u64::try_from(capture_now().as_duration().as_millis())
@@ -512,24 +762,24 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Clears `INSIDE` when dropped, on return and on unwind alike.
-/// Also counts the call out of `in_callback`.
-struct Leave<'a>(&'a Shared);
+/// Counts the call out of its session's `running` and clears `INSIDE` when
+/// dropped, on return and on unwind alike.
+struct Leave<'a>(&'a Session);
 
 impl Drop for Leave<'_> {
     fn drop(&mut self) {
-        self.0.in_callback.fetch_sub(1, Release);
+        self.0.leave();
         INSIDE.with(|inside| inside.set(false));
     }
 }
 
-/// Runs `work`; a panic ends the stream as `Other` (unless a kind is
-/// stored already) and fails every receiver. The callback
-/// is called from Media Foundation's frames, which an unwind must never
-/// cross (as the macOS delegate's `guarded`).
-fn guarded(shared: &Shared, work: impl FnOnce()) {
+/// Runs `work`; a panic ends `session` as `Other` (unless a kind is stored
+/// for it already) and, while it is current, fails every receiver. The
+/// callback is called from Media Foundation's frames, which an unwind must
+/// never cross (as the macOS delegate's `guarded`).
+fn guarded(shared: &Shared, session: &Session, work: impl FnOnce()) {
     if catch_unwind(AssertUnwindSafe(work)).is_err() {
-        shared.lose(CaptureErrorKind::Other);
+        shared.lose(session, CaptureErrorKind::Other);
     }
 }
 
@@ -537,72 +787,80 @@ fn has(flags: u32, flag: MF_SOURCE_READER_FLAG) -> bool {
     flags & flag.0.cast_unsigned() != 0
 }
 
-/// `OnReadSample`'s body: errors end the stream, a type change is
+/// `OnReadSample`'s body: errors end the session, a type change is
 /// followed, a sample is published, and the next one requested.
-fn on_read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&IMFSample>) {
-    guarded(shared, || {
+fn on_read_sample(
+    shared: &Shared,
+    session: &Session,
+    status: HRESULT,
+    flags: u32,
+    sample: Option<&IMFSample>,
+) {
+    guarded(shared, session, || {
         if INSIDE.with(|inside| inside.replace(true)) {
             // Entered again under our own request: touch no lock.
             shared.re_entered.fetch_add(1, Relaxed);
-            shared.closing.store(true, Release);
-            // Not one of Garim's locks: `Lost`'s cell is held only for a
-            // store and calls out to nothing (see `Lost`).
-            shared.lost.set(kind_of_status(status));
+            session.stop();
+            shared.lost.set(session.number(), kind_of_status(status));
             // It answers the request just made, which is then not pending.
-            shared.pending.store(false, Release);
+            session.pending.store(false, Release);
             return;
         }
-        shared.in_callback.fetch_add(1, Release);
-        let _leave = Leave(shared);
+        #[cfg(test)]
+        shared.stall_at(Stall::Entered, session.number());
+        session.running.fetch_add(1, SeqCst);
+        let _leave = Leave(session);
         // This call answers the one outstanding request.
-        shared.pending.store(false, Release);
-        read_sample(shared, status, flags, sample);
+        session.pending.store(false, Release);
+        read_sample(shared, session, status, flags, sample);
     });
 }
 
-fn read_sample(shared: &Shared, status: HRESULT, flags: u32, sample: Option<&IMFSample>) {
+fn read_sample(
+    shared: &Shared,
+    session: &Session,
+    status: HRESULT,
+    flags: u32,
+    sample: Option<&IMFSample>,
+) {
     #[cfg(test)]
-    if let Some(on_callback) = lock(&shared.on_callback).as_ref() {
-        on_callback();
-    }
-    if shared.closing.load(Acquire) {
+    shared.stall_at(Stall::Counted, session.number());
+    if session.stopped() {
         return;
     }
     if status.is_err() {
-        shared.lose(kind_of_status(status));
+        shared.lose(session, kind_of_status(status));
         return;
     }
     if has(flags, MF_SOURCE_READERF_ERROR) || has(flags, MF_SOURCE_READERF_ENDOFSTREAM) {
-        shared.lose(CaptureErrorKind::Other);
+        shared.lose(session, CaptureErrorKind::Other);
         return;
     }
     let changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)
         || has(flags, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
-    if changed && !shared.follow_type_change() {
+    if changed && !shared.follow_type_change(session) {
         return;
     }
     if let Some(sample) = sample.filter(|_| !has(flags, MF_SOURCE_READERF_STREAMTICK)) {
         // Stamped on arrival (ADR-0017).
-        shared.publish(sample, capture_now());
+        shared.publish(session, sample, capture_now());
     }
-    shared.request_next();
+    shared.request_next(session);
 }
 
-/// `OnFlush`'s body: marks the reader flushed and wakes close.
-fn on_flush(shared: &Shared) {
-    guarded(shared, || {
-        *lock(&shared.flushed) = true;
-        shared.flush_done.notify_all();
-    });
-}
-
-/// The callback object the Source Reader is given
-/// (`MF_SOURCE_READER_ASYNC_CALLBACK`): a thin forwarder to the
-/// functions above, each of which runs inside `catch_unwind`, so no unwind
-/// crosses Media Foundation's frames. Every method returns `S_OK`, as
-/// Microsoft's and Qt's callbacks do.
+/// The callback object one reader is given
+/// (`MF_SOURCE_READER_ASYNC_CALLBACK`): a thin forwarder to the functions
+/// above for its own session, each of which runs inside `catch_unwind`, so
+/// no unwind crosses Media Foundation's frames. Every method returns
+/// `S_OK`, as Microsoft's and Qt's callbacks do. The owner thread makes it
+/// with the session's cells; the fields are reachable so the tests'
+/// scripted builder can hand this plain value (which is `Send`, unlike the
+/// COM interface) to the thread that delivers.
 #[implement(IMFSourceReaderCallback)]
-pub(crate) struct Callback(pub(crate) Arc<Shared>);
+pub(crate) struct Callback {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) session: Arc<Session>,
+}
 
 impl IMFSourceReaderCallback_Impl for Callback_Impl {
     fn OnReadSample(
@@ -613,19 +871,20 @@ impl IMFSourceReaderCallback_Impl for Callback_Impl {
         _timestamp: i64,
         sample: Ref<IMFSample>,
     ) -> ::windows::core::Result<()> {
-        on_read_sample(&self.0, status, flags, sample.as_ref());
+        on_read_sample(&self.shared, &self.session, status, flags, sample.as_ref());
         Ok(())
     }
 
+    /// Marks the session flushed and wakes the drain.
     fn OnFlush(&self, _stream: u32) -> ::windows::core::Result<()> {
-        on_flush(&self.0);
+        guarded(&self.shared, &self.session, || self.session.note_flushed());
         Ok(())
     }
 
     /// Nothing to do: an event carries no frame.
     /// Guarded all the same, so every method keeps the same boundary.
     fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> ::windows::core::Result<()> {
-        guarded(&self.0, || {});
+        guarded(&self.shared, &self.session, || {});
         Ok(())
     }
 }

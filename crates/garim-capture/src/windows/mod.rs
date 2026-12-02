@@ -7,7 +7,8 @@
 //! reader (ADR-0016's amendment: converters on), and every setting is read
 //! back. Samples arrive on Media Foundation's threads (`callback`), are
 //! read in place (`sample`) and converted once into the pool. Errors after
-//! open reach every receiver through the callback and the timeout hook.
+//! open reach every receiver through the callback and the timeout hook. A
+//! camera can be reopened inside its hand-off (`reopen`).
 //!
 //! Invariants: `unsafe` stays in this module; every Media Foundation call
 //! is behind the gate (`available`) and made on a thread in the
@@ -20,15 +21,16 @@ pub(crate) mod available;
 mod callback;
 mod clock;
 mod owner;
+mod reopen;
 mod sample;
 #[cfg(test)]
 mod tests;
 mod types;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering::{Relaxed, Release};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use garim_core::{FrameSize, StageError};
@@ -36,9 +38,12 @@ use garim_core::{FrameSize, StageError};
 use self::available::Ready;
 use self::callback::{Lost, Shared, timeout_hook};
 pub use self::clock::capture_now;
-use self::owner::{Command, Configured, DROP_BOUND, Job, OPEN_BOUND, Owner, Trace, other};
+use self::owner::{Command, DROP_BOUND, Job, OPEN_BOUND, Owner, Seams, Trace, other};
+use self::reopen::{Counts, Reopen};
 use self::types::{Packing, SampleLayout};
-use crate::capture::{Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics};
+use crate::capture::{
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, Reopener,
+};
 use crate::convert::ColourRange;
 use crate::handoff::{FrameReceiver, hand_off};
 use crate::open_guard::OpenGuard;
@@ -89,7 +94,23 @@ impl Capture for MediaFoundation {
             request,
             Trace::default(),
             OPEN_BOUND,
+            Seams::product(),
         )
+    }
+
+    /// Reopens the camera on its owner thread, which rebuilds the whole
+    /// device: the same symbolic link, or for `ReopenCause::User` when it
+    /// is no longer listed the first camera listed (what `default_device`
+    /// opens); `NotFound` through the receivers otherwise. A request while
+    /// frames arrive, or inside the 4 s warm-up of a reopen that acted and
+    /// is unanswered while the device is listed, does nothing. A drain that
+    /// does not end leaks the device and closes every receiver for good, as
+    /// a close whose flush never comes does.
+    fn reopener(&self, camera: &MediaFoundationCamera) -> Option<Reopener> {
+        Some(reopen::handle(
+            &camera.reopen,
+            camera.owner.commands.clone(),
+        ))
     }
 }
 
@@ -105,47 +126,78 @@ fn placeholder_layout(size: FrameSize) -> SampleLayout {
     }
 }
 
-/// `open` with the gate, the trace and the wait for the owner's answer
-/// passed in (the seams the tests use).
+/// `open` with the gate, the trace, the wait for the owner's answer and
+/// the owner's seams passed in (the seams the tests use).
 fn open_with(
     gate: Option<Ready>,
     device: &DeviceId,
     request: CaptureRequest,
     trace: Trace,
     bound: Duration,
+    seams: Seams,
 ) -> Result<(MediaFoundationCamera, Vec<FrameReceiver>), StageError> {
     let ready = gate.ok_or(owner::NO_MEDIA_FOUNDATION)?;
     let guard = OpenGuard::acquire()?;
+    let owned = OwnerStart {
+        trace,
+        seams,
+        guard: Some(guard),
+        ask: ask_the_owner,
+    };
+    start_owner(ready, device, request, bound, owned)
+}
+
+/// What the timeout hook's "ask the owner" is made of, given the owner's
+/// channel.
+type Asker = fn(SyncSender<Command>) -> Box<dyn Fn() + Send + Sync>;
+
+/// The product's: a listing check posted without waiting.
+fn ask_the_owner(commands: SyncSender<Command>) -> Box<dyn Fn() + Send + Sync> {
+    Box::new(move || {
+        let _ = commands.try_send(Command::CheckListed);
+    })
+}
+
+/// What an owner thread is started with besides the device and request.
+struct OwnerStart {
+    trace: Trace,
+    seams: Seams,
+    guard: Option<OpenGuard>,
+    ask: Asker,
+}
+
+/// Starts the owner thread for `device` and waits up to `bound` for it to
+/// open; on expiry the publishing stops and the owner closes what it built
+/// on its own.
+fn start_owner(
+    ready: Ready,
+    device: &DeviceId,
+    request: CaptureRequest,
+    bound: Duration,
+    owned: OwnerStart,
+) -> Result<(MediaFoundationCamera, Vec<FrameReceiver>), StageError> {
     let (commands, inbox) = sync_channel(1);
-    let (lost, listed) = (Arc::new(Lost::default()), Arc::new(AtomicBool::new(true)));
-    let ask = commands.clone();
-    let hook = timeout_hook(
-        Arc::clone(&lost),
-        Arc::clone(&listed),
-        Box::new(move || {
-            let _ = ask.try_send(Command::CheckListed);
-        }),
-    );
-    let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
-    let layout = placeholder_layout(request.output_size);
-    let shared = Arc::new(Shared::new(ready, publisher, layout, lost));
+    let listed = Arc::new(AtomicBool::new(true));
+    let close_asked = Arc::new(AtomicBool::new(false));
+    let ask = (owned.ask)(commands.clone());
+    let (shared, counts, receivers) = new_hand_off(ready, &request, &listed, &close_asked, ask)?;
+    let reopen = Arc::new(Reopen::new(Arc::clone(&close_asked), counts));
     let (answer, answered) = sync_channel(1);
     let (closed_signal, closed) = sync_channel(1);
-    let close_asked = Arc::new(AtomicBool::new(false));
     let job = Job {
         ready,
         id: device.0.clone(),
         request,
         shared: Arc::clone(&shared),
-        guard: Some(guard),
+        guard: owned.guard,
         listed,
         inbox,
         close_asked: Arc::clone(&close_asked),
         answer,
         closed: closed_signal,
-        trace,
-        #[cfg(test)]
-        scripted: None,
+        trace: owned.trace,
+        reopen: Arc::clone(&reopen),
+        seams: owned.seams,
     };
     std::thread::Builder::new()
         .name(String::from("garim-capture-mf"))
@@ -158,77 +210,113 @@ fn open_with(
     };
     let Ok(answer) = answered.recv_timeout(bound) else {
         tracing::warn!("the camera did not open within the bound");
-        stop_publishing(&shared);
+        stop_publishing(&owner, &shared);
         owner.close_within(Duration::ZERO);
         return Err(other());
     };
-    let configured = answer?;
+    answer?;
     let camera = MediaFoundationCamera {
         owner,
         shared,
-        configured,
+        reopen,
     };
     Ok((camera, receivers))
+}
+
+/// The hand-off with its timeout hook, and the state the callback and the
+/// owner share. The hook marks the stream not delivering through the
+/// publisher's counters, which exist only once the hand-off does: they are
+/// filled into its slot right after.
+fn new_hand_off(
+    ready: Ready,
+    request: &CaptureRequest,
+    listed: &Arc<AtomicBool>,
+    closed: &Arc<AtomicBool>,
+    ask: Box<dyn Fn() + Send + Sync>,
+) -> Result<(Arc<Shared>, Counts, Vec<FrameReceiver>), StageError> {
+    let lost = Arc::new(Lost::default());
+    let slot = Arc::new(OnceLock::new());
+    let hook = timeout_hook(
+        Arc::clone(&lost),
+        Arc::clone(listed),
+        Arc::clone(&slot),
+        ask,
+    );
+    let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
+    let counts = Counts::of(&publisher);
+    let _ = slot.set(counts.clone());
+    let layout = placeholder_layout(request.output_size);
+    let shared = Shared::new(ready, publisher, layout, lost, Arc::clone(closed));
+    Ok((Arc::new(shared), counts, receivers))
 }
 
 /// An open Media Foundation camera. Dropping it asks its owner thread to
 /// close and waits at most one second. In the usual case the drop returns
 /// with every receiver woken and closed, the reader flushed and released,
 /// the device released, and another camera may be opened. If the owner
-/// thread takes longer (a driver that does not flush), the drop returns
-/// after one second and the owner thread finishes on its own: the device
-/// is released eventually, or never (leaked, the camera light may stay
-/// on), and until the process restarts this process cannot open another
-/// camera (`Busy`).
+/// thread takes longer (a driver that does not flush, or a reopen's call
+/// in flight: its drain, its activation or its build), the drop returns
+/// after one second and the owner thread finishes on its own: no step a
+/// reopen has not begun is begun after the drop, no sample is requested
+/// and no frame is published, and the device is released eventually, or
+/// never (leaked, the camera light may stay on; ADR-0016), and until the
+/// process restarts this process cannot open another camera (`Busy`).
 ///
 /// Its receivers can get `Busy` from the stream when another program holds
 /// the camera: Windows reports it at the first frame, not at open.
 pub struct MediaFoundationCamera {
     owner: Owner,
     shared: Arc<Shared>,
-    configured: Configured,
+    reopen: Arc<Reopen>,
 }
 
 impl std::fmt::Debug for MediaFoundationCamera {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active = self.shared.configured().map(|configured| configured.active);
         f.debug_struct("MediaFoundationCamera")
-            .field("active", &self.configured.active)
+            .field("active", &active)
             .finish_non_exhaustive()
     }
 }
 
-/// Stops publishing at once, before waiting for the owner thread, so a
+/// Stops at once, before waiting for the owner thread: the drop's flag
+/// first (every reopen handle and every later step of the owner read it,
+/// and no sample is requested from then on), then the publisher, so a
 /// stuck owner cannot leave the callback publishing to anyone.
-fn stop_publishing(shared: &Shared) {
-    shared.closing.store(true, Release);
+fn stop_publishing(owner: &Owner, shared: &Shared) {
+    owner.close_asked.store(true, SeqCst);
     drop(shared.take_publisher());
 }
 
 impl Drop for MediaFoundationCamera {
     fn drop(&mut self) {
-        stop_publishing(&self.shared);
+        stop_publishing(&self.owner, &self.shared);
         if !self.owner.close_within(DROP_BOUND) {
             tracing::warn!("the camera did not close within a second; its thread finishes alone");
         }
     }
 }
 
-/// What `camera` has seen so far: always `Some` on Windows. Reads only
-/// values stored at open and by the callback (the publisher's lock and
-/// the layout's lock are each taken briefly, one after the other); calls
-/// no Media Foundation object. Never fails.
+/// What `camera` has seen so far: always `Some` for an open camera on
+/// Windows. Reads only the configuration of the current session (a
+/// reopen's from its first request on; after a reopen's build failed, the
+/// last one made) and values the callback stored (the configuration's,
+/// the publisher's and the layout's locks are each taken briefly, one
+/// after the other); calls no Media Foundation object. Never fails.
 ///
 /// `last_buffer_code` and `last_matrix` are the code and the stated matrix
-/// of the type the reader's samples are read by, once a sample has
-/// arrived (`None` before). The buffer is the one handed to Garim, decoded
+/// of the type the reader's samples are read by, once a sample of the
+/// current session has arrived (`None` before, and after a reopen until its
+/// first sample). The buffer is the one handed to Garim, decoded
 /// for a Motion-JPEG camera, so the code equals `requested_code` until the
 /// type changes. `flagged` and `undecoded` are always 0 here:
 /// `out_of_bounds` is the one count of every refused sample.
 pub fn camera_diagnostics(camera: &MediaFoundationCamera) -> Option<Diagnostics> {
+    let configured = camera.shared.configured()?;
     let last = camera.shared.last_layout();
     Some(Diagnostics {
-        active: camera.configured.active,
-        requested_code: camera.configured.requested_code,
+        active: configured.active,
+        requested_code: configured.requested_code,
         last_buffer_code: last.map(|layout| layout.packing.code()),
         last_matrix: last.and_then(|layout| layout.matrix),
         pool_drops: camera.shared.pool_drops(),
