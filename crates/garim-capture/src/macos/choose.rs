@@ -35,6 +35,20 @@ pub(crate) fn listed(found: impl IntoIterator<Item = (String, String)>) -> Vec<D
         .collect()
 }
 
+/// The camera a start opens when the user chose none: the system's
+/// preferred camera when `listed` holds it, else the first listed; `None`
+/// for an empty listing. `listed` is the backend's listing (Garim Camera
+/// already left out), so a preferred camera outside it (Garim Camera, or a
+/// kind the listing does not ask for) is never returned. Ids are compared
+/// exactly: both come from `uniqueID`.
+pub(crate) fn default_of(listed: Vec<Device>, preferred: Option<&str>) -> Option<DeviceId> {
+    let chosen = preferred.and_then(|id| listed.iter().position(|device| device.id.0 == id));
+    listed
+        .into_iter()
+        .nth(chosen.unwrap_or(0))
+        .map(|device| device.id)
+}
+
 /// Codes the backend can read, best first; `None` for any other code,
 /// which is reported by `formats` but never chosen. Motion-JPEG ranks last
 /// because the system decodes it into `420v` at a cost.
@@ -428,10 +442,64 @@ mod tests {
         assert!(!is_garim_camera("0x8020000005ac8514"));
     }
 
+    /// Three cameras `a`, `b`, `c`, each named other than its id, so that a
+    /// rule comparing names would fail.
+    fn three() -> Vec<Device> {
+        listed(
+            [("a", "Camera A"), ("b", "Camera B"), ("c", "Camera C")]
+                .map(|(id, name)| (id.to_owned(), name.to_owned())),
+        )
+    }
+
+    fn id(id: &str) -> Option<DeviceId> {
+        Some(DeviceId(id.to_owned()))
+    }
+
     #[test]
-    fn the_default_device_is_never_garim_camera() {
-        // The system may list Garim Camera first; the listing leaves it out,
-        // so the default is the next camera.
+    fn the_preferred_camera_is_the_default_when_listed() {
+        assert_eq!(default_of(three(), Some("b")), id("b"));
+    }
+
+    #[test]
+    fn the_last_listed_can_be_the_preferred_one() {
+        assert_eq!(default_of(three(), Some("c")), id("c"));
+    }
+
+    #[test]
+    fn a_preferred_camera_outside_the_listing_is_not_opened() {
+        assert_eq!(default_of(three(), Some("z")), id("a"));
+    }
+
+    #[test]
+    fn no_preferred_camera_gives_the_first_listed() {
+        assert_eq!(default_of(three(), None), id("a"));
+    }
+
+    #[test]
+    fn an_empty_listing_gives_none_whatever_is_preferred() {
+        assert_eq!(default_of(Vec::new(), Some("a")), None);
+    }
+
+    #[test]
+    fn garim_camera_preferred_is_never_the_default() {
+        let found = [
+            (GARIM_CAMERA.to_owned(), "Garim Camera".to_owned()),
+            ("a".to_owned(), "Camera A".to_owned()),
+            ("b".to_owned(), "Camera B".to_owned()),
+        ];
+        let preferred = GARIM_CAMERA.to_ascii_lowercase();
+        assert_eq!(default_of(listed(found), Some(&preferred)), id("a"));
+    }
+
+    #[test]
+    fn a_preferred_id_is_matched_exactly() {
+        assert_eq!(default_of(three(), Some("B")), id("a"));
+    }
+
+    #[test]
+    fn the_traits_default_over_this_listing_is_never_garim_camera() {
+        // The trait's own default over this backend's listing: the system
+        // may list Garim Camera first, and the listing leaves it out.
         let found = [
             (GARIM_CAMERA.to_owned(), "Garim Camera".to_owned()),
             (
