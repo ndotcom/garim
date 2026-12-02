@@ -20,6 +20,7 @@ use egui::{
     Event, Key, PointerButton, Pos2, RawInput, Rect, ViewportEvent, ViewportId, ViewportInfo, pos2,
     vec2,
 };
+use garim_capture::Access;
 use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
     CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLostSetting,
@@ -704,6 +705,7 @@ fn covered_facts() -> Facts {
         camera_unavailable: false,
         can_reopen: false,
         reopening: false,
+        access: None,
     }
 }
 
@@ -4997,6 +4999,10 @@ enum Step {
     StartThenEnd,
     /// Starts a loop whose output sends nothing until the gate is sent on.
     StartHeld(std::sync::mpsc::Receiver<()>),
+    /// Asks for camera access and is answered with this, as the real
+    /// source does: granted starts a loop, pending or refused fails the
+    /// start with a permission error. The answer is what `access` says.
+    Asked(Access),
 }
 
 /// A source whose every start waits for the test's next [`Step`], so a
@@ -5006,12 +5012,26 @@ struct Scripted {
     steps: std::sync::mpsc::Receiver<Step>,
     loops: ReadingSource,
     starts: Arc<AtomicU64>,
+    /// The answer of the last [`Step::Asked`].
+    access: Option<Access>,
 }
 
 impl LoopSource for Scripted {
+    fn access(&self) -> Option<Access> {
+        self.access
+    }
+
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         match self.steps.recv_timeout(GUARD) {
+            Ok(Step::Asked(access)) => {
+                self.access = Some(access);
+                if access == Access::Granted {
+                    self.loops.start_loop(settings, false, None)
+                } else {
+                    Err(StageError::capture(CaptureErrorKind::Permission))
+                }
+            }
             Ok(Step::Fail(kind)) => Err(StageError {
                 stage: Stage::Capture(kind),
                 recovery: Recovery::Fatal,
@@ -5058,6 +5078,7 @@ fn scripted_with(
         steps: script,
         loops,
         starts: Arc::clone(&starts),
+        access: None,
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
@@ -5160,26 +5181,31 @@ fn try_again_starts_again_after_a_failed_start() {
     click_try_again(&mut run);
     await_running(&run);
     assert_eq!(starts.load(Ordering::SeqCst), 2);
-    // The picture comes back, and the row and its button are gone. Each
-    // step waits for a frame composed after its delivery was made (a late
-    // start-up neutral also satisfies that wait, so the loop re-checks the
-    // picture rather than trusting one wait).
+    // The picture comes back, and the row and its button are gone.
+    await_picture(&mut run);
+    let tree = pass_run(&mut run);
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    assert!(!badge_is(&run, &tree, "state-badge-check-camera"));
+}
+
+/// Delivers frames to the running loop, a pass after each, until a pass
+/// holds a picture. Each step waits for a frame composed after its
+/// delivery was made (a late start-up neutral also satisfies that wait, so
+/// the loop re-checks the picture rather than trusting one wait).
+fn await_picture(run: &mut Reading) {
     let mut millis = 0;
     while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
         millis += 300;
         let view = run.app.keeper.view();
         let before = view.status.map_or(0, |status| status.composed_frames);
         run.deliver(millis);
-        await_view(&run, |view| {
+        await_view(run, |view| {
             view.status
                 .is_some_and(|status| status.composed_frames > before)
         });
-        pass_run(&mut run);
+        pass_run(run);
     }
     assert!(run.app.preview.picture_policy().is_some(), "no picture");
-    let tree = pass_run(&mut run);
-    assert!(try_again_at(&tree, &run.app.strings).is_none());
-    assert!(!badge_is(&run, &tree, "state-badge-check-camera"));
 }
 
 #[test]
@@ -5725,6 +5751,93 @@ fn unseen_facts_carry_the_two_reopen_facts() {
     let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
     assert!(facts.can_reopen && facts.reopening, "{facts:?}");
     assert_eq!(window_view(&facts).row, Row::Starting);
+}
+
+// 준비 중 while the system's camera-access prompt is up.
+
+/// A shown [`Scripted`] app on macOS whose first start was left pending by
+/// the system's prompt; waits on the two facts the window reads for it,
+/// which the keeper publishes together.
+fn asking_for_access() -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    let (mut run, steps, starts) = scripted(System::Macos, settings());
+    steps.send(Step::Asked(Access::Pending)).expect("sent");
+    show(&mut run);
+    await_view(&run, |view| {
+        view.access == Some(Access::Pending) && view.start_error.is_some()
+    });
+    (run, steps, starts)
+}
+
+/// The user answers the system's prompt with `answer`: the next start is
+/// answered so, and the source raises the permission retry.
+fn answer_prompt(run: &Reading, steps: &std::sync::mpsc::Sender<Step>, answer: Access) {
+    steps.send(Step::Asked(answer)).expect("sent");
+    run.app.keeper.retry(RetryCause::Permission);
+}
+
+#[test]
+fn a_pending_prompt_shows_the_sentence_and_no_button() {
+    let (mut run, _steps, starts) = asking_for_access();
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-preparing"));
+    let sentence = run.app.strings.label("state-strip-camera-access-asking");
+    assert!(tree.texts().contains(&sentence), "no sentence");
+    let title = run.app.strings.label("state-panel-permission-title");
+    assert!(!tree.texts().contains(&title), "the refused panel");
+    assert!(try_again_at(&tree, &run.app.strings).is_none());
+    // Nor one that a later step draws: the row offers no action at all.
+    let facts = run
+        .app
+        .preview
+        .unseen_facts(&run.app.keeper, Instant::now());
+    assert_eq!(window_view(&facts).action, None);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn when_the_prompt_is_refused_the_panel_replaces_the_sentence() {
+    let (mut run, steps, _starts) = asking_for_access();
+    let sentence = run.app.strings.label("state-strip-camera-access-asking");
+    assert!(
+        pass_run(&mut run).texts().contains(&sentence),
+        "no sentence"
+    );
+    answer_prompt(&run, &steps, Access::Refused);
+    await_view(&run, |view| {
+        view.access == Some(Access::Refused) && view.start_error.is_some()
+    });
+    let tree = pass_run(&mut run);
+    assert!(badge_is(&run, &tree, "state-badge-setup-needed"));
+    let title = run.app.strings.label("state-panel-permission-title");
+    assert!(tree.texts().contains(&title), "no panel");
+    assert!(!tree.texts().contains(&sentence), "the sentence stayed");
+}
+
+#[test]
+fn when_the_prompt_is_allowed_the_picture_starts() {
+    let (mut run, steps, starts) = asking_for_access();
+    pass_run(&mut run);
+    answer_prompt(&run, &steps, Access::Granted);
+    await_running(&run);
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    await_picture(&mut run);
+    let tree = pass_run(&mut run);
+    let sentence = run.app.strings.label("state-strip-camera-access-asking");
+    assert!(!tree.texts().contains(&sentence), "the sentence stayed");
+    assert!(!badge_is(&run, &tree, "state-badge-setup-needed"));
+}
+
+/// The tray's facts, built without a drawn pass, carry the access from the
+/// same view as the rest.
+#[test]
+fn unseen_facts_carry_the_access_state() {
+    let (mut run, _steps, _starts) = asking_for_access();
+    let facts = run
+        .app
+        .preview
+        .unseen_facts(&run.app.keeper, Instant::now());
+    assert_eq!(facts.access, Some(Access::Pending));
+    assert_eq!(window_view(&facts).row, Row::CameraAccessAsking);
 }
 
 // When the window cannot be opened.

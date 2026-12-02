@@ -19,6 +19,7 @@
 
 use std::time::{Duration, Instant};
 
+use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
 use garim_vcam::SessionState;
 
@@ -63,6 +64,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-cannot-open-camera",
     "state-strip-camera-format",
     "state-strip-cover-not-started",
+    "state-strip-camera-access-asking",
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
@@ -151,6 +153,11 @@ pub struct Facts {
     /// no loop and while one stops. It may stay true without a bound while
     /// the system is still starting the device.
     pub reopening: bool,
+    /// What the source said about camera access when its last start
+    /// returned (`LoopView::access`); `None` before any start and from a
+    /// source that cannot tell. Read only together with a permission
+    /// error: `Pending` then means the system's prompt is still up.
+    pub access: Option<Access>,
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -180,6 +187,9 @@ pub enum Row {
     NormalCameraInUse,
     /// Camera permission is off.
     CameraPermissionOff,
+    /// The system is asking the user for camera access, and has not been
+    /// answered (rule 4 of [`window_row`]).
+    CameraAccessAsking,
     /// The loop ended, went silent, or could not start.
     Stopped,
     /// No loop has started yet, or a running loop's camera is being
@@ -372,7 +382,10 @@ impl StateView {
 ///    so it falls through to the rules below and says that Garim stopped.
 /// 3. A meeting app uses the normal camera.
 /// 4. Camera permission is off. No frame is then captured, so a policy that
-///    says "covered" is stale and must not win.
+///    says "covered" is stale and must not win. While the system's prompt
+///    is still up ([`Facts::access`] is `Access::Pending`) the row is
+///    [`Row::CameraAccessAsking`]; with any other access (refused, granted,
+///    or unknown) it is [`Row::CameraPermissionOff`].
 /// 5. A start failed on a busy or missing camera and no loop is live:
 ///    [`Row::CameraCannotOpen`].
 /// 6. A start failed on a camera with no usable picture format and no loop
@@ -412,6 +425,16 @@ impl StateView {
 ///   which is the safe side.
 /// - Rules 3 and 4 follow ui-spec section 3's order ("Normal camera in use
 ///   > Setup needed").
+/// - Inside rule 4, a prompt still up reads 준비 중 with one sentence and no
+///   button rather than the refused panel: the user has refused nothing
+///   yet, and the system's own alert is what to answer, so nothing here
+///   competes with it (Chromium's waiting view for a system permission
+///   prompt has no buttons either). The sub-case sits inside rule 4 only,
+///   so it never hides a bare face or the normal camera, and a permission
+///   error with any other access state reads the panel: Windows and Linux
+///   answer granted, so they keep it. The access is copied when a start
+///   returns, so after the user answers, the answer's retry starts again
+///   and the row follows that start.
 /// - Rules 5 to 7 sit with the stopped row, just above it: a failed start
 ///   has no loop, and they say why more exactly than "stopped". They need
 ///   a loop that is not live, unlike rule 8, which lets a failed start
@@ -501,7 +524,11 @@ pub fn window_row(facts: &Facts) -> Row {
     } else if facts.normal_camera_in_use {
         Row::NormalCameraInUse
     } else if facts.capture_error == Some(CaptureErrorKind::Permission) {
-        Row::CameraPermissionOff
+        if facts.access == Some(Access::Pending) {
+            Row::CameraAccessAsking
+        } else {
+            Row::CameraPermissionOff
+        }
     } else if let Some(row) = failed_start_row(facts) {
         row
     } else if facts.liveness == Liveness::Stopped || facts.start_failed {
@@ -632,7 +659,7 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
             "state-badge-preparing-with-app",
             garim_app,
         ),
-        Row::Starting => Message::plain("state-badge-preparing"),
+        Row::Starting | Row::CameraAccessAsking => Message::plain("state-badge-preparing"),
         Row::CameraPermissionOff | Row::GarimCameraMissing => {
             Message::plain("state-badge-setup-needed")
         }
@@ -671,6 +698,7 @@ fn tone_for(row: Row) -> Tone {
         | Row::InferenceUnavailable => Tone::Warning,
         Row::Resting
         | Row::Starting
+        | Row::CameraAccessAsking
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
         | Row::FaceNotFoundImage
@@ -694,6 +722,10 @@ fn picture_for(row: Row, facts: &Facts) -> Picture {
             strip: plain("state-strip-stopped"),
         },
         Row::Starting => Picture::Nothing { strip: None },
+        // No frame is captured while the system asks, so no picture.
+        Row::CameraAccessAsking => Picture::Nothing {
+            strip: plain("state-strip-camera-access-asking"),
+        },
         Row::BareFaceShownHere if facts.picture.is_none() => Picture::Nothing {
             strip: plain("state-strip-as-is-not-sent"),
         },
@@ -737,7 +769,11 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         | Row::NoPerson
         | Row::Preparing => None,
         // Drawn without a live picture by `picture_for`.
-        Row::CameraPermissionOff | Row::BareFaceLastSent | Row::Stopped | Row::Starting => None,
+        Row::CameraPermissionOff
+        | Row::CameraAccessAsking
+        | Row::BareFaceLastSent
+        | Row::Stopped
+        | Row::Starting => None,
     }
 }
 
@@ -749,6 +785,8 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
 /// a loop that cannot has no button there, since a press would do nothing.
 /// While a reopen is unanswered the row is [`Row::Starting`], which offers
 /// nothing. The camera-format row has none: a retry fails the same way.
+/// [`Row::CameraAccessAsking`] has none: the system's prompt is the one
+/// thing to answer.
 fn action_for(row: Row, facts: &Facts) -> Option<Action> {
     let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     let live = facts.liveness == Liveness::Live && !facts.start_failed;
@@ -936,6 +974,7 @@ mod tests {
             camera_unavailable: false,
             can_reopen: false,
             reopening: false,
+            access: None,
         }
     }
 
@@ -1007,6 +1046,11 @@ mod tests {
                 },
                 Facts {
                     capture_error: Some(CaptureErrorKind::Permission),
+                    ..base.clone()
+                },
+                Facts {
+                    capture_error: Some(CaptureErrorKind::Permission),
+                    access: Some(Access::Pending),
                     ..base.clone()
                 },
                 Facts {
@@ -2056,6 +2100,170 @@ mod tests {
         assert_eq!(window_row(&input), Row::FaceCovered);
     }
 
+    // The system's camera-access prompt, still up or answered.
+
+    const ASKING: &str = "state-strip-camera-access-asking";
+
+    /// A start that failed for permission, with the source's `access`.
+    fn permission_failed(access: Option<Access>) -> Facts {
+        Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            access,
+            ..failed_start_without_a_row()
+        }
+    }
+
+    /// No loop after a failed start that names no row of its own.
+    fn failed_start_without_a_row() -> Facts {
+        Facts {
+            start_failed: true,
+            ..no_loop(&facts())
+        }
+    }
+
+    fn refused_panel() -> StateView {
+        StateView {
+            row: Row::CameraPermissionOff,
+            badge: Message::plain("state-badge-setup-needed"),
+            tone: Tone::Warning,
+            picture: Picture::Panel {
+                title: "state-panel-permission-title",
+                body: "state-panel-permission-body",
+            },
+            action: Some(Action::OpenCameraSettings),
+        }
+    }
+
+    #[test]
+    fn a_pending_prompt_reads_asking_not_refused() {
+        let expected = plain_view(
+            Row::CameraAccessAsking,
+            "state-badge-preparing",
+            Tone::Neutral,
+            nothing(Some(ASKING)),
+        );
+        assert_eq!(view(&permission_failed(Some(Access::Pending))), expected);
+        // A live loop standing on a permission error draws no picture
+        // under the sentence either.
+        let live = Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Pending),
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(view(&live), expected);
+    }
+
+    #[test]
+    fn a_refusal_reads_the_panel() {
+        let refused = permission_failed(Some(Access::Refused));
+        assert_eq!(view(&refused), refused_panel());
+    }
+
+    #[test]
+    fn a_permission_error_without_an_access_state_reads_the_panel() {
+        assert_eq!(view(&permission_failed(None)), refused_panel());
+    }
+
+    /// Windows and Linux answer granted and still report a permission
+    /// error when the system's own switch is off: the panel, as before.
+    #[test]
+    fn a_windows_permission_error_with_granted_access_reads_the_panel() {
+        let granted = permission_failed(Some(Access::Granted));
+        assert_eq!(view(&granted), refused_panel());
+    }
+
+    /// The sweep covers only unknown and pending access; a running loop
+    /// standing on a permission error with access granted reads the panel.
+    #[test]
+    fn a_live_loop_with_granted_access_and_a_permission_error_reads_the_panel() {
+        let input = Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Granted),
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(input.liveness, Liveness::Live);
+        assert_eq!(window_row(&input), Row::CameraPermissionOff);
+        assert_eq!(view(&input), refused_panel());
+    }
+
+    #[test]
+    fn pending_access_without_a_permission_error_changes_nothing() {
+        let mut seen = 0;
+        for input in every_facts() {
+            if input.access != Some(Access::Pending)
+                || input.capture_error == Some(CaptureErrorKind::Permission)
+            {
+                continue;
+            }
+            let unknown = Facts {
+                access: None,
+                ..input.clone()
+            };
+            assert_eq!(window_view(&input), window_view(&unknown), "{input:?}");
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
+    #[test]
+    fn pending_access_does_not_hide_the_bare_face_rows() {
+        let pending = |facts: Facts| Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Pending),
+            ..facts
+        };
+        let cases = [
+            (
+                Facts {
+                    published: Some(AS_IS),
+                    ..facts()
+                },
+                Row::BareFaceSent,
+            ),
+            (
+                Facts {
+                    published: Some(AS_IS),
+                    ..failed_start_without_a_row()
+                },
+                Row::BareFaceLastSent,
+            ),
+            (showing(AS_IS), Row::BareFaceShownHere),
+        ];
+        for (input, row) in cases {
+            let shown = view(&pending(input));
+            assert_eq!(shown.row, row);
+            assert!(shown.bare_output_warning().is_some(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn pending_access_does_not_hide_normal_camera_in_use() {
+        let input = Facts {
+            normal_camera_in_use: true,
+            ..permission_failed(Some(Access::Pending))
+        };
+        assert_eq!(window_row(&input), Row::NormalCameraInUse);
+    }
+
+    #[test]
+    fn the_asking_row_has_no_action_and_its_strip_cannot_be_closed() {
+        let shown = view(&permission_failed(Some(Access::Pending)));
+        assert_eq!(shown.action, None);
+        assert!(!strip_can_close(Row::CameraAccessAsking));
+        let mut dismissed = Dismissed::default();
+        dismissed.close(&shown);
+        assert!(dismissed.strip_shown(&shown));
+    }
+
+    #[test]
+    fn badge_reads_preparing_while_access_is_pending() {
+        let asking = view(&permission_failed(Some(Access::Pending)));
+        let starting = view(&no_loop(&facts()));
+        assert_eq!(starting.row, Row::Starting);
+        assert_eq!(asking.badge, starting.badge);
+        assert_eq!(asking.tone, starting.tone);
+    }
+
     // The strip's close button.
 
     fn normal_camera(name: &str) -> StateView {
@@ -2213,7 +2421,12 @@ mod tests {
     /// two facts are swept by
     /// `new_rows_never_outrank_bare_face_normal_camera_or_permission`.
     /// Whether the loop can reopen and is reopening is swept here too
-    /// (x 4): without an unavailable camera neither may move a row.
+    /// (x 4): without an unavailable camera neither may move a row. So is
+    /// whether the system's prompt is still up (x 2: unknown or pending).
+    /// Refused and granted read as unknown does; the named tests
+    /// `a_refusal_reads_the_panel` and
+    /// `a_windows_permission_error_with_granted_access_reads_the_panel` pin
+    /// them, which keeps this run near three seconds in a debug build.
     fn every_facts() -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
@@ -2232,11 +2445,13 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4;
+        let access = [None, Some(Access::Pending)];
+        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
+            let access = pick(&access, &mut i);
             Facts {
                 liveness: pick(&liveness, &mut i),
                 picture,
@@ -2255,6 +2470,7 @@ mod tests {
                 camera_unavailable: false,
                 can_reopen,
                 reopening,
+                access,
             }
         })
     }
@@ -2285,6 +2501,7 @@ mod tests {
             (true, ..) => Row::BareFaceLastSent,
             (_, Liveness::Live, true, ..) => Row::BareFaceShownHere,
             (_, _, _, true, ..) => Row::NormalCameraInUse,
+            (_, _, _, _, true, ..) if f.access == Some(Access::Pending) => Row::CameraAccessAsking,
             (_, _, _, _, true, ..) => Row::CameraPermissionOff,
             (_, Liveness::Stopped, ..) | (_, _, _, _, _, true, ..) => Row::Stopped,
             (_, Liveness::NotStarted, ..)
@@ -2335,7 +2552,7 @@ mod tests {
             | Row::BareFaceSent => ("state-badge-looking-for-face", garim_app),
             Row::BareFaceShownHere => ("state-badge-looking-for-face", None),
             Row::BareFaceLastSent | Row::Stopped => ("state-badge-stopped", None),
-            Row::Starting => ("state-badge-preparing", None),
+            Row::Starting | Row::CameraAccessAsking => ("state-badge-preparing", None),
             Row::Preparing => ("state-badge-preparing", garim_app),
             Row::NoPerson => ("state-badge-no-person", garim_app),
             Row::OtherFeeder => ("state-badge-other-feeder", None),
@@ -2427,10 +2644,20 @@ mod tests {
         assert_eq!(panel, row == Row::CameraPermissionOff, "{input:?}");
         let nothing = matches!(shown.picture, Picture::Nothing { .. });
         let expect_nothing = !panel
-            && (matches!(row, Row::BareFaceLastSent | Row::Stopped | Row::Starting)
-                || !live
+            && (matches!(
+                row,
+                Row::BareFaceLastSent | Row::Stopped | Row::Starting | Row::CameraAccessAsking
+            ) || !live
                 || (row == Row::BareFaceShownHere && input.picture.is_none()));
         assert_eq!(nothing, expect_nothing, "{input:?}");
+        if row == Row::CameraAccessAsking {
+            let asking = Some(Message::plain(ASKING));
+            assert_eq!(
+                shown.picture,
+                Picture::Nothing { strip: asking },
+                "{input:?}"
+            );
+        }
         if matches!(shown.picture, Picture::Preview { .. }) {
             assert!(live, "{input:?}");
         }
@@ -2487,7 +2714,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 4 * 287_712);
+        assert_eq!(count, 2 * 2 * 4 * 287_712);
         // The recovery rows' facts are swept on their own, below.
         for input in recovery_facts(&facts()) {
             returned.add_view(&window_view(&input));
@@ -2580,12 +2807,13 @@ mod tests {
     }
 
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 21] = [
+    const ROWS: [Row; 22] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
         Row::NormalCameraInUse,
         Row::CameraPermissionOff,
+        Row::CameraAccessAsking,
         Row::Stopped,
         Row::Starting,
         Row::GarimCameraMissing,
@@ -3059,6 +3287,7 @@ mod tests {
                 camera_unavailable: pick(&[false, true], &mut i),
                 can_reopen,
                 reopening,
+                access: None,
             }
         })
     }
@@ -3229,6 +3458,31 @@ mod tests {
                 "ko {id}"
             );
         }
+    }
+
+    /// The Korean sentence is the maintainer's accepted text (2026-12-02),
+    /// so it carries no mark; the English is a draft. Whoever confirms the
+    /// English removes its mark and updates this test.
+    #[test]
+    fn the_asking_sentence_is_accepted_in_korean_and_a_draft_in_english() {
+        let english = include_str!("../../../i18n/en/state.ftl");
+        let korean = include_str!("../../../i18n/ko/state.ftl");
+        let entry = |source: &'static str| {
+            let lines: Vec<&str> = source.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.starts_with(&format!("{ASKING} =")))
+                .unwrap_or_else(|| panic!("{ASKING} missing"));
+            let marked = at > 0 && lines[at - 1].starts_with("# draft");
+            (lines[at], marked)
+        };
+        let (line, marked) = entry(korean);
+        assert_eq!(
+            line,
+            format!("{ASKING} = 카메라 사용을 허용하면 바로 시작해요")
+        );
+        assert!(!marked);
+        assert!(entry(english).1);
     }
 
     // Liveness.

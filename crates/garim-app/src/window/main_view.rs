@@ -451,6 +451,7 @@ mod tests {
             camera_unavailable: false,
             can_reopen: false,
             reopening: false,
+            access: None,
         }
     }
 
@@ -835,6 +836,28 @@ mod tests {
                 strip_fits(&tree, &view, &strings, &case);
                 panel_fits(&tree, &view, &strings, &case);
             }
+        }
+    }
+
+    /// The sentence shown while the system's camera-access prompt is up, on
+    /// no picture, in the pseudo-locale worded for each system.
+    #[test]
+    fn the_asking_strip_fits_in_the_pseudo_locale() {
+        let ctx = themed();
+        let view = window_view(&Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            start_failed: true,
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(garim_capture::Access::Pending),
+            ..facts()
+        });
+        assert_eq!(view.row, Row::CameraAccessAsking);
+        for system in SYSTEMS {
+            let strings = Strings::for_system(Locale::Pseudo, system);
+            let case = format!("{system:?}");
+            let tree = draw(&ctx, Vec::new(), &pass(&view, None, true), &strings).0;
+            strip_fits(&tree, &view, &strings, &case);
         }
     }
 

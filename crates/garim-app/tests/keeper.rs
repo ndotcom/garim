@@ -35,6 +35,7 @@ use garim_app::keeper::{
     Keeper, LoopSignals, LoopSource, LoopView, Phase, RetryCause, RetryHandle, StartError, Started,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
+use garim_capture::Access;
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
 };
@@ -105,7 +106,19 @@ struct Faults {
     stray_reopening: bool,
     /// Every camera's drop waits at this gate before it closes the camera.
     camera_drop_hold: Option<Gate>,
+    /// What `access` answers; the test may change it between starts.
+    access: Arc<Mutex<Option<Access>>>,
+    /// What start `k` stores in `access` before it does anything else, as
+    /// a source that asks the system does; `None` from it stores nothing,
+    /// as a start that fails before it asks.
+    asks: Option<Asks>,
+    /// `access` waits at this gate first.
+    access_hold: Option<Gate>,
+    /// `access` panics while the flag is set.
+    access_panics: Option<Arc<AtomicBool>>,
 }
+
+type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
 
 /// Counts the cameras closed and tells the test of each.
 #[derive(Clone)]
@@ -240,6 +253,9 @@ impl LoopSource for FakeSource {
             starts.push(settings);
             starts.len() as u64 - 1
         };
+        if let Some(asked) = self.faults.asks.as_ref().and_then(|asks| asks(k)) {
+            *self.faults.access.lock().unwrap() = Some(asked);
+        }
         match (self.attempts)(k) {
             Attempt::Start => {}
             Attempt::HoldThenStart => self.gate.wait(),
@@ -284,6 +300,16 @@ impl LoopSource for FakeSource {
             reopen: self.reopen(),
             reopening: self.reopening(),
         })
+    }
+
+    fn access(&self) -> Option<Access> {
+        if let Some(gate) = &self.faults.access_hold {
+            gate.wait();
+        }
+        if let Some(armed) = &self.faults.access_panics {
+            assert!(!armed.load(Ordering::SeqCst), "scripted access panic");
+        }
+        *self.faults.access.lock().unwrap()
     }
 }
 
@@ -587,6 +613,9 @@ impl Drop for Rig {
             gate.open();
         }
         if let Some((gate, _)) = &self.faults.reopening_hold {
+            gate.open();
+        }
+        if let Some(gate) = &self.faults.access_hold {
             gate.open();
         }
         for feed in &mut self.taken {
@@ -2142,4 +2171,239 @@ fn a_standing_error_after_frames_of_another_size_still_reopens() {
     rig.retry(RetryCause::User);
     rig.turns(3);
     assert_eq!(rig.reopens(), [RetryCause::User]);
+}
+
+// What the source says of camera access, copied when each start returns.
+
+/// A rig, not yet shown, whose start `k` stores `asks(k)` as the source's
+/// answer on access and then does as `attempts` says, with `faults`
+/// besides.
+fn asking_rig(
+    attempts: Attempts,
+    asks: impl Fn(u64) -> Option<Access> + Send + Sync + 'static,
+    setups: Setups,
+    faults: Faults,
+) -> Rig {
+    rig_faulty(
+        attempts,
+        setups,
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            asks: Some(Arc::new(asks)),
+            ..faults
+        },
+    )
+}
+
+/// As [`asking_rig`] with the default setups and no other fault, shown.
+fn asking(attempts: Attempts, asks: impl Fn(u64) -> Option<Access> + Send + Sync + 'static) -> Rig {
+    let rig = asking_rig(
+        attempts,
+        asks,
+        Arc::new(|_| Setup::default()),
+        Faults::default(),
+    );
+    rig.show();
+    rig
+}
+
+/// Not yet shown: the first start is left pending and fails for
+/// permission, as the system's prompt does; every later one is granted
+/// and starts.
+fn pending_then_granted() -> Rig {
+    asking_rig(
+        failing_once_with(PERMISSION),
+        |k| {
+            Some(if k == 0 {
+                Access::Pending
+            } else {
+                Access::Granted
+            })
+        },
+        Arc::new(|_| Setup::default()),
+        Faults::default(),
+    )
+}
+
+impl Rig {
+    /// Changes what the source answers on access, with no start.
+    fn set_access(&self, access: Option<Access>) {
+        *self.faults.access.lock().unwrap() = access;
+    }
+}
+
+#[test]
+fn the_view_carries_the_access_the_last_start_reported() {
+    let rig = pending_then_granted();
+    assert_eq!(rig.view().access, None, "before any start");
+    rig.show();
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.access, Some(Access::Pending));
+    rig.retry(RetryCause::Permission);
+    let view = rig.running(1);
+    assert_eq!(view.access, Some(Access::Granted));
+}
+
+/// A source that does not implement `access` keeps the trait's default.
+struct CannotTell;
+
+impl LoopSource for CannotTell {
+    fn start(&mut self, _settings: Settings) -> Result<Started, StageError> {
+        Err(PERMISSION)
+    }
+}
+
+#[test]
+fn a_source_that_cannot_tell_gives_none() {
+    let keeper =
+        Keeper::spawn(Box::new(CannotTell), settings(FaceLostSetting::StrongBlur)).unwrap();
+    keeper.shown(Instant::now() + Duration::from_secs(3600));
+    let view = keeper
+        .wait_for_view(|view| view.start_error.is_some(), LOOKS)
+        .expect("the start never failed");
+    assert_eq!(view.access, None);
+}
+
+/// The read waits inside the start's turn: until it returns, the view
+/// still says the start runs, with no error and the access from before;
+/// the first view with the start's error has the access read after it.
+#[test]
+fn access_is_read_before_the_outcome_is_published() {
+    let gate = Gate::default();
+    let rig = asking_rig(
+        failing_once_with(PERMISSION),
+        |_| Some(Access::Pending),
+        Arc::new(|_| Setup::default()),
+        Faults {
+            access_hold: Some(gate.clone()),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    // The gate counts the read as it arrives, before it blocks.
+    gate.wait_entered();
+    let view = rig.answers(Keeper::view);
+    assert_eq!(view.phase, Phase::Starting);
+    assert_eq!(view.start_error, None);
+    assert_eq!(view.access, None);
+    gate.open();
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.access, Some(Access::Pending));
+}
+
+#[test]
+fn the_access_is_not_read_between_starts() {
+    let rig = pending_then_granted();
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.set_access(Some(Access::Granted));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    assert_eq!(rig.view().access, Some(Access::Pending));
+}
+
+#[test]
+fn the_access_survives_a_stop() {
+    let rig = asking(Arc::new(|_| Attempt::Start), |_| Some(Access::Granted));
+    rig.running(1);
+    rig.set_access(Some(Access::Refused));
+    rig.keeper().not_shown();
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    assert_eq!(view.access, Some(Access::Granted));
+}
+
+#[test]
+fn the_access_survives_a_loop_that_ended_by_itself() {
+    // The clock panics on frame 1's age: the output thread ends.
+    let mut rig = asking_rig(
+        Arc::new(|_| Attempt::Start),
+        |_| Some(Access::Granted),
+        Arc::new(|_| Setup {
+            clock_panics_at: Some(1000),
+            ..Setup::default()
+        }),
+        Faults::default(),
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.set_access(Some(Access::Refused));
+    rig.last_feed().deliver(1, 1000);
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert_eq!(
+        view.start_error.map(|start| start.ended_by_itself),
+        Some(true)
+    );
+    assert_eq!(view.access, Some(Access::Granted));
+}
+
+/// A start that fails before it asks (here at the detector) leaves the
+/// source's answer as the start before left it, and the view copies that
+/// answer again.
+#[test]
+fn a_start_that_fails_before_asking_keeps_the_old_access() {
+    let rig = asking(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Fail(PERMISSION)
+            } else {
+                Attempt::Fail(MODEL)
+            }
+        }),
+        |k| (k == 0).then_some(Access::Pending),
+    );
+    rig.wait(|view| view.start_error.is_some());
+    rig.retry(RetryCause::User);
+    let view = rig.wait(|view| view.start_error == Some(start_failed(MODEL)));
+    assert_eq!(rig.starts(), 2);
+    assert_eq!(view.access, Some(Access::Pending));
+}
+
+/// The system answers while the start that asked is still failing: the
+/// answer's retry re-arms that start, so the next turn starts again and
+/// reads the answer.
+#[test]
+fn a_permission_retry_during_a_failed_start_rearms_it() {
+    let rig = asking(holding_then_failing_with(PERMISSION), |k| {
+        (k == 0).then_some(Access::Pending)
+    });
+    rig.gate.wait_entered();
+    rig.set_access(Some(Access::Granted));
+    rig.answers(|keeper| keeper.retry(RetryCause::Permission));
+    rig.gate.open();
+    let view = rig.running(1);
+    assert_eq!(rig.starts(), 2);
+    assert_eq!(view.access, Some(Access::Granted));
+}
+
+/// A read that panics publishes no access, so a stale "pending" never
+/// outlives it: a permission error then reads the refused panel. The
+/// second start fails with another error, so only its own view can meet
+/// the wait.
+#[test]
+fn a_panicking_access_read_leaves_no_access() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = asking_rig(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Fail(PERMISSION)
+            } else {
+                Attempt::Fail(MODEL)
+            }
+        }),
+        |k| (k == 0).then_some(Access::Pending),
+        Arc::new(|_| Setup::default()),
+        Faults {
+            access_panics: Some(Arc::clone(&armed)),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.access, Some(Access::Pending));
+    armed.store(true, Ordering::SeqCst);
+    rig.retry(RetryCause::User);
+    let view = rig.wait(|view| view.start_error == Some(start_failed(MODEL)));
+    assert_eq!(view.access, None);
 }

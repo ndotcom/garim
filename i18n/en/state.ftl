@@ -69,6 +69,8 @@ state-strip-cannot-open-camera = Can't open the camera. Another app may be using
 state-strip-camera-format = Garim can't use this camera's picture format
 # draft (A4-7): not yet confirmed by the maintainer
 state-strip-cover-not-started = Couldn't start covering faces. The camera was not turned on
+# draft (K2b2b): not yet confirmed by the maintainer
+state-strip-camera-access-asking = Garim starts as soon as you allow camera access
 # draft (M6): not yet confirmed by the maintainer
 state-strip-close = Close
 

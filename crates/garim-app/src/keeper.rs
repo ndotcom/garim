@@ -79,7 +79,7 @@
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
 //!   move small values, never across [`LoopSource::start`],
-//!   [`LoopSource::attach`], [`Pipeline::stop`], [`Pipeline::set_settings`],
+//!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`], [`Pipeline::set_settings`],
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
 //!   of a reader or of the signals;
@@ -98,6 +98,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use garim_capture::Access;
 use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
@@ -189,6 +190,20 @@ pub trait LoopSource: Send {
     /// on a permission error) gets a reopen per turn, so the reopen side
     /// must take repeated calls as one request in flight.
     fn attach(&mut self, _retry: RetryHandle) {}
+
+    /// What the source knows of camera access as its last start left it;
+    /// `None` before any start asked, and from a source that cannot tell
+    /// (the default). The keeper calls it on its own thread each time
+    /// [`LoopSource::start`] returns, `Ok`, `Err` or by a panic, with no
+    /// lock held, and copies the answer into [`LoopView::access`]; a panic
+    /// is caught and logged, and the view then gets `None`, as from a
+    /// source that cannot tell, so a permission error reads as refused.
+    ///
+    /// Contract: it never asks the user, never blocks, and is cheap: it
+    /// reads what the last start learned.
+    fn access(&self) -> Option<Access> {
+        None
+    }
 }
 
 /// Why a failed start, or a running camera standing on a capture error, may
@@ -335,6 +350,16 @@ pub struct LoopView {
     /// ([`Started::reopening`], read now); false with no loop and from the
     /// moment a loop is stopping.
     pub reopening: bool,
+    /// What the source said about camera access when its last start
+    /// returned ([`LoopSource::access`]), written in the same critical
+    /// section as that start's outcome, so no view pairs a start's outcome
+    /// with another start's access. `None` before any start, from a source
+    /// that cannot tell, and after a start whose read panicked (the safe
+    /// side: a permission error then reads as refused, never as asking).
+    /// It is not read between starts (the system's answer raises a retry,
+    /// whose start reads it again), and a stop or a loop that ended by
+    /// itself keeps it.
+    pub access: Option<Access>,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -395,6 +420,12 @@ struct State {
     settings_dirty: bool,
     last_published: Option<PolicyOutput>,
     start_error: Option<StartError>,
+    /// Written only inside `failed` and `publish`, in the critical section
+    /// that publishes a start's outcome, so a view never pairs one start's
+    /// outcome with another's access. Kept that way by this rule rather than
+    /// by a test: no test can observe a split between two adjacent critical
+    /// sections.
+    access: Option<Access>,
     quit: bool,
     /// Something changed that the keeper thread should look at now.
     poked: bool,
@@ -641,6 +672,7 @@ impl Keeper {
         let (handle, signals) = (state.status.clone(), state.signals.clone());
         let (last_published, start_error) = (state.last_published, state.start_error);
         let (can_reopen, reopening) = (state.can_reopen, state.reopening.clone());
+        let access = state.access;
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -666,6 +698,7 @@ impl Keeper {
             start_error,
             can_reopen,
             reopening,
+            access,
         }
     }
 
@@ -761,6 +794,7 @@ impl State {
             settings_dirty: false,
             last_published: None,
             start_error: None,
+            access: None,
             quit: false,
             poked: false,
             turns: 0,
@@ -935,7 +969,8 @@ fn look_at_running(
         tracing::warn!("the frame loop ended by itself");
         stop(shared, running);
         let error = died_because(&status);
-        let failed = failed(shared, error, look.demand_epoch, true, look.retries);
+        // No start returned, so the access the last one read stands.
+        let failed = failed(shared, error, look.demand_epoch, true, look.retries, None);
         return (false, Some(failed));
     }
     let kept = keeps_loop(shared, running.signals.as_ref());
@@ -1001,25 +1036,43 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
         shared.announce(state);
         copied
     };
-    let started = match catch_unwind(AssertUnwindSafe(|| source.start(settings))) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| source.start(settings)));
+    // Read once the start has returned, never before: a source stores
+    // "pending" while it asks, so an earlier read would say the system is
+    // asking on every start.
+    let access = read_access(source);
+    let started = match outcome {
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(shared, error, epoch, false, retries);
+            failed(shared, error, epoch, false, retries, Some(access));
             return None;
         }
         Err(_) => {
             tracing::error!("starting the frame loop panicked");
-            failed(shared, KEEPER_FATAL, epoch, false, retries);
+            failed(shared, KEEPER_FATAL, epoch, false, retries, Some(access));
             return None;
         }
     };
-    Some(publish(shared, started, retries))
+    Some(publish(shared, started, retries, access))
+}
+
+/// What the source says of camera access, with no lock held. A read that
+/// panics (logged, without its payload) reads as `None`, "cannot tell",
+/// never as the value from before: a stale `Pending` would say "it starts
+/// as soon as you allow" over what may be a refusal.
+fn read_access(source: &dyn LoopSource) -> Option<Access> {
+    let read = catch_unwind(AssertUnwindSafe(|| source.access()));
+    read.unwrap_or_else(|_| {
+        tracing::error!("reading the camera access panicked");
+        None
+    })
 }
 
 /// Hands a started loop's reader, status and signals to the window in one
-/// critical section, and keeps the rest on the keeper's thread.
-fn publish(shared: &Shared, started: Started, retries: Retries) -> Current {
+/// critical section, with the access its start read, and keeps the rest on
+/// the keeper's thread.
+fn publish(shared: &Shared, started: Started, retries: Retries, access: Option<Access>) -> Current {
     let Started {
         mut pipeline,
         signals,
@@ -1044,6 +1097,7 @@ fn publish(shared: &Shared, started: Started, retries: Retries) -> Current {
     state.can_reopen = reopen.is_some();
     // Nothing can be unanswered where nothing could have asked.
     state.reopening = reopening.filter(|_| reopen.is_some());
+    state.access = access;
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -1114,13 +1168,16 @@ fn close_camera(camera: Box<dyn Send>) {
 }
 
 /// Records a failed start, or a loop that ended by itself, in `epoch` with
-/// the retry counts a retry must exceed to re-arm it; returns the record.
+/// the retry counts a retry must exceed to re-arm it, and with `access` in
+/// the same critical section (`Some`: the access the failed start read;
+/// `None`: keep the state's); returns the record.
 fn failed(
     shared: &Shared,
     error: StageError,
     epoch: u64,
     ended_by_itself: bool,
     retries: Retries,
+    access: Option<Option<Access>>,
 ) -> Failed {
     let failed = Failed {
         epoch,
@@ -1135,6 +1192,9 @@ fn failed(
         ended_by_itself,
     });
     state.failed = Some(failed);
+    if let Some(access) = access {
+        state.access = access;
+    }
     shared.announce(state);
     failed
 }
