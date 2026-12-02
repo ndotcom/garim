@@ -384,11 +384,12 @@ one-instance lock, so two hosts can run and helper and host do not
 see each other's locks. The same environment may lack the display's
 variables, and then the started host exits. Nothing of this reaches a
 user today: the helper is not installed or started for anyone. How
-the helper is started so that it, and the host it starts, have the
-session's environment, and the check by which a host started by the
-helper refuses to run when its configuration directory is not the
-helper's, are decided with the installer (track B3-3, H5) and before
-any installation.
+the helper is started so that it has the session's environment, and
+how a helper whose environment is not the session's is kept from
+starting a host, are decided with the installer (track B3-3, H5) and
+before any installation. (A check inside the started host cannot do
+it: a child inherits its parent's environment, so the two always
+resolve the same directory.)
 
 What a reader sees while "a reader is there, a host is running, and
 nobody is writing" (a host that is starting, or one that hangs): the
