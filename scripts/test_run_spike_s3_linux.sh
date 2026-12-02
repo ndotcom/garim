@@ -5,7 +5,9 @@
 # example's output and the probe's log into readings (`wall_of`,
 # `reading_before`, `example_between`, `reading_after`, `watch_readings`,
 # `print_readings`), and the crash guard's decision on `core_pattern`
-# (`guard_crash_reports`, with the guards it calls stubbed). They are taken
+# (`guard_crash_reports`, with the guards it calls stubbed), and the guard
+# that keeps the runner's own opens off Garim Camera
+# (`guard_not_garim_camera`, on a temporary sysfs tree). They are taken
 # out of the runner by name, so this file tests the runner's own text and
 # nothing is copied. The fixtures are
 # written from the format strings of
@@ -36,7 +38,7 @@ trap on_exit EXIT
 bash -n "$runner"
 
 for f in wall_of reading_before example_between reading_after watch_readings \
-  print_readings guard_crash_reports; do
+  print_readings guard_crash_reports guard_not_garim_camera; do
   # The program is built first, so no brace is parsed inside `"$(...)"`.
   program="/^$f() {/,/^}/p"
   eval "$(sed -n "$program" "$runner")"
@@ -389,6 +391,26 @@ for pattern in core '/var/crash/core.%p' ''; do
   check "guard, no flag: '$pattern'" "0 crash_collector=none binary units gnome" "$(decision 0 "$pattern")"
   check "guard, flag: '$pattern'" "0 crash_collector=none crash_report_deviation=not needed binary units gnome" "$(decision 1 "$pattern")"
 done
+
+# --- the runner's own opens stay off Garim Camera ------------------------
+
+# `named <name file contents|-> `: the guard's exit status on video7 of a
+# temporary sysfs tree; `-` leaves the name file out.
+named() {
+  local status=0
+  rm -r "$tmp/sys" 2>/dev/null || true
+  mkdir -p "$tmp/sys/video7"
+  [ "$1" = - ] || printf '%s' "$1" >"$tmp/sys/video7/name"
+  (guard_not_garim_camera "$tmp/sys" 7) >/dev/null 2>&1 || status=$?
+  printf '%s' "$status"
+}
+check "guard, Garim Camera with its newline" 3 "$(named $'Garim Camera\n')"
+check "guard, Garim Camera without a newline" 3 "$(named 'Garim Camera')"
+check "guard, another device" 0 "$(named $'Dummy video device\n')"
+check "guard, no name file" 3 "$(named -)"
+# The label the guard refuses is the one the backend refuses.
+check "guard, the backend's label" 1 \
+  "$(grep -cxF 'const GARIM_CAMERA: &str = "Garim Camera";' "$here/../crates/garim-capture/src/linux/nodes.rs" || true)"
 
 if [ "$failed" != 0 ]; then
   exit 1
