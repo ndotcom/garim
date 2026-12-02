@@ -448,6 +448,10 @@ Opened from the last row of Settings, in the same window. Top to bottom:
   spoken tone and do not embellish it.
 - The homepage and e-mail rows hand the address to the system browser or
   mail client. Garim itself opens no connection (invariant 3, ADR-0010).
+  Until the address opener exists (issue #220) the two rows are plain
+  text, neither a link nor copyable (2026-12-02): eframe's `links`
+  feature cannot open a mail client, and its `clipboard` feature is not
+  turned on for two short addresses.
 - The note is shown only here: not in first run, not in the main window.
 
 ## 8. Language and accessibility
