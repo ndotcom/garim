@@ -362,6 +362,34 @@ What stays open, stated:
   "held" on the next, until the helper's try succeeds or it stops
   wanting the device; bounded by the helper's retry period.
 
+**Amendment, 2026-12-02: the helper needs the session's environment
+(a stated limit; the helper is not installed until it is settled).**
+The locks helper and host share are in Garim's configuration
+directory, beside the host's one-instance lock and the settings
+(`garim_vcam::helper::locks()`). Other programs keep their
+one-instance lock with their configuration in the same way: Chromium
+puts `SingletonLock` in its user data directory
+(`chrome/browser/process_singleton_posix.cc` at 63777048318f, L769),
+qBittorrent its `lockfile` in its configuration directory
+(`src/app/application.cpp` at 7502f6cfa6d6, L341;
+`src/app/localpeer.cpp` L131-133). That directory follows the
+environment (`XDG_CONFIG_HOME`), and the helper starts the host as a
+child that inherits the helper's environment. So a helper started
+without the environment of the user's session (a user unit whose
+manager was not given the session's variables) starts a host that
+reads ANOTHER configuration directory than the host the user starts
+from the menu: another settings file, so the user's choice of what is
+shown when a face is not found is not the one applied, and another
+one-instance lock, so two hosts can run and helper and host do not
+see each other's locks. The same environment may lack the display's
+variables, and then the started host exits. Nothing of this reaches a
+user today: the helper is not installed or started for anyone. How
+the helper is started so that it, and the host it starts, have the
+session's environment, and the check by which a host started by the
+helper refuses to run when its configuration directory is not the
+helper's, are decided with the installer (track B3-3, H5) and before
+any installation.
+
 What a reader sees while "a reader is there, a host is running, and
 nobody is writing" (a host that is starting, or one that hangs): the
 reader that is streaming gets the placeholder, and a new reader is
