@@ -67,10 +67,12 @@
 //! reader demand (a count known to be zero, then known above zero), or
 //! when a cause that fits its error counted up since the counts copied
 //! before that start (`may_start`, `rearms`); a loop that ended by itself
-//! only for the user and the window. A standing count re-arms nothing. A
-//! running loop that is wanted and whose status shows a capture error
-//! standing (`Status::capture_standing`)
-//! gets a retry that fits that error as one call of [`Started::reopen`]
+//! only for the user's retry, or for the window's demand ending and
+//! returning, never for a reader's demand or the window's first return
+//! after it died while the window was not shown. A standing count re-arms
+//! nothing. A running loop that is wanted and whose status shows a capture
+//! error standing (`Status::capture_standing`) gets a retry that fits
+//! that error as one call of [`Started::reopen`]
 //! (the user's fits any error, a permission answer a permission error, a
 //! camera that arrived a "not found" only): the turn compares the counts copied in its look with those the loop last
 //! saw a reopen at (or was started at), calls once with the cause it picks,
@@ -288,8 +290,11 @@ pub trait LoopSource: Send {
     /// of this process, readable with or without a loop; `None` when this
     /// source lets no reader start a loop (no watch, or a system where that
     /// is not turned on). Called once per turn on the keeper's thread with
-    /// no lock held; it must not block. A panic is caught, logged once, and
-    /// read as `Some(ReaderCount::Unknown)`. The default is `None`.
+    /// no lock held; it must not block. A panic is caught and logged once;
+    /// once the source has answered `Some`, it reads as
+    /// `Some(ReaderCount::Unknown)`; before that, as `None`, so a source
+    /// that never answered stays off the reader's path. The default is
+    /// `None`.
     fn readers(&self) -> Option<ReaderCount> {
         None
     }
@@ -513,7 +518,8 @@ struct State {
     last_pass: Option<Instant>,
     /// One more whenever the window stops counting as shown, and, on a
     /// source that answers the count, when it starts to and for each new
-    /// reader demand (see `reader_demand`).
+    /// reader demand, except while a loop that ended by itself stands (see
+    /// `reader_demand`).
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
@@ -863,8 +869,9 @@ impl Keeper {
     /// keeper. Callable from any thread; never waits behind a start, a stop
     /// or a join (a short lock, as [`Keeper::not_shown`]). Opens nothing by
     /// itself and makes no demand: with the window hidden and no reader
-    /// asking for a loop (a known count above zero), nothing starts. Which cause re-arms which failure is
-    /// `may_start`'s; how a running loop gets it, the module doc's.
+    /// asking for a loop (a known count above zero), nothing starts. Which
+    /// cause re-arms which failure is `may_start`'s; how a running loop gets
+    /// it, the module doc's.
     pub fn retry(&self, cause: RetryCause) {
         self.shared.retry(cause);
     }
@@ -1262,12 +1269,15 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
 /// failed while the window was not shown is tried once more when it is
 /// shown; and a new reader demand (a known zero, then a known count above
 /// zero) grows it, so a failed start or a release is tried again. Neither
-/// re-arms a loop that ended by itself, which opened the camera and died:
-/// it is re-armed by the user only, so a count that flickers cannot reopen
-/// the camera on every edge while such loops keep dying, and opening the
-/// window does not restart it with nobody pressing. This turn uses the
-/// grown epoch. Then the last known count follows `count`. On a source
-/// that answers `None` neither grows it, as before reader demand existed.
+/// re-arms a loop that ended by itself, which opened the camera and died,
+/// so a count that flickers cannot reopen the camera on every edge while
+/// such loops keep dying, and the window's return just after such a loop
+/// died while it was not shown restarts nothing. The user's retry re-arms
+/// it, and so does the window's demand ending and returning afterwards
+/// (`look` grows the epoch when the window stops counting as shown, for
+/// every failure). This turn uses the grown epoch. Then the last known
+/// count follows `count`. On a source that answers `None` neither grows
+/// it, as before reader demand existed.
 fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
     let died = look
         .failed
