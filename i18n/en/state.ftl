@@ -46,7 +46,7 @@ state-strip-face-lost-blurred = No face found, so the picture is blurred
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-solid = No face found, so a solid frame is being sent
 # draft (M6): not yet confirmed by the maintainer
-state-strip-face-lost-image = No face found, so your chosen image is being sent
+state-strip-face-lost-image = No face found, so the background image is being sent
 # draft (M6): not yet confirmed by the maintainer
 state-strip-face-lost-as-is = No face found, so the picture is going out as it is
 # draft (M6): not yet confirmed by the maintainer

@@ -2,7 +2,9 @@
 //! The bundled cover pictures (`garim_app::artwork`): each emoji choice
 //! draws the file its name says, the emoji sources are the recorded
 //! files, and in the loop the pictures are drawn over the fill, or, when
-//! they cannot be loaded, every frame is neutral.
+//! they cannot be loaded, every frame is neutral. The whole-frame cover
+//! draws the background picture while no face is found, and the solid fill
+//! when there is none, and reports which.
 
 #![expect(
     clippy::unwrap_used,
@@ -21,14 +23,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
-use garim_app::artwork::{cover_factory, load};
-use garim_app::pipeline::Settings;
+use garim_app::artwork::{BundledArtwork, cover_factory, load};
+use garim_app::pipeline::{InferenceState, Limits, Settings};
+use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
     CoverRegion, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput, Recovery,
-    Stage, StageError,
+    Stage, StageError, WholeFrameFill,
 };
-use garim_render::{Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, RenderSettings};
+use garim_render::{
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FrameCover, RenderSettings,
+};
 use support::*;
 
 const CHOICES: [(EmojiChoice, &str); 6] = [
@@ -74,7 +79,7 @@ fn draw(artwork: CoverArtwork, settings: RenderSettings) -> Vec<u8> {
 
 #[test]
 fn each_emoji_choice_is_its_own_picture() {
-    let bundled = load().unwrap();
+    let bundled = load().unwrap().covers;
     let mut drawn = Vec::new();
     for (choice, name) in CHOICES {
         let only = decoded_from_disk(name);
@@ -286,7 +291,7 @@ fn the_bundled_mask_is_drawn_with_its_shading() {
         style: CoverStyle::Mask,
         ..render(grey)
     };
-    let out = draw(load().unwrap(), settings);
+    let out = draw(load().unwrap().covers, settings);
     let region = rect(32, 4, 64);
     let colours: BTreeSet<&[u8]> = (region.y as u32..region.y as u32 + region.height)
         .flat_map(|y| (region.x as u32..region.x as u32 + region.width).map(move |x| (x, y)))
@@ -296,4 +301,135 @@ fn the_bundled_mask_is_drawn_with_its_shading() {
         })
         .collect();
     assert!(colours.len() > 2, "{}", colours.len());
+}
+
+/// The four quadrants of [`quadrants`], top left, top right, bottom left,
+/// bottom right; none is a camera pixel, the neutral grey or [`COLOUR`].
+const QUADRANTS: [[u8; 3]; 4] = [
+    [0x01, 0x02, 0x03],
+    [0x40, 0x50, 0x60],
+    [0x90, 0xA0, 0xB0],
+    [0xF1, 0xF2, 0xF3],
+];
+
+/// The pixel of [`quadrants`] at (`x`, `y`), alpha 0xFF as the cover draws
+/// it whatever the picture holds.
+fn quadrant_pixel(x: u32, y: u32) -> [u8; 4] {
+    let [b, g, r] = QUADRANTS[usize::from(x >= WIDTH / 2) + 2 * usize::from(y >= HEIGHT / 2)];
+    [b, g, r, 0xFF]
+}
+
+/// A picture of exactly the frame's size, so its fit is the picture itself
+/// (the fit's own scaling is `garim-render`'s to test); alpha 0x40, which
+/// the cover must not send.
+fn quadrants() -> CoverPicture {
+    let bgra: Vec<u8> = (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| quadrant_pixel(x, y)))
+        .flat_map(|[b, g, r, _]| [b, g, r, 0x40])
+        .collect();
+    CoverPicture::new(WIDTH, HEIGHT, bgra.into()).unwrap()
+}
+
+fn whole_frame() -> garim_core::PixelRect {
+    garim_core::PixelRect {
+        x: 0,
+        y: 0,
+        width: WIDTH,
+        height: HEIGHT,
+    }
+}
+
+/// The bundled covers with `background`.
+fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
+    BundledArtwork {
+        background: background.map(Arc::new),
+        ..load().unwrap()
+    }
+}
+
+/// A loop on `artwork` whose model finds nothing and errs on the frames
+/// `fails` names, with 배경 이미지 stored and the face-lost settings asked
+/// for as the window asks for them.
+fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness {
+    image_cover_loop_with(artwork, fails, Step::Fail(DETECT_RETRY), PACED)
+}
+
+/// [`image_cover_loop`] whose model does `failure` on the frames `fails`
+/// names, under `limits`.
+fn image_cover_loop_with(
+    artwork: BundledArtwork,
+    fails: fn(u32) -> bool,
+    failure: Step,
+    limits: Limits,
+) -> Harness {
+    let user = UserSettings {
+        face_lost: FaceLost::Cover,
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    let face_lost = user.pipeline(artwork.has_background()).face_lost;
+    let mut harness = Setup {
+        detect: script(move |n| if fails(n) { failure } else { NOTHING }),
+        settings: settings(face_lost),
+        limits,
+        ..Setup::default()
+    }
+    .start_with_cover(cover_factory(Ok(artwork), size()));
+    harness.next();
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    harness
+}
+
+#[test]
+fn image_cover_follows_cover_policy_when_model_returns_nothing() {
+    let mut harness = image_cover_loop(with_background(Some(quadrants())), |_| false);
+    let sent = harness.send(2, 600);
+    let image = FaceLostSetting::WholeFrameCover(WholeFrameFill::Image);
+    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(image));
+    let expected: Vec<u8> = (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).flat_map(move |x| quadrant_pixel(x, y)))
+        .collect();
+    assert!(sent.bytes == expected, "the frame is not the picture");
+    assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(image)));
+}
+
+#[test]
+fn image_cover_without_a_picture_sends_and_reports_the_solid_fill() {
+    let mut harness = image_cover_loop(with_background(None), |_| false);
+    let sent = harness.send(2, 600);
+    let solid = FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid);
+    assert_eq!(sent.policy, PolicyOutput::FaceNotFound(solid));
+    assert!(filled(&sent, whole_frame(), COLOUR));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.published, Some(PolicyOutput::FaceNotFound(solid)));
+}
+
+#[test]
+fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
+    let mut harness = image_cover_loop(with_background(Some(quadrants())), |n| n == 2);
+    let sent = harness.send(2, 600);
+    assert!(is_neutral(&sent), "{sent:?}");
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    drop(harness);
+    // The time-out: the model hangs on frame 2; the watchdog's neutral
+    // frames are sent in its place.
+    let mut harness = image_cover_loop_with(
+        with_background(Some(quadrants())),
+        |n| n == 2,
+        Step::Hold([None, None]),
+        WATCHDOG,
+    );
+    harness.deliver(2, 600);
+    harness.detector.wait_held(1);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{sent:?}");
+    }
+    let status = harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    harness.detector.release();
 }

@@ -30,6 +30,7 @@ sha2.workspace = true
 # The settings file and its place (ADR-0007, A4 amendment).
 toml.workspace = true
 dirs.workspace = true
+zune-jpeg.workspace = true
 
 # The start-up calls that switch off core dumps (ADR-0018, `harden`).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

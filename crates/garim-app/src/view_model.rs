@@ -203,7 +203,7 @@ pub enum Row {
     FaceNotFoundBlurred,
     /// Face not found; a solid frame is sent.
     FaceNotFoundSolid,
-    /// Face not found; the chosen image is sent.
+    /// Face not found; the background image is sent.
     FaceNotFoundImage,
     /// Nobody is in the picture.
     NoPerson,

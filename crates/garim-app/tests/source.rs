@@ -789,7 +789,7 @@ fn the_answered_hook_is_called_once_per_answer_and_not_for_a_refusal() {
 
 /// A keeper over `source`, under the default settings.
 fn keeper_over(source: AccessSource) -> Keeper {
-    Keeper::spawn(Box::new(source), UserSettings::default().pipeline()).unwrap()
+    Keeper::spawn(Box::new(source), UserSettings::default().pipeline(false)).unwrap()
 }
 
 /// A pass dated an hour ahead, as the keeper tests' `show`: the window

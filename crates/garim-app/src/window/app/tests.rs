@@ -24,6 +24,7 @@ use garim_capture::fake::{FakePicture, Layout};
 use garim_core::{
     CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLostSetting,
     Frame, FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
+    WholeFrameFill,
 };
 use garim_render::{EmojiChoice, MosaicSize};
 use garim_vcam::{ReaderCount, SessionState};
@@ -61,7 +62,7 @@ impl LoopSource for NoCamera {
 }
 
 fn settings() -> pipeline::Settings {
-    UserSettings::default().pipeline()
+    UserSettings::default().pipeline(false)
 }
 
 /// The default settings, saved nowhere.
@@ -86,7 +87,10 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
     });
     let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
-    (App::new(keeper, strings, system, None, unsaved()), starts)
+    (
+        App::new(keeper, strings, system, None, unsaved(), false),
+        starts,
+    )
 }
 
 /// Gives `app` a recording tray; what it records.
@@ -249,7 +253,7 @@ fn reading_source(
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let mut app = App::new(keeper, strings, System::Macos, None, unsaved());
+    let mut app = App::new(keeper, strings, System::Macos, None, unsaved(), false);
     let record = tray_on(&mut app);
     let ctx = themed();
     full(&ctx, &mut app, Some(true), false);
@@ -487,6 +491,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
             user: UserSettings::default(),
             save_path: None,
             fallback_theme: theme,
+            whole_frame_picture: false,
         };
         let ctx = egui::Context::default();
         install_theme(&ctx, &parts);
@@ -1255,7 +1260,7 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
     let keeper = Keeper::spawn(Box::new(Remembers(Arc::clone(&seen))), settings())
         .expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
-    let mut app = App::new(keeper, strings, System::Macos, None, unsaved());
+    let mut app = App::new(keeper, strings, System::Macos, None, unsaved(), false);
     tray_on(&mut app);
     (app, seen)
 }
@@ -1323,7 +1328,7 @@ fn a_choice_reaches_the_keeper_in_the_same_pass() {
     app.keeper.shown(Instant::now());
     assert_eq!(
         start_number(&app, &seen, 2),
-        styled(CoverStyle::Mosaic).pipeline()
+        styled(CoverStyle::Mosaic).pipeline(false)
     );
 }
 
@@ -1343,7 +1348,7 @@ fn a_choice_made_while_the_loop_is_stopped_reaches_the_next_start() {
     full(&ctx, &mut app, Some(true), false);
     assert_eq!(
         start_number(&app, &seen, 1),
-        styled(CoverStyle::Emoji).pipeline()
+        styled(CoverStyle::Emoji).pipeline(false)
     );
 }
 
@@ -1510,7 +1515,7 @@ fn no_configuration_directory_changes_the_cover_and_writes_nothing() {
     assert_eq!(app.saved.user, chosen);
     app.keeper.not_shown();
     app.keeper.shown(Instant::now());
-    assert_eq!(start_number(&app, &seen, 2), chosen.pipeline());
+    assert_eq!(start_number(&app, &seen, 2), chosen.pipeline(false));
 }
 
 /// What the controls do not show passes through as it was loaded.
@@ -2395,7 +2400,7 @@ fn on_settings(user: UserSettings) -> (egui::Context, App, Starts) {
     let ctx = themed();
     let (mut app, seen) = remembering();
     // As `run` starts the keeper with the loaded settings.
-    app.keeper.set_settings(user.pipeline());
+    app.keeper.set_settings(user.pipeline(false));
     app.saved = Saved::new(user, None);
     app.set_screen(&ctx, Screen::Settings);
     pass_of(&ctx, &mut app);
@@ -2508,7 +2513,7 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
     assert_eq!(app.saved.user, margin(CoverMargin::Snug));
     assert_eq!(
         next_start(&app, &seen),
-        margin(CoverMargin::Snug).pipeline()
+        margin(CoverMargin::Snug).pipeline(false)
     );
     assert_eq!(written(&scratch.file()), None, "written before it stood");
     logic_at(&ctx, &mut app, Instant::now() + SAVE_AFTER);
@@ -2523,7 +2528,7 @@ fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
     assert!(seen.lock().expect("the list").is_empty(), "a loop started");
     app.set_screen(&ctx, Screen::Main);
     pass_of(&ctx, &mut app);
-    let expected = margin(CoverMargin::VeryGenerous).pipeline();
+    let expected = margin(CoverMargin::VeryGenerous).pipeline(false);
     assert_eq!(start_number(&app, &seen, 1), expected);
 }
 
@@ -2742,15 +2747,42 @@ fn choosing_blur_or_cover_asks_nothing_and_reaches_the_keeper() {
     assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
     assert_eq!(
         next_start(&app, &seen),
-        face_lost(FaceLost::Cover).pipeline()
+        face_lost(FaceLost::Cover).pipeline(false)
     );
     choose_item(&ctx, &mut app, "settings-face-lost-blur");
     assert!(app.confirm.is_none());
     assert_eq!(app.saved.user, face_lost(FaceLost::Blur));
     assert_eq!(
         next_start(&app, &seen),
-        face_lost(FaceLost::Blur).pipeline()
+        face_lost(FaceLost::Blur).pipeline(false)
     );
+}
+
+/// With a picture, a stored 배경 이미지 reaches the keeper as the image fill;
+/// without one (every other test here), as the solid fill.
+#[test]
+fn choosing_cover_sends_the_stored_image_only_when_the_picture_exists() {
+    let user = UserSettings {
+        face_lost_fill: WholeFrameFill::Image,
+        ..UserSettings::default()
+    };
+    let chosen = UserSettings {
+        face_lost: FaceLost::Cover,
+        ..user
+    };
+    for (picture, fill) in [
+        (true, WholeFrameFill::Image),
+        (false, WholeFrameFill::Solid),
+    ] {
+        let (ctx, mut app, seen) = on_settings(user);
+        app.whole_frame_picture = picture;
+        choose_item(&ctx, &mut app, "settings-face-lost-cover");
+        assert_eq!(app.saved.user, chosen);
+        assert_eq!(
+            next_start(&app, &seen).face_lost,
+            FaceLostSetting::WholeFrameCover(fill)
+        );
+    }
 }
 
 /// One pass of `app` with `events`, which must not show 그대로 보여주기 as
@@ -2769,7 +2801,7 @@ fn still_covered(ctx: &egui::Context, app: &mut App, seen: &Starts, stored: Face
     }
     assert!(app.confirm.is_some(), "no confirmation");
     assert_eq!(app.saved.user, face_lost(stored));
-    assert_eq!(next_start(app, seen), face_lost(stored).pipeline());
+    assert_eq!(next_start(app, seen), face_lost(stored).pipeline(false));
 }
 
 #[test]
@@ -2997,7 +3029,7 @@ fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
         assert!(app.confirm.is_none(), "{arrow:?}: Enter did not close it");
         assert_eq!(app.saved.user, face_lost(FaceLost::Cover), "{arrow:?}");
-        let cover = face_lost(FaceLost::Cover).pipeline();
+        let cover = face_lost(FaceLost::Cover).pipeline(false);
         assert_eq!(next_start(&app, &seen), cover, "{arrow:?}");
     }
 }
@@ -3639,7 +3671,7 @@ fn the_list_is_ignored_in_the_pass_that_first_shows_the_confirmation() {
     frame(&ctx, key(Key::ArrowUp), |ui| app.both(ui));
     assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
     assert!(!app.saved.unsaved);
-    let cover = face_lost(FaceLost::Cover).pipeline();
+    let cover = face_lost(FaceLost::Cover).pipeline(false);
     assert_eq!(next_start(&app, &seen), cover);
     // A click on a margin row released in that pass, the ask made by an
     // accessibility client in the pass of the press.

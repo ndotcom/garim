@@ -229,7 +229,7 @@ pub fn source<M>(
 }
 
 pub fn start(source: &mut impl LoopSource) -> Result<Started, StageError> {
-    source.start(UserSettings::default().pipeline())
+    source.start(UserSettings::default().pipeline(false))
 }
 
 /// The picture of a camera frame at the source's size.

@@ -179,7 +179,7 @@ The window in each state (the controls stay usable in all of them):
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
-| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the chosen image with the strip: "얼굴을 못 찾아서 고른 이미지를 보내고 있어요" |
+| Face not found (cover setting, 이미지) | dark grey, "얼굴을 찾는 중 · Zoom" | the background image with the strip: "얼굴을 못 찾아서 배경 이미지를 보내고 있어요" |
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
@@ -495,7 +495,7 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 | Start-up (also while Garim is being started by an app reading the camera), device change, error | Neutral frame, no text |
 | Face found | Scene with the cover on every face |
 | Brief loss | Cover held and enlarged |
-| Person present, face not found | Whole picture strongly blurred (default); a solid frame or the chosen image, with nothing from the camera; or as is |
+| Person present, face not found | Whole picture strongly blurred (default); a solid frame or a background image, with nothing from the camera; or as is |
 | Nobody in the picture | The scene with the background effect |
 | Garim not running and not being started, or not started within the start-up allowance | Icon and "가림이 실행 중이 아니에요", in the system's language |
 

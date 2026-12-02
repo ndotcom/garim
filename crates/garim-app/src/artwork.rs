@@ -1,17 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The bundled pictures of 마스크 and 이모지 (`assets/covers/`, ADR-0015),
-//! built into the binary and decoded once, and the cover factory that
-//! shares them with every cover it builds.
+//! The bundled pictures of 마스크 and 이모지 (`assets/covers/`, ADR-0015)
+//! and the whole-frame cover's background picture (issue #50), built into
+//! the binary and decoded once, and the cover factory that shares them with
+//! every cover it builds.
 //!
-//! A picture that does not decode is a fault of the build, which retrying
-//! cannot fix: it is `Fatal`, and every cover build then fails with it, so
-//! the loop sends the neutral frame (ADR-0004), never a plain fill that the
-//! user did not choose.
+//! A mask or emoji picture that does not decode is a fault of the build,
+//! which retrying cannot fix: it is `Fatal`, and every cover build then
+//! fails with it, so the loop sends the neutral frame (ADR-0004), never a
+//! plain fill that the user did not choose. The background picture is
+//! different: the whole-frame cover has an honest fallback, the solid
+//! fill, which sends no camera pixel either. So a background that does not
+//! decode leaves no picture, and `UserSettings::pipeline` then asks for
+//! the solid fill, so what is reported is what is drawn.
 
 use std::sync::Arc;
 
 use garim_core::{FrameSize, Recovery, Stage, StageError};
-use garim_render::{Artwork, CoverArtwork, EmojiChoice, FrameCover, RenderSettings};
+use garim_render::{
+    Artwork, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, RenderSettings,
+};
+use zune_jpeg::JpegDecoder;
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
 
 /// What [`load`] returns for a picture that does not decode.
 const LOAD_FAILED: StageError = StageError {
@@ -29,6 +40,11 @@ const MASK: Png = Png {
     name: "mask",
     bytes: include_bytes!("../../../assets/covers/mask/mask.png"),
 };
+
+/// The first default of 배경 이미지 (CC0, `assets/backgrounds/photos/SOURCES.md`):
+/// the whole-frame cover's picture until the user can choose one.
+const FIRST_DEFAULT_BACKGROUND: &[u8] =
+    include_bytes!("../../../assets/backgrounds/photos/living-room.jpg");
 
 /// In the order of `garim_render::EmojiChoice`.
 const EMOJI: [Png; 6] = [
@@ -73,16 +89,71 @@ pub(crate) fn emoji_png(choice: EmojiChoice) -> &'static [u8] {
     EMOJI[index].bytes
 }
 
-/// Decodes the bundled mask and six emoji. Call it once per process and
-/// hand the result to [`cover_factory`]. Decoding allocates about 7 MB and
-/// took 5 to 6 ms in a release build on an Apple M-series laptop
-/// (2026-12-01); an unoptimised build took about 0.4 s.
+/// What [`load`] decodes: the cover pictures, and the whole-frame cover's
+/// background at its own size, fitted to a frame size by
+/// [`cover_factory`].
+#[derive(Clone, Debug)]
+pub struct BundledArtwork {
+    /// The mask and emoji, with no whole-frame picture (it is fitted per
+    /// frame size).
+    pub covers: CoverArtwork,
+    /// `None` when the background did not decode: the whole-frame cover
+    /// then draws, and asks for, the solid fill.
+    pub background: Option<Arc<CoverPicture>>,
+}
+
+impl BundledArtwork {
+    /// Whether a cover built from this artwork can draw the background
+    /// picture: the value to hand `UserSettings::pipeline`.
+    pub fn has_background(&self) -> bool {
+        self.background.is_some()
+    }
+}
+
+/// Decodes the bundled mask, six emoji and background. Call it once per
+/// process and hand the result to [`cover_factory`]. Decoding the mask and
+/// emoji allocates about 7 MB and took 5 to 6 ms in a release build on an
+/// Apple M-series laptop (2026-12-01); an unoptimised build took about
+/// 0.4 s. The background (1920x1080) adds 8.3 MB, held for the process,
+/// and took 24 ms to decode in a release build on an Apple M-series laptop
+/// (2026-12-02).
 ///
-/// Fails with stage `Render`, `Fatal`, when a picture does not decode or
-/// is not a square [`Artwork::new`] accepts, after logging which one by
-/// its file name.
-pub fn load() -> Result<CoverArtwork, StageError> {
-    load_from(&MASK, &EMOJI)
+/// Fails with stage `Render`, `Fatal`, when a mask or emoji picture does
+/// not decode or is not a square [`Artwork::new`] accepts, after logging
+/// which one by its file name. A background that does not decode is not
+/// an error: it logs a warning and leaves [`BundledArtwork::background`]
+/// `None`.
+pub fn load() -> Result<BundledArtwork, StageError> {
+    Ok(BundledArtwork {
+        covers: load_from(&MASK, &EMOJI)?,
+        background: decode_background(FIRST_DEFAULT_BACKGROUND).map(Arc::new),
+    })
+}
+
+/// `jpeg` decoded to BGRA, or `None` after one warning that names the
+/// decoder's error kind (never the bytes).
+fn decode_background(jpeg: &[u8]) -> Option<CoverPicture> {
+    // Strict: a file cut short fails instead of decoding grey rows.
+    let options = DecoderOptions::default()
+        .jpeg_set_out_colorspace(ColorSpace::BGRA)
+        .set_strict_mode(true);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let bgra = decoder
+        .decode()
+        .inspect_err(
+            |error| tracing::warn!(error = %error, "the background picture does not decode"),
+        )
+        .ok()?;
+    let (width, height) = decoder.dimensions()?;
+    let picture = CoverPicture::new(
+        u32::try_from(width).ok()?,
+        u32::try_from(height).ok()?,
+        bgra.into(),
+    );
+    if picture.is_none() {
+        tracing::warn!("the background picture decodes to an unusable size");
+    }
+    picture
 }
 
 fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
@@ -123,23 +194,44 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 
 /// The `make_cover` for `garim_app::pipeline::Pipeline::start`: builds a
 /// [`FrameCover`] of `size` with the render settings it is given, sharing
-/// `artwork`'s pictures (no decode and no copy per build).
+/// `artwork`'s pictures (no decode and no copy per build). The background
+/// is fitted to `size` once, here, off the frame path; every cover shares
+/// the fitted pixels. The fit is paid at every loop start (the source
+/// calls this on the keeper's thread), whatever the face-lost setting:
+/// 1920x1080 to 1280x720 took 5.4 ms in `garim-render`'s bench
+/// `cover/fit_1080p_picture_to_720p` (one run on a loaded Apple M-series
+/// laptop, 2026-12-02) and allocates 3.7 MB.
 ///
-/// When `artwork` is an error (what [`load`] returned), every build fails
-/// with that error, so the loop sends the neutral frame. Otherwise a build
+/// When `artwork` is an error (what [`load`] returned), or the fit fails
+/// (only for a size whose byte count overflows), every build fails with
+/// that error, so the loop sends the neutral frame. Otherwise a build
 /// fails only as [`FrameCover::new`] does.
 pub fn cover_factory(
-    artwork: Result<CoverArtwork, StageError>,
+    artwork: Result<BundledArtwork, StageError>,
     size: FrameSize,
 ) -> impl FnMut(RenderSettings) -> Result<FrameCover, StageError> + Send + 'static {
-    move |render| FrameCover::new(size, render, artwork.clone()?)
+    let covers = artwork.and_then(|artwork| {
+        let whole_frame = artwork
+            .background
+            .map(|picture| FittedPicture::fit(&picture, size))
+            .transpose()?;
+        Ok(CoverArtwork {
+            whole_frame,
+            ..artwork.covers
+        })
+    });
+    move |render| FrameCover::new(size, render, covers.clone()?)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use garim_core::CoverStyle;
+    use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+    use garim_core::{
+        CaptureTime, CoverStyle, FaceLostSetting, FrameBuffer, PixelFormat, PolicyOutput,
+        WholeFrameFill,
+    };
     use garim_render::{Bgr, EmojiChoice, MosaicSize};
 
     use super::*;
@@ -204,12 +296,72 @@ mod tests {
     #[test]
     fn covers_share_the_one_decode() {
         let artwork = load().unwrap();
-        let mask = Arc::clone(&artwork.mask);
+        let mask = Arc::clone(&artwork.covers.mask);
         let before = Arc::strong_count(&mask);
         let mut make = cover_factory(Ok(artwork), FrameSize::new(64, 36).unwrap());
         let _first = make(render(CoverStyle::Mask)).unwrap();
         let _second = make(render(CoverStyle::Emoji)).unwrap();
         assert_eq!(Arc::strong_count(&mask), before + 2);
+    }
+
+    #[test]
+    fn the_bundled_background_decodes() {
+        let picture = decode_background(FIRST_DEFAULT_BACKGROUND).unwrap();
+        // `CoverPicture` shows its size only through `Debug`.
+        assert_eq!(
+            format!("{picture:?}"),
+            "CoverPicture { width: 1920, height: 1080, .. }"
+        );
+        assert!(load().unwrap().has_background());
+    }
+
+    #[test]
+    fn a_picture_that_does_not_decode_means_no_picture() {
+        let cut = &FIRST_DEFAULT_BACKGROUND[..FIRST_DEFAULT_BACKGROUND.len() / 2];
+        for bytes in [&b""[..], b"not a jpeg", cut] {
+            assert!(decode_background(bytes).is_none());
+        }
+    }
+
+    /// A one-colour picture fits to that colour at every size; a picture
+    /// fitted to another size than the cover's is not drawn (the solid
+    /// fill is), so this fails unless the factory fits at its own size.
+    #[test]
+    fn the_factory_fits_every_size_it_is_given() {
+        let picture = CoverPicture::new(3, 2, [0x0A, 0x0B, 0x0C, 0xFF].repeat(6).into());
+        let artwork = BundledArtwork {
+            background: picture.map(Arc::new),
+            ..load().unwrap()
+        };
+        for (width, height) in [(64, 36), (128, 72), (1280, 720), (7, 5)] {
+            let size = FrameSize::new(width, height).unwrap();
+            let mut make = cover_factory(Ok(artwork.clone()), size);
+            let mut cover = make(render(CoverStyle::WholeFace)).unwrap();
+            let out = whole_frame_cover(&mut cover, size);
+            assert!(
+                out.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [0x0A, 0x0B, 0x0C, 0xFF]),
+                "{width}x{height}"
+            );
+        }
+    }
+
+    /// The frame `cover` draws when no face is found under the image fill.
+    fn whole_frame_cover(cover: &mut FrameCover, size: FrameSize) -> Vec<u8> {
+        let input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(std::time::Duration::ZERO),
+        );
+        let policy =
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image));
+        let plan = fake_plan(frame.stamp(), policy, &[]);
+        let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        run_cover(cover, frame, &plan, out.frame_mut()).unwrap();
+        out.frame_mut().plane_mut().0.to_vec()
     }
 
     fn render(style: CoverStyle) -> RenderSettings {
