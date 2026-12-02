@@ -1011,6 +1011,217 @@ fn send_with_allocates_nothing_in_steady_state() {
     assert_eq!(allocations, 0);
 }
 
+// --- sending again ---------------------------------------------------------
+
+#[test]
+fn a_resend_after_a_sent_frame_sends_the_same_bytes_with_a_new_stamp() {
+    let (mut camera, mut scene) = (camera(), scene());
+    set_now(SECOND);
+    // A composed frame, which a resend could not make again by itself.
+    let (outcome, recorded, _) = send(&mut camera, |loan| scene.compose(loan));
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    assert!(recorded.contains(&MARKER));
+    set_now(2 * SECOND);
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    for expected in [SECOND, 2 * SECOND] {
+        let sample = dequeue(&camera);
+        // SAFETY: a live sample.
+        let stamp = sink::nanos_of(unsafe { sample.presentation_time_stamp() });
+        assert_eq!(stamp, expected);
+        let (seen, stride, _) = read_back(&image_of(&sample));
+        assert_rows_and_zero_padding(&seen, stride, &recorded);
+    }
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+}
+
+#[test]
+fn a_resend_after_nothing_to_send_sends_nothing() {
+    let (mut camera, mut scene) = (camera(), scene());
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    // The staging buffer now holds marker bytes that were never sent.
+    let outcome = camera.send_with(|loan| {
+        let id = loan.id();
+        let _ = scene.compose(loan).publish(id);
+        None
+    });
+    assert_eq!(outcome, Ok(SendOutcome::NothingToSend));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(camera.queue()), 1);
+    let (seen, _, _) = read_back(&image_of(&dequeue(&camera)));
+    assert!(!seen.contains(&MARKER));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_resend_after_a_not_feeding_send_sends_nothing() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    // A state the product cannot reach: `stop` and a `start` that tries
+    // both forget the frame. Dropping the feed directly checks that the
+    // `NotFeeding` send alone leaves nothing to resend.
+    camera.feed = None;
+    assert_eq!(
+        send_neutral_quietly(&mut camera),
+        Ok(SendOutcome::NotFeeding)
+    );
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+}
+
+#[test]
+fn a_resend_after_a_failed_send_sends_nothing() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    camera.watch().set_present(false);
+    assert_eq!(send_neutral_quietly(&mut camera), Err(WAIT_FOR_DEVICE));
+    camera.watch().set_present(true);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(camera.queue()), 1);
+}
+
+#[test]
+fn a_failed_resend_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    camera.watch().set_present(false);
+    assert_eq!(camera.resend(), Err(WAIT_FOR_DEVICE));
+    camera.watch().set_present(true);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(camera.queue()), 1);
+}
+
+#[test]
+fn a_stop_then_start_leaves_nothing_to_resend() {
+    let shared = queue(4);
+    let mut camera = SinkCamera::with_test_queue(shared.clone(), Output::new().unwrap(), test_now);
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    camera.stop();
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(&shared), 0);
+    after_lookup(AfterLookup::Open);
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_start_while_feeding_keeps_the_frame_resendable() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    assert_eq!(sink::count(camera.queue()), 2);
+}
+
+#[test]
+fn a_start_that_fails_leaves_nothing_to_resend() {
+    // The rig's UID names no device, so a start that goes on past the
+    // lookup is `WaitForDevice`; the seam makes a later call fail instead.
+    for (next, failed) in [
+        (AfterLookup::Fail, RESTART),
+        (AfterLookup::GoOn, WAIT_FOR_DEVICE),
+    ] {
+        let mut camera = camera();
+        assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+        camera.watch().set_present(false);
+        after_lookup(next);
+        assert_eq!(camera.start(), Err(failed));
+        assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    }
+}
+
+#[test]
+fn a_dequeue_between_a_send_and_a_resend_is_a_removal() {
+    set_now(0);
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    drop(dequeue(&camera));
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    assert_eq!(camera.signals().session(), SessionState::Owner);
+}
+
+#[test]
+fn a_resend_to_a_device_gone_sets_driver_absent() {
+    set_now(0);
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    drop(dequeue(&camera));
+    camera.watch().set_present(false);
+    camera.signals.set_session(SessionState::Unknown);
+    assert_eq!(camera.resend(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+}
+
+#[test]
+fn a_resend_into_a_full_queue_is_dropped_and_leaves_nothing_to_resend() {
+    let mut camera = camera_with(1, Output::new().unwrap());
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.resend(), Ok(SendOutcome::Dropped));
+    drop(dequeue(&camera));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_device_that_went_then_a_new_feed_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    // The device went without a `stop`: the next start tries and opens a
+    // new feed.
+    camera.watch().set_present(false);
+    after_lookup(AfterLookup::Open);
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
+#[test]
+fn a_resend_allocates_nothing() {
+    let mut camera = camera();
+    for _ in 0..3 {
+        assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+        drop(dequeue(&camera));
+        assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+        drop(dequeue(&camera));
+    }
+    let mut outcome = None;
+    let allocations = allocations_in(|| outcome = Some(camera.resend()));
+    assert_eq!(outcome, Some(Ok(SendOutcome::Sent)));
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn a_resend_after_a_foreign_proof_sends_nothing() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(send_foreign(&mut camera), Err(WRONG_SLOT));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(camera.queue()), 1);
+}
+
+#[test]
+fn a_resend_after_a_send_that_panicked_mid_copy_sends_nothing() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    seams::PANIC_MID_COPY.with(|armed| armed.set(true));
+    let unwound = catch_unwind(AssertUnwindSafe(|| send_neutral_quietly(&mut camera)));
+    assert!(unwound.is_err());
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(sink::count(camera.queue()), 1);
+}
+
+#[test]
+fn a_resend_that_panics_mid_copy_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    assert_eq!(send_neutral_quietly(&mut camera), Ok(SendOutcome::Sent));
+    drop(dequeue(&camera));
+    seams::PANIC_MID_COPY.with(|armed| armed.set(true));
+    let unwound = catch_unwind(AssertUnwindSafe(|| camera.resend()));
+    assert!(unwound.is_err());
+    assert!(queue_is_empty(&camera));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert!(queue_is_empty(&camera));
+}
+
 // --- hands-on rows: the installed extension, with the maintainer ---------
 
 /// Sends the neutral frame as fast as the queue takes it until `until`,
