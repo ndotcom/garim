@@ -261,3 +261,141 @@ quit for that run. It also answers, for the filter's side, "when a start
 that a reader asked for is tried again after it failed": at the reader's
 next run, and in one process not sooner than ten seconds after the last
 start.
+
+## Amendment, 2026-12-02: a reader starts the loop of a running host (macOS)
+
+Entered on the maintainer's word of 2026-12-02 to proceed; the wording is
+to be reviewed by them. It answers the two points the amendment "a running
+host with no loop knows the reader count" left "not decided here", for a
+host that is already running with its window not shown (in the menu bar,
+minimised, covered, or on Settings or About).
+
+- **It arrives in steps** (entered before the first of them, as an ADR
+  goes before the code). First the keeper's rules below, with no source
+  answering the reader count yet: nothing then opens a camera for a
+  reader on any system, and the keeper's turn is what it was. Then the
+  loop's source answers the count. Last, the one call that passes
+  `platform::reader_demand`'s answer to the source turns it on for
+  macOS. The roadmap says which have landed.
+- **A source that does not answer the count.** For a loop's source that
+  has never answered the reader count (every source until the last
+  step; Windows and Linux after it), nothing below applies and the
+  keeper behaves as it did before this amendment, in particular in what
+  re-arms a failed start when the window stops and starts counting as
+  shown. A source that has answered once is a reader-demand source for
+  the life of the process.
+
+- **Where.** On macOS only. The loop's source passes the reader count to
+  the keeper only where `platform::reader_demand` says so. On Windows it
+  does not yet, until three entry conditions are met: there a feeder
+  other than Garim is known only after two seconds of refusals with the
+  camera already open; a readers record can outlive a filter that was
+  unregistered (`DriverAbsent` with a known count above zero); and
+  whether another process of the same user can write a readers record
+  is not checked. Until then the keeper behaves there as before. Linux
+  has no reader watch.
+- **A reader's demand.** A known count above zero asks for a loop, with
+  the window shown or not. The start is the window's start, and the
+  neutral frame goes first. An unknown count never asks for one. A loop
+  that only a reader wanted stops on the turn the count reads unknown,
+  with no grace (WirePlumber treats a node in error as it treats zero,
+  and Garim keeps no camera open for zero, rule 3). The loop starts again
+  when the count is known above zero.
+- **The bound after the last reader leaves.** The count is read from the
+  watch on each of the keeper's turns (every 100 ms). On macOS the watch's
+  count is refreshed when the property changes and re-read every 5 s; it
+  reads unknown once two looks were missed, so it is never older than
+  10 s. The "about 5 s" above holds while the re-reads run on time. With
+  looks missed, the camera can stay open with no reader for up to about
+  10 s.
+- **A loop that feeds nothing.** A loop that a reader keeps behind a
+  window that is not shown, and whose session does not reach the driver
+  (not started, not feeding, or Garim Camera absent), is released after
+  a start allowance of 10 s. The allowance runs from the return of the
+  start, so time spent waiting on a permission prompt is not counted,
+  or from the first turn that found a loop not feeding after it fed. The
+  release is recorded as a failed start, so the standing count does not
+  open the camera again. The window shows it as stopped, with 다시 시도.
+  "Garim Camera absent" is under the same allowance, not a stop of its
+  own: the transport also answers it for a Garim Camera that is listed
+  and alive but has no sink, while the watch goes on counting. A device
+  that really goes turns the count unknown within one look, and that
+  stops the loop plainly.
+- **The 10 s is a stand-in.** It is the Windows filter's start-up
+  allowance (`kStartAllowanceMs`), which is not measured and covers a
+  host's whole start-up. It is an upper bound on what is bounded here,
+  and it follows the measured value when rule 1 sets one. Other
+  projects that give up on a capture they started use the same figure
+  or a longer one: Chromium fails a capture that has not reported
+  "started" after `kCaptureStartTimeout = base::Seconds(10)` (on Media
+  Foundation "started" is the first sample;
+  `third_party/blink/renderer/platform/video_capture/video_capture_impl.h`
+  at 0579b287b6ff); OpenCV fails a read, the first included, after 10 s
+  on Media Foundation (`reader->Wait(..., 10000, ...)`, `cap_msmf.cpp`)
+  and on V4L2 (`OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT`, default 10,
+  `cap_v4l.cpp`, both at 3fef633b), and after 30 s for a GStreamer
+  pipeline, which may be a network source (`cap_gstreamer.cpp`). They
+  disagree with the projects that never give up: Firefox has no start
+  deadline, libwebrtc on Linux waits a second at a time for ever, OBS's
+  virtual camera and v4l2loopback show a placeholder for as long as
+  nothing is sent. Garim gives up because what it holds meanwhile is
+  the user's camera, open with nothing going out. Not measured: Garim's
+  own time from a loop's start to its first fed frame, which includes
+  loading the runtime and the model and the virtual camera's hand-shake
+  and which Chromium's deadline does not cover.
+- **A new bounded state.** The camera can be open behind a window that is
+  not shown with nothing going out, for at most the start allowance per
+  start, while a reader's count is above zero. This is not rule 3's case,
+  which is about a count of zero.
+- **When a reader's failed start is tried again.** It is re-armed by a new
+  demand (a count that was known to be zero and is now known above zero;
+  unknown turns between them do not count), by the window being shown,
+  and by a retry cause that fits the failure (`may_start`). A count that
+  stands does not re-arm it, so a count that stays at 1 for an hour makes
+  one start. A loop that opened the camera and died is re-armed by the
+  user only, as before (their press; hiding the window and showing it
+  again also counts, as before), so a reader cannot reopen the camera on every
+  edge while such loops keep dying. A release is re-armed as a failed
+  start is. A new demand also re-arms a failed start while the window is
+  shown: a meeting application that starts reading is a reason to try
+  again with nobody pressing.
+- **Pacing.** When the window is not shown, a start for a new demand
+  begins at least 10 s after the last such start began. This follows
+  ADR-0021's filter ("one process starts the host at most once in ten
+  seconds", after launchd's `ThrottleInterval`). systemd's 5 starts per
+  10 s, and v4l2-relayd's starting on every event, are not followed. A
+  start that an event re-armed (the answer to the permission prompt, a
+  camera arriving) is not held by the pacing, and neither is a start for
+  the shown window.
+- **Count flicker.** A reader whose count goes 1 → 0 → 1 every few seconds
+  makes a new demand each time. That re-arms a release, so with a stream
+  that never feeds, the camera can be on nearly all the time with nothing
+  going out. This is stated, not prevented, and it is a hands-on row: does
+  any real application's count flicker so (a device picker that opens and
+  closes Garim Camera)? If one does, the change is to pace from the
+  release instead of from the start.
+- **Another program's feed, on macOS.** The extension gives its sink to
+  the newest client. So a hidden Garim that wakes for a reader takes the
+  sink from another program that was feeding Garim Camera, as a Garim
+  whose window the user opens does already. The readers then get Garim's
+  covered picture instead of the other program's. What is new is that
+  this happens without the user's act; no such program is known. In the
+  other direction, a feeder that arrives after Garim takes the sink.
+  Garim's loop then reads `NotOwner` and keeps its camera open for as
+  long as the shared count is above zero, with no bound, as a running
+  loop does already. Garim never takes the sink back. Both cases wait
+  for ownership to be a known fact on macOS.
+- **For the maintainer, not decided here.** A reader's start before Garim
+  has camera permission raises the system's prompt with no Garim window
+  on screen (first use from the menu bar). Should Garim allow that?
+- **For the maintainer, not decided here.** Under the setting "show as
+  is", a reader can now start a loop that may send a bare face without
+  the user having opened Garim's window in that run; the menu-bar icon
+  with its warning is then the only surface that says so (the same
+  surface a loop kept by a reader after the window was hidden already
+  relied on; what is new is that a meeting app, not the user, is the
+  trigger). Is the menu-bar icon enough for that case?
+- Confirmation: `a_spurious_trigger_does_not_open_the_camera` and
+  `the_camera_is_closed_when_the_last_reader_leaves`
+  (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
+  a reader's demand; they arrive with the first step.
