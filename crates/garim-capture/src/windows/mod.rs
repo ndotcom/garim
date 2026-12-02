@@ -104,7 +104,19 @@ impl Capture for MediaFoundation {
     /// merged into another cause's pass) when it is no longer listed: under
     /// `WhenGone::OpenDefault` the first camera listed (what
     /// `default_device` opens), under `WhenGone::NotFound` no other camera;
-    /// `NotFound` through the receivers otherwise. A request while
+    /// `NotFound` through the receivers otherwise. The same camera is the
+    /// same symbolic link, compared exactly: a camera that returns under
+    /// another link is not followed (a user's reopen under
+    /// `WhenGone::OpenDefault` opens it only if it is the first listed).
+    /// Microsoft documents that a device's instance id contains serial
+    /// number information if the bus supports it, or some kind of location
+    /// information ("Instance IDs",
+    /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/install/instance-ids>);
+    /// the page does not say which a USB camera without a serial number
+    /// gets. The symbolic link appears to contain the instance id, so such
+    /// a camera is expected to return under another link in another port,
+    /// and two such cameras of one model exchanged on one port to read as
+    /// the same camera. Neither is measured. A request while
     /// frames arrive, or inside the 4 s warm-up of a reopen that acted and
     /// is unanswered while the device is listed, does nothing. A drain that
     /// does not end leaks the device and closes every receiver for good, as
