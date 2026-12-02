@@ -1,0 +1,18 @@
+security find-identity -v -p codesigning
+security cms -D -i <TMP>/extension.provisionprofile
+security cms -D -i <TMP>/app.provisionprofile
+codesign --force --options runtime --timestamp --sign <IDENTITY> <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Frameworks/libonnxruntime.dylib
+codesign --force --options runtime --timestamp --entitlements <TMP>/signtmp/garim-sign.<RANDOM>/extension.entitlements --sign <IDENTITY> <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension
+    entitlements: <dict><key>com.apple.application-identifier</key><string>ABCDE12345.me.netwalk.garim.camera-extension</string><key>com.apple.developer.team-identifier</key><string>ABCDE12345</string><key>com.apple.security.app-sandbox</key><true/><key>com.apple.security.application-groups</key><array><string>ABCDE12345.me.netwalk.garim</string></array></dict>
+codesign --force --options runtime --timestamp --entitlements <TMP>/signtmp/garim-sign.<RANDOM>/app.entitlements --sign <IDENTITY> <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app
+    entitlements: <dict><key>com.apple.application-identifier</key><string>ABCDE12345.me.netwalk.garim</string><key>com.apple.developer.system-extension.install</key><true/><key>com.apple.developer.team-identifier</key><string>ABCDE12345</string><key>com.apple.security.application-groups</key><array><string>ABCDE12345.me.netwalk.garim</string></array><key>com.apple.security.device.camera</key><true/></dict>
+codesign --verify --strict --deep --verbose=2 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension
+codesign -d --verbose=4 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension
+codesign -d --entitlements - --xml <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension
+codesign --verify --strict --deep --verbose=2 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app
+codesign -d --verbose=4 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app
+codesign -d --entitlements - --xml <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app
+codesign --verify --strict --verbose=2 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Frameworks/libonnxruntime.dylib
+codesign -d --verbose=4 <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Frameworks/libonnxruntime.dylib
+codesign -d --entitlements - --xml <TMP>/sign/the_host_path_runs_the_designed_commands/Garim.app/Contents/Frameworks/libonnxruntime.dylib
+after the run: CMIOExtensionMachServiceName=ABCDE12345.me.netwalk.garim.camera-extension

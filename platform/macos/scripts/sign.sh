@@ -1,35 +1,77 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Signs an unsigned build (scripts/build.sh) for Developer ID distribution:
-# embeds the two provisioning profiles, writes the team prefix into the
-# entitlements and the extension's Mach service name, and signs inside-out
-# (extension, then app) with the hardened runtime and a secure timestamp.
-# Runs on the maintainer's Mac only.
+# Signs an unsigned build for Developer ID distribution: embeds the two
+# provisioning profiles, writes the team prefix into the entitlements and
+# the extension's Mach service name, and signs inside-out with the hardened
+# runtime and a secure timestamp. Runs on the maintainer's Mac only.
 #
 # usage: scripts/sign.sh <Garim.app> <app profile> <extension profile>
+#        scripts/sign.sh --host <Garim.app> <app profile> <extension profile> [--minimum report]
+#
+# Without --host it signs the tool bundle of scripts/build.sh: the
+# extension, then the app, with ContainerApp/ContainerApp.entitlements.
+# With --host it signs the host bundle of scripts/bundle-host.sh: it runs
+# check-bundle.sh first and stops if the bundle fails it, signs the ONNX
+# Runtime library (no entitlements), the extension, then the app with
+# HostApp/HostApp.entitlements, and runs the check again on the signed
+# bundle. --minimum report is passed on to the check (issue #294); such a
+# bundle is not notarised and not given to anyone.
+#
+# The two bundles share a name and an identifier, so the script is told
+# which one it signs, and what the bundle holds must agree: before any
+# profile or identity is read, a bundle with the runtime library or the
+# models is refused without --host, and one with neither with --host.
 #
 # The identity is the one "Developer ID Application" identity in the
 # keychain; the team identifier is read from it. Neither is written to a
 # file under the repository, and the output shows them as <TEAM> and <NAME>.
 # Temporary files live in a directory under $TMPDIR, removed on exit.
+# Exit status: 64 bad usage or the wrong bundle; 1 the bundle fails its
+# check, a missing profile, or a signing or verification failure; 70 the
+# check could not run.
 
 set -euo pipefail
 
-if [[ $# -ne 3 ]]; then
+usage() {
     echo "usage: $0 <Garim.app> <app profile> <extension profile>" >&2
+    echo "       $0 --host <Garim.app> <app profile> <extension profile> [--minimum report]" >&2
     exit 64
+}
+
+host=0
+minimum=""
+if [[ ${1:-} == --host ]]; then
+    host=1
+    shift
+fi
+if ((host)) && [[ $# -eq 5 && $4 == --minimum && $5 == report ]]; then
+    minimum=report
+elif [[ $# -ne 3 ]]; then
+    usage
 fi
 app=${1%/}
 app_profile=$2
 extension_profile=$3
 
-# The host bundle (scripts/bundle-host.sh) shares this bundle's name and
-# identifier, but this script would give it the tool's entitlements and
-# leave its runtime library unsigned. Refused before any identity is read,
-# also when it is assembled only half-way (the model in, the library not).
-if [[ -e $app/Contents/Frameworks/libonnxruntime.dylib || -e $app/Contents/Resources/models ]]; then
-    echo "sign.sh: $app is the host bundle (it carries libonnxruntime.dylib); this script signs only the tool bundle of scripts/build.sh" >&2
+# holds_host_parts: the bundle holds the runtime library or the models,
+# which only the host bundle has; a dangling link counts as present. True
+# also for a host bundle assembled only half-way.
+holds_host_parts() {
+    local part
+    for part in "$app/Contents/Frameworks/libonnxruntime.dylib" "$app/Contents/Resources/models"; do
+        [[ -e $part || -L $part ]] && return 0
+    done
+    return 1
+}
+
+if ((host)); then
+    if ! holds_host_parts; then
+        echo "sign.sh: $app is not the host bundle (it carries neither Contents/Frameworks/libonnxruntime.dylib nor Contents/Resources/models)" >&2
+        exit 64
+    fi
+elif holds_host_parts; then
+    echo "sign.sh: $app is the host bundle (it carries libonnxruntime.dylib or the models); without --host this script signs only the tool bundle of scripts/build.sh; pass --host to sign the host bundle" >&2
     exit 64
 fi
 
@@ -37,11 +79,45 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 app_id=me.netwalk.garim
 extension_id=me.netwalk.garim.camera-extension
 extension="$app/Contents/Library/SystemExtensions/$extension_id.systemextension"
+library="$app/Contents/Frameworks/libonnxruntime.dylib"
+app_entitlements=$root/ContainerApp/ContainerApp.entitlements
+minimum_warning="sign.sh: --minimum report: the bundle's minimum macOS is reported, not enforced (issue #294); do not give this bundle to anyone"
+
+# Ends every failure message once the host bundle has been changed (the
+# profiles copied in, the extension's plist edited, the library signed):
+# such a bundle is not signed again. Empty on the tool path.
+changed=""
 
 fail() {
-    echo "sign.sh: $*" >&2
+    echo "sign.sh: $*$changed" >&2
     exit 1
 }
+
+# check_bundle <failure message>: check-bundle.sh on $app against the
+# repository's manifest. Its output is shown as it is: it carries no
+# identity (and the team is not known yet the first time). Exit 1 when the
+# bundle fails the check, 70 when the check could not run.
+check_bundle() {
+    local status=0
+    "$root/scripts/check-bundle.sh" "$app" --manifest "$root/../../models/MANIFEST.toml" \
+        ${minimum:+--minimum "$minimum"} || status=$?
+    case $status in
+    0) ;;
+    1) fail "$1" ;;
+    *)
+        echo "sign.sh: the check could not run (status $status)${changed:-; nothing was signed}" >&2
+        exit 70
+        ;;
+    esac
+}
+
+# The host bundle is checked before anything else is read.
+if ((host)); then
+    app_entitlements=$root/HostApp/HostApp.entitlements
+    echo "sign.sh: the host bundle (app entitlements: HostApp/HostApp.entitlements)"
+    check_bundle "the bundle fails its check; nothing was signed"
+    [[ -z $minimum ]] || echo "$minimum_warning"
+fi
 
 [[ -d $app && -d $extension ]] || fail "not a Garim.app with the extension embedded: $app"
 [[ -f $app_profile ]] || fail "no such profile: $app_profile"
@@ -108,6 +184,9 @@ profile_has_certificate() {
 
 check_profile "$extension_profile" "$extension_id"
 check_profile "$app_profile" "$app_id" com.apple.developer.system-extension.install
+if ((host)); then
+    changed="; assemble the bundle again before signing"
+fi
 cp "$extension_profile" "$extension/Contents/embedded.provisionprofile"
 cp "$app_profile" "$app/Contents/embedded.provisionprofile"
 
@@ -126,7 +205,7 @@ entitlements() {
 }
 
 entitlements "$root/CameraExtension/CameraExtension.entitlements" "$extension_id" "$tmp/extension.entitlements"
-entitlements "$root/ContainerApp/ContainerApp.entitlements" "$app_id" "$tmp/app.entitlements"
+entitlements "$app_entitlements" "$app_id" "$tmp/app.entitlements"
 
 # A child of the app group <TEAM>.me.netwalk.garim. Set, not appended, so a
 # second run gives the same value.
@@ -139,6 +218,20 @@ sign() {
     codesign --force --options runtime --timestamp --entitlements "$2" --sign "$identity" "$1" 2>&1 | redact ||
         fail "codesign of $1 failed"
 }
+
+# Not exercised with a signing identity by any test; read by review.
+# The host's runtime library is nested code, so it is signed before the app
+# whose seal covers it, and with no entitlements: Apple, "Creating
+# distribution-signed code for the Mac" (sign from the inside out; do not
+# apply entitlements to library code). --force replaces the signature the
+# library came with. The verification below proves this order only on a
+# first signing: signing an already signed library again with the same
+# identity and flags gives the same code hash, so sign a freshly assembled
+# bundle.
+if ((host)); then
+    codesign --force --options runtime --timestamp --sign "$identity" "$library" 2>&1 | redact ||
+        fail "codesign of $library failed"
+fi
 
 sign "$extension" "$tmp/extension.entitlements"
 sign "$app" "$tmp/app.entitlements"
@@ -165,6 +258,37 @@ verify() {
     redact <"$tmp/actual.xml"
 }
 
+# Not exercised with a signing identity by any test; read by review.
+# verify_library: the runtime library has a valid signature, a secure
+# timestamp, this team (so the hardened app's library validation loads it),
+# and no entitlements: `codesign -d --entitlements - --xml` writes nothing
+# to stdout for code that has none.
+verify_library() {
+    local info
+    codesign --verify --strict --verbose=2 "$library" 2>&1 | redact ||
+        fail "codesign --verify of $library failed"
+    info=$(codesign -d --verbose=4 "$library" 2>&1) || fail "$library: cannot read the signature"
+    redact <<<"$info"
+    grep -q '^Timestamp=' <<<"$info" || fail "$library: no secure timestamp"
+    grep -qx "TeamIdentifier=$team" <<<"$info" || fail "$library: wrong team"
+    codesign -d --entitlements - --xml "$library" 2>/dev/null >"$tmp/library.plist" ||
+        fail "$library: cannot read the entitlements"
+    [[ ! -s $tmp/library.plist ]] || fail "$library: has entitlements"
+}
+
 verify "$extension" "$tmp/extension.entitlements"
 verify "$app" "$tmp/app.entitlements"
+
+# Not exercised with a signing identity by any test; read by review.
+# The signed host bundle is checked again: signing adds files (the
+# profiles, the signatures) and must leave the layout the check accepts.
+if ((host)); then
+    verify_library
+    check_bundle "the signed bundle fails its check"
+fi
+
 echo "signed: $app"
+if [[ -n $minimum ]]; then
+    echo "$minimum_warning"
+    echo "sign.sh: --minimum report: nothing in the bundle shows this; do not notarise it"
+fi

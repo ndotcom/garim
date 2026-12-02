@@ -19,7 +19,7 @@ the app opens a camera, and neither has a camera entitlement. Plan: issue
 | `CameraExtension/` | the system extension: provider, device, source and sink streams; the `TestPicture` library (the pictures, the block code, the frame policy, buffer acceptance, delay statistics; a static library so XCTest can host it) |
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
-| `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle") |
+| `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
 | `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
 
 The usage description macOS shows for the extension is set in one place,
@@ -49,12 +49,17 @@ the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
 the YuNet model in `Contents/Resources/models/yunet`, the licence files in
 `Contents/Resources/licenses`, and this camera extension in
-`Contents/Library/SystemExtensions`. It is unsigned, and it is not what
-`sign.sh` signs or what is installed today; that is still
-`build/Release/Garim.app`. The target is not part of `scripts/build.sh`.
-Do not copy the host bundle to `/Applications` and do not sign it with
-`sign.sh`: it shares the tool bundle's name and identifier, and `sign.sh`
-refuses it.
+`Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
+not what is installed today; that is still `build/Release/Garim.app`. The
+target is not part of `scripts/build.sh`. Do not copy the host bundle over
+`/Applications/Garim.app`: it would replace the tool bundle, and with it
+the app that installed the camera extension, which may uninstall the
+extension. A second copy elsewhere under `/Applications` (the hands-on
+runs use `/Applications/Garim Host/`) still shares the tool bundle's
+identifier and the extension's identifier, so starting it can ask to
+replace the installed camera extension: that is done only hands-on, by the
+maintainer. `sign.sh` signs the host bundle only with `--host` as the
+first argument (see "Sign and notarise").
 
 ```sh
 scripts/build.sh [build number]          # builds the tool bundle and configures build/
@@ -89,6 +94,36 @@ writes the team prefix into the entitlements (in a temporary directory) and
 into the embedded extension's `CMIOExtensionMachServiceName`, then signs the
 extension and the app with the hardened runtime and a secure timestamp and
 checks the result. Identity strings are printed as `<TEAM>` and `<NAME>`.
+Given three arguments, `sign.sh` signs the tool bundle above and refuses a
+bundle that holds the runtime library or the models.
+
+The host bundle is signed with `--host` as the first argument:
+
+```sh
+scripts/sign.sh --host build/HostBundle/Garim.app <app profile> <extension profile> [--minimum report]
+```
+
+Its first line names the host bundle and the app's entitlements file,
+`HostApp/HostApp.entitlements` (the tool's entitlements and the camera).
+Before it reads a profile or the identity it runs `check-bundle.sh` on the
+bundle and stops if the bundle fails it ("nothing was signed"); `--host`
+with a bundle that holds neither the runtime library nor the models is
+refused. It signs the ONNX Runtime library first, with no entitlements,
+then the extension, then the app, verifies all three (the library: this
+team, a secure timestamp, no entitlements) and runs the check again on the
+signed bundle. A bundle on which `sign.sh` did not end with `signed:` is
+discarded and assembled again, not notarised: a failure once the profiles are being copied in
+leaves a changed bundle (the profiles copied in, the extension's plist
+edited, the library re-signed), and from that point its messages end with
+"assemble the bundle again before signing". The order is proved only on a first
+signing, so sign a freshly assembled bundle. `--minimum report` is passed
+to the check while issue #294 is open; nothing in the bundle shows it was
+used, so `sign.sh` says so at the start and at the end, and such a bundle
+is not notarised or given to anyone.
+
+The signed host bundle is still not installed for use: it carries no
+camera usage description yet, so it cannot ask for the camera. Where it
+may and may not be copied is in "The host bundle" above.
 
 ## Install and remove
 
