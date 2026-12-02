@@ -393,7 +393,10 @@ through the tray: `objc2-app-kit` with the feature `NSWorkspace`, and
 settings page, the homepage and a `mailto:` address needs no `unsafe`.
 No new package enters the lock. On Windows the same is one
 `ShellExecuteW` call through `windows-sys` (already a dependency; the
-features `Win32_UI_Shell` and `Win32_UI_WindowsAndMessaging` join),
+features `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging` and
+`Win32_System_Com` join; the last for the COM initialise and
+uninitialise calls `rust.md` requires around the one `ShellExecuteW`
+call, added on 2026-12-02: a feature of the same crate, no new package),
 which is the fifth `unsafe` exception of `.claude/rules/rust.md`. Linux
 opens nothing until ADR-0010's rule for child processes is met. The
 addresses are a closed list of constants; a failure is one warning line
