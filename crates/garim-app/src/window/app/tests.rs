@@ -105,12 +105,17 @@ fn tray_on(app: &mut App) -> Rc<RefCell<Record>> {
 /// deliver frames to; the keeper's drop of [`Closes`] closes it.
 type CameraSlot = Arc<Mutex<Option<garim_capture::fake::FakeCamera>>>;
 
+/// The driver of the fake virtual camera of the loop whose output last
+/// started, for a test to refuse the frames it is sent.
+type DriverSlot = Arc<Mutex<Option<garim_vcam::fake::FakeDriver>>>;
+
 /// A loop whose signals report the reader count in the shared cell, whose
 /// detector never finds a face, and whose capture clock reads `clock`
 /// milliseconds. Frames arrive only when a test delivers them.
 struct ReadingSource {
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
+    driver: DriverSlot,
     clock: Arc<AtomicU64>,
     /// The signals keep the loop while the count is unknown too.
     keep_unknown: bool,
@@ -191,6 +196,7 @@ impl ReadingSource {
             garim_capture::fake::open_fake(&capture, loop_size(), NonZeroU8::MIN)?;
         let receiver = receivers.pop().ok_or(FATAL)?;
         let clock = Arc::clone(&self.clock);
+        let driver = Arc::clone(&self.driver);
         let pipeline = Pipeline::start(
             receiver,
             loop_size(),
@@ -201,7 +207,9 @@ impl ReadingSource {
                 if output_fails {
                     return Err(FATAL);
                 }
-                garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL)
+                let made = garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL)?;
+                *driver.lock().map_err(|_| FATAL)? = Some(made.driver());
+                Ok(made)
             },
             || Ok(NoFaces),
             |_| Ok(Grey),
@@ -237,6 +245,7 @@ struct Reading {
     app: App,
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
+    driver: DriverSlot,
     clock: Arc<AtomicU64>,
     record: Rc<RefCell<Record>>,
     ctx: egui::Context,
@@ -267,10 +276,12 @@ fn reading_source(
 ) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(ReadingSource {
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown,
     });
@@ -288,6 +299,7 @@ fn reading_source(
         app,
         count,
         camera,
+        driver,
         clock,
         record,
         ctx,
@@ -303,6 +315,13 @@ impl Reading {
         let mut camera = self.camera.lock().expect("the camera slot");
         let camera = camera.as_mut().expect("the camera is open");
         camera.deliver(&picture.picture(), at(millis));
+    }
+
+    /// Makes the virtual camera of the loop whose output last started
+    /// refuse every frame from now on: each is dropped, not sent.
+    fn refuse_frames(&self) {
+        let driver = self.driver.lock().expect("the driver slot");
+        driver.as_ref().expect("a virtual camera").set_room(false);
     }
 
     /// Sets the reader count and waits until the keeper reports it.
@@ -4110,10 +4129,12 @@ fn scripted(
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
     let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let loops = ReadingSource {
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown: false,
     };
@@ -4130,6 +4151,7 @@ fn scripted(
         app,
         count,
         camera,
+        driver,
         clock,
         record,
         ctx: themed(),
@@ -4213,15 +4235,20 @@ fn try_again_starts_again_after_a_failed_start() {
     click_try_again(&mut run);
     await_running(&run);
     assert_eq!(starts.load(Ordering::SeqCst), 2);
-    // The picture comes back, and the row and its button are gone.
+    // The picture comes back, and the row and its button are gone. Each
+    // step waits for its own frame to be composed: the start-up neutral
+    // is composed before any pass asks for copies, so a count above zero
+    // alone says nothing about a frame the window could take.
     let mut millis = 0;
     while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
         millis += 300;
+        let view = run.app.keeper.view();
+        let before = view.status.map_or(0, |status| status.composed_frames);
         run.deliver(millis);
-        run.app.keeper.wait_for_view(
-            |view| view.status.is_some_and(|status| status.composed_frames > 0),
-            5,
-        );
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| status.composed_frames > before)
+        });
         pass_run(&mut run);
     }
     assert!(run.app.preview.picture_policy().is_some(), "no picture");
@@ -4367,11 +4394,16 @@ fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered
     show(&mut run);
     await_running(&run);
     deliver_until(&run, 300, |published| published == Some(AS_IS));
+    // A stop closes the camera before it stops the pipeline, and the loop
+    // may send one neutral frame in between; this test is about the case
+    // where the transport takes none, so the bare frame stays the last.
+    run.refuse_frames();
     // Settings ends the window's demand; with no reader the loop stops.
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_run(&mut run);
     await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    assert_eq!(run.app.keeper.view().published, Some(AS_IS));
     steps
         .send(Step::Fail(CaptureErrorKind::Busy))
         .expect("sent");
@@ -4408,7 +4440,11 @@ fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered
     // Frames that are not bare go out: the warning goes.
     run.app.keeper.set_settings(settings());
     release.send(()).expect("released");
-    deliver_until(&run, 300, |published| published != Some(AS_IS));
+    // Waits for the covered frame itself: a frame in flight may still be
+    // composed under the old setting, but once a covered one is out none
+    // follows.
+    let blurred = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    deliver_until(&run, 300, |published| published == Some(blurred));
     let tree = pass_run(&mut run);
     let texts = tree.texts();
     assert!(
