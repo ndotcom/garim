@@ -84,7 +84,10 @@ pub(crate) fn about_view(
     egui::ScrollArea::vertical()
         .id_salt("garim-about")
         .auto_shrink([false; 2])
-        // As Settings' list: a row brought into view lands in this pass.
+        // `scroll_to_*` only (the wheel is unchanged), as on Settings: an
+        // animated area stores even an unanimated request as a target and
+        // lands it a pass later, so a row reached by Tab would stay below
+        // the window, its focus ring unseen, for one more pass.
         .animated(false)
         .show(ui, |ui| body(ui, strings, system))
         .inner

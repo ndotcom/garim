@@ -289,7 +289,7 @@ pub(crate) fn build_tray(
 /// the text of each is a constant in the binary; nothing is formatted
 /// into it and none comes from input or a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Address {
+pub(crate) enum Address {
     /// The maker's homepage, opened in the browser.
     Homepage,
     /// The maker's e-mail address, opened in the mail client.
@@ -320,7 +320,7 @@ impl Address {
 /// Never call this from an elevated process (the installer must not):
 /// the handler for an address is looked up per user, which is a known
 /// way to run a chosen program with an elevated caller's rights.
-pub fn open(address: Address) {
+pub(crate) fn open(address: Address) {
     #[cfg(target_os = "macos")]
     macos::open(address);
     #[cfg(windows)]

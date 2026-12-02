@@ -4349,8 +4349,12 @@ const ABOUT_KOREAN: [(&str, &str); 10] = [
 
 #[test]
 fn about_shows_the_story_the_author_and_the_two_addresses() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_about(System::Macos, locale);
+    for (system, locale) in [
+        (System::Macos, Locale::En),
+        (System::Macos, Locale::Ko),
+        (System::Windows, Locale::En),
+    ] {
+        let (ctx, mut app) = on_about(system, locale);
         let tree = pass_of(&ctx, &mut app);
         let texts = tree.texts();
         for (id, _) in ABOUT_KOREAN {
@@ -4360,6 +4364,10 @@ fn about_shows_the_story_the_author_and_the_two_addresses() {
         }
         for data in [about_view::HOMEPAGE, about_view::EMAIL] {
             assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
+            // A link only describes itself by its address: it must also be
+            // drawn.
+            let drawn = painted(&tree, data);
+            assert_eq!(drawn.len(), 1, "{system:?} {locale:?} {data} drawn");
         }
     }
     let korean = Strings::for_system(Locale::Ko, System::Macos);
@@ -4446,6 +4454,33 @@ fn tab_on_about_reaches_only_the_bars_buttons_on_linux() {
     }
     assert!(reached > 0, "Tab reached nothing");
     assert_eq!(app.screen, Screen::About);
+}
+
+#[test]
+fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let names = ADDRESS_ROWS.map(|(id, _, _)| app.strings.label(id));
+        let mut links = Vec::new();
+        for _ in 0..16 {
+            let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+            // With nothing focused, AccessKit reports the window itself.
+            let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+                continue;
+            };
+            let (role, label) = (node.role(), node.label().map(str::to_owned));
+            let in_bar = bounds(&node).bottom() <= tokens::size::TOPBAR;
+            match (role, label) {
+                (Role::Button, _) if in_bar => {}
+                (Role::Link, Some(name)) if names.contains(&name) => links.push(name),
+                (role, label) => panic!("{system:?}: Tab reached {role:?} {label:?}"),
+            }
+        }
+        for name in &names {
+            assert!(links.contains(name), "{system:?}: Tab never reached {name}");
+        }
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
 }
 
 /// The systems on which About's addresses are links.
