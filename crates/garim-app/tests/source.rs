@@ -1051,6 +1051,32 @@ fn a_grant_answered_while_a_reader_stands_passes_the_count() {
 }
 
 #[test]
+fn a_start_granted_while_a_reader_stands_passes_the_count() {
+    let (mut source, readers, script, _) = demanding_source(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    // Decided outside the source; the window's start then finds it granted.
+    script.set(Access::Granted);
+    let started = start(&mut source).expect("the source started");
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    assert_eq!((script.requests(), script.status_reads()), (1, 1));
+    drop(started);
+}
+
+#[test]
+fn an_unknown_count_between_two_arrivals_rereads_the_status() {
+    let (source, readers, script, _) = demanding_source(Access::Granted);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Known(1)));
+    readers.set(ReaderCount::Unknown);
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    script.set(Access::Pending);
+    readers.set(ReaderCount::Known(1));
+    assert_eq!(source.readers(), Some(ReaderCount::Unknown));
+    assert_eq!((script.requests(), script.status_reads()), (0, 2));
+}
+
+#[test]
 fn reader_demand_off_reads_no_status() {
     let (watch, readers) = leaked_watch();
     let (source, script, _) = source_with_access(Access::Pending);

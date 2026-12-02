@@ -498,10 +498,11 @@ where
     /// once, which never asks; while the count stands it passes if that
     /// read said `Granted` or a grant came after it (a start's request,
     /// or the answer to the window's prompt). A grant from before the
-    /// arrival does not pass it, so a permission reset is seen at the next
-    /// arrival. `Known(0)` and `Unknown` pass untouched and read nothing.
+    /// arrival does not pass it, so a permission reset, or any change made
+    /// in the system's settings, is seen at the next arrival. `Known(0)`
+    /// and `Unknown` pass untouched and read nothing.
     /// One status read per arrival, never a poll: the read may be costly
-    /// on some systems, and Chromium too reads it on events only.
+    /// on some systems (ADR-0012, the amendment on a reader's demand).
     ///
     /// Never blocks beyond `ReaderWatch::readers` and one
     /// `access_status` call; allocates nothing.
@@ -528,6 +529,9 @@ impl<C: Capture, M> Source<C, M> {
         }
         let mut edge = self.edge.load(Ordering::Relaxed);
         if edge == EDGE_NONE {
+            // Note first, then read (see above). No test can show this
+            // order: the scripted access cannot answer during a status
+            // read, so it is kept by review.
             self.grants_at_edge
                 .store(self.grants.load(Ordering::SeqCst), Ordering::Relaxed);
             edge = if self.capture.access_status() == Access::Granted {
