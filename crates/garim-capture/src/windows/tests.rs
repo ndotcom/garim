@@ -2295,14 +2295,12 @@ fn a_dropped_camera_publishes_nothing_even_when_its_owner_is_stuck() {
     assert_eq!(receiver.next_frame(Duration::ZERO).err(), Some(other()));
 }
 
-/// A callback still running when close starts (stalled here before it
-/// reads its sample) may still touch Media Foundation objects: after a
-/// failed `Flush`, with no read outstanding, close waits for it within its
-/// bound, and leaks rather than shutting down under it when it does not
-/// return in time.
-#[test]
-fn a_failed_flush_while_a_callback_runs_leaks() {
-    let ready = ready();
+/// A rig whose reader refuses `Flush` and whose session's one callback is
+/// held running (stalled before it reads its sample, with no read
+/// outstanding); the sender releases it.
+fn rig_with_a_running_callback(
+    ready: Ready,
+) -> (Rig, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let rig = bare_rig(ready, Packing::Nv12);
     rig.shared.put_reader(
         0,
@@ -2330,6 +2328,17 @@ fn a_failed_flush_while_a_callback_runs_leaks() {
         .expect("the callback did not start");
     assert!(!rig.session.pending());
     assert_eq!(rig.session.running(), 1);
+    (rig, go, callback)
+}
+
+/// A callback still running when close starts may still touch Media
+/// Foundation objects: after a failed `Flush`, with no read outstanding,
+/// close waits for it within its bound, and leaks rather than shutting
+/// down under it when it does not return in time.
+#[test]
+fn a_failed_flush_while_a_callback_runs_leaks() {
+    let ready = ready();
+    let (rig, go, callback) = rig_with_a_running_callback(ready);
     let (trace, seen) = traced();
     let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
     // On a thread of its own: it ends with COM and Media Foundation
@@ -2349,6 +2358,40 @@ fn a_failed_flush_while_a_callback_runs_leaks() {
     go.send(()).unwrap();
     callback.join().unwrap();
     assert_eq!(rig.session.running(), 0);
+}
+
+/// The same callback, returning once close has begun its wait (an
+/// unplug's last callback finishing): close releases everything and the
+/// guard step is noted, with no leak.
+#[test]
+fn a_failed_flush_waits_for_a_finishing_callback_and_releases() {
+    let ready = ready();
+    let (rig, go, callback) = rig_with_a_running_callback(ready);
+    let (waiting, waits) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let (trace, seen) = traced_with(move |step| {
+        if step == Step::Idle {
+            let _ = waiting.lock().unwrap().send(());
+        }
+    });
+    let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
+    let closing = std::thread::spawn(move || {
+        let parts = Parts {
+            session: Some(session),
+            ..Parts::new(shared)
+        };
+        let started = start(ready, &trace).unwrap();
+        close(parts, started, None, FLUSH_BOUND, &trace);
+    });
+    waits
+        .recv_timeout(Duration::from_secs(10))
+        .expect("close did not wait for the running callback");
+    go.send(()).unwrap();
+    closing.join().unwrap();
+    callback.join().unwrap();
+    let steps = steps(&seen);
+    assert_eq!(steps.last(), Some(&Step::ReleaseGuard), "{steps:?}");
+    assert!(!steps.contains(&Step::Leak), "{steps:?}");
 }
 
 /// `serve` itself, opened through a scripted session: a panic while it serves the
@@ -2462,7 +2505,12 @@ struct Scripts {
     builds: Arc<AtomicUsize>,
     /// The links listed now, or a listing that fails.
     listing: Arc<Mutex<Result<Vec<String>, ()>>>,
+    /// Set by a test: the next listing signals the first and waits on the
+    /// second before it answers.
+    pause: Arc<Mutex<Option<ListingPause>>>,
 }
+
+type ListingPause = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
 /// A requester for the scripted session `script` of `session`.
 fn scripted_reader(script: &Scripted, session: Arc<Session>) -> Requester {
@@ -2495,20 +2543,29 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
     let ids: Vec<String> = ids.iter().map(|id| String::from(*id)).collect();
     let listing = Arc::new(Mutex::new(Ok(ids)));
     let listed_now = Arc::clone(&listing);
+    let pause = Arc::new(Mutex::new(None::<ListingPause>));
+    let paused = Arc::clone(&pause);
     let (sent, built) = mpsc::channel();
     let builds = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&builds);
     let mut queue = std::collections::VecDeque::from(scripts);
     let seams = Seams {
-        listing: Box::new(move |_: Ready| match &*listed_now.lock().unwrap() {
-            Ok(ids) => Ok(ids
-                .iter()
-                .map(|id| Listed {
-                    device: device(id, ""),
-                    activation: None,
-                })
-                .collect()),
-            Err(()) => Err(other()),
+        listing: Box::new(move |_: Ready| {
+            let held = paused.lock().unwrap().take();
+            if let Some((entered, go)) = held {
+                let _ = entered.send(());
+                let _ = go.recv();
+            }
+            match &*listed_now.lock().unwrap() {
+                Ok(ids) => Ok(ids
+                    .iter()
+                    .map(|id| Listed {
+                        device: device(id, ""),
+                        activation: None,
+                    })
+                    .collect()),
+                Err(()) => Err(other()),
+            }
         }),
         build: Box::new(move |parts, fresh| {
             counted.fetch_add(1, SeqCst);
@@ -2533,6 +2590,7 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
         built,
         builds,
         listing,
+        pause,
     };
     (seams, scripts)
 }

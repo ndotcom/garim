@@ -115,6 +115,9 @@ pub(crate) enum Step {
     Reset,
     /// A reopen is about to list the devices to look its device up.
     LookUp,
+    /// A refused flush with no read outstanding begins its wait for the
+    /// session's running callbacks.
+    Idle,
 }
 
 /// Where the threads note their steps: nowhere outside tests.
@@ -1039,7 +1042,11 @@ fn reopen_once(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
 /// once and then their own timeouts: the lost word holds nothing for the
 /// new session. After a refused first request they get `Other` and keep
 /// getting it: `request_next` lost `Other` for the new, current session,
-/// which the timeout hook reports, and that one error is all `fail` sends.
+/// which the timeout hook reports, and that one error is all the receivers
+/// get. A first request refused because the drop's flag was seen loses
+/// nothing (`request_next` returns before it asks), so `act` fails the
+/// receivers once with the build's error; the close takes the publisher
+/// anyway.
 fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
     if !stop_session(parts, job.seams.flush_bound, &job.trace) {
         tracing::warn!("the camera did not drain for a reopen; its objects are leaked");
@@ -1085,9 +1092,11 @@ fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
 /// opened and `listed = true`.
 fn rebuild(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Result<(), StageError> {
     job.trace.note(Step::LookUp);
+    let listed = (job.seams.listing)(job.ready)?;
+    // Read once the listing has answered, so a request merged while it ran
+    // counts.
     let merged = job.reopen.asked().max(rank(cause));
     let strongest = cause_of(merged).unwrap_or(cause);
-    let listed = (job.seams.listing)(job.ready)?;
     let Some(found) = choose(listed, &job.id, Some(strongest)) else {
         job.listed.store(false, SeqCst);
         return Err(capture(CaptureErrorKind::NotFound));
@@ -1126,7 +1135,13 @@ fn drain(session: &Session, reader: &Requester, bound: Duration, trace: &Trace) 
     trace.note(Step::Flush);
     match reader.flush() {
         Ok(()) => session.wait_drained(bound),
-        Err(_) => !session.pending() && session.wait_idle(bound),
+        Err(_) => {
+            if session.pending() {
+                return false;
+            }
+            trace.note(Step::Idle);
+            session.wait_idle(bound)
+        }
     }
 }
 

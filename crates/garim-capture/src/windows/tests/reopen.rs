@@ -188,6 +188,14 @@ impl Owned {
         *self.scripts.listing.lock().unwrap() = Ok(ids);
     }
 
+    /// Holds the owner inside its next listing until released.
+    fn pause_listing(&self) -> Held {
+        let (reached, entered) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        *self.scripts.pause.lock().unwrap() = Some((reached, wait));
+        Held { entered, go }
+    }
+
     fn fail_listing(&self) {
         *self.scripts.listing.lock().unwrap() = Err(());
     }
@@ -939,8 +947,9 @@ fn a_refused_flush_with_nothing_outstanding_still_reopens() {
     assert_eq!(owned.count(Step::Drained), 1);
 }
 
-/// An unplug: the session's last callback is still inside `lose` when the
-/// refused flush is judged. The drain waits for it within its bound.
+/// An unplug: the session's last callback is still finishing (inside
+/// `lose`) when the flush is refused. The callback returns only once the
+/// owner has begun its wait (`Step::Idle`); the drain then holds.
 #[test]
 fn a_refused_flush_while_a_callback_finishes_waits_for_it_and_reopens() {
     let mut first = scripted();
@@ -954,7 +963,7 @@ fn a_refused_flush_while_a_callback_finishes_waits_for_it_and_reopens() {
     });
     held.reached();
     owned.ask(ReopenCause::User);
-    owned.wait_step(Step::Flush);
+    owned.wait_step(Step::Idle);
     held.release();
     owned.wait_step(Step::Drained);
     finishing.join().unwrap();
@@ -1191,18 +1200,19 @@ fn the_choice_follows_its_table() {
     assert_eq!(chosen(&["B", "C"], Some(User)), Some(String::from("B")));
 }
 
-/// The look-up chooses with the strongest cause merged so far, so a user's
-/// request that joins a device's pass keeps its fallback.
+/// The look-up chooses with the strongest cause merged by the time the
+/// listing has answered, so a user's request that joins a device's pass,
+/// even while the listing runs, keeps its fallback.
 #[test]
 fn a_user_request_during_a_device_pass_gets_the_fallback() {
-    let (also, held) = hold(Step::LookUp, 1, false);
-    let mut owned = open_owned(vec![scripted(), scripted()], also, FLUSH_BOUND, false);
+    let mut owned = plain(2);
     let _ = owned.next_built();
     owned.list(&["B"]);
+    let listing = owned.pause_listing();
     owned.ask(ReopenCause::Device);
-    held.reached();
+    listing.reached();
     owned.ask(ReopenCause::User);
-    held.release();
+    listing.release();
     owned.settle();
     let (link, _) = owned.next_built();
     assert_eq!(link, "B");
