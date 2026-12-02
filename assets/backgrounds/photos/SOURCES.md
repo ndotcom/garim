@@ -26,6 +26,19 @@ Notes on provenance:
   the licence has not been individually reviewed there. If Commons ever
   removes one, remove it here too.
 - `lake.jpg` is the photographer's own upload to Commons.
+- `living-room.jpg` is compiled into the application as the first default
+  of 배경 이미지 (`crates/garim-app/src/artwork.rs`), so its record is kept
+  in full. Read from the Commons API on 2026-12-02: source
+  https://unsplash.com/photos/jn7uVeCdf6U; date on Commons 2017-05-03,
+  which is before Unsplash's change of licence on 5 June 2017; uploaded
+  to Commons on 2017-09-03 with the `Unsplash` template, which states
+  that the picture "was published prior to 5 June 2017 under the
+  Creative Commons CC0 1.0 Universal Public Domain Dedication"; Commons'
+  own licence review is still pending (the "review needed" category
+  above; no review has passed or failed). SHA-1 of the file in this
+  repository (cropped and re-encoded, so it differs from Commons'):
+  `86f9cd8f1c16fae49c048a82c158616766bc58d1`. If the review fails or Commons removes the picture,
+  the default becomes `lake.jpg` and this file is removed.
 - No people are visible in any of the five. `lounge.jpg` shows a small
   decorative sign with a printed quotation at the lower right.
 
