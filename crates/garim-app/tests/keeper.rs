@@ -131,6 +131,9 @@ struct Faults {
     /// What the source's `readers` answers: `Some` of this cell's count,
     /// or `None` without it.
     demand: Option<Arc<Mutex<ReaderCount>>>,
+    /// The source's `readers` answers `None` while the flag is set, as a
+    /// source without reader demand, whatever `demand` holds.
+    demand_withheld: Option<Arc<AtomicBool>>,
     /// The source's `readers` panics while the flag is set.
     demand_panics: Option<Arc<AtomicBool>>,
     /// The signals' session is this, from the start, instead of the fake
@@ -344,6 +347,11 @@ impl LoopSource for FakeSource {
     fn readers(&self) -> Option<ReaderCount> {
         if let Some(armed) = &self.faults.demand_panics {
             assert!(!armed.load(Ordering::SeqCst), "scripted readers panic");
+        }
+        if let Some(withheld) = &self.faults.demand_withheld
+            && withheld.load(Ordering::SeqCst)
+        {
+            return None;
         }
         self.faults
             .demand
@@ -3222,26 +3230,27 @@ fn hiding_the_window_does_not_restart_a_loop_that_died_by_itself_for_a_reader() 
     assert_eq!(rig.view().phase, Phase::Idle);
 }
 
-/// On a source without reader demand (Windows, Linux) a loop that died by
-/// itself while the window was not shown waits for the user when the
-/// window opens, as it did before reader demand existed.
-#[test]
-fn a_loop_that_died_while_hidden_waits_for_the_user_when_the_window_opens() {
-    let mut rig = rig_faulty(
+/// A rig whose loops each die once their frame 1 is delivered with age
+/// 1000 (the clock panics on it: the output thread ends), with `faults`
+/// besides.
+fn dying_loops_rig(faults: Faults) -> Rig {
+    rig_faulty(
         Arc::new(|_| Attempt::Start),
-        Arc::new(|k| Setup {
-            // The clock panics on frame 1's age: the output thread ends.
-            clock_panics_at: (k == 0).then_some(1000),
+        Arc::new(|_| Setup {
+            clock_panics_at: Some(1000),
             ..Setup::default()
         }),
         settings(FaceLostSetting::StrongBlur),
-        Faults {
-            readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
-            ..Faults::default()
-        },
-    );
+        faults,
+    )
+}
+
+/// Shows the window until loop `generation` runs and a reader count of
+/// one is seen, ends the window's demand with one `not_shown`, checks that
+/// the reader keeps the loop, then lets it die and waits for the death.
+fn die_unseen(rig: &mut Rig, generation: u64) {
     rig.show();
-    rig.running(1);
+    rig.running(generation);
     rig.feed();
     rig.wait_sent(1);
     rig.wait(|view| view.readers == ReaderCount::Known(1));
@@ -3254,11 +3263,100 @@ fn a_loop_that_died_while_hidden_waits_for_the_user_when_the_window_opens() {
     );
     rig.last_feed().deliver(1, 1000);
     rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+}
+
+/// A source without reader demand whose loops' signals read one reader.
+fn signals_reader() -> Faults {
+    Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        ..Faults::default()
+    }
+}
+
+/// On a source without reader demand (Windows, Linux): a loop that died by
+/// itself after the window's demand ended, with no `not_shown` after the
+/// death, waits for the user when the window opens, since nothing grew
+/// the demand's epoch since the death. A window that keeps calling
+/// `not_shown` is the next test's case.
+#[test]
+fn a_loop_that_died_while_hidden_waits_for_the_user_when_the_window_opens() {
+    let mut rig = dying_loops_rig(signals_reader());
+    die_unseen(&mut rig, 1);
     rig.show();
     rig.turns(3);
     assert_eq!(rig.starts(), 1, "opening the window restarted it");
     rig.retry(RetryCause::User);
     rig.running(2);
+}
+
+/// On a source without reader demand, every `not_shown` grows the demand's
+/// epoch, as on a keeper without reader demand: a hidden window calls it
+/// on every pass, so a loop that died unseen starts again by itself when
+/// the window returns.
+#[test]
+fn a_loop_that_died_unseen_starts_again_when_the_window_returns_on_a_source_without_reader_demand()
+{
+    let mut rig = dying_loops_rig(signals_reader());
+    die_unseen(&mut rig, 1);
+    not_shown_on_every_turn(&rig, 3);
+    assert_eq!(rig.starts(), 1, "a loop started with the window hidden");
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "the window's return did not restart it");
+}
+
+/// The mirror on a source that answers the count: the hidden window's
+/// `not_shown` on every pass re-arms nothing, so the loop that died unseen
+/// waits for the user when the window returns.
+#[test]
+fn a_loop_that_died_unseen_waits_for_the_user_on_a_source_with_reader_demand() {
+    let mut rig = dying_loops_rig(Faults {
+        demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        session: Some(Arc::new(Mutex::new(SessionState::Owner))),
+        ..Faults::default()
+    });
+    die_unseen(&mut rig, 1);
+    not_shown_on_every_turn(&rig, 3);
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the hidden window's passes re-armed it");
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// A source answers `None` while a loop kept by a reader dies unseen, and
+/// the hidden window's `not_shown` calls grow the demand's epoch, which
+/// arms a start for the window's return; then the source begins to answer
+/// `Some(Known(1))`, a reader that asks for a loop. What was armed stands:
+/// nothing starts while the window is hidden, although the armed start and
+/// the reader's count would allow it, because a loop that died by itself
+/// gets no start for a reader while the window is not shown (only the
+/// user's retry re-arms it); when the window is shown the armed start
+/// happens once, since the epoch already differs from the failure's. From
+/// then on the source counts as answering: a second loop that dies unseen
+/// is not re-armed by the hidden window's passes.
+#[test]
+fn a_source_that_first_answers_after_a_death_keeps_what_was_armed() {
+    let withheld = Arc::new(AtomicBool::new(true));
+    let mut rig = dying_loops_rig(Faults {
+        demand_withheld: Some(Arc::clone(&withheld)),
+        demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        session: Some(Arc::new(Mutex::new(SessionState::Owner))),
+        ..signals_reader()
+    });
+    die_unseen(&mut rig, 1);
+    not_shown_on_every_turn(&rig, 3);
+    withheld.store(false, Ordering::SeqCst);
+    not_shown_on_every_turn(&rig, 3);
+    assert_eq!(rig.starts(), 1, "a loop started with the window hidden");
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "the armed start did not happen once");
+    die_unseen(&mut rig, 2);
+    not_shown_on_every_turn(&rig, 3);
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "the hidden window's passes re-armed it");
 }
 
 /// While a reader's start waits on the system's permission prompt the

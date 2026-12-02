@@ -516,11 +516,17 @@ struct State {
     can_reopen: bool,
     /// Set by `shown`; cleared by `not_shown`.
     last_pass: Option<Instant>,
-    /// One more whenever the window stops counting as shown, and, on a
-    /// source that answers the count, when it starts to and for each new
-    /// reader demand, except while a loop that ended by itself stands (see
-    /// `reader_demand`).
+    /// One more whenever the window stops counting as shown, and on every
+    /// `not_shown` while `source_answers` is false; on a source that
+    /// answers the count, also when the window starts to count as shown
+    /// and for each new reader demand, except while a loop that ended by
+    /// itself stands (see `reader_demand`).
     demand_epoch: u64,
+    /// The source has answered `Some` to [`LoopSource::readers`] at least
+    /// once; written by the keeper's thread on that first answer and never
+    /// reset: a source that answered once is a source with reader demand
+    /// for the life of the process (`Keeper::not_shown`).
+    source_answers: bool,
     failed: Option<Failed>,
     retries: Retries,
     settings: pipeline::Settings,
@@ -848,17 +854,19 @@ impl Keeper {
     }
 
     /// The window knows it is not visible: ends its demand at once, without
-    /// waiting for the lease. Only a call made while the window counted as
-    /// shown ends a demand; another call before the next [`Keeper::shown`]
-    /// does nothing, so the window may call it on every pass while it is
-    /// hidden. A [`Keeper::shown`] before the keeper's next turn coalesces
-    /// with it: a running loop keeps running and its camera stays open,
-    /// while a failed start is still re-armed, once.
+    /// waiting for the lease. A window that is not visible calls this on
+    /// every pass. On a source that has answered the reader count
+    /// ([`LoopSource::readers`]), only a call made while the window counted
+    /// as shown ends a demand, and another call before the next
+    /// [`Keeper::shown`] does nothing, since each call would re-arm a
+    /// reader's failed start. On a source that never has, every call ends a
+    /// demand: those calls are how a loop that died unseen is tried again
+    /// when the window returns. A [`Keeper::shown`] before the keeper's next
+    /// turn coalesces with it: a running loop keeps running and its camera
+    /// stays open, while a failed start is still re-armed.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
-        // Only from shown: the window calls this on every logic pass while
-        // it is not visible, and each call would re-arm a failed start.
-        if state.last_pass.take().is_some() {
+        if state.last_pass.take().is_some() || !state.source_answers {
             state.demand_epoch = state.demand_epoch.wrapping_add(1);
         }
         self.shared.poke(state);
@@ -1012,6 +1020,7 @@ impl State {
             can_reopen: false,
             last_pass: None,
             demand_epoch: 0,
+            source_answers: false,
             failed: None,
             retries: Retries::default(),
             settings,
@@ -1146,7 +1155,8 @@ struct ReaderState {
     /// When the last start made while the window was not shown BEGAN (the
     /// clock read before `LoopSource::start`), for the spacing.
     last_reader_start: Option<Instant>,
-    /// The source has answered `Some` at least once.
+    /// The source has answered `Some` at least once; copied once into
+    /// `State::source_answers`, for the window's thread.
     answered: bool,
 }
 
@@ -1219,7 +1229,11 @@ struct Turn<'a> {
 fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look: &mut Look) {
     let count = shared.ask_readers(source, turn.readers.answered);
     if let Some(count) = count {
-        turn.readers.answered = true;
+        if !turn.readers.answered {
+            turn.readers.answered = true;
+            // A `not_shown` landing before this write counts as before the first answer.
+            shared.lock().source_answers = true;
+        }
         reader_demand(shared, turn.readers, count, look);
     }
     let (kept, failed) = look_at_running(shared, turn, look, count);
