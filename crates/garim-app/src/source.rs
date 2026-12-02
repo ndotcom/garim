@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use garim_capture::{Access, Capture, CaptureRequest, ReopenCause, SystemCapture};
+use garim_capture::{Access, Capture, CaptureRequest, ReopenCause, SystemCapture, WhenGone};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
 
@@ -394,6 +394,7 @@ where
             output_size: size,
             fps: FPS,
             consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::OpenDefault,
         };
         // A local until it moves into `Started`: every return below drops,
         // and so closes, it.

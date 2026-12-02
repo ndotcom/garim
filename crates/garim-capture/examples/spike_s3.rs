@@ -42,7 +42,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use garim_capture::{
-    Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture,
+    Access, Capture, CaptureRequest, DeviceId, Diagnostics, FrameReceiver, SystemCapture, WhenGone,
     camera_diagnostics, serve_main_thread_until,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, FrameSize, Recovery, StageError};
@@ -372,6 +372,7 @@ fn request(size: FrameSize, fps: NonZeroU32) -> CaptureRequest {
         output_size: size,
         fps,
         consumers: NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
     }
 }
 

@@ -103,8 +103,9 @@ impl Capture for V4l2 {
     /// the node of the last successful open, if it is still listed and
     /// answers `QUERYCAP` with the same `bus_info` and `card` from the
     /// same sysfs `index`; a different camera at that node is never
-    /// configured. Otherwise `NotFound`, except for `User`, which opens the
-    /// camera a fresh start would open. A camera that came back under
+    /// configured. Otherwise `NotFound`, except for `User` under
+    /// `WhenGone::OpenDefault`, which opens the camera a fresh start would
+    /// open. A camera that came back under
     /// another number or port is not followed, and two cameras of one model
     /// exchanged on one port and node read as the same camera.
     ///
