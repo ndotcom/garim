@@ -217,6 +217,11 @@ pub(crate) struct Inner {
     /// Called in a reopen right after its `closed` check, under the lock.
     #[cfg(test)]
     pub(crate) pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called on the reopen queue at the end of every run, after `cause`
+    /// was cleared and before `pending` is, so a test can make a request
+    /// land between the two.
+    #[cfg(test)]
+    pub(crate) before_clear: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Inner {
@@ -230,6 +235,8 @@ impl Inner {
             shared,
             #[cfg(test)]
             pause: OnceLock::new(),
+            #[cfg(test)]
+            before_clear: OnceLock::new(),
         })
     }
 
@@ -277,6 +284,10 @@ impl Inner {
     /// new run. A request arriving while this runs joins the run that ends.
     fn end_run(&self) {
         self.cause.store(0, SeqCst);
+        #[cfg(test)]
+        if let Some(hook) = self.before_clear.get() {
+            hook();
+        }
         self.pending.store(false, SeqCst);
     }
 

@@ -3,6 +3,8 @@
 //! session serial) and the reopen itself, on never-started sessions with a
 //! lookup that finds no device. No test opens a device.
 
+use std::sync::OnceLock;
+
 use super::*;
 use crate::capture::ActiveFormat;
 use crate::macos::AvFoundationCamera;
@@ -604,6 +606,7 @@ fn a_panicking_reopen_still_closes_on_drop() {
     reopener(&camera)(ReopenCause::User);
     flush(&inner);
     assert!(inner.state.is_poisoned());
+    assert!(!fact(&camera)());
     assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(other()));
     // The panicking run ended: a later request runs again.
     lookup().panic = false;
@@ -1015,4 +1018,153 @@ fn wait_until(done: impl Fn() -> bool) {
         let _ = tick.recv_timeout(Duration::from_millis(1));
     }
     panic!("the condition never held");
+}
+
+// --- requests that arrive as a run clears its request ----------------------------
+
+/// Sets the reopen's `before_clear` hook to run `script(n, ask)` at its
+/// `n`th call (0-based), `ask` being the camera's request half; returns
+/// the count of calls. The hook lives in `Inner`, so the script holds the
+/// camera's state only weakly (`Weak<Inner>`, `Arc<Shared>`, the `fact`
+/// half), never an `Arc<Inner>`.
+fn on_clear(
+    camera: &AvFoundationCamera,
+    script: impl Fn(usize, &dyn Fn(ReopenCause)) + Send + Sync + 'static,
+) -> Arc<AtomicUsize> {
+    let ask = Mutex::new(reopener(camera));
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    let hook: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        let n = counted.fetch_add(1, Ordering::SeqCst);
+        let ask = ask.lock().unwrap_or_else(PoisonError::into_inner);
+        script(n, &*ask);
+    });
+    assert!(camera.inner.before_clear.set(hook).is_ok());
+    count
+}
+
+/// Hook call 0 (the declined `Device` run, after its last read of the
+/// cause) records the fact, then asks `User`. The user's request must run.
+#[test]
+fn a_stronger_request_after_the_last_read_of_a_declined_pass_runs() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    post_interrupted(&session_of(&inner));
+    let recorded = Arc::new(OnceLock::new());
+    let (seen, reopening) = (Arc::clone(&recorded), fact(&camera));
+    on_clear(&camera, move |n, ask| {
+        if n == 0 {
+            let _ = seen.set(reopening());
+            ask(ReopenCause::User);
+        }
+    });
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    flush(&inner);
+    assert_eq!(recorded.get(), Some(&true), "the hook ran before the clear");
+    assert_eq!(calls(), [(NO_SUCH_DEVICE.to_owned(), ReopenCause::User)]);
+    assert!(!fact(&camera)());
+}
+
+/// Hook call 0 (the declined `Permission` run) records the fact and asks
+/// `Device`; call 1 (the declined `Device` run) asks `User`. The user's
+/// request runs, once.
+#[test]
+fn three_ranks_arriving_after_each_last_read_end_with_the_strongest() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    post_interrupted(&session_of(&inner));
+    let recorded = Arc::new(OnceLock::new());
+    let (seen, reopening) = (Arc::clone(&recorded), fact(&camera));
+    on_clear(&camera, move |n, ask| match n {
+        0 => {
+            let _ = seen.set(reopening());
+            ask(ReopenCause::Device);
+        }
+        1 => ask(ReopenCause::User),
+        _ => {}
+    });
+    reopener(&camera)(ReopenCause::Permission);
+    for _ in 0..3 {
+        flush(&inner);
+    }
+    assert_eq!(recorded.get(), Some(&true), "the hook ran before the clear");
+    assert_eq!(calls(), [(NO_SUCH_DEVICE.to_owned(), ReopenCause::User)]);
+    assert!(!fact(&camera)());
+}
+
+/// Hook call 0 (the declined `Device` run) asks `User`, then sets
+/// `closed` as a drop's first step does; call 1 (the `User` run, stopped
+/// at `closed`) does nothing. The user's run must still happen, and open
+/// nothing.
+#[test]
+fn a_drop_during_a_later_block_opens_nothing() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    inner.shared.note_interrupted();
+    let weak = Arc::downgrade(&inner);
+    let count = on_clear(&camera, move |n, ask| {
+        if n == 0 {
+            ask(ReopenCause::User);
+            if let Some(inner) = weak.upgrade() {
+                inner.closed.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    flush(&inner);
+    assert_eq!(count.load(Ordering::SeqCst), 2, "the user's run ran");
+    assert!(calls().is_empty());
+    drop(camera);
+    assert!(inner.lock().parts.is_none());
+}
+
+/// Hook call 0 (the declined `Device` run) marks the device gone, then
+/// asks `Device` again. A request of equal rank after the last read is
+/// dropped with the run (the stated limit): nothing runs.
+#[test]
+fn an_equal_cause_after_the_last_read_is_joined() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    post_interrupted(&session_of(&inner));
+    let shared = Arc::clone(&inner.shared);
+    on_clear(&camera, move |n, ask| {
+        if n == 0 {
+            let _ = shared.note_disconnected(shared.serial());
+            ask(ReopenCause::Device);
+        }
+    });
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    flush(&inner);
+    assert!(calls().is_empty());
+    assert!(!fact(&camera)());
+}
+
+/// Hook call 0 (the `Device` run, which acted) asks `User`, which joins
+/// it. A later `Permission` request must run as `Permission`, not as the
+/// joined `User`.
+#[test]
+fn a_request_joined_by_a_pass_that_acted_leaves_no_rank_behind() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    on_clear(&camera, move |n, ask| {
+        if n == 0 {
+            ask(ReopenCause::User);
+        }
+    });
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    flush(&inner);
+    reopener(&camera)(ReopenCause::Permission);
+    flush(&inner);
+    assert_eq!(
+        calls(),
+        [
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Device),
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Permission),
+        ]
+    );
+    assert!(!fact(&camera)());
 }
