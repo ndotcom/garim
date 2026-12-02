@@ -706,6 +706,7 @@ fn covered_facts() -> Facts {
         can_reopen: false,
         reopening: false,
         access: None,
+        loop_exists_or_starting: true,
     }
 }
 
@@ -824,6 +825,21 @@ fn close_without_a_tray_quits() {
             assert!(!sent.contains(&ViewportCommand::Visible(false)), "{case}");
             assert!(!app.hidden, "{case}");
         }
+    }
+}
+
+/// A tray that cannot tell whether its icon is on screen (Windows) could
+/// leave a hidden window unreachable, so closing quits as with none.
+#[test]
+fn closing_quits_when_the_tray_presence_is_unknown() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    tray_on(&mut app).borrow_mut().unknown = true;
+    for visible in [Some(true), Some(false)] {
+        let sent = logic(&ctx, &mut app, visible, true);
+        assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+        assert!(!app.hidden);
     }
 }
 
@@ -1209,6 +1225,22 @@ fn the_tray_is_told_only_of_changes() {
         logic(&ctx, &mut app, Some(false), false);
     }
     assert_eq!(record.borrow().shown.len(), 1);
+}
+
+/// A drawn pass (`ui` alone) and an unseen one (`logic` alone) each
+/// refresh the tray, so a taskbar's change of theme is followed whether
+/// the window is drawn or not.
+#[test]
+fn the_tray_is_refreshed_on_drawn_and_on_unseen_passes() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    let unseen = tray_on(&mut app);
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(unseen.borrow().refreshed, 1);
+    let drawn = tray_on(&mut app);
+    frame(&ctx, Vec::new(), |ui| app.on_ui(ui, now()));
+    assert!(!app.hidden);
+    assert_eq!(drawn.borrow().refreshed, 1);
 }
 
 #[test]
@@ -2049,6 +2081,79 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
         assert!(!tree.texts().contains(&warning), "{screen:?}: stayed");
         assert_eq!(run.app.screen, screen);
     }
+}
+
+/// A reader arrives while Settings is up (a screen that asks for no loop):
+/// the keeper starts the loop for it, and the sub-screen still says that a
+/// bare face goes out, from the facts the tray reads too.
+#[test]
+fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows() {
+    /// A [`ReadingSource`] whose `readers` answers its count: a source with
+    /// reader demand.
+    struct Demanding(ReadingSource);
+    impl crate::keeper::LoopSource for Demanding {
+        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+            self.0.start_loop(settings, false, None)
+        }
+        fn readers(&self) -> Option<ReaderCount> {
+            Some(*self.0.count.lock().expect("the count"))
+        }
+    }
+    let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(Demanding(ReadingSource {
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+    }));
+    let as_is = pipeline::Settings {
+        face_lost: FaceLostSetting::ShowAsIs,
+        ..settings()
+    };
+    let keeper = Keeper::spawn(source, as_is).expect("the keeper starts");
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let desktop = recording(System::Macos).0;
+    let mut app = App::new(
+        keeper,
+        strings,
+        english_start(),
+        desktop,
+        None,
+        unsaved(),
+        false,
+    );
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    app.set_screen(&ctx, Screen::Settings);
+    pass_of(&ctx, &mut app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(app.keeper.view().phase, crate::keeper::Phase::Idle);
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    let running = |view: &crate::keeper::LoopView| view.phase == crate::keeper::Phase::Running;
+    assert!(app.keeper.wait_for_view(running, 100).is_some(), "no loop");
+    let mut run = Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    };
+    deliver_until(&run, 0, |published| published == Some(AS_IS));
+    let facts = run
+        .app
+        .preview
+        .unseen_facts(&run.app.keeper, Instant::now());
+    assert_eq!(crate::view_model::window_row(&facts), Row::BareFaceSent);
+    let warning = run.app.strings.label("state-strip-face-lost-as-is");
+    let tree = pass_of(&run.ctx, &mut run.app);
+    assert!(tree.texts().contains(&warning), "no warning on Settings");
+    assert_eq!(run.app.screen, Screen::Settings);
 }
 
 #[test]

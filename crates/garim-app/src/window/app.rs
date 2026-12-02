@@ -74,31 +74,13 @@ use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
 use crate::window::settings_view::{self, SettingsOutput, StartLanguage, settings_view};
-use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
+use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
 /// about one camera frame at 30 fps, well inside the keeper's lease.
 /// LinuxBroadcast polls its loop the same way
 /// (`crates/app/src/ui/mod.rs`, `request_repaint_after`).
 const REPAINT: Duration = Duration::from_millis(33);
-
-/// How often `logic` asks for a pass, so the tray follows the keeper while
-/// no `ui` runs: eframe gives a hidden or minimised window logic passes
-/// only when one was asked for (`eframe-0.37.0/src/native/run.rs`).
-/// LinuxBroadcast asks from its `logic` every 150 ms while minimised
-/// (`crates/app/src/ui/mod.rs`); 500 ms keeps the tray within a second of
-/// the state at two wake-ups a second. A shown window's own [`REPAINT`]
-/// is the earlier request and wins.
-///
-/// The ceiling: while the window is not drawn (hidden, minimised or
-/// covered), a change of state, a bare face being sent included, reaches
-/// the tray within one poll plus eframe's floor for a window that is not
-/// visible (`INVISIBLE_WINDOW_REPAINT_INTERVAL`, 100 ms, `run.rs`), about
-/// 600 ms. Just after the window stopped being drawn, the first logic pass
-/// (asked for by the last drawn pass, so within that floor) leaves the
-/// tray to that drawn pass, which adds at most one floor: about 700 ms.
-/// Both are under the plan's one second.
-const TRAY_POLL: Duration = Duration::from_millis(500);
 
 /// The widest the refused Quit's dialog grows; its sentence wraps inside.
 const DIALOG_WIDTH: f32 = size::WINDOW_WIDTH - 4.0 * space::X4;
@@ -664,7 +646,7 @@ impl App {
         // this pass did run the preview's pass, so its tray says so.
         let wanted = self.wanted(reported);
         let shown = self.draw(ui, now);
-        self.after_facts(&shown.facts, wanted);
+        self.after_facts(&shown.facts, wanted, now.0);
         self.refusal_dialog(ui.ctx());
         ui.ctx().request_repaint_after(REPAINT);
     }
@@ -700,7 +682,7 @@ impl App {
         if bar.back_clicked && !blocked {
             self.go_back(ui.ctx());
         }
-        self.after_facts(&facts, false);
+        self.after_facts(&facts, false, now);
         self.refusal_dialog(ui.ctx());
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
@@ -752,12 +734,11 @@ impl App {
         self.screen == Screen::Main && self.visible(reported) != Some(false)
     }
 
+    /// No tray: `Absent`; else what the tray knows of its icon.
     fn presence(&self) -> TrayPresence {
-        if self.tray.is_some() {
-            TrayPresence::Present
-        } else {
-            TrayPresence::Absent
-        }
+        self.tray
+            .as_ref()
+            .map_or(TrayPresence::Absent, TrayState::presence)
     }
 
     /// The red button, Cmd-W, the Dock or the Window menu asked to close.
@@ -846,7 +827,7 @@ impl App {
     /// close now rather than at the next poll.
     fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let facts = self.preview.unseen_facts(&self.keeper, now);
-        if quit_allowed(facts.readers) {
+        if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             ctx.request_repaint();
@@ -865,12 +846,13 @@ impl App {
     /// Tells the tray the state with no picture drawn.
     fn tell_tray_unseen(&mut self, now: Instant, reported: Option<bool>) {
         let facts = self.preview.unseen_facts(&self.keeper, now);
-        self.after_facts(&facts, self.wanted(reported));
+        self.after_facts(&facts, self.wanted(reported), now);
     }
 
-    /// What follows from a pass's facts: the refusal's dialog goes once no
-    /// application is known to read, and the tray is told its view.
-    fn after_facts(&mut self, facts: &Facts, wanted: bool) {
+    /// What follows from a pass's facts at `now`: the refusal's dialog goes
+    /// once no application is known to read, the tray is told its view and
+    /// then refreshed.
+    fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant) {
         if facts.readers != Readers::Reading {
             self.refusal = None;
         }
@@ -878,10 +860,12 @@ impl App {
             return;
         };
         let view = tray_view(facts, wanted);
-        tray.show(Shown {
+        let shown = Shown {
             glyph: view.glyph,
             sentence: self.strings.text(&view.sentence),
-        });
+        };
+        tray.show(shown, now);
+        tray.refresh(now);
     }
 
     /// The refused Quit's reason, in egui's modal over the main view, with
