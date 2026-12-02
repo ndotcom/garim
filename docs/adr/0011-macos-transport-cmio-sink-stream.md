@@ -13,7 +13,9 @@ informed: [contributors]
 On macOS the virtual camera is a sandboxed Core Media I/O camera extension
 in another process (ADR-0002). The host must hand it covered frames, learn
 when an application reads the camera, and never leave a reader on a stale
-picture. ADR-0002 assumed one frame ring for all systems; spike S1 measured
+picture (a host that is alive and late may send a frame it already sent
+again, with a new stamp, within the bound of ADR-0004's amendment of
+2026-12-03). ADR-0002 assumed one frame ring for all systems; spike S1 measured
 the route macOS projects use. This ADR amends ADR-0002 for macOS: no ring
 and no generated C header here.
 

@@ -91,10 +91,12 @@ warnings that a mask leaves the eyes and forehead visible.
 ### Confirmation
 
 State-machine tests cover each row of the table for each setting value,
-including "inference errors" (the neutral frame at once), "inference
-does not answer" (the last sent frame held to its bound, then the
-neutral frame; never the raw frame) and
+including "inference errors" (the neutral frame at once; never the raw
+frame) and
 "show as is" (raw frame only in the person-present-face-not-found row).
+The output loop's pipeline tests in `garim-app` cover "inference does
+not answer": the last sent frame is sent again to its bound, then the
+neutral frame (amendment of 2026-12-03).
 
 ## Pros and Cons of the Options
 
@@ -214,7 +216,7 @@ wording still to be reviewed by them; they asked for both choices, the
 ## Amendment, 2026-12-03: a loop that is only late holds its last sent frame
 
 Measured on 2026-12-03 with the maintainer in the picture and the
-machine under other sessions' builds: 42 drops to the neutral frame in
+machine under other sessions' builds (load average 13 to 47): 42 drops to the neutral frame in
 four and a half minutes, no capture error, no dropped pair; on a quiet
 machine none in three minutes. The drops were the output's two "late"
 paths: no processed frame within the output limit (333 ms), and a frame
@@ -224,8 +226,9 @@ a grey flash for mere lateness is the worse outcome ("이전프레임을 그냥
 failure of the product's purpose as a bare face is.
 
 **What changes.** Errors are as before: a capture error, a model error
-or a reported timeout, a policy `Neutral`, a start and a send error give
-the neutral frame, checked before any age. Two things change for a loop
+or a reported timeout and a policy `Neutral` give the neutral frame,
+checked before any age; so do a send error and a start that found no
+feed. Two things change for a loop
 that has no error and is late:
 
 1. *A late frame is still sent.* A frame is handed over with the plan
@@ -249,11 +252,15 @@ that has no error and is late:
    setting; it was planned and drawn under the settings that are
    current; the inference thread has neither panicked nor ended since
    (after the panic is caught); nothing has asked for a neutral frame
-   (a send error, a start); and the frame is at most the hold bound old
+   (a send error, a start that found no feed); and the frame is at most the hold bound old
    by its capture, on the pipeline's clock, which counts sleep. A hold
    that may not go on sends nothing more by itself; the neutral frame
-   then comes at the output limit after the last attempt to send, as it
-   does today, plus scheduling and send time.
+   then comes at the output limit after the last attempt to send, as
+   before this amendment, plus scheduling and send time. A start that
+   changes nothing while feeding does not end a hold; a stop, or a
+   start that opens a new feed, does. A device that is switched or
+   reopened gives capture errors within the capture timeout, and those
+   end it.
 
 **The bound is one second**, to be confirmed by the log's own counts of
 how long late stretches are (step 0 of the task). Precedents
@@ -263,26 +270,30 @@ re-send while their producer is alive mostly have no bound (OBS's
 Windows filter, akvirtualcamera, v4l2loopback's `sustain_framerate`);
 Unity Capture re-sends for 1000 ms and then shows an error pattern;
 OBS's macOS extension sends nothing, its older plug-in nothing for five
-seconds. They use a placeholder for a producer that stopped, not for a
-late one. Garim takes the shortest bound found: its picture may be the
+seconds. Most use a placeholder only for a producer that stopped;
+Unity Capture, OBS's older plug-in and v4l2loopback's `timeout` show
+one after a delay. Garim takes the shortest bound found: its picture may be the
 only sign of its user to others, and a still that is long stale
-misleads more than a grey frame; the policy's other bounds are half a
-second. In the measured run 27 of 32 neutral spells were at most a
+misleads more than a grey frame; the policy's grace period and its
+plan-age limit are half a second. The refresh interval follows the
+drivers' own repeat timers (Unity Capture waits 200 ms per miss;
+v4l2loopback's sustain timer is one and a half frame periods). In the measured run 27 of 32 neutral spells were at most a
 second long.
 
 **What it does not change.** No frame is sent that the cover policy had
 not decided for that very frame; an old cover is never put on a new
-picture. The drivers are untouched: ADR-0011's and ADR-0021's "never a
-stale picture" and the driver rules' timeout speak of a host that is
-absent, hung in its output or stopped, and still replace its picture
-within 333 ms; with a host that holds, a consumer sees a frame at most
-the bound plus that window old. ADR-0022's `timeout` stays 333 ms; the
-hold is built for macOS and Windows and not for Linux (issue #327),
+picture. The drivers are untouched: their timeout still replaces the
+picture of a host that is absent, hung in its output or stopped within
+333 ms. ADR-0011's and ADR-0021's sentences on the host's duty ("never
+leave a reader on a stale picture") are amended by this one: with a
+host that sends again, a consumer sees a frame at most the bound plus
+that window old, plus scheduling and send time. ADR-0022's `timeout` stays 333 ms; the
+hold is for macOS and Windows and is not built for Linux (issue #327),
 where a late loop goes neutral as before.
 
 **Confirmation.** `VirtualCamera::resend` with its contract and the
-staging mark's unit tests for every ending of a send; the pipeline's
-tests named in the design (a late frame inside the bound is sent
+staging mark's unit tests for every ending of a send; pipeline tests
+in `garim-app` for each of these (a late frame inside the bound is sent
 covered; the hold ends exactly at the bound; nothing is held after a
 cover panic, a dropped send, a send error, a start, a settings change,
 an inference panic or a wake from sleep; a frozen frame is not held);

@@ -14,7 +14,9 @@ On Windows the virtual camera is a DirectShow filter loaded inside every
 application that reads it (ADR-0002, ADR-0009): x86, x64 and ARM64
 processes, some elevated, some at low integrity. The host, one per user,
 must hand them covered frames, learn when someone reads, and never leave
-a reader on a stale picture. `windows-dshow.md` sketches "a shared-memory
+a reader on a stale picture (a host that is alive and late may send a
+frame it already sent again, with a new stamp, within the bound of
+ADR-0004's amendment of 2026-12-03). `windows-dshow.md` sketches "a shared-memory
 ring with a header plus a named event"; this ADR fixes the transport and
 amends that sketch. "(provisional)" marks what rests on rows measured
 without a logged-on desktop (spike B2 part 2) and is confirmed or changed

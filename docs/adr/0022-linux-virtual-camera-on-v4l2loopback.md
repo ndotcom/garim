@@ -778,7 +778,7 @@ accepted all as recommended.
 2. **`timeout` is 333 ms.** Not taken: 1000 ms (up to a second of stale
    picture when the host stalls, against a placeholder shown for a
    stall longer than a third of a second). Dated 2026-12-03: on macOS
-   and Windows a host that is alive and late now re-sends its last
+   and Windows a host that is alive and late is to re-send its last
    frame itself for up to a second (ADR-0004's amendment of that day);
    that is not built for Linux (issue #327), and the module's `timeout`
    stays 333 ms.
