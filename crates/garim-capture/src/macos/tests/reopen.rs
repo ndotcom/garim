@@ -392,8 +392,8 @@ fn a_user_reopen_during_an_interruption_acts() {
         receivers[0].next_frame(Duration::ZERO).err(),
         Some(not_found())
     );
-    // Nothing was found, so no session began: the interruption stands.
-    assert!(inner.shared.interrupted());
+    // The failed reopen left the session stopped, which is not interrupted.
+    assert!(!inner.shared.interrupted());
 }
 
 // --- the queue and the handle ------------------------------------------------------
@@ -718,4 +718,26 @@ fn the_lookup_runs_before_the_new_session_begins() {
     flush(&inner);
     let checked = std::mem::take(&mut lookup().checked);
     assert_eq!(checked, [(before, Some(not_found()))]);
+}
+
+/// A failed reopen stops the session, so neither the interruption's end
+/// nor a frame can arrive to clear the flag; a later request of another
+/// cause must still act.
+#[test]
+fn a_permission_reopen_after_a_failed_user_reopen_during_an_interruption_acts() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    post_interrupted(&session_of(&inner));
+    let reopen = reopener(&camera);
+    reopen(ReopenCause::User);
+    flush(&inner);
+    reopen(ReopenCause::Permission);
+    flush(&inner);
+    assert_eq!(
+        calls(),
+        [
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::User),
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Permission),
+        ]
+    );
 }

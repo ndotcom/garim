@@ -33,8 +33,9 @@
 //! a further reopen answers. A reopen that fails stops the session again
 //! and reports its error through the receivers; the camera stays open but
 //! stopped until a later reopen or its drop. When the lookup or the access
-//! check failed, no session began: the serial, the device and the flags
-//! stay the old session's.
+//! check failed, no session began: the serial, the device and the
+//! unplugged flag stay the old session's; a remembered interruption is
+//! cleared, since the stopped session is not interrupted.
 //!
 //! No precedent coalesces reopen requests; the nearest shapes are
 //! libwebrtc's one-retry latch (`RTCCameraVideoCapturer.m` L404-431) and
@@ -261,6 +262,11 @@ impl Inner {
             }
             Err(error) => {
                 parts.stop_session();
+                // A stopped session is not interrupted, and with its
+                // observers gone neither the interruption's end nor a frame
+                // could clear the flag: left set, it would refuse every
+                // later device or permission reopen.
+                self.shared.note_interruption_ended();
                 self.shared.fail(error);
                 tracing::info!(?cause, error = ?error.stage, "camera reopen failed");
             }
@@ -271,8 +277,9 @@ impl Inner {
     /// begins the new session's state with the device found (its id and
     /// instance together, so a silence check never pairs the new id with
     /// the old instance), then starts. When the lookup or the access check
-    /// fails no session begins: the serial, the device and the flags stay
-    /// the old session's (an unplugged device stays `disconnected`); the
+    /// fails no session begins: the serial, the device and the unplugged
+    /// flag stay the old session's (an unplugged device stays
+    /// `disconnected`); the caller clears a remembered interruption; the
     /// mark was set by the reset and is set again by the caller's `fail`.
     fn restart(
         &self,
