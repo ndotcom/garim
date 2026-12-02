@@ -9,6 +9,7 @@
 //! notifications and the receivers' timeout hook and reach every receiver.
 //! `AvFoundation::reopener` stops and starts the session again inside
 //! the same hand-off, on the camera's own serial queue (`reopen`).
+//! `AvFoundation::on_arrival` reports cameras that arrive (`arrival`).
 //!
 //! The device stays locked for configuration from before `activeFormat` is
 //! set until the camera is closed. A session with no preset that can be
@@ -43,6 +44,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod access;
+mod arrival;
 mod choose;
 mod delegate;
 mod reopen;
@@ -61,8 +63,9 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
-    AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
-    AVCaptureSession, AVCaptureVideoDataOutput, AVMediaTypeVideo,
+    AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceType,
+    AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSession, AVCaptureVideoDataOutput,
+    AVMediaTypeVideo,
 };
 use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
@@ -78,7 +81,7 @@ use self::reopen::{Found, Inner, State};
 use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    RateRange, Reopen, ReopenCause,
+    OnArrival, RateRange, Reopen, ReopenCause,
 };
 use crate::handoff::FrameReceiver;
 use crate::open_guard::OpenGuard;
@@ -172,21 +175,37 @@ impl Capture for AvFoundation {
     fn reopener(&self, camera: &AvFoundationCamera) -> Option<Reopen> {
         Some(reopen::handle(&camera.inner))
     }
+
+    /// Keeps `notify` for the process and, at the first call, adds one
+    /// observer of `AVCaptureDeviceWasConnectedNotification` that is never
+    /// removed (`arrival`). `notify` runs on the thread that posts the
+    /// notification, for a device of the listing's types with video that
+    /// is not Garim Camera. Cameras present at the call are not announced
+    /// by anything here; whether the system announces them is not
+    /// documented, and they are assumed not to be.
+    fn on_arrival(&self, notify: OnArrival) {
+        arrival::listen(notify);
+    }
 }
 
-fn list_devices() -> Vec<Device> {
+/// The device types `list_devices` asks for, which an arrival must also
+/// have (`arrival`): built-in wide-angle and external cameras.
+fn listed_types() -> [&'static AVCaptureDeviceType; 2] {
     // `External` exists from macOS 14 only and would be linked strongly;
     // its "deprecated synonym" `ExternalUnknown` (`AVCaptureDevice.h`)
     // names the same cameras on 13 and later.
     #[expect(deprecated, reason = "the one external-camera type macOS 13 has")]
     // SAFETY: AVFoundation's constant strings.
-    let (built_in, external) = unsafe {
-        (
+    unsafe {
+        [
             AVCaptureDeviceTypeBuiltInWideAngleCamera,
             objc2_av_foundation::AVCaptureDeviceTypeExternalUnknown,
-        )
-    };
-    let types = NSArray::from_slice(&[built_in, external]);
+        ]
+    }
+}
+
+fn list_devices() -> Vec<Device> {
+    let types = NSArray::from_slice(&listed_types());
     // SAFETY: class methods with live arguments; the media type constant is
     // AVFoundation's.
     let found = unsafe {

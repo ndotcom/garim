@@ -23,6 +23,10 @@
 //! - the answer to a question a start left pending wakes the keeper with
 //!   one `retry(Permission)` ([`LoopSource::attach`]), so allowing access
 //!   starts the camera with no other event;
+//! - a camera the camera system reports as arrived wakes the keeper with
+//!   one `retry(Device)` ([`LoopSource::attach`]), so plugging in a camera
+//!   re-arms a start that found none, or asks a loop standing on "not
+//!   found" to reopen, with no other event;
 //! - on every `Err` of `start` the camera, if it was opened, is closed
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
@@ -390,11 +394,16 @@ where
         })
     }
 
-    /// Raises one retry, `Permission`, once per answer to an access
+    /// Raises two retries. `Permission`, once per answer to an access
     /// question a start left pending, `true` or `false` alike
     /// ([`Source::on_access_answered`]); never for a state a start read
-    /// itself. A second `attach` replaces the hook.
+    /// itself. `Device`, once per camera the camera system reports as
+    /// arrived (`Capture::on_arrival`), on the system's thread; a backend
+    /// that cannot tell reports none. A second `attach` replaces both.
     fn attach(&mut self, retry: RetryHandle) {
+        let arrived = retry.clone();
+        self.capture
+            .on_arrival(Box::new(move || arrived.retry(RetryCause::Device)));
         self.on_access_answered(Arc::new(move || retry.retry(RetryCause::Permission)));
     }
 }
