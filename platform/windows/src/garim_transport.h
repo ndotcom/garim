@@ -4,8 +4,9 @@
 
 // Generated from crates/garim-vcam/src/windows/layout.rs by cbindgen 0.29.4,
 // then formatted by clang-format 19.1.5: run
-// platform/windows/scripts/generate_header.sh, do not edit. The layout of
-// ADR-0021; a change takes a new layout version and an ADR.
+// platform/windows/scripts/generate_header.sh, do not edit. The transport's
+// layout and the camera's identity of ADR-0021: a change of the layout takes a
+// new layout version and an ADR; the identity never changes.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -13,6 +14,7 @@
 #define GARIM_FRAMES_NAME L"Local\\GarimCamera.2.Frames"
 #define GARIM_READERS_NAME L"Local\\GarimCamera.2.Readers"
 #define GARIM_WAKE_NAME L"Local\\GarimCamera.2.Wake"
+#define GARIM_CAMERA_CLSID_TEXT L"{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"
 
 /**
  * The layout version, the digit in the objects' names. A new layout takes

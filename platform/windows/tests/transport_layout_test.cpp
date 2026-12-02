@@ -8,6 +8,9 @@
 #include "garim_transport.h"
 
 #include "check.h"
+#include "identity.h"
+
+#include <objbase.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +22,9 @@ static_assert(std::is_same_v<decltype(GARIM_READERS_NAME[0]), const wchar_t &>,
               "the readers name is a wide string");
 static_assert(std::is_same_v<decltype(GARIM_WAKE_NAME[0]), const wchar_t &>,
               "the wake name is a wide string");
+static_assert(
+    std::is_same_v<decltype(GARIM_CAMERA_CLSID_TEXT[0]), const wchar_t &>,
+    "the CLSID's text is a wide string");
 // Slot i's pixels start at FRAMES_HEADER_SIZE + i * SLOT_SIZE +
 // SLOT_HEADER_SIZE in a mapping that starts on a page boundary.
 static_assert((GARIM_FRAMES_HEADER_SIZE + GARIM_SLOT_HEADER_SIZE) % 64u == 0u,
@@ -48,9 +54,18 @@ void names_carry_the_layout_version() {
   }
 }
 
+// The CLSID's text in the generated header, which the host reads the
+// registration by, names the GUID the filter registers and serves.
+void the_clsid_text_is_the_filters_clsid() {
+  CLSID parsed{};
+  CHECK(CLSIDFromString(GARIM_CAMERA_CLSID_TEXT, &parsed) == NOERROR);
+  CHECK(IsEqualCLSID(parsed, garim::kCameraClsid));
+}
+
 } // namespace
 
 int main() {
   RUN(names_carry_the_layout_version);
+  RUN(the_clsid_text_is_the_filters_clsid);
   return TEST_EXIT_CODE();
 }

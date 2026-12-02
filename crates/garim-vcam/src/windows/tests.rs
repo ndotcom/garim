@@ -43,11 +43,16 @@ use super::objects::{
     wake_sddl,
 };
 use super::readers;
+use super::registered::{Registered, ViewAnswer};
+use super::sys::testing::registry;
 use super::sys::testing::{
     ReadView, create_mutex, impersonate_at, map_read, normalised, open_event, open_section,
     owner_of, security_of,
 };
-use super::sys::{self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, SysError, TableView, Waited};
+use super::sys::{
+    self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, RegistrationKeys, RegistryRoot, SysError,
+    TableView, View, Waited,
+};
 use super::watch::{self, Hook, PROCESS_WATCH, Seams, Watch};
 use super::watch_plan::{Turn, WAKE_TIMEOUT_MS, Woke};
 use super::writer::FramesWriter;
@@ -977,7 +982,7 @@ fn a_held_name_gives_wait_for_device_and_starts_once_released() {
     assert_eq!(camera.start(), Ok(()));
     assert_eq!(signals.session(), SessionState::NotFeeding);
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(signals.session(), SessionState::Unknown);
+    assert_eq!(signals.session(), SessionState::Owner);
 }
 
 #[test]
@@ -1089,7 +1094,7 @@ fn the_transports_signals_follow_its_session_and_never_count() {
     camera.start().unwrap();
     assert_eq!(both(), (SessionState::NotFeeding, unknown));
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
-    assert_eq!(both(), (SessionState::Unknown, unknown));
+    assert_eq!(both(), (SessionState::Owner, unknown));
     camera.stop();
     assert_eq!(both(), (SessionState::NotFeeding, unknown));
     let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
@@ -1115,6 +1120,486 @@ fn the_transport_creates_frames_only() {
     assert!(open_section(names.frames(), FILE_MAP_READ).is_ok());
     assert!(open_section(names.readers(), FILE_MAP_READ).is_err());
     assert!(open_event(names.wake(), EVENT_MODIFY_STATE).is_err());
+}
+
+// The registration check on the transport's start, with the answer
+// scripted: the registry itself is read by the tests after these.
+
+/// A camera whose check answers `answer` on every real try.
+fn checked(answer: Registered) -> SectionCamera {
+    let mut camera = camera();
+    camera.script_registration(Some(answer));
+    camera.set_now(at(0));
+    camera
+}
+
+#[test]
+fn an_unregistered_filter_gives_wait_for_device_and_driver_absent_and_creates_nothing() {
+    let mut camera = checked(Registered::No);
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(signals.session(), SessionState::DriverAbsent);
+    assert_eq!((camera.checks(), camera.creates()), (1, 0));
+    assert!(open_section(camera.names().frames(), FILE_MAP_READ).is_err());
+    // The try wrote the absent driver only, never `NotFeeding` before it.
+    assert_eq!(
+        signals.take_written(),
+        [Written::Session(SessionState::DriverAbsent)]
+    );
+}
+
+#[test]
+fn driver_absent_holds_on_every_pass_between_tries() {
+    let mut camera = checked(Registered::No);
+    let signals = camera.signals();
+    for ms in [0, 1, 500, 999, 1000, 1500, 2000, 2999, 5000] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+        assert_eq!(signals.session(), SessionState::DriverAbsent, "{ms}");
+    }
+    assert!(
+        signals
+            .take_written()
+            .iter()
+            .all(|written| *written == Written::Session(SessionState::DriverAbsent))
+    );
+    assert_eq!(camera.creates(), 0);
+}
+
+/// A run of refusals that ends in a try finding the filter gone does not
+/// come back as `NotOwner` once the filter is there again and the names
+/// are still held.
+#[test]
+fn an_absent_filter_ends_a_run_of_refusals_and_never_reads_not_owner() {
+    let tag = tag();
+    let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
+    holder.start().unwrap();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.script_registration(Some(Registered::Yes));
+    let signals = camera.signals();
+    for ms in [0, 1000] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+        assert_eq!(signals.session(), SessionState::NotFeeding, "{ms}");
+    }
+    camera.script_registration(Some(Registered::No));
+    for ms in [2000, 2500] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+        assert_eq!(signals.session(), SessionState::DriverAbsent, "{ms}");
+    }
+    camera.script_registration(Some(Registered::Yes));
+    for ms in [3000, 3500, 4000, 4999] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+        assert_eq!(signals.session(), SessionState::NotFeeding, "{ms}");
+    }
+    camera.set_now(at(5000));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(signals.session(), SessionState::NotOwner);
+}
+
+/// As above, for a try whose read of the registration failed: a run of
+/// refusals before it is over, so the names held again after it read
+/// `NotFeeding` for two seconds anew.
+#[test]
+fn a_failed_read_ends_a_run_of_refusals_and_never_reads_not_owner() {
+    let tag = tag();
+    let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
+    holder.start().unwrap();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.script_registration(Some(Registered::Yes));
+    let signals = camera.signals();
+    for ms in [0, 1000] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE), "{ms}");
+    }
+    camera.script_registration(Some(Registered::Undecided(5)));
+    for ms in [2000, 3000, 4000, 5000] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(RESTART), "{ms}");
+        assert_eq!(signals.session(), SessionState::NotFeeding, "{ms}");
+    }
+    camera.script_registration(Some(Registered::Yes));
+    camera.set_now(at(6000));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+}
+
+#[test]
+fn an_undecided_check_is_restart_and_not_feeding() {
+    let mut camera = checked(Registered::Undecided(5));
+    let signals = camera.signals();
+    for ms in [0, 500, 1000, 1500] {
+        camera.set_now(at(ms));
+        assert_eq!(camera.start(), Err(RESTART), "{ms}");
+        assert_eq!(signals.session(), SessionState::NotFeeding, "{ms}");
+    }
+    assert_eq!((camera.checks(), camera.creates()), (2, 0));
+}
+
+#[test]
+fn the_check_runs_at_most_once_a_second() {
+    let tag = tag();
+    let mut holder = SectionCamera::with_tag(size(), &tag).unwrap();
+    holder.start().unwrap();
+    for answer in [Registered::Yes, Registered::No, Registered::Undecided(5)] {
+        let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+        camera.script_registration(Some(answer));
+        for ms in (0..=3000).step_by(10) {
+            camera.set_now(at(ms));
+            assert!(camera.start().is_err(), "{answer:?} {ms}");
+        }
+        // Real tries at 0, 1000, 2000 and 3000 only.
+        assert_eq!(camera.checks(), 4, "{answer:?}");
+    }
+}
+
+#[test]
+fn registration_appearing_lets_the_next_try_start() {
+    let mut camera = checked(Registered::No);
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    camera.script_registration(Some(Registered::Yes));
+    camera.set_now(at(999));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(signals.session(), SessionState::DriverAbsent);
+    camera.set_now(at(1000));
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+    assert_eq!((camera.checks(), camera.creates()), (2, 1));
+}
+
+#[test]
+fn the_first_frame_sent_reads_owner() {
+    let mut camera = checked(Registered::Yes);
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(signals.session(), SessionState::Owner);
+    // Feeding: no further check.
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.checks(), 1);
+}
+
+#[test]
+fn stop_clears_the_remembered_reason() {
+    let mut camera = checked(Registered::No);
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    camera.stop();
+    assert_eq!(signals.session(), SessionState::NotFeeding);
+    camera.script_registration(Some(Registered::Yes));
+    camera.set_now(at(10));
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!((camera.checks(), camera.creates()), (2, 1));
+}
+
+#[test]
+fn a_tagged_camera_does_not_check() {
+    let mut camera = camera();
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(signals.session(), SessionState::Owner);
+    assert_eq!(camera.checks(), 0);
+}
+
+// The registry read, under the user's classes (no elevation). Microsoft,
+// "Registry Keys Affected by WOW64": `HKEY_CURRENT_USER\SOFTWARE\Classes\CLSID`
+// is "Redirected" (Windows 7 and newer), as
+// `HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID` is, and "Redirected keys in
+// these registry paths are effectively redirected for HKEY_CLASSES_ROOT
+// also"; so a key written in one view here is not seen in the other, and
+// a read that ignored its view flag fails these tests. Each test has its
+// own pair of test GUIDs for the category and the class, never the real
+// video input category, and removes them before and after.
+
+/// A string default value as the registry stores it: UTF-16 with its NUL.
+fn string_value(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+/// What `RegistryKeys` would be for a test pair, with the keys of both
+/// views removed now and when dropped.
+struct TestRegistration {
+    category: &'static str,
+    class: &'static str,
+}
+
+impl TestRegistration {
+    fn new(category: &'static str, class: &'static str) -> TestRegistration {
+        let made = TestRegistration { category, class };
+        made.remove();
+        made
+    }
+
+    /// Opens up both keys' DACLs first, in both views: a run killed while
+    /// an `Unreadable` held them would otherwise leave keys that this
+    /// delete is refused, on every later run. The owner keeps `WRITE_DAC`
+    /// under the deny rule, so this works on a locked key.
+    fn remove(&self) {
+        for view in [View::Native64, View::Wow32] {
+            for path in [self.instance(), self.server()] {
+                match registry::set_class_key_dacl(view, &path, OPEN_DACL) {
+                    Ok(()) | Err(SysError(ERROR_FILE_NOT_FOUND)) => {}
+                    Err(error) => panic!("{view:?}: {error:?}"),
+                }
+            }
+            for key in [self.category, self.class] {
+                registry::delete_class_tree(view, key).unwrap();
+            }
+        }
+    }
+
+    fn instance(&self) -> String {
+        format!("{}\\Instance\\{}", self.category, self.class)
+    }
+
+    fn server(&self) -> String {
+        format!("{}\\InprocServer32", self.class)
+    }
+
+    /// Both keys in `view`, the server's default a path.
+    fn register(&self, view: View) {
+        registry::create_class_key(view, &self.instance(), None).unwrap();
+        let path = string_value("C:\\Garim\\garim-camera-test.dll");
+        registry::create_class_key(view, &self.server(), Some((REG_SZ, &path))).unwrap();
+    }
+
+    fn keys(&self) -> RegistrationKeys {
+        RegistrationKeys::new(RegistryRoot::UserClasses, self.category, self.class)
+    }
+
+    fn read(&self) -> (ViewAnswer, ViewAnswer) {
+        let keys = self.keys();
+        (
+            sys::camera_registration(View::Native64, &keys),
+            sys::camera_registration(View::Wow32, &keys),
+        )
+    }
+}
+
+impl Drop for TestRegistration {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+const REG_SZ: u32 = 1;
+const REG_EXPAND_SZ: u32 = 2;
+const REG_DWORD: u32 = 4;
+
+#[test]
+fn both_keys_in_a_view_read_present() {
+    let test = TestRegistration::new(
+        "{FADEF900-09BD-4D95-87CA-690524397179}",
+        "{B150121F-4C83-410D-B01A-0606C6E7B19B}",
+    );
+    test.register(View::Native64);
+    test.register(View::Wow32);
+    assert_eq!(test.read(), (ViewAnswer::Present, ViewAnswer::Present));
+}
+
+#[test]
+fn each_view_reads_its_own() {
+    let native = TestRegistration::new(
+        "{172FD441-446C-47E1-A382-F5F87481B158}",
+        "{354EFA19-B597-4215-A9F3-F03283B21DEA}",
+    );
+    let wow = TestRegistration::new(
+        "{54EFEDE5-C52E-4502-AFC5-02BD8F3C0A96}",
+        "{208BAD50-1447-4D3A-97DB-6B9B716D2ECA}",
+    );
+    native.register(View::Native64);
+    wow.register(View::Wow32);
+    assert_eq!(native.read(), (ViewAnswer::Present, ViewAnswer::Absent));
+    assert_eq!(wow.read(), (ViewAnswer::Absent, ViewAnswer::Present));
+}
+
+#[test]
+fn a_missing_instance_key_reads_absent() {
+    let test = TestRegistration::new(
+        "{BA206CAE-8CCF-4815-8AE4-1F9179D00E5F}",
+        "{EF08F453-40B0-42B7-BCD1-F4225FA75746}",
+    );
+    let path = string_value("C:\\Garim\\garim-camera-test.dll");
+    registry::create_class_key(View::Native64, &test.server(), Some((REG_SZ, &path))).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+}
+
+#[test]
+fn a_missing_server_key_reads_absent() {
+    let test = TestRegistration::new(
+        "{7FAE0C3F-4958-433B-BA47-7299FCA0BCA8}",
+        "{AF1BDC28-DEE7-45CD-ACE4-B051639008A8}",
+    );
+    registry::create_class_key(View::Native64, &test.instance(), None).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+}
+
+/// The instance in one view and the server in the other: no consumer can
+/// use that, since the listing and COM each resolve within one view.
+#[test]
+fn keys_split_across_views_read_absent() {
+    let test = TestRegistration::new(
+        "{6B04090A-572F-4C21-8322-F835057B15AA}",
+        "{98FB9E16-7EC4-4AAC-93F2-8E12C01697E9}",
+    );
+    let path = string_value("C:\\Garim\\garim-camera-test.dll");
+    registry::create_class_key(View::Native64, &test.instance(), None).unwrap();
+    registry::create_class_key(View::Wow32, &test.server(), Some((REG_SZ, &path))).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+}
+
+/// A server key without its default value, with a `REG_DWORD` default, or
+/// with an empty string: COM could not load any of them.
+#[test]
+fn a_server_without_a_string_default_reads_absent() {
+    let test = TestRegistration::new(
+        "{F89AC3E4-659F-42D5-9364-C7F6381CADAA}",
+        "{086F88D2-D354-49C3-B5EB-D0C5CA33C70A}",
+    );
+    registry::create_class_key(View::Native64, &test.instance(), None).unwrap();
+    registry::create_class_key(View::Native64, &test.server(), None).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+    let dword = 1_u32.to_le_bytes();
+    registry::create_class_key(View::Native64, &test.server(), Some((REG_DWORD, &dword))).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+}
+
+#[test]
+fn an_empty_path_is_absent() {
+    let test = TestRegistration::new(
+        "{DED3CAE8-F95E-47EC-AEEC-7DBB42424847}",
+        "{CCEE1DA6-F1A5-40EB-88A9-D67847E657A4}",
+    );
+    registry::create_class_key(View::Wow32, &test.instance(), None).unwrap();
+    let empty = string_value("");
+    registry::create_class_key(View::Wow32, &test.server(), Some((REG_SZ, &empty))).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Absent));
+}
+
+#[test]
+fn an_expandable_string_reads_present() {
+    let test = TestRegistration::new(
+        "{BEA053FB-BDA8-45AE-A642-32DAB55F081B}",
+        "{C6759B53-3973-4829-8456-95DD40FE56F1}",
+    );
+    registry::create_class_key(View::Wow32, &test.instance(), None).unwrap();
+    let path = string_value("%ProgramFiles%\\Garim\\garim-camera-test.dll");
+    registry::create_class_key(View::Wow32, &test.server(), Some((REG_EXPAND_SZ, &path))).unwrap();
+    assert_eq!(test.read(), (ViewAnswer::Absent, ViewAnswer::Present));
+}
+
+/// The DACL a test key is given back before it is removed.
+const OPEN_DACL: &str = "D:P(A;;KA;;;OW)(A;;KA;;;WD)";
+/// Win32 `ERROR_FILE_NOT_FOUND`: the key is not there.
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+
+/// A key whose DACL denies reading to everyone, the owner keeping the
+/// right to change the DACL and to delete; the DACL is opened up again
+/// when dropped, so the test's keys can be removed.
+struct Unreadable {
+    view: View,
+    path: String,
+}
+
+impl Unreadable {
+    fn new(view: View, path: String) -> Unreadable {
+        registry::set_class_key_dacl(view, &path, "D:P(D;;KR;;;WD)(A;;KA;;;OW)").unwrap();
+        Unreadable { view, path }
+    }
+}
+
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        registry::set_class_key_dacl(self.view, &self.path, OPEN_DACL).unwrap();
+    }
+}
+
+/// A registry call that fails otherwise than "not found" is never read as
+/// absent: here the instance key cannot be read in the 64-bit view, and
+/// the server key cannot be read in the 32-bit view.
+#[test]
+fn a_key_the_user_cannot_read_reads_failed() {
+    let test = TestRegistration::new(
+        "{DCD73513-5959-4414-B44B-9DDE155E1221}",
+        "{6AC68177-1116-44A5-99EA-7A9AEFFF9C73}",
+    );
+    test.register(View::Native64);
+    test.register(View::Wow32);
+    let instance = Unreadable::new(View::Native64, test.instance());
+    let server = Unreadable::new(View::Wow32, test.server());
+    assert_eq!(
+        test.read(),
+        (
+            ViewAnswer::Failed(ERROR_ACCESS_DENIED),
+            ViewAnswer::Failed(ERROR_ACCESS_DENIED)
+        )
+    );
+    drop((instance, server));
+    drop(test);
+    for view in [View::Native64, View::Wow32] {
+        for key in [
+            "{DCD73513-5959-4414-B44B-9DDE155E1221}",
+            "{6AC68177-1116-44A5-99EA-7A9AEFFF9C73}",
+        ] {
+            assert!(
+                !registry::class_key_exists(view, key).unwrap(),
+                "{view:?} {key}"
+            );
+        }
+    }
+}
+
+/// A camera under the product's names on a machine where Garim Camera is
+/// not registered (CI's test jobs; the test machines when no filter test
+/// runs): `WaitForDevice`, `DriverAbsent`, nothing created. Where the
+/// product's class key is there in either view, the precondition does
+/// not hold and the test says "not shown" and passes.
+#[test]
+fn the_product_camera_without_the_filter_registered_creates_nothing() {
+    let class = super::layout::CAMERA_CLSID;
+    let registered = [View::Native64, View::Wow32]
+        .into_iter()
+        .any(|view| registry::classes_root_key_exists(view, class).unwrap());
+    if registered {
+        println!(
+            "the product camera without the filter registered: \
+             not shown (Garim Camera is registered on this machine)"
+        );
+        return;
+    }
+    let mut camera = SectionCamera::new(size()).unwrap();
+    let signals = camera.signals();
+    camera.set_now(at(0));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(signals.session(), SessionState::DriverAbsent);
+    assert_eq!((camera.checks(), camera.creates()), (1, 0));
+    assert!(open_section(camera.names().frames(), FILE_MAP_READ).is_err());
+}
+
+#[test]
+fn the_product_keys_name_the_product_clsid_under_the_video_input_category() {
+    let keys = RegistrationKeys::new(
+        RegistryRoot::ClassesRoot,
+        super::layout::VIDEO_INPUT_CATEGORY,
+        super::layout::CAMERA_CLSID,
+    );
+    let text = |wide: &[u16]| String::from_utf16(wide.strip_suffix(&[0]).unwrap()).unwrap();
+    assert_eq!(
+        text(keys.instance()),
+        "CLSID\\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\Instance\\{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"
+    );
+    assert_eq!(
+        text(keys.server()),
+        "CLSID\\{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}\\InprocServer32"
+    );
 }
 
 // The readers table on the host's side.

@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// What identifies this development camera to Windows and to applications, in
-// one place. The CLSID is a development one: the product filter takes a new
-// one, so a development build left registered somewhere cannot shadow it.
+// What identifies Garim Camera to Windows and to applications, in one place.
+// The CLSID is the product's, one for every architecture, fixed for good
+// (ADR-0021). Its text comes from the generated transport header, where the
+// host's registration check reads it too; the GUID is written out here because
+// COM needs it at compile time, and transport_layout_test checks that the two
+// are the same CLSID.
 #pragma once
 
 #include <windows.h>
 
+#include "garim_transport.h"
+
 namespace garim {
 
-// {BD570375-D715-4A48-BE3A-45C3C14A4FC7}
+// {D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}
 inline constexpr CLSID kCameraClsid = {
-    0xbd570375,
-    0xd715,
-    0x4a48,
-    {0xbe, 0x3a, 0x45, 0xc3, 0xc1, 0x4a, 0x4f, 0xc7}};
-inline constexpr wchar_t kCameraClsidString[] =
-    L"{BD570375-D715-4A48-BE3A-45C3C14A4FC7}";
+    0xd75da6c3,
+    0xa8ab,
+    0x4e26,
+    {0xa7, 0xd9, 0x52, 0xfc, 0xad, 0x77, 0x6e, 0x24}};
+inline constexpr wchar_t kCameraClsidString[] = GARIM_CAMERA_CLSID_TEXT;
 
 inline constexpr wchar_t kFriendlyName[] = L"Garim Camera";
 

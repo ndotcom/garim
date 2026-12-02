@@ -31,7 +31,12 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Clsid = '{BD570375-D715-4A48-BE3A-45C3C14A4FC7}'
+# The CLSID is read from the generated transport header, where the filter and
+# the host take it from, so this script has no copy of its own to drift.
+$transportHeader = Join-Path $PSScriptRoot '..\src\garim_transport.h'
+$clsidDefine = Select-String -LiteralPath $transportHeader -Pattern '^#define GARIM_CAMERA_CLSID_TEXT L"(\{[0-9A-F-]{36}\})"$'
+if ($null -eq $clsidDefine) { throw "GARIM_CAMERA_CLSID_TEXT not found in $transportHeader" }
+$Clsid = $clsidDefine.Matches[0].Groups[1].Value
 $VideoInputCategory = '{860BB310-5D01-11d0-BD3B-00A0C911CE86}'
 
 function Test-Elevated {

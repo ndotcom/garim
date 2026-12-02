@@ -161,7 +161,9 @@ pub enum ReaderCount {
 pub enum SessionState {
     /// The driver takes this host's frames. On Linux also while Garim's
     /// camera helper holds the device for this host and nobody reads: the
-    /// host rests, and `readers` reads `Known(0)`.
+    /// host rests, and `readers` reads `Known(0)`. On Windows: Garim
+    /// Camera's filter was registered when the transport started, and a
+    /// frame was sent to it.
     Owner,
     /// The driver does not take this host's frames while it has readers:
     /// another feeder holds it, and ADR-0011's notice applies.
