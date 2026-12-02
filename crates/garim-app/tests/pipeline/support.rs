@@ -23,6 +23,7 @@ use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
     Clock, Detect, Limits, Pipeline, Preview, PreviewImage, PreviewReader, Settings, Status,
 };
+use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
     FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout, open_fake,
 };
@@ -513,6 +514,11 @@ pub struct Setup {
     /// With `On`, the harness holds the reader and wants pictures from the
     /// start.
     pub preview: Preview,
+    /// Receives `("output", class)` from the camera factory on the output
+    /// thread, and `("inference", class)` from the detector factory's first
+    /// build on the inference thread. Read by [`Setup::start`] and its
+    /// `start_with_*` siblings only, not by [`Setup::start_loop`].
+    pub thread_report: Option<mpsc::Sender<(&'static str, ThreadClass)>>,
 }
 
 impl Default for Setup {
@@ -532,6 +538,7 @@ impl Default for Setup {
             counter: None,
             clock_panics_at: None,
             preview: Preview::Off,
+            thread_report: None,
         }
     }
 }
@@ -627,10 +634,26 @@ impl Setup {
         (self.camera)(&mut virtual_camera);
         let observer = virtual_camera.observer();
         let (clock, read_clock) = scripted_clock(self.clock_panics_at);
+        let output_report = self.thread_report.clone();
+        let mut inference_report = self.thread_report;
+        let mut make_detector = make_detector;
+        let make_detector = move || {
+            if let Some(report) = inference_report.take() {
+                let _ = report.send(("inference", platform::current_thread_class()));
+            }
+            make_detector()
+        };
+        let make_camera = camera_factory(self.camera_fails, virtual_camera);
+        let make_camera = move || {
+            if let Some(report) = output_report {
+                let _ = report.send(("output", platform::current_thread_class()));
+            }
+            make_camera()
+        };
         let mut pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
-            camera_factory(self.camera_fails, virtual_camera),
+            make_camera,
             make_detector,
             make_cover,
             self.settings,
