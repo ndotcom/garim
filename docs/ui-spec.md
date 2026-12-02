@@ -103,7 +103,10 @@ resizable in height only. From top to bottom:
   and Help. It doubles as the title bar (4.3). Each button is added
   with its screen (Settings with track A4's settings task, Help with
   its help task), and the state rows' actions below with the help
-  task, so no button that does nothing is ever built.
+  task, so no button that does nothing is ever built. 다시 시도 on the
+  rows of a failed start arrives with the recovery work instead: what it
+  does (start the camera again) exists already. It sits in the strip, at
+  its trailing end.
 - **Preview** (16:9, full content width), with the state badge at its top
   left: always the real processed camera
   picture, never an illustration. When no app is connected it starts only
@@ -183,11 +186,11 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (as-is setting) | yellow, "얼굴을 찾는 중 · Zoom" | live picture with the strip: "얼굴을 못 찾아서 화면이 그대로 나가고 있어요" |
 | Inference unavailable (ONNX Runtime could not be initialised, ADR-0007) | yellow, "가리기 안 됨" | neutral frame with the strip: "얼굴 가리기를 시작하지 못해서 빈 화면을 보내고 있어요" |
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
-| Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" |
-| Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" |
-| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요" |
-| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요" |
-| Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" |
+| Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
+| Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" · 다시 시도, only after a start that failed or a loop that ended by itself (not while a loop is stopping or silent) |
+| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요" · 다시 시도, only after a start that failed; the running loop's row has none yet |
+| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요" (no action yet: a retry fails the same way; it comes with camera choice) |
+| Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" · 다시 시도, only after a start that failed |
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
 | Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
