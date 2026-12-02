@@ -81,7 +81,8 @@ fn spawn(source: Box<dyn LoopSource>, settings: pipeline::Settings) -> Keeper {
         pass_lease: RIG_LEASE,
         ..Timing::default()
     };
-    Keeper::spawn_with(source, settings, timing).expect("the keeper starts")
+    let camera = crate::keeper::CameraChoice::Automatic;
+    Keeper::spawn_with(source, settings, camera, timing).expect("the keeper starts")
 }
 
 /// The default settings, saved nowhere.
@@ -1058,7 +1059,8 @@ fn counted_on(timing: Timing) -> (App, Arc<AtomicU64>) {
         starts: Arc::clone(&starts),
         kind: CaptureErrorKind::Other,
     });
-    let keeper = Keeper::spawn_with(source, settings(), timing).expect("the keeper starts");
+    let camera = crate::keeper::CameraChoice::Automatic;
+    let keeper = Keeper::spawn_with(source, settings(), camera, timing).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
     let desktop = recording(System::Macos).0;
     let app = App::new(
