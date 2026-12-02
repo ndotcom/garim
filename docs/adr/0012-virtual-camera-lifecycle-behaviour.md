@@ -299,8 +299,11 @@ minimised, covered, or on Settings or About).
   already promises "while Garim Camera is absent" and what macOS
   answers): an unknown count never opens the camera, where a known zero
   would run the no-reader rule and, later, the idle quit. The watch
-  reads the registration only while no transport of this process exists
-  under its names, so a running loop's count is what it was. Measured
+  reads the registration only while this process's transport is not
+  feeding under those names, so the count of a host that feeds is what
+  it was; a loop that does not feed (another program holds the frames'
+  name) has its count judged this way too, and stops sooner when the
+  filter is gone. Measured
   in the Windows guest on 2026-12-03: Edge 158 and Chrome 158 load the
   filter in their video-capture utility process, at medium integrity
   with no AppContainer, and are counted; Teams, Zoom and Firefox are
