@@ -185,6 +185,9 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
 | Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" |
 | Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" |
+| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요" |
+| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요" |
+| Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" |
 | Starting | dark grey, "준비 중" | no picture |
 | Setup needed (Garim Camera missing) | yellow, "설정 필요" | live picture |
 | Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
@@ -240,7 +243,6 @@ Settings switch, and a meeting app's camera menu with Garim Camera ticked.
 | No admin rights / managed device | "이 컴퓨터에서는 관리자만 설치할 수 있어요." | 관리자에게 보낼 안내문 복사 |
 | 30 s after install, nothing connected | "목록에 Garim Camera가 없으면 회의 앱을 완전히 껐다가 다시 열어 주세요." | 앱별 위치 보기 |
 | Camera permission off | the two sentences of section 4's permission panel, joined (one wording per system for one situation) | 카메라 설정 열기 |
-| Camera busy or unplugged | "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요." | 카메라 선택 |
 | No face for 3 s in preview | "얼굴을 찾고 있어요. 화면을 정면으로 보고 얼굴 쪽을 밝게 해 주세요." | — |
 | Linux, Zoom/Chrome | "Zoom과 Chrome에서는 추가 설치를 해야 Garim Camera가 보여요. Firefox에서는 바로 돼요." | 추가 설치 안내 |
 | First window close after setup (once) | "가림은 트레이에서 기다리다가 회의 앱이 Garim Camera를 쓰면 켜져요." | — |
