@@ -213,6 +213,40 @@ until the Windows half makes a third (then they move to one place).
 Two cameras of one model exchanged on one port and node read as the
 same camera (the three values are equal): stated, not detected.
 
+Windows implements it (2026-12-02; wording entered on the maintainer's
+word of that day to proceed, to be reviewed): the thread that owns the
+camera's Media Foundation objects drains the reader (a flush, and no
+callback still running), releases the reader, the source and the
+activation, puts a timeout into the mailboxes, and builds the whole
+device again by the one open path. Chromium rebuilds its engine and
+source from the symbolic link (`media/capture/video/win/
+video_capture_device_mf_win.cc` L2647-2685, L2758-2796 at 7d89ae6), Qt
+makes a new source from the stored link (`qwindowsmediadevicesession.cpp`
+L82-90, `qwindowsmediadevicereader.cpp` L42-55 at 9bb9307) and OBS a
+new device object (`libdshowcapture/source/dshowcapture.cpp` L47-52 at
+c13d4b7); none keeps the source with a new reader. Which device: the
+same symbolic link; when it is not listed, only a request of the user's
+opens another camera, the one a fresh start would open, and with
+nothing listed at all the request fails as not found (a link survives a
+replug only with a serial number or in the same port: Microsoft,
+"Instance IDs"; Chromium and GStreamer fail when the link is gone, OBS
+falls back to a device of the same name). Media Foundation forwards no
+interruption to the reader's callback, so a request acts whenever no
+frame has arrived since the last error, timeout or reopen and the last
+reopen that acted is not still waiting for its first answer; that wait
+is the same 4 seconds, counted from the new session's first sample
+request (Chromium and OpenCV wait 10 seconds for a first frame,
+`video_capture_impl.h` L134, `cap_msmf.cpp` L1835 at 8b5e515; a first
+frame slower than 4 seconds costs a further press, never a wrong
+picture; the figure is unmeasured on Windows). A callback of the old
+reader that arrives late can neither publish nor fail anything: each
+session has its own cells and a number that is compared under the
+hand-off's lock and in the reader's slot, Garim's own fence (Chromium
+clears its callback's observer under a lock only at teardown; no
+project read numbers its sessions). A drain that does not end leaves
+the camera unusable until Garim restarts, as a close that cannot flush
+does (ADR-0016).
+
 - `on_arrival(notify)` asks to be told of cameras that arrive: `notify`
   is called, on any thread and carrying no device, for a camera that
   becomes available and that a listing would list (never Garim Camera).

@@ -191,6 +191,7 @@ The window in each state (the controls stay usable in all of them):
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
 | Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요" · 카메라 설정 열기. Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
+| The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
 | Normal camera in use | yellow, "일반 카메라 사용 중 · Zoom" | live picture with a strip along its bottom edge: "Zoom에는 얼굴이 그대로 보이고 있어요" · 바꾸는 방법 |
 | Face not found (blur setting) | dark grey, "얼굴을 찾는 중 · Zoom" | blurred picture with the strip: "얼굴을 못 찾아서 화면을 흐리게 했어요" |
 | Face not found (cover setting, 단색) | dark grey, "얼굴을 찾는 중 · Zoom" | solid frame with the strip: "얼굴을 못 찾아서 단색 화면을 보내고 있어요" |
@@ -227,6 +228,25 @@ of 2026-12-02 to proceed; wording to be reviewed by them):
   the hollow mask.
 - During a reopen the badge is the plain 준비 중: it does not name the
   reading application, as the camera row it replaces did not.
+
+While the system is asking (entered on the maintainer's word of 2026-12-02
+to proceed; wording to be reviewed by them): the tray reads 준비 중 with the
+hollow mask. With the window not shown, an answer given to the prompt
+starts nothing until the window is wanted again or a reader wants a loop,
+so the tray keeps the hollow mask until then, also after a refusal. If the
+answer lands in the instant a start is returning, the window can show the
+refused panel for one turn of the keeper before the camera starts. A stated
+limit: the sentence promises a start once the user allows; if the system's
+prompt is ever lost (not answered and not shown again), Garim's later
+requests only re-read the status and do not ask again, so the row can stay
+with no way forward from the window. Whether that state can last is an open
+question of the capture side (its task C3c); until it is answered the row
+is not proven for it.
+
+When the window cannot be opened on Windows (the drawing surface cannot be
+made; issue #262), a system message box says so ("가림 창을 열 수 없어요. 이
+컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.", a draft), only
+where somebody can see it, and Garim then ends as before.
 
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.

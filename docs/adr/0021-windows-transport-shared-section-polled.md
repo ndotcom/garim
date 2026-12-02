@@ -135,7 +135,9 @@ below as Garim's own) has a precedent.
   operation on `Frames`, which is mapped read-only. If either check
   fails it tries the newest slot once more and then delivers nothing for
   this tick, as long as the last frame this reader delivered is younger
-  than the limit by its stamp; after that it delivers the neutral frame
+  than the limit by its stamp (a run the host has not served yet may
+  also deliver nothing once, while it waits for a resting host's proof:
+  the amendment "a resting host's beat is proof of a start"); after that it delivers the neutral frame
   while the published value still moves, so a reader lapped by a live
   host is never told that Garim is not running (added 2026-12-02). Numbers are compared for equality only. Three slots are
   enough (measured 2026-12-02 in the guest, 300 ticks at 33 ms, the view
@@ -228,7 +230,7 @@ below as Garim's own) has a precedent.
 - **Starting the host** (provisional). When the filter starts streaming
   and finds no fresh frame and no host starting, it starts the host as
   ADR-0012 says, unless its own level is below medium, and not on the
-  streaming thread before the first sample: no
+  streaming thread before the first tick's sample is due: no
   handles inherited, the host's directory as the working directory, a
   breakaway from the reader's job always asked for, and, when that start
   is refused (error 5 from a job that forbids breakaway), once more
@@ -829,9 +831,114 @@ here. A reader's graph starting a real host has not been run.
   it does, a host started by the filter ends at once with a usage error,
   and the reader shows the neutral frame for the allowance and then
   "Garim is not running"; the installer writes the value only after the
-  app's half exists. A host that could not leave the reader's job (the
+  app's half exists, and "exists" means more than accepting the argument
+  (amended on 2026-12-02; ADR-0019's note lists the gates: the silent
+  second instance, the idle quit, a tray, a hand start answered, the
+  reader's demand on for Windows). A host that could not leave the reader's job (the
   second try) lives under that job's limits and ends with the reader if
   the job kills on close. While the session's shell has no window (it is
   restarting, or the session has another kind of shell) nothing is
   started, and a refusal lasts for the run: such a reader starts no host
   until its next run.
+
+## Amendment, 2026-12-02: a resting host's beat is proof of a start
+
+Drafted by the Windows lane from its design (two red-team passes, no
+blocker left), entered by the coordinator before the implementation;
+wording entered on the maintainer's word of 2026-12-02 to proceed, to be
+reviewed.
+
+**What was missing.** A host that rests in the tray holds `Readers` and
+`Wake` and creates `Frames` only once its camera has opened. A reader
+that opened then saw no start of its own (the table exists, so it starts
+nothing), no word and no header, and showed "Garim is not running" for
+the seconds the host needs to check its models and open the camera,
+while Garim was running and about to feed it.
+
+**The rule.** A streaming run may count its start-up allowance from a
+third thing besides the process's word and a "starting" header: a
+**proof**, the host's beat seen to change in a table the run holds (a
+change while holding, or the table held again after a let-go, which
+needs a changed beat). A reader's claim sets `Wake` and a resting host
+beats at once on `Wake`, so the proof normally comes one tick after the
+run's first look at the table; with no `Wake`, within the host's resting
+period of a second.
+
+- The **first look** is the run's first step on a table it holds. There
+  is one in a run; holding the table again after a let-go, and a stream
+  restarted inside the run, are not new ones. Pause and Run begin a new
+  run.
+- A run counts from a proof **once**, and only while the host has not
+  served it (no "starting" header, no host frame delivered, no lap). The
+  count begins at the first look, not at the proof, so the allowance is
+  never extended. A proof that comes after that allowance has passed, or
+  that reaches a run already counting or over, changes nothing; the word
+  and a "starting" header seen on the same tick are preferred.
+- The proof feeds the placeholder only. It does not mark the run served
+  and changes nothing about starting the host.
+- When the filter lets go of the table (the beat stood still past its
+  timeout), a run that counts from a proof and has seen no "starting"
+  header is back to "Garim is not running", and a proof not yet used is
+  dropped: a host whose beat has stopped is not shown as starting on the
+  strength of an older beat.
+- **Ticks that deliver nothing.** Between the first look and the proof
+  the filter cannot tell a waking host from a dead host's table that
+  other readers keep alive. For that stretch, and for at most the
+  freshness limit counted from the first look, a tick that would say
+  "Garim is not running" delivers no sample, so a call does not open on
+  that picture and switch to the neutral frame a tick later. It applies
+  only to a run the host has not served, never under a header that says
+  "stopping", and once in a run; the first sample then comes at the next
+  tick, so at most the freshness limit plus one tick interval after the
+  first look. Nothing else is withheld: a host frame, the lapped
+  reader's neutral frame and a neutral tick go out as before.
+
+**Not satisfiable by a stale or foreign table.** A table whose beat
+never changes gives no proof: its reader delivers nothing for the limit
+and then "Garim is not running". A program running as the user that
+fakes a table with a moving beat gets a reader to show the neutral frame
+for at most one allowance in a run where it would have said "not
+running"; no picture is involved and nothing is started.
+
+**Limits, stated.**
+- A beat that flaps (changes, stalls past the timeout, changes again)
+  gets one allowance of the neutral frame and no more.
+- A host that dies and is started again in the middle of a run by
+  something else is not shown the neutral frame for its beat; the run
+  says "Garim is not running" until that host's `Frames` appears, as
+  before.
+- New: a run whose count from a proof ran out no longer counts from a
+  "starting" header that comes later. Since `Frames` appears with that
+  header and the host's own neutral frame at once, this shows only for a
+  camera that takes longer than the allowance to open, and then for a
+  tick.
+- After Pause and Run the consumer may still show the last host frame of
+  the run before. If the host has gone to rest meanwhile, the new run's
+  first look delivers nothing for the stretch above, so that frame (the
+  host's covered output) can stay up to the limit plus one tick longer.
+- A host that beats and never opens a camera shows the neutral frame for
+  the allowance and then "Garim is not running" while Garim runs.
+
+**Precedents.** Virtual cameras that hold a frame back wait inside their
+fill and then deliver, and only for a sender that exists: softcam waits
+up to 0.5 s for a sender's next frame and, with no sender, sleeps 100 ms
+and sends its placeholder (`tshino/softcam@fa38d892`,
+`src/softcamcore/DShowSoftcam.cpp` L415-418 and L442-449,
+`FrameBuffer.h` L41); Unity Capture waits up to 200 ms for an open
+sender and returns at once when nothing is open
+(`schellingb/UnityCapture@3ed54c32`, `Source/shared.inl` L42, L52, L55).
+They disagree on the length and agree on the shape; both have one
+placeholder. Delivering no sample instead of blocking, counting once,
+and counting from the first look are Garim's own rules, chosen because
+Garim has two placeholders and must not show the wrong one, and they
+follow this ADR's "never extend the neutral time". The bound is this
+ADR's freshness limit, 333 ms, between softcam's two waits and inside
+the 500 ms Microsoft's hardware tests allow a camera for its first frame
+("The first video and photo frames must be captured within 500ms",
+<https://learn.microsoft.com/en-us/windows-hardware/test/hlk/testref/troubleshooting-devicestreaming-testing>,
+read 2026-12-02).
+
+**Confirmation.** The filter's unit tests over a fake clock and table:
+one tick withheld and then the neutral frame for a resting host that
+beats; a dead table never shows the neutral frame; one allowance for a
+flapping beat; a served run is never withheld.

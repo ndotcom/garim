@@ -5,7 +5,9 @@
 //! `MFCreateMediaType`, `MFCreateAttributes`), and a scripted requester
 //! in the reader slot. Some tests list the system's real devices; no test
 //! activates one. The open and formats calls get only an id that no device
-//! has, so those that reach the listing find nothing (`NotFound`).
+//! has, so those that reach the listing find nothing (`NotFound`). The
+//! owner thread's own tests (`reopen`) open through a scripted listing and
+//! session builder (`scripted_seams`) instead.
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
@@ -14,7 +16,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use ::windows::Win32::Foundation::{E_FAIL, S_OK};
@@ -45,15 +47,17 @@ use proptest::prelude::*;
 
 use super::available::{self, Ready};
 use super::callback::{
-    Callback, Lost, Requester, Script, Shared, kind_of_status, test_seams, timeout_hook,
+    Callback, Lost, Requester, Script, Session, Shared, Stall, kind_of_status, test_seams,
+    timeout_hook,
 };
 use super::clock::{capture_now, nanos};
 use super::owner::{
-    Command, Configured, FLUSH_BOUND, Job, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner, Parts, Seen,
-    Step, Trace, close, decoded_copy, decoding_holds, device_of, devices_with, formats_with,
-    is_listed, is_the_decoding_asked, is_the_type_set, native_type_of, serve, serve_until_closed,
-    start,
+    Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner, Parts,
+    Seams, Seen, Step, Trace, choose, close, decoded_copy, decoding_holds, device_of, devices_with,
+    formats_with, is_the_decoding_asked, is_the_type_set, listed, native_type_of, serve,
+    serve_until_closed, start,
 };
+use super::reopen::{Counts, Reopen};
 use super::sample::{test_seams as sample_seams, with_picture};
 use super::types::{Packing, SampleLayout, matrix_of, range_of, sample_layout};
 use super::{MediaFoundationCamera, camera_diagnostics, open_with};
@@ -637,41 +641,72 @@ fn busy() -> StageError {
 }
 
 /// A `Shared` publishing `WIDTH` x `HEIGHT` pictures of `packing` to one
-/// receiver, its timeout hook on `lost`, and an empty reader slot.
+/// receiver, its timeout hook on `lost`, an empty reader slot, and session
+/// 0 with its callback.
 struct Rig {
     shared: Arc<Shared>,
+    /// Session 0, the current one.
+    session: Arc<Session>,
     /// Why the stream is lost, shared by `shared` and the timeout hook.
     lost: Arc<Lost>,
-    /// The COM object Media Foundation would call, over `shared`.
+    /// The COM object Media Foundation would call, over `shared` and
+    /// `session`.
     callback: IMFSourceReaderCallback,
     receiver: FrameReceiver,
     requests: Arc<AtomicUsize>,
+    /// The publisher's counters; the timeout hook marks through them.
+    counts: Counts,
+    /// The camera's drop flag `shared` reads.
+    closed: Arc<AtomicBool>,
 }
 
 fn bare_rig(ready: Ready, packing: Packing) -> Rig {
     let lost = Arc::new(Lost::default());
+    let slot = Arc::new(OnceLock::new());
     let (publisher, mut receivers) = hand_off(
         size(WIDTH, HEIGHT),
         NonZeroU8::new(1).unwrap(),
         Some(timeout_hook(
             Arc::clone(&lost),
             Arc::new(AtomicBool::new(true)),
+            Arc::clone(&slot),
             Box::new(|| {}),
         )),
     )
     .unwrap();
+    let counts = Counts::of(&publisher);
+    let _ = slot.set(counts.clone());
+    let closed = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::new(
         ready,
         publisher,
         layout(packing, None),
         Arc::clone(&lost),
+        Arc::clone(&closed),
     ));
+    let session = Arc::new(Session::new(0));
     Rig {
-        callback: callback_for(&shared),
+        callback: callback_for(&shared, &session),
         shared,
+        session,
         lost,
         receiver: receivers.pop().unwrap(),
         requests: Arc::new(AtomicUsize::new(0)),
+        counts,
+        closed,
+    }
+}
+
+/// The reopen state of `rig`'s camera.
+fn rig_reopen(rig: &Rig) -> Arc<Reopen> {
+    Arc::new(Reopen::new(Arc::clone(&rig.closed), rig.counts.clone()))
+}
+
+/// `Parts` for closing `rig`, with its session.
+fn rig_parts(rig: &Rig) -> Parts {
+    Parts {
+        session: Some(Arc::clone(&rig.session)),
+        ..Parts::new(Arc::clone(&rig.shared))
     }
 }
 
@@ -680,14 +715,17 @@ fn bare_rig(ready: Ready, packing: Packing) -> Rig {
 fn rig(ready: Ready, packing: Packing, current: Option<SampleLayout>) -> Rig {
     let rig = bare_rig(ready, packing);
     let requests = Arc::clone(&rig.requests);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_request: Box::new(move || {
-            requests.fetch_add(1, SeqCst);
-            Ok(())
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_request: Box::new(move || {
+                requests.fetch_add(1, SeqCst);
+                Ok(())
+            }),
+            current,
+            ..Script::default()
         }),
-        current,
-        ..Script::default()
-    }));
+    );
     rig
 }
 
@@ -695,8 +733,18 @@ fn has(flag: MF_SOURCE_READER_FLAG) -> u32 {
     flag.0.cast_unsigned()
 }
 
-fn callback_for(shared: &Arc<Shared>) -> IMFSourceReaderCallback {
-    Callback(Arc::clone(shared)).into()
+fn callback_for(shared: &Arc<Shared>, session: &Arc<Session>) -> IMFSourceReaderCallback {
+    Callback {
+        shared: Arc::clone(shared),
+        session: Arc::clone(session),
+    }
+    .into()
+}
+
+/// A callback over a new session of `shared`'s current number.
+fn session_callback(shared: &Arc<Shared>) -> (IMFSourceReaderCallback, Arc<Session>) {
+    let session = Arc::new(Session::new(shared.current_session()));
+    (callback_for(shared, &session), session)
 }
 
 /// Calls `OnReadSample` through the interface, as Media Foundation does;
@@ -796,7 +844,7 @@ fn every_kind_is_kept_as_it_was_stored() {
             Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
         }
         let lost = Lost::default();
-        assert_eq!(lost.set(kind), kind);
+        assert_eq!(lost.set(0, kind), kind);
         assert_eq!(lost.get(), Some(kind));
     }
 }
@@ -804,8 +852,8 @@ fn every_kind_is_kept_as_it_was_stored() {
 #[test]
 fn the_first_lost_kind_stays_and_set_returns_it() {
     let lost = Lost::default();
-    assert_eq!(lost.set(CaptureErrorKind::Busy), CaptureErrorKind::Busy);
-    assert_eq!(lost.set(CaptureErrorKind::Other), CaptureErrorKind::Busy);
+    assert_eq!(lost.set(0, CaptureErrorKind::Busy), CaptureErrorKind::Busy);
+    assert_eq!(lost.set(0, CaptureErrorKind::Other), CaptureErrorKind::Busy);
     assert_eq!(lost.get(), Some(CaptureErrorKind::Busy));
 }
 
@@ -843,19 +891,19 @@ fn the_busy_status_after_a_published_frame_reads_busy() {
 fn a_busy_status_after_the_stream_was_lost_as_other_still_sends_other() {
     let mf = MediaFoundationForTest::start();
     let mut rig = rig(mf.ready, Packing::Nv12, None);
-    // Built by hand: production always sets `closing` before it stores a
-    // kind, and then no later callback reaches `lose`.
-    rig.lost.set(CaptureErrorKind::Other);
+    // Built by hand: production always stops the session before it stores
+    // a kind, and then no later callback of it reaches `lose`.
+    rig.lost.set(0, CaptureErrorKind::Other);
     let flags = has(MF_SOURCE_READERF_ERROR);
     deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
     assert_eq!(next(&mut rig).err(), Some(other()));
     assert_eq!(next(&mut rig).err(), Some(other()));
 }
 
-/// A panic in a callback after the stream was lost as `Busy` (here in the
-/// test hook, which runs before the `closing` check; the publish path's
-/// panic seam is not reached once `closing` is set) ends the stream as
-/// `Other`, which does not replace the stored `Busy`.
+/// A panic in a callback after the stream was lost as `Busy` (here at the
+/// stall point that runs before the stop is read; the publish path's
+/// panic seam is not reached once the session is stopped) ends the stream
+/// as `Other`, which does not replace the stored `Busy`.
 #[test]
 fn a_panic_after_busy_keeps_busy() {
     let mf = MediaFoundationForTest::start();
@@ -863,7 +911,12 @@ fn a_panic_after_busy_keeps_busy() {
     let flags = has(MF_SOURCE_READERF_ERROR);
     deliver(&rig, MF_E_HW_MFT_FAILED_START_STREAMING, flags, None);
     assert_eq!(next(&mut rig).err(), Some(busy()));
-    *rig.shared.on_callback.lock().unwrap() = Some(Box::new(|| panic!("planted after busy")));
+    let planted = rig.shared.stall.set(Box::new(|at, _| {
+        if at == Stall::Counted {
+            panic!("planted after busy");
+        }
+    }));
+    assert!(planted.is_ok());
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(next(&mut rig).err(), Some(busy()));
     assert_eq!(next(&mut rig).err(), Some(busy()));
@@ -936,7 +989,7 @@ fn an_empty_reader_slot_is_closing_not_an_error() {
 fn nothing_is_published_or_requested_after_closing() {
     let mf = MediaFoundationForTest::start();
     let mut rig = rig(mf.ready, Packing::Nv12, None);
-    rig.shared.closing.store(true, SeqCst);
+    rig.session.stop();
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(next(&mut rig).err(), Some(timeout()));
     assert_eq!(rig.requests.load(SeqCst), 0);
@@ -946,11 +999,14 @@ fn nothing_is_published_or_requested_after_closing() {
 fn a_failed_request_ends_the_stream() {
     let mf = MediaFoundationForTest::start();
     let mut rig = bare_rig(mf.ready, Packing::Nv12);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_request: Box::new(|| Err(Error::from_hresult(E_FAIL))),
-        current: None,
-        ..Script::default()
-    }));
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_request: Box::new(|| Err(Error::from_hresult(E_FAIL))),
+            current: None,
+            ..Script::default()
+        }),
+    );
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(next(&mut rig).err(), Some(other()));
     assert!(lost(&mut rig));
@@ -972,7 +1028,7 @@ fn a_sample_the_frame_path_cannot_read_is_skipped_counted_and_never_published() 
 
 /// The mandatory "errors" shape, through the interface: a panic inside
 /// the callback does not abort the process; it publishes nothing, ends the
-/// stream (`closing`, `lost`, `Other` for the receivers) and the call
+/// stream (stopped, `lost`, `Other` for the receivers) and the call
 /// returns `S_OK`. The panic happens with the publisher's lock held, which
 /// poisons it; closing still works, and the buffer was unlocked.
 #[test]
@@ -985,7 +1041,7 @@ fn a_panic_in_the_publish_path_fails_the_receivers_and_returns() {
     assert_unlocked(&buffer);
     assert_eq!(next(&mut rig).err(), Some(other()));
     assert!(lost(&mut rig));
-    assert!(rig.shared.closing.load(SeqCst));
+    assert!(rig.session.stopped());
     assert_eq!(rig.requests.load(SeqCst), 0);
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     assert!(lost(&mut rig));
@@ -1004,25 +1060,9 @@ fn the_re_entry_flag_is_cleared_after_a_panic() {
     let mut fresh = rig(mf.ready, Packing::Nv12, None);
     deliver(&fresh, S_OK, 0, Some(&nv12_sample()));
     assert!(next(&mut fresh).is_ok());
-    assert!(!fresh.shared.closing.load(SeqCst));
+    assert!(!fresh.session.stopped());
     assert_eq!(fresh.shared.re_entered.load(SeqCst), 0);
     assert_eq!(fresh.requests.load(SeqCst), 1);
-}
-
-/// `take_reader` sets `closing` itself: a reader put back in the slot
-/// afterwards is still never asked, and nothing is published.
-#[test]
-fn a_callback_after_the_reader_was_taken_neither_publishes_nor_requests() {
-    let mf = MediaFoundationForTest::start();
-    let mut rig = rig(mf.ready, Packing::Nv12, None);
-    let taken = rig.shared.take_reader();
-    assert!(taken.is_some());
-    if let Some(requester) = taken {
-        rig.shared.put_reader(requester);
-    }
-    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
-    assert_eq!(next(&mut rig).err(), Some(timeout()));
-    assert_eq!(rig.requests.load(SeqCst), 0);
 }
 
 #[test]
@@ -1047,18 +1087,21 @@ fn no_read_is_requested_after_the_reader_is_taken() {
     // A weak reference: the slot belongs to `Shared`, so a strong one
     // would be a cycle.
     let weak = Arc::downgrade(&rig.shared);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_request: Box::new(move || {
-            requests.fetch_add(1, SeqCst);
-            // Close takes the reader under this lock, so it cannot take
-            // it while the request runs.
-            let shared = weak.upgrade().unwrap();
-            held.store(shared.reader.try_lock().is_err(), SeqCst);
-            Ok(())
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_request: Box::new(move || {
+                requests.fetch_add(1, SeqCst);
+                // Close takes the reader under this lock, so it cannot take
+                // it while the request runs.
+                let shared = weak.upgrade().unwrap();
+                held.store(shared.reader.try_lock().is_err(), SeqCst);
+                Ok(())
+            }),
+            current: None,
+            ..Script::default()
         }),
-        current: None,
-        ..Script::default()
-    }));
+    );
     deliver(&rig, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(rig.requests.load(SeqCst), 1);
     assert!(
@@ -1084,24 +1127,28 @@ fn re_entered_with(status: HRESULT) -> Rig {
     let rig = bare_rig(ready, Packing::Nv12);
     let requests = Arc::clone(&rig.requests);
     let weak = Arc::downgrade(&rig.shared);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_request: Box::new(move || {
-            requests.fetch_add(1, SeqCst);
-            // Media Foundation calling back on the requesting thread.
-            if let Some(shared) = weak.upgrade() {
-                deliver_to(&callback_for(&shared), status, 0, None);
-            }
-            Ok(())
+    let session = Arc::clone(&rig.session);
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_request: Box::new(move || {
+                requests.fetch_add(1, SeqCst);
+                // Media Foundation calling back on the requesting thread.
+                if let Some(shared) = weak.upgrade() {
+                    deliver_to(&callback_for(&shared, &session), status, 0, None);
+                }
+                Ok(())
+            }),
+            current: None,
+            ..Script::default()
         }),
-        current: None,
-        ..Script::default()
-    }));
+    );
     let (done, finished) = mpsc::channel();
-    let shared = Arc::clone(&rig.shared);
+    let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
     // On its own thread: a wrong implementation deadlocks there, and this
     // test fails on the bounded wait instead of hanging.
     std::thread::spawn(move || {
-        deliver_to(&callback_for(&shared), S_OK, 0, None);
+        deliver_to(&callback_for(&shared, &session), S_OK, 0, None);
         let _ = done.send(());
     });
     finished
@@ -1114,7 +1161,7 @@ fn re_entered_with(status: HRESULT) -> Rig {
 fn a_re_entered_callback_does_not_take_the_lock() {
     let mut rig = re_entered_with(S_OK);
     assert_eq!(rig.shared.re_entered.load(SeqCst), 1);
-    assert!(rig.shared.closing.load(SeqCst));
+    assert!(rig.session.stopped());
     assert_eq!(rig.requests.load(SeqCst), 1);
     // The stream ends through the timeout hook as a lost device.
     assert_eq!(next(&mut rig).err(), Some(other()));
@@ -1134,10 +1181,10 @@ fn a_re_entered_callback_with_the_start_failure_reads_busy() {
 fn on_flush_marks_the_reader_flushed() {
     let ready = available::ready().expect("Media Foundation is missing");
     let rig = bare_rig(ready, Packing::Nv12);
-    assert!(!rig.shared.flushed());
+    assert!(!rig.session.flushed());
     // SAFETY: a live interface.
     unsafe { rig.callback.OnFlush(0) }.unwrap();
-    assert!(rig.shared.flushed());
+    assert!(rig.session.flushed());
 }
 
 /// Around `OnReadSample` called through the interface, as Media
@@ -1270,13 +1317,20 @@ fn the_backend_makes_no_media_foundation_call_without_the_libraries() {
     let (trace, seen) = traced();
     assert_eq!(
         devices_with(None, trace.clone(), OPEN_BOUND),
-        Ok(Vec::new())
+        Err(NO_MEDIA_FOUNDATION)
     );
     assert_eq!(
         formats_with(None, &missing(), trace.clone(), OPEN_BOUND),
         Err(NO_MEDIA_FOUNDATION)
     );
-    let opened = open_with(None, &missing(), request(), trace, OPEN_BOUND);
+    let opened = open_with(
+        None,
+        &missing(),
+        request(),
+        trace,
+        OPEN_BOUND,
+        Seams::product(),
+    );
     assert_eq!(opened.err(), Some(NO_MEDIA_FOUNDATION));
     assert_eq!(NO_MEDIA_FOUNDATION.recovery, Recovery::Fatal);
     assert!(steps(&seen).is_empty(), "{:?}", steps(&seen));
@@ -1414,7 +1468,14 @@ fn com_and_media_foundation_start_and_stop_in_pairs() {
 fn opening_a_device_that_is_not_listed_is_not_found() {
     let _flag = open_flag();
     let (trace, seen) = traced();
-    let opened = open_with(Some(ready()), &missing(), request(), trace, OPEN_BOUND);
+    let opened = open_with(
+        Some(ready()),
+        &missing(),
+        request(),
+        trace,
+        OPEN_BOUND,
+        Seams::product(),
+    );
     assert_eq!(opened.err(), Some(not_found()));
     assert_eq!(
         steps(&seen),
@@ -1429,7 +1490,14 @@ fn opening_a_device_that_is_not_listed_is_not_found() {
         ]
     );
     // The guard was released before the answer: a second try is not `Busy`.
-    let opened = open_with(Some(ready()), &missing(), request(), traced().0, OPEN_BOUND);
+    let opened = open_with(
+        Some(ready()),
+        &missing(),
+        request(),
+        traced().0,
+        OPEN_BOUND,
+        Seams::product(),
+    );
     assert_eq!(opened.err(), Some(not_found()));
 }
 
@@ -1438,14 +1506,28 @@ fn a_second_open_while_one_is_open_is_busy() {
     let _flag = open_flag();
     let held = OpenGuard::acquire().unwrap();
     let (trace, seen) = traced();
-    let opened = open_with(Some(ready()), &missing(), request(), trace, OPEN_BOUND);
+    let opened = open_with(
+        Some(ready()),
+        &missing(),
+        request(),
+        trace,
+        OPEN_BOUND,
+        Seams::product(),
+    );
     assert_eq!(
         opened.err(),
         Some(StageError::capture(CaptureErrorKind::Busy))
     );
     assert!(steps(&seen).is_empty());
     drop(held);
-    let opened = open_with(Some(ready()), &missing(), request(), traced().0, OPEN_BOUND);
+    let opened = open_with(
+        Some(ready()),
+        &missing(),
+        request(),
+        traced().0,
+        OPEN_BOUND,
+        Seams::product(),
+    );
     assert_eq!(opened.err(), Some(not_found()));
 }
 
@@ -1504,23 +1586,22 @@ fn the_close_sequence_runs_in_order_and_leaves_no_interface() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let seen_at_flush = Arc::clone(&observed);
     let weak = Arc::downgrade(&rig.shared);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_flush: Box::new(move || {
-            let shared = weak.upgrade().unwrap();
-            let slot_empty = shared.reader.try_lock().is_ok_and(|slot| slot.is_none());
-            let guard_held = OpenGuard::acquire().is_err();
-            seen_at_flush.lock().unwrap().push((slot_empty, guard_held));
-            // SAFETY: a live interface.
-            unsafe { callback_for(&shared).OnFlush(0) }
+    let session = Arc::clone(&rig.session);
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_flush: Box::new(move || {
+                let shared = weak.upgrade().unwrap();
+                let slot_empty = shared.reader.try_lock().is_ok_and(|slot| slot.is_none());
+                let guard_held = OpenGuard::acquire().is_err();
+                seen_at_flush.lock().unwrap().push((slot_empty, guard_held));
+                // SAFETY: a live interface.
+                unsafe { callback_for(&shared, &session).OnFlush(0) }
+            }),
+            ..Script::default()
         }),
-        ..Script::default()
-    }));
-    let parts = Parts {
-        shared: Arc::clone(&rig.shared),
-        activation: None,
-        source: None,
-    };
-    close(parts, started, Some(guard), FLUSH_BOUND, &trace);
+    );
+    close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
     assert_eq!(
         steps(&seen),
         [
@@ -1553,28 +1634,30 @@ fn a_close_whose_flush_never_comes_leaks_instead_of_shutting_down() {
     for flush_fails in [false, true] {
         let (trace, seen) = traced();
         let mut rig = bare_rig(ready, Packing::Nv12);
-        rig.shared.put_reader(Requester::Scripted(Script {
-            on_flush: Box::new(move || {
-                if flush_fails {
-                    Err(Error::from_hresult(E_FAIL))
-                } else {
-                    Ok(())
-                }
+        rig.shared.put_reader(
+            0,
+            Requester::Scripted(Script {
+                on_flush: Box::new(move || {
+                    if flush_fails {
+                        Err(Error::from_hresult(E_FAIL))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                ..Script::default()
             }),
-            ..Script::default()
-        }));
+        );
         // A read is outstanding, so a failed flush cannot prove that no
         // callback will use the reader.
-        assert!(rig.shared.request_next());
-        let shared = Arc::clone(&rig.shared);
+        assert!(rig.shared.request_next(&rig.session));
+        let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
         // On a thread of its own: it ends with COM and Media Foundation
         // started, as a leaking owner thread does.
         let closing = trace.clone();
         std::thread::spawn(move || {
             let parts = Parts {
-                shared,
-                activation: None,
-                source: None,
+                session: Some(session),
+                ..Parts::new(shared)
             };
             let started = start(ready, &closing).unwrap();
             close(parts, started, None, Duration::from_millis(20), &closing);
@@ -1625,6 +1708,7 @@ fn open_waits_for_the_owner_at_most_its_bound() {
             request(),
             trace,
             Duration::from_millis(50),
+            Seams::product(),
         );
         let _ = done.send(opened.err());
     });
@@ -1676,15 +1760,16 @@ fn stuck_camera_and_receiver(
     let (commands, inbox) = mpsc::sync_channel(1);
     let (closed_signal, closed) = mpsc::sync_channel(1);
     let rig = bare_rig(ready, Packing::Nv12);
-    let configured = configured();
+    rig.shared.set_configured(configured());
+    let reopen = rig_reopen(&rig);
     let camera = MediaFoundationCamera {
         owner: Owner {
             commands,
-            close_asked: Arc::new(AtomicBool::new(false)),
+            close_asked: rig.closed,
             closed,
         },
         shared: rig.shared,
-        configured,
+        reopen,
     };
     (camera, inbox, closed_signal, rig.receiver)
 }
@@ -1710,7 +1795,7 @@ fn diagnostics_read_only_what_open_and_the_callback_stored() {
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(ready());
     camera.shared.skipped.store(3, SeqCst);
     let diagnostics = camera_diagnostics(&camera).unwrap();
-    assert_eq!(diagnostics.active, camera.configured.active);
+    assert_eq!(diagnostics.active, configured().active);
     assert_eq!(diagnostics.requested_code, *b"NV12");
     assert_eq!(diagnostics.out_of_bounds, 3);
     assert_eq!(diagnostics.pool_drops, 0);
@@ -1767,7 +1852,8 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     let mf = MediaFoundationForTest::start();
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
     camera.shared.set_layout(nv12_bt709());
-    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&nv12_sample()));
+    let (callback, _session) = session_callback(&camera.shared);
+    deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
     // The fixture is read, not refused.
     assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
@@ -1776,8 +1862,12 @@ fn diagnostics_report_the_layouts_code_and_matrix_after_a_sample() {
     // The layout differs from what open requested: the layout is reported.
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
     camera.shared.set_layout(layout(Packing::Yuy2, None));
-    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&yuy2_sample()));
-    assert_eq!(camera.configured.requested_code, *b"NV12");
+    let (callback, _session) = session_callback(&camera.shared);
+    deliver_to(&callback, S_OK, 0, Some(&yuy2_sample()));
+    assert_eq!(
+        camera_diagnostics(&camera).unwrap().requested_code,
+        *b"NV12"
+    );
     assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
     assert_eq!(camera_diagnostics(&camera).unwrap().out_of_bounds, 0);
     closed_signal.send(()).unwrap();
@@ -1810,7 +1900,7 @@ fn after_an_arrival_a_type_change_without_a_sample_is_reported() {
     let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
     deliver(&rig, S_OK, changed, None);
     deliver(&rig, E_FAIL, 0, None);
-    assert!(rig.shared.closing.load(SeqCst));
+    assert!(rig.session.stopped());
     assert_eq!(rig.shared.last_layout(), Some(nv12_bt709()));
 }
 
@@ -1818,12 +1908,15 @@ fn after_an_arrival_a_type_change_without_a_sample_is_reported() {
 fn diagnostics_follow_a_type_change() {
     let mf = MediaFoundationForTest::start();
     let (camera, _inbox, closed_signal, _receiver) = stuck_camera_and_receiver(mf.ready);
-    camera.shared.put_reader(Requester::Scripted(Script {
-        current: Some(nv12_bt709()),
-        ..Script::default()
-    }));
+    camera.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            current: Some(nv12_bt709()),
+            ..Script::default()
+        }),
+    );
     camera.shared.set_layout(layout(Packing::Yuy2, None));
-    let callback = callback_for(&camera.shared);
+    let (callback, _session) = session_callback(&camera.shared);
     deliver_to(&callback, S_OK, 0, Some(&yuy2_sample()));
     assert_eq!(last_buffer(&camera), (Some(*b"YUY2"), None));
     let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
@@ -1840,7 +1933,8 @@ fn a_refused_sample_still_counts_as_arrived() {
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
     let bytes = picture_bytes(Packing::Nv12, WIDTH as usize);
     let short = sample_of(&[&memory_buffer(&bytes, bytes.len() - 1)]);
-    deliver_to(&callback_for(&camera.shared), S_OK, 0, Some(&short));
+    let (callback, _session) = session_callback(&camera.shared);
+    deliver_to(&callback, S_OK, 0, Some(&short));
     let diagnostics = camera_diagnostics(&camera).unwrap();
     assert_eq!(diagnostics.out_of_bounds, 1);
     assert_eq!(diagnostics.last_buffer_code, Some(*b"NV12"));
@@ -1854,10 +1948,10 @@ fn a_lost_stream_keeps_its_last_values() {
     let mf = MediaFoundationForTest::start();
     let (camera, _inbox, closed_signal) = camera_with_a_stuck_owner(mf.ready);
     camera.shared.set_layout(nv12_bt709());
-    let callback = callback_for(&camera.shared);
+    let (callback, session) = session_callback(&camera.shared);
     deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
     deliver_to(&callback, E_FAIL, 0, None);
-    assert!(camera.shared.closing.load(SeqCst));
+    assert!(session.stopped());
     assert_eq!(last_buffer(&camera), (Some(*b"NV12"), Some(Matrix::Bt709)));
     closed_signal.send(()).unwrap();
 }
@@ -1869,11 +1963,12 @@ fn hook_with(lost: Option<CaptureErrorKind>, listed: bool) -> (TimeoutHook, Arc<
     let count = Arc::clone(&asked);
     let stored = Arc::new(Lost::default());
     if let Some(kind) = lost {
-        stored.set(kind);
+        stored.set(0, kind);
     }
     let hook = timeout_hook(
         stored,
         Arc::new(AtomicBool::new(listed)),
+        Arc::new(OnceLock::new()),
         Box::new(move || {
             count.fetch_add(1, SeqCst);
         }),
@@ -1907,7 +2002,8 @@ fn the_timeout_hook_asks_at_most_once_a_second() {
 #[test]
 fn a_device_that_is_not_listed_is_found_missing() {
     let mf = MediaFoundationForTest::start();
-    assert_eq!(is_listed(mf.ready, NO_SUCH_DEVICE), Ok(false));
+    let listed = listed(mf.ready).unwrap();
+    assert!(choose(listed, NO_SUCH_DEVICE, None).is_none());
 }
 
 /// The mandatory "returns nothing" case for the device: a receiver whose
@@ -2036,22 +2132,20 @@ fn a_failed_flush_with_no_request_pending_releases_the_guard() {
     let ready = ready();
     let (trace, seen) = traced();
     let rig = bare_rig(ready, Packing::Nv12);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_flush: Box::new(|| Err(Error::from_hresult(E_FAIL))),
-        ..Script::default()
-    }));
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_flush: Box::new(|| Err(Error::from_hresult(E_FAIL))),
+            ..Script::default()
+        }),
+    );
     // A read made and answered: nothing is outstanding.
-    assert!(rig.shared.request_next());
+    assert!(rig.shared.request_next(&rig.session));
     deliver(&rig, S_OK, has(MF_SOURCE_READERF_ERROR), None);
-    assert!(!rig.shared.pending());
+    assert!(!rig.session.pending());
     let guard = OpenGuard::acquire().unwrap();
     let started = start(ready, &trace).unwrap();
-    let parts = Parts {
-        shared: Arc::clone(&rig.shared),
-        activation: None,
-        source: None,
-    };
-    close(parts, started, Some(guard), FLUSH_BOUND, &trace);
+    close(rig_parts(&rig), started, Some(guard), FLUSH_BOUND, &trace);
     let steps = steps(&seen);
     assert!(!steps.contains(&Step::Leak), "{steps:?}");
     assert_eq!(steps.last(), Some(&Step::ReleaseGuard));
@@ -2061,11 +2155,11 @@ fn a_failed_flush_with_no_request_pending_releases_the_guard() {
 #[test]
 fn a_read_is_pending_from_its_request_to_its_callback() {
     let rig = rig(ready(), Packing::Nv12, None);
-    assert!(!rig.shared.pending());
-    assert!(rig.shared.request_next());
-    assert!(rig.shared.pending());
+    assert!(!rig.session.pending());
+    assert!(rig.shared.request_next(&rig.session));
+    assert!(rig.session.pending());
     deliver(&rig, S_OK, has(MF_SOURCE_READERF_ERROR), None);
-    assert!(!rig.shared.pending());
+    assert!(!rig.session.pending());
 }
 
 /// An unplug ends the stream (`lost`) before anyone asks whether the device
@@ -2077,10 +2171,11 @@ fn an_unplugged_device_is_asked_about_and_reported_not_found() {
     let asked = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&asked);
     let lost = Arc::new(Lost::default());
-    lost.set(CaptureErrorKind::Other);
+    lost.set(0, CaptureErrorKind::Other);
     let hook = timeout_hook(
         lost,
         Arc::clone(&listed),
+        Arc::new(OnceLock::new()),
         Box::new(move || {
             count.fetch_add(1, SeqCst);
         }),
@@ -2163,7 +2258,7 @@ fn a_panic_while_serving_an_open_camera_is_caught() {
     let (commands, inbox) = mpsc::sync_channel(1);
     let (answer, _answered) = mpsc::sync_channel(1);
     let (closed, _closed) = mpsc::sync_channel(1);
-    let job = Job {
+    let mut job = Job {
         ready: ready(),
         id: String::from(NO_SUCH_DEVICE),
         request: request(),
@@ -2171,14 +2266,18 @@ fn a_panic_while_serving_an_open_camera_is_caught() {
         guard: None,
         listed: Arc::new(AtomicBool::new(true)),
         inbox,
-        close_asked: Arc::new(AtomicBool::new(false)),
+        close_asked: Arc::clone(&rig.closed),
         answer,
         closed,
         trace,
-        scripted: None,
+        reopen: rig_reopen(&rig),
+        seams: Seams::product(),
     };
     commands.send(Command::CheckListed).unwrap();
-    let served = std::panic::catch_unwind(AssertUnwindSafe(|| serve_until_closed(&job)));
+    let mut parts = Parts::new(Arc::clone(&rig.shared));
+    let served = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        serve_until_closed(&mut job, &mut parts)
+    }));
     assert!(served.is_ok(), "the panic escaped");
     assert_eq!(steps(&seen), [Step::CheckListed]);
 }
@@ -2191,50 +2290,66 @@ fn a_dropped_camera_publishes_nothing_even_when_its_owner_is_stuck() {
     let (camera, _inbox, _never, mut receiver) = stuck_camera_and_receiver(mf.ready);
     let shared = Arc::clone(&camera.shared);
     drop(camera);
-    deliver_to(&callback_for(&shared), S_OK, 0, Some(&nv12_sample()));
+    let (callback, _session) = session_callback(&shared);
+    deliver_to(&callback, S_OK, 0, Some(&nv12_sample()));
     assert_eq!(receiver.next_frame(Duration::ZERO).err(), Some(other()));
 }
 
-/// A callback still running when close starts (stalled here before it
-/// reads its sample) may still touch Media Foundation objects: a failed
-/// `Flush` then leaks rather than shutting down under it, although no
-/// read is outstanding.
-#[test]
-fn a_failed_flush_while_a_callback_runs_leaks() {
-    let ready = ready();
+/// A rig whose reader refuses `Flush` and whose session's one callback is
+/// held running (stalled before it reads its sample, with no read
+/// outstanding); the sender releases it.
+fn rig_with_a_running_callback(
+    ready: Ready,
+) -> (Rig, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let rig = bare_rig(ready, Packing::Nv12);
-    rig.shared.put_reader(Requester::Scripted(Script {
-        on_flush: Box::new(|| Err(Error::from_hresult(E_FAIL))),
-        ..Script::default()
-    }));
+    rig.shared.put_reader(
+        0,
+        Requester::Scripted(Script {
+            on_flush: Box::new(|| Err(Error::from_hresult(E_FAIL))),
+            ..Script::default()
+        }),
+    );
     let (entered, inside) = mpsc::sync_channel::<()>(1);
     let (go, stalled) = mpsc::channel::<()>();
     let stalled = Mutex::new(stalled);
-    *rig.shared.on_callback.lock().unwrap() = Some(Box::new(move || {
-        let _ = entered.try_send(());
-        let _ = stalled.lock().unwrap().recv();
+    let planted = rig.shared.stall.set(Box::new(move |at, _| {
+        if at == Stall::Counted {
+            let _ = entered.try_send(());
+            let _ = stalled.lock().unwrap().recv();
+        }
     }));
-    let shared = Arc::clone(&rig.shared);
+    assert!(planted.is_ok());
+    let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
     let callback = std::thread::spawn(move || {
-        deliver_to(&callback_for(&shared), S_OK, 0, None);
+        deliver_to(&callback_for(&shared, &session), S_OK, 0, None);
     });
     inside
         .recv_timeout(Duration::from_secs(10))
         .expect("the callback did not start");
-    assert!(!rig.shared.pending());
-    assert_eq!(rig.shared.in_callback(), 1);
+    assert!(!rig.session.pending());
+    assert_eq!(rig.session.running(), 1);
+    (rig, go, callback)
+}
+
+/// A callback still running when close starts may still touch Media
+/// Foundation objects: after a failed `Flush`, with no read outstanding,
+/// close waits for it within its bound, and leaks rather than shutting
+/// down under it when it does not return in time.
+#[test]
+fn a_failed_flush_while_a_callback_runs_leaks() {
+    let ready = ready();
+    let (rig, go, callback) = rig_with_a_running_callback(ready);
     let (trace, seen) = traced();
-    let shared = Arc::clone(&rig.shared);
+    let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
     // On a thread of its own: it ends with COM and Media Foundation
     // started, as a leaking owner thread does.
     std::thread::spawn(move || {
         let parts = Parts {
-            shared,
-            activation: None,
-            source: None,
+            session: Some(session),
+            ..Parts::new(shared)
         };
         let started = start(ready, &trace).unwrap();
-        close(parts, started, None, FLUSH_BOUND, &trace);
+        close(parts, started, None, Duration::from_millis(50), &trace);
     })
     .join()
     .unwrap();
@@ -2242,10 +2357,44 @@ fn a_failed_flush_while_a_callback_runs_leaks() {
     assert_eq!(steps.last(), Some(&Step::Leak), "{steps:?}");
     go.send(()).unwrap();
     callback.join().unwrap();
-    assert_eq!(rig.shared.in_callback(), 0);
+    assert_eq!(rig.session.running(), 0);
 }
 
-/// `serve` itself, opened on a scripted reader: a panic while it serves the
+/// The same callback, returning once close has begun its wait (an
+/// unplug's last callback finishing): close releases everything and the
+/// guard step is noted, with no leak.
+#[test]
+fn a_failed_flush_waits_for_a_finishing_callback_and_releases() {
+    let ready = ready();
+    let (rig, go, callback) = rig_with_a_running_callback(ready);
+    let (waiting, waits) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let (trace, seen) = traced_with(move |step| {
+        if step == Step::Idle {
+            let _ = waiting.lock().unwrap().send(());
+        }
+    });
+    let (shared, session) = (Arc::clone(&rig.shared), Arc::clone(&rig.session));
+    let closing = std::thread::spawn(move || {
+        let parts = Parts {
+            session: Some(session),
+            ..Parts::new(shared)
+        };
+        let started = start(ready, &trace).unwrap();
+        close(parts, started, None, FLUSH_BOUND, &trace);
+    });
+    waits
+        .recv_timeout(Duration::from_secs(10))
+        .expect("close did not wait for the running callback");
+    go.send(()).unwrap();
+    closing.join().unwrap();
+    callback.join().unwrap();
+    let steps = steps(&seen);
+    assert_eq!(steps.last(), Some(&Step::ReleaseGuard), "{steps:?}");
+    assert!(!steps.contains(&Step::Leak), "{steps:?}");
+}
+
+/// `serve` itself, opened through a scripted session: a panic while it serves the
 /// open camera is caught, and the close sequence still runs to its end and
 /// signals `closed`.
 #[test]
@@ -2257,15 +2406,7 @@ fn a_panic_while_serving_still_runs_the_close_sequence() {
         }
     });
     let rig = bare_rig(ready(), Packing::Nv12);
-    let weak = Arc::downgrade(&rig.shared);
-    let reader = Requester::Scripted(Script {
-        on_flush: Box::new(move || {
-            let shared = weak.upgrade().unwrap();
-            // SAFETY: a live interface.
-            unsafe { callback_for(&shared).OnFlush(0) }
-        }),
-        ..Script::default()
-    });
+    let (seams, _scripts) = scripted_seams(vec![scripted()], &[NO_SUCH_DEVICE], FLUSH_BOUND);
     let (commands, inbox) = mpsc::sync_channel(1);
     let (answer, answered) = mpsc::sync_channel(1);
     let (closed, closed_signal) = mpsc::sync_channel(1);
@@ -2277,11 +2418,12 @@ fn a_panic_while_serving_still_runs_the_close_sequence() {
         guard: Some(OpenGuard::acquire().unwrap()),
         listed: Arc::new(AtomicBool::new(true)),
         inbox,
-        close_asked: Arc::new(AtomicBool::new(false)),
+        close_asked: Arc::clone(&rig.closed),
         answer,
         closed,
         trace,
-        scripted: Some((reader, configured())),
+        reopen: rig_reopen(&rig),
+        seams,
     };
     let owner = std::thread::spawn(move || serve(job));
     let opened = answered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -2310,3 +2452,147 @@ fn a_panic_while_serving_still_runs_the_close_sequence() {
     );
     assert!(OpenGuard::acquire().is_ok());
 }
+
+// --- scripted sessions: the owner thread's seams in tests ------------------------
+
+/// What a scripted session's `Flush` does.
+#[derive(Clone, Copy)]
+enum Flush {
+    /// Accepted, and `OnFlush` follows at once.
+    Comes,
+    /// Accepted, and `OnFlush` never comes.
+    Never,
+    /// Refused.
+    Refused,
+}
+
+/// One session the scripted builder makes, in order: the first for the
+/// open, then one per reopen that reaches the build.
+struct Scripted {
+    flush: Flush,
+    /// What the builder returns.
+    result: Result<Configured, StageError>,
+    /// `ReadSample` fails.
+    refuse_request: bool,
+    /// The reader goes into the slot even when `result` is an error.
+    put_on_error: bool,
+    /// The builder waits on it (after it handed the callback over).
+    stall: Option<mpsc::Receiver<()>>,
+    /// The builder panics (after it handed the callback over).
+    panic: bool,
+    /// `ReadSample` calls made of this session's reader.
+    requests: Arc<AtomicUsize>,
+}
+
+fn scripted() -> Scripted {
+    Scripted {
+        flush: Flush::Comes,
+        result: Ok(configured()),
+        refuse_request: false,
+        put_on_error: false,
+        stall: None,
+        panic: false,
+        requests: Arc::new(AtomicUsize::new(0)),
+    }
+}
+
+/// What the tests see of scripted seams.
+struct Scripts {
+    /// For each build: the link the builder was handed and the owner's own
+    /// callback object for the new session.
+    built: mpsc::Receiver<(String, Callback)>,
+    /// Builder calls, the open's included.
+    builds: Arc<AtomicUsize>,
+    /// The links listed now, or a listing that fails.
+    listing: Arc<Mutex<Result<Vec<String>, ()>>>,
+    /// Set by a test: the next listing signals the first and waits on the
+    /// second before it answers.
+    pause: Arc<Mutex<Option<ListingPause>>>,
+}
+
+type ListingPause = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+/// A requester for the scripted session `script` of `session`.
+fn scripted_reader(script: &Scripted, session: Arc<Session>) -> Requester {
+    let (requests, refuse) = (Arc::clone(&script.requests), script.refuse_request);
+    let flush = script.flush;
+    Requester::Scripted(Script {
+        on_request: Box::new(move || {
+            requests.fetch_add(1, SeqCst);
+            if refuse {
+                Err(Error::from_hresult(E_FAIL))
+            } else {
+                Ok(())
+            }
+        }),
+        on_flush: Box::new(move || match flush {
+            Flush::Comes => {
+                session.note_flushed();
+                Ok(())
+            }
+            Flush::Never => Ok(()),
+            Flush::Refused => Err(Error::from_hresult(E_FAIL)),
+        }),
+        current: None,
+    })
+}
+
+/// Seams whose listing lists `ids` (changed through `Scripts::listing`)
+/// and whose builder makes `scripts` in order; an empty queue is `Other`.
+fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -> (Seams, Scripts) {
+    let ids: Vec<String> = ids.iter().map(|id| String::from(*id)).collect();
+    let listing = Arc::new(Mutex::new(Ok(ids)));
+    let listed_now = Arc::clone(&listing);
+    let pause = Arc::new(Mutex::new(None::<ListingPause>));
+    let paused = Arc::clone(&pause);
+    let (sent, built) = mpsc::channel();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&builds);
+    let mut queue = std::collections::VecDeque::from(scripts);
+    let seams = Seams {
+        listing: Box::new(move |_: Ready| {
+            let held = paused.lock().unwrap().take();
+            if let Some((entered, go)) = held {
+                let _ = entered.send(());
+                let _ = go.recv();
+            }
+            match &*listed_now.lock().unwrap() {
+                Ok(ids) => Ok(ids
+                    .iter()
+                    .map(|id| Listed {
+                        device: device(id, ""),
+                        activation: None,
+                    })
+                    .collect()),
+                Err(()) => Err(other()),
+            }
+        }),
+        build: Box::new(move |parts, fresh| {
+            counted.fetch_add(1, SeqCst);
+            let Some(script) = queue.pop_front() else {
+                return Err(other());
+            };
+            let session = Arc::clone(&fresh.callback.session);
+            let _ = sent.send((fresh.found.device.id.0.clone(), fresh.callback));
+            if let Some(stall) = &script.stall {
+                let _ = stall.recv();
+            }
+            assert!(!script.panic, "planted in the builder");
+            if script.result.is_ok() || script.put_on_error {
+                let reader = scripted_reader(&script, session);
+                parts.shared.put_reader(fresh.session, reader);
+            }
+            script.result
+        }),
+        flush_bound,
+    };
+    let scripts = Scripts {
+        built,
+        builds,
+        listing,
+        pause,
+    };
+    (seams, scripts)
+}
+
+mod reopen;
