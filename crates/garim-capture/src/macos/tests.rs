@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::ops::Range;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -45,8 +45,9 @@ use super::choose::kind_for_code;
 use super::delegate::{
     LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
 };
-use super::session::{SessionParts, observe, set_delegate, timeout_hook};
-use crate::capture::{Capture, CaptureRequest, DeviceId};
+use super::reopen::Found;
+use super::session::{SessionParts, check_silence, new_hand_off, observe, set_delegate};
+use crate::capture::{Capture, CaptureRequest, DeviceId, ReopenCause};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
 use crate::handoff::{FrameReceiver, PooledFrame, hand_off, output_for};
@@ -147,8 +148,13 @@ fn request(output: FrameSize) -> CaptureRequest {
 fn new_shared(output: FrameSize, consumers: u8) -> (Arc<Shared>, Vec<FrameReceiver>) {
     let (publisher, receivers) =
         hand_off(output, NonZeroU8::new(consumers).unwrap(), None).unwrap();
-    let shared = Shared::new(publisher, Arc::new(AtomicBool::new(false)));
+    let shared = Shared::new(publisher, no_device);
     (Arc::new(shared), receivers)
+}
+
+/// A lookup that finds no device, for any id and cause.
+fn no_device(_: &str, _: ReopenCause) -> Result<Option<Found>, StageError> {
+    Ok(None)
 }
 
 /// A pixel buffer over test-owned memory, with no release callback. The
@@ -349,17 +355,22 @@ fn second_open_while_one_is_open_is_busy() {
 
 #[test]
 fn timeout_hook_reports_not_found_for_a_missing_device() {
-    let not_found = Some(StageError::capture(CaptureErrorKind::NotFound));
-    let flag = Arc::new(AtomicBool::new(false));
-    let hook = timeout_hook(String::from(NO_SUCH_DEVICE), 0, Arc::clone(&flag));
-    assert_eq!(hook(), not_found);
+    let not_found = StageError::capture(CaptureErrorKind::NotFound);
+    // The product's lookup: an id of no device, asked for by the hook
+    // (never the user's cause), so no other camera is looked up.
+    let (shared, mut receivers) =
+        new_hand_off(size(64, 32), NonZeroU8::MIN, super::find_camera).unwrap();
+    shared.begin_session(NO_SUCH_DEVICE, 0);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found)
+    );
     // The finding sticks, so a timeout within the query limit says so too.
-    assert!(flag.load(Ordering::Relaxed));
-    assert_eq!(hook(), not_found);
-
-    let flag = Arc::new(AtomicBool::new(true));
-    let hook = timeout_hook(String::from(NO_SUCH_DEVICE), 0, flag);
-    assert_eq!(hook(), not_found);
+    assert!(shared.disconnected.load(Ordering::Relaxed));
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found)
+    );
 }
 
 // --- the frame path ---------------------------------------------------------
@@ -757,4 +768,5 @@ fn frame_path_does_not_allocate() {
 }
 
 mod log_count;
+mod reopen;
 mod teardown;

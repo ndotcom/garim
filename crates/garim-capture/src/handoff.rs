@@ -19,6 +19,7 @@
 
 use std::fmt;
 use std::num::NonZeroU8;
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -221,6 +222,12 @@ pub(crate) struct Publisher {
     current: Option<Current>,
     next_sequence: u64,
     dropped: u64,
+    /// Frames handed to the mailboxes; shared, so a backend can tell from
+    /// another thread whether frames still arrive.
+    published: Arc<AtomicU64>,
+    /// `published` at the last error put in the mailboxes; shared, so a
+    /// backend can also set it (a receiver's timeout, a restart).
+    mark: Arc<AtomicU64>,
 }
 
 /// Allocates the pool and the mailboxes for `consumers` consumers of frames
@@ -274,6 +281,8 @@ pub(crate) fn hand_off(
         current: None,
         next_sequence: 0,
         dropped: 0,
+        published: Arc::new(AtomicU64::new(0)),
+        mark: Arc::new(AtomicU64::new(0)),
     };
     Ok((publisher, receivers))
 }
@@ -338,13 +347,18 @@ impl Publisher {
             for mailbox in &self.mailboxes {
                 mailbox.put(Ok(PooledFrame(Arc::clone(slot))));
             }
+            self.published.fetch_add(1, Relaxed);
         }
     }
 
     /// Puts `error` in every mailbox, displacing a waiting frame, and makes
-    /// the next frame start a new generation.
+    /// the next frame start a new generation. Sets the mark to the count of
+    /// frames handed over, so every error, a refused picture's included,
+    /// marks the stream as not delivering until the next frame.
     pub(crate) fn fail(&mut self, error: StageError) {
         self.current = None;
+        self.mark
+            .store(self.published.load(Relaxed), Ordering::SeqCst);
         for mailbox in &self.mailboxes {
             mailbox.put(Err(error));
         }
@@ -353,6 +367,28 @@ impl Publisher {
     /// Pictures dropped because every slot was held.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
+    }
+
+    /// The count of frames handed to the mailboxes, which grows by one per
+    /// frame handed over; a dropped or refused picture is not counted.
+    /// Wraps at `u64::MAX`, which no camera reaches.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        expect(dead_code, reason = "only the macOS backend reads it")
+    )]
+    pub(crate) fn published(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.published)
+    }
+
+    /// The count of frames handed over at the last error ([`Publisher::fail`]);
+    /// a frame handed over since means frames arrive again. Others may set
+    /// it too, to the same kind of value.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        expect(dead_code, reason = "only the macOS backend reads it")
+    )]
+    pub(crate) fn mark(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.mark)
     }
 
     /// The first slot only the pool holds (libwebrtc's `HasOneRef`).

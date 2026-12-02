@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What an open camera holds and how it is let go: the one-camera guard,
-//! the session's parts with the one tear-down that a failed `open` and
-//! `Drop` share, the notification observers, and the timeout hook.
+//! the session's parts with the stop a reopen uses and the one tear-down
+//! that a failed `open` and `Drop` share, the notification observers, and
+//! the timeout hook.
 
+use std::num::NonZeroU8;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::{Arc, OnceLock, Weak};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use garim_core::{CaptureErrorKind, StageError};
+use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceInput, AVCaptureDeviceWasDisconnectedNotification,
-    AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionRuntimeErrorNotification,
-    AVCaptureSessionWasInterruptedNotification, AVCaptureVideoDataOutput,
+    AVCaptureSession, AVCaptureSessionErrorKey, AVCaptureSessionInterruptionEndedNotification,
+    AVCaptureSessionRuntimeErrorNotification, AVCaptureSessionWasInterruptedNotification,
+    AVCaptureVideoDataOutput,
 };
 use objc2_foundation::{
     NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSString,
@@ -25,10 +27,12 @@ use objc2_foundation::{
 
 use super::choose::{is_garim_camera, kind_for_code};
 use super::delegate::{SampleDelegate, Shared, capture_now, guarded};
-use crate::handoff::TimeoutHook;
+use super::reopen::Find;
+use crate::capture::ReopenCause;
+use crate::handoff::{FrameReceiver, TimeoutHook, hand_off};
 use crate::open_guard::OpenGuard;
 
-/// An observer registration, removed in [`SessionParts::tear_down`].
+/// An observer registration, removed in [`SessionParts::stop_session`].
 pub(crate) type Observer = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
 /// The output whose sample-buffer delegate was set, the delegate, and the
@@ -98,14 +102,32 @@ impl SessionParts {
         }
     }
 
-    /// Undoes `open` in an order that never throws: unlock the device and
-    /// commit before `stopRunning`, which throws inside a configuration
-    /// (`AVCaptureSession.h`); then the observers; then the delegate,
-    /// cleared and its queue drained; then the publisher, taken under its
-    /// lock and dropped outside it, which closes every mailbox and wakes
-    /// every receiver; then the input and output, and the one-camera
-    /// guard. Safe to call twice. Never panics.
+    /// Undoes `open`: [`SessionParts::stop_session`], then the publisher,
+    /// taken under its lock and dropped outside it, which closes every
+    /// mailbox and wakes every receiver, then the one-camera guard. The
+    /// delegate is cleared and drained before the publisher goes, so no
+    /// callback can publish in between. Safe to call twice. Never panics.
     pub(crate) fn tear_down(&mut self) {
+        self.stop_session();
+        let publisher = self.shared.publisher().take();
+        drop(publisher);
+        let late = self.shared.late.load(Relaxed);
+        tracing::debug!(late, "capture session stopped");
+        self.open_guard = None;
+        if self.caught > 0 {
+            tracing::warn!(caught = self.caught, "exceptions while closing the camera");
+        }
+    }
+
+    /// Stops the session and takes it apart, keeping the publisher (the
+    /// receivers stay open) and the one-camera guard, so that a reopen can
+    /// start again on the same session. The order never throws: unlock the
+    /// device and commit before `stopRunning`, which throws inside a
+    /// configuration (`AVCaptureSession.h`); then the observers; then the
+    /// delegate, cleared and its queue drained, so no callback of this run
+    /// can publish once this returns; then the input and output. Safe to
+    /// call twice. Never panics.
+    pub(crate) fn stop_session(&mut self) {
         if let Some(device) = self.locked_device.take() {
             // SAFETY: `device` is live and was locked by this `open`.
             self.attempt(|| unsafe { device.unlockForConfiguration() });
@@ -122,15 +144,7 @@ impl SessionParts {
         }
         self.remove_observers();
         self.clear_delegate();
-        let publisher = self.shared.publisher().take();
-        drop(publisher);
-        let late = self.shared.late.load(Relaxed);
-        tracing::debug!(late, "capture session stopped");
         self.remove_input_and_output();
-        self.open_guard = None;
-        if self.caught > 0 {
-            tracing::warn!(caught = self.caught, "exceptions while closing the camera");
-        }
     }
 
     /// Clears the output's delegate, then waits for a callback already
@@ -208,44 +222,57 @@ fn error_code(notification: &NSNotification) -> Option<isize> {
     Some(error.code())
 }
 
-/// Registers `on_note` for `name` posted by `object`. With no queue the
+/// Registers `on_note` for `name` posted by `object`, for the session
+/// numbered `serial`: once a reopen has raised the number, a block already
+/// running when its observer was removed does nothing. With no queue the
 /// block runs on the posting thread, without waiting for a run loop.
 fn add_observer(
     name: &NSNotificationName,
     object: &AnyObject,
     shared: &Arc<Shared>,
-    on_note: fn(&Shared, &NSNotification),
+    on_note: fn(&Shared, u64, &NSNotification),
 ) -> Observer {
     let shared = Arc::clone(shared);
+    let serial = shared.serial();
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
         // SAFETY: the centre passes a live notification for the call.
         let note = unsafe { note.as_ref() };
-        guarded(&shared, || on_note(&shared, note));
+        if shared.serial() == serial {
+            guarded(&shared, || on_note(&shared, serial, note));
+        }
     });
     let center = NSNotificationCenter::defaultCenter();
     // SAFETY: the block captures only an `Arc<Shared>`, which is `Send +
-    // Sync`, and the queue is nil, so it may run on any posting thread.
+    // Sync`, and a number, and the queue is nil, so it may run on any
+    // posting thread.
     unsafe {
         center.addObserverForName_object_queue_usingBlock(Some(name), Some(object), None, &block)
     }
 }
 
-fn on_runtime_error(shared: &Shared, note: &NSNotification) {
+fn on_runtime_error(shared: &Shared, _: u64, note: &NSNotification) {
     let kind = error_code(note).map_or(CaptureErrorKind::Other, kind_for_code);
     shared.fail(StageError::capture(kind));
 }
 
-fn on_interrupted(shared: &Shared, _: &NSNotification) {
+fn on_interrupted(shared: &Shared, _: u64, _: &NSNotification) {
+    shared.note_interrupted();
     shared.fail(StageError::capture(CaptureErrorKind::Busy));
 }
 
-fn on_disconnected(shared: &Shared, _: &NSNotification) {
-    shared.disconnected.store(true, Relaxed);
-    shared.fail(StageError::capture(CaptureErrorKind::NotFound));
+fn on_interruption_ended(shared: &Shared, _: u64, _: &NSNotification) {
+    shared.note_interruption_ended();
 }
 
-/// The observers of `session` (runtime error, interruption) and of
-/// `device` (unplugged). An interruption's end needs none: the session
+fn on_disconnected(shared: &Shared, serial: u64, _: &NSNotification) {
+    if shared.note_disconnected(serial) {
+        shared.fail(StageError::capture(CaptureErrorKind::NotFound));
+    }
+}
+
+/// The observers of `session` (runtime error, interruption and its end)
+/// and of `device` (unplugged), for the session's current serial. The end
+/// of an interruption only clears the flag a reopen reads: the session
 /// restarts by itself and the next frame starts a new generation.
 pub(crate) fn observe(
     session: &AVCaptureSession,
@@ -253,16 +280,18 @@ pub(crate) fn observe(
     shared: &Arc<Shared>,
 ) -> Vec<Observer> {
     // SAFETY: the names are AVFoundation's constant strings.
-    let (error, interrupted, unplugged) = unsafe {
+    let (error, interrupted, ended, unplugged) = unsafe {
         (
             AVCaptureSessionRuntimeErrorNotification,
             AVCaptureSessionWasInterruptedNotification,
+            AVCaptureSessionInterruptionEndedNotification,
             AVCaptureDeviceWasDisconnectedNotification,
         )
     };
     let mut observers = vec![
         add_observer(error, session, shared, on_runtime_error),
         add_observer(interrupted, session, shared, on_interrupted),
+        add_observer(ended, session, shared, on_interruption_ended),
     ];
     if let Some(device) = device {
         observers.push(add_observer(unplugged, device, shared, on_disconnected));
@@ -305,47 +334,75 @@ pub(crate) fn find_device(id: &str) -> Option<Retained<AVCaptureDevice>> {
 /// Queries the device at most once a second across all receivers.
 const QUERY_INTERVAL_MS: u64 = 1000;
 
-/// The receivers' check of a silence: `NotFound` once the device was
-/// reported unplugged, or when a query (at most one a second) finds no
-/// device with `id`, a disconnected one, or another instance than the one
-/// opened (`opened`, its address; a replugged device is a new instance,
-/// `AVCaptureDevice.h` `connected`). Otherwise `None`, a plain timeout.
-/// The query allocates an `NSString`, once per timeout, not per frame;
-/// its cost and thread-safety are undocumented, hence the limit.
-pub(crate) fn timeout_hook(
-    id: String,
-    opened: usize,
-    disconnected: Arc<AtomicBool>,
-) -> TimeoutHook {
-    let last_query = AtomicU64::new(0);
-    Arc::new(move || {
-        let not_found = Some(StageError::capture(CaptureErrorKind::NotFound));
-        if disconnected.load(Relaxed) {
-            return not_found;
+/// The pool, the mailboxes and their `Shared`, whose timeout hook runs
+/// [`check_silence`] for the current session. The hook holds the `Shared`
+/// weakly: it is made before the `Shared` (which owns the publisher) and
+/// must not keep it alive. Fails as [`hand_off`] does.
+pub(crate) fn new_hand_off(
+    output_size: FrameSize,
+    consumers: NonZeroU8,
+    find: Find,
+) -> Result<(Arc<Shared>, Vec<FrameReceiver>), StageError> {
+    let cell: Arc<OnceLock<Weak<Shared>>> = Arc::new(OnceLock::new());
+    let hook_cell = Arc::clone(&cell);
+    let hook: TimeoutHook = Arc::new(move || {
+        let shared = hook_cell.get()?.upgrade()?;
+        check_silence(&shared, shared.serial())
+    });
+    let (publisher, receivers) = hand_off(output_size, consumers, Some(hook))?;
+    let shared = Arc::new(Shared::new(publisher, find));
+    // The cell is new and set once here, so this cannot fail.
+    let _ = cell.set(Arc::downgrade(&shared));
+    Ok((shared, receivers))
+}
+
+/// The receivers' check of a silence, for the session numbered `serial`
+/// (the hook passes the serial it reads when it starts). It marks the
+/// stream as not delivering, then: `NotFound` once the device was reported
+/// unplugged, or when a query (at most one a second) finds no device with
+/// the session's id, a disconnected one, or another instance than the one
+/// opened (a replugged device is a new instance, `AVCaptureDevice.h`
+/// `connected`). Otherwise `None`, a plain timeout. The query allocates,
+/// once per timeout, not per frame; its cost and thread-safety are
+/// undocumented, hence the limit. A session that began while the query
+/// ran is not marked: `NotFound` and `disconnected` are written only if
+/// `serial` is still the session's under the device lock
+/// ([`Shared::note_disconnected`]), which [`Shared::begin_session`] also
+/// holds while it raises the serial.
+pub(crate) fn check_silence(shared: &Shared, serial: u64) -> Option<StageError> {
+    shared.mark_not_delivering();
+    let not_found = Some(StageError::capture(CaptureErrorKind::NotFound));
+    if shared.disconnected.load(SeqCst) {
+        return not_found;
+    }
+    if !query_due(shared) {
+        return None;
+    }
+    let (id, opened) = shared.device();
+    let present = autoreleasepool(|_| match (shared.find)(&id, ReopenCause::Device) {
+        Ok(Some(found)) => {
+            // SAFETY: a property getter on a live device.
+            Retained::as_ptr(&found.device).addr() == opened
+                && unsafe { found.device.isConnected() }
         }
-        let now = u64::try_from(capture_now().as_duration().as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let last = last_query.load(Relaxed);
-        let due = last == 0 || now.saturating_sub(last) >= QUERY_INTERVAL_MS;
-        if !due
-            || last_query
-                .compare_exchange(last, now, Relaxed, Relaxed)
-                .is_err()
-        {
-            return None;
-        }
-        let present = autoreleasepool(|_| {
-            find_device(&id).is_some_and(|device| {
-                // SAFETY: a property getter on a live device.
-                Retained::as_ptr(&device).addr() == opened && unsafe { device.isConnected() }
-            })
-        });
-        if present {
-            None
-        } else {
-            disconnected.store(true, Relaxed);
-            not_found
-        }
-    })
+        _ => false,
+    });
+    if !present && shared.note_disconnected(serial) {
+        not_found
+    } else {
+        None
+    }
+}
+
+/// Whether this receiver may query now; claims the query if so.
+fn query_due(shared: &Shared) -> bool {
+    let now = u64::try_from(capture_now().as_duration().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let last = shared.last_query.load(Relaxed);
+    let due = last == 0 || now.saturating_sub(last) >= QUERY_INTERVAL_MS;
+    due && shared
+        .last_query
+        .compare_exchange(last, now, Relaxed, Relaxed)
+        .is_ok()
 }

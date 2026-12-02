@@ -393,6 +393,46 @@ fn a_timeout_hook_that_publishes_does_not_deadlock() {
 }
 
 #[test]
+fn the_published_count_grows_with_each_frame_handed_over() {
+    let (mut publisher, mut receivers) = open(TWO);
+    let published = publisher.published();
+    publish_fill(&mut publisher, 1);
+    publish_fill(&mut publisher, 2);
+    assert_eq!(published.load(Ordering::Relaxed), 2);
+    // Refused: a 3x3 picture has no centred crop to 2x2.
+    publisher.publish(&picture(&[0; 36], 3), at(3));
+    assert_eq!(published.load(Ordering::Relaxed), 2);
+    // Dropped: every slot held.
+    let mut held = Vec::new();
+    for fill in 4..=7 {
+        publish_fill(&mut publisher, fill);
+        for receiver in &mut receivers {
+            held.extend(receiver.next_frame(Duration::ZERO).ok());
+        }
+    }
+    let before = published.load(Ordering::Relaxed);
+    publish_fill(&mut publisher, 8);
+    assert_eq!(publisher.dropped_frames(), 1);
+    assert_eq!(published.load(Ordering::Relaxed), before);
+}
+
+#[test]
+fn a_failure_sets_the_mark_to_the_published_count() {
+    let (mut publisher, _receivers) = open(TWO);
+    let (published, mark) = (publisher.published(), publisher.mark());
+    publish_fill(&mut publisher, 1);
+    publish_fill(&mut publisher, 2);
+    publisher.fail(other());
+    assert_eq!(mark.load(Ordering::SeqCst), 2);
+    publish_fill(&mut publisher, 3);
+    assert!(published.load(Ordering::SeqCst) > mark.load(Ordering::SeqCst));
+    // A refused picture (no centred crop of 3x3 to 2x2) fails through the
+    // same path.
+    publisher.publish(&picture(&[0; 36], 3), at(4));
+    assert_eq!(mark.load(Ordering::SeqCst), 3);
+}
+
+#[test]
 fn trait_types_are_send_and_sync() {
     fn send<T: Send>() {}
     fn sync<T: Sync>() {}

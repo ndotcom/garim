@@ -8,7 +8,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -33,6 +33,7 @@ use objc2_core_video::{
 };
 
 use super::choose::layout_for_code;
+use super::reopen::Find;
 use crate::convert::{ColourRange, Layout, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::Publisher;
 
@@ -40,12 +41,19 @@ fn other() -> StageError {
     StageError::capture(CaptureErrorKind::Other)
 }
 
-/// What the capture queue, the notification blocks, the timeout hook and
-/// the camera share. Every counter is `Relaxed`: each is read for
-/// diagnostics only, never to order other memory.
+/// No interruption is remembered.
+const NOT_INTERRUPTED: u64 = u64::MAX;
+
+/// What the capture queue, the notification blocks, the timeout hook, the
+/// reopen queue and the camera share. The diagnostic counters are
+/// `Relaxed`: each is read for diagnostics only. The session state (mark,
+/// serial, interruption, device) decides whether a reopen acts; it is
+/// `SeqCst`, off the frame path.
 pub(crate) struct Shared {
     /// `None` once the camera has closed; later callbacks publish nothing.
     publisher: Mutex<Option<Publisher>>,
+    /// The publisher's count of frames handed over.
+    published: Arc<AtomicU64>,
     /// Frames AVFoundation dropped because the queue was busy.
     pub(crate) late: AtomicU64,
     /// Buffers whose pixel-format code has no layout.
@@ -57,21 +65,50 @@ pub(crate) struct Shared {
     pub(crate) last_code: AtomicU32,
     /// The last buffer's matrix attachment: 0 none, 1 BT.601, 2 BT.709.
     pub(crate) last_matrix: AtomicU8,
-    /// Set by the disconnect notification or the timeout hook's query;
-    /// shared with the hook, which exists before the publisher does.
-    pub(crate) disconnected: Arc<AtomicBool>,
+    /// This session's device was reported unplugged (the notification or
+    /// the timeout hook's query); cleared when a session begins.
+    pub(crate) disconnected: AtomicBool,
+    /// The publisher's mark: `published` when the stream last stopped
+    /// counting as delivering. Set by every `Publisher::fail` (each error,
+    /// a refused picture's included), a receiver's timeout and a session's
+    /// begin. Frames published since mean it delivers again; no clock is
+    /// read.
+    mark: Arc<AtomicU64>,
+    /// The session's number, raised when a session begins; a notification block
+    /// or a timeout check made for another number does nothing.
+    serial: AtomicU64,
+    /// `published` when the session was interrupted, or
+    /// [`NOT_INTERRUPTED`]. A frame published since ends it.
+    interrupted_at: AtomicU64,
+    /// The session's device: its unique id and the address of the
+    /// instance opened. Its lock also orders the serial's rise against a
+    /// late check's write of `disconnected`.
+    device: Mutex<(String, usize)>,
+    /// When the timeout hook last queried the device, in milliseconds of
+    /// [`capture_now`]; 0 before the first.
+    pub(crate) last_query: AtomicU64,
+    /// How a device is looked up: by the timeout hook (same id only) and
+    /// by a reopen. The tests' finds nothing or records.
+    pub(crate) find: Find,
 }
 
 impl Shared {
-    pub(crate) fn new(publisher: Publisher, disconnected: Arc<AtomicBool>) -> Shared {
+    pub(crate) fn new(publisher: Publisher, find: Find) -> Shared {
         Shared {
+            published: publisher.published(),
+            mark: publisher.mark(),
             publisher: Mutex::new(Some(publisher)),
             late: AtomicU64::new(0),
             unknown_code: AtomicU64::new(0),
             out_of_bounds: AtomicU64::new(0),
             last_code: AtomicU32::new(0),
             last_matrix: AtomicU8::new(0),
-            disconnected,
+            disconnected: AtomicBool::new(false),
+            serial: AtomicU64::new(0),
+            interrupted_at: AtomicU64::new(NOT_INTERRUPTED),
+            device: Mutex::new((String::new(), 0)),
+            last_query: AtomicU64::new(0),
+            find,
         }
     }
 
@@ -84,11 +121,80 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Puts `error` in every mailbox, unless the camera has closed.
+    /// Puts `error` in every mailbox, unless the camera has closed; the
+    /// publisher's `fail` marks the stream as not delivering.
     pub(crate) fn fail(&self, error: StageError) {
         if let Some(publisher) = self.publisher().as_mut() {
             publisher.fail(error);
         }
+    }
+
+    /// From here on the stream counts as delivering only once a frame has
+    /// been handed over.
+    pub(crate) fn mark_not_delivering(&self) {
+        self.mark.store(self.published.load(SeqCst), SeqCst);
+    }
+
+    /// A frame was handed over since the last error, timeout or reopen.
+    pub(crate) fn delivering(&self) -> bool {
+        self.published.load(SeqCst) > self.mark.load(SeqCst)
+    }
+
+    /// The session was interrupted and neither its end nor a frame has
+    /// been seen since.
+    pub(crate) fn interrupted(&self) -> bool {
+        let at = self.interrupted_at.load(SeqCst);
+        at != NOT_INTERRUPTED && self.published.load(SeqCst) <= at
+    }
+
+    pub(crate) fn note_interrupted(&self) {
+        self.interrupted_at
+            .store(self.published.load(SeqCst), SeqCst);
+    }
+
+    pub(crate) fn note_interruption_ended(&self) {
+        self.interrupted_at.store(NOT_INTERRUPTED, SeqCst);
+    }
+
+    /// The current session's number.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial.load(SeqCst)
+    }
+
+    fn device_lock(&self) -> MutexGuard<'_, (String, usize)> {
+        self.device.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Begins a new session's state for the device `id` whose instance
+    /// is at `opened`, all under the device lock: the serial raised first,
+    /// so a silence check made for the old session writes nothing after
+    /// (`note_disconnected`); then the device, the mark, the interruption
+    /// and the unplugged flag.
+    pub(crate) fn begin_session(&self, id: &str, opened: usize) {
+        let mut device = self.device_lock();
+        self.serial.fetch_add(1, SeqCst);
+        id.clone_into(&mut device.0);
+        device.1 = opened;
+        self.mark_not_delivering();
+        self.note_interruption_ended();
+        self.disconnected.store(false, SeqCst);
+        self.last_query.store(0, Relaxed);
+    }
+
+    /// The session's device id and the address of the instance opened.
+    pub(crate) fn device(&self) -> (String, usize) {
+        self.device_lock().clone()
+    }
+
+    /// Sets `disconnected` if `serial` is still the session's; returns
+    /// whether it did.
+    pub(crate) fn note_disconnected(&self, serial: u64) -> bool {
+        let _device = self.device_lock();
+        let current = self.serial() == serial;
+        if current {
+            self.disconnected.store(true, SeqCst);
+        }
+        current
     }
 }
 

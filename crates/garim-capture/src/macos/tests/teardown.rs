@@ -138,6 +138,54 @@ fn dropping_running_parts_stops_the_session_and_removes_observers() {
     assert_eq!(Arc::strong_count(&shared), 1);
 }
 
+/// Parts as a running reopen leaves them: a started session (no input, no
+/// device), observers and a delegate on an output.
+fn running_parts(shared: &Arc<Shared>) -> (Retained<AVCaptureSession>, SessionParts) {
+    let session = new_session();
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(shared), None);
+    // SAFETY: methods on a live session with no input; no device is used.
+    unsafe { session.startRunning() };
+    parts.running = true;
+    autoreleasepool(|_| parts.observers = observe(&session, None, shared));
+    // SAFETY: a plain constructor.
+    let output = unsafe { AVCaptureVideoDataOutput::new() };
+    parts.delegate = Some(set_delegate(&output, shared));
+    (session, parts)
+}
+
+#[test]
+fn stop_session_twice_is_safe() {
+    let (shared, _receivers) = new_shared(size(64, 32), 1);
+    let (session, mut parts) = running_parts(&shared);
+    autoreleasepool(|_| parts.stop_session());
+    autoreleasepool(|_| parts.stop_session());
+    assert_eq!(parts.caught, 0);
+    // SAFETY: a getter on a live session.
+    assert!(!unsafe { session.isRunning() });
+    assert!(parts.observers.is_empty() && parts.delegate.is_none());
+}
+
+#[test]
+fn the_publisher_outlives_a_stop() {
+    let _flag = open_flag();
+    let (shared, mut receivers) = new_shared(size(64, 32), 2);
+    let guard = OpenGuard::acquire().unwrap();
+    let (_session, mut parts) = running_parts(&shared);
+    parts.open_guard = Some(guard);
+    autoreleasepool(|_| parts.stop_session());
+    // The one-camera guard is still held, and frames still reach every
+    // receiver.
+    assert!(OpenGuard::acquire().is_err());
+    let picture = bars(Layout::Bgra, size(64, 32), ColourRange::Full);
+    let test = packed_buffer(&picture.picture(), *b"BGRA");
+    on_pixel_buffer(&shared, &test.buffer, at(1));
+    for next in take_all(&mut receivers) {
+        assert!(next.is_ok());
+    }
+    drop(parts);
+    assert!(OpenGuard::acquire().is_ok());
+}
+
 #[test]
 fn tear_down_releases_the_one_camera_guard() {
     let _flag = open_flag();
@@ -182,8 +230,7 @@ fn disconnect_notification_reaches_every_receiver_and_sets_the_flag() {
         assert_eq!(next.err(), Some(not_found));
     }
     assert!(shared.disconnected.load(Ordering::Relaxed));
-    let hook = timeout_hook(String::new(), 0, Arc::clone(&shared.disconnected));
-    assert_eq!(hook(), Some(not_found));
+    assert_eq!(check_silence(&shared, shared.serial()), Some(not_found));
 }
 
 #[test]
