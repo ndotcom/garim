@@ -698,9 +698,14 @@ here. A reader's graph starting a real host has not been run.
   view from every architecture, with no expansion of environment strings,
   and uses it only when it names a file on a fixed local disk by drive
   letter (a network path would make the reader's process open a network
-  connection, which Garim's rule on networking forbids; a removable or
-  mapped drive is refused with it), holds no quotation mark and ends in
-  the host's file name. The names are provisional until the installer's
+  connection, which Garim's rule on networking forbids, and a mapped
+  drive is one; a removable drive is refused with it because the path
+  must name the same file for as long as the installation lasts, and
+  such a drive can go or change its letter while readers run), holds no
+  quotation mark and ends in the host's file name. The check reads the
+  path's text and the drive's type; a link inside the path is not
+  followed. Only an administrator writes the value and the directory it
+  names. The names are provisional until the installer's
   design (ADR-0019) and are defined once, in the generated header
   (`GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE`, `GARIM_HOST_FILE_NAME`,
   and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the

@@ -124,7 +124,12 @@ bool drive_is_fixed(const wchar_t *root) noexcept;
 // (ignoring case); `is_fixed` says the drive's root `X:\` is not a fixed
 // disk (a mapped network drive or a removable one: a host on a share would
 // make the consumer open a network connection, which Garim's no-network
-// rule forbids); or the line with its NUL exceeds kLineChars. The directory
+// rule forbids; the path must name the same file for as long as the
+// installation lasts, and a removable drive can go or change its letter
+// while readers run); or the line with its NUL exceeds kLineChars. The
+// check reads the path's text and the drive's type only: a link (a
+// junction, a symbolic link) inside the path is not followed. Only an
+// administrator writes the value and the directory it names. The directory
 // is the path up to its last backslash, keeping that backslash when what is
 // left is the drive's root.
 bool build_command_line(StartRequest &request, const wchar_t *file_name,

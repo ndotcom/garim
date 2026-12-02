@@ -539,9 +539,22 @@ jobs:
             ctest --test-dir build/$a -C Release --output-on-failure
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      # CTest prints nothing for a passing test; this shows whether the
+      # product step ran ("RAN here") or was skipped ("NOT TESTED here").
+      - name: host_start output x64 and x86
+        timeout-minutes: 2
+        run: |
+          foreach ($a in 'x64', 'x86') {
+            ctest --test-dir build/$a -C Release -R '^host_start$' -V
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: unit tests arm64
         if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64 == 'true'
         run: ctest --test-dir build/arm64 -C Release --output-on-failure
+      - name: host_start output arm64
+        if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64 == 'true'
+        timeout-minutes: 2
+        run: ctest --test-dir build/arm64 -C Release -R '^host_start$' -V
       - name: load_dll x64 and x86
         run: |
           build/x64/Release/load_dll.exe build/x64/Release/garim-camera-x64.dll

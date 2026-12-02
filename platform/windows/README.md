@@ -385,7 +385,12 @@ own beat, outside every lock. The decision then reads, in order:
    `DRIVE_FIXED`), no quote, ending in `garim-app.exe`. Nothing starting
    with `\\` (a share, `\\?\`, `\\.\`), no mapped network drive and no
    removable drive: a host on a share would make the consumer open a
-   network connection. The names are `GARIM_HOST_PATH_KEY`,
+   network connection, and the path must name the same file for as long as
+   the installation lasts, which a removable drive does not promise (it can
+   go, or come back under another letter, while readers run). The check
+   reads the path's text and the drive's type only: a link (a junction, a
+   symbolic link) inside the path is not followed. Only an administrator
+   writes the value and the directory it names. The names are `GARIM_HOST_PATH_KEY`,
    `GARIM_HOST_PATH_VALUE` and `GARIM_HOST_FILE_NAME` in the generated
    header, provisional until ADR-0019's installer design.
 
@@ -454,14 +459,19 @@ What is tested where:
   `CI` set, a missing variable, no shell window, an AppContainer that
   cannot be made, an HKLM key that cannot be written or a job that allows
   no breakaway fails the test instead of skipping it.
-- `host_start_test`, the product's whole step, on a CI runner only (`CI`
-  set and `GITHUB_ACTIONS` `true`; elsewhere it prints "NOT TESTED here"):
-  it creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
+- `host_start_test`, the product's whole step, on a GitHub-hosted runner
+  only (`CI` set, `GITHUB_ACTIONS` `true` and `RUNNER_ENVIRONMENT`
+  `github-hosted`; elsewhere it prints "NOT TESTED here" with the condition
+  that does not hold, and where it runs and passes it prints "RAN here"; CI
+  shows that line with `ctest -V`). A test killed from outside leaves the
+  key, and the next run then fails at "exists already" without writing,
+  which is why only a runner thrown away after the job runs it. It
+  creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
   failing without writing anything if the key exists already, and deletes
   both on every exit path; `product_start_step` must submit, the child must
   report the argument alone and this process as its parent, the word must
-  hold the stamp, and a second step inside the gap must be "not yet".
-  It is the only test that uses the module's process-wide pacing word.
+  hold the stamp, and a second step inside the gap must be "not yet" and
+  leave the process's handle count as it was. It is the only test that uses the module's process-wide pacing word.
 - `frame_source_test`: when a run wants a start, and what decides it
   (absence, served, decided, a new run); `frame_reader_test`: which
   placeholder, over the wait state and the word.
@@ -482,8 +492,10 @@ What is tested where:
   an administrator with account control on, at run level Limited (medium,
   the Limited type, the session's user, no refusal) and Highest (high, the
   Full type, refused). A real consumer's graph starting a real host is not
-  run. The DLL reference a start in flight holds is kept by review (a test
-  links the code statically).
+  run. The DLL reference a start in flight holds is not tested: a test
+  executable links the filter's code statically, so the pinned module
+  would be the test's own image, and Windows has no public count of a
+  module's references.
 
 `start_child` imports kernel32 alone, so it starts on `winsta0\Default` from
 a process in session 0 (the guest's SSH runs), which has no window station

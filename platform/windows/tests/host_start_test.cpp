@@ -16,9 +16,10 @@
 // desktop as an administrator with account control on (run level Limited:
 // medium, the Limited type, the session's user; Highest: high, the Full
 // type, refused). A real consumer's graph starting a real host is not run.
-// The module reference a start in flight holds is kept by review: a test
-// executable links the code statically, so the pin would be the test's own
-// image.
+// The module reference a start in flight holds is not tested: a test
+// executable links the filter's code statically, so the pinned module would
+// be the test's own image, and Windows has no public count of a module's
+// references.
 
 #include "check.h"
 #include "garim_transport.h"
@@ -1369,15 +1370,32 @@ void a_submitted_start_that_fails_clears_the_word_from_the_pool() {
   CHECK(g_pool_word.load() == 0);
 }
 
-// It writes HKEY_LOCAL_MACHINE\SOFTWARE\Garim and starts a process, so it
-// runs only on a CI runner: `CI` set and `GITHUB_ACTIONS` "true". Anywhere
-// else it prints why and does nothing, so no real machine is left a
-// HostPath naming a test child.
-bool on_a_ci_runner() {
-  char value[8] = {};
+bool env_is(const char *name, const char *expected) {
+  char value[32] = {};
   size_t length = 0;
-  return in_ci() && getenv_s(&length, value, "GITHUB_ACTIONS") == 0 &&
-         std::strcmp(value, "true") == 0;
+  return getenv_s(&length, value, name) == 0 &&
+         std::strcmp(value, expected) == 0;
+}
+
+// It writes HKEY_LOCAL_MACHINE\SOFTWARE\Garim and starts a process, so it
+// runs only on a GitHub-hosted runner, a machine thrown away after the job:
+// `CI` set, `GITHUB_ACTIONS` "true" and `RUNNER_ENVIRONMENT`
+// "github-hosted" (a self-hosted or local Actions runner sets the first two
+// and is a real machine). The guard deletes the key on every exit path it
+// sees, but a test killed from outside (a crash, CTest's timeout) cannot run
+// it and leaves the key; the next run then fails at "exists already" without
+// writing. Returns the first condition that does not hold, or nullptr.
+const char *not_on_a_hosted_runner() {
+  if (!in_ci()) {
+    return "CI is not set";
+  }
+  if (!env_is("GITHUB_ACTIONS", "true")) {
+    return "GITHUB_ACTIONS is not true";
+  }
+  if (!env_is("RUNNER_ENVIRONMENT", "github-hosted")) {
+    return "RUNNER_ENVIRONMENT is not github-hosted";
+  }
+  return nullptr;
 }
 
 // The product's key, created by this test or not touched at all: a key that
@@ -1422,19 +1440,44 @@ struct ProductKey {
   }
 };
 
+// The call inside the gap must be NotYet and open nothing it keeps. The
+// first, Submitted call is not measured: its work item opens and closes the
+// token, the environment and the child's handles on a pool thread, and
+// nothing public says when that item has ended. The child's report can
+// arrive before the work item closes the child's handles, so one
+// measurement here can still see that close; a step that kept a handle
+// would raise the count on every attempt, so one unchanged attempt out of
+// a bounded number decides it.
+bool a_step_in_the_gap_keeps_no_handle(uint64_t now, uint64_t gap) {
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    DWORD before = 0;
+    DWORD after = 0;
+    uint64_t again = 0;
+    Refusal reason = Refusal::None;
+    GetProcessHandleCount(GetCurrentProcess(), &before);
+    const StepOutcome outcome = product_start_step(now, gap, again, reason);
+    GetProcessHandleCount(GetCurrentProcess(), &after);
+    if (outcome != StepOutcome::NotYet || again != 0) {
+      std::printf("  inside the gap: outcome %d\n", static_cast<int>(outcome));
+      return false;
+    }
+    if (before != 0 && after == before) {
+      return true;
+    }
+    SwitchToThread();
+  }
+  std::printf("  inside the gap: the handle count changed on every attempt\n");
+  return false;
+}
+
 // The product's whole path: product_start_step reads the HKLM value, decides
 // on this process's token, stamps g_start_under_way and submits to the
 // thread pool, whose work item starts the child. g_start_pacing is the
 // module's process-wide word and this is the only test that uses it (every
 // other test passes a word of its own), so nothing before it has used the
-// gap; the second call, inside the gap, must be NotYet.
-void the_product_step_starts_the_child_named_by_hklm() {
-  if (!on_a_ci_runner()) {
-    std::printf("  NOT TESTED here: it writes HKEY_LOCAL_MACHINE\\SOFTWARE\\"
-                "Garim, only done on a CI runner (CI and GITHUB_ACTIONS=true)"
-                "\n");
-    return;
-  }
+// gap; the second call, inside the gap, must be NotYet and leave this
+// process's handle count as it was.
+void product_step_with_the_key_written() {
   Owned token(own_token(TOKEN_QUERY));
   const ReadFacts facts(token.handle);
   if (facts.refusal != Refusal::None || g_children.view == nullptr) {
@@ -1479,9 +1522,23 @@ void the_product_step_starts_the_child_named_by_hklm() {
   CHECK(expected == r.command_line);
   CHECK(r.parent_pid == GetCurrentProcessId());
   CHECK(stamp != 0 && g_start_under_way.load() == stamp);
-  uint64_t again = 0;
-  CHECK(product_start_step(static_cast<uint64_t>(now.QuadPart) + 1, gap, again,
-                           reason) == StepOutcome::NotYet);
+  CHECK(a_step_in_the_gap_keeps_no_handle(
+      static_cast<uint64_t>(now.QuadPart) + 1, gap));
+}
+
+void the_product_step_starts_the_child_named_by_hklm() {
+  if (const char *missing = not_on_a_hosted_runner()) {
+    std::printf("  NOT TESTED here: it writes HKEY_LOCAL_MACHINE\\SOFTWARE\\"
+                "Garim, only done on a GitHub-hosted runner (%s)\n",
+                missing);
+    return;
+  }
+  const int before = test::failures;
+  product_step_with_the_key_written(); // the key is deleted when it returns
+  if (test::failures == before) {
+    std::printf("  RAN here: the product's step started the child named by "
+                "HKLM\n");
+  }
 }
 
 // Starts start_job_helper, suspended, inside `job`, lets it call start()
