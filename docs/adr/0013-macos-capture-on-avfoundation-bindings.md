@@ -140,7 +140,18 @@ before:
   (ADR-0017), a failure arrives through the receivers as any capture
   error does. The handle only queues, may be called from any thread,
   and does nothing once the camera's drop has begun. Default: none.
-  No backend implements it yet; macOS follows, then Windows and Linux.
+  macOS implements it (2026-12-02): the camera's own serial queue stops
+  the session, drains its delegate, starts a new capture generation and
+  starts again on the same session, for the device with the same unique
+  id; when that id is gone, only a request of the user's opens another
+  camera, the one a fresh start would open (FFmpeg reads a USB camera's
+  id as containing its port, `libavdevice/avfoundation.m` L940 at
+  abbe8ec, so a camera moved to another port has another id; no project
+  read falls back to another camera, and Garim does only when the user
+  asks). A request acts only while no frame has arrived since the last
+  error, timeout or reopen; one caused by a device or a permission
+  change also waits out an interruption unless the device is known to
+  be gone. Windows and Linux follow.
   The shape follows OBS on macOS, whose source observes the device's
   disconnection and connection (`plugins/mac-avcapture/OBSAVCapture.m:52-58`
   at 6b65810), closes its device input on removal (`:1185-1218`) and
