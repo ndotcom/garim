@@ -277,11 +277,12 @@ impl Given {
     }
 }
 
-/// A path is printed into a tab-separated line, so it may hold neither a
-/// tab nor a newline.
+/// A path is printed into a tab-separated line, so it may hold no control
+/// character (tab, newline, carriage return, U+0085 and the rest) at which
+/// a line reader could split it.
 fn check_frame_path(path: &str) -> Result<(), String> {
-    if path.contains(['\t', '\n']) {
-        return Err(format!("a frame path holds a tab or a newline: {path:?}"));
+    if path.contains(char::is_control) {
+        return Err(format!("a frame path holds a control character: {path:?}"));
     }
     Ok(())
 }
@@ -343,15 +344,38 @@ fn parse_times(text: &str, count: usize) -> Result<Vec<Duration>, String> {
     Ok(times)
 }
 
-/// The time of frame `index` at `fps`, for each of `count` frames.
+/// The time of frame `index` at `fps`, for each of `count` frames, each
+/// strictly later than the one before: equal times would never age a lost
+/// track.
 fn times_at_fps(fps: f64, count: usize) -> Result<Vec<Duration>, String> {
-    (0..count)
-        .map(|index| duration_of(index as f64 / fps))
-        .collect()
+    let mut times: Vec<Duration> = Vec::with_capacity(count);
+    for index in 0..count {
+        let time = duration_of(index as f64 / fps)?;
+        if times.last().is_some_and(|last| *last >= time) {
+            return Err(format!(
+                "--fps {fps} gives frame {index} the same time as the frame before"
+            ));
+        }
+        times.push(time);
+    }
+    Ok(times)
 }
 
-/// The frame paths, from the arguments or from a `--list` file, whose
-/// lines lose a trailing `\r`.
+/// The frame paths of a `--list` file's text, one per line, each line
+/// without a trailing `\r`; an empty list is refused.
+fn paths_of_list(text: &str) -> Result<Vec<String>, String> {
+    let paths: Vec<String> = text
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
+        .collect();
+    if paths.is_empty() {
+        return Err("no frame given".to_owned());
+    }
+    paths.iter().try_for_each(|path| check_frame_path(path))?;
+    Ok(paths)
+}
+
+/// The frame paths, from the arguments or from a `--list` file.
 fn frame_paths(frames: &Frames) -> Result<Vec<String>, Failure> {
     let list = match frames {
         Frames::Paths(paths) => return Ok(paths.clone()),
@@ -359,15 +383,7 @@ fn frame_paths(frames: &Frames) -> Result<Vec<String>, Failure> {
     };
     let text = std::fs::read_to_string(list)
         .map_err(|error| Failure::Setup(format!("cannot read --list {list}: {error}")))?;
-    let paths: Vec<String> = text
-        .lines()
-        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_owned())
-        .collect();
-    paths
-        .iter()
-        .try_for_each(|path| check_frame_path(path))
-        .map_err(Failure::Usage)?;
-    Ok(paths)
+    paths_of_list(&text).map_err(Failure::Usage)
 }
 
 /// Each frame's time, computed before the first frame is read. Without
@@ -686,6 +702,46 @@ mod tests {
             times_at_fps(2.0, 2),
             Ok(vec![Duration::ZERO, Duration::from_millis(500)])
         );
+    }
+
+    #[test]
+    fn fps_too_large_for_distinct_times_is_refused() {
+        assert!(times_at_fps(1e12, 3).is_err());
+    }
+
+    #[test]
+    fn a_list_strips_carriage_returns() {
+        assert_eq!(
+            paths_of_list("a\r\nb\n"),
+            Ok(vec!["a".to_owned(), "b".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_list_line_with_a_tab_is_refused() {
+        assert!(paths_of_list("a\tb\n").is_err());
+    }
+
+    #[test]
+    fn an_empty_list_is_refused() {
+        assert_eq!(paths_of_list(""), Err("no frame given".to_owned()));
+    }
+
+    #[test]
+    fn a_box_at_the_integer_limits_does_not_overflow() {
+        let mut line = String::new();
+        push_box(&mut line, rect(i32::MAX, i32::MAX, u32::MAX, u32::MAX));
+        assert_eq!(line, " 2147483647 2147483647 6442450942 6442450942");
+    }
+
+    #[test]
+    fn frame_path_with_a_control_character_is_refused() {
+        for path in ["a\rb", "a\u{85}b", "a\u{0}b"] {
+            let mut words = args(BASE);
+            words.push(path.to_owned());
+            assert!(parse_args(&words).is_err(), "{path:?}");
+            assert!(paths_of_list(path).is_err(), "{path:?}");
+        }
     }
 
     #[test]
