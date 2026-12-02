@@ -705,7 +705,7 @@ mod tests {
         );
         assert_eq!(
             korean.label("state-strip-face-lost-image"),
-            "얼굴을 못 찾아서 고른 이미지를 보내고 있어요"
+            "얼굴을 못 찾아서 배경 이미지를 보내고 있어요"
         );
         assert_eq!(korean.label("state-badge-not-connected"), "연결 안 됨");
         assert_eq!(
