@@ -16,6 +16,14 @@
 //! its `reopening` reads, which the test clears as the stream's answer. A
 //! test makes a loop stand on a capture error by failing its fake capture,
 //! as the pipeline's own tests do.
+//!
+//! A reader's demand: the source answers `readers` from a cell the test
+//! sets (`None` unless the faults give one: today's reader path, kept by
+//! the loop's own signals), the signals' session can be set by the test
+//! too, and the keeper's clock is the real one plus an offset the test
+//! moves forward, never frozen (the window's passes and the lease are
+//! dated by the real clock). A test changes one of them and then waits for
+//! a turn that began after the change.
 
 #![expect(
     clippy::unwrap_used,
@@ -32,7 +40,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    Keeper, LoopSignals, LoopSource, LoopView, Phase, RetryCause, RetryHandle, StartError, Started,
+    Keeper, LoopSignals, LoopSource, LoopView, Phase, READER_START_SPACING, RetryCause,
+    RetryHandle, START_ALLOWANCE, StartError, Started, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_capture::Access;
@@ -68,6 +77,9 @@ enum Attempt {
     /// Calls `retry` with the cause through the handle from `attach`, then
     /// fails, as a source that breaks the handle's contract would.
     RetryThenFail(RetryCause, StageError),
+    /// Moves the keeper's clock forward by this much, then starts: a start
+    /// that waited (on a permission prompt) that long.
+    AdvanceThenStart(Duration),
 }
 
 type Attempts = Arc<dyn Fn(u64) -> Attempt + Send + Sync>;
@@ -116,6 +128,16 @@ struct Faults {
     access_hold: Option<Gate>,
     /// `access` panics while the flag is set.
     access_panics: Option<Arc<AtomicBool>>,
+    /// What the source's `readers` answers: `Some` of this cell's count,
+    /// or `None` without it.
+    demand: Option<Arc<Mutex<ReaderCount>>>,
+    /// The source's `readers` panics while the flag is set.
+    demand_panics: Option<Arc<AtomicBool>>,
+    /// The signals' session is this, from the start, instead of the fake
+    /// virtual camera's.
+    session: Option<Arc<Mutex<SessionState>>>,
+    /// The keeper's spacing of reader starts, instead of the default.
+    spacing: Option<Duration>,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -161,7 +183,12 @@ struct FakeSource {
     /// Told when the source is dropped: the keeper thread owns it, so this
     /// is that thread ending.
     dropped: mpsc::Sender<()>,
+    /// The offset of the keeper's clock from the real one.
+    clock: Clock,
 }
+
+/// The offset of the keeper's clock from the real one, moved only forward.
+type Clock = Arc<Mutex<Duration>>;
 
 impl Drop for FakeSource {
     fn drop(&mut self) {
@@ -278,6 +305,7 @@ impl LoopSource for FakeSource {
                 handle.expect("start before attach").retry(cause);
                 return Err(error);
             }
+            Attempt::AdvanceThenStart(by) => *self.clock.lock().unwrap() += by,
         }
         let setup = Setup {
             settings,
@@ -289,6 +317,7 @@ impl LoopSource for FakeSource {
             made: Arc::clone(&feed.made),
             panics: self.faults.signals_panic,
             readers: self.faults.readers.clone(),
+            session: self.faults.session.clone(),
             keeps_gate: self.faults.keeps_gate.clone(),
             keeps_hold: self.faults.keeps_hold.clone(),
         });
@@ -311,6 +340,16 @@ impl LoopSource for FakeSource {
         }
         *self.faults.access.lock().unwrap()
     }
+
+    fn readers(&self) -> Option<ReaderCount> {
+        if let Some(armed) = &self.faults.demand_panics {
+            assert!(!armed.load(Ordering::SeqCst), "scripted readers panic");
+        }
+        self.faults
+            .demand
+            .as_ref()
+            .map(|count| *count.lock().unwrap())
+    }
 }
 
 /// The contract of `LoopSignals`: `Unknown` and not kept until the output
@@ -319,6 +358,7 @@ struct FakeSignals {
     made: Made,
     panics: bool,
     readers: Option<Arc<Mutex<ReaderCount>>>,
+    session: Option<Arc<Mutex<SessionState>>>,
     keeps_gate: Option<Gate>,
     keeps_hold: Option<(Gate, Arc<AtomicBool>)>,
 }
@@ -336,6 +376,9 @@ impl LoopSignals for FakeSignals {
 
     fn session(&self) -> SessionState {
         assert!(!self.panics, "scripted signals panic");
+        if let Some(session) = &self.session {
+            return *session.lock().unwrap();
+        }
         self.made
             .get()
             .map_or(SessionState::NotStarted, |(signals, _)| signals.session())
@@ -368,6 +411,7 @@ struct Rig {
     retry: Retry,
     /// A message once the keeper thread dropped the source.
     source_dropped: mpsc::Receiver<()>,
+    clock: Clock,
 }
 
 fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
@@ -385,6 +429,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     let gate = Gate::default();
     let retry = Retry::default();
     let (dropped, source_dropped) = mpsc::channel();
+    let clock = Clock::default();
     let source = FakeSource {
         attempts,
         setups,
@@ -395,8 +440,15 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         closed: closed.clone(),
         retry: retry.clone(),
         dropped,
+        clock: Arc::clone(&clock),
     };
-    let keeper = Keeper::spawn(Box::new(source), initial).unwrap();
+    let offset = Arc::clone(&clock);
+    let timing = Timing {
+        now: Arc::new(move || Instant::now() + *offset.lock().unwrap()),
+        reader_start_spacing: faults.spacing.unwrap_or(READER_START_SPACING),
+        ..Timing::default()
+    };
+    let keeper = Keeper::spawn_with(Box::new(source), initial, timing).unwrap();
     Rig {
         keeper: Some(Arc::new(keeper)),
         feeds: received,
@@ -408,6 +460,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         faults,
         retry,
         source_dropped,
+        clock,
     }
 }
 
@@ -848,11 +901,14 @@ fn a_reader_leaving_while_hidden_stops_the_camera() {
     assert!(rig.capture_closed());
 }
 
-/// The keeper's behaviour when a source's signals answer `keeps_loop ==
-/// false` on an unknown count (this rig's `FakeSignals` carries its own
-/// copy of that rule): with the window hidden the loop stops, and nothing
-/// starts it again until the window is shown, since a stopped loop has no
-/// signals. The real source's rule itself is pinned by
+/// The keeper's behaviour on a source that answers `None` to `readers`
+/// (no reader demand: Windows and Linux) when its signals answer
+/// `keeps_loop == false` on an unknown count (this rig's `FakeSignals`
+/// carries its own copy of that rule): with the window hidden the loop
+/// stops, and nothing starts it again until the window is shown, since a
+/// stopped loop has no signals. With reader demand, a known count starts
+/// it again (`an_unknown_count_stops_a_loop_kept_only_by_a_reader_and_a_
+/// known_one_starts_it_again`). The real source's rule itself is pinned by
 /// `keeps_loop_is_true_only_for_a_known_count_above_zero` in
 /// `tests/source.rs`.
 #[test]
@@ -2406,4 +2462,882 @@ fn a_panicking_access_read_leaves_no_access() {
     rig.retry(RetryCause::User);
     let view = rig.wait(|view| view.start_error == Some(start_failed(MODEL)));
     assert_eq!(view.access, None);
+}
+
+// A reader's demand: a source that answers `readers` starts a loop for a
+// known count above zero while the window is not shown (ADR-0012 rule 2).
+
+/// The error a loop released for feeding nothing is recorded with.
+const NOT_FED: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Restart,
+};
+
+/// Just past [`START_ALLOWANCE`] and [`READER_START_SPACING`] alike.
+const PAST: Duration = Duration::from_secs(11);
+const _: () = assert!(
+    PAST.as_secs() > START_ALLOWANCE.as_secs() && PAST.as_secs() > READER_START_SPACING.as_secs()
+);
+
+impl Rig {
+    /// Moves the keeper's clock forward by `by`; the next turn reads it.
+    fn advance(&self, by: Duration) {
+        *self.clock.lock().unwrap() += by;
+    }
+
+    /// Sets what the source's `readers` answers, then waits for a turn
+    /// that began after it.
+    fn readers_now(&self, count: ReaderCount) {
+        let cell = self.faults.demand.as_ref().expect("a source with readers");
+        *cell.lock().unwrap() = count;
+        self.wait_turn();
+    }
+
+    /// Sets the session the loops' signals report, then waits for a turn
+    /// that began after it.
+    fn session_now(&self, session: SessionState) {
+        let cell = self.faults.session.as_ref().expect("a scripted session");
+        *cell.lock().unwrap() = session;
+        self.wait_turn();
+    }
+
+    /// Waits for the loop to be released for feeding nothing.
+    fn released(&self) -> LoopView {
+        self.wait(|view| view.phase == Phase::Idle && view.start_error.is_some())
+    }
+}
+
+/// A rig, never shown, whose source answers `readers` with `count`, whose
+/// loops' session reads `session`, starting as `attempts` and `setups`
+/// say, with `faults` besides.
+fn reader_rig_with(
+    attempts: Attempts,
+    setups: Setups,
+    count: ReaderCount,
+    session: SessionState,
+    faults: Faults,
+) -> Rig {
+    rig_faulty(
+        attempts,
+        setups,
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            demand: Some(Arc::new(Mutex::new(count))),
+            session: Some(Arc::new(Mutex::new(session))),
+            ..faults
+        },
+    )
+}
+
+/// A never-shown rig whose source answers `count` and whose loops feed.
+fn reader_rig(count: ReaderCount) -> Rig {
+    reader_rig_attempting(Arc::new(|_| Attempt::Start), count)
+}
+
+fn reader_rig_attempting(attempts: Attempts, count: ReaderCount) -> Rig {
+    reader_rig_with(
+        attempts,
+        Arc::new(|_| Setup::default()),
+        count,
+        SessionState::Owner,
+        Faults::default(),
+    )
+}
+
+/// A never-shown rig whose source answers `Known(1)` and whose loops feed
+/// nothing (`session`), with the spacing `spacing`.
+fn stalling(session: SessionState, spacing: Option<Duration>) -> Rig {
+    reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        session,
+        Faults {
+            spacing,
+            ..Faults::default()
+        },
+    )
+}
+
+#[test]
+fn a_known_count_starts_a_loop_with_the_window_hidden() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    let view = rig.running(1);
+    assert_eq!(view.readers, ReaderCount::Known(1));
+    rig.feed();
+    assert_eq!(rig.starts(), 1);
+}
+
+/// Three turns with the window never shown, then the starts made.
+fn starts_after_three_turns(rig: &Rig) -> usize {
+    rig.turns(3);
+    assert_eq!(rig.view().phase, Phase::Idle);
+    rig.starts()
+}
+
+#[test]
+fn an_unknown_count_starts_nothing() {
+    let rig = reader_rig(ReaderCount::Unknown);
+    assert_eq!(starts_after_three_turns(&rig), 0);
+}
+
+#[test]
+fn a_count_of_zero_starts_nothing() {
+    let rig = reader_rig(ReaderCount::Known(0));
+    assert_eq!(starts_after_three_turns(&rig), 0);
+}
+
+#[test]
+fn a_spurious_trigger_does_not_open_the_camera() {
+    for count in [ReaderCount::Unknown, ReaderCount::Known(0)] {
+        let rig = reader_rig(count);
+        assert_eq!(starts_after_three_turns(&rig), 0, "{count:?}");
+        assert_eq!(rig.closed(), 0);
+    }
+    // A failed "not found" start standing, a camera arriving and the count
+    // unknown: the retry makes no demand, and an unknown count is none.
+    let rig = reader_rig_attempting(failing_once_with(NOT_FOUND), ReaderCount::Unknown);
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.retry(RetryCause::Device);
+    assert_eq!(
+        starts_after_three_turns(&rig),
+        1,
+        "a retry opened the camera"
+    );
+}
+
+#[test]
+fn an_unknown_count_stops_a_loop_kept_only_by_a_reader_and_a_known_one_starts_it_again() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.advance(PAST);
+    rig.readers_now(ReaderCount::Unknown);
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    assert_eq!(view.start_error, None, "a plain stop recorded a failure");
+    assert_eq!(rig.closed(), 1);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(2);
+}
+
+#[test]
+fn a_reader_started_loop_is_not_stopped_while_its_virtual_camera_starts() {
+    let mut rig = stalling(SessionState::NotStarted, None);
+    rig.running(1);
+    rig.feed();
+    for session in [
+        SessionState::NotStarted,
+        SessionState::NotFeeding,
+        SessionState::Unknown,
+        SessionState::Owner,
+    ] {
+        rig.session_now(session);
+        rig.wait_turn();
+        assert_eq!(rig.view().phase, Phase::Running, "{session:?}");
+    }
+    assert_eq!((rig.starts(), rig.closed()), (1, 0));
+}
+
+#[test]
+fn a_start_that_waited_longer_than_the_allowance_gets_its_full_allowance() {
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::AdvanceThenStart(Duration::from_secs(15))),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::NotFeeding,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.turns(3);
+    assert_eq!(rig.view().phase, Phase::Running, "released for the wait");
+    rig.advance(Duration::from_secs(9));
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "released too early");
+    rig.advance(Duration::from_secs(2));
+    assert_eq!(rig.released().start_error, Some(ended_by_itself(NOT_FED)));
+}
+
+#[test]
+fn a_loop_that_never_feeds_is_released_after_the_start_allowance() {
+    let mut rig = stalling(SessionState::NotFeeding, None);
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running);
+    rig.advance(PAST);
+    let view = rig.released();
+    assert_eq!(view.start_error, Some(ended_by_itself(NOT_FED)));
+    assert_eq!((rig.starts(), rig.closed()), (1, 1));
+    assert!(rig.capture_closed());
+}
+
+#[test]
+fn a_brief_not_feeding_in_a_running_loop_does_not_release_it() {
+    let mut rig = stalling(SessionState::Owner, None);
+    rig.running(1);
+    rig.feed();
+    rig.advance(Duration::from_secs(30));
+    rig.turns(2);
+    rig.session_now(SessionState::NotFeeding);
+    rig.session_now(SessionState::Owner);
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running);
+    assert_eq!(rig.closed(), 0);
+}
+
+#[test]
+fn a_loop_that_stops_feeding_for_longer_than_the_allowance_is_released() {
+    let mut rig = stalling(SessionState::Owner, None);
+    rig.running(1);
+    rig.feed();
+    rig.advance(Duration::from_secs(30));
+    rig.turns(2);
+    rig.session_now(SessionState::NotFeeding);
+    rig.advance(Duration::from_secs(9));
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "released too early");
+    rig.advance(Duration::from_secs(2));
+    assert_eq!(rig.released().start_error, Some(ended_by_itself(NOT_FED)));
+}
+
+/// An unknown session says nothing either way: it neither starts nor
+/// clears the timer that runs, so a loop that went from not feeding to
+/// unknown is still released when the allowance ends.
+#[test]
+fn an_unknown_session_does_not_restart_the_allowance() {
+    let mut rig = stalling(SessionState::NotFeeding, None);
+    rig.running(1);
+    rig.feed();
+    rig.advance(Duration::from_secs(9));
+    rig.session_now(SessionState::Unknown);
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running, "released too early");
+    rig.advance(Duration::from_secs(2));
+    assert_eq!(rig.released().start_error, Some(ended_by_itself(NOT_FED)));
+}
+
+/// The window, hidden, calls `not_shown` on every logic pass: none of those
+/// calls may re-arm what the keeper recorded.
+fn not_shown_on_every_turn(rig: &Rig, turns: usize) {
+    for _ in 0..turns {
+        rig.keeper().not_shown();
+        rig.wait_turn();
+    }
+}
+
+#[test]
+fn a_loop_released_for_feeding_nothing_is_not_restarted_by_a_standing_count() {
+    let mut rig = stalling(SessionState::NotFeeding, Some(Duration::ZERO));
+    rig.running(1);
+    rig.feed();
+    rig.advance(PAST);
+    rig.released();
+    not_shown_on_every_turn(&rig, 5);
+    assert_eq!(rig.starts(), 1, "the standing count restarted it");
+}
+
+#[test]
+fn repeated_not_shown_calls_do_not_rearm_a_failed_start() {
+    let rig = reader_rig_with(
+        failing_once(),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults {
+            spacing: Some(Duration::ZERO),
+            ..Faults::default()
+        },
+    );
+    rig.wait(|view| view.start_error.is_some());
+    not_shown_on_every_turn(&rig, 5);
+    assert_eq!(rig.starts(), 1, "a not_shown call re-armed the start");
+}
+
+#[test]
+fn a_released_loop_is_started_again_by_a_new_demand_and_by_the_window() {
+    let mut rig = stalling(SessionState::NotFeeding, None);
+    rig.running(1);
+    rig.feed();
+    rig.advance(PAST);
+    rig.released();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(2);
+    rig.feed();
+    rig.advance(PAST);
+    rig.wait(|view| view.phase == Phase::Idle && rig.starts() == 2);
+    rig.show();
+    rig.running(3);
+}
+
+#[test]
+fn a_driver_that_leaves_and_returns_restarts_the_readers_loop() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.advance(PAST);
+    // The device goes: the watch's count turns unknown within one look.
+    *rig.faults.session.as_ref().unwrap().lock().unwrap() = SessionState::DriverAbsent;
+    rig.readers_now(ReaderCount::Unknown);
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    assert_eq!(view.start_error, None, "a plain stop recorded a failure");
+    *rig.faults.session.as_ref().unwrap().lock().unwrap() = SessionState::Owner;
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(2);
+}
+
+#[test]
+fn a_driver_absent_with_a_standing_count_is_released_not_restarted() {
+    let mut rig = stalling(SessionState::DriverAbsent, None);
+    rig.running(1);
+    rig.feed();
+    for _ in 0..3 {
+        rig.advance(PAST);
+        rig.turns(2);
+    }
+    assert_eq!(rig.starts(), 1, "restarted by the standing count");
+    let view = rig.view();
+    assert_eq!(view.phase, Phase::Idle);
+    assert_eq!(view.start_error, Some(ended_by_itself(NOT_FED)));
+}
+
+/// Makes the count go to zero and back, past the spacing, `times` times.
+fn flicker(rig: &Rig, times: usize) {
+    for _ in 0..times {
+        rig.readers_now(ReaderCount::Known(0));
+        rig.advance(PAST);
+        rig.readers_now(ReaderCount::Known(1));
+        rig.turns(2);
+    }
+}
+
+/// A rig whose first loop dies at once with `error`, started for a reader
+/// with the window `shown` or not, once the death was recorded.
+fn reader_loop_died_with(error: StageError, shown: bool) -> Rig {
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(move |k| Setup {
+            camera_fails: (k == 0).then_some(error),
+            ..Setup::default()
+        }),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    if shown {
+        rig.show();
+    }
+    rig.feed();
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert_eq!(view.start_error, Some(ended_by_itself(error)));
+    rig
+}
+
+#[test]
+fn a_reader_flicker_does_not_restart_a_loop_that_died_by_itself() {
+    for shown in [false, true] {
+        let rig = reader_loop_died_with(OUTPUT_FATAL, shown);
+        flicker(&rig, 2);
+        assert_eq!(rig.starts(), 1, "shown {shown}");
+    }
+}
+
+/// Such a loop carries the same error a release is recorded with: the
+/// keeper tells them apart by its own record, not by the error.
+#[test]
+fn a_loop_that_died_of_an_output_restart_is_not_rearmed_by_a_reader_edge() {
+    let rig = reader_loop_died_with(NOT_FED, false);
+    flicker(&rig, 2);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_start_held_by_the_spacing_reads_as_starting_in_the_tray() {
+    use garim_app::view_model::Row;
+    use garim_app::view_model::tray::{Glyph, tray_view};
+    use garim_app::window::pass::{facts, shown_liveness};
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Unknown);
+    rig.wait(|view| view.phase == Phase::Idle);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    let view = rig.view();
+    assert_eq!(rig.starts(), 1, "the spacing did not hold the start");
+    assert_eq!((view.phase, view.start_error), (Phase::Idle, None));
+    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+    assert_eq!(
+        garim_app::view_model::window_view(&facts).row,
+        Row::Starting
+    );
+    assert_eq!(tray_view(&facts, false).glyph, Glyph::HollowMask);
+}
+
+#[test]
+fn a_standing_count_does_not_rearm_a_failed_start() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.advance(PAST);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn a_count_that_passed_zero_rearms_a_failed_start() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(PAST);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn unknown_then_known_is_not_a_new_demand() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.readers_now(ReaderCount::Unknown);
+    rig.advance(PAST);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn showing_the_window_rearms_a_start_a_reader_made_that_failed() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// The first show's start fails: its record carries the epoch that show
+/// grew, so the next turns do not take it for a new demand.
+#[test]
+fn the_first_show_grows_the_epoch_before_any_start() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(0));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 0);
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the failure was taken for a new demand");
+}
+
+#[test]
+fn not_shown_then_shown_before_a_turn_still_rearms_once() {
+    let rig = reader_rig_attempting(
+        Arc::new(|k| match k {
+            0 => Attempt::HoldThenFail(ABSENT),
+            1 => Attempt::Fail(ABSENT),
+            _ => Attempt::Start,
+        }),
+        ReaderCount::Known(0),
+    );
+    rig.show();
+    // The keeper thread is inside the start: no turn can see the hide.
+    rig.gate.wait_entered();
+    rig.answers(Keeper::not_shown);
+    rig.show();
+    rig.gate.open();
+    rig.wait(|view| rig.starts() == 2 && view.start_error.is_some());
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn reader_caused_starts_are_paced() {
+    let mut rig = reader_rig_attempting(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::AdvanceThenStart(Duration::from_secs(5))
+            } else {
+                Attempt::Start
+            }
+        }),
+        ReaderCount::Known(1),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Unknown);
+    rig.wait(|view| view.phase == Phase::Idle);
+    rig.readers_now(ReaderCount::Known(1));
+    // Nine seconds after the first start BEGAN (it took five).
+    rig.advance(Duration::from_secs(4));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1, "a second start inside the spacing");
+    // Eleven seconds after it began, six after it returned.
+    rig.advance(Duration::from_secs(2));
+    rig.running(2);
+}
+
+#[test]
+fn a_start_for_the_shown_window_is_never_paced() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Unknown);
+    rig.wait(|view| view.phase == Phase::Idle);
+    rig.show();
+    rig.running(2);
+}
+
+#[test]
+fn a_restart_after_an_unknown_turn_of_a_loop_older_than_the_spacing_is_not_paced() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.advance(PAST);
+    rig.readers_now(ReaderCount::Unknown);
+    rig.wait(|view| view.phase == Phase::Idle);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(2);
+}
+
+#[test]
+fn a_permission_answer_restarts_a_readers_start_without_waiting_for_the_spacing() {
+    let rig = reader_rig_attempting(failing_once_with(PERMISSION), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "the spacing held the answer's start");
+    assert_eq!(rig.view().phase, Phase::Running);
+}
+
+#[test]
+fn an_arriving_camera_restarts_a_readers_start_without_waiting_for_the_spacing() {
+    let rig = reader_rig_attempting(failing_once_with(NOT_FOUND), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "the spacing held the arrival's start");
+    assert_eq!(rig.view().phase, Phase::Running);
+}
+
+/// A new demand is a reason to try again, also while the window is shown
+/// on the failed start's row.
+#[test]
+fn a_reader_arriving_rearms_a_failed_start_of_the_shown_window() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(0));
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// The Windows shape: the source answers `None`, so a count above zero in
+/// the loop's signals starts nothing while the window is not shown.
+#[test]
+fn a_source_without_reader_demand_starts_nothing_for_a_reader() {
+    let rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        ..Faults::default()
+    });
+    assert_eq!(starts_after_three_turns(&rig), 0);
+}
+
+#[test]
+fn the_views_count_is_the_keepers_copy_with_no_loop() {
+    let rig = reader_rig_attempting(Arc::new(|_| Attempt::Fail(ABSENT)), ReaderCount::Known(2));
+    rig.wait(|view| view.start_error.is_some());
+    rig.wait_turn();
+    let view = rig.view();
+    assert_eq!(
+        (view.phase, view.readers),
+        (Phase::Idle, ReaderCount::Known(2))
+    );
+    rig.readers_now(ReaderCount::Known(0));
+    assert_eq!(rig.view().readers, ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Unknown);
+    assert_eq!(rig.view().readers, ReaderCount::Unknown);
+}
+
+#[test]
+fn the_views_count_with_a_loop_is_the_keepers_copy_with_the_session_overrides() {
+    let mut rig = reader_rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::HoldThenStart
+            } else {
+                Attempt::Start
+            }
+        }),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(2),
+        SessionState::Owner,
+        Faults {
+            // The loop's own signals say otherwise: the view must not ask
+            // them on a source that answers `readers`.
+            readers: Some(Arc::new(Mutex::new(ReaderCount::Known(9)))),
+            ..Faults::default()
+        },
+    );
+    rig.gate.wait_entered();
+    // Inside the start the copy is still the raw count from before it.
+    let view = rig.answers(Keeper::view);
+    assert_eq!(
+        (view.phase, view.readers),
+        (Phase::Starting, ReaderCount::Known(2))
+    );
+    rig.gate.open();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(2));
+    for (session, shown) in [
+        (SessionState::DriverAbsent, ReaderCount::Known(0)),
+        (SessionState::NotFeeding, ReaderCount::Unknown),
+        (SessionState::NotStarted, ReaderCount::Unknown),
+        (SessionState::Owner, ReaderCount::Known(2)),
+        (SessionState::NotOwner, ReaderCount::Known(2)),
+    ] {
+        rig.session_now(session);
+        assert_eq!(rig.view().readers, shown, "{session:?}");
+    }
+}
+
+/// The log line is pinned by a unit test in `keeper.rs`, on the calling
+/// thread; here, that the keeper reads it as unknown and lives.
+#[test]
+fn a_panicking_readers_call_reads_as_unknown_and_is_logged_once() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults {
+            demand_panics: Some(Arc::clone(&armed)),
+            ..Faults::default()
+        },
+    );
+    // A loop that only the reader keeps: an ignored panic would keep it.
+    rig.running(1);
+    rig.feed();
+    armed.store(true, Ordering::SeqCst);
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    // Unknown, not zero: the copy says so, and no failure is recorded.
+    assert_eq!(view.readers, ReaderCount::Unknown);
+    assert_eq!(view.start_error, None);
+    assert_eq!((rig.starts(), rig.closed()), (1, 1));
+    assert_eq!(
+        starts_after_three_turns(&rig),
+        1,
+        "an unknown count started it"
+    );
+    rig.show();
+    rig.running(2);
+}
+
+/// On a source that answers the count, a loop that died by itself while
+/// the window was not shown waits for the user when the window opens: the
+/// window's return, like a new demand, does not re-arm it.
+#[test]
+fn a_loop_that_died_by_itself_while_hidden_waits_for_the_user_when_the_window_opens_for_a_reader() {
+    let rig = reader_loop_died_with(OUTPUT_FATAL, false);
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "opening the window restarted it");
+    assert_eq!(rig.view().start_error, Some(ended_by_itself(OUTPUT_FATAL)));
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+#[test]
+fn the_camera_is_closed_when_the_last_reader_leaves() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    assert!(rig.capture_closed());
+}
+
+/// A panic in `readers` from a source that never answered `Some` keeps it
+/// on today's path: a reader still keeps its loop through the loop's own
+/// signals, and the panic does not move it onto the reader's path, where
+/// an unknown count would stop the loop.
+#[test]
+fn a_readers_call_that_panics_before_any_answer_keeps_the_source_off_the_readers_path() {
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        demand_panics: Some(Arc::new(AtomicBool::new(true))),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(3);
+    assert_eq!(
+        rig.view().phase,
+        Phase::Running,
+        "the panic stopped the loop"
+    );
+    assert_eq!(rig.closed(), 0);
+}
+
+/// A start an event re-armed leaves no failure standing once it succeeds:
+/// later reader starts are spaced as any new demand is.
+#[test]
+fn a_start_an_event_rearmed_leaves_later_reader_starts_paced() {
+    let mut rig = reader_rig_attempting(failing_once_with(PERMISSION), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.retry(RetryCause::Permission);
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(
+        rig.starts(),
+        2,
+        "the old failure's retry skipped the spacing"
+    );
+}
+
+/// A loop that died by itself while a reader read is re-armed by the user
+/// only: hiding the window ends a demand and must not start it again for
+/// the standing count, with no window on screen.
+#[test]
+fn hiding_the_window_does_not_restart_a_loop_that_died_by_itself_for_a_reader() {
+    let rig = reader_loop_died_with(OUTPUT_FATAL, true);
+    rig.keeper().not_shown();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "restarted behind a hidden window");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+/// On a source without reader demand (Windows, Linux) a loop that died by
+/// itself while the window was not shown waits for the user when the
+/// window opens, as it did before reader demand existed.
+#[test]
+fn a_loop_that_died_while_hidden_waits_for_the_user_when_the_window_opens() {
+    let mut rig = rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|k| Setup {
+            // The clock panics on frame 1's age: the output thread ends.
+            clock_panics_at: (k == 0).then_some(1000),
+            ..Setup::default()
+        }),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(2);
+    assert_eq!(
+        rig.view().phase,
+        Phase::Running,
+        "the reader did not keep it"
+    );
+    rig.last_feed().deliver(1, 1000);
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "opening the window restarted it");
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// While a reader's start waits on the system's permission prompt the
+/// keeper takes no turn, so its count is not refreshed: the menu bar's
+/// Quit stays refused for as long as the prompt stands, even after the
+/// count went to zero. Pins today's behaviour (stated for the maintainer).
+#[test]
+fn quit_during_a_readers_start_blocked_on_the_prompt_is_refused() {
+    use garim_app::view_model::tray::quit_allowed;
+    use garim_app::window::pass::{facts, shown_liveness};
+    let rig = reader_rig_attempting(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::HoldThenStart
+            } else {
+                Attempt::Start
+            }
+        }),
+        ReaderCount::Known(1),
+    );
+    rig.gate.wait_entered();
+    let quit = || {
+        let view = rig.answers(Keeper::view);
+        assert_eq!(view.phase, Phase::Starting);
+        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+        quit_allowed(facts.readers, facts.loop_exists_or_starting)
+    };
+    assert!(!quit(), "a Quit cut a reader's start");
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(0);
+    assert!(!quit(), "the count was refreshed during the start");
+    rig.gate.open();
+}
+
+/// A count that flaps between zero and one on every turn makes at most one
+/// start per spacing: the first, then none until the spacing has passed
+/// since that start began, then one more.
+#[test]
+fn a_count_flapping_every_turn_starts_at_most_once_per_spacing() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    for _ in 0..3 {
+        rig.readers_now(ReaderCount::Known(0));
+        rig.readers_now(ReaderCount::Known(1));
+    }
+    rig.turns(2);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "a flap started the camera inside the spacing"
+    );
+    rig.advance(PAST);
+    rig.running(2);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// A reader's start, with the window never shown, that found no camera:
+/// the tray reads the "no camera" row with the dotted mask, not resting.
+#[test]
+fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
+    use garim_app::view_model::Row;
+    use garim_app::view_model::tray::{Glyph, tray_view};
+    use garim_app::window::pass::{facts, shown_liveness};
+    let rig = reader_rig_attempting(
+        Arc::new(|_| Attempt::Fail(NO_CAMERA)),
+        ReaderCount::Known(1),
+    );
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.start_error, Some(start_failed(NO_CAMERA)));
+    let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+    assert_eq!(
+        garim_app::view_model::window_view(&facts).row,
+        Row::NoCamera
+    );
+    let shown = tray_view(&facts, false);
+    assert_eq!(shown.glyph, Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-no-camera");
 }

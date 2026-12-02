@@ -9,9 +9,14 @@
 //! [`Keeper::not_shown`] when it knows it is not visible. The keeper thread
 //! owns the [`Pipeline`]; the window reads a copy of what it needs with
 //! [`Keeper::view`] and takes the preview's reader with
-//! [`Keeper::take_preview`]. Starting the host or the camera for a reader
-//! while the window is hidden is ADR-0012 rule 2 (the lifecycle, a later
-//! phase), not this module.
+//! [`Keeper::take_preview`]. Where the source answers the reader count
+//! ([`LoopSource::readers`]), a known count above zero also asks for a loop
+//! while the window is not shown, and the keeper starts it (ADR-0012 rule
+//! 2 and its amendment on a reader's demand): an unknown count never does,
+//! starts for a new demand made while the window is not shown are spaced
+//! by [`READER_START_SPACING`], and a loop a reader keeps that feeds Garim
+//! Camera nothing is released after [`START_ALLOWANCE`]. Starting the host
+//! process itself is not this module's.
 //!
 //! Why a lease: the toolkit cannot always say that the window was
 //! minimised. egui-winit 0.37 refreshes its `minimized` field on every
@@ -57,12 +62,17 @@
 //!
 //! Retries: [`Keeper::retry`] and the source's [`RetryHandle`] count a
 //! [`RetryCause`] and wake the keeper; they open nothing and make no
-//! demand. A failed start is tried again when the window's demand ended
-//! and returned, or when a cause that fits its error counted up since the
-//! counts copied before that start (`may_start`, `rearms`); a loop that
-//! ended by itself only for the user. A running loop that is wanted and
-//! whose status shows a capture error standing (`Status::capture_standing`)
-//! gets a retry that fits that error as one call of [`Started::reopen`]
+//! demand. A failed start, or a loop released for feeding nothing, is
+//! tried again when the window's demand ended and returned, for a new
+//! reader demand (a count known to be zero, then known above zero), or
+//! when a cause that fits its error counted up since the counts copied
+//! before that start (`may_start`, `rearms`); a loop that ended by itself
+//! only for the user's retry, or for the window's demand ending and
+//! returning, never for a reader's demand or the window's first return
+//! after it died while the window was not shown. A standing count re-arms
+//! nothing. A running loop that is wanted and whose status shows a capture
+//! error standing (`Status::capture_standing`) gets a retry that fits
+//! that error as one call of [`Started::reopen`]
 //! (the user's fits any error, a permission answer a permission error, a
 //! camera that arrived a "not found" only): the turn compares the counts copied in its look with those the loop last
 //! saw a reopen at (or was started at), calls once with the cause it picks,
@@ -84,8 +94,11 @@
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
 //!   of a reader or of the signals;
 //! - a start that failed is not tried again until the window's demand ended
-//!   and returned, or a retry that fits it was made (`may_start`); the
-//!   keeper never retries by itself;
+//!   and returned, a reader's count went from a known zero to a known count
+//!   above zero, or a retry that fits it was made (`may_start`); the keeper
+//!   never retries on a timer or for a count that stands;
+//! - no loop is started on an unknown reader count, and a loop that only a
+//!   reader wants stops on the turn the count reads unknown;
 //! - the policy of the last frame the transport accepted (handed to the
 //!   driver, which a reader may still hold) stays known after its loop is
 //!   gone, until a newer loop sends a frame ([`LoopView::published`]), so
@@ -122,6 +135,74 @@ const KEEPER_FATAL: StageError = StageError {
     stage: Stage::Output,
     recovery: Recovery::Fatal,
 };
+
+/// How long a loop started or kept for a reader may feed Garim Camera
+/// nothing before it is released: from the start's return, or from the
+/// first turn that found it not feeding after it fed. A STAND-IN: the one
+/// figure in the repository for "a host has started and has not fed yet"
+/// is the Windows filter's start-up allowance (`kStartAllowanceMs`,
+/// `platform/windows/src/frame_source.h`), which is not measured and
+/// covers a host's whole start-up, so it bounds what is bounded here from
+/// above. ADR-0012 rule 1 sets that allowance from the start-up time phase
+/// 2 measures; this value follows it.
+pub const START_ALLOWANCE: Duration = Duration::from_secs(10);
+
+/// The least time between the beginnings of two starts made while the
+/// window is not shown for a new demand: ADR-0021's filter starts the host
+/// at most once in ten seconds, after launchd's `ThrottleInterval`. A
+/// start a retry cause re-armed, and a start for the shown window, are not
+/// held by it.
+pub const READER_START_SPACING: Duration = Duration::from_secs(10);
+
+/// The error a loop released for feeding Garim Camera nothing is recorded
+/// with: the transport's own "not feeding" error is of this stage and
+/// recovery (`garim-vcam`'s macOS transport).
+const NOT_FED: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Restart,
+};
+
+/// The keeper's durations and its clock. For tests; [`Keeper::spawn`] uses
+/// the default.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Timing {
+    /// [`START_ALLOWANCE`] by default.
+    pub start_allowance: Duration,
+    /// [`READER_START_SPACING`] by default.
+    pub reader_start_spacing: Duration,
+    /// The one place the keeper takes its time from; `Instant::now` outside
+    /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
+    /// `new_reader_demand`) take time or durations as arguments and read no
+    /// clock. A test passes the real clock plus an offset it scripts, so it
+    /// can show which instant the keeper stores (a start's beginning for the
+    /// spacing; the return of `start` for the allowance; the first turn that
+    /// found a loop not feeding) without sleeping. A test that moves this
+    /// clock forward must not also rely on the real pass lease: a pass's
+    /// time comes from the window ([`Keeper::shown`]), not from here, so an
+    /// offset larger than [`PASS_LEASE`] makes a pass dated by the real
+    /// clock lapse at once.
+    pub now: Arc<dyn Fn() -> Instant + Send + Sync>,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            start_allowance: START_ALLOWANCE,
+            reader_start_spacing: READER_START_SPACING,
+            now: Arc::new(Instant::now),
+        }
+    }
+}
+
+impl std::fmt::Debug for Timing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Timing")
+            .field("start_allowance", &self.start_allowance)
+            .field("reader_start_spacing", &self.reader_start_spacing)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Where a frame loop comes from.
 ///
@@ -202,6 +283,19 @@ pub trait LoopSource: Send {
     /// Contract: it never asks the user, never blocks, and is cheap: it
     /// reads what the last start learned.
     fn access(&self) -> Option<Access> {
+        None
+    }
+
+    /// The count of applications reading Garim Camera, from the one watch
+    /// of this process, readable with or without a loop; `None` when this
+    /// source lets no reader start a loop (no watch, or a system where that
+    /// is not turned on). Called once per turn on the keeper's thread with
+    /// no lock held; it must not block. A panic is caught and logged once;
+    /// once the source has answered `Some`, it reads as
+    /// `Some(ReaderCount::Unknown)`; before that, as `None`, so a source
+    /// that never answered stays off the reader's path. The default is
+    /// `None`.
+    fn readers(&self) -> Option<ReaderCount> {
         None
     }
 }
@@ -298,9 +392,10 @@ pub trait LoopSignals: Send + Sync {
     /// Whether this host's frames are the ones Garim Camera shows.
     fn session(&self) -> SessionState;
     /// Whether a reader needs this loop to keep running while the window is
-    /// not shown. How an unknown reader count is read is the transport's to
-    /// decide later (see `ReaderCount::Unknown`'s doc in `garim-vcam`); the
-    /// real source answers false on an unknown count, provisionally.
+    /// not shown. Asked only of a loop whose source answers `None` to
+    /// [`LoopSource::readers`]; where the source answers the count, the
+    /// keeper decides from that count and the loop's session instead. The
+    /// real source answers false on an unknown count.
     fn keeps_loop(&self) -> bool;
 }
 
@@ -327,7 +422,12 @@ pub struct LoopView {
     /// The status of the current or the stopping loop, read now; `None`
     /// with no loop.
     pub status: Option<Status>,
-    /// The loop's reader count; `Unknown` without a loop.
+    /// How many applications read Garim Camera. From a source that answers
+    /// [`LoopSource::readers`]: the keeper's copy of that count, with or
+    /// without a loop, as of its last turn; while a loop runs, `Known(0)`
+    /// when its session is `DriverAbsent` and `Unknown` while it is
+    /// `NotFeeding` or `NotStarted`. Otherwise the loop's own count
+    /// ([`LoopSignals::readers`]), `Unknown` without a loop.
     pub readers: ReaderCount,
     /// The loop's session state; `Unknown` without a loop.
     pub session: SessionState,
@@ -370,8 +470,9 @@ pub struct LoopView {
 pub struct StartError {
     /// The error the start returned, or the one the loop ended with.
     pub error: StageError,
-    /// A loop that ended by itself, so its camera had been opened; `false`
-    /// for a start that failed, which may have opened no camera at all.
+    /// A loop that ended by itself, or one the keeper released because it
+    /// fed Garim Camera nothing, so its camera had been opened; `false` for
+    /// a start that failed, which may have opened no camera at all.
     pub ended_by_itself: bool,
 }
 
@@ -393,6 +494,9 @@ struct Shared {
     reopen_panic_logged: AtomicBool,
     /// The same for the current loop's `reopening`.
     reopening_panic_logged: AtomicBool,
+    /// Whether a panic of the source's `readers` was logged: once for the
+    /// keeper's life, since the source outlives every loop.
+    readers_panic_logged: AtomicBool,
 }
 
 /// A loop's [`Started::reopening`].
@@ -412,7 +516,10 @@ struct State {
     can_reopen: bool,
     /// Set by `shown`; cleared by `not_shown`.
     last_pass: Option<Instant>,
-    /// One more whenever the window stops counting as shown.
+    /// One more whenever the window stops counting as shown, and, on a
+    /// source that answers the count, when it starts to and for each new
+    /// reader demand, except while a loop that ended by itself stands (see
+    /// `reader_demand`).
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
@@ -420,6 +527,10 @@ struct State {
     settings_dirty: bool,
     last_published: Option<PolicyOutput>,
     start_error: Option<StartError>,
+    /// The count the source's `readers` last answered, as the view shows
+    /// it (`copy_readers`); `None` on a source that answers `None`, whose
+    /// view asks the loop's signals.
+    readers_copy: Option<ReaderCount>,
     /// Written only inside `failed` and `publish`, in the critical section
     /// that publishes a start's outcome, so a view never pairs one start's
     /// outcome with another's access. Kept that way by this rule rather than
@@ -479,7 +590,8 @@ impl Retries {
     }
 }
 
-/// A start that failed, or a loop that ended by itself.
+/// A start that failed, a loop that ended by itself, or a loop the keeper
+/// released because it fed nothing ([`Ended`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Failed {
     /// The demand epoch it happened in.
@@ -490,32 +602,129 @@ pub(crate) struct Failed {
     /// (a retry made while it ran does not restart it).
     pub(crate) retries: Retries,
     pub(crate) error: StageError,
-    /// A loop that ended by itself rather than a start that failed.
-    pub(crate) ended_by_itself: bool,
+    /// How it came about.
+    pub(crate) ended: Ended,
 }
 
-/// Whether a start may be tried: nothing failed; or the demand's epoch
-/// changed since it failed (the window was not shown, then shown again);
-/// or a cause that re-arms that failure (`rearms`) counted up since the
-/// counts kept in it. A loop that ended by itself is re-armed by the user
-/// only, whatever its error: it opened the camera, so a device or
-/// permission event says nothing about why it ended. The keeper never
-/// retries by itself for any `Recovery` value, and is asked only while a
-/// loop is wanted: a retry never makes a demand.
-pub(crate) fn may_start(failed: Option<&Failed>, epoch: u64, retries: Retries) -> bool {
+/// How a [`Failed`] came about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Ended {
+    /// A start that failed, which may have opened no camera.
+    Start,
+    /// A loop that ended by itself: its camera had been opened.
+    ByItself,
+    /// A loop the keeper released because it fed Garim Camera nothing for
+    /// longer than the start allowance while only a reader wanted it: its
+    /// camera had been opened. Marked here, not told apart by its error,
+    /// since a loop that dies of the transport's own failure carries the
+    /// same error as [`NOT_FED`].
+    Released,
+}
+
+/// Why a start may be tried, if it may.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StartLeave {
+    /// It may not.
+    No,
+    /// Nothing failed, or the demand's epoch changed since it failed.
+    Demand,
+    /// A retry cause counted up since the failure and re-arms it: the
+    /// cause that does, the user's first, then a permission answer, then a
+    /// camera that arrived.
+    Retry(RetryCause),
+}
+
+/// Whether a start may be tried, and why: nothing failed, or the demand's
+/// epoch changed since it failed (the window was not shown, then shown
+/// again; a new reader demand), gives [`StartLeave::Demand`]; a cause that
+/// re-arms that failure (`rearms`) counted up since the counts kept in it
+/// gives [`StartLeave::Retry`], which wins when both hold, so a start an
+/// event re-armed is never held by the spacing of reader starts. A loop
+/// that ended by itself is re-armed by the user only, whatever its error:
+/// it opened the camera, so a device or permission event says nothing about
+/// why it ended. The keeper never retries by itself for any `Recovery`
+/// value, and is asked only while a loop is wanted: a retry never makes a
+/// demand.
+pub(crate) fn may_start(failed: Option<&Failed>, epoch: u64, retries: Retries) -> StartLeave {
     let Some(failed) = failed else {
-        return true;
+        return StartLeave::Demand;
     };
-    if failed.epoch != epoch {
-        return true;
-    }
     let grew = |cause| retries.grew_since(failed.retries, cause);
-    if failed.ended_by_itself {
-        return grew(RetryCause::User);
-    }
-    [RetryCause::Permission, RetryCause::Device, RetryCause::User]
+    let rearming = [RetryCause::User, RetryCause::Permission, RetryCause::Device]
         .into_iter()
-        .any(|cause| grew(cause) && rearms(&failed.error, cause))
+        .find(|&cause| {
+            grew(cause)
+                && match failed.ended {
+                    Ended::ByItself => cause == RetryCause::User,
+                    Ended::Start | Ended::Released => rearms(&failed.error, cause),
+                }
+        });
+    match rearming {
+        Some(cause) => StartLeave::Retry(cause),
+        None if failed.epoch != epoch => StartLeave::Demand,
+        None => StartLeave::No,
+    }
+}
+
+/// Whether a reader's count asks for a loop: known and above zero. An
+/// unknown count never does (ADR-0012: it never opens the camera).
+pub(crate) fn reader_wants(count: ReaderCount) -> bool {
+    matches!(count, ReaderCount::Known(n) if n > 0)
+}
+
+/// Whether `count` is a new reader demand after `last_known`, the last
+/// count that was known: from a known zero to a known count above zero.
+/// Unknown turns between them are skipped, so `Unknown → Known(n)` is new
+/// only when the count known before was zero.
+pub(crate) fn new_reader_demand(last_known: Option<u32>, count: ReaderCount) -> bool {
+    last_known == Some(0) && reader_wants(count)
+}
+
+/// What a running loop's session means for a reader's demand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Feed {
+    /// The driver takes frames, from this host or another.
+    Feeds,
+    /// Not feeding, within the start allowance.
+    Starting,
+    /// Not feeding, for longer than the start allowance.
+    Stalled,
+}
+
+/// What `session` means for a reader's demand, `not_feeding_for` after the
+/// loop last fed (or started), `None` when no such timer runs.
+pub(crate) fn feed(
+    session: SessionState,
+    not_feeding_for: Option<Duration>,
+    allowance: Duration,
+) -> Feed {
+    let timed = |since: Duration| {
+        if since <= allowance {
+            Feed::Starting
+        } else {
+            Feed::Stalled
+        }
+    };
+    match session {
+        SessionState::Owner | SessionState::NotOwner => Feed::Feeds,
+        // Says nothing either way: it follows the timer that runs. A start
+        // and a reopen read it for two seconds inside their allowance.
+        SessionState::Unknown => not_feeding_for.map_or(Feed::Feeds, timed),
+        // `DriverAbsent` too: the transport also answers it for a Garim
+        // Camera that is listed and alive but has no sink, while the watch
+        // goes on counting, so a stop of its own would be undone by the
+        // standing count at every spacing.
+        SessionState::NotFeeding | SessionState::NotStarted | SessionState::DriverAbsent => {
+            timed(not_feeding_for.unwrap_or_default())
+        }
+    }
+}
+
+/// Whether a start for a new demand made while the window is not shown may
+/// begin at `now`: none began before, or the last began at least `spacing`
+/// earlier.
+pub(crate) fn reader_start_due(last: Option<Instant>, now: Instant, spacing: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= spacing)
 }
 
 /// Whether `cause` re-arms a start that failed with `error`. The user
@@ -601,23 +810,28 @@ pub fn step(wanted: bool, shown: bool, running: bool, may_start: bool) -> Step {
 
 impl Keeper {
     /// Spawns the keeper thread, which starts a loop from `source` with
-    /// `settings` once the window counts as shown. Fails with stage
-    /// `Output`, `Fatal`, when the thread cannot be spawned.
+    /// `settings` once the window counts as shown, or a reader asks for one
+    /// ([`LoopSource::readers`]). Fails with stage `Output`, `Fatal`, when
+    /// the thread cannot be spawned.
     pub fn spawn(
         source: Box<dyn LoopSource>,
         settings: pipeline::Settings,
     ) -> Result<Keeper, StageError> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::new(settings)),
-            changed: Condvar::new(),
-            signals_panic_logged: AtomicBool::new(false),
-            reopen_panic_logged: AtomicBool::new(false),
-            reopening_panic_logged: AtomicBool::new(false),
-        });
+        Keeper::spawn_with(source, settings, Timing::default())
+    }
+
+    /// [`Keeper::spawn`] with `timing` in place of the default. For tests.
+    #[doc(hidden)]
+    pub fn spawn_with(
+        source: Box<dyn LoopSource>,
+        settings: pipeline::Settings,
+        timing: Timing,
+    ) -> Result<Keeper, StageError> {
+        let shared = Arc::new(Shared::new(settings));
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("garim-keeper".to_owned())
-            .spawn(move || run(&thread, source))
+            .spawn(move || run(&thread, source, &timing))
             .map_err(|_| KEEPER_FATAL)?;
         Ok(Keeper { shared })
     }
@@ -634,13 +848,19 @@ impl Keeper {
     }
 
     /// The window knows it is not visible: ends its demand at once, without
-    /// waiting for the lease. A [`Keeper::shown`] before the keeper's next
-    /// turn coalesces with it: a running loop keeps running and its camera
-    /// stays open, while a failed start is still re-armed.
+    /// waiting for the lease. Only a call made while the window counted as
+    /// shown ends a demand; another call before the next [`Keeper::shown`]
+    /// does nothing, so the window may call it on every pass while it is
+    /// hidden. A [`Keeper::shown`] before the keeper's next turn coalesces
+    /// with it: a running loop keeps running and its camera stays open,
+    /// while a failed start is still re-armed, once.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
-        state.last_pass = None;
-        state.demand_epoch = state.demand_epoch.wrapping_add(1);
+        // Only from shown: the window calls this on every logic pass while
+        // it is not visible, and each call would re-arm a failed start.
+        if state.last_pass.take().is_some() {
+            state.demand_epoch = state.demand_epoch.wrapping_add(1);
+        }
         self.shared.poke(state);
     }
 
@@ -649,8 +869,9 @@ impl Keeper {
     /// keeper. Callable from any thread; never waits behind a start, a stop
     /// or a join (a short lock, as [`Keeper::not_shown`]). Opens nothing by
     /// itself and makes no demand: with the window hidden and no reader
-    /// keeping a loop, nothing starts. Which cause re-arms which failure is
-    /// `may_start`'s; how a running loop gets it, the module doc's.
+    /// asking for a loop (a known count above zero), nothing starts. Which
+    /// cause re-arms which failure is `may_start`'s; how a running loop gets
+    /// it, the module doc's.
     pub fn retry(&self, cause: RetryCause) {
         self.shared.retry(cause);
     }
@@ -672,14 +893,17 @@ impl Keeper {
         let (handle, signals) = (state.status.clone(), state.signals.clone());
         let (last_published, start_error) = (state.last_published, state.start_error);
         let (can_reopen, reopening) = (state.can_reopen, state.reopening.clone());
-        let access = state.access;
+        let (access, readers_copy) = (state.access, state.readers_copy);
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
-        let readers = signals.as_ref().map_or(ReaderCount::Unknown, |signals| {
-            self.shared
-                .ask(|| signals.readers())
-                .unwrap_or(ReaderCount::Unknown)
+        // One writer for a source that answers the count: the keeper.
+        let readers = readers_copy.unwrap_or_else(|| {
+            signals.as_ref().map_or(ReaderCount::Unknown, |signals| {
+                self.shared
+                    .ask(|| signals.readers())
+                    .unwrap_or(ReaderCount::Unknown)
+            })
         });
         let session = signals.as_ref().map_or(SessionState::Unknown, |signals| {
             self.shared
@@ -794,6 +1018,7 @@ impl State {
             settings_dirty: false,
             last_published: None,
             start_error: None,
+            readers_copy: None,
             access: None,
             quit: false,
             poked: false,
@@ -804,6 +1029,32 @@ impl State {
 }
 
 impl Shared {
+    fn new(settings: pipeline::Settings) -> Shared {
+        Shared {
+            state: Mutex::new(State::new(settings)),
+            changed: Condvar::new(),
+            signals_panic_logged: AtomicBool::new(false),
+            reopen_panic_logged: AtomicBool::new(false),
+            reopening_panic_logged: AtomicBool::new(false),
+            readers_panic_logged: AtomicBool::new(false),
+        }
+    }
+
+    /// Asks the source for the reader count, with no lock held; a panic
+    /// reads as `Some(Unknown)` when the source has `answered` `Some`
+    /// before, else as `None`, and the first one is logged, without its
+    /// payload.
+    fn ask_readers(&self, source: &dyn LoopSource, answered: bool) -> Option<ReaderCount> {
+        catch_unwind(AssertUnwindSafe(|| source.readers())).unwrap_or_else(|_| {
+            if !self.readers_panic_logged.swap(true, Ordering::Relaxed) {
+                tracing::error!("asking the reader count panicked");
+            }
+            // Only a source that has answered `Some` reads a panic as an
+            // unknown count; one that never has stays on today's path.
+            answered.then_some(ReaderCount::Unknown)
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -866,19 +1117,41 @@ struct Current {
     /// a healthy loop is kept (an event that arrives before its error still
     /// reopens once), and a user's press that meets one is used up.
     reopen_seen: Retries,
+    /// Since when the loop has not had a session the driver took frames
+    /// from (this host's or another's): the clock read after its start
+    /// returned, so a start that waited on a prompt is not counted, then
+    /// the first turn that found it not feeding after it fed. `None` while
+    /// it feeds. An unknown session leaves it as it is.
+    not_feeding_since: Option<Instant>,
 }
 
 /// What one turn read under the lock.
 struct Look {
     shown: bool,
+    /// The window began to count as shown at this look.
+    appeared: bool,
+    /// The keeper's clock at the look.
+    now: Instant,
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
     quit: bool,
 }
 
+/// What the keeper's thread keeps of a reader's demand between turns.
+#[derive(Default)]
+struct ReaderState {
+    /// The last KNOWN count; an unknown turn leaves it as it is.
+    last_known: Option<u32>,
+    /// When the last start made while the window was not shown BEGAN (the
+    /// clock read before `LoopSource::start`), for the spacing.
+    last_reader_start: Option<Instant>,
+    /// The source has answered `Some` at least once.
+    answered: bool,
+}
+
 /// The keeper thread.
-fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>) {
+fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
     let handle = RetryHandle {
         shared: Arc::clone(shared),
     };
@@ -887,15 +1160,21 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>) {
     }
     let mut current: Option<Current> = None;
     let mut was_shown = false;
+    let mut readers = ReaderState::default();
     loop {
-        let look = look(shared, &mut was_shown);
+        let mut look = look(shared, &mut was_shown, (timing.now)());
         if look.quit {
             if let Some(running) = current.take() {
                 stop(shared, running);
             }
             return;
         }
-        turn(shared, source.as_mut(), &mut current, &look);
+        let mut turn_state = Turn {
+            current: &mut current,
+            readers: &mut readers,
+            timing,
+        };
+        turn(shared, source.as_mut(), &mut turn_state, &mut look);
         let mut state = shared.lock();
         state.turns = state.turns.wrapping_add(1);
         shared.announce(state);
@@ -907,18 +1186,22 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>) {
     }
 }
 
-/// Copies what the turn needs, and counts the end of a demand.
-fn look(shared: &Shared, was_shown: &mut bool) -> Look {
-    let now = Instant::now();
+/// Copies what the turn needs at `now`, and counts the end of the window's
+/// demand. Its return is counted by `reader_demand`, on a source that
+/// answers the count only.
+fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
     let mut state = shared.lock();
     state.poked = false;
     let shown = window_shown(state.last_pass, now);
     if *was_shown && !shown {
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
     }
+    let appeared = !*was_shown && shown;
     *was_shown = shown;
     Look {
         shown,
+        appeared,
+        now,
         demand_epoch: state.demand_epoch,
         failed: state.failed,
         retries: state.retries,
@@ -926,41 +1209,104 @@ fn look(shared: &Shared, was_shown: &mut bool) -> Look {
     }
 }
 
-fn turn(shared: &Shared, source: &mut dyn LoopSource, current: &mut Option<Current>, look: &Look) {
-    let (kept, failed) = look_at_running(shared, current, look);
-    let allowed = may_start(failed.as_ref(), look.demand_epoch, look.retries);
-    let wanted = loop_wanted(look.shown, kept);
-    let step = step(wanted, look.shown, current.is_some(), allowed);
-    match step {
-        Step::Start => *current = start(shared, source, look.demand_epoch),
+/// What the keeper's thread owns across turns.
+struct Turn<'a> {
+    current: &'a mut Option<Current>,
+    readers: &'a mut ReaderState,
+    timing: &'a Timing,
+}
+
+fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look: &mut Look) {
+    let count = shared.ask_readers(source, turn.readers.answered);
+    if let Some(count) = count {
+        turn.readers.answered = true;
+        reader_demand(shared, turn.readers, count, look);
+    }
+    let (kept, failed) = look_at_running(shared, turn, look, count);
+    let leave = may_start(failed.as_ref(), look.demand_epoch, look.retries);
+    let spacing = turn.timing.reader_start_spacing;
+    let allowed = match leave {
+        StartLeave::No => false,
+        // An event re-armed it: never held by the spacing.
+        StartLeave::Retry(_) => true,
+        // A loop that died by itself is re-armed by the user only: a demand
+        // the window's hiding re-armed starts nothing for a reader.
+        StartLeave::Demand if !look.shown => {
+            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
+            !died && reader_start_due(turn.readers.last_reader_start, look.now, spacing)
+        }
+        StartLeave::Demand => true,
+    };
+    // With no loop a reader keeps nothing: a known count asks for one.
+    let by_a_reader = kept || (turn.current.is_none() && count.is_some_and(reader_wants));
+    let wanted = loop_wanted(look.shown, by_a_reader);
+    match step(wanted, look.shown, turn.current.is_some(), allowed) {
+        Step::Start => {
+            if !look.shown {
+                turn.readers.last_reader_start = Some((turn.timing.now)());
+            }
+            *turn.current = start(shared, source, look.demand_epoch, turn.timing.now.as_ref());
+        }
         Step::Stop => {
-            if let Some(running) = current.take() {
+            if let Some(running) = turn.current.take() {
                 stop(shared, running);
             }
         }
         Step::EndPreviewDemand => {
-            if let Some(stopper) = current.as_ref().and_then(|c| c.stopper.as_ref()) {
+            if let Some(stopper) = turn.current.as_ref().and_then(|c| c.stopper.as_ref()) {
                 stopper.stop();
             }
         }
         Step::Nothing => {}
     }
-    if let Some(running) = current.as_ref() {
+    if let Some(running) = turn.current.as_ref() {
         apply_pending_settings(shared, running);
+    }
+}
+
+/// On a source that answers the count: the window's demand returning
+/// (`Look::appeared`) grows the demand's epoch, so a reader's start that
+/// failed while the window was not shown is tried once more when it is
+/// shown; and a new reader demand (a known zero, then a known count above
+/// zero) grows it, so a failed start or a release is tried again. Neither
+/// re-arms a loop that ended by itself, which opened the camera and died,
+/// so a count that flickers cannot reopen the camera on every edge while
+/// such loops keep dying, and the window's return just after such a loop
+/// died while it was not shown restarts nothing. The user's retry re-arms
+/// it, and so does the window's demand ending and returning afterwards
+/// (`look` grows the epoch when the window stops counting as shown, for
+/// every failure). This turn uses the grown epoch. Then the last known
+/// count follows `count`. On a source that answers `None` neither grows
+/// it, as before reader demand existed.
+fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
+    let died = look
+        .failed
+        .is_some_and(|failed| failed.ended == Ended::ByItself);
+    if (look.appeared || new_reader_demand(readers.last_known, count)) && !died {
+        let mut state = shared.lock();
+        state.demand_epoch = state.demand_epoch.wrapping_add(1);
+        look.demand_epoch = state.demand_epoch;
+    }
+    if let ReaderCount::Known(known) = count {
+        readers.last_known = Some(known);
     }
 }
 
 /// Reads the running loop's status: a loop that ended by itself is stopped
 /// and recorded as failed with the counts of this turn's look; a loop that
-/// runs is asked whether a reader keeps it, and gets a retry as a reopen
-/// if it is wanted on this turn. Returns whether a reader keeps it, and
-/// what failed as this turn knows it.
+/// runs is asked whether a reader keeps it (on a source that answers the
+/// count, by `reader_keeps`, which may release it; else by its signals),
+/// and gets a retry as a reopen if it is wanted on this turn. Writes the
+/// view's copy of a count the source answered. Returns whether a reader
+/// keeps it, and what failed as this turn knows it.
 fn look_at_running(
     shared: &Shared,
-    current: &mut Option<Current>,
+    turn: &mut Turn<'_>,
     look: &Look,
+    count: Option<ReaderCount>,
 ) -> (bool, Option<Failed>) {
-    let Some(mut running) = current.take() else {
+    let Some(mut running) = turn.current.take() else {
+        copy_readers(shared, count, None);
         return (false, look.failed);
     };
     let status = running.handle.status();
@@ -970,10 +1316,24 @@ fn look_at_running(
         stop(shared, running);
         let error = died_because(&status);
         // No start returned, so the access the last one read stands.
-        let failed = failed(shared, error, look.demand_epoch, true, look.retries, None);
+        let failed = failed(
+            shared,
+            error,
+            look.demand_epoch,
+            Ended::ByItself,
+            look.retries,
+            None,
+        );
+        copy_readers(shared, count, None);
         return (false, Some(failed));
     }
-    let kept = keeps_loop(shared, running.signals.as_ref());
+    let kept = match count {
+        None => keeps_loop(shared, running.signals.as_ref()),
+        Some(count) => match reader_keeps(shared, &mut running, count, look, turn.timing) {
+            Some(kept) => kept,
+            None => return (false, Some(release(shared, running, look, count))),
+        },
+    };
     // A loop that is not wanted is stopped by this same turn: no reopen.
     if loop_wanted(look.shown, kept) {
         match status.capture_standing {
@@ -982,8 +1342,80 @@ fn look_at_running(
             None => running.reopen_seen.user = look.retries.user,
         }
     }
-    *current = Some(running);
+    *turn.current = Some(running);
     (kept, look.failed)
+}
+
+/// Whether a reader keeps `running`, on a source that answers `count`:
+/// while it feeds or is within the start allowance, exactly when the count
+/// asks for a loop (an unknown one does not, so the turn stops it
+/// plainly). `None` when it is to be released: it fed nothing for longer
+/// than the allowance, the window is not shown and only the count asks for
+/// it. Moves its not-feeding timer by the session, and writes the view's
+/// copy with the session's overrides.
+fn reader_keeps(
+    shared: &Shared,
+    running: &mut Current,
+    count: ReaderCount,
+    look: &Look,
+    timing: &Timing,
+) -> Option<bool> {
+    let session = shared
+        .ask(|| running.signals.session())
+        .unwrap_or(SessionState::Unknown);
+    match session {
+        SessionState::Owner | SessionState::NotOwner => running.not_feeding_since = None,
+        SessionState::NotFeeding | SessionState::NotStarted | SessionState::DriverAbsent => {
+            running.not_feeding_since.get_or_insert(look.now);
+        }
+        SessionState::Unknown => {}
+    }
+    let not_feeding_for = running
+        .not_feeding_since
+        .map(|since| look.now.saturating_duration_since(since));
+    let wants = reader_wants(count);
+    let stalled = feed(session, not_feeding_for, timing.start_allowance) == Feed::Stalled;
+    if stalled && wants && !look.shown {
+        return None;
+    }
+    copy_readers(shared, Some(count), Some(session));
+    Some(wants)
+}
+
+/// Stops a loop a reader kept that fed nothing, and records it as a failed
+/// start of this turn's epoch, so the standing count does not open the
+/// camera again; it is re-armed as a failed start is. No access is read: a
+/// release passes none, and the stored one stands.
+fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -> Failed {
+    tracing::warn!("the frame loop fed Garim Camera nothing and was released");
+    stop(shared, running);
+    let failed = failed(
+        shared,
+        NOT_FED,
+        look.demand_epoch,
+        Ended::Released,
+        look.retries,
+        None,
+    );
+    copy_readers(shared, Some(count), None);
+    failed
+}
+
+/// Writes the view's copy of the count a source answered; nothing for a
+/// source that answers `None`, whose view asks the loop's signals. With a
+/// running loop's `session`, the two values the loop's signals give the
+/// window: no driver reads as nobody reading, which keeps the "Garim Camera
+/// missing" row; a loop that feeds nothing reads as unknown.
+fn copy_readers(shared: &Shared, count: Option<ReaderCount>, session: Option<SessionState>) {
+    let Some(count) = count else {
+        return;
+    };
+    let shown = match session {
+        Some(SessionState::DriverAbsent) => ReaderCount::Known(0),
+        Some(SessionState::NotFeeding | SessionState::NotStarted) => ReaderCount::Unknown,
+        _ => count,
+    };
+    shared.lock().readers_copy = Some(shown);
 }
 
 /// Calls the loop's `reopen` once, with the lock released, when a retry
@@ -1026,7 +1458,12 @@ fn apply_pending_settings(shared: &Shared, running: &Current) {
 /// retry counts are copied in the same critical section as the settings,
 /// before the source is called, so a retry made during the start re-arms
 /// it once it failed.
-fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Current> {
+fn start(
+    shared: &Shared,
+    source: &mut dyn LoopSource,
+    epoch: u64,
+    now: &dyn Fn() -> Instant,
+) -> Option<Current> {
     let (settings, retries) = {
         let mut state = shared.lock();
         state.phase = Phase::Starting;
@@ -1037,6 +1474,9 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
         copied
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| source.start(settings)));
+    // After the start: a start that waited on a prompt does not spend the
+    // loop's allowance.
+    let returned = now();
     // Read once the start has returned, never before: a source stores
     // "pending" while it asks, so an earlier read would say the system is
     // asking on every start.
@@ -1045,16 +1485,23 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(shared, error, epoch, false, retries, Some(access));
+            failed(shared, error, epoch, Ended::Start, retries, Some(access));
             return None;
         }
         Err(_) => {
             tracing::error!("starting the frame loop panicked");
-            failed(shared, KEEPER_FATAL, epoch, false, retries, Some(access));
+            failed(
+                shared,
+                KEEPER_FATAL,
+                epoch,
+                Ended::Start,
+                retries,
+                Some(access),
+            );
             return None;
         }
     };
-    Some(publish(shared, started, retries, access))
+    Some(publish(shared, started, retries, access, returned))
 }
 
 /// What the source says of camera access, with no lock held. A read that
@@ -1071,8 +1518,14 @@ fn read_access(source: &dyn LoopSource) -> Option<Access> {
 
 /// Hands a started loop's reader, status and signals to the window in one
 /// critical section, with the access its start read, and keeps the rest on
-/// the keeper's thread.
-fn publish(shared: &Shared, started: Started, retries: Retries, access: Option<Access>) -> Current {
+/// the keeper's thread, its not-feeding timer begun at `returned`.
+fn publish(
+    shared: &Shared,
+    started: Started,
+    retries: Retries,
+    access: Option<Access>,
+    returned: Instant,
+) -> Current {
     let Started {
         mut pipeline,
         signals,
@@ -1098,6 +1551,10 @@ fn publish(shared: &Shared, started: Started, retries: Retries, access: Option<A
     // Nothing can be unanswered where nothing could have asked.
     state.reopening = reopening.filter(|_| reopen.is_some());
     state.access = access;
+    // A start that succeeded has no failure standing: a later loop's end
+    // writes its own record, and an old one's retry counts must not let a
+    // later reader start skip the spacing.
+    state.failed = None;
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -1108,6 +1565,7 @@ fn publish(shared: &Shared, started: Started, retries: Retries, access: Option<A
         stopper,
         signals,
         reopen_seen: retries,
+        not_feeding_since: Some(returned),
     }
 }
 
@@ -1124,6 +1582,7 @@ fn stop(shared: &Shared, running: Current) {
         stopper,
         signals,
         reopen_seen: _,
+        not_feeding_since: _,
     } = running;
     let (reader, kept_stopper, kept_signals, reopening) = {
         let mut state = shared.lock();
@@ -1175,7 +1634,7 @@ fn failed(
     shared: &Shared,
     error: StageError,
     epoch: u64,
-    ended_by_itself: bool,
+    ended: Ended,
     retries: Retries,
     access: Option<Option<Access>>,
 ) -> Failed {
@@ -1183,13 +1642,13 @@ fn failed(
         epoch,
         retries,
         error,
-        ended_by_itself,
+        ended,
     };
     let mut state = shared.lock();
     state.phase = Phase::Idle;
     state.start_error = Some(StartError {
         error,
-        ended_by_itself,
+        ended_by_itself: ended != Ended::Start,
     });
     state.failed = Some(failed);
     if let Some(access) = access {
@@ -1270,12 +1729,12 @@ mod tests {
         assert_eq!(step(wanted, false, true, true), Step::EndPreviewDemand);
     }
 
-    fn failed_in(epoch: u64, error: StageError, ended_by_itself: bool) -> Failed {
+    fn failed_in(epoch: u64, error: StageError, ended: Ended) -> Failed {
         Failed {
             epoch,
             retries: Retries::default(),
             error,
-            ended_by_itself,
+            ended,
         }
     }
 
@@ -1285,19 +1744,23 @@ mod tests {
         retries
     }
 
+    fn allows(leave: StartLeave) -> bool {
+        leave != StartLeave::No
+    }
+
     #[test]
     fn a_failed_start_is_not_tried_again_until_the_demand_returns() {
         let none = Retries::default();
-        let failed = failed_in(3, KEEPER_FATAL, false);
-        assert!(!may_start(Some(&failed), 3, none));
-        assert!(may_start(Some(&failed), 4, none));
-        assert!(may_start(None, 3, none));
+        let failed = failed_in(3, KEEPER_FATAL, Ended::Start);
+        assert_eq!(may_start(Some(&failed), 3, none), StartLeave::No);
+        assert_eq!(may_start(Some(&failed), 4, none), StartLeave::Demand);
+        assert_eq!(may_start(None, 3, none), StartLeave::Demand);
         assert_eq!(
-            step(true, true, false, may_start(Some(&failed), 3, none)),
+            step(true, true, false, allows(may_start(Some(&failed), 3, none))),
             Step::Nothing
         );
         assert_eq!(
-            step(true, true, false, may_start(Some(&failed), 4, none)),
+            step(true, true, false, allows(may_start(Some(&failed), 4, none))),
             Step::Start
         );
     }
@@ -1375,24 +1838,30 @@ mod tests {
         );
     }
 
+    const ENDINGS: [Ended; 3] = [Ended::Start, Ended::ByItself, Ended::Released];
+
     #[test]
     fn a_failed_start_may_start_again_for_a_new_demand_or_a_cause_that_rearms_it() {
         let none = Retries::default();
         for error in every_error() {
-            for ended_by_itself in [false, true] {
-                let failed = failed_in(3, error, ended_by_itself);
-                let case = format!("{error:?}, ended by itself {ended_by_itself}");
-                assert!(!may_start(Some(&failed), 3, none), "{case}");
-                assert!(may_start(Some(&failed), 4, none), "{case}");
+            for ended in ENDINGS {
+                let failed = failed_in(3, error, ended);
+                let case = format!("{error:?}, {ended:?}");
+                assert_eq!(may_start(Some(&failed), 3, none), StartLeave::No, "{case}");
+                assert_eq!(
+                    may_start(Some(&failed), 4, none),
+                    StartLeave::Demand,
+                    "{case}"
+                );
                 for cause in CAUSES {
-                    let expected = if ended_by_itself {
+                    let expected = if ended == Ended::ByItself {
                         cause == RetryCause::User
                     } else {
                         rearms(&error, cause)
                     };
                     let grown = one_more(cause);
                     assert_eq!(
-                        may_start(Some(&failed), 3, grown),
+                        allows(may_start(Some(&failed), 3, grown)),
                         expected,
                         "{case}, {cause:?}"
                     );
@@ -1401,10 +1870,173 @@ mod tests {
                         retries: grown,
                         ..failed
                     };
-                    assert!(!may_start(Some(&seen), 3, grown), "{case}, {cause:?}");
+                    assert_eq!(
+                        may_start(Some(&seen), 3, grown),
+                        StartLeave::No,
+                        "{case}, {cause:?}"
+                    );
                 }
             }
         }
+    }
+
+    /// Every combination of grown causes, with and without a new epoch:
+    /// the cause that re-arms is named, the user's first, then a
+    /// permission answer, then a camera that arrived; a re-arming cause
+    /// wins over a new epoch.
+    #[test]
+    fn start_leave_table() {
+        // A "no camera" start is re-armed by all three causes.
+        let failed = failed_in(
+            3,
+            StageError::capture(CaptureErrorKind::NoCamera),
+            Ended::Start,
+        );
+        for mask in 0..8_u8 {
+            let retries = Retries {
+                user: u64::from(mask & 1),
+                permission: u64::from(mask >> 1 & 1),
+                device: u64::from(mask >> 2 & 1),
+            };
+            let named = if retries.user > 0 {
+                Some(RetryCause::User)
+            } else if retries.permission > 0 {
+                Some(RetryCause::Permission)
+            } else if retries.device > 0 {
+                Some(RetryCause::Device)
+            } else {
+                None
+            };
+            for epoch in [3, 4] {
+                let expected = match (named, epoch) {
+                    (Some(cause), _) => StartLeave::Retry(cause),
+                    (None, 4) => StartLeave::Demand,
+                    (None, _) => StartLeave::No,
+                };
+                assert_eq!(
+                    may_start(Some(&failed), epoch, retries),
+                    expected,
+                    "{retries:?}, epoch {epoch}"
+                );
+            }
+        }
+        // A cause that does not re-arm the failure leaves the epoch's word.
+        let busy = failed_in(3, StageError::capture(CaptureErrorKind::Busy), Ended::Start);
+        let device = one_more(RetryCause::Device);
+        assert_eq!(may_start(Some(&busy), 4, device), StartLeave::Demand);
+        assert_eq!(may_start(Some(&busy), 3, device), StartLeave::No);
+        // A loop that ended by itself: the user only.
+        let died = failed_in(
+            3,
+            StageError::capture(CaptureErrorKind::NoCamera),
+            Ended::ByItself,
+        );
+        let all = Retries {
+            user: 1,
+            permission: 1,
+            device: 1,
+        };
+        assert_eq!(
+            may_start(Some(&died), 3, all),
+            StartLeave::Retry(RetryCause::User)
+        );
+        let events = Retries { user: 0, ..all };
+        assert_eq!(may_start(Some(&died), 3, events), StartLeave::No);
+        // A release: an output error, so the user only, or a new epoch.
+        let released = failed_in(3, NOT_FED, Ended::Released);
+        assert_eq!(may_start(Some(&released), 3, events), StartLeave::No);
+        assert_eq!(may_start(Some(&released), 4, events), StartLeave::Demand);
+        assert_eq!(
+            may_start(Some(&released), 3, all),
+            StartLeave::Retry(RetryCause::User)
+        );
+    }
+
+    #[test]
+    fn reader_wants_table() {
+        for (count, wants) in [
+            (ReaderCount::Unknown, false),
+            (ReaderCount::Known(0), false),
+            (ReaderCount::Known(1), true),
+            (ReaderCount::Known(7), true),
+        ] {
+            assert_eq!(reader_wants(count), wants, "{count:?}");
+        }
+    }
+
+    #[test]
+    fn new_reader_demand_table() {
+        use ReaderCount::{Known, Unknown};
+        for (last_known, count, new) in [
+            (None, Known(1), false),
+            (None, Known(0), false),
+            (None, Unknown, false),
+            (Some(0), Known(1), true),
+            (Some(0), Known(3), true),
+            (Some(0), Known(0), false),
+            (Some(0), Unknown, false),
+            (Some(1), Known(2), false),
+            (Some(1), Known(1), false),
+            (Some(1), Known(0), false),
+            (Some(2), Unknown, false),
+        ] {
+            assert_eq!(
+                new_reader_demand(last_known, count),
+                new,
+                "{last_known:?} then {count:?}"
+            );
+        }
+        // Across an unknown turn the last KNOWN count decides: the keeper
+        // keeps it, so these are the rows above.
+        assert!(new_reader_demand(Some(0), Known(1)), "0, unknown, 1");
+        assert!(!new_reader_demand(Some(1), Known(1)), "1, unknown, 1");
+    }
+
+    const SESSIONS: [SessionState; 6] = [
+        SessionState::Owner,
+        SessionState::NotOwner,
+        SessionState::DriverAbsent,
+        SessionState::Unknown,
+        SessionState::NotStarted,
+        SessionState::NotFeeding,
+    ];
+
+    #[test]
+    fn feed_table() {
+        use Feed::{Feeds, Stalled, Starting};
+        let allowance = Duration::from_secs(10);
+        let under = Some(allowance);
+        let over = Some(allowance + Duration::from_nanos(1));
+        for session in SESSIONS {
+            // (no timer, at the allowance, just over it)
+            let expected = match session {
+                SessionState::Owner | SessionState::NotOwner => (Feeds, Feeds, Feeds),
+                SessionState::Unknown => (Feeds, Starting, Stalled),
+                SessionState::DriverAbsent
+                | SessionState::NotStarted
+                | SessionState::NotFeeding => (Starting, Starting, Stalled),
+            };
+            let row = (
+                feed(session, None, allowance),
+                feed(session, under, allowance),
+                feed(session, over, allowance),
+            );
+            assert_eq!(row, expected, "{session:?}");
+        }
+    }
+
+    #[test]
+    fn reader_start_due_table() {
+        let spacing = Duration::from_secs(10);
+        let last = base();
+        assert!(reader_start_due(None, last, spacing), "no start before");
+        assert!(!reader_start_due(Some(last), last, spacing));
+        let nine = last + Duration::from_secs(9);
+        assert!(!reader_start_due(Some(last), nine, spacing));
+        assert!(reader_start_due(Some(last), last + spacing, spacing));
+        let eleven = last + Duration::from_secs(11);
+        assert!(reader_start_due(Some(last), eleven, spacing));
+        assert!(reader_start_due(Some(last), last, Duration::ZERO));
     }
 
     #[test]
@@ -1480,6 +2112,46 @@ mod tests {
                 "wanted {wanted}, shown {shown}, running {running}, may start {may}"
             );
         }
+    }
+
+    struct PanickingReaders;
+
+    impl LoopSource for PanickingReaders {
+        fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+            Err(KEEPER_FATAL)
+        }
+
+        fn readers(&self) -> Option<ReaderCount> {
+            panic!("scripted readers panic")
+        }
+    }
+
+    /// A source that never answered `Some` stays a `None` source: a panic
+    /// must not move it onto the reader's path.
+    #[test]
+    fn a_panicking_readers_call_of_a_source_that_never_answered_stays_none() {
+        let shared = Shared::new(crate::settings::UserSettings::default().pipeline(false));
+        assert_eq!(shared.ask_readers(&PanickingReaders, false), None);
+    }
+
+    #[test]
+    fn a_panicking_readers_call_is_logged_once() {
+        let shared = Shared::new(crate::settings::UserSettings::default().pipeline(false));
+        let lines = crate::test_log::captured(|| {
+            for _ in 0..3 {
+                let read = shared.ask_readers(&PanickingReaders, true);
+                assert_eq!(read, Some(ReaderCount::Unknown));
+            }
+        });
+        assert_eq!(
+            lines.matches("the reader count panicked").count(),
+            1,
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("scripted"),
+            "the payload was logged: {lines}"
+        );
     }
 
     #[test]
