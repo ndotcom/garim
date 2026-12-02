@@ -292,7 +292,19 @@ minimised, covered, or on Settings or About).
   camera already open; a readers record can outlive a filter that was
   unregistered (`DriverAbsent` with a known count above zero); and
   whether another process of the same user can write a readers record
-  is not checked. Until then the keeper behaves there as before. Linux
+  is not checked. Until then the keeper behaves there as before. For the
+  second of these the watch is to answer an UNKNOWN count, not zero,
+  while Garim Camera's filter is not registered or its registration
+  cannot be read (decided 2026-12-03; what the watch's public doc
+  already promises "while Garim Camera is absent" and what macOS
+  answers): an unknown count never opens the camera, where a known zero
+  would run the no-reader rule and, later, the idle quit. The watch
+  reads the registration only while no transport of this process exists
+  under its names, so a running loop's count is what it was. Measured
+  in the Windows guest on 2026-12-03: Edge 158 and Chrome 158 load the
+  filter in their video-capture utility process, at medium integrity
+  with no AppContainer, and are counted; Teams, Zoom and Firefox are
+  not measured. Linux
   has no reader watch.
 - **A reader's demand.** A known count above zero asks for a loop, with
   the window shown or not. The start is the window's start, and the
