@@ -52,7 +52,7 @@ use garim_vision::Detection;
 use handoff::Slot;
 use preview::PreviewTap;
 pub use preview::{Preview, PreviewImage, PreviewReader, PreviewStop};
-pub use status::{InferenceState, Status};
+pub use status::{InferenceState, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
 /// What the inference thread runs on each frame. Implemented by

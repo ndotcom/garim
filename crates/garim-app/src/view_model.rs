@@ -961,6 +961,7 @@ pub fn liveness(status: Option<&Status>, still_for: Duration) -> Liveness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::Timing;
     use std::collections::HashSet;
 
     const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
@@ -1725,6 +1726,7 @@ mod tests {
                 composed: COVERED,
                 composed_frames: 3,
                 transport_start: None,
+                timing: Timing::ZERO,
             };
             let live = liveness(Some(&status), Duration::ZERO);
             assert_eq!(live, Liveness::Live);
@@ -1932,6 +1934,7 @@ mod tests {
                 composed,
                 composed_frames: u64::from(composed.is_some()),
                 transport_start: None,
+                timing: Timing::ZERO,
             };
             let live = liveness(Some(&status), Duration::ZERO);
             assert_eq!(live, Liveness::Live);
@@ -3595,6 +3598,7 @@ mod tests {
             composed,
             composed_frames: 0,
             transport_start: None,
+            timing: Timing::ZERO,
         }
     }
 
