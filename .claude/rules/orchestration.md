@@ -133,6 +133,17 @@ the lanes, the paths each owns and the session that holds each.
   not ask again whether the action is allowed.
 - Workers reach a guest only through the orchestrator's wrapper scripts
   and never read the files that hold a guest's address or keys.
+- The guests are the sessions' to do with as the work needs (maintainer,
+  2026-12-02, evening: "게스트는 네 맘대로 해도 돼", asked to have it
+  written down). That includes making a desktop session of a guest come
+  up without the maintainer at its console (automatic log-on, a local
+  test account), rebooting it, and installing or removing what a test
+  needs, each recorded where the run is reported. The reading of its
+  limit is the coordinator's, not the maintainer's words: the rule on
+  passwords above still holds (an agent may remove the need for a
+  password in a guest; it does not type, read or store one); a guest
+  still belongs to its lane; a guest's disk or image is still not
+  deleted; and nothing of this reaches the Mac host.
 
 ## Review
 
