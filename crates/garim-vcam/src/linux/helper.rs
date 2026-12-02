@@ -22,52 +22,14 @@
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
-use std::ffi::OsString;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::create::{EnsureError, Ensured};
 use super::device::{Errno, HelperSystem, Probe, RealHelper, Taken, Wake};
+use crate::helper::{Config, HelperError};
 
-/// What the helper is started with.
-#[derive(Clone, Debug)]
-pub struct Config {
-    /// The command that starts the host: program and arguments (the unit
-    /// file gives them after `--`). Run on a reader's arrival when no host
-    /// is running.
-    pub host: Vec<OsString>,
-    /// The host's one-instance lock file (ADR-0010). Locked means a host
-    /// is running. Its directory must exist.
-    pub host_lock: PathBuf,
-    /// How long the helper stays out of a starting host's way after a
-    /// reader's arrival: 10 s in the product; the binary's
-    /// `--start-allowance-ms` shortens it for the device tests.
-    pub start_allowance: Duration,
-}
-
-/// Why [`run`] returned.
-#[derive(Debug, thiserror::Error)]
-pub enum HelperError {
-    /// The helper exists on Linux only.
-    #[error("the camera helper runs on Linux only")]
-    Unsupported,
-    /// The watches on `/dev` or on the host's lock directory could not be
-    /// made: the `errno`.
-    #[error("the watches could not be made: errno {errno}")]
-    Watches {
-        /// The `errno` of the failed call.
-        errno: i32,
-    },
-    /// The placeholder's buffers could not be allocated or drawn.
-    #[error("the placeholder could not be prepared")]
-    Placeholder,
-}
-
-/// Runs the helper until the process is ended (`SIGTERM`, whose default
-/// action ends it; every descriptor then closes and the module releases
-/// what the helper held). Returns only on an error that cannot be waited
-/// out: [`HelperError::Watches`] or [`HelperError::Placeholder`].
-pub fn run(config: Config) -> Result<Infallible, HelperError> {
+/// [`crate::helper::run`] on Linux.
+pub(crate) fn run(config: Config) -> Result<Infallible, HelperError> {
     let camera = super::LoopbackCamera::new().map_err(|_| HelperError::Placeholder)?;
     let mut system = RealHelper::new(camera, config.host, config.host_lock)
         .map_err(|Errno(errno)| HelperError::Watches { errno })?;
@@ -413,6 +375,7 @@ impl Helper {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::ffi::OsString;
 
     use super::super::create::EnsureStep;
     use super::super::device::{Changes, Watches, writer_holds_from};

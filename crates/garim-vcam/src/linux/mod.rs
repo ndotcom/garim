@@ -35,7 +35,7 @@ mod create;
 mod device;
 #[cfg(test)]
 mod device_tests;
-pub mod helper;
+pub(crate) mod helper;
 mod sys;
 mod take;
 #[cfg(test)]

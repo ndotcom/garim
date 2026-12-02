@@ -26,6 +26,7 @@ mod copy;
 pub mod fake;
 #[cfg(fuzzing)]
 pub mod fuzzing;
+pub mod helper;
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,
@@ -59,55 +60,9 @@ pub use linux::LoopbackCamera;
 #[cfg(target_os = "linux")]
 pub use linux::LoopbackCamera as SystemCamera;
 #[cfg(target_os = "linux")]
-pub use linux::helper;
-#[cfg(target_os = "linux")]
 pub use linux::system_camera;
 #[cfg(target_os = "linux")]
 pub use linux::{EnsureError, EnsureStep, Ensured, ensure_device};
-/// Garim's Linux camera helper (ADR-0022, "The helper"); on this system
-/// [`helper::run`] answers [`helper::HelperError::Unsupported`], so the
-/// helper's binary builds everywhere with no `cfg` of its own.
-#[cfg(not(target_os = "linux"))]
-pub mod helper {
-    use std::convert::Infallible;
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-    use std::time::Duration;
-
-    /// What the helper is started with (as on Linux).
-    #[derive(Clone, Debug)]
-    pub struct Config {
-        /// The command that starts the host: program and arguments.
-        pub host: Vec<OsString>,
-        /// The host's one-instance lock file (ADR-0010).
-        pub host_lock: PathBuf,
-        /// How long the helper stays out of a starting host's way.
-        pub start_allowance: Duration,
-    }
-
-    /// Why [`run`] returned (as on Linux).
-    #[derive(Debug, thiserror::Error)]
-    pub enum HelperError {
-        /// The helper exists on Linux only.
-        #[error("the camera helper runs on Linux only")]
-        Unsupported,
-        /// The watches could not be made: the `errno`.
-        #[error("the watches could not be made: errno {errno}")]
-        Watches {
-            /// The `errno` of the failed call.
-            errno: i32,
-        },
-        /// The placeholder's buffers could not be allocated or drawn.
-        #[error("the placeholder could not be prepared")]
-        Placeholder,
-    }
-
-    /// Always [`HelperError::Unsupported`].
-    pub fn run(config: Config) -> Result<Infallible, HelperError> {
-        let _ = config;
-        Err(HelperError::Unsupported)
-    }
-}
 /// This system's transport, made by [`system_camera`] (ADR-0023): the sink
 /// transport of ADR-0011, [`SinkCamera`].
 #[cfg(target_os = "macos")]
