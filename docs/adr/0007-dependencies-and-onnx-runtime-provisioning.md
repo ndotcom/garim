@@ -75,7 +75,11 @@ library, and the runtime identifier is an argument on Windows. Developers
 and guests need Python 3.9 or newer.
 Task 0.6 writes the script and records the URL,
 size and hash; S2 confirms that this version loads. `ort` with only
-`load-dynamic` asks for API 17, so any runtime from 1.17 on is accepted.
+`load-dynamic` asks for API 17, so any runtime from 1.17 on is accepted. (At
+start-up `ort` 2.0.0-rc.15 prints that it "was designed for ONNX Runtime
+'1.17.x' and may have compatibility issues with" the pinned 1.31.0: its
+own warning about that API level, seen in the Windows guest on
+2026-12-03; the pinned runtime is the one this ADR chose.)
 The code loads the library only through `ort::init_from` with an absolute
 path, which returns an error; the default path panics when the library is
 missing and searches by bare file name.
