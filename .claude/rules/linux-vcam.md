@@ -10,8 +10,12 @@ paths:
   `exclusive_caps=1` through the module's control device, and the module
   itself is loaded only by the user's action. Wake and sleep use the
   module's client-usage event (`V4L2_EVENT_PRI_CLIENT_USAGE`, and the
-  second id Ubuntu's package sends); there is no inotify or `/proc/*/fd`
-  fallback (ADR-0022).
+  second id Ubuntu's package sends); readers are never counted or
+  detected by inotify or `/proc/*/fd` instead (ADR-0022, item 4: "for
+  wake-up"). The helper's inotify watches are for other things and are
+  allowed: a device node appearing or getting its group, the device's
+  node being closed, and the host's lock file being closed (ADR-0022,
+  "The helper").
 - A PipeWire `Video/Source` node for Flatpak/Firefox comes later, as a
   separate transport (ADR-0022).
 - During development the agent may load and unload the module (`sudo
