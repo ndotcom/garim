@@ -46,8 +46,8 @@ use super::readers;
 use super::registered::{Registered, ViewAnswer};
 use super::sys::testing::registry;
 use super::sys::testing::{
-    ReadView, create_mutex, impersonate_at, map_read, normalised, open_event, open_section,
-    owner_of, security_of,
+    ReadView, create_mutex, impersonate_anonymous, impersonate_at, map_read, normalised,
+    open_event, open_section, owner_of, security_of,
 };
 use super::sys::{
     self, Created, Handle, MEDIUM_RID, PIXEL_BYTES, RegistrationKeys, RegistryRoot, SysError,
@@ -675,6 +675,60 @@ fn an_impersonating_thread_gets_no_watch() {
     }
     assert!(!sys::impersonating().unwrap());
     assert!(!PROCESS_WATCH.load(Ordering::SeqCst));
+}
+
+#[test]
+fn may_feed_is_true_without_impersonation_at_medium_or_above() {
+    print_level();
+    let rid = sys::process_integrity_rid().unwrap();
+    assert!(
+        rid >= MEDIUM_RID,
+        "the test process must run at medium or above"
+    );
+    assert!(super::may_feed());
+}
+
+#[test]
+fn may_feed_is_false_while_impersonating() {
+    for rid in [LOW_RID, MEDIUM_RID] {
+        let ran = at_level(rid, || assert!(!super::may_feed()));
+        shown(
+            &format!("may_feed_is_false_while_impersonating at {rid:#x}"),
+            ran,
+        );
+    }
+}
+
+/// An anonymous-level token on the thread: `OpenThreadToken` refuses to
+/// open it (`ERROR_CANT_OPEN_ANONYMOUS`, 1347), so whether the thread
+/// impersonates cannot be read, and `OpenProcessToken`, checked against
+/// that token, fails too (`ERROR_BAD_IMPERSONATION_LEVEL`, 1346). The
+/// thread only reads under that token and asserts after reverting, since
+/// under it a failing assert may be unable to report itself.
+#[test]
+fn may_feed_is_false_when_the_token_cannot_be_read() {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let (impersonating, process, fed) = {
+                    let _anonymous = impersonate_anonymous().unwrap();
+                    (
+                        sys::impersonating(),
+                        sys::process_integrity_rid(),
+                        super::may_feed(),
+                    )
+                };
+                println!(
+                    "impersonating: {impersonating:?}; process level: {process:?}; \
+                     may feed: {fed}"
+                );
+                assert_eq!(impersonating, Err(SysError(1347)));
+                assert_eq!(process, Err(SysError(1346)));
+                assert!(!fed);
+            })
+            .join()
+            .unwrap();
+    });
 }
 
 /// `WRITE_DAC` and `WRITE_OWNER` are refused on all three objects.
