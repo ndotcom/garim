@@ -449,3 +449,44 @@ minimised, covered, or on Settings or About).
   `the_camera_is_closed_when_the_last_reader_leaves`
   (`crates/garim-app/tests/keeper.rs`), with the keeper's other tests of
   a reader's demand; they arrive with the first step.
+
+## Amendment, 2026-12-03: on Windows a stalled interface thread is not a hidden window
+
+On Windows the system's own loops (a menu held open, a whole-process
+stall) can stop the window's passes while the window stays in view;
+measured in a guest, the one-second lease then stopped a running loop
+and started it again when the passes returned. So on Windows the keeper
+tells two silences apart. Passes that go on arriving without a drawn one
+for a second mean the interface is alive and the window is not being
+drawn: the camera is released as before, up to one pass interval later
+(about half a second) where nothing else tells the app. No pass of any
+kind means the interface thread is stalled: the window counts as shown
+for up to 60 seconds, a backstop for a thread that has hung; after
+either release only a drawn pass shows the window again.
+
+Sixty seconds is a judgement (accepted by the coordinator under the
+maintainer's delegation on 2026-12-03, for them to confirm): no source
+bounds how long a menu may be held, and every hang threshold found
+measures whether a thread takes events, which a thread in a menu does.
+What the user can see of it: behind an interface thread that hung, and
+a window that was then minimised or hidden, the camera's light stays on
+for up to a minute. A stall of the interface thread longer than that
+stops the loop; it starts again at the next drawn pass.
+
+macOS and Linux keep the one-second lease: no stall was measured there,
+a reader keeps a meeting's loop on macOS, and on Wayland nothing tells
+the app that a window was minimised.
+
+Not determined on Windows: a display that is really off; sleep and
+wake, and whether the clock counts sleep; a disconnected session; fast
+user switching; a monitor unplugged with the window on it. Not fixed: a
+visible window that gets only passes without drawing for over a second
+is released as before (not seen in any row).
+
+Today's facts on Windows, unchanged by this: the loop keeps running
+behind a locked screen (measured, one run, in which a whole-process
+stall also released and restarted it once) and, by inference, behind a
+covering window and on another virtual desktop. The maintainer decided
+on 2026-12-03 that a locked screen is to release the camera unless an
+application is reading Garim Camera; that is a task of its own and not
+built by this amendment.
