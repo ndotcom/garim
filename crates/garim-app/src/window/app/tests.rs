@@ -301,6 +301,96 @@ impl ReadingSource {
     }
 }
 
+/// A [`ReadingSource`] whose `readers` answers its count: a source with
+/// reader demand.
+struct Demanding(ReadingSource);
+impl crate::keeper::LoopSource for Demanding {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.0.start_loop(settings, false, None)
+    }
+    fn readers(&self) -> Option<ReaderCount> {
+        Some(*self.0.count.lock().expect("the count"))
+    }
+}
+
+/// An app with no tray on a [`Demanding`] source whose count is
+/// `Known(0)`, and that count's cell.
+fn demanding_app() -> (App, Arc<Mutex<ReaderCount>>) {
+    let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let source = Box::new(Demanding(ReadingSource {
+        count: Arc::clone(&count),
+        camera: CameraSlot::default(),
+        driver: DriverSlot::default(),
+        clock: Arc::new(AtomicU64::new(0)),
+        keep_unknown: false,
+        reopens: None,
+    }));
+    let keeper = Keeper::spawn(source, settings()).expect("the keeper starts");
+    let app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        unsaved(),
+        false,
+    );
+    (app, count)
+}
+
+/// Logic-only passes of a minimised window while the count goes from
+/// `Known(0)` to `Known(1)`; whether the keeper then started any loop.
+fn a_reader_started_a_loop(ctx: &egui::Context, app: &mut App, count: &Mutex<ReaderCount>) -> bool {
+    logic(ctx, app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    *count.lock().expect("the count") = ReaderCount::Known(1);
+    for _ in 0..3 {
+        logic(ctx, app, Some(false), false);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    let view = app.keeper.view();
+    assert_eq!(
+        view.readers,
+        ReaderCount::Known(1),
+        "the count was not seen"
+    );
+    view.generation != 0 || view.phase != crate::keeper::Phase::Idle
+}
+
+/// Pins the keeper's default as seen through the app: with no tray the
+/// app never allows reader starts, so a reader starts nothing.
+#[test]
+fn a_host_with_no_tray_starts_no_loop_for_a_reader() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// Windows' tray cannot tell whether its icon is on screen: a reader
+/// starts nothing there either.
+#[test]
+fn a_tray_whose_presence_is_unknown_lets_no_reader_start_a_loop() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    tray_on(&mut app).borrow_mut().unknown = true;
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
+/// A tray that was present and then can no longer tell whether its icon is
+/// on screen withdraws the keeper's leave from the next pass on.
+#[test]
+fn a_tray_that_turns_unknown_disallows_reader_starts() {
+    let ctx = themed();
+    let (mut app, count) = demanding_app();
+    let record = tray_on(&mut app);
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(app.reader_starts_sent, Some(true), "the tray was present");
+    record.borrow_mut().unknown = true;
+    // The helper's first pass is the one that sees the change.
+    assert!(!a_reader_started_a_loop(&ctx, &mut app, &count));
+}
+
 fn loop_size() -> FrameSize {
     FrameSize::new(64, 36).expect("a frame size")
 }
@@ -2088,17 +2178,6 @@ fn settings_and_about_show_the_bare_face_warning_while_it_is_sent() {
 /// bare face goes out, from the facts the tray reads too.
 #[test]
 fn a_reader_arriving_while_settings_is_up_starts_the_loop_and_the_warning_shows() {
-    /// A [`ReadingSource`] whose `readers` answers its count: a source with
-    /// reader demand.
-    struct Demanding(ReadingSource);
-    impl crate::keeper::LoopSource for Demanding {
-        fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
-            self.0.start_loop(settings, false, None)
-        }
-        fn readers(&self) -> Option<ReaderCount> {
-            Some(*self.0.count.lock().expect("the count"))
-        }
-    }
     let count = Arc::new(Mutex::new(ReaderCount::Known(0)));
     let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
     let clock = Arc::new(AtomicU64::new(0));
