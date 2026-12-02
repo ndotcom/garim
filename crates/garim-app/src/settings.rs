@@ -129,6 +129,7 @@ impl UserSettings {
                 colour: self.colour.bgr(),
                 mosaic: self.mosaic,
                 emoji: self.emoji,
+                keep_covered: false, // F3 part 2: true for the freeze
             },
         }
     }

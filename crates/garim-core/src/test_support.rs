@@ -130,7 +130,20 @@ pub fn run_cover(
     plan: &CoverPlan,
     out: FrameMut<'_>,
 ) -> Result<(), StageError> {
-    cover.cover(&CoverInput { frame: input, plan }, out)
+    cover.cover(&CoverInput::new(input, plan), out)
+}
+
+/// As [`run_cover`], and also whether the cover called
+/// [`CoverInput::drew_solid_instead`], whatever it returned.
+pub fn run_cover_reporting(
+    cover: &mut dyn Cover,
+    input: Frame<'_>,
+    plan: &CoverPlan,
+    out: FrameMut<'_>,
+) -> (Result<(), StageError>, bool) {
+    let input = CoverInput::new(input, plan);
+    let result = cover.cover(&input, out);
+    (result, input.reported_solid())
 }
 
 /// Stride padding the sentinel check adds to every row.
@@ -275,6 +288,33 @@ mod tests {
     #[should_panic(expected = "left alpha below 0xFF at byte 3")]
     fn sentinel_check_fails_a_cover_that_leaves_alpha_below_opaque() {
         check(&mut Translucent);
+    }
+
+    /// Writes the marker and says it drew the solid cover.
+    struct SaysSolid;
+
+    impl Cover for SaysSolid {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            FakeCover::marker().cover(input, out)?;
+            input.drew_solid_instead();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn run_cover_reporting_returns_whether_the_cover_said_solid() {
+        let buffer = frame_buffer();
+        let frame = buffer.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region(1, 1)]);
+        let mut out = frame_buffer();
+        let said = run_cover_reporting(&mut SaysSolid, frame, &plan, out.frame_mut());
+        assert_eq!(said, (Ok(()), true));
+        let quiet = run_cover_reporting(&mut FakeCover::marker(), frame, &plan, out.frame_mut());
+        assert_eq!(quiet, (Ok(()), false));
     }
 
     #[test]

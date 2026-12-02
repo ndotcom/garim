@@ -522,6 +522,7 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
             Row::FaceNotFoundImage
         }
         Some(PolicyOutput::FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+        Some(PolicyOutput::FaceNotFound(FaceLostSetting::Freeze)) => Row::Preparing, // F3 part 2
         Some(PolicyOutput::NoPerson) => Row::NoPerson,
         Some(PolicyOutput::Neutral) | None => Row::Preparing,
     }
@@ -2204,6 +2205,7 @@ mod tests {
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Solid))) => Row::FaceNotFoundSolid,
             Some(FaceNotFound(WholeFrameCover(WholeFrameFill::Image))) => Row::FaceNotFoundImage,
             Some(FaceNotFound(ShowAsIs)) => Row::BareFaceShownHere,
+            Some(FaceNotFound(FaceLostSetting::Freeze)) => Row::Preparing, // F3 part 2
             Some(NoPerson) => Row::NoPerson,
             Some(Neutral) | None => Row::Preparing,
         }

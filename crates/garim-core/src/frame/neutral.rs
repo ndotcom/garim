@@ -53,10 +53,10 @@ impl<'a> NeutralFilled<'a> {
     /// `Err`, every byte is filled again before the error is returned, so a
     /// cover that wrote part of the frame and then failed leaves nothing of
     /// what it wrote. The view does not outlive the call.
-    pub(crate) fn cover_with<E>(
+    pub(crate) fn cover_with<T, E>(
         &mut self,
-        write: impl FnOnce(FrameMut<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
+        write: impl FnOnce(FrameMut<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         let result = write(self.0.reborrow());
         if result.is_err() {
             write_neutral(&mut self.0);

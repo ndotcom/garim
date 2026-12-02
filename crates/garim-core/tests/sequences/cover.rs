@@ -23,7 +23,8 @@ pub const NEUTRAL: u8 = 0x80;
 /// The stand-in cover. Under `NoPerson` and `FaceNotFound(ShowAsIs)` it
 /// copies the camera picture; under `Covered` and `Holding` it copies the
 /// picture and writes [`MARKER`] inside every region; under the other
-/// `FaceNotFound` settings it writes [`STAND_IN`] everywhere. Alpha is 0xFF
+/// `FaceNotFound` settings, the freeze included (it sends no pixel of the
+/// current camera frame), it writes [`STAND_IN`] everywhere. Alpha is 0xFF
 /// throughout.
 pub struct RegionsOnlyCover {
     /// A deliberately broken cover leaves out the regions that carry no
@@ -71,7 +72,9 @@ impl Cover for RegionsOnlyCover {
         let whole_frame = matches!(
             input.policy(),
             PolicyOutput::FaceNotFound(
-                FaceLostSetting::StrongBlur | FaceLostSetting::WholeFrameCover(_)
+                FaceLostSetting::StrongBlur
+                    | FaceLostSetting::WholeFrameCover(_)
+                    | FaceLostSetting::Freeze
             ) | PolicyOutput::Neutral
         );
         if whole_frame {

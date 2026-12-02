@@ -258,7 +258,8 @@ fn variant_counts() -> [(usize, usize); 8] {
     let face_lost_setting = |it: FaceLostSetting| match it {
         FaceLostSetting::StrongBlur
         | FaceLostSetting::WholeFrameCover(_)
-        | FaceLostSetting::ShowAsIs => 3,
+        | FaceLostSetting::ShowAsIs
+        | FaceLostSetting::Freeze => 4, // F3 part 2: `FaceLost` gains the freeze
     };
     [
         (style(ALL_STYLES[0]), ALL_STYLES.len()),
@@ -638,6 +639,7 @@ fn pipeline_settings_follow_the_user_settings() {
             colour: Swatch::Blue.bgr(),
             mosaic: MosaicSize::Coarse,
             emoji: EmojiChoice::Panda,
+            keep_covered: false,
         }
     );
     for (face_lost, fill, expected) in [
