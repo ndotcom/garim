@@ -56,22 +56,22 @@ pub enum EnsureError {
     /// again.
     #[error("another process is creating the device")]
     Contended,
-    /// A call failed with `errno`. `Failed { call: Call::Open, .. }` can,
-    /// like `NotPermitted`, pass right after the module was loaded, before
-    /// its control node exists.
+    /// A step failed with `errno`. `Failed { call: EnsureStep::Open, .. }`
+    /// can, like `NotPermitted`, pass right after the module was loaded,
+    /// before its control node exists.
     #[error("{call} failed with errno {errno}")]
     Failed {
-        /// The call that failed.
-        call: Call,
+        /// The step that failed.
+        call: EnsureStep,
         /// Its `errno`.
         errno: i32,
     },
 }
 
-/// The step that failed, so a caller can retry `Open` after the module is
-/// loaded without matching on text.
+/// The step of [`ensure_device`] that failed, so a caller can retry `Open`
+/// after the module is loaded without matching on text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Call {
+pub enum EnsureStep {
     /// Reading `/sys/class/video4linux`.
     Scan,
     /// Opening `/dev/v4l2loopback`.
@@ -82,13 +82,13 @@ pub enum Call {
     Add,
 }
 
-impl fmt::Display for Call {
+impl fmt::Display for EnsureStep {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Call::Scan => "scan",
-            Call::Open => "open",
-            Call::Lock => "lock",
-            Call::Add => "add",
+            EnsureStep::Scan => "scan",
+            EnsureStep::Open => "open",
+            EnsureStep::Lock => "lock",
+            EnsureStep::Add => "add",
         })
     }
 }
@@ -138,19 +138,19 @@ fn find_or_create<C: Creator>(creator: &mut C) -> Result<Ensured, EnsureError> {
     }
     let mut control = creator.open_control().map_err(|Errno(errno)| match errno {
         libc::EACCES | libc::EPERM => EnsureError::NotPermitted,
-        errno => failed(Call::Open, errno),
+        errno => failed(EnsureStep::Open, errno),
     })?;
     match control.try_lock() {
         Ok(true) => {}
         Ok(false) => return Err(EnsureError::Contended),
-        Err(Errno(errno)) => return Err(failed(Call::Lock, errno)),
+        Err(Errno(errno)) => return Err(failed(EnsureStep::Lock, errno)),
     }
     if let Some(number) = found(creator)? {
         return Ok(Ensured::Found(number));
     }
     let number = control
         .add(&garim_config())
-        .map_err(|Errno(errno)| failed(Call::Add, errno))?;
+        .map_err(|Errno(errno)| failed(EnsureStep::Add, errno))?;
     Ok(Ensured::Created(number))
 }
 
@@ -159,14 +159,14 @@ fn found<C: Creator>(creator: &mut C) -> Result<Option<u32>, EnsureError> {
     let mut numbers = NodeNumbers::default();
     creator
         .labelled(&mut numbers)
-        .map_err(|Errno(errno)| failed(Call::Scan, errno))?;
+        .map_err(|Errno(errno)| failed(EnsureStep::Scan, errno))?;
     match numbers.found() {
         0 | 1 => Ok(numbers.single()),
         count => Err(EnsureError::Ambiguous { count }),
     }
 }
 
-fn failed(call: Call, errno: i32) -> EnsureError {
+fn failed(call: EnsureStep, errno: i32) -> EnsureError {
     EnsureError::Failed { call, errno }
 }
 
@@ -221,7 +221,7 @@ mod tests {
 
     use super::super::device::{ControlDevice, Creator, Errno, ModuleVersion, NodeNumbers};
     use super::super::sys::LoopbackConfig;
-    use super::{Call, EnsureError, Ensured, ensure};
+    use super::{EnsureError, EnsureStep, Ensured, ensure};
 
     /// One call the double saw, in order; `Closed` is the control device's
     /// drop.
@@ -382,7 +382,7 @@ mod tests {
         assert_eq!(
             ensure(&mut script),
             Err(EnsureError::Failed {
-                call: Call::Open,
+                call: EnsureStep::Open,
                 errno: libc::ENOENT
             })
         );
@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(
             ensure(&mut script),
             Err(EnsureError::Failed {
-                call: Call::Add,
+                call: EnsureStep::Add,
                 errno: libc::EINVAL
             })
         );
@@ -474,13 +474,13 @@ mod tests {
     fn a_failed_scan_and_a_failed_lock_report_their_errno() {
         let failed = |call, errno| Err(EnsureError::Failed { call, errno });
         let mut first = Script::new(&[Err(Errno(libc::EIO))]);
-        assert_eq!(ensure(&mut first), failed(Call::Scan, libc::EIO));
+        assert_eq!(ensure(&mut first), failed(EnsureStep::Scan, libc::EIO));
         let mut second = Script::new(&[NONE, Err(Errno(libc::ENOMEM))]);
-        assert_eq!(ensure(&mut second), failed(Call::Scan, libc::ENOMEM));
+        assert_eq!(ensure(&mut second), failed(EnsureStep::Scan, libc::ENOMEM));
         assert!(!second.steps().contains(&Step::Add));
         let mut lock = Script::new(&[NONE]);
         lock.lock = Err(Errno(libc::ENOLCK));
-        assert_eq!(ensure(&mut lock), failed(Call::Lock, libc::ENOLCK));
+        assert_eq!(ensure(&mut lock), failed(EnsureStep::Lock, libc::ENOLCK));
         assert!(!lock.steps().contains(&Step::Add));
     }
 

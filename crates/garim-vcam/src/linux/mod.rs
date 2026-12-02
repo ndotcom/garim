@@ -41,7 +41,7 @@ use std::num::NonZeroU32;
 use garim_core::{FrameSize, OutputFrame, OutputLoan, Published, Recovery, Stage, StageError};
 use tracing::field::DisplayValue;
 
-pub use self::create::{Call, EnsureError, Ensured, ensure_device};
+pub use self::create::{EnsureError, EnsureStep, Ensured, ensure_device};
 use self::device::{Errno, ModuleVersion, Node, Nodes, RealNodes};
 use self::take::{Cause, Hold, Refused, TakeOutcome, take};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
