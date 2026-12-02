@@ -346,9 +346,10 @@ where
     /// error; capture `Permission` (`WaitForUser`) when camera access is
     /// pending or refused, before any device is listed
     /// ([`Source::access_state`]); the device list's error; capture
-    /// `NotFound` when no camera is listed. After: the camera's `open`
-    /// error; capture `Other`, `Fatal`, when the backend hands back no
-    /// receiver; `Pipeline::start`'s error.
+    /// `NoCamera` when no camera is listed. After: the camera's `open`
+    /// error, capture `NotFound` when the listed camera is gone at `open`;
+    /// capture `Other`, `Fatal`, when the backend hands back no receiver;
+    /// `Pipeline::start`'s error.
     /// The camera opened is closed before an error is returned.
     fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
         let detector = self.detector.clone()?;
@@ -359,7 +360,7 @@ where
         let device = self
             .capture
             .default_device()?
-            .ok_or(StageError::capture(CaptureErrorKind::NotFound))?;
+            .ok_or(StageError::capture(CaptureErrorKind::NoCamera))?;
         let request = CaptureRequest {
             output_size: size,
             fps: FPS,

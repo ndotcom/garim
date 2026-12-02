@@ -24,7 +24,8 @@ use crate::handoff::FrameReceiver;
 /// (including by a second `open` here), `FormatNotOffered` when no size
 /// has one side equal to the output's (or the output size has an odd side),
 /// and `Other` for the rest, each with the kind's own recovery. A system
-/// without a backend returns `Fatal` (`NoBackend`).
+/// without a backend returns `Fatal` (`NoBackend`). No backend returns
+/// `NoCamera`: the caller decides it from the device list.
 ///
 /// Every method runs on the host's control thread; for `default_device`
 /// and `open` that thread is the host's keeper thread. The handle

@@ -10,7 +10,13 @@
 pub enum CaptureErrorKind {
     /// The system or the user refused camera access (`NotAllowedError`).
     Permission,
-    /// No camera, or the camera was unplugged (`NotFoundError`, `ended`).
+    /// No camera is listed (W3C `NotFoundError`: no device of the kind).
+    /// Decided from the backend's device list by the code that starts a
+    /// capture, never from a failed open. No backend returns it.
+    NoCamera,
+    /// The camera asked for is not listed at open, or it was unplugged
+    /// while running (`ended`). (Chromium reads a device removed while
+    /// opening as `NotReadableError`; Garim keeps one kind for both.)
     NotFound,
     /// Another program holds the camera,
     /// or the system could not start it (`NotReadableError`).
@@ -33,7 +39,7 @@ impl CaptureErrorKind {
     pub const fn recovery(self) -> Recovery {
         match self {
             CaptureErrorKind::Permission => Recovery::WaitForUser,
-            CaptureErrorKind::NotFound => Recovery::WaitForDevice,
+            CaptureErrorKind::NoCamera | CaptureErrorKind::NotFound => Recovery::WaitForDevice,
             CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
             | CaptureErrorKind::Other => Recovery::Restart,
@@ -109,6 +115,7 @@ mod tests {
         use CaptureErrorKind::*;
         let table = [
             (Permission, Recovery::WaitForUser),
+            (NoCamera, Recovery::WaitForDevice),
             (NotFound, Recovery::WaitForDevice),
             (Busy, Recovery::Restart),
             (FormatNotOffered, Recovery::Restart),
@@ -119,7 +126,7 @@ mod tests {
             // Exhaustive, so a new kind does not compile until it is listed
             // in the table above.
             match kind {
-                Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+                Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
             }
             assert_eq!(kind.recovery(), recovery, "{kind:?}");
             let error = StageError::capture(kind);

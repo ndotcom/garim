@@ -781,11 +781,19 @@ fn a_start_streaming_failure_reads_busy_and_other_failures_other() {
 fn every_kind_is_kept_as_it_was_stored() {
     use CaptureErrorKind::*;
     assert_eq!(Lost::default().get(), None);
-    for kind in [Permission, NotFound, Busy, FormatNotOffered, Timeout, Other] {
+    for kind in [
+        Permission,
+        NoCamera,
+        NotFound,
+        Busy,
+        FormatNotOffered,
+        Timeout,
+        Other,
+    ] {
         // Exhaustive, so a new kind does not compile until it is listed
         // above.
         match kind {
-            Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
         }
         let lost = Lost::default();
         assert_eq!(lost.set(kind), kind);

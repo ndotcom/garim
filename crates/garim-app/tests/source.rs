@@ -236,7 +236,7 @@ fn a_source_without_a_check_starts_as_before() {
 }
 
 #[test]
-fn no_camera_is_not_found_and_nothing_is_opened() {
+fn no_camera_is_no_camera_and_nothing_is_opened() {
     let capture = TestCapture {
         devices: devices(Ok(Vec::new())),
         ..capture()
@@ -244,9 +244,24 @@ fn no_camera_is_not_found_and_nothing_is_opened() {
     let record = capture.record.clone();
     let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
     let error = start(&mut source).err();
-    assert_eq!(error, Some(StageError::capture(CaptureErrorKind::NotFound)));
+    assert_eq!(error, Some(StageError::capture(CaptureErrorKind::NoCamera)));
     assert_eq!(error.unwrap().recovery, Recovery::WaitForDevice);
     assert_eq!(record.opens(), 0);
+}
+
+/// "No camera" is decided from the list: a camera that is listed and gone
+/// by `open` keeps the backend's "not found".
+#[test]
+fn a_listed_camera_that_cannot_be_found_at_open_is_not_found() {
+    let not_found = StageError::capture(CaptureErrorKind::NotFound);
+    let capture = TestCapture {
+        inner: FakeCapture::failing_open(not_found),
+        ..capture()
+    };
+    let record = capture.record.clone();
+    let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
+    assert_eq!(start(&mut source).err(), Some(not_found));
+    assert_eq!(record.opens(), 1);
 }
 
 #[test]
@@ -978,7 +993,7 @@ fn a_camera_that_arrives_restarts_a_start_that_found_none() {
     });
     let keeper = keeper_over(source);
     turns_until(&keeper, |keeper| {
-        start_failed_with(keeper, CaptureErrorKind::NotFound)
+        start_failed_with(keeper, CaptureErrorKind::NoCamera)
     });
     assert_eq!(record.opens(), 0);
     *list.lock().unwrap() = Ok(vec![Device {
