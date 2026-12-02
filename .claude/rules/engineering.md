@@ -155,8 +155,16 @@ guess, or by picking the first thing that works.
   2026-12-02, for agents in every lane, until withdrawn: runs that
   record counts, timings and error kinds need nothing more. Looking at
   a picture from a real camera still needs the conditions above.
-  Approving a system permission prompt, and installing or approving the
-  camera extension, stay with the maintainer.
+  On the development Mac the coordinator's session may also change
+  system settings and click system permission and approval prompts
+  (Garim's camera prompt, the camera extension's approval) where
+  Garim's work needs it (maintainer, 2026-12-03: the Mac holds nothing
+  sensitive and may be treated like a test guest); a lane session
+  asks the coordinator. What stays as it was: an agent types no
+  password, so a step that asks for one waits for the maintainer; a
+  protection of the system is switched off only after the maintainer
+  has been told which one; and what was changed is recorded where the
+  run is reported.
 - This is about development only. The product still never stores or sends
   a frame (`privacy-invariants.md`).
 
