@@ -24,6 +24,10 @@
 //!
 //! `create` finds or makes the device itself through the module's control
 //! device ([`ensure_device`]), once, at the helper's start.
+//!
+//! `helper` is the camera helper of ADR-0022 ("The helper"): it holds the
+//! device with the placeholder while no host feeds it, starts the host
+//! when a reader arrives, and lets the device go to it.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -31,6 +35,7 @@ mod create;
 mod device;
 #[cfg(test)]
 mod device_tests;
+pub mod helper;
 mod sys;
 mod take;
 #[cfg(test)]
@@ -147,6 +152,16 @@ impl LoopbackCamera {
         Ok(LoopbackCamera {
             inner: Camera::new(RealNodes)?,
         })
+    }
+}
+
+impl LoopbackCamera {
+    /// Whether the last [`VirtualCamera::start`] found the device held by
+    /// another writer or its buffers busy; false after a take and after
+    /// any other refusal. The camera helper tells a held take from a
+    /// refused one by it.
+    pub(crate) fn held(&self) -> bool {
+        self.inner.held.is_some()
     }
 }
 

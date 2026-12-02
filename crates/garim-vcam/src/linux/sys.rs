@@ -40,6 +40,13 @@
 //! - `struct v4l2_loopback_config` and `V4L2LOOPBACK_CTL_ADD`: v4l2loopback
 //!   `v4l2loopback.h` at v0.15.4, the request's number worked out with the
 //!   same encoding (write bit 1 << 30, size 72 << 16, type `'~'` << 8, 1).
+//! - `VIDIOC_G_CTRL` (`_IOWR('V', 27, struct v4l2_control)`): `videodev2.h`
+//!   at the Linux commit above, its number worked out with the same
+//!   encoding.
+//! - The inotify event bits and the 16-byte header of `struct
+//!   inotify_event` (`wd`, `mask`, `cookie`, `len`, then the name):
+//!   `include/uapi/linux/inotify.h` at the Linux commit above; each bit is
+//!   also asserted equal to the `libc` crate's constant.
 //!
 //! Only 64-bit targets with the generic ioctl encoding (x86_64, aarch64,
 //! riscv64 and the like) build this. On 32-bit targets `v4l2_buffer` and
@@ -103,6 +110,25 @@ pub(super) const CID_SUSTAIN_FRAMERATE: u32 = LOOPBACK_CID_BASE + 1;
 pub(super) const CID_TIMEOUT: u32 = LOOPBACK_CID_BASE + 2;
 /// `CID_TIMEOUT_IMAGE_IO`: the next opener becomes the image's descriptor.
 pub(super) const CID_TIMEOUT_IMAGE_IO: u32 = LOOPBACK_CID_BASE + 3;
+
+/// `IN_ATTRIB`: metadata changed (udev's group and mode).
+pub(super) const IN_ATTRIB: u32 = 0x0000_0004;
+/// `IN_CLOSE_WRITE`: a file opened for writing was closed.
+pub(super) const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+/// `IN_CLOSE_NOWRITE`: a file not opened for writing was closed.
+pub(super) const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
+/// `IN_CREATE`: an entry was made in a watched directory.
+pub(super) const IN_CREATE: u32 = 0x0000_0100;
+/// `IN_DELETE`: an entry was removed from a watched directory.
+pub(super) const IN_DELETE: u32 = 0x0000_0200;
+/// `IN_DELETE_SELF`: the watched file itself was removed.
+pub(super) const IN_DELETE_SELF: u32 = 0x0000_0400;
+/// `IN_MOVE_SELF`: the watched file itself was moved or renamed.
+pub(super) const IN_MOVE_SELF: u32 = 0x0000_0800;
+/// `IN_Q_OVERFLOW`: events were lost.
+pub(super) const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+/// `IN_IGNORED`: the kernel dropped the watch.
+pub(super) const IN_IGNORED: u32 = 0x0000_8000;
 
 /// `struct v4l2_capability`.
 #[repr(C)]
@@ -423,6 +449,7 @@ pub(super) const VIDIOC_QBUF: Ioctl<*mut Buffer> = _IOWR(b'V', 15);
 pub(super) const VIDIOC_DQBUF: Ioctl<*mut Buffer> = _IOWR(b'V', 17);
 pub(super) const VIDIOC_STREAMON: Ioctl<*const libc::c_int> = _IOW(b'V', 18);
 pub(super) const VIDIOC_S_PARM: Ioctl<*mut StreamParm> = _IOWR(b'V', 22);
+pub(super) const VIDIOC_G_CTRL: Ioctl<*mut Control> = _IOWR(b'V', 27);
 pub(super) const VIDIOC_S_CTRL: Ioctl<*mut Control> = _IOWR(b'V', 28);
 pub(super) const VIDIOC_DQEVENT: Ioctl<*mut Event> = _IOR(b'V', 89);
 pub(super) const VIDIOC_SUBSCRIBE_EVENT: Ioctl<*const EventSubscription> = _IOW(b'V', 90);
@@ -508,6 +535,7 @@ const _: () = {
     assert!(VIDIOC_STREAMON.request() == 0x4004_5612);
     assert!(size_of::<libc::c_int>() == 4);
     assert!(VIDIOC_S_PARM.request() == 0xc0cc_5616);
+    assert!(VIDIOC_G_CTRL.request() == 0xc008_561b);
     assert!(VIDIOC_S_CTRL.request() == 0xc008_561c);
     assert!(VIDIOC_DQEVENT.request() == 0x8088_5659);
     assert!(VIDIOC_SUBSCRIBE_EVENT.request() == 0x4020_565a);
@@ -522,4 +550,17 @@ const _: () = {
     assert!(CID_SUSTAIN_FRAMERATE == 0x0098_f901);
     assert!(CID_TIMEOUT == 0x0098_f902);
     assert!(CID_TIMEOUT_IMAGE_IO == 0x0098_f903);
+
+    assert!(size_of::<libc::inotify_event>() == 16);
+    assert!(offset_of!(libc::inotify_event, mask) == 4);
+    assert!(offset_of!(libc::inotify_event, len) == 12);
+    assert!(IN_ATTRIB == libc::IN_ATTRIB);
+    assert!(IN_CLOSE_WRITE == libc::IN_CLOSE_WRITE);
+    assert!(IN_CLOSE_NOWRITE == libc::IN_CLOSE_NOWRITE);
+    assert!(IN_CREATE == libc::IN_CREATE);
+    assert!(IN_DELETE == libc::IN_DELETE);
+    assert!(IN_DELETE_SELF == libc::IN_DELETE_SELF);
+    assert!(IN_MOVE_SELF == libc::IN_MOVE_SELF);
+    assert!(IN_Q_OVERFLOW == libc::IN_Q_OVERFLOW);
+    assert!(IN_IGNORED == libc::IN_IGNORED);
 };

@@ -105,8 +105,9 @@ fn allocations_in<T>(work: impl FnOnce() -> T) -> (T, usize) {
 /// `garim-app/src/test_log.rs` give (a per-thread subscriber lets another
 /// thread cache a callsite as never enabled; tokio-rs/tracing issues 3611
 /// and 2874). A `#[cfg(test)]` helper of another crate cannot be imported,
-/// so this follows the same approach.
-mod log_count {
+/// so this follows the same approach. The camera helper's tests
+/// (`helper`) count with it too: one test binary has one global subscriber.
+pub(super) mod log_count {
     use std::cell::Cell;
     use std::sync::OnceLock;
 
@@ -125,9 +126,9 @@ mod log_count {
 
     /// The WARN and INFO events logged on a thread while it counted.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(super) struct Logged {
-        pub(super) warnings: usize,
-        pub(super) infos: usize,
+    pub(in crate::linux) struct Logged {
+        pub(in crate::linux) warnings: usize,
+        pub(in crate::linux) infos: usize,
         /// Of those, the ones that carried `version` or `version_errno`.
         pub(super) versioned: usize,
     }
@@ -141,7 +142,7 @@ mod log_count {
 
     /// Runs `body` and returns its result with the WARN and INFO events
     /// logged on this thread while it ran.
-    pub(super) fn count_logs<T>(body: impl FnOnce() -> T) -> (T, Logged) {
+    pub(in crate::linux) fn count_logs<T>(body: impl FnOnce() -> T) -> (T, Logged) {
         let installed = *INSTALLED
             .get_or_init(|| tracing::subscriber::set_global_default(CountOnThread).is_ok());
         assert!(
