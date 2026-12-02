@@ -408,6 +408,7 @@ check "guard, Garim Camera with its newline" 3 "$(named $'Garim Camera\n')"
 check "guard, Garim Camera without a newline" 3 "$(named 'Garim Camera')"
 check "guard, another device" 0 "$(named $'Dummy video device\n')"
 check "guard, no name file" 3 "$(named -)"
+check "guard, two newlines is not the label" 0 "$(named $'Garim Camera\n\n')"
 # The label the guard refuses is the one the backend refuses.
 check "guard, the backend's label" 1 \
   "$(grep -cxF 'const GARIM_CAMERA: &str = "Garim Camera";' "$here/../crates/garim-capture/src/linux/nodes.rs" || true)"

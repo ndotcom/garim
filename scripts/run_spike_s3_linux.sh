@@ -72,7 +72,8 @@
 # name that cannot be read refuses too, since judging by driver and card
 # would itself open the node. Other loopback devices are not refused. The
 # example's listing and opens need no such guard: the backend refuses the
-# device itself.
+# device itself. Nor does `list`: its `v4l2-ctl` opens only the nodes the
+# example listed, and the backend's listing leaves Garim Camera's out.
 #
 # Before a run, a running `Video/Source` node in `pw-dump` (read with
 # python3) refuses when its `api.v4l2.path` is this device or it has none
@@ -115,15 +116,13 @@
 # few are expected: while it waits the example lists the devices every
 # 250 ms, which opens each node for a moment). Then `probe_exit_plus_1s`.
 #
-# Environment, for showing the runner without a camera only; each one set
+# Environment, for testing the runner only; each one set
 # is printed as `override=` at the start of `case`, `watch` and
 # `system-rate`:
 #   SPIKE_S3_LIMIT_SECONDS  outside limit per run (default 60)
 #   SPIKE_S3_EXAMPLE        the example binary (default: the release build)
 #   SPIKE_S3_PROBE          the probe (default: scripts/camera_in_use_linux.sh)
 #   SPIKE_S3_SETTLE_SECONDS wait before the crash-trace scan (default 10)
-#   SPIKE_S3_REGULAR_FILE_DEVICE=1  accepts a regular file at /dev/video<n>
-# The last one is refused when /dev/video<n> is a real character device.
 #
 # Exit status: 0 the run was measured (its own result is in `exit=`; a
 # `failure=` line says it does not count); 1 `list` failed; 2 usage; 3 a
@@ -202,14 +201,8 @@ device_path() {
   echo "/dev/video$1"
 }
 
-# The testing variable that accepts a regular file is refused on a real
-# device, so that a run on a camera cannot be mistaken for a shown one.
 check_device() {
-  if [ -c "$1" ]; then
-    [ -z "${SPIKE_S3_REGULAR_FILE_DEVICE+set}" ] || refuse "SPIKE_S3_REGULAR_FILE_DEVICE is for testing only and is refused with the character device $1"
-    return
-  fi
-  { [ "${SPIKE_S3_REGULAR_FILE_DEVICE-}" = 1 ] && [ -f "$1" ]; } || refuse "$1 is not a character device"
+  [ -c "$1" ] || refuse "$1 is not a character device"
 }
 
 print_overrides() {
