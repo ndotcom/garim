@@ -247,6 +247,50 @@ project read numbers its sessions). A drain that does not end leaves
 the camera unusable until Garim restarts, as a close that cannot flush
 does (ADR-0016).
 
+- The camera a start opens when the user has chosen none (macOS,
+  2026-12-02; the maintainer's decision of that day: "the system's
+  default camera where the system names one, else the first listed,
+  never Garim Camera, until the camera picker exists"; wording entered
+  on their word of that day to proceed, to be reviewed): the system's
+  preferred camera (`AVCaptureDevice.systemPreferredCamera`, from
+  macOS 13) when Garim's own listing contains it, else the first
+  listed. The property weighs the user's preferred camera, "camera
+  suspension" and Apple cameras that appear (`AVCaptureDevice.h`), so
+  it can name an iPhone used as a Continuity Camera: Apple chooses one
+  automatically when it is on a stand, in landscape, with its screen
+  off, connected by USB or near (WWDC22 session 10018). It is read
+  once per start and not observed: a running camera is not switched (a
+  reopen opens the same id; only a user's request opens another
+  camera, and then this one). A camera the listing leaves out (Garim
+  Camera, Desk View) is never returned. The header asks adopters to
+  key-value observe the property and switch their session's input, and
+  Apple's sample, FaceTime and WebKit do; Garim departs from that and
+  reads it once per start: a switch under a running loop would be a
+  reopen with neutral frames and another camera opened without the
+  user asking. Following it is left to a later decision. Precedents
+  disagree: Apple's Continuity Camera sample (the article "Supporting
+  Continuity Camera in your macOS app"), FaceTime (WWDC22 session
+  10018) and WebKit
+  (`Source/WebCore/platform/mediastream/mac/AVCaptureDeviceManager.mm`
+  at apple-oss-distributions/WebKit 2331c43) follow the property;
+  Chromium takes the listing's order without suspended cameras,
+  reordered by its own stored ranking
+  (`media/capture/video/apple/video_capture_device_factory_apple.mm`
+  at 4fd1c12); Firefox enumerates in the listing's order and the user
+  picks in its permission prompt (5704be9); FFmpeg
+  (`libavdevice/avfoundation.m` at 34ea6f7) and GStreamer (05b3780)
+  take `defaultDeviceWithMediaType:`, whose header text names the
+  built-in camera and says nothing of suspension or of the user's
+  preference; OBS (6b65810) opens none until the user picks. Garim
+  follows the property because it is the system's stated choice among
+  the cameras present. Measured on 2026-12-02: a command-line process
+  outside an app bundle, with access granted, read the property as nil
+  with cameras listed, where the header says only "If no camera is
+  available nil is returned"; such a process opens the first listed,
+  so until the host is in its bundle every run opens the first listed
+  as before. Not shown by a test (no test opens a device): that the
+  wiring reads this property, and what the bundled host reads; both
+  are hands-on rows.
 - `on_arrival(notify)` asks to be told of cameras that arrive: `notify`
   is called, on any thread and carrying no device, for a camera that
   becomes available and that a listing would list (never Garim Camera).

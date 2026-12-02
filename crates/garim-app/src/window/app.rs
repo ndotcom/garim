@@ -827,7 +827,7 @@ impl App {
     /// close now rather than at the next poll.
     fn quit_from_tray(&mut self, ctx: &egui::Context, now: Instant) {
         let facts = self.preview.unseen_facts(&self.keeper, now);
-        if quit_allowed(facts.readers) {
+        if quit_allowed(facts.readers, facts.loop_exists_or_starting) {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             ctx.request_repaint();
