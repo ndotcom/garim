@@ -402,8 +402,8 @@ pub enum RaiseStep {
     Done,
     /// This system, or this role, has no such step.
     NotAsked,
-    /// The system refused, with the code the call returned (on Windows
-    /// `GetLastError`); nothing else is kept.
+    /// The system refused, with the code the call returned; nothing else
+    /// is kept.
     Refused(i32),
 }
 
