@@ -476,6 +476,18 @@ mod tests {
     }
 
     #[test]
+    fn no_preferred_camera_gives_what_the_traits_default_gives() {
+        let with_garim_camera = listed([
+            (GARIM_CAMERA.to_owned(), "Garim Camera".to_owned()),
+            ("a".to_owned(), "Camera A".to_owned()),
+        ]);
+        for listing in [three(), with_garim_camera, Vec::new()] {
+            let traits = crate::capture::tests::Listing(Ok(listing.clone()));
+            assert_eq!(default_of(listing, None), traits.default_device().unwrap());
+        }
+    }
+
+    #[test]
     fn an_empty_listing_gives_none_whatever_is_preferred() {
         assert_eq!(default_of(Vec::new(), Some("a")), None);
     }
