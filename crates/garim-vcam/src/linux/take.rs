@@ -66,7 +66,18 @@ pub(super) enum TakeOutcome<D> {
         buffers: NonZeroU32,
     },
     /// The device is not ours to write now; nothing of ours is open.
-    Held(Hold),
+    /// `opened`: some open in this take succeeded, so the node was opened
+    /// and closed again (a close the camera helper's node watch sees);
+    /// false when the only open was refused (the module's opener limit).
+    Held { hold: Hold, opened: bool },
+}
+
+/// What [`open_writer`] got.
+enum Opened<D> {
+    /// A descriptor proven the writer, the format asked for.
+    Writer(D),
+    /// Another writer holds the device; `opened` as in [`TakeOutcome::Held`].
+    Held { opened: bool },
 }
 
 /// Why a take was held; compared to log a change once.
@@ -180,13 +191,18 @@ pub(super) fn take<N: Nodes>(
             return Err(Cause::TwoNodes.refused());
         }
     };
-    let Some(mut node) = open_writer(nodes, number)? else {
-        return Ok(TakeOutcome::Held(Hold::Writer));
+    let mut node = match open_writer(nodes, number)? {
+        Opened::Writer(node) => node,
+        Opened::Held { opened } => {
+            let hold = Hold::Writer;
+            return Ok(TakeOutcome::Held { hold, opened });
+        }
     };
     arm(nodes, &node, number, placeholder)?;
     listen(&node)?;
     let Some(buffers) = prime(&mut node, placeholder)? else {
-        return Ok(TakeOutcome::Held(Hold::BusyBuffers));
+        let hold = Hold::BusyBuffers;
+        return Ok(TakeOutcome::Held { hold, opened: true });
     };
     Ok(TakeOutcome::Owner {
         node,
@@ -196,26 +212,29 @@ pub(super) fn take<N: Nodes>(
 }
 
 /// Opens `video<number>`, checks it, asks for the format and proves the
-/// descriptor is the writer, at most twice; `None` when another writer
-/// holds the device. The format is asked for, and the descriptor's role
-/// proven, before any control is written: a held device, and a descriptor
+/// descriptor is the writer, at most twice; `Held` when another writer
+/// holds the device, saying whether an open succeeded on the way. The
+/// format is asked for, and the descriptor's role proven, before any
+/// control is written: a held device, and a descriptor
 /// in the image role, are left with nothing written to them. A descriptor
 /// that took the image role from a flag someone left set is closed and the
 /// node opened again: its `S_FMT` already used the flag up
 /// (`vidioc_s_fmt_vid` clears `timeout_image_io` when the image's
 /// descriptor sets its format), so the second open is an ordinary one
 /// unless someone set the flag again in between.
-fn open_writer<N: Nodes>(nodes: &mut N, number: u32) -> Result<Option<N::Node>, Refused> {
+fn open_writer<N: Nodes>(nodes: &mut N, number: u32) -> Result<Opened<N::Node>, Refused> {
+    let mut opened = false;
     for _ in 0..2 {
         let node = match nodes.open(number) {
             Ok(node) => node,
             // The module's opener limit (`v4l2_loopback_open`).
-            Err(Errno(libc::EBUSY)) => return Ok(None),
+            Err(Errno(libc::EBUSY)) => return Ok(Opened::Held { opened }),
             Err(errno) => return Err(failed("open", errno)),
         };
+        opened = true;
         check_device(&node)?;
         let Some(granted) = set_format(&node)? else {
-            return Ok(None);
+            return Ok(Opened::Held { opened });
         };
         if !is_writer(&node)? {
             tracing::trace!(number, "a descriptor took the image role; opened again");
@@ -223,11 +242,11 @@ fn open_writer<N: Nodes>(nodes: &mut N, number: u32) -> Result<Option<N::Node>, 
         }
         clear_keep_format(&node)?;
         if !as_asked(granted)? && held_at_another_size(&node)? {
-            return Ok(None);
+            return Ok(Opened::Held { opened });
         }
-        return Ok(Some(node));
+        return Ok(Opened::Writer(node));
     }
-    Ok(None)
+    Ok(Opened::Held { opened })
 }
 
 /// `keep_format` to 0, once the format is asked for and the descriptor is

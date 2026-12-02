@@ -89,8 +89,32 @@ pub fn system_camera(size: FrameSize) -> Result<LoopbackCamera, StageError> {
 /// The Linux [`VirtualCamera`]: writes Garim Camera's v4l2loopback device,
 /// the one node whose card label is "Garim Camera" (ADR-0022).
 ///
-/// [`VirtualCamera::start`] returns `Ok` only when it feeds the device.
-/// While another writer holds it, every start returns
+/// [`VirtualCamera::start`] returns `Ok` when it feeds the device, and
+/// when it rests: Garim's camera helper (ADR-0022, "The helper") holds the
+/// device for this host, which the helper's "holding" lock says
+/// ([`crate::helper::LockPaths::holding`]). A take that opened the node and
+/// found it held, with that lock held, rests: `Ok`, the session `Owner`
+/// and the readers `Known(0)`, nothing open and nothing sent. Each later
+/// start probes the lock (one open, one `flock` and one close) and changes
+/// nothing while it is held; once it is free (the helper let go, or died
+/// and the kernel freed its lock) it writes the session `NotFeeding` and
+/// takes the device as from a stop, so `Ok` with `NotFeeding` again marks
+/// the start that just took it. Only the close of the node by a take that
+/// opened it wakes the helper when a reader was already there, which is
+/// why a take refused before any open (the opener limit) does not rest.
+/// What rest does not cover: a host that calls no `start` (a window
+/// hidden, with no loop) never takes the device the helper let go to it,
+/// so a reader that came meanwhile has the module's placeholder until it
+/// does; at a hand-over one pass can find the device held by the helper
+/// that has just unlocked, which reads as another writer for that pass;
+/// a helper that is alive and stuck keeps a host resting while a reader
+/// streams its placeholder; while the helper retries a take that fails
+/// (it holds its lock for the length of each try), a host whose held take
+/// lands inside a try rests for one pass and reads "held" on the next,
+/// with a line each time, for as long as the helper's retries go on. Every real camera reads the holding lock's
+/// directory from the environment (`XDG_CONFIG_HOME`).
+///
+/// While another writer holds the device, every start returns
 /// `Err(WaitForDevice)` with the session `NotFeeding` (the driver is
 /// there, so not `DriverAbsent`; this transport cannot tell whose writer
 /// it is, so never `NotOwner`); the host's next pass tries again. What a
@@ -148,18 +172,34 @@ impl LoopbackCamera {
     /// here; no device is looked at until [`VirtualCamera::start`]. Fails
     /// with stage `Output`, recovery `Fatal`, when a buffer cannot be
     /// allocated or the image cannot be drawn.
+    ///
+    /// It reads the environment for the camera helper's holding lock
+    /// ([`crate::helper::locks`]), so that it can rest while the helper
+    /// holds the device; the lock file itself is first looked at by a take
+    /// that ends held.
     pub fn new() -> Result<LoopbackCamera, StageError> {
+        let holding_lock = crate::helper::locks().map(|locks| locks.holding);
         Ok(LoopbackCamera {
-            inner: Camera::new(RealNodes)?,
+            inner: Camera::new(RealNodes::new(holding_lock))?,
+        })
+    }
+
+    /// The camera helper's own camera: as [`LoopbackCamera::new`], without
+    /// the holding lock, so it never rests. The helper holds that lock
+    /// itself while it holds the device, and a probe by a second open of
+    /// the file would read the helper's own lock as "the helper holds".
+    pub(crate) fn for_helper() -> Result<LoopbackCamera, StageError> {
+        Ok(LoopbackCamera {
+            inner: Camera::new(RealNodes::new(None))?,
         })
     }
 }
 
 impl LoopbackCamera {
     /// Whether the last [`VirtualCamera::start`] found the device held by
-    /// another writer or its buffers busy; false after a take and after
-    /// any other refusal. The camera helper tells a held take from a
-    /// refused one by it.
+    /// another writer or its buffers busy; false after a take, while
+    /// resting, and after any other refusal. The camera helper tells a held
+    /// take from a refused one by it.
     pub(crate) fn held(&self) -> bool {
         self.inner.held.is_some()
     }
@@ -187,10 +227,12 @@ impl VirtualCamera for LoopbackCamera {
     /// Takes the device: finds the one node with the label, sets the
     /// format, the module's controls and timeout image, subscribes to the
     /// usage event, maps the output buffers, writes the neutral frame into
-    /// every one and starts the output stream. `Ok` at once while feeding;
-    /// otherwise it writes the session `NotFeeding` and tries, and `Ok` only
-    /// when it now feeds (the session stays `NotFeeding` until the first
-    /// frame is queued). `WaitForDevice` with session `NotFeeding` when
+    /// every one and starts the output stream. `Ok` at once while feeding,
+    /// and while resting with the helper's lock still held (nothing
+    /// written); otherwise it writes the session `NotFeeding` and tries,
+    /// and `Ok` when it now feeds (the session stays `NotFeeding` until the
+    /// first frame is queued) or now rests (the session `Owner`, readers
+    /// `Known(0)`). `WaitForDevice` with session `NotFeeding` when
     /// another writer holds the device, or its buffers are busy, on every
     /// call until it lets go; `WaitForDevice` with
     /// session `DriverAbsent` and readers `Known(0)` when no node carries
@@ -222,6 +264,9 @@ impl VirtualCamera for LoopbackCamera {
 /// Where the camera is.
 enum State<D> {
     Stopped,
+    /// Garim's camera helper holds the device for this host: nothing is
+    /// open, and the next `start` probes the helper's lock first.
+    Resting,
     /// `next` is the buffer the next frame goes to, below `buffers`.
     Feeding {
         node: D,
@@ -302,14 +347,34 @@ impl<N: Nodes> Camera<N> {
         })
     }
 
+    /// Resting, the helper's lock is probed before anything else: while
+    /// it reads held nothing is written, opened or logged; once free, the
+    /// take below runs exactly as from `Stopped`.
     fn start(&mut self) -> Result<(), StageError> {
-        if matches!(self.state, State::Feeding { .. }) {
-            return Ok(());
+        match self.state {
+            State::Feeding { .. } => return Ok(()),
+            State::Resting if self.nodes.helper_holds() => return Ok(()),
+            State::Resting | State::Stopped => self.state = State::Stopped,
         }
+        self.take_path()
+    }
+
+    /// Writes the session `NotFeeding` and takes the device. A take held
+    /// after an open of the node, with the helper's lock held, rests:
+    /// the close of that node is what makes the helper look again when a
+    /// reader was already streaming its placeholder (its node watch), so
+    /// a take refused before any open (the opener limit) does not rest.
+    fn take_path(&mut self) -> Result<(), StageError> {
         self.signals.set_session(SessionState::NotFeeding);
         let outcome = take(&mut self.nodes, &self.placeholder);
+        if matches!(outcome, Ok(TakeOutcome::Held { opened: true, .. }))
+            && self.nodes.helper_holds()
+        {
+            self.rest();
+            return Ok(());
+        }
         self.note_held(match outcome {
-            Ok(TakeOutcome::Held(hold)) => Some(hold),
+            Ok(TakeOutcome::Held { hold, .. }) => Some(hold),
             _ => None,
         });
         match outcome {
@@ -330,7 +395,7 @@ impl<N: Nodes> Camera<N> {
                 self.signals.set_readers(ReaderCount::Unknown);
                 Ok(())
             }
-            Ok(TakeOutcome::Held(_)) => {
+            Ok(TakeOutcome::Held { .. }) => {
                 self.signals.set_readers(ReaderCount::Unknown);
                 Err(WAIT_FOR_DEVICE)
             }
@@ -346,6 +411,20 @@ impl<N: Nodes> Camera<N> {
                 Err(refused.error)
             }
         }
+    }
+
+    /// Garim's helper holds the device for this host. The window draws
+    /// `Owner` with `Known(0)` as resting; `Known(0)` is asserted, not
+    /// read: a resting host holds no descriptor. The held state is cleared
+    /// without its line, so a writer found later is logged afresh.
+    fn rest(&mut self) {
+        self.state = State::Resting;
+        self.held = None;
+        self.signals.set_session(SessionState::Owner);
+        self.signals.set_readers(ReaderCount::Known(0));
+        tracing::info!(
+            "Garim's camera helper holds Garim Camera's device; this host rests until it lets go"
+        );
     }
 
     fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>

@@ -25,13 +25,13 @@ use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
 use super::create::{EnsureError, Ensured};
-use super::device::{Errno, HelperSystem, Probe, RealHelper, Taken, Wake};
+use super::device::{Errno, HelperSystem, LockTry, Probe, RealHelper, Taken, Wake};
 use crate::helper::{Config, HelperError};
 
 /// [`crate::helper::run`] on Linux.
 pub(crate) fn run(config: Config) -> Result<Infallible, HelperError> {
-    let camera = super::LoopbackCamera::new().map_err(|_| HelperError::Placeholder)?;
-    let mut system = RealHelper::new(camera, config.host, config.host_lock)
+    let camera = super::LoopbackCamera::for_helper().map_err(|_| HelperError::Placeholder)?;
+    let mut system = RealHelper::new(camera, config.host, config.host_lock, config.holding_lock)
         .map_err(|Errno(errno)| HelperError::Watches { errno })?;
     let mut helper = Helper::new(config.start_allowance);
     helper.start(&mut system);
@@ -48,6 +48,13 @@ pub(crate) fn run(config: Config) -> Result<Infallible, HelperError> {
 /// (`video/vcam_monitor.py` L40, L177); a try costs milliseconds and a
 /// placeholder-sized fill, so not every wake.
 const TAKE_RETRY: Duration = Duration::from_secs(2);
+
+/// How long after finding its holding lock contended the helper tries the
+/// take again. A host's probe holds the lock (shared) for the length of
+/// two system calls; this is the pause the app itself makes between two
+/// tries of a lock found held (`garim-app`'s `instance::PAUSE`, whose
+/// module comment gives Firefox's and qBittorrent's handling).
+const LOCK_RETRY: Duration = Duration::from_millis(50);
 
 /// Why the helper has no device, as last logged.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +75,8 @@ struct Said {
     lost: Option<Errno>,
     /// Whether the start of a host still running was declined.
     still_starting: bool,
+    /// The `errno` of the holding lock that could not be tried.
+    lock: Option<Errno>,
 }
 
 /// The helper's state.
@@ -208,6 +217,7 @@ impl Helper {
     fn forget(&mut self, system: &mut impl HelperSystem) {
         if self.holding {
             system.stop();
+            system.release_lock();
             self.holding = false;
         }
         system.unwatch();
@@ -301,6 +311,7 @@ impl Helper {
         let stay_out = self.readers > 0 && (self.away_until.is_some() || self.host_runs(system));
         if stay_out && self.holding {
             system.stop();
+            system.release_lock();
             self.holding = false;
             tracing::info!(number, "Garim Camera's device is let go to the host");
         } else if !stay_out && !self.holding && self.retry_at.is_none() {
@@ -309,7 +320,14 @@ impl Helper {
     }
 
     /// Takes the device unless a writer streams to it (its close is a
-    /// node event); a failed take waits `TAKE_RETRY`.
+    /// node event); a failed take waits `TAKE_RETRY`. The holding lock is
+    /// taken just before the take and released after a failed one (and
+    /// after every stop): a host never sees the helper holding the device
+    /// without the lock, nor the lock free while the helper's descriptor
+    /// and maps remain. dpkg takes its locks before it touches its
+    /// database and gives them back last (`lib/dpkg/dbmodify.c` at
+    /// d840dfd: `modstatdb_open` calls `modstatdb_lock`, and
+    /// `modstatdb_shutdown` ends with `modstatdb_unlock`).
     fn take(&mut self, number: u32, now: Instant, system: &mut impl HelperSystem) {
         match system.writer_holds(number) {
             Ok(true) => return self.say_waiting(number, true),
@@ -322,6 +340,9 @@ impl Helper {
             }
         }
         self.say_waiting(number, false);
+        if !self.hold_lock(now, system) {
+            return;
+        }
         match system.take() {
             Ok(()) => {
                 self.holding = true;
@@ -329,6 +350,7 @@ impl Helper {
                 tracing::info!(number, "Garim Camera's device is held with the placeholder");
             }
             Err(taken) => {
+                system.release_lock();
                 self.retry_at = Some(now + TAKE_RETRY);
                 if self.said.take == Some(taken) {
                     tracing::debug!(?taken, "Garim Camera's device was not taken again");
@@ -341,6 +363,30 @@ impl Helper {
                 }
             }
         }
+    }
+
+    /// Whether to take now. Contended (a host's probe holds the lock for
+    /// an instant): not now, again after `LOCK_RETRY`, unwarned. Not
+    /// triable: warned once, and the take goes on without the lock; hosts
+    /// then read the helper as another writer.
+    fn hold_lock(&mut self, now: Instant, system: &mut impl HelperSystem) -> bool {
+        match system.hold_lock() {
+            LockTry::Held => self.said.lock = None,
+            LockTry::WouldBlock => {
+                self.retry_at = Some(now + LOCK_RETRY);
+                return false;
+            }
+            LockTry::Unavailable(errno) => {
+                if self.said.lock != Some(errno) {
+                    tracing::warn!(
+                        errno = errno.0,
+                        "the camera helper's holding lock cannot be taken; the device is held without it"
+                    );
+                    self.said.lock = Some(errno);
+                }
+            }
+        }
+        true
     }
 
     fn say_waiting(&mut self, number: u32, waiting: bool) {
@@ -378,7 +424,7 @@ mod tests {
     use std::ffi::OsString;
 
     use super::super::create::EnsureStep;
-    use super::super::device::{Changes, Watches, writer_holds_from};
+    use super::super::device::{Changes, LockTry, Watches, writer_holds_from};
     use super::super::sys;
     use super::super::tests::log_count::count_logs;
     use super::*;
@@ -406,6 +452,14 @@ mod tests {
         Stop,
         HostRunning,
         StartHost,
+    }
+
+    /// A call on the holding lock, recorded apart from `Call` so the
+    /// exact-order tests of the other calls read as before.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum LockCall {
+        Hold,
+        Release,
     }
 
     /// Something that happens at a time of the script: a wake returned to
@@ -443,6 +497,11 @@ mod tests {
         hosts_hang: bool,
         host_alive: bool,
         calls: Vec<(Duration, Call)>,
+        /// What `hold_lock` answers in turn; past them, `Held`.
+        locks: VecDeque<LockTry>,
+        /// Each lock call with the length of `calls` when it was made, so
+        /// its place among the other calls is known.
+        lock_calls: Vec<(usize, LockCall)>,
     }
 
     impl Script {
@@ -464,6 +523,8 @@ mod tests {
                 hosts_hang: false,
                 host_alive: false,
                 calls: Vec::new(),
+                locks: VecDeque::new(),
+                lock_calls: Vec::new(),
             }
         }
 
@@ -511,6 +572,25 @@ mod tests {
 
         fn count_of(&self, call: Call) -> usize {
             self.times(call).len()
+        }
+
+        /// The index in `calls` of each call equal to `call`.
+        fn places(&self, call: Call) -> Vec<usize> {
+            let calls = self.calls.iter().enumerate();
+            calls
+                .filter(|(_, (_, made))| *made == call)
+                .map(|(index, _)| index)
+                .collect()
+        }
+
+        /// The place of each lock call `call`: the number of other calls
+        /// made before it.
+        fn lock_places(&self, call: LockCall) -> Vec<usize> {
+            let calls = self.lock_calls.iter();
+            calls
+                .filter(|(_, made)| *made == call)
+                .map(|(place, _)| *place)
+                .collect()
         }
 
         /// The calls made after `from`, in order.
@@ -573,6 +653,15 @@ mod tests {
         fn stop(&mut self) {
             self.call(Call::Stop);
             self.closes_the_node();
+        }
+
+        fn hold_lock(&mut self) -> LockTry {
+            self.lock_calls.push((self.calls.len(), LockCall::Hold));
+            self.locks.pop_front().unwrap_or(LockTry::Held)
+        }
+
+        fn release_lock(&mut self) {
+            self.lock_calls.push((self.calls.len(), LockCall::Release));
         }
 
         fn host_running(&mut self) -> Probe {
@@ -1158,6 +1247,104 @@ mod tests {
         assert_eq!(unknown.warnings, 1, "{unknown:?}");
     }
 
+    // --- the holding lock -------------------------------------------------
+
+    /// Taken just before each take, after `writer_holds`; released only
+    /// after the stop that lets the device go, and after a lost watch's.
+    #[test]
+    fn the_holding_lock_is_taken_before_the_take_and_released_after_the_stop() {
+        let mut script = Script::new();
+        // Let go to a reader at 1 s, taken back when it leaves at 2 s, and
+        // let go with the watch at 3 s (then found and taken again).
+        script.count(secs(1), 1);
+        script.count(secs(2), 0);
+        script.wake(secs(3), Wake::WatchLost(Errno(libc::ENODEV)));
+        let helper = run_until(&mut script, secs(5));
+        let takes = script.places(Call::Take);
+        let stops = script.places(Call::Stop);
+        assert_eq!(
+            script.lock_places(LockCall::Hold),
+            takes,
+            "{:?}",
+            script.calls
+        );
+        let writer_holds = script.places(Call::WriterHolds(NODE));
+        for take in &takes {
+            assert!(writer_holds.contains(&(take - 1)), "{:?}", script.calls);
+        }
+        // Released after each stop's call, before any later call.
+        let after_stops: Vec<usize> = stops.iter().map(|stop| stop + 1).collect();
+        assert_eq!(script.lock_places(LockCall::Release), after_stops);
+        assert!(stops.len() >= 2, "a let-go and a lost watch: {stops:?}");
+        assert!(helper.holding);
+    }
+
+    #[test]
+    fn a_contended_holding_lock_is_retried_not_skipped() {
+        let mut script = Script::new();
+        script
+            .locks
+            .extend([LockTry::WouldBlock, LockTry::WouldBlock]);
+        let helper = run_until(&mut script, secs(5));
+        assert_eq!(script.lock_places(LockCall::Hold).len(), 3);
+        assert_eq!(script.times(Call::Take), [2 * LOCK_RETRY]);
+        assert!(helper.holding);
+    }
+
+    #[test]
+    fn a_contended_lock_is_not_warned() {
+        let (script, logged) = count_logs(|| {
+            let mut script = Script::new();
+            script.locks.extend([LockTry::WouldBlock; 5]);
+            run_until(&mut script, secs(5));
+            script
+        });
+        assert_eq!(script.count_of(Call::Take), 1);
+        assert_eq!(logged.warnings, 0, "{logged:?}");
+    }
+
+    #[test]
+    fn an_unavailable_holding_lock_does_not_stop_the_hold() {
+        let (script, logged) = count_logs(|| {
+            let mut script = Script::new();
+            script
+                .locks
+                .push_back(LockTry::Unavailable(Errno(libc::EACCES)));
+            script
+                .locks
+                .push_back(LockTry::Unavailable(Errno(libc::EACCES)));
+            script.count(secs(1), 1);
+            let helper = run_until(&mut script, secs(12));
+            assert!(helper.holding);
+            script
+        });
+        assert_eq!(script.times(Call::Take), [Duration::ZERO, secs(11)]);
+        assert_eq!(logged.warnings, 1, "{logged:?}");
+    }
+
+    #[test]
+    fn a_take_that_fails_releases_the_holding_lock() {
+        let mut script = Script::new();
+        script.takes.push_back(Err(Taken::Held));
+        let helper = run_until(&mut script, secs(5));
+        let takes = script.places(Call::Take);
+        assert_eq!(takes.len(), 2, "{:?}", script.calls);
+        assert_eq!(script.lock_places(LockCall::Release), [takes[0] + 1]);
+        assert!(helper.holding);
+    }
+
+    #[test]
+    fn a_streaming_writer_leaves_the_holding_lock_free() {
+        let mut script = Script::new();
+        script.writer = true;
+        for at in 1..5 {
+            script.changed(secs(at), NODE_CLOSED);
+        }
+        run_until(&mut script, secs(5));
+        assert!(script.count_of(Call::WriterHolds(NODE)) >= 4);
+        assert_eq!(script.lock_calls, []);
+    }
+
     /// One `inotify_event` record with `name` padded to 16 bytes.
     fn inotify_event(wd: i32, mask: u32, name: &[u8]) -> Vec<u8> {
         let mut padded = name.to_vec();
@@ -1193,6 +1380,17 @@ mod tests {
         assert!(read.node_lost);
         let read = watches.read(&inotify_event(1, sys::IN_CLOSE_WRITE, b"v4l2loopback"));
         assert_eq!(read.changes, DEV);
+    }
+
+    /// The helper's own camera carries no holding lock, or its probe would
+    /// read the helper's own lock as "the helper holds" and the helper's
+    /// take would answer `Ok` from rest while holding nothing.
+    #[test]
+    fn the_helpers_run_builds_its_camera_without_the_holding_lock() {
+        let source = include_str!("helper.rs");
+        let run = &source[..source.find("const TAKE_RETRY").unwrap()];
+        assert!(run.contains("LoopbackCamera::for_helper()"));
+        assert!(!run.contains(concat!("LoopbackCamera::", "new()")));
     }
 
     impl Changes {
