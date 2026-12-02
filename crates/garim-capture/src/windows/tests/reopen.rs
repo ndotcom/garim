@@ -685,6 +685,37 @@ fn a_build_that_returns_after_the_drop_is_released_with_no_request() {
     assert_eq!(requests.load(SeqCst), 0);
 }
 
+/// A frame session 0 is publishing when the reopen starts: the drain
+/// waits for it, so it is handed over before the reset, in the old
+/// generation, and the reset's `Timeout` follows it.
+#[test]
+fn a_frame_in_publication_when_a_reopen_starts_holds_the_drain_and_precedes_the_reset() {
+    let _mf = MediaFoundationForTest::start();
+    let (also, drained) = hold(Step::Drained, 1, false);
+    let mut owned = open_owned(vec![scripted(), scripted()], also, FLUSH_BOUND, false);
+    let (_, first) = owned.next_built();
+    let held = hold_callback(&owned.camera().shared, Stall::Publishing, 0);
+    let publishing = std::thread::spawn(move || {
+        let _mf = MediaFoundationForTest::start();
+        deliver_to(&interface(first), S_OK, 0, Some(&nv12_sample()));
+    });
+    held.reached();
+    owned.ask(ReopenCause::User);
+    owned.wait_step(Step::Flush);
+    assert_eq!(owned.count(Step::Drained), 0);
+    held.release();
+    drained.reached();
+    publishing.join().unwrap();
+    let before = owned.next().unwrap().stamp().generation();
+    drained.release();
+    owned.settle();
+    assert_eq!(owned.next().err(), Some(timeout()));
+    let (_, second) = owned.next_built();
+    deliver_to(&interface(second), S_OK, 0, Some(&nv12_sample()));
+    let after = owned.next().unwrap().stamp().generation();
+    assert_ne!(before, after);
+}
+
 #[test]
 fn diagnostics_after_a_reopen_keep_counting() {
     let _mf = MediaFoundationForTest::start();
@@ -906,6 +937,30 @@ fn a_refused_flush_with_nothing_outstanding_still_reopens() {
     owned.settle();
     assert_eq!(owned.builds(), 2);
     assert_eq!(owned.count(Step::Drained), 1);
+}
+
+/// An unplug: the session's last callback is still inside `lose` when the
+/// refused flush is judged. The drain waits for it within its bound.
+#[test]
+fn a_refused_flush_while_a_callback_finishes_waits_for_it_and_reopens() {
+    let mut first = scripted();
+    first.flush = Flush::Refused;
+    let mut owned = open_owned(vec![first, scripted()], |_| {}, FLUSH_BOUND, false);
+    let (_, callback) = owned.next_built();
+    let held = hold_callback(&owned.camera().shared, Stall::Counted, 0);
+    // It answers the open's request, so no read is outstanding.
+    let finishing = std::thread::spawn(move || {
+        deliver_to(&interface(callback), E_FAIL, 0, None);
+    });
+    held.reached();
+    owned.ask(ReopenCause::User);
+    owned.wait_step(Step::Flush);
+    held.release();
+    owned.wait_step(Step::Drained);
+    finishing.join().unwrap();
+    owned.settle();
+    assert_eq!(owned.builds(), 2);
+    assert_eq!(owned.count(Step::Leak), 0);
 }
 
 #[test]
@@ -1134,6 +1189,23 @@ fn the_choice_follows_its_table() {
         assert_eq!(chosen(&["B", "C"], cause), None, "{cause:?}");
     }
     assert_eq!(chosen(&["B", "C"], Some(User)), Some(String::from("B")));
+}
+
+/// The look-up chooses with the strongest cause merged so far, so a user's
+/// request that joins a device's pass keeps its fallback.
+#[test]
+fn a_user_request_during_a_device_pass_gets_the_fallback() {
+    let (also, held) = hold(Step::LookUp, 1, false);
+    let mut owned = open_owned(vec![scripted(), scripted()], also, FLUSH_BOUND, false);
+    let _ = owned.next_built();
+    owned.list(&["B"]);
+    owned.ask(ReopenCause::Device);
+    held.reached();
+    owned.ask(ReopenCause::User);
+    held.release();
+    owned.settle();
+    let (link, _) = owned.next_built();
+    assert_eq!(link, "B");
 }
 
 #[test]

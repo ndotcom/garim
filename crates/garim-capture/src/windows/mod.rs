@@ -256,11 +256,15 @@ fn new_hand_off(
 /// the device released, and another camera may be opened. If the owner
 /// thread takes longer (a driver that does not flush, or a reopen's call
 /// in flight: its drain, its activation or its build), the drop returns
-/// after one second and the owner thread finishes on its own: no step a
-/// reopen has not begun is begun after the drop, no sample is requested
-/// and no frame is published, and the device is released eventually, or
-/// never (leaked, the camera light may stay on; ADR-0016), and until the
-/// process restarts this process cannot open another camera (`Busy`).
+/// after one second and the owner thread finishes on its own. A reopen
+/// begins no step once it has seen the drop's flag, which it looks at
+/// before the drain, before the look-up, around the activation and before
+/// the first request; a drop that lands between a look and the step it
+/// guards lets that one step begin, and the close then takes down what it
+/// finds. No sample is requested and no frame is published after the drop,
+/// and the device is released eventually, or never (leaked, the camera
+/// light may stay on; ADR-0016), and until the process restarts this
+/// process cannot open another camera (`Busy`).
 ///
 /// Its receivers can get `Busy` from the stream when another program holds
 /// the camera: Windows reports it at the first frame, not at open.

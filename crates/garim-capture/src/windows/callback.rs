@@ -271,6 +271,7 @@ impl Session {
     }
 
     /// How many `OnReadSample` calls of this session are running now.
+    #[cfg(test)]
     pub(crate) fn running(&self) -> usize {
         self.running.load(SeqCst)
     }
@@ -298,14 +299,23 @@ impl Session {
     /// that read `stopped` as false comes before the owner's stop in the
     /// `SeqCst` order, so the owner's later read sees the lower count.
     pub(crate) fn wait_drained(&self, bound: Duration) -> bool {
+        self.wait(bound, true)
+    }
+
+    /// Waits up to `bound` until none of this session's callbacks runs,
+    /// with no flush to wait for (a refused one); whether that holds.
+    pub(crate) fn wait_idle(&self, bound: Duration) -> bool {
+        self.wait(bound, false)
+    }
+
+    fn wait(&self, bound: Duration, for_flush: bool) -> bool {
+        let held = |flushed: &bool| (*flushed || !for_flush) && self.running.load(SeqCst) == 0;
         let flushed = lock(&self.flushed);
         let (flushed, _) = self
             .changed
-            .wait_timeout_while(flushed, bound, |flushed| {
-                !*flushed || self.running.load(SeqCst) > 0
-            })
+            .wait_timeout_while(flushed, bound, |flushed| !held(flushed))
             .unwrap_or_else(PoisonError::into_inner);
-        *flushed && self.running.load(SeqCst) == 0
+        held(&flushed)
     }
 
     /// Counts a callback out. Only after a stop does anyone wait, so the
@@ -511,6 +521,12 @@ impl Shared {
         if let Some(stall) = self.stall.get() {
             stall(at, session);
         }
+    }
+
+    /// The kind the current session was lost with, or `None` while it is
+    /// not lost.
+    pub(crate) fn lost_kind(&self) -> Option<CaptureErrorKind> {
+        self.lost.get()
     }
 
     /// The current session's number: the one the owner thread gives the

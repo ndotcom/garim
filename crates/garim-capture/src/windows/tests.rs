@@ -2296,9 +2296,10 @@ fn a_dropped_camera_publishes_nothing_even_when_its_owner_is_stuck() {
 }
 
 /// A callback still running when close starts (stalled here before it
-/// reads its sample) may still touch Media Foundation objects: a failed
-/// `Flush` then leaks rather than shutting down under it, although no
-/// read is outstanding.
+/// reads its sample) may still touch Media Foundation objects: after a
+/// failed `Flush`, with no read outstanding, close waits for it within its
+/// bound, and leaks rather than shutting down under it when it does not
+/// return in time.
 #[test]
 fn a_failed_flush_while_a_callback_runs_leaks() {
     let ready = ready();
@@ -2339,7 +2340,7 @@ fn a_failed_flush_while_a_callback_runs_leaks() {
             ..Parts::new(shared)
         };
         let started = start(ready, &trace).unwrap();
-        close(parts, started, None, FLUSH_BOUND, &trace);
+        close(parts, started, None, Duration::from_millis(50), &trace);
     })
     .join()
     .unwrap();

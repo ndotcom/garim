@@ -44,8 +44,11 @@
 //! stopping and starting would.
 //!
 //! A reopen that fails after the look-up releases what it built at once
-//! and reports its error once through the receivers; the lost word holds
-//! nothing for the new session, so receivers then get their own timeouts.
+//! and reports its error once through the receivers. When the listing, the
+//! look-up or the builder failed, the lost word holds nothing for the new
+//! session, so receivers then get their own timeouts; when the first
+//! request was refused, the new session is lost as `Other` and the timeout
+//! hook keeps answering `Other`.
 //! The camera's drop keeps its one-second bound (ADR-0016): the owner reads
 //! the drop's flag before every step that takes time, so a step not begun
 //! is never begun after the drop; a call already in flight finishes and is

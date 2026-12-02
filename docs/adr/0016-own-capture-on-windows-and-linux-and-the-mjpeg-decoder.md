@@ -212,10 +212,12 @@ in the picture: when the drop returns no further frame is published, in
 every case.
 
 - **A drop while a reopen's call is in flight.** The drop still returns
-  within its second. A reopen that has not yet begun a step never begins
-  it after the drop (it looks before the drain, before the look-up and the
-  activation, after the activation, and before the first sample request);
-  only a call already in flight can outlive the drop: the drain (up to the
+  within its second. A reopen does not begin a step once it has seen the
+  drop's flag (it looks before the drain, before the look-up and the
+  activation, after the activation, and before the first sample request;
+  a drop that lands between a look and the step it guards lets that one
+  step begin, and the close takes down what it finds); so only a call
+  already in flight can outlive the drop: the drain (up to the
   flush bound, ten seconds) or the device's activation, a system call that
   cannot be cancelled. A device whose activation returns after the drop is
   shut down at once: no reader is made, no sample requested. What a user
@@ -237,10 +239,12 @@ every case.
   "busy" until Garim restarts. Nothing is shut down under a reader that
   may still call back.
 
-The close itself changes with this: after a flush that was accepted it
-also waits, inside the same flush bound, until no callback of the session
-is running, and leaks if that does not come (before, it released once the
-flush had completed). A user could notice a stop that takes up to the
+The close itself changes with this: after a flush that was accepted, and
+after one that was refused with no read outstanding, it waits inside the
+same flush bound until no callback of the session is running, and leaks
+if that does not come. (The close used to release as soon as the flush
+had completed, and to leak at once when a refused flush found a callback
+running.) A user could notice a stop that takes up to the
 flush bound longer in that case. No project read waits for a flush at all
 (Chromium's stop does not wait; Qt and OpenCV never flush; OBS and Qt tear
 down and create again without looking), so both rules are Garim's own.

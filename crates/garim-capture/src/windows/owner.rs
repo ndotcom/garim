@@ -52,7 +52,7 @@ use garim_core::{CaptureErrorKind, FrameSize, Recovery, Stage, StageError};
 use super::available::Ready;
 use super::callback::{Callback, Reader, Requester, Session, Shared};
 use super::clock::capture_now;
-use super::reopen::{Reopen, cause_of, reopen_acts};
+use super::reopen::{Reopen, cause_of, rank, reopen_acts};
 use super::types::{SampleLayout, sample_layout};
 use crate::capture::{
     ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause,
@@ -349,7 +349,13 @@ pub(crate) fn listed(ready: Ready) -> Result<Vec<Listed>, StageError> {
 /// The device a look-up opens: the one whose link is `id`, compared
 /// exactly; else, for the user's request only, the first listed (what a
 /// fresh start opens, `Capture::default_device`); else none. `None` as the
-/// cause is the open's and the listing check's: never another device.
+/// cause is the open's and the listing check's: never another device. The
+/// fallback cannot open Garim's own camera today: Garim Camera on Windows
+/// is a DirectShow filter, which Media Foundation does not list
+/// ("DirectShow virtual cameras are not supported by MediaFoundation",
+/// Chromium `media/capture/video/win/video_capture_device_factory_win.cc`
+/// L1190-1192 at 7d89ae6). A Media Foundation virtual camera of Garim's
+/// would be listed, so #148's rule must hold in `listed` before one ships.
 pub(crate) fn choose(
     mut listed: Vec<Listed>,
     id: &str,
@@ -916,6 +922,9 @@ fn build_new_session(
         closed: &job.close_asked,
     };
     let configured = (job.seams.build)(parts, fresh)?;
+    // Redundant with `request_next`, which also reads the drop's flag and
+    // refuses; kept so the owner says so itself. No test can tell the two
+    // apart.
     if job.close_asked.load(SeqCst) {
         return Err(other());
     }
@@ -1025,9 +1034,12 @@ fn reopen_once(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
     act(job, parts, cause)
 }
 
-/// The reopen itself, in `reopen.rs`'s order. After a failed rebuild the
-/// receivers get its error once (the lost word holds nothing for the new
-/// session) and then their own timeouts.
+/// The reopen itself, in `reopen.rs`'s order. After a rebuild that failed
+/// at the listing, the look-up or the builder, the receivers get its error
+/// once and then their own timeouts: the lost word holds nothing for the
+/// new session. After a refused first request they get `Other` and keep
+/// getting it: `request_next` lost `Other` for the new, current session,
+/// which the timeout hook reports, and that one error is all `fail` sends.
 fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
     if !stop_session(parts, job.seams.flush_bound, &job.trace) {
         tracing::warn!("the camera did not drain for a reopen; its objects are leaked");
@@ -1054,21 +1066,29 @@ fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
         }
         Err(error) => {
             release_built(parts, &job.trace);
-            job.shared.fail(error);
+            // One error reaches the receivers, not two: a refused first
+            // request has failed them already.
+            if job.shared.lost_kind().is_none() {
+                job.shared.fail(error);
+            }
             tracing::info!(?cause, error = ?error.stage, "camera reopen failed");
         }
     }
     Pass::Acted
 }
 
-/// Looks the device up for `cause` and builds it. A listing that failed
+/// Looks the device up and builds it, choosing with the stronger of the
+/// pass's `cause` and the cause merged since (a user's request that joined
+/// a device's pass keeps its fallback). A listing that failed
 /// leaves `listed` as it is; a look-up that listed and found nothing
 /// stores `listed = false`; a build that succeeded stores the link it
 /// opened and `listed = true`.
 fn rebuild(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Result<(), StageError> {
     job.trace.note(Step::LookUp);
+    let merged = job.reopen.asked().max(rank(cause));
+    let strongest = cause_of(merged).unwrap_or(cause);
     let listed = (job.seams.listing)(job.ready)?;
-    let Some(found) = choose(listed, &job.id, Some(cause)) else {
+    let Some(found) = choose(listed, &job.id, Some(strongest)) else {
         job.listed.store(false, SeqCst);
         return Err(capture(CaptureErrorKind::NotFound));
     };
@@ -1097,14 +1117,16 @@ fn stop_session(parts: &mut Parts, bound: Duration, trace: &Trace) -> bool {
 /// `Flush` "discards all queued samples and cancels all pending sample
 /// requests" (Microsoft Learn, `IMFSourceReader::Flush`); the drain holds
 /// once its `OnFlush` came and none of the session's callbacks runs. A
-/// refused `Flush` holds only while no read is outstanding and no callback
-/// runs: with neither, nothing can still use the reader (after `lose`,
-/// say, when an unplugged camera refuses the flush).
+/// refused `Flush` (an unplugged camera, after `lose`) never holds while a
+/// read is outstanding; with none, it holds once no callback runs, waited
+/// for within the same bound, so a callback just finishing (an unplug's
+/// error inside `lose`) does not leak the camera. With neither a read nor a
+/// callback, nothing can still use the reader.
 fn drain(session: &Session, reader: &Requester, bound: Duration, trace: &Trace) -> bool {
     trace.note(Step::Flush);
     match reader.flush() {
         Ok(()) => session.wait_drained(bound),
-        Err(_) => !session.pending() && session.running() == 0,
+        Err(_) => !session.pending() && session.wait_idle(bound),
     }
 }
 
