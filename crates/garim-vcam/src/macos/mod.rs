@@ -176,6 +176,10 @@ impl VirtualCamera for SinkCamera {
         outcome
     }
 
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        Ok(SendOutcome::NothingToSend)
+    }
+
     /// Looks Garim Camera up by its UID, checks it is alive, takes its
     /// sink by direction, copies the sink's queue, starts watching and
     /// starts the stream. One atomic load and nothing else while feeding a

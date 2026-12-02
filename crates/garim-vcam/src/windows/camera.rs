@@ -342,6 +342,10 @@ impl VirtualCamera for SectionCamera {
         Ok(SendOutcome::Sent)
     }
 
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        Ok(SendOutcome::NothingToSend)
+    }
+
     /// Checks the filter's registration, then creates `Frames` with the
     /// descriptor of ADR-0021 and writes its header (state starting). A
     /// no-op while feeding. A real try is made at most once a second;
