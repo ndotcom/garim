@@ -100,6 +100,29 @@ pub use windows::system_reader_watch;
 use thiserror as _;
 use tracing as _;
 
+/// Whether this process may be a host of the virtual camera at all.
+///
+/// On Windows: `true` exactly when the process's token could be read
+/// and is at medium integrity or higher, and the calling thread is not
+/// impersonating (ADR-0021, "Who may feed"); anything that cannot be
+/// read is `false`. A host for which this is `false` leaves before it
+/// takes anything shared. The transport judges for itself as well and
+/// is not changed by this: it refuses to be built below medium and
+/// treats an unreadable level as a failure to try again. Elsewhere:
+/// always `true` (the system has no integrity levels to judge). Never
+/// blocks; makes no call but token queries.
+#[must_use]
+pub fn may_feed() -> bool {
+    #[cfg(windows)]
+    {
+        windows::may_feed()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// The private supertrait that seals [`VirtualCamera`] and
 /// [`CameraUsageMonitor`]: public in name, so the traits may name it, but
 /// unreachable from outside the crate, so no other crate can implement them.
