@@ -126,7 +126,8 @@ On Windows the three Media Foundation libraries (`mf.dll`, `mfplat.dll`,
 `mfreadwrite.dll`) are delay-loaded, and the backend checks that they
 load from the system directory before its first call; without them
 (Windows N without the Media Feature Pack, a server without the
-feature) the device list is empty and opening fails, so the host starts
+feature) listing and opening fail (`capture(Other)`, fatal; amended on
+2026-12-02, the listing used to answer an empty list), so the host starts
 and shows the neutral frame, as this ADR expects. Chromium does this
 (`media/base/win/BUILD.gn`, `mf_initializer.cc`). Load-time imports, the
 `windows` crate's default, would keep the process from starting. The
