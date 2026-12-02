@@ -138,6 +138,34 @@ validate_requested(const AM_MEDIA_TYPE &type) noexcept {
   return std::nullopt;
 }
 
+namespace {
+
+// "Empty" as Microsoft's own code reads it: "If rcTarget is empty, use the
+// whole image." then IsRectEmpty (Windows-classic-samples 434f6002,
+// Samples/Win7Samples/multimedia/WMP/Wizards/wmpwiz/templates/1033/dspplugin/
+// sample_video.cpp L2111-2112), whose rule ("no area": right <= left or
+// bottom <= top) is written out here so the DLL imports nothing of user32
+// for it. A sub-rectangle asks for bytes the stream does not write.
+bool empty_or_whole(const RECT &rect) noexcept {
+  const bool empty = rect.right <= rect.left || rect.bottom <= rect.top;
+  return empty || (rect.left == 0 && rect.top == 0 && rect.right == kWidth &&
+                   rect.bottom == kHeight);
+}
+
+} // namespace
+
+bool describes_stream(const AM_MEDIA_TYPE &type, Format format,
+                      REFERENCE_TIME interval) noexcept {
+  const std::optional<Requested> requested = validate_requested(type);
+  if (!requested || requested->format != format ||
+      requested->interval != interval) {
+    return false;
+  }
+  const auto &header =
+      *reinterpret_cast<const VIDEOINFOHEADER *>(type.pbFormat);
+  return empty_or_whole(header.rcSource) && empty_or_whole(header.rcTarget);
+}
+
 bool partial_type_admits(const AM_MEDIA_TYPE &partial, Format format) noexcept {
   const FormatInfo &entry = info(format);
   return (partial.majortype == GUID_NULL ||

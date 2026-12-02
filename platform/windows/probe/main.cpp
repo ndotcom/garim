@@ -310,6 +310,27 @@ bool wait_frames(Sink *sink, uint64_t frames) {
   return pump_until(sink->target_event(), kTimeoutMs);
 }
 
+// IPin::QueryAccept while the stream's allocator is committed: the
+// connection's own type S_OK, another format at its interval S_FALSE
+// (README.md, "Behaviour"). A content check: it holds under
+// --report-timing.
+bool admits_only_the_stream(IPin *out) {
+  AM_MEDIA_TYPE own{};
+  if (FAILED(out->ConnectionMediaType(&own))) {
+    return false;
+  }
+  const bool own_ok = out->QueryAccept(&own) == S_OK;
+  const REFERENCE_TIME interval =
+      reinterpret_cast<const VIDEOINFOHEADER *>(own.pbFormat)->AvgTimePerFrame;
+  AM_MEDIA_TYPE other{};
+  VIDEOINFOHEADER header{};
+  fill_media_type(own.subtype == info(Format::YUY2).subtype ? Format::I420
+                                                            : Format::YUY2,
+                  interval, other, header);
+  free_media_type_contents(own);
+  return own_ok && out->QueryAccept(&other) == S_FALSE;
+}
+
 // The checks of a streamed pass. `timed`: the graph had a clock, so every
 // sample must carry a start time near stream time.
 bool judge(const char *name, const SinkStats &s, uint64_t wanted,
@@ -371,17 +392,22 @@ Outcome stream_pass(const char *name, IMoniker *moniker,
     return Outcome::ComError;
   }
   wait_frames(g.sink.Get(), g_frames);
+  const bool strict = admits_only_the_stream(g.out.Get());
   const SinkStats stats = g.sink->stats();
   Format format = Format::I420;
   g.sink->connected_format(format);
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
   }
-  std::printf("  (%s negotiated)\n", format == Format::I420   ? "I420"
-                                     : format == Format::YUY2 ? "YUY2"
-                                                              : "NV12");
-  return judge(name, stats, g_frames, kDefaultInterval, true) ? Outcome::Ok
-                                                              : Outcome::Failed;
+  std::printf("  (%s negotiated; QueryAccept while running admits only the "
+              "stream's type %d)\n",
+              format == Format::I420   ? "I420"
+              : format == Format::YUY2 ? "YUY2"
+                                       : "NV12",
+              strict);
+  return judge(name, stats, g_frames, kDefaultInterval, true) && strict
+             ? Outcome::Ok
+             : Outcome::Failed;
 }
 
 // Pass 4: three cycles of Run, 30 frames, Stop in one graph (OBS issue 8057
@@ -490,11 +516,13 @@ Outcome pause_stop_pass(IMoniker *moniker) {
 
 struct StopCall {
   IBaseFilter *camera;
+  std::atomic<bool> calling{false}; // set just before Stop is called
   std::atomic<int64_t> returned{0};
 };
 
 DWORD WINAPI call_stop(void *arg) {
   auto *stop = static_cast<StopCall *>(arg);
+  stop->calling = true;
   stop->camera->Stop();
   stop->returned = qpc_now();
   return 0;
@@ -560,6 +588,14 @@ Outcome stop_waits_pass(IMoniker *moniker) {
     UniqueHandle thread(CreateThread(nullptr, 0, call_stop, &stop, 0, nullptr));
     Sleep(300);
     const bool stop_waited = stop.returned.load() == 0;
+    // Stop counts the stream as ended only after the join, so while it
+    // waits the pin still admits only the stream's type. The ask is made
+    // while Stop is provably in progress: called before the ask, and not
+    // returned after it.
+    const bool stop_called = stop.calling.load();
+    const bool refused = admits_only_the_stream(out.Get());
+    const bool still_waiting = stop.returned.load() == 0;
+    const bool strict = stop_called && still_waiting && refused;
     sink->release_hold();
     const bool joined =
         thread && WaitForSingleObject(thread.get(), 5000) == WAIT_OBJECT_0;
@@ -567,10 +603,13 @@ Outcome stop_waits_pass(IMoniker *moniker) {
         joined && stop.returned.load() >= sink->last_receive_return_qpc();
     out->Disconnect();
     sink->input()->Disconnect();
-    std::printf("  held %d, Stop still waiting after 300 ms %d, joined %d, "
-                "Stop returned after Receive %d\n",
-                held, stop_waited, joined, order);
-    ok = held && stop_waited && joined && order;
+    std::printf("  held %d, Stop still waiting after 300 ms %d, asked while "
+                "Stop in progress (called %d, not returned after the ask %d, "
+                "only the stream's type admitted %d), joined %d, Stop "
+                "returned after Receive %d\n",
+                held, stop_waited, stop_called, still_waiting, refused, joined,
+                order);
+    ok = held && stop_waited && strict && joined && order;
   }
   const bool unload = camera_can_unload();
   std::printf("pass stop-waits: %s\n", ok && unload ? "ok" : "FAILED");
@@ -750,6 +789,10 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   }
   SinkOptions options;
   options.stop_in_receive = camera.Get();
+  // The sink asks the pin just before its Stop (still streaming: strict)
+  // and after it returned (stopped and decommitted: lenient).
+  options.asking.pin = out.Get();
+  options.asking.around_stop_in_receive = true;
   ComPtr<Sink> sink;
   sink.Attach(Sink::create(options));
   if (!sink || !call("Connect", out->Connect(sink->input(), nullptr)) ||
@@ -769,6 +812,11 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
     ExitProcess(1);
   }
   pump_until(nullptr, 500);
+  const garim::probe::AskingReport asked = sink->asking_report();
+  const bool strict_before =
+      asked.before_stop.own == S_OK && asked.before_stop.other == S_FALSE;
+  const bool lenient_after =
+      asked.after_stop.own == S_OK && asked.after_stop.other == S_OK;
   const uint64_t after_stop = sink->stats().frames;
   FILTER_STATE state = State_Running;
   camera->GetState(0, &state);
@@ -779,6 +827,7 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
   const bool resumed = wait_frames(sink.Get(), 30);
   camera->Stop();
   const SinkStats stats = sink->stats();
+  sink->disarm_asking();
   out->Disconnect();
   sink->input()->Disconnect();
   // The thread stopped from inside Receive holds a reference to the filter
@@ -798,14 +847,17 @@ Outcome stop_in_receive_pass(IMoniker *moniker) {
     pump_until(nullptr, 50);
   }
   const bool ok = SUCCEEDED(stop) && after_stop == 1 &&
-                  state == State_Stopped && resumed && stats.repeated == 0 &&
+                  state == State_Stopped && strict_before && lenient_after &&
+                  resumed && stats.repeated == 0 &&
                   timing_ok(stats.jumped == 0) && unload == S_OK;
   std::printf(
       "pass stop-in-receive: Stop 0x%08lx returned, %llu frame, "
-      "state %d; after Run %llu frames, repeated %llu, jumped %llu; "
+      "state %d; QueryAccept strict before that Stop %d, lenient after it "
+      "%d; after Run %llu frames, repeated %llu, jumped %llu; "
       "everything released, DllCanUnloadNow 0x%08lx after %d ms: %s\n",
       static_cast<unsigned long>(stop),
       static_cast<unsigned long long>(after_stop), static_cast<int>(state),
+      strict_before, lenient_after,
       static_cast<unsigned long long>(stats.frames),
       static_cast<unsigned long long>(stats.repeated),
       static_cast<unsigned long long>(stats.jumped),
@@ -1029,6 +1081,7 @@ Outcome host_pass(const char *name, IMoniker *moniker, int caps_index,
     return Outcome::ComError;
   }
   wait_host_frames(g.sink.Get(), g_host_frames);
+  const bool strict = admits_only_the_stream(g.out.Get());
   const SinkStats s = g.sink->stats();
   if (FAILED(tear_down(g))) {
     return Outcome::ComError;
@@ -1044,6 +1097,8 @@ Outcome host_pass(const char *name, IMoniker *moniker, int caps_index,
     why = "wrong size, an unknown picture, or a repeated tick";
   } else if (!timing_ok(s.placeholder_between == 0)) {
     why = "a placeholder between host frames";
+  } else if (!strict) {
+    why = "QueryAccept while running admitted another format";
   }
   std::printf("pass host %s: %llu frames, %llu host frames (%llu indices), "
               "%llu placeholders, %llu between host frames, skipped ticks "
@@ -1249,6 +1304,9 @@ Outcome stop_in_receive_then_run_pass(IMoniker *moniker) {
     return Outcome::ComError;
   }
   int fed = 0;
+  // Whatever the order of the old thread's end and the new Run, once Run
+  // has returned the pin admits only the stream's type.
+  int strict = 0;
   for (int round = 0; round < 10; ++round) {
     HRESULT stop = E_FAIL;
     const ULONGLONG end = GetTickCount64() + 5000;
@@ -1258,6 +1316,7 @@ Outcome stop_in_receive_then_run_pass(IMoniker *moniker) {
     if (!call("Run", camera->Run(0))) {
       break;
     }
+    strict += admits_only_the_stream(out.Get()) ? 1 : 0;
     if (wait_host_frames(sink.Get(), sink->stats().host_frames + 5, 3000)) {
       ++fed;
     }
@@ -1266,10 +1325,11 @@ Outcome stop_in_receive_then_run_pass(IMoniker *moniker) {
   camera->Stop();
   out->Disconnect();
   sink->input()->Disconnect();
+  const bool ok = fed == 10 && strict == 10;
   std::printf("pass stop-in-receive-then-run: host frames after %d of 10 "
-              "rounds: %s\n",
-              fed, fed == 10 ? "ok" : "FAILED");
-  return fed == 10 ? Outcome::Ok : Outcome::Failed;
+              "rounds, QueryAccept strict after Run in %d: %s\n",
+              fed, strict, ok ? "ok" : "FAILED");
+  return ok ? Outcome::Ok : Outcome::Failed;
 }
 
 // --- The readers table: what the host counts (ADR-0021, "Readers") -------
