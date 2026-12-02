@@ -7,10 +7,14 @@
 //! merges its cause into the request and queues one block. A block takes
 //! the strongest cause asked and makes one pass; requests made before its
 //! read, or during a pass that acted, join it, so a fresh session is never
-//! torn down by a request made while it started. A user's request merged
-//! before the pass decides on a second lookup keeps its fall-back to the
-//! camera a start would open; one made after that, while the pass that
-//! acted finishes, is absorbed by it. A pass that did nothing clears only
+//! torn down by a request made while it started. For a camera opened with
+//! `WhenGone::OpenDefault`, a user's request merged before the pass
+//! decides on a second lookup keeps its fall-back to the camera a start
+//! would open; one made after that, while the pass that acted finishes, is
+//! absorbed by it. A camera opened with `WhenGone::NotFound` is never
+//! replaced: the find is asked once, for the same id, never as the
+//! user's ([`find_cause`]), so a user's choice of camera is not undone by
+//! a retry. A pass that did nothing clears only
 //! the cause it ran with, so a stronger cause asked after its read is run
 //! by a block queued behind it. The limit: a request of equal or weaker
 //! rank made after a declined pass read the cause is dropped with it, even
@@ -69,7 +73,7 @@ use objc2_av_foundation::AVCaptureDevice;
 
 use super::delegate::{Shared, capture_now};
 use super::session::SessionParts;
-use crate::capture::{ActiveFormat, CaptureRequest, ReopenCause, Reopener};
+use crate::capture::{ActiveFormat, CaptureRequest, ReopenCause, Reopener, WhenGone};
 
 /// A device a lookup found, with its unique id.
 pub(crate) struct Found {
@@ -104,6 +108,18 @@ pub(crate) fn reopen_acts(
     !delivering
         && (!warming || disconnected)
         && (cause == ReopenCause::User || !interrupted || disconnected)
+}
+
+/// The cause a pass for `cause` asks the find with. The find opens the
+/// camera a start would open only when asked as the user's
+/// (`find_camera`), so under [`WhenGone::NotFound`] the user's pass asks as
+/// a device's: the same id, and nothing else. Whether the pass acts is
+/// decided before this, with its own cause ([`reopen_acts`]).
+pub(crate) fn find_cause(cause: ReopenCause, when_gone: WhenGone) -> ReopenCause {
+    match (cause, when_gone) {
+        (ReopenCause::User, WhenGone::NotFound) => ReopenCause::Device,
+        _ => cause,
+    }
 }
 
 /// How long after a reopen's session began (`startRunning` returned) "no
@@ -375,7 +391,7 @@ impl Inner {
     ) -> Result<([u8; 4], ActiveFormat), StageError> {
         let (id, _) = self.shared.device();
         let found = self
-            .look_up(&id, cause)?
+            .look_up(&id, cause, request.when_gone)?
             .ok_or(StageError::capture(CaptureErrorKind::NotFound))?;
         super::check_permission()?;
         self.shared
@@ -384,7 +400,10 @@ impl Inner {
         super::start_device(parts, started, request)
     }
 
-    /// The lookup for a pass that acts for `cause`. When it finds nothing
+    /// The lookup for a pass that acts for `cause`, asked with
+    /// [`find_cause`]. Under [`WhenGone::NotFound`] the find is asked once,
+    /// never as the user's, so no other camera is opened whoever joined.
+    /// Under [`WhenGone::OpenDefault`], when it finds nothing
     /// and a user's request joined this pass before the lookup answered,
     /// it is asked once more as the user's, which may fall back to the
     /// camera a start would open: the user did ask (as `windows/owner.rs`
@@ -395,9 +414,15 @@ impl Inner {
     /// `closed` is read after the merged cause: a drop whose first step
     /// came before that read is seen, and no second lookup is made for it.
     /// An error is returned as it is.
-    fn look_up(&self, id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
-        let found = (self.shared.find)(id, cause)?;
+    fn look_up(
+        &self,
+        id: &str,
+        cause: ReopenCause,
+        when_gone: WhenGone,
+    ) -> Result<Option<Found>, StageError> {
+        let found = (self.shared.find)(id, find_cause(cause, when_gone))?;
         if found.is_some()
+            || when_gone == WhenGone::NotFound
             || cause == ReopenCause::User
             || self.cause.load(SeqCst) != rank(ReopenCause::User)
             || self.closed.load(SeqCst)

@@ -6,9 +6,11 @@
 use std::sync::OnceLock;
 
 use super::*;
-use crate::capture::ActiveFormat;
+use crate::capture::{ActiveFormat, WhenGone};
 use crate::macos::AvFoundationCamera;
-use crate::macos::reopen::{Acted, Inner, State, WARM_UP, cause_of, rank, reopen_acts, reopening};
+use crate::macos::reopen::{
+    Acted, Inner, State, WARM_UP, cause_of, find_cause, rank, reopen_acts, reopening,
+};
 use objc2_av_foundation::AVCaptureSessionInterruptionEndedNotification;
 
 /// A BGRA picture the frame path publishes.
@@ -1399,4 +1401,134 @@ fn a_panic_in_the_second_lookup_fails_the_receivers() {
     );
     assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(other()));
     assert!(!fact(&camera)());
+}
+
+// --- a camera opened with `WhenGone::NotFound` ------------------------------------
+
+#[test]
+fn find_cause_follows_its_table() {
+    use ReopenCause::{Device, Permission, User};
+    for (cause, when_gone, asked) in [
+        (User, WhenGone::OpenDefault, User),
+        (Device, WhenGone::OpenDefault, Device),
+        (Permission, WhenGone::OpenDefault, Permission),
+        (User, WhenGone::NotFound, Device),
+        (Device, WhenGone::NotFound, Device),
+        (Permission, WhenGone::NotFound, Permission),
+    ] {
+        assert_eq!(
+            find_cause(cause, when_gone),
+            asked,
+            "{cause:?} {when_gone:?}"
+        );
+    }
+}
+
+/// [`camera`], with the stored request asking that a gone camera stays
+/// not found.
+fn camera_not_found(consumers: u8) -> (AvFoundationCamera, Arc<Inner>, Vec<FrameReceiver>) {
+    let (camera, inner, receivers) = camera(consumers, |_| {});
+    inner.lock().request.when_gone = WhenGone::NotFound;
+    (camera, inner, receivers)
+}
+
+#[test]
+fn when_gone_not_found_reports_not_found_on_a_user_reopen() {
+    let _flag = recorder();
+    let (camera, inner, mut receivers) = camera_not_found(1);
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found())
+    );
+}
+
+/// A user's request that joins a device's pass adds no lookup as the
+/// user's: one pass, one call, and the joined block finds the cause
+/// cleared by the pass that acted.
+#[test]
+fn when_gone_not_found_ignores_a_user_cause_merged_into_another_pass() {
+    let _flag = recorder();
+    let (camera, inner, mut receivers) = camera_not_found(1);
+    let passes = pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found())
+    );
+}
+
+/// The find is asked once, for the camera's own id, as a device's, and its
+/// answer is what the pass reports: the policy is no short cut past the
+/// find. A real camera returning is checked by hand.
+#[test]
+fn when_gone_not_found_still_reopens_the_same_camera_on_a_user_reopen() {
+    let _flag = recorder();
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    lookup().first_answer = Some(busy);
+    let (camera, inner, mut receivers) = camera_not_found(1);
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(busy));
+}
+
+/// The policy changes the cause the find is asked with, not whether the
+/// user's pass acts.
+#[test]
+fn when_gone_not_found_a_user_request_still_acts_during_an_interruption() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera_not_found(1);
+    post_interrupted(&session_of(&inner));
+    assert!(inner.shared.interrupted());
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+}
+
+/// A device's pass: the find is asked once, for the camera's own id, as a
+/// device's, and its answer is what the pass reports. A real camera
+/// returning is checked by hand.
+#[test]
+fn when_gone_not_found_a_device_arrival_reopens_the_chosen_camera_when_it_returns() {
+    let _flag = recorder();
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    lookup().first_answer = Some(busy);
+    let (camera, inner, mut receivers) = camera_not_found(1);
+    reopener(&camera)(ReopenCause::Device);
+    flush(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(busy));
+}
+
+/// A user's request made inside a device pass's lookup adds no lookup.
+#[test]
+fn when_gone_not_found_ignores_a_user_request_made_during_the_lookup() {
+    let _flag = recorder();
+    let (camera, inner, mut receivers) = camera_not_found(1);
+    probe_asking_user(&camera, false);
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found())
+    );
+}
+
+/// A user's request that joins a permission pass adds no lookup.
+#[test]
+fn when_gone_not_found_ignores_a_user_cause_merged_into_a_permission_pass() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera_not_found(1);
+    let passes = pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Permission);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Permission]));
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
 }
