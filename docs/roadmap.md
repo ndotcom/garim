@@ -257,7 +257,7 @@ cover, preview in the app window.
   "show as is", where the warning state must be reported instead.
 - A compile-fail test shows that a transport accepts `OutputFrame` and
   nothing else.
-- Real camera output is judged under "Checks on a real camera" in
+- Real camera output is judged under "Development with a real camera" in
   `engineering.md`.
 
 Exit: the tests above pass; `privacy-reviewer` has passed the wiring; the
@@ -435,7 +435,7 @@ registered); they were fixed as it specified and not run again.
 | Shared files without owners; one track owning two crates | warning | Owners in section 5; A5 and A6 split |
 | The roadmap changed rules by itself | warning | Listed in section 6 as edits that go in with the maintainer's approval of the ADR |
 | Phase 0 ordered types before the ADRs that shape them, and was too large | warning | Draft in 0.5, freeze after 0.8; the Windows and Linux spikes, the generator and two ADRs moved to their tracks |
-| Agent-read screenshots of a real camera leave the machine | warning | "Checks on a real camera" in `engineering.md`, agreed by the maintainer |
+| Agent-read screenshots of a real camera leave the machine | warning | "Development with a real camera" in `engineering.md`, agreed by the maintainer |
 | Benchmarks run while other tracks build | warning | Quiet machine, stated in section 1 |
 | Too many tracks for one orchestrator | warning | Not reduced, at the maintainer's direction: workers run in the background. The gates in section 5 stand instead |
 | Zoom has no aarch64 Linux client; camera sharing unproven; GPU providers absent in guests | warning | Stated in section 1; checked in 0.1 |
