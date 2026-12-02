@@ -145,7 +145,7 @@ pub(crate) fn exists_from(code: Option<u32>) -> Exists {
 /// The watch's published state: what its last scan found and whether it
 /// may stand as the count.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Published {
+pub(crate) enum ScanCount {
     /// No scan yet, a failed step, or a damaged header.
     Unknown,
     Known(u32),
@@ -155,27 +155,27 @@ pub(crate) enum Published {
     Withheld(u32),
 }
 
-/// The tag of [`Published::Withheld`] in [`Published::to_bits`].
+/// The tag of [`ScanCount::Withheld`] in [`ScanCount::to_bits`].
 const WITHHELD: u64 = 1 << 32;
 
-impl Published {
+impl ScanCount {
     /// One word, so a reader never sees half a state: `u64::MAX` for
     /// `Unknown`, `n` for `Known(n)`, `(1 << 32) | n` for `Withheld(n)`.
     pub(crate) fn to_bits(self) -> u64 {
         match self {
-            Published::Unknown => u64::MAX,
-            Published::Known(n) => u64::from(n),
-            Published::Withheld(n) => WITHHELD | u64::from(n),
+            ScanCount::Unknown => u64::MAX,
+            ScanCount::Known(n) => u64::from(n),
+            ScanCount::Withheld(n) => WITHHELD | u64::from(n),
         }
     }
 
-    /// [`Published::to_bits`] read back; any other word is `Unknown`.
-    pub(crate) fn from_bits(bits: u64) -> Published {
+    /// [`ScanCount::to_bits`] read back; any other word is `Unknown`.
+    pub(crate) fn from_bits(bits: u64) -> ScanCount {
         let count = (bits & u64::from(u32::MAX)) as u32;
         match bits >> 32 {
-            0 => Published::Known(count),
-            1 => Published::Withheld(count),
-            _ => Published::Unknown,
+            0 => ScanCount::Known(count),
+            1 => ScanCount::Withheld(count),
+            _ => ScanCount::Unknown,
         }
     }
 
@@ -183,8 +183,8 @@ impl Published {
     /// `Unknown` there.
     pub(crate) fn seen(self) -> ReaderCount {
         match self {
-            Published::Known(n) => ReaderCount::Known(n),
-            Published::Unknown | Published::Withheld(_) => ReaderCount::Unknown,
+            ScanCount::Known(n) => ReaderCount::Known(n),
+            ScanCount::Unknown | ScanCount::Withheld(_) => ReaderCount::Unknown,
         }
     }
 }
@@ -202,13 +202,13 @@ pub(crate) fn publishable(
     found: u32,
     registered: Option<Registered>,
     frames: Option<Exists>,
-) -> Published {
+) -> ScanCount {
     let doubt = matches!(registered, Some(Registered::No | Registered::Undecided(_)))
         || frames == Some(Exists::Present);
     match found {
-        0 => Published::Known(0),
-        _ if doubt => Published::Withheld(found),
-        _ => Published::Known(found),
+        0 => ScanCount::Known(0),
+        _ if doubt => ScanCount::Withheld(found),
+        _ => ScanCount::Known(found),
     }
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn publishable(
 /// `Frames` (ADR-0021). `started_now` is called for a withheld count
 /// alone.
 pub(crate) fn read(
-    published: Published,
+    published: ScanCount,
     stale: bool,
     held: bool,
     started_now: impl FnOnce() -> bool,
@@ -228,10 +228,10 @@ pub(crate) fn read(
         return ReaderCount::Unknown;
     }
     match published {
-        Published::Known(n) => ReaderCount::Known(n),
-        Published::Unknown => ReaderCount::Unknown,
-        Published::Withheld(n) if started_now() => ReaderCount::Known(n),
-        Published::Withheld(_) => ReaderCount::Unknown,
+        ScanCount::Known(n) => ReaderCount::Known(n),
+        ScanCount::Unknown => ReaderCount::Unknown,
+        ScanCount::Withheld(n) if started_now() => ReaderCount::Known(n),
+        ScanCount::Withheld(_) => ReaderCount::Unknown,
     }
 }
 
@@ -361,14 +361,14 @@ mod tests {
     fn a_count_is_published_only_with_a_registration_that_holds() {
         use Registered::{No, Undecided, Yes};
         for (found, registered, published) in [
-            (0, None, Published::Known(0)),
-            (0, Some(Yes), Published::Known(0)),
-            (0, Some(No), Published::Known(0)),
-            (0, Some(Undecided(5)), Published::Known(0)),
-            (1, None, Published::Known(1)),
-            (3, Some(Yes), Published::Known(3)),
-            (1, Some(No), Published::Withheld(1)),
-            (2, Some(Undecided(5)), Published::Withheld(2)),
+            (0, None, ScanCount::Known(0)),
+            (0, Some(Yes), ScanCount::Known(0)),
+            (0, Some(No), ScanCount::Known(0)),
+            (0, Some(Undecided(5)), ScanCount::Known(0)),
+            (1, None, ScanCount::Known(1)),
+            (3, Some(Yes), ScanCount::Known(3)),
+            (1, Some(No), ScanCount::Withheld(1)),
+            (2, Some(Undecided(5)), ScanCount::Withheld(2)),
         ] {
             assert_eq!(
                 publishable(found, registered, None),
@@ -383,15 +383,15 @@ mod tests {
         use Exists::{Absent, Present};
         use Registered::{No, Undecided, Yes};
         for (found, registered, frames, published) in [
-            (0, None, Some(Present), Published::Known(0)),
-            (0, Some(Yes), Some(Present), Published::Known(0)),
-            (1, None, Some(Absent), Published::Known(1)),
-            (1, Some(Yes), Some(Absent), Published::Known(1)),
-            (2, None, Some(Present), Published::Withheld(2)),
-            (1, Some(Yes), Some(Present), Published::Withheld(1)),
-            (1, Some(No), Some(Absent), Published::Withheld(1)),
-            (1, Some(No), Some(Present), Published::Withheld(1)),
-            (3, Some(Undecided(5)), Some(Present), Published::Withheld(3)),
+            (0, None, Some(Present), ScanCount::Known(0)),
+            (0, Some(Yes), Some(Present), ScanCount::Known(0)),
+            (1, None, Some(Absent), ScanCount::Known(1)),
+            (1, Some(Yes), Some(Absent), ScanCount::Known(1)),
+            (2, None, Some(Present), ScanCount::Withheld(2)),
+            (1, Some(Yes), Some(Present), ScanCount::Withheld(1)),
+            (1, Some(No), Some(Absent), ScanCount::Withheld(1)),
+            (1, Some(No), Some(Present), ScanCount::Withheld(1)),
+            (3, Some(Undecided(5)), Some(Present), ScanCount::Withheld(3)),
         ] {
             assert_eq!(
                 publishable(found, registered, frames),
@@ -421,30 +421,30 @@ mod tests {
     #[test]
     fn the_published_state_round_trips_through_one_word() {
         for published in [
-            Published::Unknown,
-            Published::Known(0),
-            Published::Known(1),
-            Published::Known(u32::MAX),
-            Published::Withheld(0),
-            Published::Withheld(7),
-            Published::Withheld(u32::MAX),
+            ScanCount::Unknown,
+            ScanCount::Known(0),
+            ScanCount::Known(1),
+            ScanCount::Known(u32::MAX),
+            ScanCount::Withheld(0),
+            ScanCount::Withheld(7),
+            ScanCount::Withheld(u32::MAX),
         ] {
             assert_eq!(
-                Published::from_bits(published.to_bits()),
+                ScanCount::from_bits(published.to_bits()),
                 published,
                 "{published:?}"
             );
         }
-        assert_eq!(Published::from_bits(u64::MAX), Published::Unknown);
-        assert_eq!(Published::from_bits(2 << 32), Published::Unknown);
+        assert_eq!(ScanCount::from_bits(u64::MAX), ScanCount::Unknown);
+        assert_eq!(ScanCount::from_bits(2 << 32), ScanCount::Unknown);
     }
 
     #[test]
     fn the_outside_sees_a_withheld_count_as_unknown() {
         for (published, seen) in [
-            (Published::Unknown, ReaderCount::Unknown),
-            (Published::Known(3), ReaderCount::Known(3)),
-            (Published::Withheld(3), ReaderCount::Unknown),
+            (ScanCount::Unknown, ReaderCount::Unknown),
+            (ScanCount::Known(3), ReaderCount::Known(3)),
+            (ScanCount::Withheld(3), ReaderCount::Unknown),
         ] {
             assert_eq!(published.seen(), seen, "{published:?}");
         }
@@ -456,14 +456,14 @@ mod tests {
     fn a_withheld_count_reads_known_only_while_a_transport_is_started() {
         let never = || -> bool { panic!("asked whether a transport is started") };
         for (published, stale, held, count) in [
-            (Published::Known(2), false, false, ReaderCount::Known(2)),
-            (Published::Known(2), true, false, ReaderCount::Unknown),
-            (Published::Known(2), false, true, ReaderCount::Unknown),
-            (Published::Unknown, false, false, ReaderCount::Unknown),
-            (Published::Unknown, true, true, ReaderCount::Unknown),
-            (Published::Withheld(2), true, false, ReaderCount::Unknown),
-            (Published::Withheld(2), false, true, ReaderCount::Unknown),
-            (Published::Withheld(2), true, true, ReaderCount::Unknown),
+            (ScanCount::Known(2), false, false, ReaderCount::Known(2)),
+            (ScanCount::Known(2), true, false, ReaderCount::Unknown),
+            (ScanCount::Known(2), false, true, ReaderCount::Unknown),
+            (ScanCount::Unknown, false, false, ReaderCount::Unknown),
+            (ScanCount::Unknown, true, true, ReaderCount::Unknown),
+            (ScanCount::Withheld(2), true, false, ReaderCount::Unknown),
+            (ScanCount::Withheld(2), false, true, ReaderCount::Unknown),
+            (ScanCount::Withheld(2), true, true, ReaderCount::Unknown),
         ] {
             assert_eq!(
                 read(published, stale, held, never),
@@ -473,7 +473,7 @@ mod tests {
         }
         for (started, count) in [(true, ReaderCount::Known(2)), (false, ReaderCount::Unknown)] {
             assert_eq!(
-                read(Published::Withheld(2), false, false, || started),
+                read(ScanCount::Withheld(2), false, false, || started),
                 count,
                 "{started}"
             );

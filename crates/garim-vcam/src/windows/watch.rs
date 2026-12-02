@@ -48,18 +48,23 @@
 //! after a host closed it; ADR-0021: the host cannot tell them apart), so
 //! a record claimed in this host's table is not a reader this host can
 //! feed (ADR-0012). The look is made on every such scan, never reused:
-//! one open and one close cost about what the scan beside them costs,
-//! and the scan already runs on every `Wake`; the registry is read less
-//! often because a view's answer takes two to four key opens.
+//! it is one kernel call (an open and its close) beside a scan of the
+//! table, and it is not bounded apart from the scan, which already runs
+//! on every `Wake`; the registry is read less often because a view's
+//! answer takes two to four key opens. Its warning is logged once per
+//! change to present, and only when no transport of these names started
+//! while the scan asked (that `Frames` is this host's own).
 //!
 //! A count withheld for either reason is kept as `Withheld(n)` and read
 //! as `Known(n)` only while a transport of these names is started at the
 //! moment of the read, so a transport that starts just after a scan
 //! withheld (a consumer still holding this host's earlier section) has
 //! its count at once instead of up to a scan later, which could stop a
-//! loop that only a reader keeps (ADR-0012). It cannot count an
-//! unregistered filter's record: a transport starts only after its own
-//! check.
+//! loop that only a reader keeps (ADR-0012). It counts a record only
+//! while a transport is started, and a transport starts only after its
+//! own check found the filter registered; a filter unregistered after
+//! that start is counted until the transport stops and is noticed at its
+//! next start (ADR-0021), as for any count while a transport is started.
 //!
 //! Invariant: no path gives `Known` without a scan of a table this watch
 //! created; a scan that found records gives `Known(n)` with `n > 0` only
@@ -89,7 +94,7 @@ use super::readers;
 use super::registered::{Registered, decide};
 use super::sys::{self, Handle, RegistrationKeys, SysError, View, Waited};
 use super::tries::{Held, TRY_INTERVAL_MS, Tries};
-use super::watch_plan::{self, Exists, Published, Turn, WatchPlan, Woke};
+use super::watch_plan::{self, Exists, ScanCount, Turn, WatchPlan, Woke};
 use crate::camera::{ReaderCount, Signals};
 use crate::reader_watch::ReaderWatch;
 
@@ -204,7 +209,7 @@ struct WatchShared {
     stop: Handle,
     /// Microseconds from `born` to the last successful scan, or `NEVER`.
     last_scan: AtomicU64,
-    /// The published state ([`Published::to_bits`]); every store goes
+    /// The published state ([`ScanCount::to_bits`]); every store goes
     /// through [`WatchShared::publish`].
     published: AtomicU64,
     born: Instant,
@@ -246,8 +251,10 @@ impl WatchShared {
     }
 
     /// Stores `published`, and what the outside sees of it into the
-    /// signals (a withheld count is `Unknown` there).
-    fn publish(&self, published: Published) {
+    /// signals (a withheld count is `Unknown` there). `readers()` reads
+    /// the word alone; the signals are kept written as the tests' record
+    /// of what the outside sees at each store.
+    fn publish(&self, published: ScanCount) {
         self.published.store(published.to_bits(), Ordering::Release);
         self.signals.set_readers(published.seen());
     }
@@ -331,7 +338,7 @@ impl Watch {
             stopping: AtomicBool::new(false),
             stop,
             last_scan: AtomicU64::new(NEVER),
-            published: AtomicU64::new(Published::Unknown.to_bits()),
+            published: AtomicU64::new(ScanCount::Unknown.to_bits()),
             born: Instant::now(),
             hook: seams.hook,
             #[cfg(test)]
@@ -381,7 +388,7 @@ impl Watch {
         let shared = &self.shared;
         let held = shared.held.load(Ordering::Acquire);
         let stale = watch_plan::stale(shared.last_scan(), shared.now());
-        let published = Published::from_bits(shared.published.load(Ordering::Acquire));
+        let published = ScanCount::from_bits(shared.published.load(Ordering::Acquire));
         watch_plan::read(published, stale, held, || {
             transport_started_now(&self.names)
         })
@@ -574,7 +581,7 @@ impl Worker {
     /// that begins after this store cannot read a `Known` from before it
     /// (a later `Known` comes only from a later scan).
     fn recover(&mut self) {
-        self.shared.publish(Published::Unknown);
+        self.shared.publish(ScanCount::Unknown);
         if let Some(objects) = &self.objects {
             readers::beat(&objects.table);
         }
@@ -609,13 +616,20 @@ impl Check {
     /// Whether an object has the `Frames` name of `names` now: looked at on
     /// every call, since a remembered answer would be up to a scan
     /// interval stale both ways (a stale "absent" right after this host's
-    /// own stop).
+    /// own stop). A transport of `names` that started after the scan's
+    /// own check (while the registration was read) may be what the look
+    /// met: then nothing is warned or remembered, so the first look after
+    /// that transport stops warns about a holder present then.
     fn frames(&mut self, names: &Names) -> Exists {
         let exists = sys::section_exists(names.frames());
+        if exists == Exists::Present && transport_started(names) {
+            self.frames = None;
+            return exists;
+        }
         if exists == Exists::Present && self.frames != Some(Exists::Present) {
             tracing::warn!(
                 stage = "output",
-                "another program holds the camera's frames: its readers are not counted"
+                "another holder has the camera's frames name: its readers are not counted"
             );
         }
         self.frames = Some(exists);
@@ -697,12 +711,18 @@ fn scan(
             // The count is published before the scan time, so a fresh time
             // never comes with an older count (`readers` loads the time
             // with `Acquire`, then the count).
-            let (registered, frames) = if found.count != 0 && !transport_started(names) {
+            let (registered, frames) = if found.count == 0 {
+                (None, None)
+            } else if transport_started(names) {
+                // Not looked at while started: the last look is forgotten,
+                // so a holder found after this transport stops is warned
+                // about again.
+                check.frames = None;
+                (None, None)
+            } else {
                 #[cfg(test)]
                 shared.looks.fetch_add(1, Ordering::AcqRel);
                 (check.answer(now), Some(check.frames(names)))
-            } else {
-                (None, None)
             };
             shared.publish(watch_plan::publishable(found.count, registered, frames));
             shared.last_scan.store(micros(now), Ordering::Release);
@@ -713,7 +733,7 @@ fn scan(
                 stage = "output",
                 "the readers header is damaged; written again"
             );
-            shared.publish(Published::Unknown);
+            shared.publish(ScanCount::Unknown);
             plan.scan_failed();
             let _ = readers::init_table(table);
         }

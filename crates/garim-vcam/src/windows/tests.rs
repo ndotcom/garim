@@ -2768,11 +2768,11 @@ fn the_registration_and_the_frames_name_must_both_allow_the_count() {
     assert_eq!(watched.watch.looks(), 3);
 }
 
-/// Every scan of a storm of `Wake` looks once, and the warning is logged
-/// once per change to present (counted on the worker as in
+/// Seams whose hook counts the WARN events of the watch's worker from the
+/// end of its first turn on (a scan with no record, which warns nothing),
+/// and the count, handed out after every turn (as in
 /// `the_watch_warns_once_per_change_of_the_registration_answer`).
-#[test]
-fn a_storm_of_wake_looks_once_per_scan_and_warns_once_per_change() {
+fn counting_warnings() -> (Seams, Arc<AtomicUsize>) {
     let warnings = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&warnings);
     let started = AtomicBool::new(false);
@@ -2785,6 +2785,15 @@ fn a_storm_of_wake_looks_once_per_scan_and_warns_once_per_change() {
         }),
         ..Seams::default()
     };
+    (seams, warnings)
+}
+
+/// Every scan of a storm of `Wake` looks once, and the warning is logged
+/// once per change to present (counted on the worker as in
+/// `the_watch_warns_once_per_change_of_the_registration_answer`).
+#[test]
+fn a_storm_of_wake_looks_once_per_scan_and_warns_once_per_change() {
+    let (seams, warnings) = counting_warnings();
     let tag = tag();
     let names = Names::tagged(&tag);
     let mutex = create_mutex(names.frames()).unwrap();
@@ -2830,7 +2839,10 @@ fn withheld_then_started() -> (Watched, SectionCamera) {
 }
 
 /// Read while the worker is still held: a later scan would publish
-/// `Known` anyway.
+/// `Known` anyway. Under a run that shares one process between tests,
+/// another test's transport or watch could hold the marks' lock at the
+/// instant of the read and make it read `Unknown`; nextest runs each test
+/// in its own process.
 #[test]
 fn a_count_withheld_before_the_transport_started_reads_known_once_it_has() {
     let (watched, _camera) = withheld_then_started();
@@ -2851,7 +2863,9 @@ fn a_withheld_count_reads_unknown_after_a_failed_step() {
 
 /// The marks' lock held on another thread (a `std::sync::Mutex` must not
 /// be locked twice on one thread): `readers()` does not wait for it and
-/// reads `Unknown`.
+/// reads `Unknown`. Under a run that shares one process between tests,
+/// another test's transport or watch could also make the try busy at the
+/// final read; nextest runs each test in its own process.
 #[test]
 fn a_withheld_count_reads_unknown_while_the_marks_lock_is_busy() {
     let (watched, _camera) = withheld_then_started();
@@ -2867,4 +2881,89 @@ fn a_withheld_count_reads_unknown_while_the_marks_lock_is_busy() {
     release.send(()).unwrap();
     holder.join().unwrap();
     assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+/// The marks' lock poisoned by a thread that panicked while holding it:
+/// `readers()` uses it as it is. The lock stays poisoned for the rest of
+/// the process, which every use of it allows; this relies on one process
+/// per test (nextest) only so that no other test meets a poisoned lock,
+/// as the busy-lock test relies on it for its reads.
+#[test]
+fn a_poisoned_marks_lock_is_used_as_it_is() {
+    let poisoner = std::thread::spawn(|| {
+        let _marks = hold_marks();
+        panic!("poisoning the marks' lock");
+    });
+    assert!(poisoner.join().is_err());
+    let (watched, _camera) = withheld_then_started();
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+}
+
+/// The registration is read between the scan's check that no transport is
+/// started and its look at `Frames`: the scripted answer starts a tagged
+/// transport of the watch's names right there, so the look meets this
+/// host's own new `Frames`. No warning, and the count reads `Known` once
+/// the transport is started. A transport is not `Send`, so it is kept on
+/// the worker thread that started it, in a thread-local that drops it when
+/// the worker ends (after the scan, at the watch's drop).
+#[test]
+fn a_look_that_met_our_own_starting_transport_does_not_warn() {
+    thread_local! {
+        static STARTED: std::cell::RefCell<Option<SectionCamera>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let (seams, warnings) = counting_warnings();
+    let tag = tag();
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&started);
+    let camera_tag = tag.clone();
+    let check = RegistrationCheck::Scripted(Arc::new(move || {
+        let mut camera = SectionCamera::with_tag(size(), &camera_tag).unwrap();
+        camera.start().unwrap();
+        STARTED.with(|cell| *cell.borrow_mut() = Some(camera));
+        seen.store(true, Ordering::SeqCst);
+        Registered::Yes
+    }));
+    let watched = watched_checked(&tag, check, seams);
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(2, 19);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert!(started.load(Ordering::SeqCst));
+    assert_eq!(watched.watch.looks(), 1);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+    assert_eq!(warnings.load(Ordering::SeqCst), 0);
+}
+
+/// A holder warned about, then this host's transport started and stopped
+/// (scans while it was started do not look): a holder present after the
+/// stop is warned about again.
+#[test]
+fn a_holder_after_our_transport_stopped_is_warned_about_again() {
+    let (seams, warnings) = counting_warnings();
+    let tag = tag();
+    let names = Names::tagged(&tag);
+    let holder = create_mutex(names.frames()).unwrap();
+    let watched = watched_on(&tag, seams);
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(4, 27);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(warnings.load(Ordering::SeqCst), 1);
+    drop(holder);
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.start().unwrap();
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
+    camera.stop();
+    let _holder = create_mutex(names.frames()).unwrap();
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(watched.watch.looks(), 2);
+    assert_eq!(warnings.load(Ordering::SeqCst), 2);
 }
