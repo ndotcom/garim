@@ -431,6 +431,9 @@ struct App {
     pictures: EmojiPictures,
     /// `Some` exactly when a tray was built; closing then hides.
     tray: Option<TrayState>,
+    /// What [`Keeper::allow_reader_starts`] was last told; `None` before
+    /// the first pass.
+    reader_starts_sent: Option<bool>,
     /// [`Parts::whole_frame_picture`].
     whole_frame_picture: bool,
     /// The user closed the window to the tray. Only the tray's Open, or a
@@ -481,6 +484,7 @@ impl App {
             saved,
             pictures: EmojiPictures::new(),
             tray,
+            reader_starts_sent: None,
             whole_frame_picture,
             hidden: false,
             quitting: false,
@@ -851,12 +855,16 @@ impl App {
 
     /// What follows from a pass's facts at `now`: the refusal's dialog goes
     /// once no application is known to read, the tray is told its view and
-    /// then refreshed.
+    /// then refreshed, and the keeper is told whether a reader may start a
+    /// loop: only while a tray is present, the surface that then says what
+    /// the loop sends. The presence is read after the refresh, so a tray
+    /// that stopped being present in this pass allows no start after it.
     fn after_facts(&mut self, facts: &Facts, wanted: bool, now: Instant) {
         if facts.readers != Readers::Reading {
             self.refusal = None;
         }
         let Some(tray) = self.tray.as_mut() else {
+            self.allow_reader_starts(false);
             return;
         };
         let view = tray_view(facts, wanted);
@@ -866,6 +874,18 @@ impl App {
         };
         tray.show(shown, now);
         tray.refresh(now);
+        let allowed = self.presence() == TrayPresence::Present;
+        self.allow_reader_starts(allowed);
+    }
+
+    /// Tells the keeper whether a reader may start a loop
+    /// ([`Keeper::allow_reader_starts`]), when that differs from what it
+    /// was last told.
+    fn allow_reader_starts(&mut self, allowed: bool) {
+        if self.reader_starts_sent != Some(allowed) {
+            self.keeper.allow_reader_starts(allowed);
+            self.reader_starts_sent = Some(allowed);
+        }
     }
 
     /// The refused Quit's reason, in egui's modal over the main view, with
