@@ -397,8 +397,8 @@ Garim. Quit is refused while an application is known to be reading Garim
 Camera and Garim's loop is running or starting; when the count is not
 known, Quit goes ahead. Refused, the
 window comes to the front and says it in a dialog inside the window,
-with one button, which closes by itself when the application stops
-reading ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
+with one button; the dialog closes by itself when the application
+stops reading ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
 뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and
 any bare-face warning stay as they are. OBS and qBittorrent likewise show
 their window and then ask in a dialog (maintainer, 2026-12-02).
