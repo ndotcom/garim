@@ -829,7 +829,10 @@ here. A reader's graph starting a real host has not been run.
   it does, a host started by the filter ends at once with a usage error,
   and the reader shows the neutral frame for the allowance and then
   "Garim is not running"; the installer writes the value only after the
-  app's half exists. A host that could not leave the reader's job (the
+  app's half exists, and "exists" means more than accepting the argument
+  (amended on 2026-12-02; ADR-0019's note lists the gates: the silent
+  second instance, the idle quit, a tray, a hand start answered, the
+  reader's demand on for Windows). A host that could not leave the reader's job (the
   second try) lives under that job's limits and ends with the reader if
   the job kills on close. While the session's shell has no window (it is
   restarting, or the session has another kind of shell) nothing is
