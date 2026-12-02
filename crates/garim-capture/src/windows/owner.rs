@@ -5,13 +5,17 @@
 //! Each runs in the multithreaded apartment with Media Foundation started
 //! on it, and stops both itself, so the caller's thread
 //! and its apartment are never touched. The owner thread opens the camera,
-//! answers `open`, serves the timeout hook's "still listed?" requests, and
-//! closes in this order: the publisher first
-//! (receivers wake at once), then the reader taken out of its slot, its
-//! flush and the wait for `OnFlush`, then release and shut-down; if the
-//! flush never comes, everything is leaked instead (never a use after
-//! shut-down). The process's one-camera guard is held until that sequence
-//! ends, and is leaked with the rest.
+//! answers `open`, serves the timeout hook's "still listed?" requests, runs
+//! every reopen (`reopen.rs`), and closes in this order: the publisher
+//! first (receivers wake at once), then the session stopped and its reader
+//! taken out of its slot, its flush and the wait until the flush has come
+//! and none of its callbacks runs, then release and shut-down; if that
+//! wait does not end within its bound, everything is leaked instead (never
+//! a use after shut-down). Waiting for the running callbacks as well as
+//! for `OnFlush` is Garim's own: no project read waits for a flush at all,
+//! and Microsoft does not say a callback already running has returned when
+//! `OnFlush` comes. The process's one-camera guard is held until that
+//! sequence ends, and is leaked with the rest; a reopen keeps it.
 //!
 //! Every function that calls Media Foundation takes the gate's [`Ready`].
 //! Logs carry status codes only: never a symbolic link or a name.
@@ -20,7 +24,7 @@ use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
@@ -46,9 +50,13 @@ use ::windows::core::{GUID, PWSTR};
 use garim_core::{CaptureErrorKind, FrameSize, Recovery, Stage, StageError};
 
 use super::available::Ready;
-use super::callback::{Callback, Reader, Requester, Shared};
+use super::callback::{Callback, Reader, Requester, Session, Shared};
+use super::clock::capture_now;
+use super::reopen::{Reopen, cause_of, rank, reopen_acts};
 use super::types::{SampleLayout, sample_layout};
-use crate::capture::{ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange};
+use crate::capture::{
+    ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause,
+};
 use crate::choose::media_foundation::{NativeType, Subtype, fps_of, pick};
 use crate::open_guard::OpenGuard;
 
@@ -98,6 +106,18 @@ pub(crate) enum Step {
     Leak,
     ReleaseGuard,
     CheckListed,
+    /// The start of each pass of a reopen run, before the drop's flag is
+    /// read.
+    Reopen,
+    /// A reopen's drain held: the flush came and no callback runs.
+    Drained,
+    /// A reopen advanced the session and reset the receivers.
+    Reset,
+    /// A reopen is about to list the devices to look its device up.
+    LookUp,
+    /// A refused flush with no read outstanding begins its wait for the
+    /// session's running callbacks.
+    Idle,
 }
 
 /// Where the threads note their steps: nowhere outside tests.
@@ -219,12 +239,12 @@ fn on_own_thread<T: Send + 'static>(
 
 /// The array `MFEnumDeviceSources` returns: every element left in it is
 /// released, then the array is freed with `CoTaskMemFree`.
-struct Listed {
+struct SourceArray {
     array: *mut Option<IMFActivate>,
     count: u32,
 }
 
-impl Listed {
+impl SourceArray {
     /// Takes every element out of the array.
     fn take_all(&self) -> Vec<IMFActivate> {
         (0..self.count)
@@ -237,7 +257,7 @@ impl Listed {
     }
 }
 
-impl Drop for Listed {
+impl Drop for SourceArray {
     fn drop(&mut self) {
         drop(self.take_all());
         // SAFETY: the array was allocated by `MFEnumDeviceSources` with the
@@ -261,12 +281,12 @@ fn video_sources(_: Ready) -> Result<Vec<IMFActivate>, StageError> {
     }
     .map_err(|_| other())?;
     let (mut array, mut count) = (std::ptr::null_mut(), 0);
-    // SAFETY: valid out-pointers; the array is owned by `Listed` below.
+    // SAFETY: valid out-pointers; the array is owned by `SourceArray` below.
     unsafe { MFEnumDeviceSources(&attributes, &mut array, &mut count) }.map_err(|_| other())?;
     if array.is_null() {
         return Ok(Vec::new());
     }
-    Ok(Listed { array, count }.take_all())
+    Ok(SourceArray { array, count }.take_all())
 }
 
 /// A string attribute of `source`, freed after it is copied.
@@ -297,7 +317,7 @@ fn symbolic_link(source: &IMFAttributes) -> Option<String> {
 /// empty when it cannot be read as a string (whether a name that is not
 /// valid UTF-16 should rather be shown with replacement characters is
 /// open: <https://github.com/ndotcom/garim/issues/189>). A value is read
-/// up to its first NUL, as `find` and `is_listed` compare it.
+/// up to its first NUL, as `choose` compares it.
 pub(crate) fn device_of(source: &IMFAttributes) -> Option<Device> {
     Some(Device {
         id: DeviceId(symbolic_link(source)?),
@@ -305,19 +325,55 @@ pub(crate) fn device_of(source: &IMFAttributes) -> Option<Device> {
     })
 }
 
-/// The listed device whose symbolic link is `id`, compared exactly.
-fn find(ready: Ready, id: &str) -> Result<IMFActivate, StageError> {
-    video_sources(ready)?
-        .into_iter()
-        .find(|activation| symbolic_link(activation).as_deref() == Some(id))
-        .ok_or(capture(CaptureErrorKind::NotFound))
+/// A device the listing found, with the object that activates it (`None`
+/// only in tests, which activate nothing).
+pub(crate) struct Listed {
+    pub(crate) device: Device,
+    pub(crate) activation: Option<IMFActivate>,
 }
 
-/// Whether `id` is still listed; `Err` when listing failed.
-pub(crate) fn is_listed(ready: Ready, id: &str) -> Result<bool, StageError> {
+/// The video capture devices Media Foundation lists now, in its order, each
+/// whose link reads as a string (`device_of`). The one listing behind
+/// `devices`, `default_device`, `formats`, the listing check and a reopen,
+/// so "try again" and a fresh start open the same camera.
+// TODO(#148): leave Garim's own device out here.
+pub(crate) fn listed(ready: Ready) -> Result<Vec<Listed>, StageError> {
     Ok(video_sources(ready)?
-        .iter()
-        .any(|activation| symbolic_link(activation).as_deref() == Some(id)))
+        .into_iter()
+        .filter_map(|activation| {
+            Some(Listed {
+                device: device_of(&activation)?,
+                activation: Some(activation),
+            })
+        })
+        .collect())
+}
+
+/// The device a look-up opens: the one whose link is `id`, compared
+/// exactly; else, for the user's request only, the first listed (what a
+/// fresh start opens, `Capture::default_device`); else none. `None` as the
+/// cause is the open's and the listing check's: never another device. The
+/// fallback cannot open Garim's own camera today: Garim Camera on Windows
+/// is a DirectShow filter, which Media Foundation does not list
+/// ("DirectShow virtual cameras are not supported by MediaFoundation",
+/// Chromium `media/capture/video/win/video_capture_device_factory_win.cc`
+/// L1190-1192 at 7d89ae6). A Media Foundation virtual camera of Garim's
+/// would be listed, so #148's rule must hold in `listed` before one ships.
+pub(crate) fn choose(
+    mut listed: Vec<Listed>,
+    id: &str,
+    cause: Option<ReopenCause>,
+) -> Option<Listed> {
+    let same = listed.iter().position(|found| found.device.id.0 == id);
+    let first = (cause == Some(ReopenCause::User) && !listed.is_empty()).then_some(0);
+    Some(listed.swap_remove(same.or(first)?))
+}
+
+/// The listed device whose symbolic link is `id`, to activate.
+fn find(ready: Ready, id: &str) -> Result<IMFActivate, StageError> {
+    choose(listed(ready)?, id, None)
+        .and_then(|found| found.activation)
+        .ok_or(capture(CaptureErrorKind::NotFound))
 }
 
 /// The cameras listed now, by symbolic link and friendly name, each on a
@@ -331,9 +387,9 @@ pub(crate) fn devices_with(
         return Ok(Vec::new());
     };
     on_own_thread(ready, trace, bound, |ready| {
-        Ok(video_sources(ready)?
-            .iter()
-            .filter_map(|activation| device_of(activation))
+        Ok(listed(ready)?
+            .into_iter()
+            .map(|found| found.device)
             .collect())
     })
 }
@@ -543,6 +599,7 @@ fn set_and_read_back(
 
 /// The reader's configuration: the layout samples are read by, the code
 /// asked of the reader, the device's format.
+#[derive(Clone, Copy)]
 pub(crate) struct Configured {
     pub(crate) layout: SampleLayout,
     pub(crate) requested_code: [u8; 4],
@@ -623,12 +680,17 @@ pub(crate) enum Command {
     Close,
     /// List the devices and store whether the camera is still among them.
     CheckListed,
+    /// Wakes the owner to read the reopen request; the owner reads it after
+    /// every command, so a wake a full channel refused loses nothing.
+    Reopen,
 }
 
 /// The camera's side of an owner thread.
 pub(crate) struct Owner {
     pub(crate) commands: SyncSender<Command>,
-    /// Set before `Close` is sent, so a full channel cannot hide it.
+    /// Set before `Close` is sent, so a full channel cannot hide it; the
+    /// camera's drop sets it first of all. Also `Shared`'s and `Reopen`'s
+    /// `closed`.
     pub(crate) close_asked: Arc<AtomicBool>,
     /// Signalled when the close sequence has ended (or the thread is gone).
     pub(crate) closed: Receiver<()>,
@@ -639,35 +701,111 @@ impl Owner {
     /// finish; on expiry the thread is left to finish on its own. Whether
     /// it finished in time. Never blocks longer than `bound`.
     pub(crate) fn close_within(&self, bound: Duration) -> bool {
-        self.close_asked.store(true, Release);
+        self.close_asked.store(true, SeqCst);
         let _ = self.commands.try_send(Command::Close);
         self.closed.recv_timeout(bound).is_ok()
+    }
+}
+
+/// The devices listed now (the product's is [`listed`]).
+pub(crate) type Listing = Box<dyn Fn(Ready) -> Result<Vec<Listed>, StageError> + Send>;
+
+/// What a session builder is handed for one device.
+pub(crate) struct Fresh<'a> {
+    pub(crate) ready: Ready,
+    pub(crate) found: Listed,
+    /// The owner's callback object over the new session's cells.
+    pub(crate) callback: Callback,
+    /// The new session's number, to put beside its reader in the slot.
+    pub(crate) session: u64,
+    pub(crate) request: &'a CaptureRequest,
+    /// The camera's drop has begun.
+    pub(crate) closed: &'a AtomicBool,
+}
+
+/// From a found device to a configured reader in the slot, with no sample
+/// requested (the product's is `build_session`). What it builds and keeps
+/// is recorded in the parts, so whatever it returns can be released.
+pub(crate) type BuildSession =
+    Box<dyn FnMut(&mut Parts, Fresh<'_>) -> Result<Configured, StageError> + Send>;
+
+/// The owner thread's seams: what touches the system when a device is
+/// looked up and built, and the drain's bound.
+pub(crate) struct Seams {
+    pub(crate) listing: Listing,
+    pub(crate) build: BuildSession,
+    pub(crate) flush_bound: Duration,
+}
+
+impl Seams {
+    pub(crate) fn product() -> Seams {
+        Seams {
+            listing: Box::new(listed),
+            build: Box::new(build_session),
+            flush_bound: FLUSH_BOUND,
+        }
     }
 }
 
 /// What an owner thread is started with.
 pub(crate) struct Job {
     pub(crate) ready: Ready,
+    /// The link of the device open now; a reopen that fell back to another
+    /// device updates it, so the listing check asks for that one.
     pub(crate) id: String,
     pub(crate) request: CaptureRequest,
     pub(crate) shared: Arc<Shared>,
     pub(crate) guard: Option<OpenGuard>,
+    /// Whether the device is still listed; shared with the timeout hook.
     pub(crate) listed: Arc<AtomicBool>,
     pub(crate) inbox: Receiver<Command>,
     pub(crate) close_asked: Arc<AtomicBool>,
     pub(crate) answer: SyncSender<Result<Configured, StageError>>,
     pub(crate) closed: SyncSender<()>,
     pub(crate) trace: Trace,
-    /// Opens with this reader and configuration instead of a device.
-    #[cfg(test)]
-    pub(crate) scripted: Option<(Requester, Configured)>,
+    pub(crate) reopen: Arc<Reopen>,
+    pub(crate) seams: Seams,
 }
 
-/// What close releases, as far as open got.
+/// What close and a reopen release, as far as the build got.
 pub(crate) struct Parts {
     pub(crate) shared: Arc<Shared>,
+    /// The session whose reader is in the slot, or was last.
+    pub(crate) session: Option<Arc<Session>>,
+    /// A reader taken out of the slot and not yet released: kept here so
+    /// the close sequence sees a drain a panic cut short.
+    pub(crate) draining: Option<Requester>,
     pub(crate) activation: Option<IMFActivate>,
     pub(crate) source: Option<IMFMediaSource>,
+}
+
+impl Parts {
+    pub(crate) fn new(shared: Arc<Shared>) -> Parts {
+        Parts {
+            shared,
+            session: None,
+            draining: None,
+            activation: None,
+            source: None,
+        }
+    }
+}
+
+/// How serving an open camera ended.
+pub(crate) enum Served {
+    /// Asked to close, every sender gone, or a panic: the close sequence
+    /// runs.
+    Closed,
+    /// A reopen's drain did not end: everything is leaked, nothing shut
+    /// down.
+    Leaked,
+}
+
+/// How one pass of a reopen ended.
+enum Pass {
+    Declined,
+    Acted,
+    Leaked,
 }
 
 /// The owner thread's body: start, open, answer, serve, close.
@@ -679,77 +817,158 @@ pub(crate) fn serve(mut job: Job) {
             return;
         }
     };
-    let mut parts = Parts {
-        shared: Arc::clone(&job.shared),
-        activation: None,
-        source: None,
-    };
+    let mut parts = Parts::new(Arc::clone(&job.shared));
     // A panic while opening becomes `Other` and still runs the close
     // sequence, so no reader outlives `MFShutdown`.
-    let built = catch_unwind(AssertUnwindSafe(|| open_for(&mut job, &mut parts)))
+    let built = catch_unwind(AssertUnwindSafe(|| open_first(&mut job, &mut parts)))
         .unwrap_or_else(|_| Err(other()));
-    match built {
-        Err(error) => {
-            close(parts, started, job.guard, FLUSH_BOUND, &job.trace);
-            let _ = job.answer.send(Err(error));
-        }
+    let served = match built {
         Ok(configured) => {
             let _ = job.answer.send(Ok(configured));
-            serve_until_closed(&job);
-            close(parts, started, job.guard, FLUSH_BOUND, &job.trace);
+            serve_until_closed(&mut job, &mut parts)
         }
+        Err(error) => {
+            // Closed before the answer, so the guard is free when it comes.
+            close(
+                parts,
+                started,
+                job.guard.take(),
+                job.seams.flush_bound,
+                &job.trace,
+            );
+            let _ = job.answer.send(Err(error));
+            let _ = job.closed.try_send(());
+            return;
+        }
+    };
+    // On every way serving ends, so a request left set reads as nothing
+    // under way.
+    job.reopen.end();
+    match served {
+        Served::Closed => {
+            let bound = job.seams.flush_bound;
+            close(parts, started, job.guard.take(), bound, &job.trace);
+        }
+        Served::Leaked => std::mem::forget((started, job.guard.take())),
     }
     let _ = job.closed.try_send(());
 }
 
-/// `build` for `job`, or in tests the scripted reader it carries.
-fn open_for(job: &mut Job, parts: &mut Parts) -> Result<Configured, StageError> {
-    #[cfg(test)]
-    if let Some((requester, configured)) = job.scripted.take() {
-        parts.shared.put_reader(requester);
-        return Ok(configured);
-    }
-    build(job.ready, &job.id, &job.request, parts)
+/// Opens `job.id`: the device of that exact link, never another.
+fn open_first(job: &mut Job, parts: &mut Parts) -> Result<Configured, StageError> {
+    let listed = (job.seams.listing)(job.ready)?;
+    let found = choose(listed, &job.id, None).ok_or(capture(CaptureErrorKind::NotFound))?;
+    build_new_session(job, parts, found)
 }
 
-/// Serves "still listed?" until asked to close or every sender is gone. A
-/// panic here is caught, so the close sequence still runs after it.
-pub(crate) fn serve_until_closed(job: &Job) {
-    if catch_unwind(AssertUnwindSafe(|| wait_for_close(job))).is_err() {
-        tracing::warn!("panic while serving the camera; closing it");
-    }
-}
-
-fn wait_for_close(job: &Job) {
-    while !job.close_asked.load(Acquire) {
-        match job.inbox.recv() {
-            Ok(Command::CheckListed) => {
-                job.trace.note(Step::CheckListed);
-                if let Ok(listed) = is_listed(job.ready, &job.id) {
-                    job.listed.store(listed, Release);
-                }
-            }
-            Ok(Command::Close) | Err(_) => return,
+/// Serves listing checks and reopens until asked to close or every sender
+/// is gone. A panic here is caught, so the close sequence still runs after
+/// it.
+pub(crate) fn serve_until_closed(job: &mut Job, parts: &mut Parts) -> Served {
+    match catch_unwind(AssertUnwindSafe(|| wait_for_close(job, parts))) {
+        Ok(served) => served,
+        Err(_) => {
+            tracing::warn!("panic while serving the camera; closing it");
+            Served::Closed
         }
     }
 }
 
-/// Open on the owner thread: activate,
-/// create the asynchronous reader with converters on (ADR-0016's
-/// amendment), configure it, put it in the slot, request the first sample.
-fn build(
-    ready: Ready,
-    id: &str,
-    request: &CaptureRequest,
+fn wait_for_close(job: &mut Job, parts: &mut Parts) -> Served {
+    while !job.close_asked.load(SeqCst) {
+        match job.inbox.recv() {
+            Ok(Command::CheckListed) => check_listed(job),
+            Ok(Command::Reopen) => {}
+            Ok(Command::Close) | Err(_) => break,
+        }
+        // After every command: a full channel can hold back a request's
+        // wake.
+        if job.reopen.requested() && run_reopen(job, parts) {
+            return Served::Leaked;
+        }
+    }
+    Served::Closed
+}
+
+/// Stores whether the device open now is still listed. A listing that
+/// failed stores nothing: could not be listed is not "not listed".
+fn check_listed(job: &Job) {
+    job.trace.note(Step::CheckListed);
+    if let Ok(listed) = (job.seams.listing)(job.ready) {
+        job.listed
+            .store(choose(listed, &job.id, None).is_some(), SeqCst);
+    }
+}
+
+/// Builds a session for `found` with fresh cells and a callback numbered
+/// by the owner, and makes its first request. The drop's flag is read
+/// again before that request: no sample is requested after the drop.
+fn build_new_session(
+    job: &mut Job,
     parts: &mut Parts,
+    found: Listed,
 ) -> Result<Configured, StageError> {
-    let activation = find(ready, id)?;
+    let shared = Arc::clone(&job.shared);
+    let number = shared.current_session();
+    let session = Arc::new(Session::new(number));
+    parts.session = Some(Arc::clone(&session));
+    let callback = Callback {
+        shared: Arc::clone(&shared),
+        session: Arc::clone(&session),
+    };
+    let fresh = Fresh {
+        ready: job.ready,
+        found,
+        callback,
+        session: number,
+        request: &job.request,
+        closed: &job.close_asked,
+    };
+    let configured = (job.seams.build)(parts, fresh)?;
+    // Redundant with `request_next`, which also reads the drop's flag and
+    // refuses; kept so the owner says so itself. No test can tell the two
+    // apart.
+    if job.close_asked.load(SeqCst) {
+        return Err(other());
+    }
+    // The layout before the first request; the diagnostics follow it.
+    shared.set_configured(configured);
+    if !shared.request_next(&session) {
+        return Err(other());
+    }
+    Ok(configured)
+}
+
+/// The product's session builder: activate, create the asynchronous reader
+/// with converters on (ADR-0016's amendment), configure it, put it in the
+/// slot beside the session's number. The drop's flag is read before the
+/// activation, right after it (an activation that returned after the drop
+/// makes nothing more) and before the reader goes into the slot. The tests
+/// replace this builder, so its second and third reads of the flag have no
+/// automated test; a device held in activation past the drop is a check by
+/// hand.
+fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Configured, StageError> {
+    let Fresh {
+        ready,
+        found,
+        callback,
+        session,
+        request,
+        closed,
+    } = fresh;
+    let activation = found.activation.ok_or_else(other)?;
     parts.activation = Some(activation.clone());
+    if closed.load(SeqCst) {
+        return Err(other());
+    }
     // SAFETY: a live activation object of a video capture device.
     let source: IMFMediaSource =
         unsafe { activation.ActivateObject() }.map_err(|error| activation_error(&error))?;
     parts.source = Some(source.clone());
-    let callback: IMFSourceReaderCallback = Callback(Arc::clone(&parts.shared)).into();
+    if closed.load(SeqCst) {
+        return Err(other());
+    }
+    let callback: IMFSourceReaderCallback = callback.into();
     let mut attributes: Option<IMFAttributes> = None;
     // SAFETY: a valid out-pointer.
     unsafe { MFCreateAttributes(&mut attributes, 1) }.map_err(|_| other())?;
@@ -762,69 +981,237 @@ fn build(
     let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attributes) }
         .map_err(|_| other())?;
     let configured = configure(ready, &reader, request)?;
-    parts.shared.set_layout(configured.layout);
-    parts.shared.put_reader(Requester::Reader(Reader(reader)));
-    if !parts.shared.request_next() {
+    if closed.load(SeqCst) {
         return Err(other());
     }
+    parts
+        .shared
+        .put_reader(session, Requester::Reader(Reader(reader)));
     Ok(configured)
 }
 
-/// The close sequence. The reader is taken out of its slot before `Flush`,
-/// under the lock every request is made under, so no request follows the
-/// flush; `Flush` "cancels all pending sample requests" (Microsoft Learn,
-/// `IMFSourceReader::Flush`). Leaks the reader, the
-/// source, the activation object, Media Foundation, the apartment and the
-/// guard when `OnFlush` does not come within `bound`, or the flush fails
-/// while a read is outstanding or a callback is running.
+// --- the reopen run (`reopen.rs` for the order and its precedents) ---------------
+
+/// Runs the requested reopen: one pass for the strongest cause asked, and
+/// one more only for a stronger cause asked during a pass that did nothing.
+/// Requests made during a pass that acted join it. Whether a drain leaked,
+/// after which the owner serves nothing more and the request is left for
+/// `Reopen::end` to answer.
+fn run_reopen(job: &mut Job, parts: &mut Parts) -> bool {
+    let mut ran = 0;
+    loop {
+        let asked = job.reopen.asked();
+        let Some(cause) = cause_of(asked).filter(|_| asked > ran) else {
+            if job.reopen.end_run_unless_stronger(ran) {
+                return false;
+            }
+            continue;
+        };
+        ran = asked;
+        match reopen_once(job, parts, cause) {
+            Pass::Declined => {}
+            Pass::Acted => {
+                job.reopen.end_run();
+                return false;
+            }
+            Pass::Leaked => return true,
+        }
+    }
+}
+
+/// One pass for `cause`: nothing once the drop has begun, else the rule
+/// decides.
+fn reopen_once(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
+    job.trace.note(Step::Reopen);
+    if job.close_asked.load(SeqCst) {
+        return Pass::Declined;
+    }
+    let delivering = job.reopen.counts.delivering();
+    // Only the acted half: this run is itself the request.
+    let warming = job.reopen.acted_unanswered(capture_now());
+    let gone = !job.listed.load(SeqCst);
+    if !reopen_acts(delivering, gone, warming) {
+        tracing::debug!(?cause, delivering, warming, "reopen not needed");
+        return Pass::Declined;
+    }
+    act(job, parts, cause)
+}
+
+/// The reopen itself, in `reopen.rs`'s order. After a rebuild that failed
+/// at the listing, the look-up or the builder, the receivers get its error
+/// once and then their own timeouts: the lost word holds nothing for the
+/// new session. After a refused first request they get `Other` and keep
+/// getting it: `request_next` lost `Other` for the new, current session,
+/// which the timeout hook reports, and that one error is all the receivers
+/// get. A first request refused because the drop's flag was seen loses
+/// nothing (`request_next` returns before it asks), so `act` fails the
+/// receivers once with the build's error; the close takes the publisher
+/// anyway.
+fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
+    if !stop_session(parts, job.seams.flush_bound, &job.trace) {
+        tracing::warn!("the camera did not drain for a reopen; its objects are leaked");
+        // Every receiver returns `capture(Other)` for good, as after a
+        // close, so the standing error cannot drift to a timeout.
+        drop(job.shared.take_publisher());
+        job.trace.note(Step::TakePublisher);
+        leak(parts, &job.trace);
+        return Pass::Leaked;
+    }
+    job.trace.note(Step::Drained);
+    release_parts(parts, &job.trace);
+    let baseline = job.shared.advance(&job.reopen.counts);
+    job.trace.note(Step::Reset);
+    if job.close_asked.load(SeqCst) {
+        return Pass::Acted;
+    }
+    match rebuild(job, parts, cause) {
+        Ok(()) => {
+            // After the first request, the start of the warm-up; before the
+            // run clears the request, so the fact never reads neither.
+            job.reopen.note_acted(baseline, capture_now());
+            tracing::info!(?cause, "camera reopened");
+        }
+        Err(error) => {
+            release_built(parts, &job.trace);
+            // One error reaches the receivers, not two: a refused first
+            // request has failed them already.
+            if job.shared.lost_kind().is_none() {
+                job.shared.fail(error);
+            }
+            tracing::info!(?cause, error = ?error.stage, "camera reopen failed");
+        }
+    }
+    Pass::Acted
+}
+
+/// Looks the device up and builds it, choosing with the stronger of the
+/// pass's `cause` and the cause merged since (a user's request that joined
+/// a device's pass keeps its fallback). A listing that failed
+/// leaves `listed` as it is; a look-up that listed and found nothing
+/// stores `listed = false`; a build that succeeded stores the link it
+/// opened and `listed = true`.
+fn rebuild(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Result<(), StageError> {
+    job.trace.note(Step::LookUp);
+    let listed = (job.seams.listing)(job.ready)?;
+    // Read once the listing has answered, so a request merged while it ran
+    // counts.
+    let merged = job.reopen.asked().max(rank(cause));
+    let strongest = cause_of(merged).unwrap_or(cause);
+    let Some(found) = choose(listed, &job.id, Some(strongest)) else {
+        job.listed.store(false, SeqCst);
+        return Err(capture(CaptureErrorKind::NotFound));
+    };
+    let id = found.device.id.0.clone();
+    build_new_session(job, parts, found)?;
+    job.id = id;
+    job.listed.store(true, SeqCst);
+    Ok(())
+}
+
+/// Stops the session (first, so its cancelled reads post no error), takes
+/// its reader into `parts.draining` and drains it; whether the drain held.
+/// True when there was no reader to drain.
+fn stop_session(parts: &mut Parts, bound: Duration, trace: &Trace) -> bool {
+    if let Some(session) = &parts.session {
+        session.stop();
+    }
+    parts.draining = parts.shared.take_reader();
+    trace.note(Step::TakeReader);
+    match (&parts.session, &parts.draining) {
+        (Some(session), Some(reader)) => drain(session, reader, bound, trace),
+        (_, draining) => draining.is_none(),
+    }
+}
+
+/// `Flush` "discards all queued samples and cancels all pending sample
+/// requests" (Microsoft Learn, `IMFSourceReader::Flush`); the drain holds
+/// once its `OnFlush` came and none of the session's callbacks runs. A
+/// refused `Flush` (an unplugged camera, after `lose`) never holds while a
+/// read is outstanding; with none, it holds once no callback runs, waited
+/// for within the same bound, so a callback just finishing (an unplug's
+/// error inside `lose`) does not leak the camera. With neither a read nor a
+/// callback, nothing can still use the reader.
+fn drain(session: &Session, reader: &Requester, bound: Duration, trace: &Trace) -> bool {
+    trace.note(Step::Flush);
+    match reader.flush() {
+        Ok(()) => session.wait_drained(bound),
+        Err(_) => {
+            if session.pending() {
+                return false;
+            }
+            trace.note(Step::Idle);
+            session.wait_idle(bound)
+        }
+    }
+}
+
+/// Releases the drained reader, then shuts the source and the activation
+/// down, each once.
+fn release_parts(parts: &mut Parts, trace: &Trace) {
+    if let Some(reader) = parts.draining.take() {
+        drop(reader);
+        trace.note(Step::ReleaseReader);
+    }
+    if let Some(source) = parts.source.take() {
+        // SAFETY: a live source, shut down once, its reader released.
+        let _ = unsafe { source.Shutdown() };
+        trace.note(Step::ShutDownSource);
+    }
+    if let Some(activation) = parts.activation.take() {
+        // SAFETY: the live activation object that made the source.
+        let _ = unsafe { activation.ShutdownObject() };
+        trace.note(Step::ShutDownActivation);
+    }
+}
+
+/// Leaks the reader, the source and the activation: nothing is shut down
+/// under a reader that may still call back.
+fn leak(parts: &mut Parts, trace: &Trace) {
+    trace.note(Step::Leak);
+    std::mem::forget((
+        parts.draining.take(),
+        parts.source.take(),
+        parts.activation.take(),
+    ));
+}
+
+/// Releases what a rebuild that failed after the look-up built. No request
+/// is outstanding on any such path (a refused request clears `pending`),
+/// so the reader is released without a flush, as close's rule allows.
+fn release_built(parts: &mut Parts, trace: &Trace) {
+    if let Some(session) = &parts.session {
+        session.stop();
+    }
+    parts.draining = parts.shared.take_reader();
+    trace.note(Step::TakeReader);
+    release_parts(parts, trace);
+}
+
+/// The close sequence: the publisher, then the session's reader stopped,
+/// taken and drained, then release and shut-down. The reader is taken out
+/// of its slot before `Flush`, under the lock every request is made under,
+/// so no request follows the flush. Leaks the reader, the source, the
+/// activation object, Media Foundation, the apartment and the guard when
+/// the drain does not hold within `bound`, and at once when a reopen's
+/// drain was cut short by a panic (a reader in `draining`: whether its
+/// flush is still in flight is unknown).
 pub(crate) fn close(
-    parts: Parts,
+    mut parts: Parts,
     started: Started,
     guard: Option<OpenGuard>,
     bound: Duration,
     trace: &Trace,
 ) {
-    let Parts {
-        shared,
-        activation,
-        source,
-    } = parts;
-    shared.closing.store(true, Release);
-    drop(shared.take_publisher());
+    drop(parts.shared.take_publisher());
     trace.note(Step::TakePublisher);
-    let reader = shared.take_reader();
-    trace.note(Step::TakeReader);
-    // A refused `Flush` leaks only while a read is outstanding or a
-    // callback is still running: with neither, nothing can still use the
-    // reader (after `lose`, say, when an unplugged camera refuses the
-    // flush).
-    let flushed = reader.as_ref().is_none_or(|reader| {
-        trace.note(Step::Flush);
-        match reader.flush() {
-            Ok(()) => shared.wait_flushed(bound),
-            Err(_) => !shared.pending() && shared.in_callback() == 0,
-        }
-    });
-    if !flushed {
+    let drained = parts.draining.is_none() && stop_session(&mut parts, bound, trace);
+    if !drained {
         tracing::warn!("the camera did not flush in time; its objects are leaked, not shut down");
-        trace.note(Step::Leak);
-        std::mem::forget((reader, source, activation, started, guard));
+        leak(&mut parts, trace);
+        std::mem::forget((started, guard));
         return;
     }
-    if let Some(reader) = reader {
-        drop(reader);
-        trace.note(Step::ReleaseReader);
-    }
-    if let Some(source) = source {
-        // SAFETY: a live source, shut down once, its reader released.
-        let _ = unsafe { source.Shutdown() };
-        trace.note(Step::ShutDownSource);
-    }
-    if let Some(activation) = activation {
-        // SAFETY: the live activation object that made the source.
-        let _ = unsafe { activation.ShutdownObject() };
-        trace.note(Step::ShutDownActivation);
-    }
+    release_parts(&mut parts, trace);
     drop(started);
     drop(guard);
     trace.note(Step::ReleaseGuard);
