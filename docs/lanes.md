@@ -8,7 +8,7 @@ file current.
 | --- | --- | --- | --- |
 | Coordinator, macOS | `garim-d6` | Shared files (see the rule); `platform/macos`; `crates/garim-capture/src/macos`; phase 2's loop on macOS; `crates/garim-app/src/source.rs` and `crates/garim-app/tests/source.rs` (the real loop source); hands-on sessions with the maintainer | The Mac |
 | Windows | `garim-50` | `platform/windows`; `crates/garim-capture/src/windows`; `garim-vcam`'s Windows side; `scripts/run_spike_s3_windows.ps1` and its two test scripts | The Windows guest |
-| Linux | `garim-c5` | `platform/linux`; `crates/garim-capture/src/linux`; `garim-vcam`'s Linux side; `crates/garim-app/src/linux_env.rs` and the Linux part of `garim-app`'s `platform` module | The Linux guest (Ubuntu 26.04) and the Debian 13 guest (kernel 6.12, the packaged v4l2loopback 0.15.0; since 2026-12-02) |
+| Linux (PAUSED by the maintainer on 2026-12-02: no session holds it and no new Linux work is started until they say so; the code, its tests and the Linux CI jobs stay, and a change to shared code still gets its Linux arm; the state at the pause is in the lane's hand-over note) | `garim-c5` until the pause | `platform/linux`; `crates/garim-capture/src/linux`; `garim-vcam`'s Linux side; `crates/garim-app/src/linux_env.rs` and the Linux part of `garim-app`'s `platform` module | The Linux guest (Ubuntu 26.04) and the Debian 13 guest (kernel 6.12, the packaged v4l2loopback 0.15.0; since 2026-12-02) |
 | UI | `garim-be` | `crates/garim-app` (except the Linux lane's files and the coordinator's `source` files), `i18n/`, `design/`, `assets/` | The Mac (no guest) |
 
 ## Queues (2026-12-02, evening)
