@@ -46,12 +46,14 @@ const OUTPUT_FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
-/// How many status changes a wait on the output may look at: about 100 s
-/// at the minimum tick of 167 ms (the capture timeout, which changes the
-/// status with no frame delivered), longer under load. It only catches a
-/// loop that hangs; what a test expects is bounded in output passes
+/// How many status changes a wait on the output may look at: at least
+/// 50 s at the minimum tick of 167 ms (the capture timeout, which changes
+/// the status with no frame delivered), longer under load. Chosen to stay
+/// inside nextest's kills (180 s by default, 240 s in the `ci` profile), so
+/// a hung loop fails with the test's own message. It only catches a loop
+/// that hangs; what a test expects is bounded in output passes
 /// (`composed_frames`), which load does not change.
-const HANG_LOOKS: u64 = 600;
+const HANG_LOOKS: u64 = 300;
 
 /// Both paths are files, so the file check passes; the runtime library is
 /// the model file, which does not load as a library.
@@ -661,10 +663,11 @@ fn a_transport_that_is_not_feeding_reads_unknown_whatever_the_watch_says() {
     assert_eq!(started.signals.session(), SessionState::NotFeeding);
     assert_eq!(started.signals.readers(), ReaderCount::Unknown);
     assert!(!started.signals.keeps_loop());
-    // The pass in flight may still fail its start; the next one starts
-    // and sends; a third pass without a frame sent breaks the contract.
-    let before = started.pipeline.status().composed_frames;
+    // Read after the clear: at most one pass in flight that already
+    // failed its start is counted after it; the next starts and sends; a
+    // third pass with nothing sent breaks the contract.
     driver.set_start_fails(None);
+    let before = started.pipeline.status().composed_frames;
     let status = wait(
         &started,
         |status| status.sent >= 1 || status.composed_frames >= before + 3,

@@ -232,7 +232,8 @@ pub fn transport(
 }
 
 /// The bundled cover pictures decoded once per test process, with NO
-/// whole-frame background: these tests never look at the picture, and a
+/// whole-frame background: the tests of the two binaries that use this
+/// source (`source` and `source_yunet`) never look at the picture, and a
 /// background would be fitted to the frame size at every start, which in a
 /// test build costs most of a start (the fit is a pixel loop).
 fn artwork_without_background() -> Result<BundledArtwork, StageError> {
@@ -250,10 +251,11 @@ fn artwork_without_background() -> Result<BundledArtwork, StageError> {
 /// A source of `capture`, `detector` and the bundled cover pictures with no
 /// whole-frame background, and no detector check. No background, because
 /// fitting it at every start makes a start in a test build slow enough under
-/// load to outlast a test's guard, and no test that uses this source looks
-/// at the picture (one that would builds its source with
-/// `Source::from_parts` and `artwork::load()` itself). No check, because the binaries on fakes must
-/// not load ONNX Runtime, and `onnx_runtime` keeps a loaded runtime for the
+/// load to outlast a test's guard, and no test of the two binaries that use
+/// this source (`source` and `source_yunet`) looks at the picture (one that
+/// would builds its source with `Source::from_parts` and `artwork::load()`
+/// itself). No check, because the binaries on fakes must not load ONNX
+/// Runtime, and `onnx_runtime` keeps a loaded runtime for the
 /// process whatever path is asked next.
 pub fn source<M>(
     capture: TestCapture,
