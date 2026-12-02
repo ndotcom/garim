@@ -235,6 +235,7 @@ rule_runtime_once() {
         [[ $path == "$runtime" ]] || fail runtime-once "$(rel "$path") is named like the runtime library"
     done < <(each_named -iname 'libonnxruntime*')
 }
+# shellcheck disable=SC2317 # called by name through each_with_hash
 runtime_copy() { [[ $1 == "$runtime" ]] || fail runtime-once "$(rel "$1") has the runtime library's SHA-256"; }
 
 # manifest_entry <key>: the value of <key> in the manifest's yunet entry,
@@ -272,6 +273,7 @@ rule_model_once() {
         [[ $path == "$MODEL_PLACE" ]] || fail model-once "$(rel "$path"): an .onnx file outside the model's place"
     done < <(each_named -iname '*.onnx')
 }
+# shellcheck disable=SC2317 # called by name through each_with_hash
 model_copy() { [[ $1 == "$MODEL_PLACE" ]] || fail model-once "$(rel "$1") has the model's SHA-256"; }
 
 rule_plist() {
@@ -300,6 +302,7 @@ rule_plist() {
         fi
         # An unexpanded Xcode build setting.
         xml=$(plutil -convert xml1 -o - "$plist" 2>/dev/null || true)
+        # shellcheck disable=SC2016 # the literal characters $(, never expanded
         if grep -qF '$(' <<<"$xml"; then
             fail plist "$(rel "$plist") holds an unexpanded \$(...)"
         fi
@@ -328,8 +331,10 @@ slice_minimums() {
 # version_above <a> <b>: whether version a is above b, field by field, in
 # base 10 (a leading zero is not octal).
 version_above() {
-    local IFS=. i
-    local -a a=($1) b=($2)
+    local i
+    local -a a b
+    IFS=. read -r -a a <<<"$1"
+    IFS=. read -r -a b <<<"$2"
     for i in 0 1 2; do
         if ((10#${a[i]:-0} > 10#${b[i]:-0})); then return 0; fi
         if ((10#${a[i]:-0} < 10#${b[i]:-0})); then return 1; fi
