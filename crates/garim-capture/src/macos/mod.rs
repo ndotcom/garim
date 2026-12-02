@@ -81,7 +81,7 @@ use self::reopen::{Found, Inner, State};
 use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    OnArrival, RateRange, Reopen, ReopenCause,
+    OnArrival, RateRange, ReopenCause, Reopener,
 };
 use crate::handoff::FrameReceiver;
 use crate::open_guard::OpenGuard;
@@ -171,8 +171,16 @@ impl Capture for AvFoundation {
     /// standing. A frame the receiver took just before the reset can still
     /// be shown; it passes the cover policy as every frame does. A late
     /// notification of the old run on the reused session gives the neutral
-    /// frame and a standing error. Always `Some`.
-    fn reopener(&self, camera: &AvFoundationCamera) -> Option<Reopen> {
+    /// frame and a standing error. Its `reopening` is `true` while a
+    /// request is queued or running, and after a reopen that started the
+    /// device until a frame, an error the backend posts, or
+    /// `reopen::WARM_UP` (4 s), the longest a starting session is left
+    /// alone. A receiver's own silence check (`Timeout`, or `NotFound` for
+    /// a device gone) does not end it, so a receiver can be handed such
+    /// an error while it still reads `true`: for at most the 4 s once the
+    /// reopen has acted, and while a request is queued or running (the
+    /// lookup, `startRunning`) for as long as that takes. Always `Some`.
+    fn reopener(&self, camera: &AvFoundationCamera) -> Option<Reopener> {
         Some(reopen::handle(&camera.inner))
     }
 

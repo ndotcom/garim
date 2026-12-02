@@ -49,15 +49,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use garim_core::{CaptureErrorKind, StageError};
+use garim_core::{CaptureErrorKind, CaptureTime, StageError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::AVCaptureDevice;
 
-use super::delegate::{Shared, guarded};
+use super::delegate::{Shared, capture_now, guarded};
 use super::session::SessionParts;
-use crate::capture::{ActiveFormat, CaptureRequest, Reopen, ReopenCause};
+use crate::capture::{ActiveFormat, CaptureRequest, ReopenCause, Reopener};
 
 /// A device a lookup found, with its unique id.
 pub(crate) struct Found {
@@ -71,10 +72,13 @@ pub(crate) struct Found {
 pub(crate) type Find = fn(&str, ReopenCause) -> Result<Option<Found>, StageError>;
 
 /// Whether a reopen asked for `cause` acts. Never while frames arrive
-/// (`delivering`). During an interruption only the user's, or one for a
-/// device known to be gone: AVFoundation restarts an interrupted session by
-/// itself (`AVCaptureSession.h`, `AVCaptureSessionWasInterruptedNotification`
-/// and `AVCaptureSessionInterruptionEndedNotification`, MacOSX 27.0 SDK), but
+/// (`delivering`). Never while a reopen that acted is inside its warm-up
+/// with no answer (`warming`), so a session still starting is not torn
+/// down, unless its device is known to be gone. During an interruption
+/// only the user's, or one for a device known to be gone: AVFoundation
+/// restarts an interrupted session by itself (`AVCaptureSession.h`,
+/// `AVCaptureSessionWasInterruptedNotification` and
+/// `AVCaptureSessionInterruptionEndedNotification`, MacOSX 27.0 SDK), but
 /// whether macOS posts the end is not shown (libwebrtc registers its
 /// interruption handlers on iOS only: `sdk/objc/components/capturer/
 /// RTCCameraVideoCapturer.m` L84-101 at webrtc db2fab0), so a remembered
@@ -84,8 +88,72 @@ pub(crate) fn reopen_acts(
     delivering: bool,
     interrupted: bool,
     disconnected: bool,
+    warming: bool,
 ) -> bool {
-    !delivering && (cause == ReopenCause::User || !interrupted || disconnected)
+    !delivering
+        && (!warming || disconnected)
+        && (cause == ReopenCause::User || !interrupted || disconnected)
+}
+
+/// How long after a reopen's session began (`startRunning` returned) "no
+/// frame and no error yet" still counts as starting. The cameras measured
+/// on 2026-12-02 took 0.13 to 0.82 s to their first frame (`garim-app`'s
+/// `source.rs`); one day's measurement, to be re-measured by hand with
+/// the maintainer's cameras (hands-on). Precedents: libwebrtc on Android counts from the
+/// session being ready and, after 4000 ms with no frame, logs the camera
+/// as frozen and reports it to the application, without restarting it
+/// (`CAMERA_FREEZE_REPORT_TIMOUT_MS`,
+/// `sdk/android/api/org/webrtc/CameraVideoCapturer.java` L112 at webrtc
+/// db2fab0); Blink's frame monitor waits 100 frame intervals for a first
+/// frame, 3.33 s at its default 30 fps, then marks the track muted
+/// (`third_party/blink/renderer/modules/mediastream/video_track_adapter.cc`
+/// L58 at chromium be84007; disabled by default at that commit). Chromium
+/// on Linux disagrees: it restarts the stream after one 1000 ms poll
+/// timeout and reports an error after ten in a row
+/// (`media/capture/video/linux/v4l2_capture_delegate.cc` L67-69 at
+/// chromium be84007); 1 s sits too close to the 0.82 s measured, so a
+/// slow camera would be torn down while starting. OBS on Linux waits 5
+/// frame periods by default, then logs, and restarts only when the user
+/// turned that on (`plugins/linux-v4l2/v4l2-input.c` L199-231, defaults
+/// L304-305, at obs-studio 6b65810). Chromium on macOS, on the same API,
+/// disagrees the other way: its stall check does nothing until a first
+/// frame has arrived ("If we haven't received any frames yet, don't do
+/// anything", `media/capture/video/apple/
+/// video_capture_device_avfoundation.mm` L1026-1028 at chromium be84007),
+/// so it sets no bound before the first frame. OBS on macOS and Windows,
+/// libwebrtc on desktop, Firefox and GStreamer set no bound either, which
+/// here would leave the camera reading as reopening for ever.
+pub(crate) const WARM_UP: Duration = Duration::from_secs(4);
+
+/// The counts a reopen that acted took at its reset, and when its session
+/// began.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Acted {
+    pub(crate) published: u64,
+    pub(crate) failed: u64,
+    pub(crate) began: CaptureTime,
+}
+
+/// Whether a reopen is under way at `now`: one is `requested` (queued or
+/// running, with no bound), or one `acted` and neither count has moved
+/// since and the warm-up has not passed. A clock read earlier than
+/// `began` counts as inside the warm-up. Pure: nothing clears it, so a
+/// paused reader cannot leave it standing.
+pub(crate) fn reopening(
+    requested: bool,
+    acted: Option<Acted>,
+    published: u64,
+    failed: u64,
+    now: CaptureTime,
+) -> bool {
+    requested
+        || acted.is_some_and(|acted| {
+            published == acted.published
+                && failed == acted.failed
+                && now
+                    .checked_duration_since(acted.began)
+                    .is_none_or(|since| since < WARM_UP)
+        })
 }
 
 /// A cause's strength when requests are merged: the user's beats a
@@ -138,7 +206,7 @@ pub(crate) struct Inner {
     pub(crate) state: Mutex<State>,
     /// Set first thing in the close; a request or a queued reopen that
     /// sees it does nothing.
-    closed: AtomicBool,
+    pub(crate) closed: AtomicBool,
     /// A run is queued or running; requests made meanwhile join it.
     pending: AtomicBool,
     /// The strongest cause asked since the last run ended ([`rank`]).
@@ -232,7 +300,9 @@ impl Inner {
         let interrupted = self.shared.interrupted();
         let delivering = self.shared.delivering();
         let disconnected = self.shared.disconnected.load(SeqCst);
-        if !reopen_acts(cause, delivering, interrupted, disconnected) {
+        // Only the acted half: this run is itself the request.
+        let warming = self.shared.acted_unanswered(capture_now());
+        if !reopen_acts(cause, delivering, interrupted, disconnected, warming) {
             tracing::debug!(?cause, delivering, interrupted, "reopen not needed");
             return false;
         }
@@ -253,10 +323,12 @@ impl Inner {
             return;
         };
         parts.stop_session();
-        self.shared
-            .fail(StageError::capture(CaptureErrorKind::Timeout));
+        let baseline = self.shared.reset_and_count();
         match self.restart(parts, device, *request, cause) {
             Ok((code, format)) => {
+                // Before `end_run` clears `pending`, so a reader never
+                // sees neither half in the middle of a reopen.
+                self.shared.note_acted(baseline, capture_now());
                 (*requested_code, *active) = (code, format);
                 tracing::info!(?cause, "camera reopened");
             }
@@ -299,11 +371,27 @@ impl Inner {
     }
 }
 
-/// The handle [`crate::Capture::reopener`] returns for `inner`. It holds
-/// `inner` weakly, so it never keeps the camera's device open.
-pub(crate) fn handle(inner: &Arc<Inner>) -> Reopen {
+/// The halves [`crate::Capture::reopener`] returns for `inner`. Both hold
+/// `inner` weakly, so they never keep the camera's device open.
+pub(crate) fn handle(inner: &Arc<Inner>) -> Reopener {
     let weak = Arc::downgrade(inner);
-    Box::new(move |cause| request(&weak, cause))
+    let read = Weak::clone(&weak);
+    Reopener {
+        ask: Box::new(move |cause| request(&weak, cause)),
+        reopening: Arc::new(move || read.upgrade().is_some_and(|inner| inner.reopening())),
+    }
+}
+
+impl Inner {
+    /// The fact of [`Reopener::reopening`]. `pending` is read before the
+    /// acted half: `act` records that half before `end_run` clears
+    /// `pending`. Takes no lock a reopen run holds (never `state`).
+    fn reopening(&self) -> bool {
+        if self.closed.load(SeqCst) {
+            return false;
+        }
+        self.pending.load(SeqCst) || self.shared.acted_unanswered(capture_now())
+    }
 }
 
 /// Remembers `cause` and queues one run unless one is queued or running.
