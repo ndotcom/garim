@@ -196,7 +196,8 @@ pub trait LoopSource: Send {
     /// (the default). The keeper calls it on its own thread each time
     /// [`LoopSource::start`] returns, `Ok`, `Err` or by a panic, with no
     /// lock held, and copies the answer into [`LoopView::access`]; a panic
-    /// is caught and logged, and the view keeps the value it had.
+    /// is caught and logged, and the view then gets `None`, as from a
+    /// source that cannot tell, so a permission error reads as refused.
     ///
     /// Contract: it never asks the user, never blocks, and is cheap: it
     /// reads what the last start learned.
@@ -352,10 +353,12 @@ pub struct LoopView {
     /// What the source said about camera access when its last start
     /// returned ([`LoopSource::access`]), written in the same critical
     /// section as that start's outcome, so no view pairs a start's outcome
-    /// with another start's access. `None` before any start and from a
-    /// source that cannot tell. It is not read between starts (the system's
-    /// answer raises a retry, whose start reads it again), and a stop, a
-    /// loop that ended by itself or a read that panicked keeps it.
+    /// with another start's access. `None` before any start, from a source
+    /// that cannot tell, and after a start whose read panicked (the safe
+    /// side: a permission error then reads as refused, never as asking).
+    /// It is not read between starts (the system's answer raises a retry,
+    /// whose start reads it again), and a stop or a loop that ended by
+    /// itself keeps it.
     pub access: Option<Access>,
 }
 
@@ -417,7 +420,11 @@ struct State {
     settings_dirty: bool,
     last_published: Option<PolicyOutput>,
     start_error: Option<StartError>,
-    /// Written only by the keeper's thread, with a start's outcome.
+    /// Written only inside `failed` and `publish`, in the critical section
+    /// that publishes a start's outcome, so a view never pairs one start's
+    /// outcome with another's access. Kept that way by this rule rather than
+    /// by a test: no test can observe a split between two adjacent critical
+    /// sections.
     access: Option<Access>,
     quit: bool,
     /// Something changed that the keeper thread should look at now.
@@ -1038,38 +1045,34 @@ fn start(shared: &Shared, source: &mut dyn LoopSource, epoch: u64) -> Option<Cur
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(shared, error, epoch, false, retries, access);
+            failed(shared, error, epoch, false, retries, Some(access));
             return None;
         }
         Err(_) => {
             tracing::error!("starting the frame loop panicked");
-            failed(shared, KEEPER_FATAL, epoch, false, retries, access);
+            failed(shared, KEEPER_FATAL, epoch, false, retries, Some(access));
             return None;
         }
     };
     Some(publish(shared, started, retries, access))
 }
 
-/// What the source says of camera access, with no lock held: `Some` of its
-/// answer, or `None` when the read panicked (logged, without its payload),
-/// so the state keeps the value it had.
-fn read_access(source: &dyn LoopSource) -> Option<Option<Access>> {
-    let read = catch_unwind(AssertUnwindSafe(|| source.access())).ok();
-    if read.is_none() {
+/// What the source says of camera access, with no lock held. A read that
+/// panics (logged, without its payload) reads as `None`, "cannot tell",
+/// never as the value from before: a stale `Pending` would say "it starts
+/// as soon as you allow" over what may be a refusal.
+fn read_access(source: &dyn LoopSource) -> Option<Access> {
+    let read = catch_unwind(AssertUnwindSafe(|| source.access()));
+    read.unwrap_or_else(|_| {
         tracing::error!("reading the camera access panicked");
-    }
-    read
+        None
+    })
 }
 
 /// Hands a started loop's reader, status and signals to the window in one
-/// critical section, with the access its start read (`None`: keep the
-/// state's), and keeps the rest on the keeper's thread.
-fn publish(
-    shared: &Shared,
-    started: Started,
-    retries: Retries,
-    access: Option<Option<Access>>,
-) -> Current {
+/// critical section, with the access its start read, and keeps the rest on
+/// the keeper's thread.
+fn publish(shared: &Shared, started: Started, retries: Retries, access: Option<Access>) -> Current {
     let Started {
         mut pipeline,
         signals,
@@ -1094,9 +1097,7 @@ fn publish(
     state.can_reopen = reopen.is_some();
     // Nothing can be unanswered where nothing could have asked.
     state.reopening = reopening.filter(|_| reopen.is_some());
-    if let Some(access) = access {
-        state.access = access;
-    }
+    state.access = access;
     state.phase = Phase::Running;
     shared.announce(state);
     Current {

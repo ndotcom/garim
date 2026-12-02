@@ -2172,6 +2172,20 @@ mod tests {
         assert_eq!(view(&granted), refused_panel());
     }
 
+    /// The sweep covers only unknown and pending access; a running loop
+    /// standing on a permission error with access granted reads the panel.
+    #[test]
+    fn a_live_loop_with_granted_access_and_a_permission_error_reads_the_panel() {
+        let input = Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Granted),
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(input.liveness, Liveness::Live);
+        assert_eq!(window_row(&input), Row::CameraPermissionOff);
+        assert_eq!(view(&input), refused_panel());
+    }
+
     #[test]
     fn pending_access_without_a_permission_error_changes_nothing() {
         let mut seen = 0;

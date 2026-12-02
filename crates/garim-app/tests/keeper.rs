@@ -2377,18 +2377,22 @@ fn a_permission_retry_during_a_failed_start_rearms_it() {
     assert_eq!(view.access, Some(Access::Granted));
 }
 
+/// A read that panics publishes no access, so a stale "pending" never
+/// outlives it: a permission error then reads the refused panel. The
+/// second start fails with another error, so only its own view can meet
+/// the wait.
 #[test]
-fn a_panicking_access_read_keeps_the_old_access() {
+fn a_panicking_access_read_leaves_no_access() {
     let armed = Arc::new(AtomicBool::new(false));
     let rig = asking_rig(
-        Arc::new(|_| Attempt::Fail(PERMISSION)),
-        |k| {
-            Some(if k == 0 {
-                Access::Pending
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Fail(PERMISSION)
             } else {
-                Access::Refused
-            })
-        },
+                Attempt::Fail(MODEL)
+            }
+        }),
+        |k| (k == 0).then_some(Access::Pending),
         Arc::new(|_| Setup::default()),
         Faults {
             access_panics: Some(Arc::clone(&armed)),
@@ -2396,10 +2400,10 @@ fn a_panicking_access_read_keeps_the_old_access() {
         },
     );
     rig.show();
-    rig.wait(|view| view.start_error.is_some());
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.access, Some(Access::Pending));
     armed.store(true, Ordering::SeqCst);
     rig.retry(RetryCause::User);
-    let view = rig.wait(|view| rig.starts() == 2 && view.start_error.is_some());
-    assert_eq!(view.access, Some(Access::Pending));
-    assert_eq!(view.start_error, Some(start_failed(PERMISSION)));
+    let view = rig.wait(|view| view.start_error == Some(start_failed(MODEL)));
+    assert_eq!(view.access, None);
 }
