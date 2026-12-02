@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use garim_app::keeper::{Keeper, LoopView, Phase, RetryCause, Started};
+use garim_app::keeper::{Keeper, LoopSource, LoopView, Phase, RetryCause, Started};
 use garim_app::pipeline::InferenceState;
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
@@ -678,6 +678,47 @@ fn a_transport_that_is_not_feeding_reads_unknown_whatever_the_watch_says() {
     assert_eq!(started.signals.session(), SessionState::Owner);
     assert_eq!(started.signals.readers(), ReaderCount::Known(2));
     assert!(started.signals.keeps_loop());
+}
+
+/// The keeper's count with no loop: `Some` exactly when the source was
+/// given reader demand and a watch, and then the watch's count, before any
+/// start and whatever a loop's transport says.
+#[test]
+fn readers_is_some_exactly_with_reader_demand_and_a_watch() {
+    let (watch, readers) = leaked_watch();
+    readers.set(ReaderCount::Known(2));
+    let plain = || source(capture(), Ok(files_that_do_not_load()), plain_transport());
+    assert_eq!(plain().readers(), None, "no watch, no demand");
+    assert_eq!(plain().with_reader_demand(true).readers(), None, "no watch");
+    assert_eq!(
+        plain().with_reader_watch(watch).readers(),
+        None,
+        "no demand"
+    );
+    let both = plain().with_reader_watch(watch).with_reader_demand(true);
+    assert_eq!(both.readers(), Some(ReaderCount::Known(2)));
+    readers.set(ReaderCount::Unknown);
+    assert_eq!(both.readers(), Some(ReaderCount::Unknown));
+    let off = plain().with_reader_watch(watch).with_reader_demand(false);
+    assert_eq!(off.readers(), None, "turned off again");
+}
+
+/// Reader demand is off unless the builder turns it on: a source made as
+/// `RealSource::new` makes it, with a watch and no
+/// `with_reader_demand` call, answers `None` whatever the watch says.
+#[test]
+fn readers_is_none_without_the_builder() {
+    let (watch, readers) = leaked_watch();
+    let source =
+        source(capture(), Ok(files_that_do_not_load()), plain_transport()).with_reader_watch(watch);
+    for count in [
+        ReaderCount::Known(0),
+        ReaderCount::Known(3),
+        ReaderCount::Unknown,
+    ] {
+        readers.set(count);
+        assert_eq!(source.readers(), None, "{count:?}");
+    }
 }
 
 #[test]

@@ -110,7 +110,7 @@ use tracing as _;
 /// is not changed by this: it refuses to be built below medium and
 /// treats an unreadable level as a failure to try again. Elsewhere:
 /// always `true` (the system has no integrity levels to judge). Never
-/// blocks; makes no call but token queries.
+/// blocks: a few token queries and one small allocation.
 #[must_use]
 pub fn may_feed() -> bool {
     #[cfg(windows)]
