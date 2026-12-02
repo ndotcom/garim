@@ -755,9 +755,9 @@ pub(super) mod testing {
         CreateRestrictedToken, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx,
         EqualSid, GetLengthSid, LABEL_SECURITY_INFORMATION, OBJECT_SECURITY_INFORMATION,
         OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
-        SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE,
-        TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenImpersonation,
-        TokenIntegrityLevel, TokenUser,
+        SecurityAnonymous, SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        TokenImpersonation, TokenIntegrityLevel, TokenUser,
     };
     use ::windows::Win32::System::Memory::{
         FILE_MAP_READ, MEMORY_BASIC_INFORMATION, OpenFileMappingW, VirtualQuery,
@@ -1049,6 +1049,45 @@ pub(super) mod testing {
         // SAFETY: an impersonation token with `TOKEN_IMPERSONATE`; the thread
         // keeps its own reference, so closing `restricted` after is sound.
         unsafe { SetThreadToken(None, Some(restricted.0)) }.map_err(|error| failed(&error))?;
+        Ok(Impersonating {
+            _thread: PhantomData,
+        })
+    }
+
+    /// Makes this thread impersonate a duplicate of the process's token at
+    /// the anonymous impersonation level, which `OpenThreadToken` refuses
+    /// to open (`ERROR_CANT_OPEN_ANONYMOUS`): a thread whose token cannot
+    /// be read. Reverted when dropped, on the same thread.
+    pub(in crate::windows) fn impersonate_anonymous() -> Result<Impersonating, SysError> {
+        let mut process = HANDLE::default();
+        // SAFETY: a pseudo-handle and a writable local.
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &mut process,
+            )
+        }
+        .map_err(|error| failed(&error))?;
+        let process = Handle(process);
+        let mut duplicate = HANDLE::default();
+        // SAFETY: an open token handle with `TOKEN_DUPLICATE` and a writable
+        // local.
+        unsafe {
+            DuplicateTokenEx(
+                process.0,
+                TOKEN_QUERY | TOKEN_IMPERSONATE,
+                None,
+                SecurityAnonymous,
+                TokenImpersonation,
+                &mut duplicate,
+            )
+        }
+        .map_err(|error| failed(&error))?;
+        let duplicate = Handle(duplicate);
+        // SAFETY: an impersonation token with `TOKEN_IMPERSONATE`; the thread
+        // keeps its own reference, so closing `duplicate` after is sound.
+        unsafe { SetThreadToken(None, Some(duplicate.0)) }.map_err(|error| failed(&error))?;
         Ok(Impersonating {
             _thread: PhantomData,
         })
