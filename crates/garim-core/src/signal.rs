@@ -38,7 +38,22 @@ pub enum FaceLostSetting {
     /// The frame as it is, bare face included; the status line says so while
     /// it happens.
     ShowAsIs,
+    /// The last frame the cover drew covered with every face of that frame
+    /// detected, sent again unchanged while it is at most [`FREEZE_BOUND`]
+    /// old by capture time; otherwise the solid whole-frame cover. No pixel
+    /// of the current camera frame is sent. The cover keeps the frame and
+    /// judges its age; a frame it could not use is sealed as
+    /// `WholeFrameCover(Solid)` (`CoverInput::drew_solid_instead`). A frozen
+    /// frame can show a face, or part of one, that its own frame did not
+    /// cover (ADR-0004).
+    Freeze,
 }
+
+/// The longest a kept frame may be sent again under
+/// [`FaceLostSetting::Freeze`], measured in capture time from the kept
+/// frame to the frame being drawn, both ends included; after it the solid
+/// whole-frame cover is drawn (maintainer, 2026-12-02).
+pub const FREEZE_BOUND: Duration = Duration::from_secs(60);
 
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,6 +150,11 @@ mod tests {
         let config = PolicyConfig::default();
         assert_eq!(config.max_plan_age(), Duration::from_millis(500));
         assert_eq!(config.grace_period(), Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_freeze_bound_is_60_seconds() {
+        assert_eq!(FREEZE_BOUND, Duration::from_secs(60));
     }
 
     #[test]

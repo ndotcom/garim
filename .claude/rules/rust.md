@@ -24,9 +24,10 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Four exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Five exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
-  the fourth on 2026-12-02):
+  the fourth on 2026-12-02; the fifth entered on 2026-12-02 on their
+  word to proceed, its wording to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -38,7 +39,14 @@ paths:
   start-up (ADR-0018); and `garim-app`'s module `platform` may read the
   one registry value that says whether the Windows taskbar is light or
   dark (`SystemUsesLightTheme`, one `RegGetValueW` call through
-  `windows-sys`), for the tray glyph's colour.
+  `windows-sys`), for the tray glyph's colour; and the same module may
+  hand an address to Windows' own handler for it: one `ShellExecuteW`
+  call with the "open" verb through `windows-sys`, with the COM
+  initialise and uninitialise calls around it, on a short-lived thread
+  of its own, for an address from a closed list of constants in the
+  binary (the camera-privacy settings page, the homepage, `mailto:` the
+  e-mail address) and never one built from input or read from a file
+  (issue #220). macOS needs no `unsafe` for the same (ADR-0007).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.

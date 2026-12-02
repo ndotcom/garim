@@ -59,7 +59,9 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     FACE_LOST[0].label_id,
     FACE_LOST[1].label_id,
     FACE_LOST[2].label_id,
+    FACE_LOST[3].label_id,
     FACE_LOST_NOTE_ID,
+    FREEZE_DETAIL_ID,
     AS_IS_DETAIL_ID,
     CONFIRM_TITLE_ID,
     CONFIRM_BODY_ID,
@@ -80,6 +82,7 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
 const FACE_LOST_ID: &str = "settings-face-lost";
 const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
 const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
+const FREEZE_DETAIL_ID: &str = "settings-freeze-detail";
 const MARGIN_ID: &str = "settings-margin";
 const LANGUAGE_ID: &str = "settings-language";
 const LANGUAGE_NOTE_ID: &str = "settings-language-note";
@@ -101,9 +104,11 @@ pub(crate) struct Choice<T> {
     pub(crate) detail_id: Option<&'static str>,
 }
 
-/// 영상에서 얼굴을 못 찾을 때, in ui-spec 7's order. Only the option that
-/// sends a bare face asks first (Signal and Firefox ask only before a
-/// setting that lowers a protection).
+/// 영상에서 얼굴을 못 찾을 때, in ui-spec 7's order, 마지막 화면에서 멈추기
+/// before 그대로 보여주기 so the one option that asks stays last. Only the
+/// option that sends a bare face asks first (Signal and Firefox ask only
+/// before a setting that lowers a protection); the freeze's line says what
+/// a frozen frame can show and for how long.
 pub(crate) const FACE_LOST: &[Choice<FaceLost>] = &[
     Choice {
         value: FaceLost::Blur,
@@ -116,6 +121,12 @@ pub(crate) const FACE_LOST: &[Choice<FaceLost>] = &[
         label_id: "settings-face-lost-cover",
         asks_first: false,
         detail_id: None,
+    },
+    Choice {
+        value: FaceLost::Freeze,
+        label_id: "settings-face-lost-freeze",
+        asks_first: false,
+        detail_id: Some(FREEZE_DETAIL_ID),
     },
     Choice {
         value: FaceLost::AsIs,

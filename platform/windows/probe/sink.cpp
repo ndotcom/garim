@@ -274,6 +274,112 @@ private:
   VIDEOINFOHEADER header_{};
 };
 
+// Asks `pin` about the stream's own type and another format (Answers).
+Answers ask(IPin *pin, Format own, REFERENCE_TIME interval) noexcept {
+  Answers answers;
+  if (pin == nullptr) {
+    return answers;
+  }
+  AM_MEDIA_TYPE type{};
+  VIDEOINFOHEADER header{};
+  fill_media_type(own, interval, type, header);
+  answers.own = pin->QueryAccept(&type);
+  fill_media_type(own == Format::YUY2 ? Format::I420 : Format::YUY2, interval,
+                  type, header);
+  answers.other = pin->QueryAccept(&type);
+  return answers;
+}
+
+// A memory allocator wrapped so that its Commit and Decommit ask the camera's
+// pin as a renderer may (SinkOptions::asking), recording each call apart.
+class AskingAllocator final : public IMemAllocator {
+public:
+  AskingAllocator(IMemAllocator *inner, Format format, REFERENCE_TIME interval,
+                  const AskingOptions &options) noexcept
+      : inner_(inner), format_(format), interval_(interval), options_(options),
+        pin_(options.pin) {}
+
+  void disarm() noexcept { pin_ = nullptr; }
+  void report(AskingReport &r) const noexcept {
+    SharedLock lock(lock_);
+    std::copy_n(report_.commits, AskingReport::kCalls, r.commits);
+    std::copy_n(report_.decommits, AskingReport::kCalls, r.decommits);
+    r.commit_calls = report_.commit_calls;
+    r.decommit_calls = report_.decommit_calls;
+  }
+
+  STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override {
+    if (out == nullptr) {
+      return E_POINTER;
+    }
+    if (iid == IID_IUnknown || iid == IID_IMemAllocator) {
+      *out = static_cast<IMemAllocator *>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef() noexcept override { return ++refs_; }
+  STDMETHODIMP_(ULONG) Release() noexcept override {
+    const ULONG left = --refs_;
+    if (left == 0) {
+      delete this;
+    }
+    return left;
+  }
+  STDMETHODIMP SetProperties(ALLOCATOR_PROPERTIES *request,
+                             ALLOCATOR_PROPERTIES *actual) noexcept override {
+    return inner_->SetProperties(request, actual);
+  }
+  STDMETHODIMP GetProperties(ALLOCATOR_PROPERTIES *props) noexcept override {
+    return inner_->GetProperties(props);
+  }
+  STDMETHODIMP Commit() noexcept override {
+    if (options_.on_commit) {
+      record(ask(pin_.load(), format_, interval_), report_.commits,
+             report_.commit_calls);
+    }
+    return options_.fail_commit ? E_FAIL : inner_->Commit();
+  }
+  STDMETHODIMP Decommit() noexcept override {
+    if (options_.on_decommit) {
+      record(ask(pin_.load(), format_, interval_), report_.decommits,
+             report_.decommit_calls);
+    }
+    return inner_->Decommit();
+  }
+  STDMETHODIMP GetBuffer(IMediaSample **sample, REFERENCE_TIME *start,
+                         REFERENCE_TIME *end, DWORD flags) noexcept override {
+    return inner_->GetBuffer(sample, start, end, flags);
+  }
+  STDMETHODIMP ReleaseBuffer(IMediaSample *sample) noexcept override {
+    return inner_->ReleaseBuffer(sample);
+  }
+
+private:
+  // Disarmed, nothing is asked and nothing recorded.
+  void record(const Answers &answers, Answers *calls, size_t &count) noexcept {
+    if (answers.own == E_FAIL && answers.other == E_FAIL) {
+      return;
+    }
+    ExclusiveLock lock(lock_);
+    if (count < AskingReport::kCalls) {
+      calls[count] = answers;
+    }
+    ++count;
+  }
+
+  std::atomic<ULONG> refs_{1};
+  ComPtr<IMemAllocator> inner_;
+  const Format format_;
+  const REFERENCE_TIME interval_;
+  const AskingOptions options_;
+  std::atomic<IPin *> pin_;
+  mutable SRWLOCK lock_ = SRWLOCK_INIT;
+  AskingReport report_; // only the allocator's fields are used
+};
+
 size_t luma_offset(Format format, int x, int y) noexcept {
   if (format == Format::YUY2) {
     return static_cast<size_t>(y) * kWidth * 2 + static_cast<size_t>(x) * 2;
@@ -357,7 +463,7 @@ Sink *Sink::create(const SinkOptions &options) noexcept {
 }
 
 Sink::Sink(const SinkOptions &options) noexcept
-    : options_(options),
+    : options_(options), asking_pin_(options.asking.pin),
       not_paused_(CreateEventW(nullptr, TRUE, TRUE, nullptr)),
       held_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
       release_(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
@@ -536,9 +642,43 @@ void Sink::rearm_stop_in_receive() noexcept {
   stop_called_ = false;
 }
 
+AskingReport Sink::asking_report() const noexcept {
+  AskingReport r;
+  SharedLock lock(lock_);
+  if (asking_) {
+    static_cast<AskingAllocator *>(asking_.Get())->report(r);
+  }
+  r.before_stop = before_stop_;
+  r.after_stop = after_stop_;
+  return r;
+}
+
+void Sink::disarm_asking() noexcept {
+  asking_pin_ = nullptr;
+  SharedLock lock(lock_);
+  if (asking_) {
+    static_cast<AskingAllocator *>(asking_.Get())->disarm();
+  }
+}
+
 bool Sink::stopped_in_receive(HRESULT &result) const noexcept {
   result = stop_result_.load();
   return stop_returned_.load();
+}
+
+// Asks the pin of SinkOptions::asking about the connection's type and
+// another, outside lock_, and keeps the answers in `answers`.
+void Sink::record_around_stop(Answers &answers) noexcept {
+  Format format = Format::I420;
+  REFERENCE_TIME interval = kDefaultInterval;
+  {
+    SharedLock lock(lock_);
+    format = format_;
+    interval = interval_;
+  }
+  const Answers asked = ask(asking_pin_.load(), format, interval);
+  ExclusiveLock lock(lock_);
+  answers = asked;
 }
 
 // ---------------------------------------------------------------------------
@@ -865,7 +1005,15 @@ STDMETHODIMP Sink::InputPin::GetAllocator(IMemAllocator **allocator) noexcept {
     if (FAILED(hr)) {
       return hr;
     }
-    if (sink_.options_.attach_media_type) {
+    const AskingOptions &asking = sink_.options_.asking;
+    if (asking.on_commit || asking.on_decommit || asking.fail_commit) {
+      sink_.asking_.Attach(new (std::nothrow) AskingAllocator(
+          memory.Get(), sink_.format_, sink_.interval_, asking));
+      if (!sink_.asking_) {
+        return E_OUTOFMEMORY;
+      }
+      sink_.allocator_ = sink_.asking_;
+    } else if (sink_.options_.attach_media_type) {
       sink_.allocator_.Attach(new (std::nothrow)
                                   TypingAllocator(memory.Get(), sink_.format_));
       if (!sink_.allocator_) {
@@ -903,7 +1051,14 @@ STDMETHODIMP Sink::InputPin::Receive(IMediaSample *sample) noexcept {
   const uint64_t frame = sink_.count(sample);
   IBaseFilter *stop = sink_.options_.stop_in_receive;
   if (stop != nullptr && !sink_.stop_called_.exchange(true)) {
+    const bool asking = sink_.options_.asking.around_stop_in_receive;
+    if (asking) {
+      sink_.record_around_stop(sink_.before_stop_);
+    }
     sink_.stop_result_ = stop->Stop();
+    if (asking) {
+      sink_.record_around_stop(sink_.after_stop_);
+    }
     sink_.stop_returned_ = true;
   }
   if (sink_.hold_.exchange(false)) {

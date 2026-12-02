@@ -2,7 +2,9 @@
 //
 // IPin::Connect against the probe's sink: the order types are tried in,
 // partial and full requested types, a refused type, the allocator fallback,
-// and the connection rules. Nothing streams: no time passes.
+// and the connection rules; and what IPin::QueryAccept admits in each state
+// (README.md, "Behaviour"). Nothing streams: Run is called only on an
+// unconnected filter, which starts no thread, so no time passes.
 
 #include "check.h"
 #include "com_util.h"
@@ -14,6 +16,8 @@
 #include <uuids.h>
 
 using namespace garim;
+using garim::probe::AskingOptions;
+using garim::probe::AskingReport;
 using garim::probe::Sink;
 using garim::probe::SinkOptions;
 
@@ -182,6 +186,215 @@ void connection_rules() {
   CHECK(p.out->QueryAccept(&type) == S_FALSE);
 }
 
+// QueryAccept for `format` at `interval`; an interval of 0 is asked as 0.
+HRESULT accept(IPin *out, Format format, REFERENCE_TIME interval) {
+  AM_MEDIA_TYPE type{};
+  VIDEOINFOHEADER header{};
+  fill_media_type(format, interval, type, header);
+  header.AvgTimePerFrame = interval;
+  return out->QueryAccept(&type);
+}
+
+// Every format at the default and at a lower rate.
+bool admits_all(IPin *out) {
+  bool all = true;
+  for (const FormatInfo &entry : kFormats) {
+    all = all && accept(out, entry.format, kDefaultInterval) == S_OK &&
+          accept(out, entry.format, 666666) == S_OK;
+  }
+  return all;
+}
+
+// `format` at `interval`, and no other format at it.
+bool admits_only(IPin *out, Format format,
+                 REFERENCE_TIME interval = kDefaultInterval) {
+  bool only = accept(out, format, interval) == S_OK;
+  for (const FormatInfo &entry : kFormats) {
+    if (entry.format != format) {
+      only = only && accept(out, entry.format, interval) == S_FALSE;
+    }
+  }
+  return only;
+}
+
+void connect_as(Pair &p, Format format,
+                REFERENCE_TIME interval = kDefaultInterval) {
+  AM_MEDIA_TYPE type{};
+  VIDEOINFOHEADER header{};
+  fill_media_type(format, interval, type, header);
+  CHECK(p.out->Connect(p.sink->input(), &type) == S_OK);
+}
+
+// A pair whose sink asks the camera's pin as `asking` says. The pin is
+// held raw: call disarm_and_disconnect before the pair goes.
+Pair new_asking_pair(AskingOptions asking) {
+  Pair p;
+  p.filter.Attach(Filter::create());
+  CHECK(p.filter && p.filter->FindPin(kPinName, &p.out) == S_OK);
+  asking.pin = p.out.Get();
+  SinkOptions options;
+  options.asking = asking;
+  p.sink.Attach(Sink::create(options));
+  CHECK(p.sink);
+  return p;
+}
+
+void disarm_and_disconnect(Pair &p) {
+  p.sink->disarm_asking();
+  p.out->Disconnect();
+  p.sink->input()->Disconnect();
+}
+
+void query_accept_unconnected_stopped_admits_the_three_formats() {
+  Pair p = new_pair();
+  CHECK(admits_all(p.out.Get()));
+  CHECK(p.out->QueryAccept(nullptr) == E_POINTER);
+}
+
+void query_accept_connected_stopped_admits_another_format() {
+  Pair p = new_pair();
+  connect_as(p, Format::NV12);
+  CHECK(admits_all(p.out.Get()));
+  disconnect(p);
+}
+
+void query_accept_paused_admits_only_the_streams_type() {
+  Pair p = new_pair();
+  connect_as(p, Format::NV12);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::NV12));
+  CHECK(accept(p.out.Get(), Format::NV12, 0) == S_OK);
+  CHECK(accept(p.out.Get(), Format::NV12, 666666) == S_FALSE);
+  // The pin's own connection type describes the stream.
+  AM_MEDIA_TYPE type{};
+  CHECK(p.out->ConnectionMediaType(&type) == S_OK);
+  CHECK(p.out->QueryAccept(&type) == S_OK);
+  free_media_type_contents(type);
+  CHECK(p.out->QueryAccept(nullptr) == E_POINTER);
+  CHECK(p.filter->Stop() == S_OK);
+  disconnect(p);
+}
+
+void query_accept_connected_at_a_non_default_interval_refuses_zero() {
+  Pair p = new_pair();
+  connect_as(p, Format::YUY2, 666666);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::YUY2, 666666));
+  CHECK(accept(p.out.Get(), Format::YUY2, 0) == S_FALSE);
+  CHECK(accept(p.out.Get(), Format::YUY2, kDefaultInterval) == S_FALSE);
+  CHECK(p.filter->Stop() == S_OK);
+  disconnect(p);
+}
+
+// The allocator's Commit runs while the filter's state changes; an answer
+// there must come (no lock that Pause holds; a hang ends at CTest's
+// TIMEOUT) and be the strict one.
+void query_accept_inside_commit_admits_only_the_streams_type() {
+  AskingOptions asking;
+  asking.on_commit = true;
+  Pair p = new_asking_pair(asking);
+  connect_as(p, Format::NV12);
+  CHECK(p.filter->Pause() == S_OK);
+  const AskingReport r = p.sink->asking_report();
+  CHECK(r.commit_calls == 1);
+  CHECK(r.commits[0].own == S_OK);
+  CHECK(r.commits[0].other == S_FALSE);
+  CHECK(p.filter->Stop() == S_OK);
+  disarm_and_disconnect(p);
+}
+
+// Stop decommits before it counts the stream as ended: a renderer asking
+// inside Decommit gets the strict answer.
+void query_accept_inside_decommit_admits_only_the_streams_type() {
+  AskingOptions asking;
+  asking.on_decommit = true;
+  Pair p = new_asking_pair(asking);
+  connect_as(p, Format::YUY2);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(p.filter->Stop() == S_OK);
+  const AskingReport r = p.sink->asking_report();
+  CHECK(r.decommit_calls >= 1);
+  CHECK(r.decommits[0].own == S_OK);
+  CHECK(r.decommits[0].other == S_FALSE);
+  disarm_and_disconnect(p);
+}
+
+void query_accept_strict_after_unconnected_pause_and_stop() {
+  Pair p = new_pair();
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(p.filter->Stop() == S_OK);
+  connect_as(p, Format::I420);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Stop() == S_OK);
+  disconnect(p);
+}
+
+// Strict exactly while not stopped, however the steps repeat; a Commit that
+// fails leaves the filter stopped and the pin lenient.
+void query_accept_pairs_commitments_with_stops() {
+  Pair p = new_pair();
+  connect_as(p, Format::I420);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Stop() == S_OK);
+  CHECK(admits_all(p.out.Get()));
+  CHECK(p.filter->Stop() == S_OK);
+  CHECK(admits_all(p.out.Get()));
+  disconnect(p);
+  CHECK(p.filter->Run(0) == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Stop() == S_OK);
+  CHECK(admits_all(p.out.Get()));
+  CHECK(p.filter->Run(0) == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::I420));
+  CHECK(p.filter->Stop() == S_OK);
+  CHECK(admits_all(p.out.Get()));
+
+  AskingOptions failing;
+  failing.fail_commit = true;
+  Pair f = new_asking_pair(failing);
+  connect_as(f, Format::I420);
+  CHECK(FAILED(f.filter->Pause()));
+  FILTER_STATE state = State_Running;
+  CHECK(f.filter->GetState(0, &state) == S_OK && state == State_Stopped);
+  CHECK(admits_all(f.out.Get()));
+  CHECK(f.filter->Stop() == S_OK);
+  CHECK(admits_all(f.out.Get()));
+  disarm_and_disconnect(f);
+}
+
+// SetFormat on an unconnected pin sets the type a later Pause is strict to.
+void query_accept_follows_set_format_while_unconnected() {
+  Pair p = new_pair();
+  ComPtr<IAMStreamConfig> config;
+  CHECK(p.out.As(&config) == S_OK);
+  AM_MEDIA_TYPE type{};
+  VIDEOINFOHEADER header{};
+  fill_media_type(Format::YUY2, 666666, type, header);
+  CHECK(config->SetFormat(&type) == S_OK);
+  CHECK(p.filter->Pause() == S_OK);
+  CHECK(admits_only(p.out.Get(), Format::YUY2, 666666));
+  CHECK(accept(p.out.Get(), Format::YUY2, kDefaultInterval) == S_FALSE);
+  CHECK(p.filter->Stop() == S_OK);
+}
+
+// What a pass-through filter does after an S_OK while stopped: reconnect
+// the pin with that type.
+void a_stopped_reconnection_to_another_format_after_asking_succeeds() {
+  Pair p = new_pair();
+  connect_as(p, Format::NV12);
+  CHECK(accept(p.out.Get(), Format::YUY2, kDefaultInterval) == S_OK);
+  disconnect(p);
+  connect_as(p, Format::YUY2);
+  CHECK(connected(p) == Format::YUY2);
+  disconnect(p);
+}
+
 } // namespace
 
 int main() {
@@ -194,6 +407,16 @@ int main() {
   RUN(connect_falls_back_to_own_allocator);
   RUN(connect_refuses_short_allocator);
   RUN(connection_rules);
+  RUN(query_accept_unconnected_stopped_admits_the_three_formats);
+  RUN(query_accept_connected_stopped_admits_another_format);
+  RUN(query_accept_paused_admits_only_the_streams_type);
+  RUN(query_accept_connected_at_a_non_default_interval_refuses_zero);
+  RUN(query_accept_inside_commit_admits_only_the_streams_type);
+  RUN(query_accept_inside_decommit_admits_only_the_streams_type);
+  RUN(query_accept_strict_after_unconnected_pause_and_stop);
+  RUN(query_accept_pairs_commitments_with_stops);
+  RUN(query_accept_follows_set_format_while_unconnected);
+  RUN(a_stopped_reconnection_to_another_format_after_asking_succeeds);
   CHECK(DllCanUnloadNow() == S_OK);
   return TEST_EXIT_CODE();
 }

@@ -932,3 +932,98 @@ fn a_user_retry_on_a_standing_camera_error_reaches_the_camera_once() {
     turn(&keeper);
     assert_eq!(record.take_reopens(), []);
 }
+
+/// A source over `capture` with access granted, the handle that makes a
+/// camera arrive, its device list and its record.
+fn source_with_arrivals(capture: TestCapture) -> (AccessSource, FakeCapture, Devices, Record) {
+    let (arrivals, list, record) = (
+        capture.inner.clone(),
+        Arc::clone(&capture.devices),
+        capture.record.clone(),
+    );
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    let source = source(capture, Ok(files_that_do_not_load()), make);
+    (source, arrivals, list, record)
+}
+
+/// Whether the last start failed with capture `kind`.
+fn start_failed_with(keeper: &Keeper, kind: CaptureErrorKind) -> bool {
+    keeper
+        .view()
+        .start_error
+        .is_some_and(|failed| failed.error.stage == Stage::Capture(kind))
+}
+
+#[test]
+fn a_camera_that_arrives_restarts_a_start_that_found_none() {
+    let (source, arrivals, list, record) = source_with_arrivals(TestCapture {
+        devices: devices(Ok(Vec::new())),
+        ..capture()
+    });
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| {
+        start_failed_with(keeper, CaptureErrorKind::NotFound)
+    });
+    assert_eq!(record.opens(), 0);
+    *list.lock().unwrap() = Ok(vec![Device {
+        id: FakeCapture::device(),
+        name: String::from("Fake camera"),
+    }]);
+    arrivals.arrive();
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    assert_eq!(record.opens(), 1);
+}
+
+#[test]
+fn an_arrival_while_running_normally_starts_nothing() {
+    let (source, arrivals, _, record) = source_with_arrivals(capture());
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    let generation = keeper.view().generation;
+    arrivals.arrive();
+    // The retry is taken on the next turn; one turn is enough to see it
+    // ignored, and a second shows nothing was deferred.
+    turn(&keeper);
+    turn(&keeper);
+    assert_eq!(keeper.view().phase, Phase::Running);
+    assert_eq!(keeper.view().generation, generation);
+    assert_eq!(record.opens(), 1);
+    assert_eq!(record.take_reopens(), []);
+}
+
+#[test]
+fn an_arrival_reaches_a_loop_standing_on_not_found_as_a_device_reopen() {
+    let (source, arrivals, _, record) = source_with_arrivals(capture());
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| keeper.view().phase == Phase::Running);
+    assert!(record.fail(StageError::capture(CaptureErrorKind::NotFound)));
+    turns_until(&keeper, |keeper| {
+        keeper
+            .view()
+            .status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
+    });
+    assert_eq!(record.take_reopens(), [], "a reopen before any arrival");
+    arrivals.arrive();
+    turn(&keeper);
+    assert_eq!(record.take_reopens(), [ReopenCause::Device]);
+}
+
+/// The fake announces nothing at registration, so this passes on any
+/// source that does not raise a retry itself while attaching or starting:
+/// a "not found" from the open stands, with a device listed, through a
+/// turn after it failed.
+#[test]
+fn devices_present_at_registration_raise_no_retry() {
+    let (source, _, _, record) = source_with_arrivals(TestCapture {
+        inner: FakeCapture::failing_open(StageError::capture(CaptureErrorKind::NotFound)),
+        ..capture()
+    });
+    let keeper = keeper_over(source);
+    turns_until(&keeper, |keeper| {
+        start_failed_with(keeper, CaptureErrorKind::NotFound)
+    });
+    turn(&keeper);
+    assert_eq!(record.opens(), 1);
+}

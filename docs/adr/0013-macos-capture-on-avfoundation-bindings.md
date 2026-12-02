@@ -119,9 +119,9 @@ wake; `cargo deny check`.
   macOS; relates to ADR-0007 and ADR-0011. Crates, versions, licences and
   source lines: `research_notes/가림 캠 필터 공개코드 조사/camera_capture_crates.md`.
 
-## Amendment, 2026-12-02: three members of the capture trait
+## Amendment, 2026-12-02: four members of the capture trait
 
-The capture trait has gained three members, each with a default so that
+The capture trait has gained four members, each with a default so that
 a backend that cannot provide one compiles unchanged and behaves as
 before:
 
@@ -161,7 +161,20 @@ before:
   reopening to the page (`video_capture_device_avfoundation.mm:575-578,
   1295-1314` at 345b502); Garim has no page to decide, so the
   application's keeper does.
+- `on_arrival(notify)` asks to be told of cameras that arrive: `notify`
+  is called, on any thread and carrying no device, for a camera that
+  becomes available and that a listing would list (never Garim Camera).
+  Default: `notify` is dropped. macOS implements it with one observer of
+  `AVCaptureDeviceWasConnectedNotification` for the life of the process,
+  as OBS and Chromium register it (`OBSAVCapture.m` L52-58 at 6b65810;
+  `device_monitor_mac.mm` L212-230 at 345b502). Not documented by Apple
+  and so assumed, with a check by hand: that the notification reaches
+  the application's process, and that cameras already present are not
+  announced; a caller must take a call for a camera that was there all
+  along. The application turns an arrival into a retry for a start that
+  found no camera and into a reopen request for a running loop whose
+  camera is gone (the same device only).
 
-Neither changes what a frame is or where it goes: an error on any of
+None of them changes what a frame is or where it goes: an error on any of
 these paths is a capture error, and the pipeline answers a capture
 error with the neutral frame.

@@ -28,6 +28,7 @@ state-strip-normal-camera = { $app }에는 얼굴이 그대로 보이고 있어�
 state-strip-face-lost-blurred = 얼굴을 못 찾아서 화면을 흐리게 했어요
 state-strip-face-lost-solid = 얼굴을 못 찾아서 단색 화면을 보내고 있어요
 state-strip-face-lost-image = 얼굴을 못 찾아서 배경 이미지를 보내고 있어요
+state-strip-face-lost-frozen = 얼굴을 못 찾아서 마지막 화면을 멈춰 보내고 있어요
 state-strip-face-lost-as-is = 얼굴을 못 찾아서 화면이 그대로 나가고 있어요
 state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
 state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요

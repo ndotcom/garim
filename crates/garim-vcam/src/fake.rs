@@ -55,6 +55,8 @@ pub struct FakeCamera {
     driver: FakeDriver,
     fail_send: Option<StageError>,
     fail_start: Option<StageError>,
+    /// Whether the camera rests ([`FakeDriver::set_resting`]).
+    resting: bool,
     /// What a send that reaches the driver judges the session to be.
     judged: SessionState,
     size: FrameSize,
@@ -79,10 +81,12 @@ impl FakeCamera {
                     start_calls: AtomicU64::new(0),
                     start_tries: AtomicU64::new(0),
                     start_fails: Mutex::new(None),
+                    resting: AtomicBool::new(false),
                 }),
             },
             fail_send: None,
             fail_start: None,
+            resting: false,
             judged: SessionState::Unknown,
             size,
             sent: Vec::new(),
@@ -233,8 +237,18 @@ impl VirtualCamera for FakeCamera {
             return Ok(());
         }
         self.feeding = false;
-        self.signals.set_session(SessionState::NotFeeding);
         state.start_tries.fetch_add(1, Ordering::AcqRel);
+        if state.resting.load(Ordering::Acquire) {
+            if !self.resting {
+                self.resting = true;
+                self.signals.set_session(SessionState::NotFeeding);
+                self.signals.set_session(SessionState::Owner);
+                self.signals.set_readers(ReaderCount::Known(0));
+            }
+            return Ok(());
+        }
+        self.resting = false;
+        self.signals.set_session(SessionState::NotFeeding);
         let error = match self.fail_start.take().or_else(|| self.driver.start_fails()) {
             Some(error) => error,
             None if self.driver.present() => {
@@ -254,6 +268,7 @@ impl VirtualCamera for FakeCamera {
 
     fn stop(&mut self) {
         self.feeding = false;
+        self.resting = false;
         self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
     }
@@ -282,6 +297,7 @@ struct DriverState {
     start_calls: AtomicU64,
     start_tries: AtomicU64,
     start_fails: Mutex<Option<StageError>>,
+    resting: AtomicBool,
 }
 
 impl FakeDriver {
@@ -317,6 +333,21 @@ impl FakeDriver {
             .start_fails
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = error;
+    }
+
+    /// While `true`, Garim's Linux camera helper holds the device for this
+    /// host: a start that is not already feeding answers `Ok` without
+    /// feeding (the "resting" state of the Linux transport). On entering
+    /// rest it writes the session `NotFeeding`, then `Owner` and the
+    /// readers `Known(0)`; while it rests a start writes nothing and a
+    /// send is [`SendOutcome::NotFeeding`]. Once `false`, the next start
+    /// writes `NotFeeding` and tries as any start does. Comes before
+    /// [`FakeDriver::set_start_fails`] and a one-shot failure, which apply
+    /// only once it is released, and it rests even while the driver is
+    /// absent (the real transport would read that as `DriverAbsent`;
+    /// harmless for the app's tests, which script one or the other).
+    pub fn set_resting(&self, resting: bool) {
+        self.state.resting.store(resting, Ordering::Release);
     }
 
     fn start_fails(&self) -> Option<StageError> {
@@ -827,6 +858,40 @@ mod tests {
         assert_eq!(camera.start(), Err(ABSENT));
         assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
         assert_eq!(camera.signals().readers(), ReaderCount::Known(0));
+    }
+
+    /// While the driver rests (Garim's Linux helper holds the device), a
+    /// start answers `Ok` without feeding, writing `NotFeeding` then
+    /// `Owner` and readers `Known(0)` on entry and nothing after; once
+    /// released, the next start writes `NotFeeding` and feeds, so `Ok`
+    /// with `NotFeeding` marks the start that just succeeded.
+    #[test]
+    fn a_resting_driver_answers_ok_without_feeding_until_released() {
+        use crate::camera::Written::{Readers, Session};
+        let mut camera = camera();
+        let driver = camera.driver();
+        let signals = camera.signals();
+        driver.set_resting(true);
+        assert_eq!(camera.start(), Ok(()));
+        let entry = [
+            Session(SessionState::NotFeeding),
+            Session(SessionState::Owner),
+            Readers(ReaderCount::Known(0)),
+        ];
+        assert_eq!(signals.take_written(), entry);
+        assert!(!camera.is_feeding());
+        assert_eq!(camera.start(), Ok(()));
+        assert_eq!(signals.take_written(), []);
+        let mut frame = shot(1, PolicyOutput::NoPerson);
+        assert_eq!(
+            try_take(&mut camera, &mut frame),
+            Ok(SendOutcome::NotFeeding)
+        );
+        assert_eq!(signals.take_written(), []);
+        driver.set_resting(false);
+        assert_eq!(camera.start(), Ok(()));
+        assert_eq!(signals.take_written(), [Session(SessionState::NotFeeding)]);
+        assert!(camera.is_feeding());
     }
 
     #[test]
