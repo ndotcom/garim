@@ -64,3 +64,4 @@ state-panel-permission-body =
 
 state-action-open-camera-settings = 카메라 설정 열기
 state-action-how-to-switch = 바꾸는 방법
+state-action-try-again = 다시 시도
