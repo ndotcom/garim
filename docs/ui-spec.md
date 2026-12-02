@@ -301,6 +301,16 @@ and dragging it moves the window. The window has the same rounded corners
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
 | Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
 
+On Windows, until Garim can know that its icon is in the notification area
+(the tray's second step), closing the window quits although a tray exists;
+macOS is unaffected. A temporary departure from the row above (the
+maintainer's entry of 2026-12-02), self-approved by the coordinator under
+their delegation and listed for them: the tray library answers that an
+icon was built even when Windows refused it, so hiding the window could
+leave Garim running with nothing on screen. Until then the window's close
+quits also while an application reads Garim Camera, while Quit in the
+tray is refused then: two ways out that differ, with the maintainer.
+
 Until the tray exists (track A4's tray task), closing the window quits
 Garim on every system, so the camera is certainly off and a new launch
 opens the window; the table above takes effect with the tray, and the
