@@ -108,7 +108,8 @@ impl Icons {
 
 /// What was last observed of the icon, logged when it changes: whether
 /// the last show took, and whether the shell reported the icon's place.
-/// Two booleans and nothing else, never the sentence.
+/// Two optional booleans ("not yet seen" is logged as none) under a fixed
+/// message, and nothing else, never the sentence.
 #[derive(Default)]
 struct Signals {
     took: Option<bool>,
@@ -122,7 +123,7 @@ impl Signals {
             rect: rect.or(self.rect),
         };
         if (next.took, next.rect) != (self.took, self.rect) {
-            tracing::info!(took = ?next.took, rect = ?next.rect);
+            tracing::info!(took = ?next.took, rect = ?next.rect, "tray icon observed");
             *self = next;
         }
     }
@@ -212,8 +213,8 @@ fn listen(wake: Box<dyn Fn() + Send + Sync>) -> mpsc::Receiver<TrayEvent> {
 }
 
 impl TrayHandle for WinTray {
-    /// Takes when both the icon and the tooltip were set; the menu's line
-    /// cannot fail.
+    /// Takes when both the icon and the tooltip were set. The menu's line
+    /// is not counted: muda does not report the system's answer for it.
     fn show(&mut self, shown: &Shown) -> bool {
         self.glyph = shown.glyph;
         let theme = theme_of(read_taskbar_value());
@@ -411,6 +412,7 @@ mod tests {
     fn the_signals_are_logged_once_per_change() {
         let mut signals = Signals::default();
         let first = crate::test_log::captured(|| signals.observe(Some(true), None));
+        assert!(first.contains("tray icon observed"), "{first}");
         assert!(first.contains("took=Some(true)"), "{first}");
         assert!(first.contains("rect=None"), "{first}");
         let same = crate::test_log::captured(|| {

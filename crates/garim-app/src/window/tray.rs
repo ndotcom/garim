@@ -33,7 +33,9 @@ use crate::view_model::tray::{Glyph, TrayPresence};
 /// 600 ms. Just after the window stopped being drawn, the first logic pass
 /// (asked for by the last drawn pass, so within that floor) leaves the
 /// tray to that drawn pass, which adds at most one floor: about 700 ms.
-/// Both are under the plan's one second.
+/// Both are under the plan's one second. That ceiling holds for a show
+/// that takes; a view the tray refused is tried again at the next pass at
+/// least half a poll later, so each refusal adds up to one poll.
 pub(crate) const TRAY_POLL: Duration = Duration::from_millis(500);
 
 /// What the tray is asked to show: the glyph, and the state sentence that
@@ -273,6 +275,21 @@ mod tests {
         state.show(a.clone(), t0);
         state.show(a, t0 + TRAY_POLL / 2 - Duration::from_nanos(1));
         assert_eq!(told(&record), ["A"]);
+    }
+
+    #[test]
+    fn a_view_refused_again_waits_from_its_last_try() {
+        let (record, mut state) = recorded();
+        let t0 = Instant::now();
+        let a = shown(Glyph::HollowMask, "A");
+        refuse(&record, true);
+        state.show(a.clone(), t0);
+        state.show(a.clone(), t0 + TRAY_POLL / 2);
+        assert_eq!(told(&record).len(), 2);
+        state.show(a.clone(), t0 + TRAY_POLL - Duration::from_nanos(1));
+        assert_eq!(told(&record).len(), 2);
+        state.show(a, t0 + TRAY_POLL);
+        assert_eq!(told(&record).len(), 3);
     }
 
     #[test]
