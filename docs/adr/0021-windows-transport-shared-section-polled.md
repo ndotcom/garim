@@ -86,8 +86,10 @@ below as Garim's own) has a precedent.
   lock, these objects, the window, the reader watch; made exact on
   2026-12-02: the process's own first actions, the ONNX Runtime
   switches, hardening, logging, settling the environment and reading
-  the arguments, come first as ADR-0007 and ADR-0018 require; not built
-  in the app until its step lands, see the roadmap), as Looking Glass's
+  the arguments, come first as ADR-0007 and ADR-0018 require; built in
+  the app with `garim_vcam::may_feed`: the tests
+  `a_host_started_below_medium_exits_before_the_instance_check` and
+  `the_lock_is_not_tried_below_medium`), as Looking Glass's
   helper refuses such
   tokens (for this early exit the host judges its PROCESS's token, from
   a thread that does not impersonate, and refuses if the thread
