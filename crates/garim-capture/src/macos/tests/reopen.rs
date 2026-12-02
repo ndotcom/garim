@@ -257,6 +257,12 @@ struct Lookup {
     /// A getter the lookup calls, recording its answers.
     probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     probed: Vec<bool>,
+    /// The answer of every call made for `User`, after it is recorded.
+    user_answer: Option<StageError>,
+    /// The answer of the first call, whatever its cause; taken by it.
+    first_answer: Option<StageError>,
+    /// Panic in every call made for `User`, after it is recorded.
+    panic_on_user: bool,
 }
 
 impl Lookup {
@@ -270,6 +276,9 @@ impl Lookup {
             checked: Vec::new(),
             probe: None,
             probed: Vec::new(),
+            user_answer: None,
+            first_answer: None,
+            panic_on_user: false,
         }
     }
 }
@@ -304,9 +313,15 @@ fn publish_and_record(record: &mut Lookup) {
 fn recording(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
     let mut record = lookup();
     record.calls.push((id.to_owned(), cause));
-    if record.panic {
+    if record.panic || (record.panic_on_user && cause == ReopenCause::User) {
         drop(record);
         panic!("planted in the lookup");
+    }
+    if let Some(answer) = record.first_answer.take() {
+        return Err(answer);
+    }
+    if let (Some(answer), ReopenCause::User) = (record.user_answer, cause) {
+        return Err(answer);
     }
     publish_and_record(&mut record);
     if let Some(probe) = record.probe.take() {
@@ -1201,4 +1216,187 @@ fn a_request_during_a_panicking_pass_leaves_no_rank_behind() {
             (NO_SUCH_DEVICE.to_owned(), ReopenCause::Permission),
         ]
     );
+}
+
+// --- a request that joins a pass before its lookup answers ------------------------
+
+/// Sets the reopen's pause (inside a pass, before its lookup) to count its
+/// calls and, at the first, ask `joined` once. The pause holds the request
+/// half in a `Mutex` and takes no other lock.
+fn pause_asking(camera: &AvFoundationCamera, joined: Option<ReopenCause>) -> Arc<AtomicUsize> {
+    let once = Mutex::new(joined.map(|cause| (reopener(camera), cause)));
+    let count = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&count);
+    let pause: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let ask = once.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((ask, cause)) = ask {
+            ask(cause);
+        }
+    });
+    assert!(camera.inner.pause.set(pause).is_ok());
+    count
+}
+
+/// Makes the first lookup ask `User` while it runs and, when `close`, then
+/// set `closed` as a drop's first step does. The probe holds the request
+/// half in a `Mutex` and the camera's state only weakly.
+fn probe_asking_user(camera: &AvFoundationCamera, close: bool) {
+    let ask = Mutex::new(reopener(camera));
+    let weak = Arc::downgrade(&camera.inner);
+    lookup().probe = Some(Arc::new(move || {
+        (ask.lock().unwrap_or_else(PoisonError::into_inner))(ReopenCause::User);
+        if close && let Some(inner) = weak.upgrade() {
+            inner.closed.store(true, Ordering::SeqCst);
+        }
+        true
+    }));
+}
+
+fn looked_up(causes: &[ReopenCause]) -> Vec<(String, ReopenCause)> {
+    causes
+        .iter()
+        .map(|&cause| (NO_SUCH_DEVICE.to_owned(), cause))
+        .collect()
+}
+
+/// Two flushes: the joined request's own block lands behind the first, and
+/// a second pass, which a wrong version could run there, would show.
+fn flush_twice(inner: &Inner) {
+    flush(inner);
+    flush(inner);
+}
+
+/// One pass, two lookups: a second pass would also give `[Device, User]`,
+/// so the pause count tells them apart. The second `None` begins no
+/// session and is what the receivers get.
+#[test]
+fn a_user_request_that_joins_a_device_pass_keeps_its_fall_back() {
+    let _flag = recorder();
+    let (camera, inner, mut receivers) = camera(1, |_| {});
+    let serial = inner.shared.serial();
+    let passes = pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(
+        calls(),
+        looked_up(&[ReopenCause::Device, ReopenCause::User])
+    );
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        receivers[0].next_frame(Duration::ZERO).err(),
+        Some(not_found())
+    );
+    assert_eq!(inner.shared.serial(), serial);
+}
+
+/// The user's request lands inside the first lookup: the merged cause is
+/// read after that lookup answered, not before it.
+#[test]
+fn a_user_request_made_during_a_device_lookup_keeps_its_fall_back() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let passes = pause_asking(&camera, None);
+    probe_asking_user(&camera, false);
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(lookup().probed, [true]);
+    assert_eq!(
+        calls(),
+        looked_up(&[ReopenCause::Device, ReopenCause::User])
+    );
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_second_lookups_answer_is_the_one_reported() {
+    let _flag = recorder();
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    lookup().user_answer = Some(busy);
+    let (camera, inner, mut receivers) = camera(1, |_| {});
+    pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(busy));
+}
+
+#[test]
+fn a_device_pass_nobody_joined_asks_once() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let passes = pause_asking(&camera, None);
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
+}
+
+/// Only the user's request changes what the lookup may open.
+#[test]
+fn a_device_request_that_joins_a_permission_pass_adds_no_lookup() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    pause_asking(&camera, Some(ReopenCause::Device));
+    reopener(&camera)(ReopenCause::Permission);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Permission]));
+}
+
+#[test]
+fn a_user_request_that_joins_a_permission_pass_keeps_its_fall_back() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Permission);
+    flush_twice(&inner);
+    assert_eq!(
+        calls(),
+        looked_up(&[ReopenCause::Permission, ReopenCause::User])
+    );
+}
+
+/// The user's request merges inside the first lookup, just before the
+/// drop's first step: a camera whose drop has begun looks nothing up.
+#[test]
+fn a_user_request_merged_as_the_camera_closes_adds_no_lookup() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    probe_asking_user(&camera, true);
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    drop(camera);
+    assert!(inner.lock().parts.is_none());
+}
+
+/// Guards the contract of the lookup's type: an error is reported as it
+/// is, with no second lookup, even with the user's request joined. (The
+/// product's lookup never returns `Err` today.)
+#[test]
+fn an_error_from_the_first_lookup_gets_no_second() {
+    let _flag = recorder();
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    lookup().first_answer = Some(busy);
+    let (camera, inner, mut receivers) = camera(1, |_| {});
+    pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(calls(), looked_up(&[ReopenCause::Device]));
+    assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(busy));
+}
+
+#[test]
+fn a_panic_in_the_second_lookup_fails_the_receivers() {
+    let _flag = recorder();
+    lookup().panic_on_user = true;
+    let (camera, inner, mut receivers) = camera(1, |_| {});
+    pause_asking(&camera, Some(ReopenCause::User));
+    reopener(&camera)(ReopenCause::Device);
+    flush_twice(&inner);
+    assert_eq!(
+        calls(),
+        looked_up(&[ReopenCause::Device, ReopenCause::User])
+    );
+    assert_eq!(receivers[0].next_frame(Duration::ZERO).err(), Some(other()));
+    assert!(!fact(&camera)());
 }
