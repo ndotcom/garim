@@ -554,6 +554,28 @@ mod tests {
         }
     }
 
+    /// The message box's two strings are fixed text (rust.md, the sixth
+    /// exception): in each bundle their pattern holds text elements only,
+    /// so no placeable (a variable, a reference, a function) and no
+    /// selector, which Fluent writes only inside a placeable. Read from the
+    /// parsed bundles, not through `label`, which would hide a placeable
+    /// that resolves.
+    #[test]
+    fn the_failed_windows_message_formats_nothing_into_it() {
+        for (tag, source) in [("en", EN_WINDOW), ("ko", KO_WINDOW)] {
+            let bundle = bundle_for(tag, &[source], false);
+            for id in ["window-app-name", "window-failed-text"] {
+                let message = bundle.get_message(id).expect("message exists");
+                let pattern = message.value().expect("message has a value");
+                let shape = format!("{:?}", pattern.elements);
+                assert!(!pattern.elements.is_empty(), "{tag} {id}");
+                assert!(shape.contains("TextElement"), "{tag} {id}: {shape}");
+                assert!(!shape.contains("Placeable"), "{tag} {id}: {shape}");
+                assert!(message.attributes().next().is_none(), "{tag} {id}");
+            }
+        }
+    }
+
     const PERMISSION_TITLE: &str = "state-panel-permission-title";
     const PERMISSION_BODY: &str = "state-panel-permission-body";
 

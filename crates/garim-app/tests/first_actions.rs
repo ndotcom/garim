@@ -9,7 +9,11 @@
 //!
 //! No test runs the program in its idle mode where a window could open: the
 //! one run without `--self-check` either has no display (Linux) or stops
-//! at a usage error.
+//! at a usage error. On Windows this matters twice: a runner whose window
+//! station is visible and whose graphics driver cannot make the drawing
+//! surface (a basic display driver) would show the message box that says
+//! the window could not be opened, and the job would wait for a click
+//! until it timed out.
 //!
 //! The runs that load the runtime need the library at
 //! `GARIM_ONNXRUNTIME_TEST_LIBRARY` in the test's own environment; the

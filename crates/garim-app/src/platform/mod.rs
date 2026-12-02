@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
-//! the system's colour scheme, the tray ([`build_tray`]), and handing an
-//! address to the system's own handler for it ([`open`]).
+//! the system's colour scheme, the tray ([`build_tray`]), handing an
+//! address to the system's own handler for it ([`open`]), and telling the
+//! user that the window could not be opened ([`tell_window_failed`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -26,7 +27,7 @@ mod macos;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "the address opener's system calls (rust.md, the fifth exception)"
+    reason = "the address opener's and the failed window's message box's system calls (rust.md, the fifth and sixth exceptions)"
 )]
 mod windows;
 
@@ -327,6 +328,25 @@ pub(crate) fn open(address: Address) {
     windows::open(address);
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = address;
+}
+
+/// Tells the user, where the system has a way and somebody can see it,
+/// that the window could not be opened: on Windows one message box with
+/// `title` and `text`, shown only when this process's window station is
+/// visible (a service session or an SSH log-in has none, and a box there
+/// would wait for a click nobody can give). Returns when the box is
+/// closed, or at once when none is shown; a box that cannot be shown is
+/// not reported. Does nothing on macOS and Linux.
+///
+/// Call it on the main thread, once, only when a window was asked for and
+/// its drawing surface could not be made, with fixed strings from the
+/// translations (rust.md, the sixth exception); a start that asked for no
+/// window must never call it. Tests must not call it.
+pub fn tell_window_failed(title: &str, text: &str) {
+    #[cfg(windows)]
+    windows::tell_window_failed(title, text);
+    #[cfg(not(windows))]
+    let _ = (title, text);
 }
 
 /// The one line a failed open writes: the address's kind and the

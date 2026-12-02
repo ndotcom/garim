@@ -2,7 +2,8 @@
 //! The Windows address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
 //! of its own for each address (`.claude/rules/rust.md`, the fifth
-//! `unsafe` exception).
+//! `unsafe` exception); and the message box that says the window could not
+//! be opened, shown only on a visible window station (the sixth).
 //!
 //! A thread per call, because the shell's call can block for an unbounded
 //! time inside the system (Electron's `shell/common/platform_util_win.cc`
@@ -11,12 +12,18 @@
 //! detached: at quit a call still in the shell ends with the process.
 
 use std::iter;
+use std::ptr::null_mut;
 
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{
+    GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MessageBoxW, SW_SHOWNORMAL, WSF_VISIBLE,
+};
 
 use super::{Address, log_failure};
 
@@ -73,9 +80,81 @@ fn run(address: Address) {
     unsafe { CoUninitialize() };
 }
 
+/// Shows the message box that says the window could not be opened, when
+/// this process's window station is visible; returns when it is closed.
+/// Its result is ignored: when the box cannot be shown nothing more can be
+/// done, and the log line was already written.
+///
+/// The flags are those Alacritty's fatal-error box uses: an error icon and
+/// one OK button, brought to the front, and task-modal, which Microsoft
+/// advises when the caller has no window handle, as here.
+pub(super) fn tell_window_failed(title: &str, text: &str) {
+    if !station_is_visible(station_flags()) {
+        return;
+    }
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: both buffers are locals, NUL-terminated, and outlive the
+    // call, which only reads them; there is no owner window (null).
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL,
+        )
+    };
+}
+
+/// `WSF_VISIBLE` in the type of the flags it is tested against: windows-sys
+/// declares the bit an `i32` and `USEROBJECTFLAGS::dwFlags` a `u32`.
+const VISIBLE: u32 = WSF_VISIBLE as u32;
+
+/// The flags of this process's window station, or `None` when they cannot
+/// be read.
+fn station_flags() -> Option<u32> {
+    // SAFETY: the call takes no arguments. The handle is the process's own
+    // and is not closed here (Microsoft documents that it must not be).
+    let station = unsafe { GetProcessWindowStation() };
+    if station.is_null() {
+        return None;
+    }
+    let mut flags = USEROBJECTFLAGS::default();
+    // SAFETY: `station` is the live handle above; `flags` is a local of
+    // exactly the size passed and outlives the call; the optional length
+    // pointer is null.
+    let read = unsafe {
+        GetUserObjectInformationW(
+            station,
+            UOI_FLAGS,
+            (&raw mut flags).cast(),
+            size_of::<USEROBJECTFLAGS>() as u32,
+            null_mut(),
+        )
+    };
+    (read != 0).then_some(flags.dwFlags)
+}
+
+/// Whether a window station with `flags` shows anything to anybody. Flags
+/// that could not be read count as not visible: a box nobody can close is
+/// worse than no box (Zed decides so; .NET assumes the opposite).
+fn station_is_visible(flags: Option<u32>) -> bool {
+    flags.is_some_and(|flags| (flags & VISIBLE) != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pure: no test calls the window-station query or the message box.
+    #[test]
+    fn a_station_is_visible_only_with_its_flag_set() {
+        assert!(!station_is_visible(None));
+        assert!(!station_is_visible(Some(0)));
+        assert!(station_is_visible(Some(VISIBLE)));
+        assert!(station_is_visible(Some(VISIBLE | 0b110)));
+        assert!(!station_is_visible(Some(0b110)));
+        assert!(!station_is_visible(Some(!VISIBLE)));
+    }
 
     #[test]
     fn the_wide_address_ends_in_one_nul_and_round_trips() {

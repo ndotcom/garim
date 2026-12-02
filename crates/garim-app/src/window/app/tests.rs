@@ -5839,3 +5839,64 @@ fn unseen_facts_carry_the_access_state() {
     assert_eq!(facts.access, Some(Access::Pending));
     assert_eq!(window_view(&facts).row, Row::CameraAccessAsking);
 }
+
+// When the window cannot be opened.
+
+/// The kinds a test can build: eframe re-exports `egui_glow` (for
+/// `OpenGL`) but not glutin or winit, so `Glutin`, `NoGlutinConfigs`,
+/// `Winit` and `WinitEventLoop` are not built here; their rows rest on
+/// `drawing_surface_could_not_be_made` naming every variant with no `_`
+/// arm, and on review. Once the window had opened, no kind is told.
+#[test]
+fn only_a_drawing_surface_never_made_is_told() {
+    let kinds: [(fn() -> eframe::Error, bool); 2] = [
+        (|| eframe::Error::AppCreation("no keeper".into()), false),
+        (
+            || {
+                let painter = eframe::egui_glow::PainterError::from(String::from("no context"));
+                eframe::Error::OpenGL(painter)
+            },
+            true,
+        ),
+    ];
+    for (make, surface) in kinds {
+        for opened in [false, true] {
+            let failed = Failed {
+                error: make(),
+                opened,
+            };
+            let told = failed.drawing_surface_could_not_be_made();
+            assert_eq!(told, surface && !opened, "{} opened={opened}", failed.error);
+        }
+    }
+}
+
+#[test]
+fn the_creators_first_step_marks_the_window_opened() {
+    let opened = std::cell::Cell::new(false);
+    mark_opened(&opened);
+    assert!(opened.get());
+}
+
+/// `run`'s text, without comments and whitespace: the creator marks the
+/// window opened before anything else it does, so an error from any later
+/// step reports an opened window, and the error mapping reads the flag.
+#[test]
+fn run_marks_the_window_opened_first_and_reports_the_flag() {
+    let compact: String = include_str!("../app.rs")
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let start = compact.find("pubfnrun(").unwrap();
+    let end = start + compact[start..].find("fninstall_theme(").unwrap();
+    let run = &compact[start..end];
+    assert!(
+        run.contains("Box::new(move|cc|{mark_opened(seen);install_theme("),
+        "run is: {run}"
+    );
+    assert!(run.contains("opened:opened.get()"), "run is: {run}");
+    assert!(!run.contains("/*"), "run is: {run}");
+}
