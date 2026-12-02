@@ -29,17 +29,21 @@
 //! in a process that streams (a browser's video capture service outlives
 //! the tab) and keep its record beating, and its count must not read as a
 //! reader of Garim Camera (ADR-0012). It asks only while no transport of
-//! the same names exists in this process (`objects::transport_alive`): a
-//! host's transport checks the registration at each start, and a filter
-//! unregistered while the host feeds is noticed at its next start
-//! (ADR-0021), so the count of a running loop stays as the table says. An
-//! answer is reused while it is younger than a claimed scan interval, so a
-//! storm of `Wake` reads the registry about once a second at most.
+//! the same names feeds in this process (`objects::transport_alive`): a
+//! transport feeds only after its start's check found the filter
+//! registered, and a filter unregistered while the host feeds is noticed
+//! at its next start (ADR-0021), so a feeding host's count is what the
+//! table says. A transport that is not feeding (the filter absent, its
+//! registration unreadable, `Frames` held by another program) leaves the
+//! watch asking. An answer is reused while it is younger than a claimed
+//! scan interval, so a storm of `Wake` reads the registry about once a
+//! second at most, also when the registry cannot be read.
 //!
 //! Invariant: no path gives `Known` without a scan of a table this watch
 //! created; a scan that found records gives `Known(n)` with `n > 0` only
-//! after its registration answer said registered, or when it did not ask
-//! (a watch without a check, or a transport of its names alive); and a
+//! when the last registration answer, read at most one claimed scan
+//! interval before, said registered, or when it did not ask (a watch
+//! without a check, or a transport of its names feeding); and a
 //! count older than two scan intervals on the watch's own clock reads
 //! `Unknown`. Nothing is zeroed on drop: readers judge a host
 //! by its beat. Only fixed text and Win32 codes are logged, never a SID, a
@@ -79,8 +83,8 @@ pub(super) static PROCESS_WATCH: AtomicBool = AtomicBool::new(false);
 /// seconds of held names [`ReaderWatch::held`] is true. A scan that finds
 /// a record while Garim Camera's filter is not registered, or while its
 /// registration cannot be read, gives `Unknown` instead of the count,
-/// except while a transport of this process exists (its own check at each
-/// start covers it, ADR-0021). `None` too when
+/// except while a transport of this process feeds (its start's check
+/// covers it, ADR-0021). `None` too when
 /// the token, the stop event or the thread cannot be had; the process has
 /// then used its one watch. With `None` the host has no reader count on
 /// Windows: the transport reports none.
@@ -104,6 +108,7 @@ pub(super) type Hook = Arc<dyn Fn(Woke, Turn, u32) + Send + Sync>;
 pub(super) enum RegistrationCheck {
     /// It does not ask: every scan's count is published (the tagged test
     /// watches, which have no filter).
+    #[cfg(test)]
     None,
     /// It reads these keys in both registry views.
     Keys(RegistrationKeys),
@@ -115,8 +120,8 @@ pub(super) enum RegistrationCheck {
 
 /// The product watch's names and the keys its check reads: what
 /// [`Watch::system`] builds from.
-pub(super) fn product_watch_parts() -> (Names, Option<RegistrationKeys>) {
-    (Names::product(), Some(product_registration()))
+pub(super) fn product_watch_parts() -> (Names, RegistrationKeys) {
+    (Names::product(), product_registration())
 }
 
 /// What a test sets before the worker starts.
@@ -259,8 +264,7 @@ impl Watch {
             return None;
         }
         let (names, keys) = product_watch_parts();
-        let check = keys.map_or(RegistrationCheck::None, RegistrationCheck::Keys);
-        Watch::build(names, check, Seams::default())
+        Watch::build(names, RegistrationCheck::Keys(keys), Seams::default())
     }
 
     /// A watch over `names`, made on this thread without the admission
@@ -317,9 +321,9 @@ impl Watch {
     /// `Known(n)` from the last scan; `Unknown` while the names are held,
     /// before the first scan, after a failed step until the next scan,
     /// when the last scan is more than two seconds old, and when the last
-    /// scan found a record while the filter was not registered or its
-    /// registration could not be read (and no transport of these names
-    /// existed). Two atomic loads
+    /// scan found a record while no transport of these names fed and the
+    /// last registration answer, read at most one claimed scan interval
+    /// before, said not registered or could not be read. Two atomic loads
     /// and a clock read; any thread; never blocks.
     pub(crate) fn readers(&self) -> ReaderCount {
         let shared = &self.shared;
@@ -568,6 +572,7 @@ impl Check {
 
     fn read(&self) -> Option<Registered> {
         match &self.how {
+            #[cfg(test)]
             RegistrationCheck::None => None,
             RegistrationCheck::Keys(keys) => Some(decide(
                 sys::camera_registration(View::Native64, keys),
@@ -597,8 +602,8 @@ fn log_registration(answer: Registered) {
 }
 
 /// One scan at `now`, its result published. A scan that found records
-/// asks `check` first unless a transport of `names` is alive, and its
-/// count is stored only with that answer. A damaged header makes the
+/// asks `check` first unless a transport of `names` feeds, and its count
+/// is stored only with that answer. A damaged header makes the
 /// count `Unknown`, has its identity words written again (the beat kept)
 /// and the next turn scan again.
 fn scan(

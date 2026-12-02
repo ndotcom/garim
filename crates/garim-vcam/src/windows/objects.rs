@@ -4,8 +4,8 @@
 //! 2026-12-02): the transport `Frames` alone, at each start
 //! ([`FramesObject`]); the reader watch `Readers` and `Wake` together or
 //! not at all, once for the life of the process ([`TableObjects`]).
-//! Beside them, the mark of a live transport ([`TransportMark`]): which
-//! names a `SectionCamera` of this process exists under, read by the
+//! Beside them, the mark of a feeding transport ([`TransportMark`]):
+//! under which names a `SectionCamera` of this process feeds, read by the
 //! reader watch.
 //!
 //! Each descriptor is one SDDL string, as Microsoft's low-integrity sample
@@ -87,12 +87,15 @@ impl Names {
 /// and a poisoned lock is used as it is.
 static LIVE: Mutex<Vec<Names>> = Mutex::new(Vec::new());
 
-/// Marks a transport of `names` as alive in this process from its
-/// creation to its drop. A field of `SectionCamera`, so the mark cannot
-/// outlive the value: while it stands the reader watch of those names does
-/// not ask for the filter's registration, because a host's transport
-/// checks it at each start and a filter unregistered while the host feeds
-/// is noticed at its next start (ADR-0021).
+/// Marks a transport of `names` as feeding in this process. A field of
+/// the transport's feeding session, made only after the start's check
+/// found the filter registered and `Frames` was created, and dropped when
+/// the session ends: while it stands the reader watch of those names does
+/// not ask for the filter's registration, because a filter unregistered
+/// while the host feeds is noticed at its next start (ADR-0021). A
+/// transport that is not feeding (the filter absent, its registration
+/// unreadable, `Frames` held by another program) has no mark, so the
+/// watch asks.
 #[derive(Debug)]
 pub(super) struct TransportMark {
     names: Names,
@@ -122,7 +125,7 @@ fn live() -> std::sync::MutexGuard<'static, Vec<Names>> {
     LIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether a transport of `names` exists in this process.
+/// Whether a transport of `names` feeds in this process.
 pub(super) fn transport_alive(names: &Names) -> bool {
     live().contains(names)
 }

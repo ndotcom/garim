@@ -88,9 +88,6 @@ pub struct SectionCamera {
     /// second is logged once.
     undecided: Option<u32>,
     feeding: Option<Feeding>,
-    /// Stands from `build` to the drop, so the reader watch of these names
-    /// leaves the registration to this transport's own check.
-    _mark: TransportMark,
     /// Real tries made: the tests' count of the create seam.
     #[cfg(test)]
     creates: usize,
@@ -161,9 +158,6 @@ impl SectionCamera {
             return Err(FATAL);
         }
         let user = sys::user_sid().map_err(|error| system_failure("user", error))?;
-        // A local until the value exists: a failure below drops it, so the
-        // mark never stands without a transport.
-        let mark = TransportMark::new(&names);
         Ok(SectionCamera {
             staging: Staging::new(size).map_err(|_| FATAL)?,
             names,
@@ -177,7 +171,6 @@ impl SectionCamera {
             registration,
             undecided: None,
             feeding: None,
-            _mark: mark,
             #[cfg(test)]
             creates: 0,
             #[cfg(test)]
@@ -287,7 +280,8 @@ impl SectionCamera {
                 return Err(CreateError::System(error));
             }
         }
-        Feeding::begin(FramesObject::create(&self.names, &self.descriptors)?)
+        let frames = FramesObject::create(&self.names, &self.descriptors)?;
+        Feeding::begin(frames, &self.names)
     }
 }
 
@@ -425,11 +419,17 @@ struct Feeding {
     _frames: Handle,
     /// Whether `HOST_RUNNING` has been written.
     running: bool,
+    /// Stands while this session feeds, which it does only after the
+    /// start's check found the filter registered: the reader watch of these
+    /// names then leaves the registration to that check (ADR-0021: a filter
+    /// unregistered while the host feeds is noticed at its next start). A
+    /// transport that is not feeding has no mark, and the watch asks.
+    _mark: TransportMark,
 }
 
 impl Feeding {
     /// The frames header, written with the magic last.
-    fn begin(frames: FramesObject) -> Result<Feeding, CreateError> {
+    fn begin(frames: FramesObject, names: &Names) -> Result<Feeding, CreateError> {
         let FramesObject { frames, view } = frames;
         // Not reached with views of the layout's size; code 0 says "no
         // system error" in the log.
@@ -439,6 +439,7 @@ impl Feeding {
             writer,
             _frames: frames,
             running: false,
+            _mark: TransportMark::new(names),
         })
     }
 }

@@ -701,9 +701,9 @@ fn open_key(root: HKEY, path: &[u16], view: View) -> Result<Option<Key>, u32> {
 /// code. Two key opens and one value query, all of them local registry
 /// calls, never per frame. Two callers read both views: the transport at
 /// each real try of a start (at most once a second), and the reader watch
-/// on a scan that found a record while no transport of its names exists,
-/// reusing an answer younger than its scan interval (so about once a
-/// second at most).
+/// on a scan that found a record while this process's transport of those
+/// names is not feeding, reusing an answer younger than its scan interval
+/// (so about once a second at most).
 pub(super) fn camera_registration(view: View, keys: &RegistrationKeys) -> ViewAnswer {
     match registration_in(view, keys) {
         Ok(true) => ViewAnswer::Present,

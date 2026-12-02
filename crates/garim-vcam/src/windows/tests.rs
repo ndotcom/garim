@@ -1676,7 +1676,7 @@ fn the_product_keys_name_the_product_clsid_under_the_video_input_category() {
 fn the_product_watch_checks_the_products_registration() {
     let (names, keys) = watch::product_watch_parts();
     assert_eq!(names, Names::product());
-    assert_eq!(keys, Some(product_registration()));
+    assert_eq!(keys, product_registration());
 }
 
 // The readers table on the host's side.
@@ -2335,26 +2335,90 @@ fn a_watch_that_does_not_check_counts_as_before() {
     assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
 }
 
-/// While a transport of the watch's names exists, the watch does not ask
+/// While a transport of the watch's names feeds, the watch does not ask
 /// (ADR-0021: a feeding host notices an unregistered filter at its next
-/// start); once it is dropped, the next scan asks and reads `Unknown`.
+/// start); once it stops, the next scan asks and reads `Unknown`.
 #[test]
-fn a_live_transport_of_the_same_names_keeps_the_count_as_it_was() {
+fn a_feeding_transport_of_the_same_names_keeps_the_count_as_it_was() {
     let tag = tag();
     let script = Script::new(Registered::No);
     let watched = watched_checked(&tag, script.check(), Seams::default());
     watched.gate.next();
-    let camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.signals().session(), SessionState::Owner);
     let reader = TableReader::open(&watched.names);
     reader.claim(4, 6);
     reader.set_wake();
     assert_eq!(watched.gate.step().0, Woke::Wake);
     assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
     assert_eq!(script.calls(), 0);
-    drop(camera);
+    camera.stop();
     reader.set_wake();
     assert_eq!(watched.gate.step().0, Woke::Wake);
     assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(script.calls(), 1);
+}
+
+/// A transport of the watch's names whose own start found `answer` (and
+/// so reads `session`) is not feeding: the watch asks, and a record of a
+/// filter that is not registered, or whose registration cannot be read,
+/// reads `Unknown`.
+fn a_transport_whose_check_failed_leaves_the_watch_asking(
+    answer: Registered,
+    session: SessionState,
+) {
+    let tag = tag();
+    let script = Script::new(answer);
+    let watched = watched_checked(&tag, script.check(), Seams::default());
+    watched.gate.next();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    camera.script_registration(Some(answer));
+    camera.set_now(at(0));
+    assert!(camera.start().is_err());
+    assert_eq!(camera.signals().session(), session);
+    let reader = TableReader::open(&watched.names);
+    reader.claim(2, 14);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    assert_eq!(script.calls(), 1);
+}
+
+#[test]
+fn a_transport_that_found_the_filter_unregistered_does_not_set_the_mark() {
+    a_transport_whose_check_failed_leaves_the_watch_asking(
+        Registered::No,
+        SessionState::DriverAbsent,
+    );
+}
+
+#[test]
+fn a_transport_that_could_not_read_the_registration_does_not_set_the_mark() {
+    a_transport_whose_check_failed_leaves_the_watch_asking(
+        Registered::Undecided(5),
+        SessionState::NotFeeding,
+    );
+}
+
+/// `Frames` held by another object: the transport's start is refused and
+/// it does not feed, so the watch asks (here: registered, so it counts).
+#[test]
+fn a_transport_that_does_not_own_frames_does_not_set_the_mark() {
+    let tag = tag();
+    let names = Names::tagged(&tag);
+    let _mutex = create_mutex(names.frames()).unwrap();
+    let script = Script::new(Registered::Yes);
+    let watched = watched_checked(&tag, script.check(), Seams::default());
+    watched.gate.next();
+    let mut camera = SectionCamera::with_tag(size(), &tag).unwrap();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    let reader = TableReader::open(&watched.names);
+    reader.claim(8, 2);
+    reader.set_wake();
+    assert_eq!(watched.gate.step().0, Woke::Wake);
+    assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
     assert_eq!(script.calls(), 1);
 }
 
@@ -2363,7 +2427,9 @@ fn a_transport_under_other_names_does_not_set_the_mark() {
     let script = Script::new(Registered::No);
     let watched = watched_checked(&tag(), script.check(), Seams::default());
     watched.gate.next();
-    let _other = camera();
+    let mut other = camera();
+    other.start().unwrap();
+    assert_eq!(send_neutral(&mut other), Ok(SendOutcome::Sent));
     let reader = TableReader::open(&watched.names);
     reader.claim(4, 6);
     reader.set_wake();
@@ -2372,21 +2438,18 @@ fn a_transport_under_other_names_does_not_set_the_mark() {
     assert_eq!(script.calls(), 1);
 }
 
+/// Two cannot both feed under one `Frames` name, so the mark itself: it
+/// counts its holders.
 #[test]
 fn two_transports_of_the_same_names_keep_the_mark_until_both_drop() {
-    let tag = tag();
-    let names = Names::tagged(&tag);
+    let names = Names::tagged(&tag());
     assert!(!transport_alive(&names));
-    let first = SectionCamera::with_tag(size(), &tag).unwrap();
-    let second = SectionCamera::with_tag(size(), &tag).unwrap();
+    let first = TransportMark::new(&names);
+    let second = TransportMark::new(&names);
     assert!(transport_alive(&names));
     drop(first);
     assert!(transport_alive(&names));
     drop(second);
-    assert!(!transport_alive(&names));
-    let mark = TransportMark::new(&names);
-    assert!(transport_alive(&names));
-    drop(mark);
     assert!(!transport_alive(&names));
 }
 
@@ -2412,4 +2475,21 @@ fn a_storm_of_wake_reads_the_registry_at_most_once_a_scan_interval() {
     assert_eq!(watched.gate.step().0, Woke::Wake);
     assert_eq!(watched.watch.readers(), ReaderCount::Known(1));
     assert_eq!(script.calls(), 2);
+}
+
+/// A registry that cannot be read is not read again on every `Wake`: one
+/// read for a run of them inside the interval, and every count `Unknown`.
+#[test]
+fn a_storm_of_wake_reads_a_failing_registry_once_a_scan_interval() {
+    let script = Script::new(Registered::Undecided(5));
+    let watched = watched_checked(&tag(), script.check(), Seams::default());
+    watched.gate.next();
+    let reader = TableReader::open(&watched.names);
+    reader.claim(9, 1);
+    for _ in 0..20 {
+        reader.set_wake();
+        assert_eq!(watched.gate.step().0, Woke::Wake);
+        assert_eq!(watched.watch.readers(), ReaderCount::Unknown);
+    }
+    assert_eq!(script.calls(), 1);
 }
