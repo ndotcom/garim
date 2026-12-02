@@ -62,3 +62,13 @@ pub use camera::{SectionCamera, system_camera};
 pub(crate) use watch::Watch;
 #[cfg(windows)]
 pub use watch::system_reader_watch;
+
+/// Whether this process may be a host (ADR-0021, "Who may feed"): its
+/// token readable and at medium integrity or higher, and the calling
+/// thread not impersonating; the reader watch's rule
+/// (`watch_plan::admit_read`). Anything that cannot be read is `false`.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn may_feed() -> bool {
+    watch_plan::admit_read(sys::process_integrity_rid().ok(), sys::impersonating().ok())
+}
