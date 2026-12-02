@@ -89,7 +89,13 @@ below as Garim's own) has a precedent.
   the arguments, come first as ADR-0007 and ADR-0018 require; not built
   in the app until its step lands, see the roadmap), as Looking Glass's
   helper refuses such
-  tokens: it could not create these objects and would only stand in a
+  tokens (for this early exit the host judges its PROCESS's token, from
+  a thread that does not impersonate, and refuses if the thread
+  impersonates or anything cannot be read, the rule the reader watch
+  uses: a thread's token could read higher than the process's, so the
+  effective token is the wrong question for "may this process be a
+  host"; the transport's own check when it is built stays on the
+  effective token): it could not create these objects and would only stand in a
   proper host's way; the transport itself refuses to be made in such a
   process, since there an access-denied answer from the session's own
   namespace would read as another program holding Garim Camera. The
