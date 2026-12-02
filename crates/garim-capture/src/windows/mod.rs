@@ -100,9 +100,11 @@ impl Capture for MediaFoundation {
     }
 
     /// Reopens the camera on its owner thread, which rebuilds the whole
-    /// device: the same symbolic link, or for `ReopenCause::User` when it
-    /// is no longer listed the first camera listed (what `default_device`
-    /// opens); `NotFound` through the receivers otherwise. A request while
+    /// device: the same symbolic link, or for `ReopenCause::User` (also
+    /// merged into another cause's pass) when it is no longer listed: under
+    /// `WhenGone::OpenDefault` the first camera listed (what
+    /// `default_device` opens), under `WhenGone::NotFound` no other camera;
+    /// `NotFound` through the receivers otherwise. A request while
     /// frames arrive, or inside the 4 s warm-up of a reopen that acted and
     /// is unanswered while the device is listed, does nothing. A drain that
     /// does not end leaks the device and closes every receiver for good, as

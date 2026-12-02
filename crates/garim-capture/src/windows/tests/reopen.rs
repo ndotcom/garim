@@ -9,10 +9,11 @@
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+use super::super::owner::choosing_cause;
 use super::super::reopen::{Acted, WARM_UP, cause_of, rank, reopen_acts, reopening};
 use super::super::{MediaFoundation, OwnerStart, start_owner};
 use super::*;
-use crate::capture::{Capture, ReopenCause, Reopener};
+use crate::capture::{Capture, ReopenCause, Reopener, WhenGone};
 
 /// How long any one wait of these tests may take.
 const BOUND: Duration = Duration::from_secs(10);
@@ -28,7 +29,7 @@ fn frame_request() -> CaptureRequest {
         output_size: size(WIDTH, HEIGHT),
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
-        when_gone: crate::capture::WhenGone::OpenDefault,
+        when_gone: WhenGone::OpenDefault,
     }
 }
 
@@ -119,6 +120,16 @@ fn open_owned(
     flush_bound: Duration,
     guard: bool,
 ) -> Owned {
+    open_owned_with(scripts, also, flush_bound, guard, WhenGone::OpenDefault)
+}
+
+fn open_owned_with(
+    scripts: Vec<Scripted>,
+    also: impl Fn(Step) + Send + Sync + 'static,
+    flush_bound: Duration,
+    guard: bool,
+    when_gone: WhenGone,
+) -> Owned {
     let (trace, seen, steps) = watched(also);
     let (seams, scripts) = scripted_seams(scripts, &["A"], flush_bound);
     let start = OwnerStart {
@@ -128,8 +139,12 @@ fn open_owned(
         ask: ask_nothing,
     };
     let device = DeviceId(String::from("A"));
-    let (camera, mut receivers) = start_owner(ready(), &device, frame_request(), BOUND, start)
-        .expect("the scripted open failed");
+    let request = CaptureRequest {
+        when_gone,
+        ..frame_request()
+    };
+    let (camera, mut receivers) =
+        start_owner(ready(), &device, request, BOUND, start).expect("the scripted open failed");
     let reopener = MediaFoundation.reopener(&camera).unwrap();
     Owned {
         camera: Some(camera),
@@ -148,6 +163,16 @@ fn plain(sessions: usize) -> Owned {
         |_| {},
         FLUSH_BOUND,
         false,
+    )
+}
+
+fn plain_when_gone(sessions: usize, when_gone: WhenGone) -> Owned {
+    open_owned_with(
+        (0..sessions).map(|_| scripted()).collect(),
+        |_| {},
+        FLUSH_BOUND,
+        false,
+        when_gone,
     )
 }
 
@@ -1201,6 +1226,18 @@ fn the_choice_follows_its_table() {
     assert_eq!(chosen(&["B", "C"], Some(User)), Some(String::from("B")));
 }
 
+#[test]
+fn the_choosing_cause_follows_its_table() {
+    use ReopenCause::{Device, Permission, User};
+    for strongest in [User, Device, Permission] {
+        assert_eq!(
+            choosing_cause(WhenGone::OpenDefault, strongest),
+            Some(strongest)
+        );
+        assert_eq!(choosing_cause(WhenGone::NotFound, strongest), None);
+    }
+}
+
 /// The look-up chooses with the strongest cause merged by the time the
 /// listing has answered, so a user's request that joins a device's pass,
 /// even while the listing runs, keeps its fallback.
@@ -1232,15 +1269,84 @@ fn a_user_request_for_a_gone_link_opens_the_default_device() {
 
 #[test]
 fn a_device_or_permission_request_for_a_gone_link_fails_not_found() {
-    for cause in [ReopenCause::Device, ReopenCause::Permission] {
-        let mut owned = plain(2);
-        owned.list(&["B"]);
-        owned.ask(cause);
-        owned.settle();
-        assert_eq!(owned.next().err(), Some(not_found()), "{cause:?}");
-        assert_eq!(owned.next().err(), Some(not_found()), "{cause:?}");
-        assert_eq!(owned.builds(), 1, "{cause:?}");
+    for when_gone in [WhenGone::OpenDefault, WhenGone::NotFound] {
+        for cause in [ReopenCause::Device, ReopenCause::Permission] {
+            let mut owned = plain_when_gone(2, when_gone);
+            owned.list(&["B"]);
+            let looked = owned.count(Step::LookUp);
+            owned.ask(cause);
+            owned.settle();
+            let case = format!("{when_gone:?} {cause:?}");
+            assert_eq!(owned.count(Step::LookUp), looked + 1, "{case}");
+            assert_eq!(owned.next().err(), Some(not_found()), "{case}");
+            assert_eq!(owned.next().err(), Some(not_found()), "{case}");
+            assert_eq!(owned.builds(), 1, "{case}");
+        }
     }
+}
+
+// --- a camera the user chose (`WhenGone::NotFound`) ------------------------------
+
+#[test]
+fn when_gone_not_found_reports_not_found_on_a_user_reopen() {
+    let mut owned = plain_when_gone(2, WhenGone::NotFound);
+    owned.list(&["B"]);
+    let looked = owned.count(Step::LookUp);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.count(Step::LookUp), looked + 1);
+    assert_eq!(owned.next().err(), Some(not_found()));
+    assert_eq!(owned.next().err(), Some(not_found()));
+    assert_eq!(owned.builds(), 1);
+}
+
+/// A user's request merged into a device's pass while its listing runs
+/// opens no other camera either.
+#[test]
+fn when_gone_not_found_a_user_cause_merged_before_the_listing_returns_opens_no_other_camera() {
+    let mut owned = plain_when_gone(2, WhenGone::NotFound);
+    let _ = owned.next_built();
+    owned.list(&["B"]);
+    let listing = owned.pause_listing();
+    let looked = owned.count(Step::LookUp);
+    owned.ask(ReopenCause::Device);
+    listing.reached();
+    owned.ask(ReopenCause::User);
+    listing.release();
+    owned.settle();
+    assert_eq!(owned.count(Step::LookUp), looked + 1);
+    assert_eq!(owned.builds(), 1);
+    assert_eq!(owned.next().err(), Some(not_found()));
+}
+
+#[test]
+fn when_gone_not_found_still_reopens_the_same_camera_on_a_user_reopen() {
+    let _mf = MediaFoundationForTest::start();
+    let mut owned = plain_when_gone(2, WhenGone::NotFound);
+    let (link, _) = owned.next_built();
+    assert_eq!(link, "A");
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    let (link, second) = owned.next_built();
+    assert_eq!(link, "A");
+    deliver_to(&interface(second), S_OK, 0, Some(&nv12_sample()));
+    assert!(owned.next().is_ok());
+}
+
+#[test]
+fn when_gone_not_found_a_device_arrival_reopens_the_chosen_camera_when_it_returns() {
+    let mut owned = plain_when_gone(2, WhenGone::NotFound);
+    let _ = owned.next_built();
+    owned.list(&["B"]);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.next().err(), Some(not_found()));
+    assert_eq!(owned.builds(), 1);
+    owned.list(&["B", "A"]);
+    owned.ask(ReopenCause::Device);
+    owned.settle();
+    let (link, _) = owned.next_built();
+    assert_eq!(link, "A");
 }
 
 #[test]

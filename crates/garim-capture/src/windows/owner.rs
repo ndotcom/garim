@@ -55,7 +55,7 @@ use super::clock::capture_now;
 use super::reopen::{Reopen, cause_of, rank, reopen_acts};
 use super::types::{SampleLayout, sample_layout};
 use crate::capture::{
-    ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause,
+    ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause, WhenGone,
 };
 use crate::choose::media_foundation::{NativeType, Subtype, fps_of, pick};
 use crate::open_guard::OpenGuard;
@@ -336,7 +336,11 @@ pub(crate) struct Listed {
 /// whose link reads as a string (`device_of`). The one listing behind
 /// `devices`, `default_device`, `formats`, the listing check and a reopen,
 /// so "try again" and a fresh start open the same camera.
-// TODO(#148): leave Garim's own device out here.
+// Media Foundation's listing did not contain Garim Camera (a DirectShow
+// filter) when measured for an ARM64 process on Windows 11 on ARM, build
+// 26300 (#148; not measured: an emulated x64 process, other builds). A
+// Media Foundation virtual camera of Garim's would have to be left out here
+// by its link.
 pub(crate) fn listed(ready: Ready) -> Result<Vec<Listed>, StageError> {
     Ok(video_sources(ready)?
         .into_iter()
@@ -350,9 +354,10 @@ pub(crate) fn listed(ready: Ready) -> Result<Vec<Listed>, StageError> {
 }
 
 /// The device a look-up opens: the one whose link is `id`, compared
-/// exactly; else, for the user's request only, the first listed (what a
+/// exactly; else, for `Some(ReopenCause::User)` only, the first listed (what a
 /// fresh start opens, `Capture::default_device`); else none. `None` as the
-/// cause is the open's and the listing check's: never another device. The
+/// cause is the open's, the listing check's and a reopen's under
+/// `WhenGone::NotFound` (`choosing_cause`): never another device. The
 /// fallback cannot open Garim's own camera today: Garim Camera on Windows
 /// is a DirectShow filter, which Media Foundation does not list
 /// ("DirectShow virtual cameras are not supported by MediaFoundation",
@@ -367,6 +372,18 @@ pub(crate) fn choose(
     let same = listed.iter().position(|found| found.device.id.0 == id);
     let first = (cause == Some(ReopenCause::User) && !listed.is_empty()).then_some(0);
     Some(listed.swap_remove(same.or(first)?))
+}
+
+/// The cause a reopen's look-up chooses with: under
+/// `WhenGone::OpenDefault` the strongest cause of the pass, so a user's
+/// request (also one merged into another's pass) may open the camera a
+/// fresh start would open when its own is gone; under
+/// `WhenGone::NotFound` none, so no other camera is ever chosen.
+pub(crate) fn choosing_cause(when_gone: WhenGone, strongest: ReopenCause) -> Option<ReopenCause> {
+    match when_gone {
+        WhenGone::OpenDefault => Some(strongest),
+        WhenGone::NotFound => None,
+    }
 }
 
 /// The listed device whose symbolic link is `id`, to activate.
@@ -1085,8 +1102,10 @@ fn act(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Pass {
 }
 
 /// Looks the device up and builds it, choosing with the stronger of the
-/// pass's `cause` and the cause merged since (a user's request that joined
-/// a device's pass keeps its fallback). A listing that failed
+/// pass's `cause` and the cause merged since (under
+/// `WhenGone::OpenDefault`, a user's request that joined a device's pass
+/// keeps its fallback; under `WhenGone::NotFound` there is none,
+/// `choosing_cause`). A listing that failed
 /// leaves `listed` as it is; a look-up that listed and found nothing
 /// stores `listed = false`; a build that succeeded stores the link it
 /// opened and `listed = true`.
@@ -1097,7 +1116,8 @@ fn rebuild(job: &mut Job, parts: &mut Parts, cause: ReopenCause) -> Result<(), S
     // counts.
     let merged = job.reopen.asked().max(rank(cause));
     let strongest = cause_of(merged).unwrap_or(cause);
-    let Some(found) = choose(listed, &job.id, Some(strongest)) else {
+    let choosing = choosing_cause(job.request.when_gone, strongest);
+    let Some(found) = choose(listed, &job.id, choosing) else {
         job.listed.store(false, SeqCst);
         return Err(capture(CaptureErrorKind::NotFound));
     };
