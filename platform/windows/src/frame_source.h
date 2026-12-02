@@ -33,7 +33,9 @@
 // unless the run has decided or been served; the streaming thread takes it
 // once (take_start_wish), runs the start step outside the lock and settles
 // the outcome. Which placeholder a tick shows follows the run's wait state
-// (frame_reader.h) and the process's "start under way" word. A run is
+// (frame_reader.h), the process's "start under way" word and the host's
+// beat, which beat() hands to the wait state; a tick of a run not yet
+// served may be withheld at the run's first look at the table. A run is
 // counted apart from the generation, which survives a Pause and Run.
 //
 // One lock guards the handles, the views, the record and the suspended
@@ -143,9 +145,10 @@ public:
   FrameSource &operator=(const FrameSource &) = delete;
 
   // One tick: opens when closed and not suspended, reads, lets go when told.
-  // Writes every byte of the format's picture unless it returns Nothing.
-  // Which placeholder follows the run's wait state and the process's
-  // "start under way" word.
+  // Writes every byte of the format's picture unless it returns Nothing; a
+  // withheld tick returns Nothing with the neutral frame written. Which
+  // placeholder follows the run's wait state and the process's "start
+  // under way" word.
   Delivered fill(Format format, uint8_t *dst, ReaderState &state) noexcept;
   // One look at the readers table for run `run` (the filter's
   // generation), on every wake-up of the streaming thread: once per frame
@@ -189,6 +192,9 @@ private:
   void close_table_locked() noexcept;
   // Clears the record with the table open, closes the table, forgets.
   void release_record_locked() noexcept;
+  // Hands a step's first look, proof and let-go to the run's wait state.
+  void note_step_locked(bool reopened, const StepResult &result,
+                        uint64_t now) noexcept;
 
   wchar_t name_[128] = {};
   wchar_t readers_name_[128] = {};

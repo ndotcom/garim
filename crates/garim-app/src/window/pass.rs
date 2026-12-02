@@ -82,8 +82,8 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         normal_camera_app: None,
         start_failure: start_failure_of(view.start_error),
         // `NoCamera` is a failed start's kind (only `Source::start` makes
-        // it); it stands here beside `NotFound` so that the two rules do not
-        // part if a running loop ever gets it.
+        // it); it stands here beside `NotFound` as a guard: a running loop
+        // that ever got it had its camera go away, which the camera row says.
         camera_unavailable: matches!(
             status.and_then(|status| status.capture_standing),
             Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera)
@@ -105,7 +105,8 @@ pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure
     };
     let start = start.filter(|start| !start.ended_by_itself)?;
     match start.error.stage {
-        Stage::Capture(Busy | NotFound | NoCamera) => Some(StartFailure::CameraUnavailable),
+        Stage::Capture(NoCamera) => Some(StartFailure::NoCamera),
+        Stage::Capture(Busy | NotFound) => Some(StartFailure::CameraUnavailable),
         Stage::Capture(FormatNotOffered) => Some(StartFailure::CameraFormat),
         Stage::Detect => Some(StartFailure::Detector),
         Stage::Capture(Permission | Timeout | Other)
@@ -735,9 +736,8 @@ mod tests {
     #[test]
     fn failed_start_kinds_table() {
         let expected = |kind| match kind {
-            CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera => {
-                Row::CameraCannotOpen
-            }
+            CaptureErrorKind::Busy | CaptureErrorKind::NotFound => Row::CameraCannotOpen,
+            CaptureErrorKind::NoCamera => Row::NoCamera,
             CaptureErrorKind::Permission => Row::CameraPermissionOff,
             CaptureErrorKind::FormatNotOffered => Row::CameraFormatUnusable,
             CaptureErrorKind::Timeout | CaptureErrorKind::Other => Row::Stopped,
@@ -755,6 +755,20 @@ mod tests {
             };
             assert_eq!(row_of(&view), row, "{stage:?}");
         }
+    }
+
+    /// Only "no camera" reads the no-camera row: a camera that is busy or
+    /// went away keeps the row that says so.
+    #[test]
+    fn not_found_and_busy_still_show_the_cannot_open_row() {
+        for kind in [CaptureErrorKind::NotFound, CaptureErrorKind::Busy] {
+            let view = after(failed_start(StageError::capture(kind)));
+            assert_eq!(row_of(&view), Row::CameraCannotOpen, "{kind:?}");
+        }
+        let view = after(failed_start(StageError::capture(
+            CaptureErrorKind::NoCamera,
+        )));
+        assert_eq!(row_of(&view), Row::NoCamera);
     }
 
     /// A live loop composing the neutral frame while `kind` stands.
@@ -874,13 +888,10 @@ mod tests {
     /// Written out again rather than computed, so a wrong arm disagrees.
     #[test]
     fn start_failure_of_table() {
-        use StartFailure::{CameraFormat, CameraUnavailable, Detector};
+        use StartFailure::{CameraFormat, CameraUnavailable, Detector, NoCamera};
         let table = [
             (Stage::Capture(CaptureErrorKind::Permission), None),
-            (
-                Stage::Capture(CaptureErrorKind::NoCamera),
-                Some(CameraUnavailable),
-            ),
+            (Stage::Capture(CaptureErrorKind::NoCamera), Some(NoCamera)),
             (
                 Stage::Capture(CaptureErrorKind::NotFound),
                 Some(CameraUnavailable),

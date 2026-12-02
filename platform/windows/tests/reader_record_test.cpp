@@ -410,6 +410,49 @@ void a_reader_that_stalled_and_finds_a_moved_beat_stays_held() {
   CHECK(reader.open().link == Link::Holding);
 }
 
+// The beat a step reports as changed is a proof that the host lives
+// (ADR-0021, "Freshness": a resting host's beat is proof of a start). The
+// first value a record state sees is no change: a dead host's table has one.
+void the_first_beat_seen_is_not_a_change() {
+  Table table;
+  table.put(GARIM_READERS_OFFSET_HOST_BEAT, 41);
+  Reader reader(table);
+  const StepResult first = reader.open();
+  CHECK(first.link == Link::Holding && !first.beat_changed);
+  reader.now += 250;
+  CHECK(!reader.open().beat_changed);
+}
+
+void a_changed_beat_is_reported() {
+  Table table;
+  Reader reader(table);
+  reader.open();
+  table.beat();
+  reader.now += 33;
+  const StepResult changed = reader.open();
+  CHECK(changed.link == Link::Holding && changed.beat_changed);
+  reader.now += 33;
+  CHECK(!reader.open().beat_changed); // reported once per change
+}
+
+// The record half: a reopen that holds again is a change; one that stays
+// let go is none.
+void a_reopen_on_a_changed_beat_is_a_proof_but_no_new_first_look() {
+  Table table;
+  Reader reader(table);
+  reader.open();
+  reader.now += kTimeout + 1;
+  const StepResult gone = reader.open();
+  CHECK(gone.link == Link::LetGo && !gone.beat_changed);
+  reader.now += 250;
+  const StepResult still = reader.reopened();
+  CHECK(still.link == Link::LetGo && !still.beat_changed);
+  table.beat();
+  reader.now += 250;
+  const StepResult back = reader.reopened();
+  CHECK(back.link == Link::Holding && back.beat_changed);
+}
+
 // The host frees `record` and another reader claims it, between this
 // reader's read of its token and its increment.
 Table *g_race_table = nullptr;
@@ -612,6 +655,9 @@ int main() {
   RUN(a_full_table_on_the_first_open_holds_for_the_timeout);
   RUN(a_reader_held_again_after_a_reopen_stays_held_for_the_timeout);
   RUN(a_reader_that_stalled_and_finds_a_moved_beat_stays_held);
+  RUN(the_first_beat_seen_is_not_a_change);
+  RUN(a_changed_beat_is_reported);
+  RUN(a_reopen_on_a_changed_beat_is_a_proof_but_no_new_first_look);
   RUN(only_the_three_kinds_of_word_are_ever_written);
   RUN(swapped_pid_and_tid_give_different_tokens);
   RUN(tokens_differ_across_the_counter);

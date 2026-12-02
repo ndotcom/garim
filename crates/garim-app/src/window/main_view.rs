@@ -927,13 +927,14 @@ mod tests {
         }
     }
 
-    /// The four views that offer 다시 시도: the camera that could not be
-    /// opened, the cover that did not start, stopped, and the last bare
-    /// frame sent, each after a failed start.
-    fn try_again_views() -> [StateView; 4] {
+    /// The five views that offer 다시 시도: the camera that could not be
+    /// opened, no camera listed, the cover that did not start, stopped, and
+    /// the last bare frame sent, each after a failed start.
+    fn try_again_views() -> [StateView; 5] {
         let as_is = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
         let views = [
             window_view(&failed(Some(StartFailure::CameraUnavailable))),
+            window_view(&failed(Some(StartFailure::NoCamera))),
             window_view(&failed(Some(StartFailure::Detector))),
             window_view(&failed(None)),
             window_view(&Facts {
@@ -944,6 +945,7 @@ mod tests {
         let rows = views.each_ref().map(|view| view.row);
         let expected = [
             Row::CameraCannotOpen,
+            Row::NoCamera,
             Row::CoverNotStarted,
             Row::Stopped,
             Row::BareFaceLastSent,
@@ -1058,7 +1060,7 @@ mod tests {
         }
     }
 
-    /// The four strips with the button, in the pseudo-locale (the longest
+    /// The five strips with the button, in the pseudo-locale (the longest
     /// label) worded for each system: the sentence and the label are whole,
     /// the label on one row, both inside the strip, apart by `space::X2`.
     #[test]
@@ -1102,7 +1104,7 @@ mod tests {
                     tallest = Some((fill, badge, case));
                 }
             }
-            let (fill, badge, case) = tallest.expect("four strips");
+            let (fill, badge, case) = tallest.expect("five strips");
             // More than one row, so the button made the text wrap here.
             assert!(
                 fill.height() > size::BUTTON_SMALL + 2.0 * space::X3,

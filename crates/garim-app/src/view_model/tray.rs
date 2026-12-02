@@ -107,6 +107,7 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::Stopped
         | Row::OtherFeeder
         | Row::CameraCannotOpen
+        | Row::NoCamera
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
         | Row::InferenceUnavailable => Glyph::MaskWithDot,
@@ -252,7 +253,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 23] = [
+    const ALL_ROWS: [Row; 24] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -276,6 +277,7 @@ mod tests {
         Row::CoverNotStarted,
         Row::FaceNotFoundFrozen,
         Row::CameraAccessAsking,
+        Row::NoCamera,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -304,6 +306,7 @@ mod tests {
             Row::CoverNotStarted => 20,
             Row::FaceNotFoundFrozen => 21,
             Row::CameraAccessAsking => 22,
+            Row::NoCamera => 23,
         }
     }
 
@@ -376,6 +379,7 @@ mod tests {
             Row::CameraCannotOpen => failed_start(StartFailure::CameraUnavailable),
             Row::CameraFormatUnusable => failed_start(StartFailure::CameraFormat),
             Row::CoverNotStarted => failed_start(StartFailure::Detector),
+            Row::NoCamera => failed_start(StartFailure::NoCamera),
         }
     }
 
@@ -392,6 +396,7 @@ mod tests {
             | Row::Stopped
             | Row::OtherFeeder
             | Row::CameraCannotOpen
+            | Row::NoCamera
             | Row::CameraFormatUnusable
             | Row::CoverNotStarted
             | Row::InferenceUnavailable => Glyph::MaskWithDot,
@@ -472,6 +477,7 @@ mod tests {
     fn the_recovery_rows_show_the_dotted_mask_and_their_badge() {
         let rows = [
             (Row::CameraCannotOpen, "state-badge-check-camera"),
+            (Row::NoCamera, "state-badge-no-camera"),
             (Row::CameraFormatUnusable, "state-badge-check-camera"),
             (Row::CoverNotStarted, "state-badge-cannot-cover"),
         ];
@@ -487,6 +493,7 @@ mod tests {
     #[test]
     fn a_failed_start_with_the_window_hidden_reads_resting_in_the_tray() {
         for failure in [
+            StartFailure::NoCamera,
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,
@@ -506,6 +513,7 @@ mod tests {
     #[test]
     fn a_failed_start_while_a_bare_frame_may_be_held_keeps_the_trays_warning() {
         for failure in [
+            StartFailure::NoCamera,
             StartFailure::CameraUnavailable,
             StartFailure::CameraFormat,
             StartFailure::Detector,

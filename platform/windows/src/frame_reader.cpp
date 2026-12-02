@@ -69,6 +69,21 @@ Delivered placeholder_kind(WaitState &w, uint64_t now, uint64_t allowance_ticks,
     w.since = under_way;
     w.remembered = under_way;
   }
+  // A proof is used up here, the one place a placeholder's kind is chosen,
+  // after the word (which wins on one tick) and after a "starting" header
+  // on this tick was noted. It counts once in a run, from the first look,
+  // and only while that look is inside the allowance.
+  if (w.proof) {
+    w.proof = false;
+    w.proved = true;
+    if (w.wait == Wait::Fresh && !w.proof_spent && w.looked &&
+        now - w.first_look < allowance_ticks) {
+      w.wait = Wait::Counting;
+      w.since = w.first_look;
+      w.remembered = 0;
+      w.proof_spent = true;
+    }
+  }
   if (w.wait != Wait::Counting) {
     return Delivered::NotRunning;
   }
@@ -90,7 +105,8 @@ TickResult no_fresh_frame(Format format, uint8_t *dst, WaitState &w,
                           uint64_t now, uint64_t allowance_ticks,
                           uint64_t under_way, bool served) noexcept {
   fill_neutral(format, dst);
-  return {placeholder_kind(w, now, allowance_ticks, under_way), false, served};
+  return {placeholder_kind(w, now, allowance_ticks, under_way), false, served,
+          false};
 }
 
 enum class Try { Failed, Stale, Delivered };
@@ -136,6 +152,37 @@ void begin_own_start(WaitState &w, uint64_t stamp) noexcept {
   w.remembered = stamp;
 }
 
+void note_first_look(WaitState &w, uint64_t now) noexcept {
+  if (!w.looked) {
+    w.looked = true;
+    w.first_look = now;
+  }
+}
+
+void note_proof(WaitState &w, bool served) noexcept {
+  if (!served) {
+    w.proof = true;
+  }
+}
+
+void note_let_go(WaitState &w) noexcept {
+  if (w.wait == Wait::Counting && w.remembered == 0 && !w.header_said) {
+    w.wait = Wait::Fresh;
+  }
+  if (w.proof) {
+    w.proof = false;
+    w.proved = true;
+  }
+}
+
+bool withheld(const WaitState &w, Delivered kind, bool holding, bool stopping,
+              uint64_t now, uint64_t bound_ticks) noexcept {
+  // `now` earlier than the look cannot happen (one clock, read later under
+  // the same lock); if it did, the difference wraps and nothing is withheld.
+  return kind == Delivered::NotRunning && w.wait == Wait::Fresh && !w.proved &&
+         holding && !stopping && w.looked && now - w.first_look < bound_ticks;
+}
+
 TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
                      ReaderState &s, WaitState &w, uint64_t under_way,
                      const Clock &clock, uint64_t allowance_ticks,
@@ -150,8 +197,16 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
   // Any other value than starting or stopping reads as running: the
   // frames' stamps decide.
   if (host_state == GARIM_HOST_STOPPING) {
-    return no_fresh_frame(format, dst, w, clock.now(clock.context),
-                          allowance_ticks, under_way, false);
+    // The host is leaving and still beats until its process ends: a proof
+    // seen now begins no count.
+    if (w.proof) {
+      w.proof = false;
+      w.proved = true;
+    }
+    TickResult result = no_fresh_frame(format, dst, w, clock.now(clock.context),
+                                       allowance_ticks, under_way, false);
+    result.stopping = true;
+    return result;
   }
   const uint32_t previous = s.last_published;
   const bool had_previous = s.has_published;
@@ -181,7 +236,7 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
     if (got == Try::Delivered) {
       s.has_last = true;
       s.last_stamp = stamp;
-      return {Delivered::HostFrame, true, true};
+      return {Delivered::HostFrame, true, true, false};
     }
   }
   // Both tries failed. `dst` may hold a torn conversion and is never
@@ -194,13 +249,13 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
     // Not delivered; neutral all the same, so the torn bytes do not stay in
     // a buffer the consumer owns.
     fill_neutral(format, dst);
-    return {Delivered::Nothing, true, served};
+    return {Delivered::Nothing, true, served, false};
   }
   // The lapped reader: Neutral, whatever the allowance says, and the
   // section is kept.
   if (lapped) {
     fill_neutral(format, dst);
-    return {Delivered::Neutral, true, served};
+    return {Delivered::Neutral, true, served, false};
   }
   // A sequence that never matches under a published value that never
   // moves: a broken section, judged as one with no fresh frame.
