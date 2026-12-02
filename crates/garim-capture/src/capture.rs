@@ -49,8 +49,13 @@ pub trait Capture {
     /// without configuring it. Fails with `NotFound` for an unknown id.
     fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError>;
 
-    /// The camera to open when the user has chosen none: the first of
-    /// [`Capture::devices`], in the system's listing order. `Ok(None)` when
+    /// The camera to open when the user has chosen none: by default the
+    /// first of [`Capture::devices`], in the system's listing order. A
+    /// backend may return the system's own choice instead, where the system
+    /// names one and the backend's listing contains it, and the first
+    /// listed otherwise; it never returns a camera its listing leaves out.
+    /// A backend that does so returns the same camera from its reopen's
+    /// fall-back for a user's request (ADR-0013). `Ok(None)` when
     /// no camera is listed; an error of `devices` is returned as it is (a
     /// system without a backend returns `Fatal`). Garim's own camera is not
     /// returned where the backend's listing leaves it out: on macOS the
@@ -59,8 +64,9 @@ pub trait Capture {
     /// #148: the Linux lane's task once its virtual camera lands, the
     /// Windows lane's with the filter's registration); until a virtual
     /// camera of Garim's exists on those systems, nothing can be picked
-    /// wrongly. The system's own default camera, where the system names
-    /// one, is a later task. Allocates; not for the frame path.
+    /// wrongly. On Windows and Linux the system's own default camera,
+    /// where the system names one, is a later task. Allocates; not for
+    /// the frame path.
     // TODO(#148): the Linux and Windows listings leave Garim's own device out.
     fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
         Ok(self.devices()?.into_iter().next().map(|device| device.id))
