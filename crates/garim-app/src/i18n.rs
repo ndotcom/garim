@@ -793,6 +793,12 @@ mod tests {
     }
 
     #[test]
+    fn the_limited_rights_line_carries_its_draft_marks() {
+        assert!(marked_draft(EN_START, "start-limited-rights"), "en");
+        assert!(marked_draft(KO_START, "start-limited-rights"), "ko");
+    }
+
+    #[test]
     fn the_no_camera_strings_carry_their_draft_marks() {
         for id in ["state-badge-no-camera", "state-strip-no-camera"] {
             assert!(

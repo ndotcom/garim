@@ -31,7 +31,9 @@
 //! `garim.lock` alone while Garim runs: on Unix a deleted file would let a
 //! second Garim lock a new one. Every way of starting Garim's loop takes
 //! this lock: the window start and a start by a reader (ADR-0012 rule 2)
-//! both take it, and a reader's start builds no loop yet. Known limit: a
+//! both take it, and a reader's start builds no loop yet. A start that may
+//! not feed the camera (`garim_vcam::may_feed`) never tries the lock
+//! ([`Refusal::BelowMedium`], ADR-0021). Known limit: a
 //! lock file left read-only refuses the start, since the file is opened
 //! for writing so it can be created.
 
@@ -59,7 +61,7 @@ pub struct InstanceLock {
     _file: File,
 }
 
-/// Why no lock was given.
+/// Why no lock was given or tried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// Another process (or another handle in this one) held the lock at
@@ -69,6 +71,11 @@ pub enum Refusal {
     /// (`NotFound`), the directory or file could not be made or opened, or
     /// the system does not support the lock there.
     Unavailable(ErrorKind),
+    /// This process may not feed the camera (`garim_vcam::may_feed`: on
+    /// Windows its integrity level is below medium or could not be read,
+    /// or the calling thread is impersonating; ADR-0021, "Who may feed").
+    /// The lock was not tried.
+    BelowMedium,
 }
 
 /// Takes the lock on `dir/garim.lock`, making `dir` if needed. A held lock
