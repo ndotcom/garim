@@ -236,6 +236,32 @@ pub(crate) const WAKE_NAME: &str = "Local\\GarimCamera.2.Wake";
 )]
 pub(crate) const CAMERA_CLSID: &str = "{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}";
 
+/// The key under `HKEY_LOCAL_MACHINE`, read in the 64-bit view, whose value
+/// [`HOST_PATH_VALUE`] holds the host's full path for the filter to start
+/// (ADR-0012 item 2, ADR-0021 "Starting the host"). Provisional until
+/// ADR-0019's installer design, which writes it; the header repeats it from
+/// `cbindgen.toml`, and a test compares the two. Not part of the layout.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the filter reads it through the header")
+)]
+pub(crate) const HOST_PATH_KEY: &str = "SOFTWARE\\Garim";
+/// The `REG_SZ` value under [`HOST_PATH_KEY`]: the host executable's full
+/// path. Provisional as the key is.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the filter reads it through the header")
+)]
+pub(crate) const HOST_PATH_VALUE: &str = "HostPath";
+/// The last component the filter requires of that path: the name of the
+/// `garim-app` crate's binary today. Nothing ties it to that crate from
+/// here; the installer's design (ADR-0019) settles it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the filter reads it through the header")
+)]
+pub(crate) const HOST_FILE_NAME: &str = "garim-app.exe";
+
 /// DirectShow's video input device category, `CLSID_VideoInputDeviceCategory`
 /// of the Windows SDK's `uuids.h`: the filter registers its instance under
 /// it, and applications list cameras from there.
@@ -1470,6 +1496,8 @@ mod tests {
                 "READERS_NAME" => assert_eq!(c_wide_string(value).unwrap(), READERS_NAME),
                 "WAKE_NAME" => assert_eq!(c_wide_string(value).unwrap(), WAKE_NAME),
                 "CAMERA_CLSID_TEXT" => assert_eq!(c_wide_string(value).unwrap(), CAMERA_CLSID),
+                // Not the transport's: the next test compares them.
+                _ if START_NAMES.contains(&name) => continue,
                 _ => {
                     let rust = EXPORTED.iter().find(|(rust, _)| *rust == name);
                     assert_eq!(rust.map(|(_, v)| *v), c_integer(value), "GARIM_{name}");
@@ -1499,6 +1527,39 @@ mod tests {
             assert_eq!(
                 name,
                 format!("Local\\GarimCamera.{LAYOUT_VERSION}.{object}")
+            );
+        }
+    }
+
+    /// The header's names for starting the host, which are no part of the
+    /// layout (ADR-0021, "Starting the host").
+    const START_NAMES: [&str; 4] = [
+        "STARTED_BY_CAMERA_ARGUMENT",
+        "HOST_PATH_KEY",
+        "HOST_PATH_VALUE",
+        "HOST_FILE_NAME",
+    ];
+
+    #[test]
+    fn the_filters_argument_and_path_names_match_the_header() {
+        let header = include_str!("../../../../platform/windows/src/garim_transport.h");
+        let expected = [
+            crate::STARTED_BY_CAMERA_ARGUMENT,
+            HOST_PATH_KEY,
+            HOST_PATH_VALUE,
+            HOST_FILE_NAME,
+        ];
+        for (name, rust) in START_NAMES.iter().zip(expected) {
+            let prefix = format!("#define GARIM_{name} ");
+            let defines: Vec<&str> = header
+                .lines()
+                .filter_map(|line| line.strip_prefix(prefix.as_str()))
+                .collect();
+            assert_eq!(defines.len(), 1, "the header defines GARIM_{name} once");
+            assert_eq!(
+                c_wide_string(defines[0].trim()).as_deref(),
+                Some(rust),
+                "GARIM_{name}"
             );
         }
     }

@@ -15,6 +15,7 @@
 
 #include <sddl.h>
 
+#include <atomic>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -50,6 +51,12 @@ struct Host {
   }
   void publish(uint64_t stamp) {
     published = test::write_frame(section.view, published, stamp, 9);
+  }
+  // The newest slot's sequence made odd: the writer is in it.
+  void break_sequence() {
+    test::store32(section.view,
+                  test::slot_offset(published) + GARIM_SLOT_OFFSET_SEQUENCE,
+                  published + 5);
   }
 };
 
@@ -523,17 +530,24 @@ struct Table {
   }
 };
 
-// A source over the three names, on the test's clock.
+// A source over the three names, on the test's clock, with a "start under
+// way" word of its own.
 struct Reader {
   FakeClock clock;
+  std::atomic<uint64_t> word{0};
   FrameSource source;
   explicit Reader(const Names &names, FrameSource::OpenTable open = nullptr)
       : source(names.frames.c_str(), names.readers.c_str(), names.wake.c_str(),
-               clock.clock, nullptr, open) {}
+               clock.clock, nullptr, open, &word) {}
   // Advances the clock by `ticks` and beats run 0.
   void beat_after(uint64_t ticks) {
     clock.now += ticks;
     source.beat(0);
+  }
+  // Whether run `run` wants a start now (takes the wish).
+  bool wants(uint64_t run = 0) {
+    uint64_t epoch = 0;
+    return source.take_start_wish(run, epoch);
   }
 };
 
@@ -651,9 +665,9 @@ void readers_of_another_layout_is_refused_by_the_source() {
 }
 
 uint32_t g_refused_opens = 0;
-HANDLE refuse_open(const wchar_t *) {
+HANDLE refuse_open(const wchar_t *, DWORD *error) {
   ++g_refused_opens;
-  SetLastError(ERROR_ACCESS_DENIED);
+  *error = ERROR_ACCESS_DENIED;
   return nullptr;
 }
 
@@ -935,6 +949,375 @@ void reader_record_is_uncounted_or_claims_anew_when_the_table_errors() {
   CHECK(!reader.source.counters().table_held);
 }
 
+// --- When a run wants the host started (ADR-0021, "Starting the host") ----
+//
+// A run is the time from a resume to the next suspend. It wants a start
+// once, when a beat finds no readers table (the open fails with
+// ERROR_FILE_NOT_FOUND and nothing else) while the run has neither decided
+// nor been served. The step itself (host_start_test) is settled here by
+// hand with each outcome.
+
+void a_run_that_finds_readers_starts_nothing() {
+  const Names names(L"w-found");
+  Table table(names);
+  Reader reader(names);
+  reader.source.beat(0);
+  CHECK(reader.source.counters().table_held);
+  CHECK(!reader.wants());
+}
+
+void a_stale_beat_with_readers_present_starts_nothing() {
+  const Names names(L"w-stale");
+  Table table(names);
+  Reader reader(names);
+  let_go(reader);
+  for (int i = 0; i < 4; ++i) {
+    reader.beat_after(kPeriod);
+  }
+  CHECK(!reader.wants());
+}
+
+void readers_that_exist_but_are_refused_start_nothing() {
+  const Names names(L"w-refused");
+  Table table(names,
+              test::readers_sddl(test::user_sid_text(), L"S:(ML;;NW;;;LW)"));
+  CHECK(table.section.ok);
+  Reader reader(names);
+  reader.source.beat(0);
+  CHECK(reader.source.counters().table_refused == 1);
+  CHECK(!reader.wants());
+}
+
+void a_run_that_meets_an_exiting_host_starts_one_when_readers_goes() {
+  const Names names(L"w-exiting");
+  Reader reader(names);
+  Sample sample;
+  ReaderState state;
+  {
+    Host host(names.frames);
+    test::set_state(host.section.view, GARIM_HOST_STOPPING);
+    Table table(names);
+    reader.source.beat(0);
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::NotRunning);
+    CHECK(!reader.wants());
+  }
+  reader.beat_after(kBeatTimeout + 1); // let go of what it held
+  reader.beat_after(kPeriod);
+  CHECK(reader.wants());
+}
+
+void a_run_that_meets_a_dead_hosts_readers_starts_one_when_it_goes() {
+  const Names names(L"w-dead");
+  Reader reader(names);
+  {
+    Table table(names); // another reader still holds it
+    let_go(reader);
+    reader.beat_after(kPeriod);
+    CHECK(!reader.wants());
+  }
+  reader.beat_after(kPeriod);
+  CHECK(reader.wants());
+}
+
+void a_host_that_stops_after_the_runs_first_frame_is_not_started_again() {
+  const Names names(L"w-served");
+  Reader reader(names);
+  Sample sample;
+  ReaderState state;
+  {
+    Table table(names);
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    reader.source.beat(0);
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::HostFrame);
+  }
+  reader.beat_after(kBeatTimeout + 1);
+  for (int i = 0; i < 3; ++i) {
+    reader.beat_after(kPeriod);
+  }
+  CHECK(!reader.wants());
+}
+
+void a_run_starts_at_most_one_host() {
+  const Names names(L"w-once");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.word = reader.clock.now;
+  reader.source.settle_start(epoch, StepOutcome::Submitted, reader.clock.now);
+  for (int i = 0; i < 4; ++i) {
+    reader.beat_after(kPeriod);
+  }
+  CHECK(!reader.wants());
+}
+
+void a_new_run_with_no_readers_decides_again() {
+  const Names names(L"w-new-run");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.settle_start(epoch, StepOutcome::Refused, 0);
+  reader.source.suspend(); // Stop
+  reader.source.resume(1); // Run
+  reader.beat_after(0);
+  reader.source.beat(1);
+  CHECK(reader.wants(1));
+}
+
+void a_run_resumed_after_the_host_quit_during_pause_starts_it() {
+  const Names names(L"w-pause-quit");
+  Reader reader(names);
+  Sample sample;
+  ReaderState state;
+  {
+    Table table(names);
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    reader.source.beat(0);
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::HostFrame);
+    reader.source.suspend(); // Pause; the host quits meanwhile
+  }
+  reader.source.resume(0); // Run
+  reader.source.beat(0);
+  CHECK(reader.wants());
+}
+
+void a_stream_restarted_inside_a_run_keeps_its_flags() {
+  const Names names(L"w-restart");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.settle_start(epoch, StepOutcome::Refused, 0);
+  reader.source.close(0); // the stream ended by itself; Run restarts it
+  reader.beat_after(kPeriod);
+  CHECK(!reader.wants());
+}
+
+void readers_refused_for_access_starts_nothing() {
+  const Names names(L"w-denied");
+  Reader reader(names, refuse_open);
+  reader.source.beat(0);
+  CHECK(!reader.wants());
+}
+
+void a_name_held_by_another_object_type_starts_nothing() {
+  const Names names(L"w-event");
+  test::NamedEvent squatter(
+      names.readers, test::wake_sddl(test::user_sid_text(), medium_label()));
+  CHECK(squatter.ok);
+  Reader reader(names);
+  reader.source.beat(0);
+  CHECK(!reader.wants());
+}
+
+void a_lapped_reader_counts_as_served() {
+  const Names names(L"w-lapped");
+  Reader reader(names);
+  Sample sample;
+  ReaderState state;
+  {
+    Host host(names.frames);
+    host.publish(reader.clock.now);
+    host.break_sequence();
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::NotRunning);
+    host.publish(reader.clock.now); // the published value moved
+    host.break_sequence();
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::Neutral);
+  }
+  reader.source.close(0);
+  reader.source.beat(0);
+  CHECK(!reader.wants());
+}
+
+void a_slow_stream_whose_slice_beat_finds_no_readers_still_starts() {
+  const Names names(L"w-slow");
+  Reader reader(names);
+  reader.source.beat(0); // a slice of the wait: the wish is stored
+  reader.beat_after(1);  // the tick's beat: paced, it opens nothing
+  CHECK(reader.source.counters().table_opened == 0);
+  CHECK(reader.wants());  // taken after the tick's beat
+  CHECK(!reader.wants()); // once per stored wish
+}
+
+void a_refusal_is_final_for_the_run() {
+  const Names names(L"w-refusal");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.settle_start(epoch, StepOutcome::Refused, 0);
+  for (int i = 0; i < 4; ++i) {
+    reader.beat_after(kPeriod);
+  }
+  CHECK(!reader.wants());
+}
+
+void a_failed_submit_is_final_for_the_run() {
+  const Names names(L"w-submit");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.settle_start(epoch, StepOutcome::SubmitFailed, 0);
+  reader.beat_after(kPeriod);
+  CHECK(!reader.wants());
+  ReaderState state;
+  Sample sample;
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::NotRunning);
+}
+
+void not_yet_is_not_final() {
+  const Names names(L"w-not-yet");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.settle_start(epoch, StepOutcome::NotYet, 0);
+  CHECK(!reader.wants()); // taken, nothing stored since
+  reader.beat_after(kPeriod);
+  CHECK(reader.wants());
+}
+
+void a_start_begins_the_runs_own_count() {
+  const Names names(L"w-own");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  const uint64_t stamp = reader.clock.now;
+  reader.word = stamp;
+  reader.source.settle_start(epoch, StepOutcome::Submitted, stamp);
+  ReaderState state;
+  Sample sample;
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::Neutral);
+  reader.clock.now = stamp + kFrequency / 1000 * kStartAllowanceMs;
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::NotRunning);
+}
+
+void a_settle_after_a_pause_and_run_is_ignored() {
+  const Names names(L"w-late-settle");
+  Reader reader(names);
+  reader.source.beat(0);
+  uint64_t epoch = 0;
+  CHECK(reader.source.take_start_wish(0, epoch));
+  reader.source.suspend(); // Pause
+  reader.source.resume(0); // Run: a new run of the same generation
+  reader.source.settle_start(epoch, StepOutcome::Refused, 0);
+  reader.source.beat(0);
+  CHECK(reader.wants()); // the new run has not decided
+}
+
+void a_pause_and_run_the_thread_never_waited_through_forgets_the_wait() {
+  const Names names(L"w-forget");
+  Reader reader(names);
+  Host host(names.frames);
+  test::set_state(host.section.view, GARIM_HOST_STARTING);
+  ReaderState state;
+  Sample sample;
+  const uint64_t t = reader.clock.now;
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::Neutral);
+  reader.source.suspend();
+  reader.source.resume(0);
+  test::set_state(host.section.view, GARIM_HOST_RUNNING);
+  reader.clock.now = t + kFrequency;
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::NotRunning);
+}
+
+// What the system answers when the filter opens the readers table's name
+// (OpenFileMappingW, FILE_MAP_READ | FILE_MAP_WRITE | READ_CONTROL): only
+// a name nobody created is absence.
+void an_absent_table_an_event_of_that_name_and_a_refused_table_are_told_apart() {
+  const Names absent(L"apart-absent");
+  const Names event(L"apart-event");
+  const Names read_only(L"apart-read-only");
+  test::NamedEvent squatter(
+      event.readers, test::wake_sddl(test::user_sid_text(), medium_label()));
+  // The user may map it for reading only, as a reader below medium
+  // integrity may not open the host's table for writing.
+  NamedSection table(read_only.readers,
+                     L"O:" + test::user_sid_text() + L"D:P(A;;0x00020004;;;" +
+                         test::user_sid_text() + L")S:(ML;;NW;;;ME)",
+                     GARIM_READERS_SECTION_SIZE);
+  CHECK(squatter.ok && table.ok);
+  if (table.ok) {
+    test::write_readers_header(table.view);
+  }
+  DWORD codes[3] = {};
+  const Names *all[3] = {&absent, &event, &read_only};
+  for (int i = 0; i < 3; ++i) {
+    UniqueHandle opened(
+        OpenFileMappingW(kReadersAccess, FALSE, all[i]->readers.c_str()));
+    codes[i] = opened ? ERROR_SUCCESS : GetLastError();
+  }
+  std::printf("  OpenFileMappingW: nobody's name %lu, an event's name %lu, a "
+              "table the user may only read %lu\n",
+              codes[0], codes[1], codes[2]);
+  CHECK(codes[0] == ERROR_FILE_NOT_FOUND);
+  CHECK(codes[1] != ERROR_FILE_NOT_FOUND && codes[1] != ERROR_SUCCESS);
+  CHECK(codes[2] == ERROR_ACCESS_DENIED);
+  for (int i = 0; i < 3; ++i) {
+    Reader reader(*all[i]);
+    reader.source.beat(0);
+    CHECK(reader.wants() == (i == 0));
+  }
+}
+
+void a_tick_while_paused_leaves_the_next_runs_wait_fresh() {
+  const Names names(L"w-paused-tick");
+  Reader reader(names);
+  ReaderState state;
+  Sample sample;
+  const uint64_t t = reader.clock.now;
+  reader.word = t;
+  reader.source.suspend();
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::Neutral); // a tick between two runs
+  reader.source.resume(0);
+  const uint64_t allowance = kFrequency / 1000 * kStartAllowanceMs;
+  reader.clock.now = t + allowance;
+  reader.word = t + allowance - 1; // a later start counts in the new run
+  CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+        Delivered::Neutral);
+}
+
+void a_starting_header_alone_counts_as_served() {
+  const Names names(L"w-header");
+  Reader reader(names);
+  ReaderState state;
+  Sample sample;
+  {
+    Host host(names.frames);
+    test::set_state(host.section.view, GARIM_HOST_STARTING);
+    CHECK(reader.source.fill(Format::I420, sample.data(), state) ==
+          Delivered::Neutral);
+  }
+  reader.source.close(0);
+  reader.source.beat(0);
+  CHECK(!reader.wants());
+}
+
+void a_wish_is_not_taken_for_an_older_generation() {
+  const Names names(L"w-older");
+  Reader reader(names);
+  reader.source.resume(1);
+  reader.source.beat(1);
+  CHECK(!reader.wants(0));
+  CHECK(reader.wants(1));
+}
+
 } // namespace
 
 int main() {
@@ -975,5 +1358,29 @@ int main() {
   RUN(a_host_restarted_while_readers_stream_is_counted_in_its_new_table);
   RUN(reader_record_follows_the_frames_rule_alone_when_there_is_no_table);
   RUN(reader_record_is_uncounted_or_claims_anew_when_the_table_errors);
+  RUN(a_run_that_finds_readers_starts_nothing);
+  RUN(a_stale_beat_with_readers_present_starts_nothing);
+  RUN(readers_that_exist_but_are_refused_start_nothing);
+  RUN(a_run_that_meets_an_exiting_host_starts_one_when_readers_goes);
+  RUN(a_run_that_meets_a_dead_hosts_readers_starts_one_when_it_goes);
+  RUN(a_host_that_stops_after_the_runs_first_frame_is_not_started_again);
+  RUN(a_run_starts_at_most_one_host);
+  RUN(a_new_run_with_no_readers_decides_again);
+  RUN(a_run_resumed_after_the_host_quit_during_pause_starts_it);
+  RUN(a_stream_restarted_inside_a_run_keeps_its_flags);
+  RUN(readers_refused_for_access_starts_nothing);
+  RUN(a_name_held_by_another_object_type_starts_nothing);
+  RUN(a_lapped_reader_counts_as_served);
+  RUN(a_slow_stream_whose_slice_beat_finds_no_readers_still_starts);
+  RUN(a_refusal_is_final_for_the_run);
+  RUN(a_failed_submit_is_final_for_the_run);
+  RUN(not_yet_is_not_final);
+  RUN(a_start_begins_the_runs_own_count);
+  RUN(a_settle_after_a_pause_and_run_is_ignored);
+  RUN(a_pause_and_run_the_thread_never_waited_through_forgets_the_wait);
+  RUN(an_absent_table_an_event_of_that_name_and_a_refused_table_are_told_apart);
+  RUN(a_tick_while_paused_leaves_the_next_runs_wait_fresh);
+  RUN(a_starting_header_alone_counts_as_served);
+  RUN(a_wish_is_not_taken_for_an_older_generation);
   return TEST_EXIT_CODE();
 }

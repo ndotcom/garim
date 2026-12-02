@@ -6,10 +6,11 @@ default (a consumer may ask for down to 1 per second). It reads the frames
 the Garim host writes into its shared section (ADR-0021), converts each to
 the negotiated format, and sends a placeholder when it has no fresh frame
 (below). While its graph runs it keeps a record in the host's readers table
-and sets the host's wake event, so the host knows someone reads (below). It
-opens no camera, uses no network, writes no file and starts no process.
-Starting the host is not here yet (lane B2), nor the forwarder form of
-Arm64X and the two-CLSID listing check of ADR-0009.
+and sets the host's wake event, so the host knows someone reads (below). When
+a streaming run finds no host it starts one, if the installation says where
+it is (below). It opens no camera, uses no network and writes no file. Not
+here yet: the forwarder form of Arm64X and the two-CLSID listing check of
+ADR-0009.
 
 Three DLLs share Garim Camera's one CLSID,
 `{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}`, the product's, fixed for good
@@ -29,9 +30,9 @@ for COM, and `tests/transport_layout_test.cpp` checks that the two agree.
 | Path | What |
 | --- | --- |
 | `CMakeLists.txt`, `cmake/arm64x.cmake` | one tree per architecture; the Arm64X image from an ARM64 tree and an ARM64EC tree |
-| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
+| `src/` | the filter: `filter.*` (filter, pin, states, streaming thread), `frame_source.*` (open, trust, map and let go of the host's three objects), `reader_record.*` (the record in the readers table: claim, count, judge the host's beat, let go; the slices of the frame wait), `frame_reader.*` (one tick's read: the sequence checks, freshness, which placeholder), `host_start.*` (whether and how the host is started), `section_check.*` (the header verdict, freshness arithmetic), `convert.*` (BGRA to the three formats, the neutral fill), `media_types.*` (format table, validation), `enums.*`, `module.cpp` (object count, class factory, exports), `registration.*`, `identity.h`, `com_util.h` (RAII owners, `debug_log`) |
 | `probe/` | `garim-camera-probe`, the test program, and its sink filter (also used by the unit tests) |
-| `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does) and `load_dll` |
+| `tests/` | unit tests (one executable per file, `CHECK` from `check.h`, run by CTest; `test_section.h` writes test sections as the host does), `load_dll`, and `start_child` and `start_job_helper` (host_start_test's child and its helper in a job) |
 | `scripts/` | `build.ps1`, `check_toolchain.ps1`, `check_binaries.ps1`, `register.ps1` |
 
 ## Build and test
@@ -170,9 +171,9 @@ rules are ADR-0021's and ADR-0012 rule 1's):
   `Receive`): nothing is delivered after that, and the consumer may keep
   showing its last frame until it pauses, stops or runs the graph again.
 - With no fresh frame it sends a placeholder: the neutral frame while the
-  host said "starting" in this run and the start-up allowance has not
-  ended, "Garim is not running" otherwise. A reader whose slot keeps being
-  overwritten while the published value moves gets the neutral frame. Until
+  run counts a start-up allowance (below, "Starting the host"), "Garim is
+  not running" otherwise. A reader whose slot keeps being overwritten while
+  the published value moves gets the neutral frame. Until
   the drawing of issue #163 exists the not-running picture is the neutral
   frame (`garim-core`'s neutral BGRA, converted), and the allowance
   (`kStartAllowanceMs`) is not measured.
@@ -352,6 +353,155 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
 | 2 | no Garim Camera device |
 | 3 | a COM or graph call failed (the call and its HRESULT are printed) |
 | 64 | bad arguments |
+
+## Starting the host
+
+What the filter does when no host runs (`host_start.*`, `frame_source.*`, one
+call in `Filter::stream`; the rules are ADR-0012 item 2 and ADR-0021's
+"Starting the host").
+
+When. A streaming run is the time from Run to the next Pause or Stop. A run
+wants a start once: when a beat finds no readers table, meaning the open
+fails with `ERROR_FILE_NOT_FOUND` and nothing else (a refused table, a name
+held by another kind of object, or a table of another layout is someone
+else's, and starts nothing), and the run has neither decided nor been
+served. A run is served when a header says "starting", a host frame is
+delivered, or the published value moves (a lapped reader). A beat on a
+slice of the frame wait only stores the wish; the tick takes it after its
+own beat, outside every lock. The decision then reads, in order:
+
+1. the pacing word: one start per 10 s per process, shared by every filter
+   of the process (launchd's `ThrottleInterval`); "not yet" settles
+   nothing, and a later beat asks again;
+2. the process token, row by row, stopping at the first refusal: session 0;
+   integrity below medium; an AppContainer; a user who is not the
+   session's (the shell window's process runs as another user, or there is
+   no shell window); `TokenElevationTypeFull` (an elevated consumer; with
+   UAC off the type is Default and is not refused); a restricted token;
+   registry virtualization enabled;
+3. the host's path: `HKLM\SOFTWARE\Garim`, value `HostPath`, `REG_SZ` only,
+   read in the 64-bit view (also from the x86 DLL); a drive-letter path
+   (`X:\...`) on a fixed local disk (`GetDriveTypeW` of `X:\` is
+   `DRIVE_FIXED`), no quote, ending in `garim-app.exe`. Nothing starting
+   with `\\` (a share, `\\?\`, `\\.\`), no mapped network drive and no
+   removable drive: a host on a share would make the consumer open a
+   network connection, and the path must name the same file for as long as
+   the installation lasts, which a removable drive does not promise (it can
+   go, or come back under another letter, while readers run). The check
+   reads the path's text and the drive's type only: a link (a junction, a
+   symbolic link) inside the path is not followed. Only an administrator
+   writes the value and the directory it names. The names are `GARIM_HOST_PATH_KEY`,
+   `GARIM_HOST_PATH_VALUE` and `GARIM_HOST_FILE_NAME` in the generated
+   header, provisional until ADR-0019's installer design.
+
+The pacing word is asked first, and the process token is opened only by the
+session row, so a run inside another filter's gap reads nothing. The
+decision (token facts, the shell window's process, one registry read, one
+allocation) runs on the streaming thread once per run; the first look at
+the shell window loads user32 there and makes that thread a GUI thread.
+Only the creation of the process runs off it, on the thread pool.
+
+A refusal, a missing path and a failed submit are final for the run: it
+reads nothing again until the next Run, so a reader refused while the shell
+had no window starts no host until its next run. Otherwise the decision stamps the
+process's "start under way" word and queues the start on the thread pool,
+holding a reference to the DLL until the work item has returned. The work
+item calls `CreateProcessW` with the path as the application, the line
+`"<path>" --started-by-camera` (`GARIM_STARTED_BY_CAMERA_ARGUMENT`, the
+constant `STARTED_BY_CAMERA_ARGUMENT` of `garim-vcam`), no handle
+inherited, the environment `CreateEnvironmentBlock` gives the filter's own
+token (not the consumer's), the path's directory, `winsta0\Default`, and
+`DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE |
+NORMAL_PRIORITY_CLASS | CREATE_BREAKAWAY_FROM_JOB`; refused with
+`ERROR_ACCESS_DENIED` (a job without breakaway), it tries once more without
+breakaway; a host created that way lives under the consumer's job and ends
+with it if the job kills on close. It waits for nothing. If anything fails it
+clears the word, if the word still holds its stamp.
+
+The app's half (accepting `--started-by-camera`, and ending silently when
+another instance runs) is not built yet: until it is, a host the filter
+starts exits at once with a usage error, and the reader shows the neutral
+frame for the allowance and then "Garim is not running". The installer
+writes the value only after the app's half exists. userenv and user32 are loaded from System32
+when first needed; the DLLs import neither.
+
+The placeholder while a start is under way: a run shows the neutral frame
+for one start-up allowance, counted from the first it sees of a stamp in the
+word still inside its allowance or a header that says "starting"; a run
+counting from a stamp that finds it cleared, having seen no header say
+"starting", says "Garim is not running" at once and may count again; once an
+allowance has run out, only the run's own start shows the neutral frame
+again (ADR-0021, "Freshness").
+
+The switch. The HKLM value is the switch: nothing writes it until the
+installer does, so a filter on a machine without it starts nothing. There is
+no other setting and no seam in any build: the tests pass their own
+registry key, facts and submitter to the same functions.
+
+What is tested where:
+
+- `host_start_test`, pure: the rows (each alone, in order, nothing read
+  after the first refusal), the pacing word, the command line and
+  directory, the per-run step with fakes.
+- `host_start_test`, system: the registry reader on test keys (in HKCU, and
+  in HKLM's 64-bit view for the x86 build; a value with an embedded NUL is
+  cut at it and judged on what precedes it); the drive lookup with a fake
+  (network, removable, fixed) and the product's own on the system drive;
+  the token readers on tokens the test builds (restricted, low,
+  LUA-filtered, an AppContainer child) and on its own; real starts of
+  `start_child`, copied as `%TEMP%\garim-start-<pid>\garim-app.exe`, which
+  reports its command line, environment, inherited handle, standard
+  handles, parent, error mode, priority class, directory and job; a start
+  from inside a job without breakaway and from inside a kill-on-close job,
+  through `start_job_helper`; a failed start clearing the word, also through
+  the thread pool. Every reader's value for the runner is printed on every
+  run. CI sets `GARIM_TEST_EXPECT_INTEGRITY` from `whoami /groups`; with
+  `CI` set, a missing variable, no shell window, an AppContainer that
+  cannot be made, an HKLM key that cannot be written or a job that allows
+  no breakaway fails the test instead of skipping it.
+- `host_start_test`, the product's whole step, on a GitHub-hosted runner
+  only (`CI` set, `GITHUB_ACTIONS` `true` and `RUNNER_ENVIRONMENT`
+  `github-hosted`; elsewhere it prints "NOT TESTED here" with the condition
+  that does not hold, and where it runs and passes it prints "RAN here"; CI
+  shows that line with `ctest -V`). A test killed from outside leaves the
+  key, and the next run then fails at "exists already" without writing,
+  which is why only a runner thrown away after the job runs it. It
+  creates `HKLM\SOFTWARE\Garim` with `HostPath` naming the copied child,
+  failing without writing anything if the key exists already, and deletes
+  both on every exit path; `product_start_step` must submit, the child must
+  report the argument alone and this process as its parent, the word must
+  hold the stamp, and a second step inside the gap must be "not yet" and
+  leave the process's handle count as it was. It is the only test that uses the module's process-wide pacing word.
+- `frame_source_test`: when a run wants a start, and what decides it
+  (absence, served, decided, a new run); `frame_reader_test`: which
+  placeholder, over the wait state and the word.
+- Printed, not asserted, outside the guest: the registry-virtualization
+  reader (a token with virtualization enabled cannot be built by a test);
+  the guest asserts it in a process started with such a token
+  (`host_start_test --expect-virtualized`).
+- Where the rows are read. The hosted CI runners (`windows-latest`,
+  `windows-11-arm`) are a logged-on desktop (session 2, a shell window, in a
+  job that kills on close and allows breakaway) with account control off:
+  high integrity, elevation type Default, the session's user; no row
+  refuses there, and the Full type and a filtered medium token are not
+  present. The test guest runs the tests over SSH in session 0 (no shell
+  window: the session row, and the shell-less "another user"), and on a
+  logged-on desktop through an interactive scheduled task: as a standard
+  user (medium, elevation type Default, the session's user, no
+  refusal; a copy with virtualization enabled refuses at that row), and as
+  an administrator with account control on, at run level Limited (medium,
+  the Limited type, the session's user, no refusal) and Highest (high, the
+  Full type, refused). A real consumer's graph starting a real host is not
+  run. The DLL reference a start in flight holds is not tested: a test
+  executable links the filter's code statically, so the pinned module
+  would be the test's own image, and Windows has no public count of a
+  module's references.
+
+`start_child` imports kernel32 alone, so it starts on `winsta0\Default` from
+a process in session 0 (the guest's SSH runs), which has no window station
+of its own to give it. `host_start_test` finds `start_child.exe` and
+`start_job_helper.exe` beside its own image, so the three can be copied
+elsewhere together and run there.
 
 ## Behaviour and where it comes from
 
@@ -593,8 +743,8 @@ timings and HRESULTs only; they are development tools and are not translated.
 | `the_filter_cannot_map_frames_for_writing` | `frame_source_test` |
 | `a_host_restarted_while_readers_stream_feeds_them_again` | the probe's pass of that name (all three objects); also `frame_source_test`'s `a_new_hosts_section_is_picked_up_without_the_consumer_doing_anything` and `a_host_restarted_while_readers_stream_is_counted_in_its_new_table`, and the probe's `run-after-pause-reads-again` |
 | `a_paused_graph_does_not_keep_a_new_host_out` | the probe's pass of that name (all three objects), and `pause-lets-go` and `stop-lets-go` (`Frames`) |
-| `a_host_started_below_medium_exits_before_the_instance_check` | later: starting the host |
-| `a_filter_below_medium_starts_no_host` | later: starting the host |
+| `a_host_started_below_medium_exits_before_the_instance_check` | the app's half (the host) |
+| `a_filter_below_medium_starts_no_host` | `host_start_test` |
 | `a_killed_readers_record_is_freed_and_a_slow_reader_claims_again` | in two parts (ADR-0021's amendment): the probe's `a_killed_readers_record_is_freed`, and `reader_record_test`'s `a_freed_record_is_claimed_anew_with_wake`; a slow reader is not freed in a graph, which the probe's `a_graph_at_one_frame_a_second_is_never_freed` asserts |
 | the test graph in CI that reads frames a test host writes | the `windows-dshow` job's "graph with the test host": x64 and x86 on Intel; ARM64, x64 (ARM64EC in the Arm64X DLL) and x86 emulated on ARM |
 
