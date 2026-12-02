@@ -60,6 +60,8 @@ pub use linux::LoopbackCamera;
 pub use linux::LoopbackCamera as SystemCamera;
 #[cfg(target_os = "linux")]
 pub use linux::system_camera;
+#[cfg(target_os = "linux")]
+pub use linux::{Call, EnsureError, Ensured, ensure_device};
 /// This system's transport, made by [`system_camera`] (ADR-0023): the sink
 /// transport of ADR-0011, [`SinkCamera`].
 #[cfg(target_os = "macos")]
