@@ -374,7 +374,11 @@ struct Shared {
     /// started, whatever their recovery, for the log only (`Status` stays
     /// what the view needs). A silence the backend names otherwise, the
     /// macOS silence check's `NotFound` or a closed camera's `Other`, is not
-    /// counted here: `Status::capture_standing` shows that.
+    /// counted here: `Status::capture_standing` shows that. Nor is every
+    /// `Timeout` a period of silence: on a reopen the Windows backend
+    /// advances its session number and puts `capture(Timeout)` in every
+    /// mailbox (`garim-capture`'s `windows/callback.rs`, `advance`), which
+    /// starts a new capture generation, and that one is counted too.
     capture_timeouts: AtomicU64,
     slot: Slot,
 }
