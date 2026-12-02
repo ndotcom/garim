@@ -350,3 +350,21 @@ Apache-2.0 OR Zlib), which ADR-0016 already approves for the Linux
 capture backend and which is in `Cargo.lock`. `image` with its `jpeg`
 feature was the alternative; it would add a second JPEG decoder to
 the tree.
+
+## Note, 2026-12-02: eframe's `links` feature is not used
+
+The amendment of 2026-12-01 approved eframe's features `links` and
+`clipboard` for `garim-app`. Neither is turned on. Read in the source of
+`webbrowser` 1.2.8, which `links` brings: it does not hand an address to
+the system's handler for that address; it sends every address to the web
+browser (macOS: to the application that handles `https`,
+`src/macos.rs:20-21, 60, 98-113`; Windows: to the command line of the
+`http` protocol, `src/windows.rs:51-58, 88-89, 130-148`), so a `mailto:`
+address opens in the browser and the camera-privacy panes of macOS and
+Windows cannot be opened through it; and it adds 24 packages to
+`Cargo.lock`. It opens no connection itself. The About screen shows the
+homepage and the e-mail address as plain text until Garim has its own
+opener (issue #220), which is decided separately: it needs the
+maintainer's word on one `unsafe` call on Windows and a dependency line
+on macOS. The approval stays as it was given; this note records why it
+is unused.
