@@ -9,6 +9,7 @@
 //! section 9, P2.1), and nothing
 //! is handed over for that frame: the output's watchdog covers the gap.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use garim_capture::{FrameReceiver, PooledFrame};
@@ -98,6 +99,12 @@ fn hand_over(
         Err(_) => (context.clock)(),
     };
     let capture = next.as_ref().err().copied();
+    if capture.is_some_and(|error| error.stage == Stage::Capture(CaptureErrorKind::Timeout)) {
+        context
+            .shared
+            .capture_timeouts
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let standing = standing_after(context, &next);
     let returned = context.shared.slot.put(Pair {
         frame: next,
@@ -280,5 +287,76 @@ where
         self.tracker = FaceTracker::new();
         self.policy = CoverPolicy::new();
         self.policy.reset(plan);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU8;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
+    use garim_core::{
+        CaptureErrorKind, CaptureTime, CoverPlan, FrameSize, PolicyConfig, Recovery, Stage,
+        StageError,
+    };
+
+    use super::hand_over;
+    use crate::pipeline::handoff::Slot;
+    use crate::pipeline::{Context, Limits, Shared};
+
+    fn context(size: FrameSize) -> Context {
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        Context {
+            shared: Arc::new(Shared::new(settings, slot)),
+            size,
+            limits: Limits {
+                capture_timeout: Duration::from_millis(100),
+                output_limit: Duration::from_millis(300),
+            },
+            policy: PolicyConfig::default(),
+            clock: Arc::new(|| CaptureTime::from_duration(Duration::ZERO)),
+        }
+    }
+
+    fn counted(context: &Context) -> u64 {
+        context.shared.capture_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// A timeout is counted whatever recovery it carries; a silence named
+    /// otherwise, and a frame, are not.
+    #[test]
+    fn a_capture_timeout_is_counted_and_nothing_else_is() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut plan = CoverPlan::new();
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        assert_eq!(timeout.recovery, Recovery::Retry);
+        plan = hand_over(&context, Err(timeout), plan, None);
+        assert_eq!(counted(&context), 1);
+        let escalated = StageError {
+            stage: Stage::Capture(CaptureErrorKind::Timeout),
+            recovery: Recovery::Restart,
+        };
+        plan = hand_over(&context, Err(escalated), plan, None);
+        assert_eq!(counted(&context), 2);
+        let not_found = StageError::capture(CaptureErrorKind::NotFound);
+        plan = hand_over(&context, Err(not_found), plan, None);
+        assert_eq!(counted(&context), 2);
+
+        let capture = FakeCapture::new();
+        let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        let picture = FakePicture::marker(Layout::Bgra, size);
+        camera.deliver(
+            &picture.picture(),
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let frame = receivers[0].next_frame(Duration::from_secs(1));
+        assert!(frame.is_ok());
+        let _plan = hand_over(&context, frame, plan, None);
+        assert_eq!(counted(&context), 2);
     }
 }

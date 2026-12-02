@@ -24,9 +24,10 @@
 //! [`tries`] is the cadence of the host's real tries, `watch_plan` the
 //! watch's schedule and `registered` the reading of the filter's
 //! registration, all pure as `layout`. The rest is the glue, under
-//! `cfg(windows)`: `sys` is its only FFI, `objects` the three objects and
-//! their descriptors, `writer` the frame writes, `readers` the table's
-//! scan and beat, `watch` the reader watch, `camera` the [`SectionCamera`].
+//! `cfg(windows)`: `sys` is its only FFI, `objects` the three objects,
+//! their descriptors and the mark of a started transport, `writer` the
+//! frame writes, `readers` the table's scan and beat, `watch` the reader
+//! watch, `camera` the [`SectionCamera`].
 
 pub(crate) mod layout;
 #[cfg(any(windows, test))]

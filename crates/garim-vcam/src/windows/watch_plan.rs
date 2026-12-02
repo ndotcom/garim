@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The pure rules of the Windows reader watch (ADR-0021, amendment of
 //! 2026-12-02): when its worker beats and scans, how long it waits next,
-//! when the count is too old to stand, and who may have a watch at all.
+//! when the count is too old to stand, what a scan that found records may
+//! publish while the filter's registration is in doubt, and who may have a
+//! watch at all.
 //!
 //! The schedule in one sentence: the worker waits on its stop event and
 //! `Wake`, `HOST_BEAT_PERIOD_MS` while the last scan found a claimed record
@@ -17,6 +19,8 @@
 use std::time::Duration;
 
 use super::layout::HOST_BEAT_PERIOD_MS;
+use super::registered::Registered;
+use crate::camera::ReaderCount;
 
 /// How long the worker waits for `Wake` while no record is claimed, and
 /// so the interval of its scans (ADR-0021: "the host waits on `Wake` with
@@ -112,6 +116,28 @@ impl WatchPlan {
 /// went back counts as no time.
 pub(crate) fn stale(last_scan: Option<Duration>, now: Duration) -> bool {
     last_scan.is_none_or(|last| now.saturating_sub(last) > STALE_AFTER)
+}
+
+/// What a scan that found `found` records may publish (ADR-0012): no
+/// record is a known zero whatever the registry says; otherwise the count
+/// when the filter is registered or this scan did not ask (`None`), and
+/// `Unknown` when it is not registered or the registration could not be
+/// read, since a filter that was unregistered can still be loaded in a
+/// process that streams and keep its record beating.
+pub(crate) fn publishable(found: u32, registered: Option<Registered>) -> ReaderCount {
+    match (found, registered) {
+        (0, _) => ReaderCount::Known(0),
+        (_, None | Some(Registered::Yes)) => ReaderCount::Known(found),
+        (_, Some(Registered::No | Registered::Undecided(_))) => ReaderCount::Unknown,
+    }
+}
+
+/// Whether a registration answer read at `at` may stand at `now`: younger
+/// than a claimed scan interval, so a storm of `Wake` (which any process of
+/// the user can set) reads the registry about once a second at most. A
+/// clock that went back counts as no time.
+pub(crate) fn answer_fresh(at: Duration, now: Duration) -> bool {
+    now.saturating_sub(at) < CLAIMED_SCAN_AFTER
 }
 
 /// Whether this process may have a watch: its token at medium integrity or
@@ -226,6 +252,45 @@ mod tests {
         assert!(!stale(Some(at(1000)), at(3000)));
         assert!(stale(Some(at(1000)), at(3001)));
         assert!(!stale(Some(at(5000)), at(10)));
+    }
+
+    #[test]
+    fn a_count_is_published_only_with_a_registration_that_holds() {
+        use Registered::{No, Undecided, Yes};
+        for (found, registered, published) in [
+            (0, None, ReaderCount::Known(0)),
+            (0, Some(Yes), ReaderCount::Known(0)),
+            (0, Some(No), ReaderCount::Known(0)),
+            (0, Some(Undecided(5)), ReaderCount::Known(0)),
+            (1, None, ReaderCount::Known(1)),
+            (3, Some(Yes), ReaderCount::Known(3)),
+            (1, Some(No), ReaderCount::Unknown),
+            (2, Some(Undecided(5)), ReaderCount::Unknown),
+        ] {
+            assert_eq!(
+                publishable(found, registered),
+                published,
+                "{found} {registered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_is_fresh_for_less_than_a_claimed_scan_interval() {
+        for (answered, now, fresh) in [
+            (0, 0, true),
+            (0, 874, true),
+            (0, 875, false),
+            (1000, 1874, true),
+            (1000, 1875, false),
+            (5000, 10, true),
+        ] {
+            assert_eq!(
+                answer_fresh(at(answered), at(now)),
+                fresh,
+                "{answered} {now}"
+            );
+        }
     }
 
     #[test]

@@ -19,10 +19,13 @@ scripts=$(cd "$(dirname "$0")/.." && pwd)
 check=$scripts/check-bundle.sh
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-bundle-test.XXXXXX")
 # A case that makes a file unreadable restores it; chmod again in case it
-# stopped half-way.
+# stopped half-way. Either step may fail without failing the run (its error
+# still shows): a clean-up error is not a test result.
 cleanup() {
-    chmod -R u+rwX "$tmp"
-    rm -r "$tmp"
+    local final=$?
+    chmod -R u+rwX "$tmp" || true
+    rm -r "$tmp" || true
+    exit "$final"
 }
 trap cleanup EXIT
 
@@ -152,7 +155,7 @@ run_check() {
 # verdict <case> <status> [text | !text]...: every text must appear in the
 # output, every !text must not.
 verdict() {
-    local name=$1 want=$2 ok=1 p
+    local name=$1 want=$2 ok=1 p line
     shift 2
     [[ $status -eq $want ]] || ok=0
     for p in "$@"; do
@@ -166,7 +169,7 @@ verdict() {
         echo "ok   $name"
     else
         echo "FAIL $name (status $status, wanted $want)"
-        [[ -z $out ]] || sed 's/^/     | /' <<<"$out"
+        [[ -z $out ]] || while IFS= read -r line; do printf '     | %s\n' "$line"; done <<<"$out"
         failures=$((failures + 1))
     fi
 }
@@ -266,12 +269,14 @@ run_check
 verdict a_wrong_identifier_fails 1 'check-bundle: plist:'
 
 fresh an_unexpanded_placeholder_fails
+# shellcheck disable=SC2016 # the literal placeholder is the test's input
 plutil -replace CFBundleName -string '$(PRODUCT_NAME)' "$app/Contents/Info.plist"
 run_check
 verdict an_unexpanded_placeholder_fails 1 'check-bundle: plist:'
 
 fresh an_unexpanded_placeholder_in_the_extension_fails
 plutil -insert CMIOExtension -dictionary "$ext/Contents/Info.plist"
+# shellcheck disable=SC2016 # the literal placeholder is the test's input
 plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string '$(TeamIdentifierPrefix)x' "$ext/Contents/Info.plist"
 run_check
 verdict an_unexpanded_placeholder_in_the_extension_fails 1 'check-bundle: plist:'
@@ -618,17 +623,372 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
 [[ -f $tmp/victim2/Garim.app/marker && -L $tmp/linked-app/HostBundle/Garim.app ]] || status=999
 verdict a_linked_garim_app_is_refused 64
 
-# ---- cases: sign.sh refuses the host bundle before it looks up an identity --
+# ---- sign.sh: stand-ins for security and codesign -------------------------
+#
+# Every run of sign.sh below has $stubs first on PATH, so it never reaches
+# the real keychain, a real profile's signature or a signing identity.
+# The stand-ins append their name and arguments to $SIGN_STUB_LOG. The
+# `security` one answers find-identity with one made-up Developer ID
+# identity whose hash is the SHA-1 of a made-up certificate, and "decodes"
+# a fixture profile by printing it: the fixture profiles are the decoded
+# plists, listing that certificate. The `codesign` one signs nothing: it
+# remembers the entitlements each path was "signed" with and answers the
+# -d queries of sign.sh's verify with what a valid Developer ID signature
+# with the hardened runtime and a timestamp would show.
 
-status=0
-out=$("$scripts/sign.sh" "$good" "$tmp/no-app-profile" "$tmp/no-extension-profile" 2>&1) || status=$?
-verdict sign_refuses_the_host_bundle 64 'host bundle'
+stubs=$tmp/stubs
+mkdir -p "$stubs" "$tmp/stub-state" "$tmp/signtmp"
+fixture_team=ABCDE12345
+printf 'fixture certificate for check-bundle-test.sh\n' >"$tmp/fixture-certificate.der"
+fixture_identity=$(shasum -a 1 "$tmp/fixture-certificate.der" | awk '{ print toupper($1) }')
 
-# Half-assembled: the model is in, the runtime library not yet.
+cat >"$stubs/security" <<'EOF'
+#!/bin/bash
+# check-bundle-test.sh's stand-in for security(1): reads no keychain.
+{ printf security; printf ' %s' "$@"; echo; } >>"$SIGN_STUB_LOG"
+if [[ $# -eq 4 && $* == "find-identity -v -p codesigning" ]]; then
+    printf '  1) %s "Developer ID Application: Example Name (%s)"\n' "$SIGN_STUB_IDENTITY" "$SIGN_STUB_TEAM"
+    echo '     1 valid identities found'
+elif [[ $# -eq 4 && "$1 $2 $3" == "cms -D -i" ]]; then
+    cat "$4"
+else
+    exit 1
+fi
+EOF
+
+cat >"$stubs/codesign" <<'EOF'
+#!/bin/bash
+# check-bundle-test.sh's stand-in for codesign(1): signs nothing.
+{ printf codesign; printf ' %s' "$@"; echo; } >>"$SIGN_STUB_LOG"
+target=${!#}
+state=$SIGN_STUB_STATE/$(printf '%s' "$target" | shasum -a 1 | cut -c1-40)
+case " $* " in
+*" --sign "*)
+    entitlements=""
+    while [[ $# -gt 0 ]]; do
+        [[ $1 == --entitlements ]] && entitlements=$2
+        shift
+    done
+    if [[ -n $entitlements ]]; then
+        cp "$entitlements" "$state"
+        # What the path is signed with: plutil's XML, whose keys are sorted
+        # (its JSON's are not), on one line without the plist header.
+        plutil -convert xml1 -o - "$entitlements" |
+            awk 'NR > 3 && !/^<\/plist>/ { gsub(/^[ \t]+/, ""); line = line $0 }
+                 END { print "    entitlements: " line }' >>"$SIGN_STUB_LOG"
+    else
+        : >"$state"
+    fi
+    # Makes the signed app fail the check run after signing.
+    if [[ -n ${SIGN_STUB_BREAK:-} && $target == *Garim.app ]]; then : >"$target/Contents/MacOS/extra"; fi
+    ;;
+" --verify "*) ;;
+" -d --entitlements - --xml "*) [[ ! -f $state ]] || cat "$state" ;;
+" -d --verbose=4 "*)
+    {
+        echo "Executable=$target"
+        echo "CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+1 location=embedded"
+        echo "Timestamp=1 Jan 2099 at 00:00:00"
+        echo "TeamIdentifier=$SIGN_STUB_TEAM"
+    } >&2
+    ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$stubs/security" "$stubs/codesign"
+
+# A guard on the guard: the stand-ins are what sign.sh will find.
+for program in security codesign; do
+    [[ $(PATH="$stubs:$PATH" command -v "$program") == "$stubs/$program" ]] || {
+        echo "FAIL the stand-in for $program is not first on PATH; no sign.sh case is run"
+        exit 1
+    }
+done
+
+# fixture_profile <file> <bundle id> [entitlement]: a decoded profile for
+# <team>.<bundle id> that lists the fixture certificate and grants
+# [entitlement].
+fixture_profile() {
+    plutil -create xml1 "$1"
+    plutil -insert Entitlements -dictionary "$1"
+    plutil -insert Entitlements.com\\.apple\\.application-identifier -string "$fixture_team.$2" "$1"
+    [[ $# -lt 3 ]] || plutil -insert "Entitlements.${3//./\\.}" -bool YES "$1"
+    plutil -insert ExpirationDate -date 2099-01-01T00:00:00Z "$1"
+    plutil -insert DeveloperCertificates -array "$1"
+    plutil -insert DeveloperCertificates.0 -data "$(base64 <"$tmp/fixture-certificate.der")" "$1"
+}
+fixture_profile "$tmp/app.provisionprofile" me.netwalk.garim com.apple.developer.system-extension.install
+fixture_profile "$tmp/extension.provisionprofile" "$extension_name"
+
+# The tool bundle of scripts/build.sh, reduced to what sign.sh reads: an
+# executable, the plist, the extension with its Mach service name.
+tool=$tmp/tool/Garim.app
+mkdir -p "$tool/Contents/MacOS" "$tool/Contents/Library/SystemExtensions"
+cp "$host_plist" "$tool/Contents/Info.plist"
+cp "$bin/main" "$tool/Contents/MacOS/Garim"
+cp -R "$extension_src" "$tool/Contents/Library/SystemExtensions/"
+tool_extension_plist=$tool/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist
+plutil -insert CMIOExtension -dictionary "$tool_extension_plist"
+plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string fixture "$tool_extension_plist"
+
+# run_sign <case> [arguments...]: sign.sh with the stand-ins first on PATH;
+# $out is its output, $transcript what the stand-ins were asked, with the
+# temporary paths and the made-up identity replaced by names.
+run_sign() {
+    local log=$tmp/stub-logs/$1
+    shift
+    mkdir -p "$tmp/stub-logs"
+    : >"$log"
+    status=0
+    out=$(PATH="$stubs:$PATH" TMPDIR=$tmp/signtmp SIGN_STUB_LOG=$log SIGN_STUB_STATE=$tmp/stub-state \
+        SIGN_STUB_TEAM=$fixture_team SIGN_STUB_IDENTITY=$fixture_identity SIGN_STUB_BREAK=${SIGN_STUB_BREAK:-} \
+        "$scripts/sign.sh" "$@" 2>&1) || status=$?
+    transcript=$(sed -e "s#$tmp#<TMP>#g" -e 's#garim-sign\.[A-Za-z0-9]*#garim-sign.<RANDOM>#g' \
+        -e "s#$fixture_identity#<IDENTITY>#g" "$log")
+}
+
+# copy_bundle <case> <bundle>: a copy of <bundle> at $app.
+copy_bundle() {
+    mkdir -p "$tmp/sign/$1"
+    cp -R "$2" "$tmp/sign/$1/"
+    app=$tmp/sign/$1/Garim.app
+}
+
+# after_run <bundle>: adds to $transcript what sign.sh wrote into the
+# bundle that the stand-ins do not see: the extension's Mach service name.
+after_run() {
+    transcript+=$'\n'"after the run: CMIOExtensionMachServiceName=$(plutil -extract \
+        CMIOExtension.CMIOExtensionMachServiceName raw -o - \
+        "$1/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist" 2>&1)"
+}
+
+# matches_golden <golden file>: $transcript equals the file, else $status
+# is 999 and $out the difference. With GARIM_RECORD_SIGN_GOLDEN=1 the file
+# is written and the case fails, so a recording never passes; review the
+# file's diff and run again without the variable. Refused under CI.
+matches_golden() {
+    if [[ ${GARIM_RECORD_SIGN_GOLDEN:-} == 1 ]]; then
+        status=999
+        if [[ -n ${CI:-} ]]; then
+            out="GARIM_RECORD_SIGN_GOLDEN is refused under CI; nothing was recorded"
+        else
+            printf '%s\n' "$transcript" >"$1"
+            out="recorded $1; review the diff and run again without the variable"
+        fi
+        return
+    fi
+    if ! diff -u "$1" <(printf '%s\n' "$transcript") >"$tmp/golden.diff"; then
+        status=999
+        out=$(cat "$tmp/golden.diff")
+    fi
+}
+
+# ---- cases: sign.sh, the three-argument form (the tool bundle) ------------
+
+# Every command the tool path runs, in order, with its arguments, as it ran
+# before sign.sh learnt the host bundle.
+copy_bundle the_tool_path_runs_the_same_commands "$tool"
+run_sign tool-path "$app" "$tmp/app.provisionprofile" "$tmp/extension.provisionprofile"
+after_run "$app"
+matches_golden "$scripts/tests/sign-tool-commands.golden"
+verdict the_tool_path_runs_the_same_commands 0 "signed: $app" '!com.apple.security.device.camera'
+
+copy_bundle the_three_argument_form_reaches_the_profiles "$tool"
+run_sign none "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile"
+verdict the_three_argument_form_reaches_the_profiles 1 'no such profile' '!host bundle'
+
+run_sign none "$tmp/no-such/Garim.app" "$tmp/app.provisionprofile" "$tmp/extension.provisionprofile"
+verdict a_mistyped_bundle_without_the_host_option_is_not_a_garim_app 1 'not a Garim.app with the extension embedded'
+
+# ---- cases: sign.sh, the arguments ----------------------------------------
+
+# no_identity_was_read: the stand-ins were not asked anything (sets $status
+# to 999 if they were).
+no_identity_was_read() {
+    [[ -z $transcript ]] || status=999
+}
+
+# first_line_is <text>: the output's first line is <text>.
+first_line_is() {
+    [[ $(head -n 1 <<<"$out") == "$1" ]] || status=999
+}
+
+host_line="sign.sh: the host bundle (app entitlements: HostApp/HostApp.entitlements)"
+profiles=("$tmp/app.provisionprofile" "$tmp/extension.provisionprofile")
+host_app=$tmp/HostBundle/Garim.app
+
+run_sign none
+no_identity_was_read
+verdict no_arguments_is_usage 64 'usage:' '--host'
+
+# The grammar: --host only first, --minimum report only last and only with
+# --host. Each row has real bundles and profiles, so only the order refuses.
+grammar_case() {
+    local name=$1
+    shift
+    run_sign none "$@"
+    no_identity_was_read
+    verdict "$name" 64 'usage:'
+}
+grammar_case the_host_option_alone_is_usage --host
+grammar_case the_host_option_must_come_first "$tool" "${profiles[@]}" --host
+grammar_case the_host_option_is_given_once --host --host "$host_app" "${profiles[@]}"
+grammar_case the_minimum_option_needs_the_host_option "$tool" "${profiles[@]}" --minimum report
+grammar_case the_minimum_option_is_accepted_only_last --host "$host_app" --minimum report "${profiles[@]}"
+grammar_case the_minimum_option_needs_its_value --host "$host_app" "${profiles[@]}" --minimum
+grammar_case the_minimum_option_takes_only_report --host "$host_app" "${profiles[@]}" --minimum x
+
+# ---- cases: sign.sh, which bundle (a guard before any identity) -----------
+
+# Without --host, a bundle that holds the runtime library or the models is
+# refused, also when assembled only half-way or when the place is a
+# dangling link.
+run_sign none "$good" "$tmp/no-app-profile" "$tmp/no-extension-profile"
+no_identity_was_read
+verdict sign_refuses_the_host_bundle 64 'host bundle' 'pass --host'
+
 mkdir -p "$tmp/half/Garim.app/Contents/Resources/models"
+run_sign none "$tmp/half/Garim.app" "$tmp/no-app-profile" "$tmp/no-extension-profile"
+no_identity_was_read
+verdict sign_refuses_a_half_assembled_host_bundle 64 'host bundle' 'pass --host'
+
+copy_bundle a_dangling_library_link_counts_as_the_host_bundle "$tool"
+mkdir -p "$app/Contents/Frameworks"
+ln -s nowhere "$app/Contents/Frameworks/libonnxruntime.dylib"
+run_sign none "$app" "${profiles[@]}"
+no_identity_was_read
+verdict a_dangling_library_link_counts_as_the_host_bundle 64 'host bundle' 'pass --host'
+
+# With --host, a bundle that holds neither is refused.
+run_sign none --host "$tool" "${profiles[@]}"
+no_identity_was_read
+verdict the_host_option_refuses_the_tool_bundle 64 'not the host bundle'
+
+run_sign none --host "$tmp/no-such/Garim.app" "${profiles[@]}"
+no_identity_was_read
+verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not the host bundle'
+
+# ---- cases: sign.sh --host, the check before signing ----------------------
+
+# The bundle assembled from the repository's model by bundle-host.sh above,
+# so the check passes against the repository's manifest, which is the one
+# sign.sh reads. Without it this case fails and the run stops at the next
+# copy (set -e), with a non-zero status.
+[[ -d $host_app ]] || {
+    echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
+    failures=$((failures + 1))
+}
+rule_ids=(layout runtime-once model-once plist arch minimum minimum-unreadable dependencies not-the-tool licences)
+no_rule_fails=()
+for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
+
+copy_bundle with_the_host_option_the_script_stops_at_a_missing_profile_before_any_identity "$host_app"
+run_sign none --host "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile"
+no_identity_was_read
+first_line_is "$host_line"
+verdict with_the_host_option_the_script_stops_at_a_missing_profile_before_any_identity 1 \
+    'no such profile' "${no_rule_fails[@]}" '!nothing was signed'
+
+run_sign none --host "$tmp/half/Garim.app" "${profiles[@]}"
+no_identity_was_read
+first_line_is "$host_line"
+verdict with_the_host_option_a_half_assembled_bundle_fails_the_check 1 \
+    'check-bundle: layout:' 'nothing was signed'
+
+# The runtime library built for macOS 14.0, above the plist's 13.0.
+copy_bundle a_host_bundle_that_fails_its_check_is_not_signed "$host_app"
+cp "$bin/runtime-14" "$app/Contents/Frameworks/libonnxruntime.dylib"
+run_sign none --host "$app" "${profiles[@]}"
+no_identity_was_read
+first_line_is "$host_line"
+verdict a_host_bundle_that_fails_its_check_is_not_signed 1 'check-bundle: minimum:' 'nothing was signed'
+
+run_sign none --host "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile" --minimum report
+no_identity_was_read
+first_line_is "$host_line"
+verdict the_minimum_option_lets_it_reach_the_profiles 1 'check-bundle: minimum (reported):' \
+    'sign.sh: --minimum report: the bundle'"'"'s minimum macOS is reported, not enforced (issue #294); do not give this bundle to anyone' \
+    'no such profile' '!check-bundle: minimum:' '!nothing was signed'
+
+# ---- cases: sign.sh --host, run to its end with the stand-ins -------------
+
+# host_copy <case>: a copy of the assembled host bundle at $app, its
+# extension given the Mach service name key the built extension carries.
+host_copy() {
+    copy_bundle "$1" "$host_app"
+    local plist=$app/Contents/Library/SystemExtensions/$extension_name.systemextension/Contents/Info.plist
+    plutil -insert CMIOExtension -dictionary "$plist"
+    plutil -insert CMIOExtension.CMIOExtensionMachServiceName -string fixture "$plist"
+}
+
+# What the host path runs: the library first and without entitlements,
+# then the extension and the app; no --deep when signing. The commands,
+# not their effect: no identity signs anything here.
+host_copy the_host_path_runs_the_designed_commands
+run_sign host-path --host "$app" "${profiles[@]}"
+after_run "$app"
+matches_golden "$scripts/tests/sign-host-commands.golden"
+first_line_is "$host_line"
+verdict the_host_path_runs_the_designed_commands 0 "signed: $app" com.apple.security.device.camera \
+    "${no_rule_fails[@]}"
+
+# The check runs again on the signed bundle: the stand-in for codesign puts
+# a second file into Contents/MacOS when it "signs" the app.
+host_copy a_signed_bundle_that_fails_its_check_is_reported
+SIGN_STUB_BREAK=1 run_sign broken --host "$app" "${profiles[@]}"
+verdict a_signed_bundle_that_fails_its_check_is_reported 1 'check-bundle: layout:' \
+    'sign.sh: the signed bundle fails its check; assemble the bundle again before signing' '!signed: '
+
+# ---- cases: the host's entitlements ---------------------------------------
+
+# The tool's two keys and their values, and the camera; nothing else (no
+# JIT, unsigned memory or library validation key).
+host_entitlements=$scripts/../HostApp/HostApp.entitlements
 status=0
-out=$("$scripts/sign.sh" "$tmp/half/Garim.app" "$tmp/no-app-profile" "$tmp/no-extension-profile" 2>&1) || status=$?
-verdict sign_refuses_a_half_assembled_host_bundle 64 'host bundle'
+out=$(plutil -lint "$host_entitlements" 2>&1) || status=$?
+# shellcheck disable=SC2016 # the placeholder $(TeamIdentifierPrefix) is meant literally
+expected_host_entitlements='{"com.apple.developer.system-extension.install":true,"com.apple.security.application-groups":["$(TeamIdentifierPrefix)me.netwalk.garim"],"com.apple.security.device.camera":true}'
+[[ $(plutil -convert json -o - "$host_entitlements" 2>/dev/null) == "$expected_host_entitlements" ]] || status=999
+[[ $(plutil -remove com\\.apple\\.security\\.device\\.camera -o - "$host_entitlements" 2>/dev/null | plutil -convert json -o - - 2>/dev/null) == \
+    "$(plutil -convert json -o - "$scripts/../ContainerApp/ContainerApp.entitlements" 2>/dev/null)" ]] || status=999
+verdict the_host_entitlements_are_the_tools_plus_the_camera 0
+
+# ---- cases: Apple's inside-out rule, with ad-hoc signatures ---------------
+#
+# These cases run codesign itself (ad hoc, no timestamp, no identity) and
+# not sign.sh. They prove that signing the library, the extension and then
+# the app gives a seal that verifies, and that the check accepts a signed
+# layout (the profiles and _CodeSignature directories). They do not prove
+# sign.sh's order, a Developer ID signature, the profiles, notarisation or
+# library validation by team.
+
+# ad_hoc <path>: an ad-hoc signature with the hardened runtime.
+ad_hoc() {
+    codesign --force --options runtime -s - "$1" 2>&1
+}
+
+fresh an_inside_out_ad_hoc_signature_verifies_and_passes_the_check
+echo 'fixture profile' >"$app/Contents/embedded.provisionprofile"
+echo 'fixture profile' >"$ext/Contents/embedded.provisionprofile"
+status=0
+out=$(ad_hoc "$app/Contents/Frameworks/libonnxruntime.dylib" && ad_hoc "$ext" && ad_hoc "$app" &&
+    codesign --verify --strict --deep --verbose=2 "$app" 2>&1) || status=$?
+if [[ $status -eq 0 ]]; then
+    run_check
+fi
+verdict an_inside_out_ad_hoc_signature_verifies_and_passes_the_check 0 "${no_rule_fails[@]}"
+
+# The linker's own signature on the fixture library does not carry the
+# runtime flag, so signing it again changes its code hash and breaks the
+# app's seal over it.
+fresh signing_the_library_last_breaks_the_seal
+echo 'fixture profile' >"$app/Contents/embedded.provisionprofile"
+echo 'fixture profile' >"$ext/Contents/embedded.provisionprofile"
+status=0
+out=$(ad_hoc "$ext" && ad_hoc "$app" && ad_hoc "$app/Contents/Frameworks/libonnxruntime.dylib" &&
+    codesign --verify --strict --deep --verbose=2 "$app" 2>&1) || status=$?
+verdict signing_the_library_last_breaks_the_seal 1 'nested code is modified or invalid' \
+    'file modified:' 'Contents/Frameworks/libonnxruntime.dylib'
 
 if ((failures)); then
     echo "$failures case(s) failed"

@@ -43,6 +43,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use block2::RcBlock;
+use objc2::rc::autoreleasepool;
 use objc2::runtime::NSObjectProtocol;
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceWasConnectedNotification, AVMediaTypeVideo,
@@ -88,7 +89,8 @@ pub(super) fn listen(notify: OnArrival) {
 }
 
 pub(super) fn register_once() {
-    REGISTERED.get_or_init(register);
+    // The caller may be the keeper's thread, which has no pool of its own.
+    REGISTERED.get_or_init(|| autoreleasepool(|_| register()));
 }
 
 fn register() {
