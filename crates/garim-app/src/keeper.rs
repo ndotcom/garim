@@ -211,10 +211,11 @@ pub struct Timing {
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
-    /// clock. A test passes the real clock plus an offset it scripts, so it
-    /// can show which instant the keeper stores (a start's beginning for the
-    /// spacing; the return of `start` for the allowance; the first turn that
-    /// found a loop not feeding) without sleeping. A test that moves this
+    /// clock. A test passes a clock that only it moves (a fixed instant plus
+    /// an offset, or an instant it sets), so it can show which instant the
+    /// keeper stores (a start's beginning for the spacing; the return of
+    /// `start` for the allowance; the first turn that found a loop not
+    /// feeding) without sleeping. A test that moves this
     /// clock forward must not also rely on the real pass lease: a pass's
     /// time comes from the window ([`Keeper::shown`]), not from here, so an
     /// offset larger than the keeper's lease ([`Timing::pass_lease`],
