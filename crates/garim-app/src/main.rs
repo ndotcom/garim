@@ -9,7 +9,6 @@ use eframe as _;
 use fluent_bundle as _;
 use garim_capture as _;
 use garim_render as _;
-use garim_vcam as _;
 use garim_vision as _;
 use tracing as _;
 use tracing_subscriber as _;
@@ -51,11 +50,18 @@ fn main() -> ExitCode {
     )
 }
 
-/// Takes the one-instance lock beside the settings file, waiting about a
-/// second for a Garim that is quitting (`instance`). Called only by a
-/// window start or a start by a camera reader, after the Linux restart, so
-/// the first process image never holds it.
+/// First refuses a process that may not feed the camera
+/// (`garim_vcam::may_feed`, ADR-0021, "Who may feed") with
+/// `Refusal::BelowMedium`, without trying the lock, so such a process
+/// never holds it against a proper start. Otherwise takes the one-instance
+/// lock beside the settings file, waiting about a second for a Garim that
+/// is quitting (`instance`). Called only by a window start or a start by a
+/// camera reader, after the Linux restart, so the first process image
+/// never holds it.
 fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
+    if !garim_vcam::may_feed() {
+        return Err(garim_app::instance::Refusal::BelowMedium);
+    }
     use garim_app::instance;
     let settings = garim_app::settings::default_path();
     let dir = settings.as_deref().and_then(std::path::Path::parent);
@@ -222,6 +228,30 @@ mod tests {
         ] {
             assert!(body.contains(expected), "open_window is: {body}");
         }
+    }
+
+    /// ADR-0021, "Who may feed": a process that may not feed is refused
+    /// before the lock is tried, so it never holds the lock against a
+    /// proper start. The check must be the body's first statement; one
+    /// that ran after `instance::acquire` would fail here. Its other half,
+    /// `a_host_started_below_medium_exits_before_the_instance_check` in
+    /// `start.rs`, proves what a start does with the refusal.
+    #[test]
+    fn the_lock_is_not_tried_below_medium() {
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fntake_instance_lock()").unwrap();
+        let brace = start + file[start..].find('{').unwrap();
+        let body = &file[brace + 1..];
+        let expected = concat!(
+            "if!garim_vcam::may_feed(){",
+            "returnErr(garim_app::instance::Refusal::BelowMedium);",
+            "}"
+        );
+        assert!(
+            body.starts_with(expected),
+            "take_instance_lock begins with: {body:.200}"
+        );
+        assert!(!body.contains("/*"), "{body:.400}");
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
