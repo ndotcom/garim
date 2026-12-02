@@ -692,20 +692,24 @@ fn a_pass_while_hidden_does_not_renew_the_lease() {
     assert_eq!(app.keeper.view().start_error, None);
 }
 
+/// A start that failed neither shows a hidden window again nor, through
+/// the hidden passes, starts again. The start is settled while the window
+/// is still shown: the keeper keeps a state, not events, so a window
+/// hidden before the keeper looked would have started nothing at all. The
+/// last assertion catches a hidden pass that leaves the window counted as
+/// shown when it ends; a call that the same pass undoes is not seen.
 #[test]
 fn hidden_survives_a_failed_start() {
-    let ctx = themed();
-    let (mut app, starts) = counted(System::Macos);
-    tray_on(&mut app);
-    full(&ctx, &mut app, Some(true), false);
-    let mut sent = logic(&ctx, &mut app, Some(true), true);
-    assert_eq!(settle(&app, &starts, 1), 1);
+    let (ctx, mut app, _, starts) = started_then_hidden();
+    let mut sent = Vec::new();
     for _ in 0..3 {
         sent.extend(logic(&ctx, &mut app, Some(false), false));
         sent.extend(full(&ctx, &mut app, Some(true), false));
     }
     assert!(app.hidden);
     assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1054,10 +1058,13 @@ fn while_hidden_the_tray_follows_the_keeper() {
     ] {
         let ctx = themed();
         let (mut app, starts) = counted_with(System::Macos, kind);
-        let record = tray_on(&mut app);
+        tray_on(&mut app);
         full(&ctx, &mut app, Some(true), false);
-        logic(&ctx, &mut app, Some(true), true);
+        // Settled before the hide: a window hidden before the keeper looked starts nothing.
         assert_eq!(settle(&app, &starts, 1), 1);
+        logic(&ctx, &mut app, Some(true), true);
+        // A fresh tray remembers nothing, so only the hidden passes can write what is read.
+        let record = tray_on(&mut app);
         for _ in 0..2 {
             logic(&ctx, &mut app, Some(false), false);
         }
