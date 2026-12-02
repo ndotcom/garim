@@ -85,6 +85,15 @@ HRESULT copy_media_type(Format format, REFERENCE_TIME interval,
 // or from 30 down to 1 frame per second.
 std::optional<Requested> validate_requested(const AM_MEDIA_TYPE &type) noexcept;
 
+// Whether `type` describes the stream that runs as `format` at `interval`:
+// it validates (validate_requested) to that entry and interval, an interval
+// of 0 read as the default as at connection, and its rcSource and rcTarget
+// are each empty (IsRectEmpty) or the whole picture. Fields that change no
+// byte of a sample (bit rates, biSizeImage, the sample-size fields, a larger
+// cbFormat) are not compared.
+bool describes_stream(const AM_MEDIA_TYPE &type, Format format,
+                      REFERENCE_TIME interval) noexcept;
+
 // Whether a partial type (major type, subtype or format type GUID_NULL as
 // wildcards) admits a table entry, for IPin::Connect.
 bool partial_type_admits(const AM_MEDIA_TYPE &partial, Format format) noexcept;

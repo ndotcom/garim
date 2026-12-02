@@ -17,6 +17,14 @@ pub struct RenderSettings {
     pub mosaic: MosaicSize,
     /// The picture of [`CoverStyle::Emoji`].
     pub emoji: EmojiChoice,
+    /// Whether the cover keeps its last covered frame for
+    /// `FaceLostSetting::Freeze`: true exactly when that is the user's
+    /// face-lost setting, since a `Covered` plan does not carry the setting.
+    /// The frame-sized buffer is made by [`crate::FrameCover::new`] only
+    /// when this is true; turning it off with
+    /// [`crate::FrameCover::set_settings`] frees it, and turning it on there
+    /// makes none, so nothing is kept until a new cover is built.
+    pub keep_covered: bool,
 }
 
 /// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:

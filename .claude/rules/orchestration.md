@@ -96,10 +96,21 @@ the lanes, the paths each owns and the session that holds each.
 - A session removes the build output of its own work when that work has
   merged or is abandoned: the `target` directory of that one worktree,
   named exactly, with `rm -r` and no force option (maintainer,
-  2026-12-02). Nothing else is removed that way: no worktree, no other
-  session's directory, no path outside `.claude/worktrees/<name>/target`.
-  `cargo clean` and a forced recursive delete stay blocked by the
-  project's hook, and a hook's refusal is never worked around.
+  2026-12-02). Later the same day the maintainer widened this ("지워도
+  동작에 무리없으면 알아서 지워": what can be removed without harm to
+  anything that works may be removed without asking). A session may
+  also remove, after looking at what is there: build output anywhere in
+  the repository's checkouts (a `target` directory, the main checkout's
+  included) that no running process is using; and the finished work
+  directories of its OWN scratch directory. Still not removed that way:
+  a worktree itself; another session's scratch directory or worktree
+  (that session is asked to clean its own); another project's
+  directories; a guest's disk or image; anything under `~/.garim-notes`
+  or `~/.garim-vm`; the only copy of a result. Every removal names its
+  path literally and in full, with `rm -r` and no force option, and is
+  reported with what it freed. `cargo clean` and a forced recursive
+  delete stay blocked by the project's hook, and a hook's or a safety
+  check's refusal is never worked around.
 - A lane session reports to the coordinator when a pull request
   merges (one paragraph for the roadmap), when it is blocked, and when
   its lane's queue is empty. It does not go idle with work left in its

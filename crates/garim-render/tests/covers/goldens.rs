@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Golden images: one per style under `Covered`, 마스크 and 이모지 also
 //! turned by the eye line, `Holding` for the mosaic and the emoji, the
-//! strong blur and the whole-frame cover (solid, and with a picture), at 160x90 on the generated
+//! strong blur, the whole-frame cover (solid, and with a picture) and the
+//! freeze, at 160x90 on the generated
 //! pattern with the synthetic artwork of `common.rs`
 //! (`tests/fixtures/SOURCES.md`). Stored as binary PAM (`P7`, RGB_ALPHA)
 //! under `tests/snapshots/`, so standard image tools open them.
@@ -219,4 +220,28 @@ fn golden_whole_frame_image() {
         &FACES,
     );
     assert_golden("whole_frame_image", &out);
+}
+
+/// 마지막 화면에서 멈추기: 얼굴 전체 drawn over `FACES`, both detected, then
+/// the freeze drawn 1 s later on a uniform camera picture: the golden is
+/// the kept frame.
+#[test]
+fn golden_freeze() {
+    let camera = pattern(size(160, 90));
+    let mut cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+    let covered = fake_plan(
+        frame(&camera).stamp(),
+        PolicyOutput::Covered,
+        &faces(Some((25, 0))),
+    );
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    garim_core::test_support::run_cover(&mut cover, frame(&camera), &covered, out.frame_mut())
+        .unwrap();
+    let later = uniform(camera.size(), [0x10, 0x20, 0x30, 0xFF]);
+    let input = later.frame(garim_core::test_support::fixed_generation(1), 30, at(1000));
+    let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    let plan = fake_plan(input.stamp(), freeze, &[]);
+    let mut frozen = uniform(camera.size(), [0xEE; 4]);
+    garim_core::test_support::run_cover(&mut cover, input, &plan, frozen.frame_mut()).unwrap();
+    assert_golden("freeze", &frozen);
 }

@@ -105,12 +105,17 @@ fn tray_on(app: &mut App) -> Rc<RefCell<Record>> {
 /// deliver frames to; the keeper's drop of [`Closes`] closes it.
 type CameraSlot = Arc<Mutex<Option<garim_capture::fake::FakeCamera>>>;
 
+/// The driver of the fake virtual camera of the loop whose output last
+/// started, for a test to refuse the frames it is sent.
+type DriverSlot = Arc<Mutex<Option<garim_vcam::fake::FakeDriver>>>;
+
 /// A loop whose signals report the reader count in the shared cell, whose
 /// detector never finds a face, and whose capture clock reads `clock`
 /// milliseconds. Frames arrive only when a test delivers them.
 struct ReadingSource {
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
+    driver: DriverSlot,
     clock: Arc<AtomicU64>,
     /// The signals keep the loop while the count is unknown too.
     keep_unknown: bool,
@@ -191,6 +196,7 @@ impl ReadingSource {
             garim_capture::fake::open_fake(&capture, loop_size(), NonZeroU8::MIN)?;
         let receiver = receivers.pop().ok_or(FATAL)?;
         let clock = Arc::clone(&self.clock);
+        let driver = Arc::clone(&self.driver);
         let pipeline = Pipeline::start(
             receiver,
             loop_size(),
@@ -201,7 +207,9 @@ impl ReadingSource {
                 if output_fails {
                     return Err(FATAL);
                 }
-                garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL)
+                let made = garim_vcam::fake::FakeCamera::new(loop_size()).map_err(|_| FATAL)?;
+                *driver.lock().map_err(|_| FATAL)? = Some(made.driver());
+                Ok(made)
             },
             || Ok(NoFaces),
             |_| Ok(Grey),
@@ -238,6 +246,7 @@ struct Reading {
     app: App,
     count: Arc<Mutex<ReaderCount>>,
     camera: CameraSlot,
+    driver: DriverSlot,
     clock: Arc<AtomicU64>,
     record: Rc<RefCell<Record>>,
     ctx: egui::Context,
@@ -268,10 +277,12 @@ fn reading_source(
 ) -> Reading {
     let count = Arc::new(Mutex::new(readers));
     let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let source = Box::new(ReadingSource {
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown,
     });
@@ -289,6 +300,7 @@ fn reading_source(
         app,
         count,
         camera,
+        driver,
         clock,
         record,
         ctx,
@@ -304,6 +316,13 @@ impl Reading {
         let mut camera = self.camera.lock().expect("the camera slot");
         let camera = camera.as_mut().expect("the camera is open");
         camera.deliver(&picture.picture(), at(millis));
+    }
+
+    /// Makes the virtual camera of the loop whose output last started
+    /// refuse every frame from now on: each is dropped, not sent.
+    fn refuse_frames(&self) {
+        let driver = self.driver.lock().expect("the driver slot");
+        driver.as_ref().expect("a virtual camera").set_room(false);
     }
 
     /// Sets the reader count and waits until the keeper reports it.
@@ -2471,6 +2490,7 @@ fn is_on(tree: &Tree, app: &App, id: &str) -> bool {
 }
 
 const AS_IS_ID: &str = "settings-face-lost-as-is";
+const FREEZE_ID: &str = "settings-face-lost-freeze";
 const FACE_LOST_GROUP: &str = "When no face is found";
 
 /// Tab until the node named `name` has the focus; panics after eight.
@@ -2547,6 +2567,10 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
 #[test]
 fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    // The face-lost group's lines push this item below the 588-point
+    // window in English: a mouse user scrolls to it first.
+    let name = app.strings.label("settings-margin-very-generous");
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
     choose_item(&ctx, &mut app, "settings-margin-very-generous");
     assert!(app.keeper.wait_for_turn(GUARD));
     assert!(seen.lock().expect("the list").is_empty(), "a loop started");
@@ -2592,9 +2616,32 @@ fn the_about_row_is_a_link_and_enter_opens_it() {
         press(&ctx, &mut app, "window-back");
         assert_eq!(app.screen, Screen::Settings, "{activate:?}");
     }
+    // With four face-lost options the link sits below the 588-point
+    // window, as in the pseudo locale: a mouse user scrolls to it first.
+    wheel_until_inside(&ctx, &mut app, &name);
     let at = centre_of(&ctx, &mut app, "settings-about");
     click(&ctx, at, |ui| app.both(ui));
     assert_eq!(app.screen, Screen::About);
+}
+
+/// Turns the mouse wheel over the list until the link named `name` lies
+/// wholly between the top bar and the window's bottom; panics after 20.
+fn wheel_until_inside(ctx: &egui::Context, app: &mut App, name: &str) {
+    wheel_until_node_inside(ctx, app, Role::Link, name);
+}
+
+/// As [`wheel_until_inside`], for the node of `role` named `name`.
+fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
+    for _ in 0..20 {
+        let tree = pass_of(ctx, app);
+        let (_, node) = node_of(&tree, role, name).expect("no node");
+        let rect = bounds(node);
+        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
+            return;
+        }
+        frame(ctx, wheel(-120.0), |ui| app.both(ui));
+    }
+    panic!("{name} cannot be reached");
 }
 
 #[test]
@@ -2689,15 +2736,16 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let groups = [
         (
             "settings-face-lost",
-            [
+            vec![
                 "settings-face-lost-blur",
                 "settings-face-lost-cover",
+                FREEZE_ID,
                 AS_IS_ID,
             ],
         ),
         (
             "settings-margin",
-            [
+            vec![
                 "settings-margin-generous",
                 "settings-margin-snug",
                 "settings-margin-very-generous",
@@ -2724,6 +2772,9 @@ fn the_settings_list_names_its_groups_and_items_for_a_screen_reader() {
     let (_, as_is) = node_of(&tree, Role::RadioButton, &label(AS_IS_ID)).expect("no item");
     let detail = label("settings-as-is-detail");
     assert_eq!(as_is.description(), Some(detail.as_str()));
+    let (_, freeze) = node_of(&tree, Role::RadioButton, &label(FREEZE_ID)).expect("no item");
+    let detail = label("settings-freeze-detail");
+    assert_eq!(freeze.description(), Some(detail.as_str()));
     assert!(tree.texts().contains(&label("settings-face-lost-note")));
     let (_, link) = node_of(&tree, Role::Link, &label("settings-about")).expect("no link");
     assert!(bounds(link).top() >= above, "the link is not last");
@@ -2747,6 +2798,7 @@ fn the_face_lost_group_shows_the_stored_choice() {
     let ids = [
         (FaceLost::Blur, "settings-face-lost-blur"),
         (FaceLost::Cover, "settings-face-lost-cover"),
+        (FaceLost::Freeze, FREEZE_ID),
         (FaceLost::AsIs, AS_IS_ID),
     ];
     for (stored, chosen_id) in ids {
@@ -2830,31 +2882,31 @@ fn still_covered(ctx: &egui::Context, app: &mut App, seen: &Starts, stored: Face
 
 #[test]
 fn show_as_is_is_not_chosen_by_an_arrow_alone() {
-    // One arrow from 가리기, down or right.
+    // One arrow from 멈추기, the item before 그대로 보여주기, down or right.
     for arrow in [Key::ArrowDown, Key::ArrowRight] {
-        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
         tab_to(&ctx, &mut app, FACE_LOST_GROUP);
         watched(&ctx, &mut app, key(arrow));
-        still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+        still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     }
-    // ArrowDown held from 흐리기: the first repeat stores 가리기, the
+    // ArrowDown held from 가리기: the first repeat stores 멈추기, the
     // second asks, the third reaches the pass that first shows the dialog.
-    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
     watched(&ctx, &mut app, pressed(Key::ArrowDown, false));
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
     assert!(app.confirm.is_none());
     watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
     assert!(app.confirm.is_some(), "the second did not ask");
     watched(&ctx, &mut app, pressed(Key::ArrowDown, true));
-    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     // Arrows after a click in the focused group.
     let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
-    choose_item(&ctx, &mut app, "settings-face-lost-cover");
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    choose_item(&ctx, &mut app, FREEZE_ID);
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
     watched(&ctx, &mut app, key(Key::ArrowDown));
-    still_covered(&ctx, &mut app, &seen, FaceLost::Cover);
+    still_covered(&ctx, &mut app, &seen, FaceLost::Freeze);
     // An accessibility client's click on the item.
     let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Blur));
     let tree = pass_of(&ctx, &mut app);
@@ -2935,7 +2987,35 @@ fn leaving_as_is_asks_nothing() {
     tab_to(&ctx, &mut app, FACE_LOST_GROUP);
     frame(&ctx, key(Key::ArrowUp), |ui| app.both(ui));
     assert!(app.confirm.is_none());
-    assert_eq!(app.saved.user, face_lost(FaceLost::Cover));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+}
+
+#[test]
+fn choosing_the_freeze_from_show_as_is_asks_nothing_and_reaches_the_keeper() {
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::AsIs));
+    choose_item(&ctx, &mut app, FREEZE_ID);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    let start = next_start(&app, &seen);
+    assert_eq!(start, face_lost(FaceLost::Freeze).pipeline(false));
+    assert_eq!(start.face_lost, FaceLostSetting::Freeze);
+    assert!(start.render.keep_covered);
+    let tree = pass_of(&ctx, &mut app);
+    assert!(is_on(&tree, &app, FREEZE_ID));
+}
+
+#[test]
+fn choosing_show_as_is_from_the_freeze_still_asks_first() {
+    let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
+    let tree = open_confirmation(&ctx, &mut app);
+    assert!(!is_on(&tree, &app, AS_IS_ID));
+    assert!(is_on(&tree, &app, FREEZE_ID));
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    press_button(&ctx, &mut app, "confirm-as-is-keep");
+    assert!(app.confirm.is_none());
+    assert_eq!(app.saved.user, face_lost(FaceLost::Freeze));
+    let freeze = face_lost(FaceLost::Freeze).pipeline(false);
+    assert_eq!(next_start(&app, &seen), freeze);
 }
 
 #[test]
@@ -3039,7 +3119,7 @@ fn focused_name(tree: &Tree) -> Option<String> {
 #[test]
 fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
     for arrow in [Key::ArrowRight, Key::ArrowDown] {
-        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Cover));
+        let (ctx, mut app, seen) = on_settings(face_lost(FaceLost::Freeze));
         tab_to(&ctx, &mut app, FACE_LOST_GROUP);
         frame(&ctx, pressed(arrow, false), |ui| app.both(ui));
         assert!(app.confirm.is_some(), "{arrow:?} did not ask");
@@ -3052,9 +3132,9 @@ fn a_held_arrow_does_not_move_the_focus_to_show_as_is() {
         assert_eq!(focused_name(&tree), Some(keep), "{arrow:?}");
         frame(&ctx, key(Key::Enter), |ui| app.both(ui));
         assert!(app.confirm.is_none(), "{arrow:?}: Enter did not close it");
-        assert_eq!(app.saved.user, face_lost(FaceLost::Cover), "{arrow:?}");
-        let cover = face_lost(FaceLost::Cover).pipeline(false);
-        assert_eq!(next_start(&app, &seen), cover, "{arrow:?}");
+        assert_eq!(app.saved.user, face_lost(FaceLost::Freeze), "{arrow:?}");
+        let freeze = face_lost(FaceLost::Freeze).pipeline(false);
+        assert_eq!(next_start(&app, &seen), freeze, "{arrow:?}");
     }
 }
 
@@ -4111,10 +4191,12 @@ fn scripted(
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
     let camera = CameraSlot::default();
+    let driver = DriverSlot::default();
     let clock = Arc::new(AtomicU64::new(0));
     let loops = ReadingSource {
         count: Arc::clone(&count),
         camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown: false,
     };
@@ -4131,6 +4213,7 @@ fn scripted(
         app,
         count,
         camera,
+        driver,
         clock,
         record,
         ctx: themed(),
@@ -4214,15 +4297,20 @@ fn try_again_starts_again_after_a_failed_start() {
     click_try_again(&mut run);
     await_running(&run);
     assert_eq!(starts.load(Ordering::SeqCst), 2);
-    // The picture comes back, and the row and its button are gone.
+    // The picture comes back, and the row and its button are gone. Each
+    // step waits for its own frame to be composed: the start-up neutral
+    // is composed before any pass asks for copies, so a count above zero
+    // alone says nothing about a frame the window could take.
     let mut millis = 0;
     while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
         millis += 300;
+        let view = run.app.keeper.view();
+        let before = view.status.map_or(0, |status| status.composed_frames);
         run.deliver(millis);
-        run.app.keeper.wait_for_view(
-            |view| view.status.is_some_and(|status| status.composed_frames > 0),
-            5,
-        );
+        await_view(&run, |view| {
+            view.status
+                .is_some_and(|status| status.composed_frames > before)
+        });
         pass_run(&mut run);
     }
     assert!(run.app.preview.picture_policy().is_some(), "no picture");
@@ -4368,11 +4456,16 @@ fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered
     show(&mut run);
     await_running(&run);
     deliver_until(&run, 300, |published| published == Some(AS_IS));
+    // A stop closes the camera before it stops the pipeline, and the loop
+    // may send one neutral frame in between; this test is about the case
+    // where the transport takes none, so the bare frame stays the last.
+    run.refuse_frames();
     // Settings ends the window's demand; with no reader the loop stops.
     *run.count.lock().expect("the count") = ReaderCount::Known(0);
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_run(&mut run);
     await_view(&run, |view| view.phase == crate::keeper::Phase::Idle);
+    assert_eq!(run.app.keeper.view().published, Some(AS_IS));
     steps
         .send(Step::Fail(CaptureErrorKind::Busy))
         .expect("sent");
@@ -4409,7 +4502,11 @@ fn try_again_on_the_bare_face_row_restarts_and_the_warning_stays_until_a_covered
     // Frames that are not bare go out: the warning goes.
     run.app.keeper.set_settings(settings());
     release.send(()).expect("released");
-    deliver_until(&run, 300, |published| published != Some(AS_IS));
+    // Waits for the covered frame itself: a frame in flight may still be
+    // composed under the old setting, but once a covered one is out none
+    // follows.
+    let blurred = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    deliver_until(&run, 300, |published| published == Some(blurred));
     let tree = pass_run(&mut run);
     let texts = tree.texts();
     assert!(

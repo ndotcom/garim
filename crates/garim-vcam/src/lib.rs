@@ -26,6 +26,7 @@ mod copy;
 pub mod fake;
 #[cfg(fuzzing)]
 pub mod fuzzing;
+pub mod helper;
 #[cfg(target_os = "linux")]
 #[expect(
     unsafe_code,

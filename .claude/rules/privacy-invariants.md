@@ -12,10 +12,18 @@ that weakens one needs an ADR and explicit user approval.
   it by a safety margin for the grace period.
 - `FaceNotFound`: a person is still segmented after the grace period. The
   output follows the user's setting: strong blur of the whole frame
-  (default), a whole-frame cover (a solid frame, or an image the user chose,
-  with no pixel of the camera picture), or show as is.
-  "Show as is" is the only setting under which a bare face is sent, and the
-  status line says so while it happens.
+  (default); a whole-frame cover (a solid frame, or a picture: a bundled
+  default or one the user chose; with no pixel of the camera picture);
+  the last covered frame held still; or show as is.
+  "The last covered frame held still" sends again a frame Garim's cover
+  already drew covered: only a frame in which every cover region came
+  from a detection in that same frame (none held or remembered), never
+  one sent under "show as is", never one older than 60 seconds; with no such frame the solid cover is sent and the
+  status says that. A face, or part of a face, that the frame did not
+  cover stays visible while it is held, which is the stated limit of
+  this setting.
+  "Show as is" is the only setting under which a bare face is sent on
+  purpose, and the status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the
   background effect.
 - `Neutral`: start-up, device switch, resolution change, wake from sleep,
@@ -67,6 +75,9 @@ that weakens one needs an ADR and explicit user approval.
   bounded size that is cleared on a new capture generation, freed when
   the track leaves, and never logged or written (maintainer,
   2026-12-01).
+- The freeze of ADR-0004's amendment keeps one covered output frame in
+  memory for re-sending, dropped in another capture generation and
+  never logged or written.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
@@ -87,7 +98,9 @@ that weakens one needs an ADR and explicit user approval.
 
 ## Review checklist (used by the privacy-reviewer subagent)
 1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
-   `FaceNotFound` with the setting "show as is")? Name the state transition.
+   `FaceNotFound` with the setting "show as is")? Can the held frame of
+   "the last covered frame held still" ever be a frame that was not sent
+   covered, or be older than its bound? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The host
    reading the ONNX Runtime library and the model from its own

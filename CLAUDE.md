@@ -15,8 +15,9 @@ open (the preview), and sleeps afterwards.
    found it is covered. A brief loss (head turn, hand, partial exit) holds
    and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
-   (default), a whole-frame cover (solid frame or a chosen image), or show
-   as is. Nobody in the picture: the scene
+   (default), a whole-frame cover (a solid frame or a picture), the last
+   covered frame held still (for at most 60 seconds, then the solid
+   cover), or show as is. Nobody in the picture: the scene
    passes through. Start-up, device changes and errors send a neutral
    frame; an error never falls through to the raw frame. Garim covers faces
    for appearance; it is not an anonymity tool and is never described as
@@ -117,10 +118,10 @@ Platform drivers are built separately and only on their OS:
   laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (four
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (five
   exceptions, in `main`, in a test-only counting allocator, in
-  `garim-app`'s `harden` module and one registry read in its `platform`
-  module, see `rust.md`).
+  `garim-app`'s `harden` module, and one registry read and one call
+  that opens an address in its `platform` module, see `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.

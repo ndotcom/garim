@@ -1515,6 +1515,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "garim-camera-helper"
+version = "0.0.0"
+dependencies = [
+ "garim-vcam",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "garim-capture"
 version = "0.0.0"
 dependencies = [
@@ -1570,6 +1579,7 @@ version = "0.0.0"
 dependencies = [
  "block2 0.6.2",
  "criterion",
+ "dirs",
  "dispatch2",
  "garim-core",
  "garim-vcam",

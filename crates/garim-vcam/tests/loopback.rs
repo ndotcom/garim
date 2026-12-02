@@ -6,15 +6,20 @@
 //! one at a time, as a user in group `video`, with v4l2loopback 0.15 or
 //! later loaded (`sudo modprobe v4l2loopback devices=0`),
 //! `v4l2loopback-ctl` and `v4l2-ctl` installed, and no other device
-//! labelled "Garim Camera":
+//! labelled "Garim Camera" (a device already there makes every row fail:
+//! the take and the helper then find two and refuse them as ambiguous;
+//! `v4l2loopback-ctl list` shows it). The helper's rows also need `flock`
+//! (util-linux):
 //!
 //! ```text
 //! cargo build --release -p garim-vcam --example loopback_feed
+//! cargo build --release -p garim-camera-helper
 //! cargo test --release -p garim-vcam --test loopback -- --ignored --test-threads=1
 //! ```
 //!
-//! The first line builds the child, `examples/loopback_feed.rs`, which
-//! `--test loopback` alone does not. Release, because a debug build of the
+//! The first two lines build the children, `examples/loopback_feed.rs` and
+//! the camera helper (the rows named after the helper's design, below),
+//! which `--test loopback` alone does not. Release, because a debug build of the
 //! child writes about five frames a second in the guest (60 frames took
 //! 12.9 s), with gaps past the module's 333 ms timeout, so the
 //! placeholder shows while it still runs; the tests refuse a debug build.
@@ -52,6 +57,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -169,26 +175,41 @@ fn run(command: &mut Command) -> Output {
 /// every source the binary was built from, and each must still exist and
 /// be no newer than the binary.
 fn example() -> PathBuf {
-    const REBUILD: &str =
-        "rebuild the example: cargo build --release -p garim-vcam --example loopback_feed";
+    fresh(
+        "examples/loopback_feed",
+        "rebuild the example: cargo build --release -p garim-vcam --example loopback_feed",
+    )
+}
+
+/// The built camera helper, found and refused as [`example`] is.
+fn helper_binary() -> PathBuf {
+    fresh(
+        "garim-camera-helper",
+        "rebuild the helper: cargo build --release -p garim-camera-helper",
+    )
+}
+
+/// `relative` in the first directory above this test's binary that has it,
+/// refused unless every source its dep-info file lists is no newer.
+fn fresh(relative: &str, rebuild: &str) -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let child = exe
         .ancestors()
-        .map(|dir| dir.join("examples/loopback_feed"))
+        .map(|dir| dir.join(relative))
         .find(|candidate| candidate.is_file())
-        .expect(REBUILD);
+        .expect(rebuild);
     let built = modified(&child);
     let info = std::fs::read_to_string(child.with_extension("d")).unwrap_or_else(|error| {
         panic!(
-            "{}: {error}; {REBUILD}",
+            "{}: {error}; {rebuild}",
             child.with_extension("d").display()
         )
     });
     for source in dep_info_sources(&info) {
         let time = std::fs::metadata(&source)
             .and_then(|meta| meta.modified())
-            .unwrap_or_else(|error| panic!("{source}: {error}; {REBUILD}"));
-        assert!(time <= built, "{source} is newer than the child; {REBUILD}");
+            .unwrap_or_else(|error| panic!("{source}: {error}; {rebuild}"));
+        assert!(time <= built, "{source} is newer than the child; {rebuild}");
     }
     child
 }
@@ -225,13 +246,48 @@ struct Feeder {
     /// Closing it ends the child cleanly.
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
+    /// The child's own configuration directory, when the feeder made one:
+    /// its camera reads the helper's holding lock there, so no lock of
+    /// the machine's own configuration directory is read.
+    _home: Option<Home>,
 }
 
 impl Feeder {
+    /// `loopback_feed` with a scratch configuration directory of its own,
+    /// where no helper holds a lock.
     fn start(colour: &str, extra: &[&str]) -> Feeder {
-        let mut child = Command::new(example())
+        let home = Home::new();
+        let mut command = Command::new(example());
+        command
             .arg(colour)
             .args(extra)
+            .env("XDG_CONFIG_HOME", &home.path);
+        Feeder::spawn(&mut command, Some(home))
+    }
+
+    /// `loopback_feed red` as a host the user starts beside the helper of
+    /// `home`: it reads that directory's holding lock, and holds that
+    /// directory's host lock (`garim.lock`) while it runs. The shell opens
+    /// the file on descriptor 9 for appending (made if missing, never
+    /// truncated, never closed before the feeder ends), `flock` locks that
+    /// descriptor exclusively, and the shell becomes `loopback_feed`,
+    /// which inherits it, as `flock(1)` describes for its descriptor form.
+    /// The child's id is the feeder's own, so killing it frees the lock.
+    fn start_as_host(home: &Home) -> Feeder {
+        let script = format!(
+            "exec 9>>'{}' && flock -n 9 && exec '{}' red",
+            home.host_lock().display(),
+            example().display()
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .env("XDG_CONFIG_HOME", &home.path);
+        Feeder::spawn(&mut command, None)
+    }
+
+    fn spawn(command: &mut Command, home: Option<Home>) -> Feeder {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -249,6 +305,7 @@ impl Feeder {
             stdin: child.stdin.take(),
             child,
             lines,
+            _home: home,
         }
     }
 
@@ -262,6 +319,24 @@ impl Feeder {
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => panic!("no line {wanted:?}"),
                 Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {wanted:?}"),
+            }
+        }
+    }
+
+    /// Waits for a line equal to `wanted`; every line before it. Fails on
+    /// `PATIENCE` or exit.
+    fn lines_until(&self, wanted: &str) -> Vec<String> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut before = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line == wanted => return before,
+                Ok(line) => before.push(line),
+                Err(RecvTimeoutError::Timeout) => panic!("no line {wanted:?}: {before:?}"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the child ended before {wanted:?}: {before:?}")
+                }
             }
         }
     }
@@ -510,7 +585,7 @@ impl Reader {
         }
         let _ = self.child.kill();
         self.child.wait().unwrap();
-        self.got
+        std::mem::take(&mut self.got)
     }
 
     /// Every frame of the stream, until it ends or none comes for
@@ -521,7 +596,16 @@ impl Reader {
         }
         let _ = self.child.kill();
         self.child.wait().unwrap();
-        self.got
+        std::mem::take(&mut self.got)
+    }
+}
+
+impl Drop for Reader {
+    /// Kills the reader and waits for it, so a row that fails while it
+    /// streams does not leave the device open for the next row.
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -967,4 +1051,647 @@ fn keep_format_left_set_does_not_stop_the_take() {
     let feeder = Feeder::start("red", &[]);
     feeder.wait_for("sent");
     assert_shows(&read_frames(&device, 3, &[]), RED);
+}
+
+// --- the camera helper ---------------------------------------------------
+//
+// The helper binary runs as a child in its own process group, which a
+// drop guard kills as a group, so a failed assertion leaves neither the
+// helper nor a host it started. Its configuration directory is a fresh
+// one under the system's temporary directory (`XDG_CONFIG_HOME`), where
+// the test holds the host's lock to play "a host runs". The stand-in host
+// is `loopback_feed`, started by the helper through `sh`: it prints its
+// process id, reads its standard input from a FIFO the test holds open
+// (closing it ends the host as a host that quits), and writes its lines to
+// standard error, which the helper passes on to the test with its own log.
+
+/// The start allowance the helper is given here; short, so a row waits
+/// for its end in seconds.
+const ALLOWANCE_MS: u64 = 1500;
+/// The helper's own figure for a failed take's retry (`TAKE_RETRY`).
+const TAKE_RETRY: Duration = Duration::from_secs(2);
+/// The helper's log line when it holds the device with the placeholder.
+/// These three are pinned against the helper's source text by
+/// `the_helper_log_lines_these_rows_match_are_its_own`, so a change of
+/// its wording fails there, not in a device row.
+const HELD: &str = "Garim Camera's device is held with the placeholder";
+/// Its line when it lets the device go to a host.
+const LET_GO: &str = "Garim Camera's device is let go to the host";
+/// Its line when another writer streams to the device.
+const WAITING: &str = "another writer feeds Garim Camera's device";
+/// The line the stand-in host's shell prints first.
+const HOST_STARTED: &str = "host-started pid=";
+
+#[test]
+fn the_helper_log_lines_these_rows_match_are_its_own() {
+    let helper = include_str!("../src/linux/helper.rs");
+    for line in [HELD, LET_GO, WAITING] {
+        assert!(helper.contains(&format!("\"{line}")), "{line:?}");
+    }
+}
+
+/// A configuration directory of the test's own, removed when dropped.
+struct Home {
+    path: PathBuf,
+}
+
+impl Home {
+    fn new() -> Home {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("garim-helper-test-{}-{unique}", std::process::id()));
+        // `dirs` ignores a relative `XDG_CONFIG_HOME` and falls back to
+        // `$HOME/.config`, the machine's own.
+        assert!(path.is_absolute(), "{}", path.display());
+        std::fs::create_dir_all(path.join("garim")).unwrap();
+        Home { path }
+    }
+
+    /// The host's one-instance lock file in this directory.
+    fn host_lock(&self) -> PathBuf {
+        self.path.join("garim/garim.lock")
+    }
+
+    /// Takes the host's one-instance lock as a running host does.
+    fn hold_host_lock(&self) -> std::fs::File {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.host_lock())
+            .unwrap();
+        file.try_lock().unwrap();
+        file
+    }
+
+    /// A FIFO the stand-in host reads, held open for writing by the test:
+    /// dropping the returned file ends the host's input.
+    fn host_input(&self) -> (PathBuf, std::fs::File) {
+        let fifo = self.path.join("host-input");
+        run(bounded("mkfifo").arg(&fifo));
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&fifo)
+            .unwrap();
+        (fifo, held)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A host command that only says it was started.
+fn idle_host() -> Vec<String> {
+    vec![
+        "sh".into(),
+        "-c".into(),
+        format!("echo {HOST_STARTED}$$ >&2"),
+    ]
+}
+
+/// The stand-in host: `loopback_feed red`, its input `fifo`.
+fn feeding_host(fifo: &Path) -> Vec<String> {
+    let script = format!(
+        "echo {HOST_STARTED}$$ >&2; exec '{}' red <'{}' >&2",
+        example().display(),
+        fifo.display()
+    );
+    vec!["sh".into(), "-c".into(), script]
+}
+
+/// A running helper in its own process group, killed with the group when
+/// dropped; every line of its standard error (its log and its hosts'
+/// lines) arrives on `lines` and is kept in `seen`. The lines come from
+/// two processes (the helper and the host), so their order says nothing:
+/// each text is searched in the whole record, from just after its own
+/// last match (`searched`).
+struct HelperRun {
+    child: Child,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+    /// For each text waited for, the index in `seen` after its last match.
+    searched: Vec<(&'static str, usize)>,
+}
+
+impl HelperRun {
+    fn start(home: &Home, host: &[String]) -> HelperRun {
+        HelperRun::start_with(home, ALLOWANCE_MS, host)
+    }
+
+    /// As [`HelperRun::start`], with a start allowance of `allowance_ms`.
+    fn start_with(home: &Home, allowance_ms: u64, host: &[String]) -> HelperRun {
+        let mut child = Command::new(helper_binary())
+            .env("XDG_CONFIG_HOME", &home.path)
+            .args(["--start-allowance-ms", &allowance_ms.to_string(), "--"])
+            .args(host)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        HelperRun {
+            child,
+            lines,
+            seen: Vec::new(),
+            searched: Vec::new(),
+        }
+    }
+
+    /// Where the next search for `text` starts in `seen`.
+    fn cursor(&self, text: &str) -> usize {
+        self.searched
+            .iter()
+            .find(|(searched, _)| *searched == text)
+            .map_or(0, |(_, from)| *from)
+    }
+
+    /// The first line containing `text` at or after its cursor in `seen`;
+    /// the cursor moves just past it.
+    fn next_seen(&mut self, text: &'static str) -> Option<String> {
+        let from = self.cursor(text);
+        let found = self.seen[from..]
+            .iter()
+            .position(|line| line.contains(text))?;
+        let index = from + found;
+        self.searched.retain(|(searched, _)| *searched != text);
+        self.searched.push((text, index + 1));
+        Some(self.seen[index].clone())
+    }
+
+    /// Waits for a line, seen already or arriving, that contains `wanted`
+    /// and comes after the line the last wait for `wanted` matched; the
+    /// line. Fails on `PATIENCE` or exit.
+    fn wait_for(&mut self, wanted: &'static str) -> String {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            self.seen.extend(self.lines.try_iter());
+            if let Some(line) = self.next_seen(wanted) {
+                return line;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(error) => panic!("no line with {wanted:?} ({error:?}): {:?}", self.seen),
+            }
+        }
+    }
+
+    /// Fails if a line that contains `unwanted`, past its last match, is
+    /// seen already or arrives within `within`.
+    fn assert_no_line(&mut self, unwanted: &'static str, within: Duration) {
+        let deadline = Instant::now() + within;
+        loop {
+            self.seen.extend(self.lines.try_iter());
+            if let Some(line) = self.next_seen(unwanted) {
+                panic!("{line:?} within {within:?}: {:?}", self.seen);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// How many lines so far, in the whole record, contain `text`.
+    fn count(&mut self, text: &str) -> usize {
+        self.seen.extend(self.lines.try_iter());
+        self.seen.iter().filter(|line| line.contains(text)).count()
+    }
+
+    /// Ends the helper alone with `SIGTERM`, as the service manager does,
+    /// and waits for it.
+    fn terminate(&mut self) {
+        signal(self.child.id(), libc::SIGTERM);
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for HelperRun {
+    /// Kills the whole group (the helper and every host it started, which
+    /// `Child::wait` cannot reap), reaps the helper, and returns only when
+    /// the group is gone, so the device can be deleted next. No polling:
+    /// every member holds the write end of the standard error pipe the
+    /// reader thread reads, so that thread meets the end of the file, and
+    /// `lines` disconnects, exactly when the last member has exited. Bounded
+    /// by `PATIENCE`; a drop cannot fail the row, so a group still there
+    /// then shows as the device's delete failing.
+    fn drop(&mut self) {
+        // The group's id is the helper's own (`process_group(0)`).
+        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: no pointer is passed; a group already gone answers
+            // `ESRCH`, ignored.
+            let _ = unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        let _ = self.child.wait();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "the helper's process group was still there after {PATIENCE:?}"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Sends `signal` to process `pid`.
+fn signal(pid: u32, signal: libc::c_int) {
+    let pid = libc::pid_t::try_from(pid).unwrap();
+    // SAFETY: no pointer is passed.
+    let sent = unsafe { libc::kill(pid, signal) };
+    assert_eq!(sent, 0, "kill({pid}, {signal})");
+}
+
+/// The stand-in host's process id, from its first line.
+fn host_pid(line: &str) -> u32 {
+    let (_, pid) = line.split_once(HOST_STARTED).unwrap();
+    pid.trim().parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_gets_the_placeholder_from_the_helper_alone() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let frames = read_frames(&device, 30, &[]);
+    assert!(
+        frames.iter().all(|frame| frame.whole(NEUTRAL)),
+        "{frames:?}"
+    );
+}
+
+/// The helper holds, a reader arrives, the helper starts the stand-in
+/// host once and lets go, and the host feeds; every byte the reader got is
+/// the placeholder's or the host's. Returned for the rows after it.
+fn the_host_feeds(device: &Device, home: &Home, fifo: &Path) -> (HelperRun, Reader, u32) {
+    let mut helper = HelperRun::start(home, &feeding_host(fifo));
+    helper.wait_for(HELD);
+    let mut reader = Reader::start(device, 150);
+    let started = helper.wait_for(HOST_STARTED);
+    helper.wait_for(LET_GO);
+    reader.wait_for_picture(RED);
+    assert_only_garims_bytes(&reader.got);
+    (helper, reader, host_pid(&started))
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_readers_arrival_runs_the_host_command_once_and_the_host_feeds() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let (fifo, _input) = home.host_input();
+    let (mut helper, reader, _) = the_host_feeds(&device, &home, &fifo);
+    let frames = reader.until(Instant::now() + Duration::from_millis(3 * ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert!(frames.iter().any(|frame| frame.counts.whole(RED)));
+    assert_eq!(helper.count(HOST_STARTED), 1, "{:?}", helper.seen);
+}
+
+/// How the stand-in host is ended in a row.
+enum HostEnd {
+    Exit,
+    Kill,
+    Stop,
+}
+
+/// The host feeds a streaming reader, is ended as `end` says, and the
+/// reader has the placeholder again within `PLACEHOLDER_WITHIN`; after an
+/// exit or a kill the helper takes the device back.
+fn placeholder_after_the_host(end: HostEnd, row: &str) {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let (fifo, input) = home.host_input();
+    let (mut helper, reader, pid) = the_host_feeds(&device, &home, &fifo);
+    let anchor = reader.anchor.expect("a red frame");
+    let takes_back = !matches!(end, HostEnd::Stop);
+    match end {
+        HostEnd::Exit => drop(input),
+        HostEnd::Kill => signal(pid, libc::SIGKILL),
+        HostEnd::Stop => signal(pid, libc::SIGSTOP),
+    }
+    let ended = Instant::now();
+    let frames = reader.finish();
+    assert_placeholder_follows(&frames[anchor..], ended, RED, row);
+    if takes_back {
+        helper.wait_for(HELD);
+    }
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn after_the_host_exits_the_reader_has_the_placeholder_again() {
+    placeholder_after_the_host(
+        HostEnd::Exit,
+        "after_the_host_exits_the_reader_has_the_placeholder_again",
+    );
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn after_the_host_is_killed_the_reader_has_the_placeholder_again() {
+    placeholder_after_the_host(
+        HostEnd::Kill,
+        "after_the_host_is_killed_the_reader_has_the_placeholder_again",
+    );
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn after_the_host_stops_writing_the_reader_has_the_placeholder_again() {
+    placeholder_after_the_host(
+        HostEnd::Stop,
+        "after_the_host_stops_writing_the_reader_has_the_placeholder_again",
+    );
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn with_the_host_lock_held_and_no_writer_the_helper_stays_out_past_the_allowance() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let _host = home.hold_host_lock();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let reader = Reader::start(&device, 300);
+    helper.wait_for(LET_GO);
+    helper.assert_no_line(HELD, Duration::from_millis(3 * ALLOWANCE_MS));
+    let _ = reader.until(Instant::now());
+    assert_eq!(helper.count(HOST_STARTED), 0, "{:?}", helper.seen);
+}
+
+/// The control set with `v4l2-ctl` after an earlier writer, as in
+/// `keep_format_left_set_does_not_stop_the_take`, and no writer: the
+/// helper takes the device, and a reader then gets the placeholder.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_device_left_with_keep_format_is_taken_by_the_helper() {
+    let device = Device::add(true, Some(4));
+    write_and_close(&device, 3);
+    run(bounded("v4l2-ctl").args(["-d", &device.path(), "-c", "keep_format=1"]));
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let frames = read_frames(&device, 10, &[]);
+    assert!(
+        frames.iter().all(|frame| frame.whole(NEUTRAL)),
+        "{frames:?}"
+    );
+}
+
+/// Opens of one node, seen by an inotify watch of the test's own.
+struct Opens {
+    inotify: std::os::fd::OwnedFd,
+}
+
+impl Opens {
+    fn watch(path: &str) -> Opens {
+        use std::os::fd::FromRawFd;
+        // SAFETY: no pointer; the call makes a new descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0, "inotify_init1");
+        // SAFETY: `fd` was just made and nothing else owns it.
+        let inotify = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let path = std::ffi::CString::new(path).unwrap();
+        // SAFETY: an open inotify descriptor and a live C string.
+        let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN) };
+        assert!(wd >= 0, "inotify_add_watch");
+        Opens { inotify }
+    }
+
+    /// How many opens arrive within `within` (a bounded `poll`, no sleep).
+    fn count_within(&self, within: Duration) -> usize {
+        use std::os::fd::AsRawFd;
+        let deadline = Instant::now() + within;
+        let mut opens = 0;
+        let mut buffer = [0u8; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return opens;
+            }
+            let mut entry = libc::pollfd {
+                fd: self.inotify.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+            // SAFETY: one live `pollfd` naming an open descriptor.
+            let ready = unsafe { libc::poll(&mut entry, 1, ms) };
+            if ready <= 0 {
+                continue;
+            }
+            // SAFETY: `buffer` is live and writable for its whole length.
+            let read = unsafe {
+                libc::read(
+                    self.inotify.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            opens += records(&buffer[..usize::try_from(read).unwrap_or(0)]);
+        }
+    }
+}
+
+/// The number of whole `inotify_event` records in `bytes`.
+fn records(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    let mut rest = bytes;
+    while let Some((header, after)) = rest.split_first_chunk::<16>() {
+        let len = u32::from_ne_bytes([header[12], header[13], header[14], header[15]]);
+        let len = usize::try_from(len).unwrap();
+        count += 1;
+        rest = after.get(len..).unwrap_or_default();
+    }
+    count
+}
+
+/// A stand-in feeds with no reader; the helper wants the device and must
+/// not open it while that writer streams. It is woken meanwhile by the
+/// host's lock file being written and closed, which makes it evaluate.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_writer_holding_the_device_is_not_opened_by_the_helper() {
+    let device = Device::add(true, Some(4));
+    let feeder = Feeder::start("red", &[]);
+    feeder.wait_for("sent");
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(WAITING);
+    let opens = Opens::watch(&device.path());
+    for _ in 0..3 {
+        drop(home.hold_host_lock());
+    }
+    let span = Duration::from_millis(ALLOWANCE_MS) + 2 * TAKE_RETRY;
+    assert_eq!(opens.count_within(span), 0, "{:?}", helper.seen);
+    assert_eq!(helper.count(HELD), 0, "{:?}", helper.seen);
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_second_helper_exits_at_once() {
+    let _device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut first = HelperRun::start(&home, &idle_host());
+    first.wait_for(HELD);
+    let second = bounded(&helper_binary().to_string_lossy())
+        .env("XDG_CONFIG_HOME", &home.path)
+        .args(["--"])
+        .args(idle_host())
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert_eq!(first.count(HOST_STARTED), 0);
+}
+
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn ending_the_helper_leaves_the_device_removable() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    helper.terminate();
+    run(bounded("udevadm").arg("settle"));
+    run(bounded("v4l2loopback-ctl").args(["delete", &device.number.to_string()]));
+}
+
+/// The stand-in host as a real host starts: it takes the host's lock (a
+/// `flock`, the kind the app's lock is) and then the device, through
+/// util-linux's `flock`, which holds the lock while `loopback_feed` runs.
+fn locking_host(home: &Home, fifo: &Path) -> Vec<String> {
+    let script = format!(
+        "echo {HOST_STARTED}$$ >&2; exec flock '{}' '{}' red <'{}' >&2",
+        home.host_lock().display(),
+        example().display(),
+        fifo.display()
+    );
+    vec!["sh".into(), "-c".into(), script]
+}
+
+/// The helper's allowance is 1 ms, so it is due to take the device back
+/// while the host it started is still taking its lock and the device: the
+/// helper's own take and the host's race. Whatever wins, every byte a
+/// streaming reader gets is the placeholder's or the host's, and the host
+/// feeds in the end (once it holds its lock the helper stays out).
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_host_taking_while_the_helper_retries_feeds_and_no_other_byte_is_seen() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let (fifo, _input) = home.host_input();
+    let mut helper = HelperRun::start_with(&home, 1, &locking_host(&home, &fifo));
+    helper.wait_for(HELD);
+    let mut reader = Reader::start(&device, 150);
+    helper.wait_for(HOST_STARTED);
+    reader.wait_for_picture(RED);
+    let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert_eq!(helper.count(HOST_STARTED), 1, "{:?}", helper.seen);
+}
+
+// --- a host beside the helper: resting ---------------------------------------
+//
+// The host is `loopback_feed` started by the test as the user starts Garim
+// (`Feeder::start_as_host`), holding the host lock of the helper's
+// directory; the helper's own host command is inert, so a started host
+// would show as `HOST_STARTED` and none may.
+
+/// The helper holds the device and nobody reads: a host started now rests
+/// instead of reporting the device held; a reader's arrival makes the
+/// helper let go (a host runs), and the host's next pass takes the device
+/// and feeds.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_host_started_while_the_helper_holds_rests_and_feeds_when_a_reader_comes() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let host = Feeder::start_as_host(&home);
+    // Rest, not a refusal first: no start reported the device held.
+    let before = host.lines_until("resting");
+    assert!(
+        before.iter().all(|line| !line.starts_with("start_error")),
+        "{before:?}"
+    );
+    let mut reader = Reader::start(&device, 300);
+    helper.wait_for(LET_GO);
+    host.wait_for_prefix("started ");
+    reader.wait_for_picture(RED);
+    let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert_eq!(helper.count(HOST_STARTED), 0, "{:?}", helper.seen);
+}
+
+/// A hand-over row: a reader already streams the helper's placeholder
+/// when the host starts, and the host lock's file exists, so opening it
+/// gives the helper no event; the host's first take, refused, opens and
+/// closes the node, which wakes the helper to let go, and the host feeds.
+/// It does not tell rest from waiting: a transport without rest, which
+/// tries again on every pass, passes it too.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_that_came_before_the_host_is_fed_once_the_host_starts() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    drop(std::fs::File::create(home.host_lock()).unwrap());
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let mut reader = Reader::start(&device, 600);
+    helper.wait_for(HOST_STARTED);
+    helper.wait_for(LET_GO);
+    // No host took its lock within the allowance: the helper takes back.
+    helper.wait_for(HELD);
+    let host = Feeder::start_as_host(&home);
+    host.wait_for_prefix("started ");
+    reader.wait_for_picture(RED);
+    let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert_eq!(helper.count(HOST_STARTED), 1, "{:?}", helper.seen);
+}
+
+/// Another program writes the device and the helper waits for it: the
+/// holding lock is free, so a host started now reads the device held, not
+/// resting.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_host_beside_a_foreign_writer_does_not_rest() {
+    let _device = Device::add(true, Some(4));
+    let foreign = Feeder::start("green", &[]);
+    foreign.wait_for("sent");
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(WAITING);
+    let host = Feeder::start_as_host(&home);
+    host.wait_for("start_error=WaitForDevice");
+    host.assert_no_line("resting", Duration::from_millis(ALLOWANCE_MS));
+    assert_eq!(helper.count(HELD), 0, "{:?}", helper.seen);
 }

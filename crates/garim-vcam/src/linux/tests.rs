@@ -105,8 +105,9 @@ fn allocations_in<T>(work: impl FnOnce() -> T) -> (T, usize) {
 /// `garim-app/src/test_log.rs` give (a per-thread subscriber lets another
 /// thread cache a callsite as never enabled; tokio-rs/tracing issues 3611
 /// and 2874). A `#[cfg(test)]` helper of another crate cannot be imported,
-/// so this follows the same approach.
-mod log_count {
+/// so this follows the same approach. The camera helper's tests
+/// (`helper`) count with it too: one test binary has one global subscriber.
+pub(super) mod log_count {
     use std::cell::Cell;
     use std::sync::OnceLock;
 
@@ -125,9 +126,9 @@ mod log_count {
 
     /// The WARN and INFO events logged on a thread while it counted.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub(super) struct Logged {
-        pub(super) warnings: usize,
-        pub(super) infos: usize,
+    pub(in crate::linux) struct Logged {
+        pub(in crate::linux) warnings: usize,
+        pub(in crate::linux) infos: usize,
         /// Of those, the ones that carried `version` or `version_errno`.
         pub(super) versioned: usize,
     }
@@ -141,7 +142,7 @@ mod log_count {
 
     /// Runs `body` and returns its result with the WARN and INFO events
     /// logged on this thread while it ran.
-    pub(super) fn count_logs<T>(body: impl FnOnce() -> T) -> (T, Logged) {
+    pub(in crate::linux) fn count_logs<T>(body: impl FnOnce() -> T) -> (T, Logged) {
         let installed = *INSTALLED
             .get_or_init(|| tracing::subscriber::set_global_default(CountOnThread).is_ok());
         assert!(
@@ -254,6 +255,9 @@ struct Shared {
     /// The module's version reads, counted apart from `log` so the calls of
     /// a take stay in the order the take makes them.
     version_reads: Cell<usize>,
+    /// The probes of the helper's holding lock, counted apart from `log`
+    /// for the same reason.
+    probes: Cell<usize>,
 }
 
 impl Shared {
@@ -539,11 +543,23 @@ struct Scripted {
     opens: VecDeque<Result<Answers, Errno>>,
     /// The module's version for each take in turn; past them, 0.15.3.
     versions: VecDeque<Result<ModuleVersion, Errno>>,
+    /// What the probe of the helper's holding lock answers, until changed;
+    /// `None` makes a probe panic, so a test that scripts no answer proves
+    /// no probe was made.
+    holding: Option<bool>,
+    /// Answers given first, one per probe, each becoming `holding`.
+    holding_next: VecDeque<bool>,
     next_id: usize,
     shared: Rc<Shared>,
 }
 
 impl Scripted {
+    /// The probe of the helper's holding lock answers `holds`.
+    fn helper_holds(mut self, holds: bool) -> Scripted {
+        self.holding = Some(holds);
+        self
+    }
+
     fn open_then(mut self, answer: Result<Answers, Errno>) -> Scripted {
         self.opens.push_back(answer);
         self
@@ -603,6 +619,15 @@ impl Nodes for Scripted {
         let answer = self.versions.pop_front();
         answer.unwrap_or_else(|| Ok(version("0.15.3\n")))
     }
+
+    fn helper_holds(&mut self) -> bool {
+        self.shared.probes.set(self.shared.probes.get() + 1);
+        if let Some(next) = self.holding_next.pop_front() {
+            self.holding = Some(next);
+        }
+        self.holding
+            .expect("a probe of the helper's lock that the test did not script")
+    }
 }
 
 /// One device labelled Garim Camera at `/dev/video10`.
@@ -611,6 +636,8 @@ fn device() -> Scripted {
         names: vec![(10, b"Garim Camera\n")],
         opens: VecDeque::new(),
         versions: VecDeque::new(),
+        holding: None,
+        holding_next: VecDeque::new(),
         next_id: 0,
         shared: Rc::new(Shared {
             log: RefCell::new(Vec::with_capacity(4096)),
@@ -618,6 +645,7 @@ fn device() -> Scripted {
             written: RefCell::new(Vec::with_capacity(YUYV_LEN)),
             open: Cell::new(0),
             version_reads: Cell::new(0),
+            probes: Cell::new(0),
         }),
     }
 }
@@ -755,7 +783,7 @@ fn assert_refused(script: Scripted, error: StageError, session: SessionState) ->
 /// `NotFeeding` (not absent, not `NotOwner`), readers `Unknown`, nothing
 /// written, every node closed.
 fn assert_held(script: Scripted) -> Rc<Shared> {
-    let (mut camera, shared) = camera(script);
+    let (mut camera, shared) = camera(script.helper_holds(false));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
     assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
@@ -977,7 +1005,8 @@ fn busy_buffers_leave_the_device_held() {
         .open_then(busy())
         .open_then(image())
         .open_then(busy())
-        .open_then(image());
+        .open_then(image())
+        .helper_holds(false);
     let (mut camera, shared) = camera(script);
     let ((), logged) = count_logs(|| {
         for _ in 0..2 {
@@ -1076,7 +1105,7 @@ fn a_refused_take_primes_nothing() {
             .refuse_subscribe(USAGE_UBUNTU, libc::EINVAL))),
     ];
     for script in refusals {
-        let (mut camera, shared) = camera(script);
+        let (mut camera, shared) = camera(script.helper_holds(false));
         assert!(camera.start().is_err());
         assert_eq!(shared.writes(), 0, "{:?}", shared.log());
     }
@@ -1214,7 +1243,8 @@ fn a_held_device_is_wait_for_device_on_every_start() {
     let script = device()
         .open_then(held())
         .open_then(held())
-        .open_then(held());
+        .open_then(held())
+        .helper_holds(false);
     let (mut camera, shared) = camera(script);
     let ((), logged) = count_logs(|| {
         for _ in 0..3 {
@@ -1230,7 +1260,7 @@ fn a_held_device_is_wait_for_device_on_every_start() {
 
 #[test]
 fn a_held_device_is_taken_by_a_later_start() {
-    let (mut camera, shared) = camera(device().open_then(held()));
+    let (mut camera, shared) = camera(device().open_then(held()).helper_holds(false));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     assert_eq!(camera.start(), Ok(()));
     assert_eq!(camera.signals().session(), SessionState::NotFeeding);
@@ -1609,7 +1639,7 @@ fn a_failure_at_any_step_writes_nothing_and_closes_every_node() {
 
 #[test]
 fn a_send_while_stopped_tries_nothing() {
-    let (mut camera, shared) = camera(device().open_then(held()));
+    let (mut camera, shared) = camera(device().open_then(held()).helper_holds(false));
     assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::NotFeeding));
     assert!(shared.log().is_empty(), "{:?}", shared.log());
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
@@ -1753,7 +1783,7 @@ fn a_queue_error_loses_the_device_and_the_next_start_takes_again() {
 
 #[test]
 fn a_queue_error_then_a_held_device_is_wait_for_device_not_absent() {
-    let (mut camera, _shared) = started(device());
+    let (mut camera, _shared) = started(device().helper_holds(false));
     with_answers(&camera, |answers| {
         answers.queues.push_back(Err(Errno(libc::EINVAL)));
     });
@@ -1835,7 +1865,7 @@ fn signals_are_written_in_order() {
     use ReaderCount::{Known, Unknown};
     use SessionState::{DriverAbsent, NotFeeding, Owner};
     use Written::{Readers, Session};
-    let mut script = device();
+    let mut script = device().helper_holds(false);
     script.names.clear();
     let (mut camera, _shared) = camera(script);
     let signals = camera.signals();
@@ -2087,7 +2117,10 @@ fn a_repeated_queue_error_is_warned_once() {
 
 #[test]
 fn the_held_state_is_logged_when_it_begins_and_ends() {
-    let script = device().open_then(held()).open_then(held());
+    let script = device()
+        .open_then(held())
+        .open_then(held())
+        .helper_holds(false);
     let (mut camera, shared) = camera(script);
     let ((), logged) = count_logs(|| {
         for _ in 0..2 {
@@ -2220,7 +2253,7 @@ fn an_unreadable_version_does_not_stop_the_take() {
 /// a node can have reads and opens nothing and allocates nothing.
 #[test]
 fn the_real_nodes_build_their_paths_without_allocating() {
-    let mut nodes = RealNodes;
+    let mut nodes = RealNodes::new(None);
     let (label, allocations) = allocations_in(|| RealNodes::label_is(u32::MAX, LABEL));
     assert_eq!(label, Err(Errno(libc::ENOENT)));
     assert_eq!(allocations, 0);
@@ -2250,9 +2283,250 @@ fn a_send_while_feeding_allocates_nothing() {
 
 #[test]
 fn a_send_while_stopped_allocates_nothing() {
-    let (mut camera, _shared) = camera(device().open_then(held()));
+    let (mut camera, _shared) = camera(device().open_then(held()).helper_holds(false));
     assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
     let (outcome, allocations) = allocations_in(|| send_neutral(&mut camera));
     assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
     assert_eq!(allocations, 0);
+}
+
+// --- resting while the camera helper holds the device -------------------------
+
+/// A camera whose first take finds the device held by a writer (the open
+/// succeeds, `S_FMT` is busy), with the helper's lock read as `holds`.
+fn held_with_lock(holds: bool) -> (Camera<Scripted>, Rc<Shared>) {
+    camera(device().open_then(held()).helper_holds(holds))
+}
+
+/// A camera that rests: its first start found the device held with the
+/// helper's lock held. The log and the signals' record are cleared.
+fn resting() -> (Camera<Scripted>, Rc<Shared>) {
+    let (mut camera, shared) = held_with_lock(true);
+    assert_eq!(camera.start(), Ok(()));
+    assert!(matches!(camera.state, State::Resting));
+    shared.clear();
+    shared.probes.set(0);
+    camera.signals().take_written();
+    (camera, shared)
+}
+
+#[test]
+fn a_device_held_by_the_helper_starts_resting() {
+    use ReaderCount::Known;
+    use SessionState::{NotFeeding, Owner};
+    use Written::{Readers, Session};
+    let (mut camera, shared) = held_with_lock(true);
+    let signals = camera.signals();
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(signals.session(), SessionState::Owner);
+    assert_eq!(signals.readers(), ReaderCount::Known(0));
+    let written = [Session(NotFeeding), Session(Owner), Readers(Known(0))];
+    assert_eq!(signals.take_written(), written);
+    assert_nothing_written_and_closed(&shared);
+    assert_eq!(shared.probes.get(), 1);
+    assert!(camera.held.is_none(), "resting is not held");
+}
+
+#[test]
+fn a_device_held_by_another_writer_is_not_resting() {
+    let (mut camera, shared) = held_with_lock(false);
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+    assert!(matches!(camera.state, State::Stopped));
+    assert_eq!(shared.probes.get(), 1);
+}
+
+/// The helper's camera carries no lock (`LoopbackCamera::for_helper`), so
+/// its probe reads free: a held take is a wait, and `held()` says so.
+#[test]
+fn a_held_take_whose_probe_reads_free_waits_for_the_device() {
+    let (mut camera, _shared) = held_with_lock(false);
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert!(camera.held.is_some());
+}
+
+/// A refusal at the opener limit opened nothing, so no close woke the
+/// helper: not a rest, and the lock is not even probed.
+#[test]
+fn a_take_held_at_the_opener_limit_does_not_rest() {
+    let script = device().open_then(Err(Errno(libc::EBUSY)));
+    let (mut camera, shared) = camera(script.helper_holds(true));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+    assert_eq!(shared.probes.get(), 0);
+    assert!(matches!(camera.state, State::Stopped));
+}
+
+/// The image-role reopen opened and closed once before its second open
+/// met the opener limit: that close wakes the helper, so it rests.
+#[test]
+fn a_take_held_at_the_limit_after_an_image_role_reopen_rests() {
+    let script = device()
+        .open_then(Ok(Answers::default().image_role()))
+        .open_then(Err(Errno(libc::EBUSY)))
+        .helper_holds(true);
+    let (mut camera, shared) = camera(script);
+    assert_eq!(camera.start(), Ok(()));
+    assert!(matches!(camera.state, State::Resting));
+    assert_eq!(shared.probes.get(), 1);
+}
+
+#[test]
+fn entering_rest_follows_an_open_and_close_of_the_node() {
+    let (mut camera, shared) = held_with_lock(true);
+    assert_eq!(camera.start(), Ok(()));
+    let log = shared.log();
+    let opened = log.iter().position(|call| *call == Call::Open(10));
+    let closed = log.iter().position(|call| *call == Call::Close(0));
+    assert!(opened.is_some() && opened < closed, "{log:?}");
+    assert_eq!(shared.open.get(), 0);
+}
+
+#[test]
+fn a_start_while_the_helper_still_holds_writes_no_signal_and_opens_nothing() {
+    let (mut camera, shared) = resting();
+    let ((), logged) = count_logs(|| assert_eq!(camera.start(), Ok(())));
+    assert_eq!(camera.signals().take_written(), []);
+    assert_eq!(shared.log(), []);
+    assert_eq!(shared.probes.get(), 1);
+    assert_eq!((logged.infos, logged.warnings), (0, 0));
+}
+
+#[test]
+fn a_resting_start_opens_no_node_however_many_passes() {
+    let (mut camera, shared) = resting();
+    for _ in 0..100 {
+        assert_eq!(camera.start(), Ok(()));
+    }
+    assert_eq!(shared.log(), []);
+    assert_eq!(shared.probes.get(), 100);
+    assert_eq!(camera.signals().session(), SessionState::Owner);
+}
+
+#[test]
+fn a_start_after_the_helper_let_go_writes_not_feeding_then_takes() {
+    use SessionState::NotFeeding;
+    use Written::{Readers, Session};
+    let (mut camera, shared) = resting();
+    camera.nodes.holding = Some(false);
+    assert_eq!(camera.start(), Ok(()));
+    let written = [Session(NotFeeding), Readers(ReaderCount::Unknown)];
+    assert_eq!(camera.signals().take_written(), written);
+    assert!(matches!(camera.state, State::Feeding { .. }));
+    assert_eq!(shared.log()[..2], [Call::Labelled, Call::Open(10)]);
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.signals().session(), SessionState::Owner);
+}
+
+/// The lock reads free without the helper's own release: a helper that
+/// died, whose lock the kernel freed with its descriptors.
+#[test]
+fn a_helper_that_died_while_holding_is_followed_by_a_take() {
+    let (mut camera, _shared) = resting();
+    camera.nodes.holding = Some(false);
+    assert_eq!(camera.start(), Ok(()));
+    assert!(matches!(camera.state, State::Feeding { .. }));
+}
+
+#[test]
+fn a_foreign_writer_after_the_helper_let_go_reads_held() {
+    let (mut camera, shared) = resting();
+    camera.nodes.holding = Some(false);
+    camera.nodes.opens.push_back(held());
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::NotFeeding);
+    assert_eq!(camera.signals().readers(), ReaderCount::Unknown);
+    assert!(camera.held.is_some());
+    assert!(matches!(camera.state, State::Stopped));
+    assert_eq!(
+        shared.probes.get(),
+        2,
+        "the resting probe, then the held take's"
+    );
+}
+
+#[test]
+fn a_driver_that_went_while_resting_reads_missing() {
+    let (mut camera, _shared) = resting();
+    camera.nodes.holding = Some(false);
+    camera.nodes.names.clear();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.signals().session(), SessionState::DriverAbsent);
+    assert_eq!(camera.signals().readers(), ReaderCount::Known(0));
+    assert!(matches!(camera.state, State::Stopped));
+}
+
+/// Rest clears the held state without its line, so another writer found
+/// after it is logged again.
+#[test]
+fn a_writer_found_after_rest_is_logged_afresh() {
+    let script = device()
+        .open_then(held())
+        .open_then(held())
+        .open_then(held());
+    let (mut camera, _shared) = camera(script);
+    // Pass 1's take, pass 2's take, pass 3's resting probe; then sticky.
+    camera.nodes.holding_next.extend([false, true, false]);
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.start(), Ok(()));
+    assert!(matches!(camera.state, State::Resting));
+    assert!(camera.held.is_none());
+    let ((), logged) = count_logs(|| assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE)));
+    assert_eq!((logged.infos, logged.warnings), (1, 0));
+}
+
+/// One line on entering rest; none while it lasts; none of "another
+/// writer" at all.
+#[test]
+fn a_resting_start_logs_once() {
+    let (mut camera, _shared) = held_with_lock(true);
+    let ((), logged) = count_logs(|| {
+        for _ in 0..5 {
+            assert_eq!(camera.start(), Ok(()));
+        }
+    });
+    assert_eq!((logged.infos, logged.warnings), (1, 0));
+}
+
+/// The helper let go, but its lock is held again when the take that
+/// followed finds the device held: rest again, with its one line and no
+/// "another writer" line.
+#[test]
+fn leaving_rest_into_a_held_take_with_the_lock_held_again_rests_again_without_a_writer_line() {
+    let (mut camera, shared) = resting();
+    camera.nodes.opens.push_back(held());
+    // The resting probe reads free; the held take's probe reads held.
+    camera.nodes.holding_next.extend([false, true]);
+    let ((), logged) = count_logs(|| assert_eq!(camera.start(), Ok(())));
+    assert!(matches!(camera.state, State::Resting));
+    assert_eq!(shared.probes.get(), 2);
+    assert_eq!(shared.count(|call| matches!(call, Call::Open(_))), 1);
+    assert_eq!((logged.infos, logged.warnings), (1, 0));
+}
+
+#[test]
+fn a_send_while_resting_writes_nothing_and_allocates_nothing() {
+    let (mut camera, shared) = resting();
+    let mut frame = picture([1, 2, 3, 255]);
+    let (outcome, allocations) = allocations_in(|| send_picture(&mut camera, &mut frame));
+    assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
+    assert_eq!(allocations, 0);
+    assert_eq!(shared.log(), []);
+    assert_eq!(shared.probes.get(), 0, "a send never probes");
+    assert_eq!(camera.signals().take_written(), []);
+}
+
+#[test]
+fn stop_from_resting_releases_nothing() {
+    use Written::{Readers, Session};
+    let (mut camera, shared) = resting();
+    camera.stop();
+    assert!(matches!(camera.state, State::Stopped));
+    assert_eq!(shared.log(), []);
+    let written = [
+        Session(SessionState::NotFeeding),
+        Readers(ReaderCount::Unknown),
+    ];
+    assert_eq!(camera.signals().take_written(), written);
 }

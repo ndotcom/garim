@@ -181,13 +181,20 @@ STDMETHODIMP Filter::Stop() noexcept {
 // only clears the run event, and the thread parks before its next GetBuffer.
 // Either way the frames source lets go of the section now, whatever the
 // thread is blocked in.
+// committed_ counts the step out of Stopped, before Commit so that a
+// renderer asking QueryAccept inside Commit gets the strict answer, and only
+// that step: Paused -> Paused and Running -> Paused change nothing.
 HRESULT Filter::pause_locked() noexcept {
   source_.suspend();
-  if (state_ == State_Stopped && allocator_) {
-    const HRESULT hr = allocator_->Commit();
-    if (FAILED(hr)) {
-      debug_log(L"commit failed: 0x%08lx", static_cast<unsigned long>(hr));
-      return hr;
+  if (state_ == State_Stopped) {
+    ++committed_;
+    if (allocator_) {
+      const HRESULT hr = allocator_->Commit();
+      if (FAILED(hr)) {
+        --committed_; // still stopped
+        debug_log(L"commit failed: 0x%08lx", static_cast<unsigned long>(hr));
+        return hr;
+      }
     }
   }
   ResetEvent(run_event_.get());
@@ -246,12 +253,17 @@ STDMETHODIMP Filter::Run(REFERENCE_TIME start) noexcept {
 // Called on the streaming thread itself (a sink that stops the filter from
 // inside Receive), it cannot join: it returns at once, and the thread ends
 // after that Receive returns, since its run is no longer the current one.
+// The stop that left a non-stopped state ends the commitment pause_locked
+// counted, as its last step.
 bool Filter::stop_streaming() noexcept {
   UniqueHandle thread;
   ComPtr<IMemAllocator> allocator;
   bool on_streaming_thread = false;
+  bool was_streaming = false;
   {
     ExclusiveLock lock(lock_);
+    // Of two racing stops only the first sees a non-stopped state.
+    was_streaming = state_ != State_Stopped;
     state_ = State_Stopped;
     ++generation_;
     ResetEvent(run_event_.get());
@@ -276,6 +288,16 @@ bool Filter::stop_streaming() noexcept {
   }
   if (thread && !on_streaming_thread) {
     WaitForSingleObject(thread.get(), INFINITE);
+  }
+  // Last, after Decommit and the join: QueryAccept stays strict while a
+  // renderer still holds the stream (asked inside Decommit, or from a
+  // Receive that the join waits for), as the base classes' CBaseFilter::Stop
+  // sets m_State only after its pins' Inactive has decommitted and joined.
+  // The probe's stop-waits pass and connect_test's Decommit test show part
+  // of this order; a Receive asking while the join waits has no
+  // deterministic test, so review keeps the order.
+  if (was_streaming) {
+    --committed_;
   }
   return on_streaming_thread;
 }
@@ -497,9 +519,9 @@ void Filter::stamp(IMediaSample *sample, Stream &s) noexcept {
 // when its format changed. Garim follows the base classes, the reference
 // most cameras are built on; setting a type on every sample would copy an
 // AM_MEDIA_TYPE per tick (their CMediaSample::SetMediaType allocates a copy
-// with CreateMediaType). That QueryAccept answers S_OK for a format the
-// stream then does not switch to is issue #175. Paths, lines and commits
-// are in README.md, "Behaviour".
+// with CreateMediaType). While it streams, QueryAccept admits only the
+// stream's own type, so no such proposal is promised. Paths, lines and
+// commits are in README.md, "Behaviour".
 HRESULT Filter::deliver(Stream &s, uint64_t index) noexcept {
   ComPtr<IMediaSample> sample;
   HRESULT hr = s.allocator->GetBuffer(&sample, nullptr, nullptr, 0);
@@ -659,6 +681,7 @@ HRESULT Filter::Pin::try_connect(IPin *receive, Requested requested,
   filter_.allocator_ = allocator;
   filter_.format_ = requested.format;
   filter_.interval_ = requested.interval;
+  filter_.stream_type_ = pack_stream_type(requested.format, requested.interval);
   debug_log(L"connected: format %d, interval %lld",
             static_cast<int>(requested.format),
             static_cast<long long>(requested.interval));
@@ -792,9 +815,26 @@ STDMETHODIMP Filter::Pin::QueryId(LPWSTR *id) noexcept {
   return S_OK;
 }
 
+// While an allocator commitment is in force (committed_), only the type of
+// the stream that runs: the stream never switches format, and a type a
+// renderer attaches to a sample is not read (deliver). While stopped, any
+// type of the three formats: the pin can be reconnected with it, which is
+// what a pass-through filter does after an S_OK (the base classes'
+// CTransInPlaceOutputPin). README.md, "Behaviour", has the sources. No
+// lock, no allocation, no call out: a renderer may ask from inside Commit,
+// which runs under lock_.
 STDMETHODIMP Filter::Pin::QueryAccept(const AM_MEDIA_TYPE *type) noexcept {
   if (type == nullptr) {
     return E_POINTER;
+  }
+  // The count before the word, both sequentially consistent; not to be
+  // relaxed (filter.h, committed_).
+  if (filter_.committed_.load() > 0) {
+    const uint64_t stream = filter_.stream_type_.load();
+    return describes_stream(*type, static_cast<Format>(stream & 0xff),
+                            static_cast<REFERENCE_TIME>(stream >> 8))
+               ? S_OK
+               : S_FALSE;
   }
   return validate_requested(*type) ? S_OK : S_FALSE;
 }
@@ -845,6 +885,8 @@ STDMETHODIMP Filter::Pin::SetFormat(AM_MEDIA_TYPE *type) noexcept {
   }
   filter_.format_ = requested->format;
   filter_.interval_ = requested->interval;
+  filter_.stream_type_ =
+      pack_stream_type(requested->format, requested->interval);
   debug_log(L"format set: %d, interval %lld",
             static_cast<int>(requested->format),
             static_cast<long long>(requested->interval));

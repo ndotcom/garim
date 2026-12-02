@@ -105,6 +105,7 @@ pub fn render(colour: Bgr) -> RenderSettings {
         colour,
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
+        keep_covered: false,
     }
 }
 

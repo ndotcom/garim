@@ -9,8 +9,9 @@
 //! is then blended onto the fill already in `out`.
 
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
-    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
+    CaptureGeneration, CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FREEZE_BOUND,
+    FaceLostSetting, Frame, FrameMut, FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery,
+    Stage, StageError, WholeFrameFill,
 };
 
 use crate::artwork::{self, CoverArtwork, Picture};
@@ -96,6 +97,18 @@ impl Span {
 /// when the cover is built), it draws the solid cover colour, which holds
 /// no camera pixel either. [`WholeFrameFill::Solid`] ignores the picture.
 ///
+/// `FaceLostSetting::Freeze` (마지막 화면에서 멈추기): with
+/// [`RenderSettings::keep_covered`], the cover keeps a copy of the last
+/// frame it drew `Covered` in which every region was a face detected in
+/// that frame, after the draw succeeded; never a `Holding`, `FaceNotFound`
+/// or `NoPerson` frame, and never after an `Err`. Under the freeze it sends
+/// that copy while it is of the frame's capture generation and at most
+/// [`FREEZE_BOUND`] older by capture time; otherwise it draws the solid
+/// cover colour over every pixel and calls
+/// [`CoverInput::drew_solid_instead`]. Either way no pixel of the current
+/// camera frame is read. A new capture generation drops the copy. The copy
+/// can hold a face, or part of one, that its frame did not cover.
+///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
 /// (<https://github.com/ndotcom/garim/issues/49>).
@@ -110,6 +123,30 @@ pub struct FrameCover {
     /// The mask tinted with `settings.colour`, premultiplied BGRA.
     tinted_mask: Box<[u8]>,
     slots: Slots,
+    /// The frame kept for the freeze; `None` without `keep_covered`.
+    kept: Option<Kept>,
+}
+
+/// The last frame [`FrameCover`] drew `Covered` with every region a face
+/// detected in that frame (only those carry landmarks), for
+/// `FaceLostSetting::Freeze`. Output pixels only, never the camera's
+/// alone; memory only, never logged or written anywhere but the output.
+struct Kept {
+    /// Tightly packed BGRA rows of the cover's size, alpha 0xFF.
+    pixels: Box<[u8]>,
+    /// The kept frame's capture generation and time; `None` while nothing
+    /// is kept.
+    from: Option<(CaptureGeneration, CaptureTime)>,
+}
+
+impl Kept {
+    /// The kept pixels when they are of `generation` and at most
+    /// [`FREEZE_BOUND`] older than `time`, `time` not before them.
+    fn for_frame(&self, generation: CaptureGeneration, time: CaptureTime) -> Option<&[u8]> {
+        let (kept_generation, kept_time) = self.from?;
+        let age = time.checked_duration_since(kept_time)?;
+        (kept_generation == generation && age <= FREEZE_BOUND).then_some(&self.pixels[..])
+    }
 }
 
 impl FrameCover {
@@ -128,6 +165,15 @@ impl FrameCover {
         let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
         let row_bytes = width.checked_mul(4).ok_or(FATAL)?;
         let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
+        let kept = if settings.keep_covered {
+            let len = row_bytes.checked_mul(rows).ok_or(FATAL)?;
+            Some(Kept {
+                pixels: vec![0; len].into_boxed_slice(),
+                from: None,
+            })
+        } else {
+            None
+        };
         let mut tinted_mask = vec![0; 4 * (artwork.mask.side() as usize).pow(2)].into_boxed_slice();
         artwork::tint_into(&artwork.mask, settings.colour, &mut tinted_mask);
         if artwork
@@ -152,14 +198,21 @@ impl FrameCover {
             artwork,
             tinted_mask,
             slots: Slots::new(),
+            kept,
         })
     }
 
     /// Replaces the settings; the next frame drawn uses them. A new colour
-    /// re-tints the mask in place, without allocating.
+    /// re-tints the mask in place, without allocating. Turning
+    /// `keep_covered` off frees the kept frame; turning it on here makes no
+    /// buffer, so nothing is kept and the freeze draws the solid cover until
+    /// a new cover is built.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
+        }
+        if !settings.keep_covered {
+            self.kept = None;
         }
         self.settings = settings;
     }
@@ -188,6 +241,7 @@ impl FrameCover {
             PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs) | PolicyOutput::NoPerson => {
                 copy_picture(&frame, out)
             }
+            PolicyOutput::FaceNotFound(FaceLostSetting::Freeze) => self.draw_freeze(input, out),
             // `compose` never calls a cover for it.
             PolicyOutput::Neutral => Err(RETRY),
         }
@@ -210,6 +264,52 @@ impl FrameCover {
                 fill(out, span, self.settings.colour.pixel())
             }
         }
+    }
+
+    /// The kept frame when it may be sent for this frame, else the solid
+    /// fill over every pixel, reported to `compose`. Reads no pixel of the
+    /// camera frame, only its generation and time.
+    fn draw_freeze(
+        &self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        let frame = input.frame();
+        let kept = self.kept.as_ref();
+        match kept.and_then(|k| k.for_frame(frame.generation(), frame.time())) {
+            Some(pixels) => copy_rows(pixels, self.row_bytes, out),
+            None => {
+                let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
+                fill(out, span, self.settings.colour.pixel())?;
+                input.drew_solid_instead();
+                Ok(())
+            }
+        }
+    }
+
+    /// Keeps `out`'s pixels when the frame was drawn `Covered` with every
+    /// region a face detected in this frame and the setting asks for it.
+    /// Called only after a draw that succeeded.
+    fn keep_if_all_detected(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
+        let all_detected = input.policy() == PolicyOutput::Covered
+            && input.regions().iter().all(|r| r.landmarks().is_some());
+        let Some(kept) = self.kept.as_mut() else {
+            return;
+        };
+        if !(self.settings.keep_covered && all_detected) {
+            return;
+        }
+        let frame = input.frame();
+        for (y, to) in (0..self.size.height()).zip(kept.pixels.chunks_exact_mut(self.row_bytes)) {
+            match out.row_mut(y) {
+                Some(from) if from.len() == to.len() => to.copy_from_slice(from),
+                _ => {
+                    kept.from = None;
+                    return;
+                }
+            }
+        }
+        kept.from = Some((frame.generation(), frame.time()));
     }
 
     fn draw_region(
@@ -273,10 +373,18 @@ impl Cover for FrameCover {
             return Err(RESTART);
         }
         self.slots.begin(frame.generation());
+        if let Some(kept) = self.kept.as_mut()
+            && kept
+                .from
+                .is_some_and(|(generation, _)| generation != frame.generation())
+        {
+            kept.from = None;
+        }
         let drawn = self.draw(input, &mut out);
         self.slots.end();
         drawn?;
         self.zero_non_pixel_bytes(&mut out);
+        self.keep_if_all_detected(input, &mut out);
         Ok(())
     }
 }
@@ -351,4 +459,53 @@ pub(crate) fn fill(out: &mut FrameMut<'_>, span: Span, pixel: [u8; 4]) -> Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artwork::Artwork;
+    use crate::settings::{Bgr, EmojiChoice, MosaicSize};
+    use std::sync::Arc;
+
+    fn settings(keep_covered: bool) -> RenderSettings {
+        RenderSettings {
+            style: CoverStyle::WholeFace,
+            colour: Bgr {
+                blue: 1,
+                green: 2,
+                red: 3,
+            },
+            mosaic: MosaicSize::Medium,
+            emoji: EmojiChoice::default(),
+            keep_covered,
+        }
+    }
+
+    fn cover(keep_covered: bool) -> FrameCover {
+        let picture = Arc::new(Artwork::new(1, vec![0; 4]).unwrap());
+        let artwork = CoverArtwork {
+            mask: Arc::clone(&picture),
+            emoji: std::array::from_fn(|_| Arc::clone(&picture)),
+            whole_frame: None,
+        };
+        let size = FrameSize::new(8, 6).unwrap();
+        FrameCover::new(size, settings(keep_covered), artwork).unwrap()
+    }
+
+    #[test]
+    fn without_the_setting_no_buffer_is_held() {
+        assert!(cover(false).kept.is_none());
+        let kept = cover(true).kept.unwrap();
+        assert_eq!((kept.pixels.len(), kept.from), (8 * 6 * 4, None));
+    }
+
+    #[test]
+    fn turning_the_setting_off_frees_the_buffer() {
+        let mut cover = cover(true);
+        cover.set_settings(settings(false));
+        assert!(cover.kept.is_none());
+        cover.set_settings(settings(true));
+        assert!(cover.kept.is_none());
+    }
 }
