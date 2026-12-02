@@ -177,6 +177,7 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             install_theme(&cc.egui_ctx, &parts);
             let keeper =
                 Keeper::spawn(parts.source, parts.user.pipeline(parts.whole_frame_picture))?;
+            crate::spike_menu::start_threads(&cc.egui_ctx, keeper.spike_peek());
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
@@ -618,6 +619,7 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
             self.tell_tray_unseen(now.0, reported);
         } else {
+            crate::spike_menu::DRAWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Read before anything is painted, against the focus of the
             // last pass: this pass's Escape has already dropped it.
             if first_escape(ui) && !self.dialog_open() && self.focused_at_end.is_none() {
@@ -1194,6 +1196,7 @@ fn paint_sub(
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::spike_menu::LOGIC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.on_logic(ctx, Instant::now());
     }
 

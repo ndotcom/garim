@@ -88,16 +88,24 @@ fn open_window(
         .map_or_else(UserSettings::default, settings::load);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
-    // The system's answer is passed in as a value; the source does not ask
-    // the `platform` module.
-    let source = garim_app::source::RealSource::new(paths).with_reader_demand(
-        garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
-    );
+    // Spike only: `fake` builds no real source at all (no camera, no model,
+    // no reader watch).
+    let (whole_frame_picture, source): (bool, Box<dyn garim_app::keeper::LoopSource>) =
+        if garim_app::spike_menu::fake() {
+            (false, Box::new(garim_app::spike_menu::FakeSource))
+        } else {
+            // The system's answer is passed in as a value; the source does not ask
+            // the `platform` module.
+            let source = garim_app::source::RealSource::new(paths).with_reader_demand(
+                garim_app::platform::reader_demand(garim_app::platform::SYSTEM),
+            );
+            (source.has_whole_frame_picture(), Box::new(source))
+        };
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,
-        whole_frame_picture: source.has_whole_frame_picture(),
-        source: Box::new(source),
+        whole_frame_picture,
+        source,
         user,
         save_path,
         // Asked here, once, before the window opens: on Linux the read may

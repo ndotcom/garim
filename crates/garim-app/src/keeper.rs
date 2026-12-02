@@ -878,6 +878,7 @@ impl Keeper {
     /// window is being painted, and counts as shown for the keeper's lease
     /// ([`PASS_LEASE`] unless [`Timing::pass_lease`] says otherwise).
     pub fn shown(&self, now: Instant) {
+        crate::spike_menu::SHOWN.fetch_add(1, Ordering::Relaxed);
         let mut state = self.shared.lock();
         let was_shown = window_shown(state.last_pass, now, self.shared.pass_lease);
         state.last_pass = Some(now);
@@ -943,6 +944,15 @@ impl Keeper {
         state.settings = settings;
         state.settings_dirty = true;
         self.shared.poke(state);
+    }
+
+    /// Spike only (branch `spike/menu-loop-passes`): a handle another thread
+    /// reads the phase and generation through, live even while the window
+    /// makes no pass.
+    pub fn spike_peek(&self) -> KeeperPeek {
+        KeeperPeek {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// What the window needs for one pass. Never waits behind a start, a
@@ -1039,6 +1049,21 @@ impl Keeper {
             .unwrap_or_else(PoisonError::into_inner);
         drop(state);
         !wait.timed_out()
+    }
+}
+
+/// Spike only: reads the keeper's phase and generation from any thread.
+/// Holds the shared state, not the keeper, so dropping it quits nothing.
+#[derive(Clone)]
+pub struct KeeperPeek {
+    shared: Arc<Shared>,
+}
+
+impl KeeperPeek {
+    /// The keeper's phase and generation now, under the state's short lock.
+    pub fn phase_generation(&self) -> (Phase, u64) {
+        let state = self.shared.lock();
+        (state.phase, state.generation)
     }
 }
 
