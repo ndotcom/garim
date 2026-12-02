@@ -9,7 +9,8 @@
 //! V4L2 open to its capture thread (`video_capture_device_linux.cc` L61,
 //! L84-86). The caller waits at most [`Bounds::open`] (10 s, the Windows
 //! backend's bound) for the answer; a thread that answers later tears down
-//! what it built. A thread stuck in an ioctl that never returns keeps the
+//! what it built, and once the caller has given up the open stops at its
+//! next step. A thread stuck in an ioctl that never returns keeps the
 //! guard, so every later open in this process is `Busy` until restart.
 //! The wake pipe is made on the caller's thread before the device is
 //! opened, not after the buffers are queued: the caller must be able to
@@ -31,16 +32,35 @@
 //! (`v4l2_capture_delegate.cc` L1110-1113): `ENODEV` as `NotFound`, the
 //! rest as `Other`.
 //! After the stream ends the thread tears the device down at once (so the
-//! camera is released and its light goes off) and parks on the wake pipe
-//! until the camera drops, keeping the publisher, so the receivers'
-//! timeout hook keeps reporting the error.
+//! camera is released and its light goes off) and parks on the wake pipe,
+//! keeping the publisher, so the receivers' timeout hook keeps reporting
+//! the error.
+//!
+//! The wake pipe carries two things: the camera's drop (the `closing`
+//! flag, then a byte and the write end closed) and a reopen request (the
+//! cause in `pending`, then a byte; ADR-0013). After a wake the thread
+//! drains the pipe and then reads the flags, so a flag set after the drain
+//! leaves its byte for the next turn; OBS's udev thread wakes the same way,
+//! a flag looked at after a wake on an eventfd in its `poll`
+//! (`plugins/linux-v4l2/v4l2-udev.c` L122, L160, L187 at obs-studio
+//! 6b65810), though it wakes only once, to exit. A request is read only
+//! after a wake, so the frame path is unchanged; a stream that is woken
+//! stays open, and a request that does not act costs one turn. A reopen
+//! that acts runs on this thread, which keeps the one-camera guard and
+//! the publisher: the device is torn down, `capture(Timeout)` goes into
+//! every mailbox, and the device is opened again by the one open path,
+//! which gives up between its steps once the camera is closing. Which
+//! camera is opened is `reopen_device`'s. Every failure of a reopen is an
+//! ended stream, its error through the receivers.
 //!
 //! Teardown is the drop of values the thread owns, in Chromium's order
 //! (`v4l2_capture_delegate.cc` L1203-1218): the publisher (closing every mailbox), then `STREAMOFF`, the
-//! unmapping, `REQBUFS(0)` and `close` of the device, then the wake pipe's
-//! read end, then the guard, and last the "closed" answer the camera's
-//! drop waits at most [`Bounds::close`] for (ADR-0008) before detaching.
-//! A panic anywhere on the thread drops the same values in the same order.
+//! unmapping, `REQBUFS(0)` and `close` of the device, then the closing
+//! flag (and the wake pipe's write end, if the camera's drop has not taken
+//! it), the read end, then the guard, and last the "closed" answer the
+//! camera's drop waits at most [`Bounds::close`] for (ADR-0008) before
+//! detaching. A panic anywhere on the thread drops the same values in the
+//! same order.
 //!
 //! `V4L2_EVENT_SOURCE_CHANGE` is not subscribed to: a resolution change
 //! reaches the loop as frames whose length no longer fits, which are
@@ -48,19 +68,19 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use garim_core::{CaptureErrorKind, FrameSize, StageError};
+use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, Stage, StageError};
 
 use super::calls::{Calls, Errno, Fd, Mapping, Ready, WakeRead, WakeWrite};
 use super::choose::{Chosen, choose_mode};
 use super::mjpeg::Decoder;
-use super::nodes::{OpenNode, open_camera};
+use super::nodes::{Identity, OpenNode, list_cameras, open_camera, video_nodes};
 use super::sys::{
     BUF_FLAG_ERROR, BUF_TYPE_VIDEO_CAPTURE, Buffer, CAP_TIMEPERFRAME, COLORSPACE_BT2020,
     COLORSPACE_DCI_P3, COLORSPACE_JPEG, COLORSPACE_REC709, COLORSPACE_SMPTE240M, FIELD_ANY, Format,
@@ -68,7 +88,7 @@ use super::sys::{
     RequestBuffers, StreamParm, VIDEO_MAX_FRAME, YCBCR_ENC_601, YCBCR_ENC_709, YCBCR_ENC_BT2020,
     YCBCR_ENC_DEFAULT, YCBCR_ENC_SMPTE240M, YCBCR_ENC_XV601, YCBCR_ENC_XV709, Zeroed,
 };
-use crate::capture::{ActiveFormat, CaptureRequest, Diagnostics};
+use crate::capture::{ActiveFormat, CaptureRequest, Diagnostics, ReopenCause, Reopener};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, Publisher, TimeoutHook, hand_off};
 use crate::open_guard::OpenGuard;
@@ -86,8 +106,87 @@ const MIN_BUFFERS: u32 = 2;
 /// `Other`: such a turn returns at once, so without a bound it would spin.
 const MAX_IDLE_TURNS: u32 = 10;
 
+/// How long after a reopen's stream started (`STREAMON` returned) "no
+/// frame and no error yet" still counts as starting. This is the macOS
+/// backend's figure (`macos/reopen.rs`, `WARM_UP`) and must change with
+/// it; until a module shared by both backends holds it, each keeps its
+/// own copy. Not measured on Linux: the test guests have no camera, so
+/// the time from `STREAMON` to a real camera's first frame is a hands-on
+/// row. The precedents are the macOS figure's: libwebrtc on Android counts
+/// from the session being ready and, after 4000 ms with no frame, reports
+/// the camera as frozen without restarting it
+/// (`CAMERA_FREEZE_REPORT_TIMOUT_MS`,
+/// `sdk/android/api/org/webrtc/CameraVideoCapturer.java` L112 at webrtc
+/// db2fab0); Blink's frame monitor waits 100 frame intervals, 3.33 s at
+/// 30 fps, for a first frame (`third_party/blink/renderer/modules/
+/// mediastream/video_track_adapter.cc` L58 at chromium be84007). Chromium
+/// on Linux disagrees: it restarts the stream after one 1000 ms poll
+/// timeout and reports an error after ten in a row
+/// (`media/capture/video/linux/v4l2_capture_delegate.cc` L67-69 at
+/// chromium be84007); 1 s is not taken, since a camera slow to start would
+/// be torn down while starting. OBS on Linux waits 5 frame periods, then
+/// logs, and restarts only when the user turned that on
+/// (`plugins/linux-v4l2/v4l2-input.c` L199-231 at obs-studio 6b65810).
+pub(crate) const WARM_UP: Duration = Duration::from_secs(4);
+
+/// The counts a reopen that acted took at its reset, and when its session
+/// began.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Acted {
+    pub(crate) published: u64,
+    pub(crate) failed: u64,
+    pub(crate) began: CaptureTime,
+}
+
+/// Whether a reopen is under way at `now`: one is `requested` (queued or
+/// running, with no bound), or one `acted` and neither count has moved
+/// since and the warm-up has not passed. A clock read earlier than
+/// `began` counts as inside the warm-up. Pure: nothing clears it, so a
+/// paused reader cannot leave it standing.
+pub(crate) fn reopening(
+    requested: bool,
+    acted: Option<Acted>,
+    published: u64,
+    failed: u64,
+    now: CaptureTime,
+) -> bool {
+    requested
+        || acted.is_some_and(|acted| {
+            published == acted.published
+                && failed == acted.failed
+                && now
+                    .checked_duration_since(acted.began)
+                    .is_none_or(|since| since < WARM_UP)
+        })
+}
+
+/// A cause's strength when requests are merged: the user's beats a
+/// device's, which beats a permission change. 0 is "none".
+pub(crate) fn rank(cause: ReopenCause) -> u8 {
+    match cause {
+        ReopenCause::Permission => 1,
+        ReopenCause::Device => 2,
+        ReopenCause::User => 3,
+    }
+}
+
 fn other() -> StageError {
     StageError::capture(CaptureErrorKind::Other)
+}
+
+/// The capture kind of `error`; `Other` for an error of another stage,
+/// which the backend never makes.
+fn kind_of(error: StageError) -> CaptureErrorKind {
+    match error.stage {
+        Stage::Capture(kind) => kind,
+        _ => CaptureErrorKind::Other,
+    }
+}
+
+/// A lock whose holders only store or copy a whole value, so a poisoned
+/// one still holds a whole value.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How long the caller waits for the capture thread.
@@ -109,12 +208,15 @@ impl Bounds {
     };
 }
 
-/// What the capture thread and the camera's owner share: atomics only.
-#[derive(Default)]
+/// What the capture thread, the camera's owner, the receivers' timeout
+/// hook and the reopen handles share. The thread holds `opened` and
+/// `acted` only to store a value, never across a system call; `wake` is
+/// held across a non-blocking `write` and a `close`.
 pub(crate) struct Shared {
     /// 0 while streaming, else the code of the kind the stream ended with.
     ended: AtomicU8,
-    /// A buffer the device was given has been dequeued.
+    /// A buffer the device was given has been dequeued since the last
+    /// open.
     seen: AtomicBool,
     pool_drops: AtomicU64,
     /// Frames skipped for `bytesused` zero or beyond the mapping, or
@@ -124,9 +226,106 @@ pub(crate) struct Shared {
     flagged: AtomicU64,
     /// Frames skipped: a Motion-JPEG frame the decoder refuses.
     undecoded: AtomicU64,
+    /// The publisher's counters (`handoff.rs`), taken before the
+    /// publisher moves to the capture thread.
+    published: Arc<AtomicU64>,
+    mark: Arc<AtomicU64>,
+    failed: Arc<AtomicU64>,
+    /// The camera's drop has begun, or the capture thread has gone.
+    closing: AtomicBool,
+    /// The strongest cause asked and not yet taken ([`rank`]; 0 none).
+    pending: AtomicU8,
+    /// The wake pipe's write end; `None` once it was taken to be closed.
+    wake: Mutex<Option<WakeWrite>>,
+    /// What the last successful reopen gave, for the diagnostics; `None`
+    /// until one has.
+    opened: Mutex<Option<Opened>>,
+    /// The reopen that acted and has not been answered.
+    acted: Mutex<Option<Acted>>,
 }
 
 impl Shared {
+    /// The state for a stream whose frames `publisher` hands over, woken
+    /// through `wake`.
+    pub(crate) fn new(publisher: &Publisher, wake: Option<WakeWrite>) -> Shared {
+        Shared {
+            ended: AtomicU8::new(0),
+            seen: AtomicBool::new(false),
+            pool_drops: AtomicU64::new(0),
+            skipped: AtomicU64::new(0),
+            flagged: AtomicU64::new(0),
+            undecoded: AtomicU64::new(0),
+            published: publisher.published(),
+            mark: publisher.mark(),
+            failed: publisher.failed(),
+            closing: AtomicBool::new(false),
+            pending: AtomicU8::new(0),
+            wake: Mutex::new(wake),
+            opened: Mutex::new(None),
+            acted: Mutex::new(None),
+        }
+    }
+
+    /// Queues a reopen for `cause` and wakes the capture thread: the
+    /// stronger of it and the cause already asked stays. Nothing once
+    /// closing. The write is made under the end's lock, which the camera's
+    /// drop takes the end out under before closing it, so no request ever
+    /// writes to a descriptor closed meanwhile. Never blocks: the pipe is
+    /// non-blocking and a full pipe already wakes.
+    fn ask<C: Calls>(&self, calls: &C, cause: ReopenCause) {
+        if self.closing.load(SeqCst) {
+            return;
+        }
+        self.pending.fetch_max(rank(cause), SeqCst);
+        if let Some(end) = lock(&self.wake).as_ref()
+            && let Err(Errno(errno)) = calls.wake(end)
+        {
+            tracing::debug!(errno, "waking the capture thread for a reopen failed");
+        }
+    }
+
+    /// The fact of [`Reopener::reopening`] at `now`. `pending` is read
+    /// before the acted half: a pass records that half before `pending`
+    /// is cleared. Takes no lock the thread holds across a system call.
+    fn under_way(&self, now: CaptureTime) -> bool {
+        if self.closing.load(SeqCst) {
+            return false;
+        }
+        self.pending.load(SeqCst) != 0 || self.warming(now)
+    }
+
+    /// A reopen acted and the stream has not answered it by `now`, inside
+    /// the warm-up ([`reopening`] with nothing requested).
+    fn warming(&self, now: CaptureTime) -> bool {
+        let acted = *lock(&self.acted);
+        let published = self.published.load(SeqCst);
+        let failed = self.failed.load(SeqCst);
+        reopening(false, acted, published, failed, now)
+    }
+
+    /// Whether a request acts at `now`: never once closing, never while
+    /// frames arrive (one handed over since the last error, timeout or
+    /// reopen), never while a reopen that acted warms up unanswered;
+    /// otherwise for every cause. V4L2 has no interruption, and every end
+    /// of a stream is an error the publisher counts, which answers a
+    /// warm-up.
+    fn acts(&self, now: CaptureTime) -> bool {
+        let delivering = self.published.load(SeqCst) > self.mark.load(SeqCst);
+        !self.closing.load(SeqCst) && !delivering && !self.warming(now)
+    }
+
+    /// The receivers' timeout hook: no frame has arrived since this
+    /// timeout, then the error the stream ended with, if it ended.
+    fn on_timeout(&self) -> Option<StageError> {
+        // `fetch_max`, not a store: this runs on a receiver's thread, and
+        // a count loaded before the capture thread's `fail` raised the
+        // mark must not lower it again, or an ended stream would read as
+        // delivering and the next request would do nothing (as the macOS
+        // silence check's `mark_at`).
+        self.mark.fetch_max(self.published.load(SeqCst), SeqCst);
+        self.ended()
+    }
+
     fn end(&self, kind: CaptureErrorKind) {
         let code = if kind == CaptureErrorKind::NotFound {
             1
@@ -178,28 +377,50 @@ pub(crate) struct Opened {
 /// [`Bounds::close`], then detaches it.
 pub(crate) struct Running<C: Calls + Clone + 'static> {
     calls: C,
-    wake: Option<WakeWrite>,
     closed: Receiver<()>,
     thread: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
+    /// What the first open gave; a reopen's is in `shared`.
     opened: Opened,
     close_bound: Duration,
 }
 
 impl<C: Calls + Clone + 'static> Running<C> {
+    /// The two halves of [`Reopener`] over this camera. Both hold its
+    /// state weakly; `ask` only queues and writes one byte, `reopening`
+    /// reads atomics, copies a small value and reads the clock.
+    pub(crate) fn reopener(&self) -> Reopener {
+        let asked = Arc::downgrade(&self.shared);
+        let read = Weak::clone(&asked);
+        let calls = self.calls.clone();
+        let clock = self.calls.clone();
+        Reopener {
+            ask: Box::new(move |cause| {
+                if let Some(shared) = asked.upgrade() {
+                    shared.ask(&calls, cause);
+                }
+            }),
+            reopening: Arc::new(move || {
+                read.upgrade()
+                    .is_some_and(|shared| shared.under_way(clock.now()))
+            }),
+        }
+    }
+
     /// What the camera has seen. Each skipped frame is counted once, by
     /// the first check it fails: the error flag (`flagged`), then
     /// `bytesused` and YUYV's length (`out_of_bounds`), then the
     /// Motion-JPEG decode (`undecoded`). `late_drops` and `unknown_code`
     /// are always 0 (V4L2 reports neither).
     pub(crate) fn diagnostics(&self) -> Diagnostics {
+        let opened = lock(&self.shared.opened).unwrap_or(self.opened);
         let seen = self.shared.seen.load(Relaxed);
-        let code = self.opened.active.code;
+        let code = opened.active.code;
         Diagnostics {
-            active: self.opened.active,
+            active: opened.active,
             requested_code: code,
             last_buffer_code: seen.then_some(code),
-            last_matrix: self.opened.colour.matrix.filter(|_| seen),
+            last_matrix: opened.colour.matrix.filter(|_| seen),
             pool_drops: self.shared.pool_drops.load(Relaxed),
             late_drops: 0,
             unknown_code: 0,
@@ -212,28 +433,44 @@ impl<C: Calls + Clone + 'static> Running<C> {
 
 impl<C: Calls + Clone + 'static> Drop for Running<C> {
     fn drop(&mut self) {
-        if let (Some(wake), Some(thread)) = (self.wake.take(), self.thread.take()) {
-            stop(&self.calls, wake, &self.closed, thread, self.close_bound);
-        }
+        let thread = self.thread.take();
+        stop(
+            &self.calls,
+            &self.shared,
+            &self.closed,
+            thread,
+            self.close_bound,
+        );
     }
 }
 
-/// Wakes the thread and closes the write end, which makes the read end
-/// report hang-up, so the thread is told even when the write fails; then
-/// waits at most `bound` for the thread's end and joins it, or detaches it.
+/// Ends the camera: from here on a request does nothing and an open in
+/// progress gives up at its next step; under the lock a request writes
+/// under, the write end is taken out, written to and closed, which makes
+/// the read end report hang-up, so the thread is told even when the write
+/// fails. Then, when there is a thread, waits at most `bound` for its end
+/// and joins it, or detaches it.
 fn stop<C: Calls>(
     calls: &C,
-    wake: WakeWrite,
+    shared: &Shared,
     closed: &Receiver<()>,
-    thread: JoinHandle<()>,
+    thread: Option<JoinHandle<()>>,
     bound: Duration,
 ) {
-    if let Err(Errno(errno)) = calls.wake(&wake) {
-        tracing::debug!(errno, "waking the capture thread failed");
+    shared.closing.store(true, SeqCst);
+    let mut wake = lock(&shared.wake);
+    if let Some(end) = wake.take() {
+        if let Err(Errno(errno)) = calls.wake(&end) {
+            tracing::debug!(errno, "waking the capture thread failed");
+        }
+        if let Err(Errno(errno)) = calls.close_wake(end) {
+            tracing::debug!(errno, "closing the capture wake pipe failed");
+        }
     }
-    if let Err(Errno(errno)) = calls.close_wake(wake) {
-        tracing::debug!(errno, "closing the capture wake pipe failed");
-    }
+    drop(wake);
+    let Some(thread) = thread else {
+        return;
+    };
     match closed.recv_timeout(bound) {
         Ok(()) | Err(RecvTimeoutError::Disconnected) => {
             // A panic on the thread was already logged by the hook.
@@ -245,24 +482,31 @@ fn stop<C: Calls>(
     }
 }
 
-/// Opens the camera at `node` on a capture thread and starts streaming.
-/// Fails with `Busy` while another camera of this process is open (or a
-/// thread still holds one), `FormatNotOffered` when no YUYV or Motion-JPEG
-/// mode crops to the output, the device's own error kind for a refused
-/// call, and `Other` for buffers that cannot be allocated or when the
-/// thread does not answer within `bounds.open`.
+/// Opens the camera at `node` on a capture thread and starts streaming;
+/// a user's reopen that finds no camera at `node` lists the nodes under
+/// `root` for the default one. Fails with `Busy` while another camera of
+/// this process is open (or a thread still holds one), `FormatNotOffered`
+/// when no YUYV or Motion-JPEG mode crops to the output, the device's own
+/// error kind for a refused call, and `Other` for buffers that cannot be
+/// allocated or when the thread does not answer within `bounds.open`.
 pub(crate) fn start<C: Calls + Clone + 'static>(
     calls: C,
     node: PathBuf,
+    root: PathBuf,
     request: CaptureRequest,
     bounds: Bounds,
 ) -> Result<(Running<C>, Vec<FrameReceiver>), StageError> {
     let guard = OpenGuard::acquire()?;
-    let shared = Arc::new(Shared::default());
-    let hook_shared = Arc::clone(&shared);
-    let hook: TimeoutHook = Arc::new(move || hook_shared.ended());
+    // The hook needs the state, which needs the publisher's counters: the
+    // cell is set once, right after both exist (as the macOS backend's
+    // `new_hand_off`).
+    let cell: Arc<OnceLock<Weak<Shared>>> = Arc::new(OnceLock::new());
+    let hook_cell = Arc::clone(&cell);
+    let hook: TimeoutHook = Arc::new(move || hook_cell.get()?.upgrade()?.on_timeout());
     let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
-    let (read, wake) = calls.wake_pipe().map_err(|_| other())?;
+    let (read, write) = calls.wake_pipe().map_err(|_| other())?;
+    let shared = Arc::new(Shared::new(&publisher, Some(write)));
+    let _ = cell.set(Arc::downgrade(&shared));
     let read = WakeEnd {
         calls: calls.clone(),
         read,
@@ -272,6 +516,7 @@ pub(crate) fn start<C: Calls + Clone + 'static>(
     let thread = Thread {
         calls: calls.clone(),
         node,
+        root,
         request,
         publisher,
         wake: read,
@@ -284,39 +529,35 @@ pub(crate) fn start<C: Calls + Clone + 'static>(
         .name(String::from("garim-capture"))
         .spawn(move || capture_thread(thread));
     let Ok(handle) = spawned else {
-        let _ = calls.close_wake(wake);
+        stop(&calls, &shared, &closed, None, bounds.close);
         return Err(other());
     };
-    match opened_rx.recv_timeout(bounds.open) {
+    let failed = match opened_rx.recv_timeout(bounds.open) {
         Ok(Ok(opened)) => {
             let running = Running {
                 calls,
-                wake: Some(wake),
                 closed,
                 thread: Some(handle),
                 shared,
                 opened,
                 close_bound: bounds.close,
             };
-            Ok((running, receivers))
+            return Ok((running, receivers));
         }
-        Ok(Err(error)) => {
-            stop(&calls, wake, &closed, handle, bounds.close);
-            Err(error)
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            stop(&calls, wake, &closed, handle, bounds.close);
-            Err(other())
-        }
+        Ok(Err(error)) => error,
+        Err(RecvTimeoutError::Disconnected) => other(),
         Err(RecvTimeoutError::Timeout) => {
             tracing::warn!("opening a capture device did not finish in time");
-            // From here a late answer cannot be sent: the thread tears
-            // down at once, before streaming (or turning it off again).
+            // From here a late answer cannot be sent, and the open gives up
+            // at its next step: the thread tears down at once, before
+            // streaming (or turning it off again).
             drop(opened_rx);
-            stop(&calls, wake, &closed, handle, Duration::ZERO);
-            Err(other())
+            stop(&calls, &shared, &closed, Some(handle), Duration::ZERO);
+            return Err(other());
         }
-    }
+    };
+    stop(&calls, &shared, &closed, Some(handle), bounds.close);
+    Err(failed)
 }
 
 /// The wake pipe's read end, closed when dropped.
@@ -337,6 +578,8 @@ impl<C: Calls> Drop for WakeEnd<C> {
 struct Thread<C: Calls> {
     calls: C,
     node: PathBuf,
+    /// Where the device nodes are (`/dev`).
+    root: PathBuf,
     request: CaptureRequest,
     publisher: Publisher,
     wake: WakeEnd<C>,
@@ -346,50 +589,280 @@ struct Thread<C: Calls> {
     shared: Arc<Shared>,
 }
 
+/// What stays fixed for the capture thread's life, for the reopen.
+struct Fixed<'a, C: Calls> {
+    calls: &'a C,
+    root: &'a Path,
+    request: CaptureRequest,
+    shared: &'a Shared,
+}
+
+impl<'a, C: Calls> Fixed<'a, C> {
+    /// [`open_device`] with this thread's request and closing flag.
+    fn open(&self, node: &Path, expect: Option<&Identity>) -> Result<Device<'a, C>, StageError> {
+        let closing = &self.shared.closing;
+        open_device(self.calls, node, self.request, closing, expect)
+    }
+}
+
+/// The camera a reopen opens: the node of the last successful open and
+/// what it answered there.
+struct Camera {
+    node: PathBuf,
+    identity: Option<Identity>,
+}
+
+/// The capture thread's state across turns. Fields drop in order: the
+/// publisher first, so every receiver is closed before the device's
+/// teardown, which may block.
+struct Live<'a, C: Calls> {
+    publisher: Publisher,
+    device: Option<Device<'a, C>>,
+    /// Turns in a row that returned at once without a frame; kept across
+    /// wakes, so a stream of empty wakes cannot hold the bound off.
+    idle_turns: u32,
+}
+
+/// Set on the capture thread's way out, whatever the reason: from then on
+/// the camera reads as closing, so `ask` does nothing and `reopening`
+/// answers `false`; the wake pipe's write end, if the camera's drop has
+/// not taken it yet, is closed under its lock, so no request writes to a
+/// pipe whose reader is gone.
+struct Gone<'a, C: Calls> {
+    calls: &'a C,
+    shared: &'a Shared,
+}
+
+impl<C: Calls> Drop for Gone<'_, C> {
+    fn drop(&mut self) {
+        self.shared.closing.store(true, SeqCst);
+        if let Some(end) = lock(&self.shared.wake).take()
+            && let Err(Errno(errno)) = self.calls.close_wake(end)
+        {
+            tracing::debug!(errno, "closing the capture wake pipe failed");
+        }
+    }
+}
+
 fn capture_thread<C: Calls>(thread: Thread<C>) {
     // Locals drop in reverse: the stream (publisher, then the device's
-    // teardown), the wake pipe's read end, the guard, and last the
-    // "closed" sender, whose drop is the answer `stop` waits for.
+    // teardown), the closing flag, the wake pipe's read end, the guard, and
+    // last the "closed" sender, whose drop is the answer `stop` waits for.
     let _closed = thread.closed;
     let _guard = thread.guard;
     let wake = thread.wake;
+    let _gone = Gone {
+        calls: &thread.calls,
+        shared: &thread.shared,
+    };
     let publisher = thread.publisher;
-    let opening = || open_device(&thread.calls, &thread.node, thread.request);
+    let fixed = Fixed {
+        calls: &thread.calls,
+        root: &thread.root,
+        request: thread.request,
+        shared: &thread.shared,
+    };
+    let mut camera = Camera {
+        node: thread.node,
+        identity: None,
+    };
+    let Some(device) = first_open(&fixed, &mut camera, &thread.opened) else {
+        return;
+    };
+    let mut live = Live {
+        publisher,
+        device: Some(device),
+        idle_turns: 0,
+    };
+    loop {
+        match turn(&mut live, &fixed, &wake.read) {
+            Turn::PollFailed => break,
+            // The device was released; the next turn parks.
+            Turn::Ended => continue,
+            Turn::Woken => {}
+        }
+        fixed.calls.drain(&wake.read);
+        if fixed.shared.closing.load(SeqCst) {
+            break;
+        }
+        after_wake(&mut live, &mut camera, &fixed);
+    }
+}
+
+/// The first open, answered to `start`: the device, or `None` when it
+/// failed or `start` stopped waiting (the device's drop then turns
+/// streaming off again).
+fn first_open<'a, C: Calls>(
+    fixed: &Fixed<'a, C>,
+    camera: &mut Camera,
+    answer: &SyncSender<Result<Opened, StageError>>,
+) -> Option<Device<'a, C>> {
+    let opening = || fixed.open(&camera.node, None);
     let device = match catch_unwind(AssertUnwindSafe(opening)) {
         Ok(Ok(device)) => device,
         Ok(Err(error)) => {
-            let _ = thread.opened.send(Err(error));
-            return;
+            let _ = answer.send(Err(error));
+            return None;
         }
         Err(_) => {
-            let _ = thread.opened.send(Err(other()));
-            return;
+            let _ = answer.send(Err(other()));
+            return None;
         }
     };
-    if thread.opened.send(Ok(device.opened)).is_err() {
-        // The caller gave up waiting and dropped the receiving end: tear
-        // down what was built (the device's drop turns streaming off).
+    camera.identity = Some(device.identity.clone());
+    answer.send(Ok(device.opened)).is_ok().then_some(device)
+}
+
+/// What one turn of the thread led to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    /// The wake pipe was written to or its write end closed.
+    Woken,
+    /// The stream ended with an error already published; the device has
+    /// been released.
+    Ended,
+    /// The park's `poll` failed: the thread ends rather than spin.
+    PollFailed,
+}
+
+/// One stream run with the device, or one park without it.
+fn turn<C: Calls>(live: &mut Live<'_, C>, fixed: &Fixed<'_, C>, wake: &WakeRead) -> Turn {
+    let Some(device) = live.device.as_mut() else {
+        return park(fixed.calls, wake);
+    };
+    let mut stream = Stream {
+        publisher: &mut live.publisher,
+        device,
+        wake,
+        shared: fixed.shared,
+        idle_turns: live.idle_turns,
+    };
+    let flow = stream.run();
+    live.idle_turns = stream.idle_turns;
+    if flow == Flow::Ended {
+        // Release the device (and the camera's light) now; the publisher
+        // stays so receivers keep the error, and the guard stays, as the
+        // macOS backend holds it in the camera's `SessionParts`.
+        live.device = None;
+        return Turn::Ended;
+    }
+    Turn::Woken
+}
+
+/// After a wake that was not the camera's drop: the cause asked, if any,
+/// and a reopen pass if it acts. A request that does not act is taken
+/// back only if no stronger one came meanwhile; that one's own byte is
+/// still in the pipe and gets its turn. A pass that acted clears every
+/// request made during it: they count as it.
+fn after_wake<'a, C: Calls>(live: &mut Live<'a, C>, camera: &mut Camera, fixed: &Fixed<'a, C>) {
+    let shared = fixed.shared;
+    let cause = shared.pending.load(SeqCst);
+    if cause == 0 {
         return;
     }
-    let mut stream = Stream {
-        publisher,
-        device,
-        wake: &wake.read,
-        shared: &thread.shared,
-        idle_turns: 0,
-    };
-    if stream.run() == Flow::Ended {
-        // Release the device (and the camera's light) now; the publisher
-        // stays so receivers keep the error until the camera drops. The
-        // guard stays until then too, as the macOS backend holds it in the
-        // camera's `SessionParts`.
-        let Stream {
-            publisher, device, ..
-        } = stream;
-        drop(device);
-        park(&thread.calls, &wake.read);
-        drop(publisher);
+    if !shared.acts(fixed.calls.now()) {
+        tracing::debug!("reopen not needed");
+        let _ = (shared.pending).compare_exchange(cause, 0, SeqCst, SeqCst);
+        return;
     }
+    let pass = || reopen_pass(live, camera, cause, fixed);
+    if catch_unwind(AssertUnwindSafe(pass)).is_err() {
+        live.device = None;
+        shared.end(CaptureErrorKind::Other);
+        live.publisher.fail(other());
+    }
+    shared.pending.store(0, SeqCst);
+}
+
+/// A reopen that acts, in order: the device's teardown; the ended state
+/// and "a buffer was seen" cleared; `capture(Timeout)` into every mailbox,
+/// which displaces a waiting frame and makes the next frame start a new
+/// capture generation; the counts read and the last reopen's record
+/// cleared; then, unless the camera is closing, the open. Its failure is an ended stream: the error through
+/// the receivers, the thread parked with the publisher kept.
+fn reopen_pass<'a, C: Calls>(
+    live: &mut Live<'a, C>,
+    camera: &mut Camera,
+    cause: u8,
+    fixed: &Fixed<'a, C>,
+) {
+    let shared = fixed.shared;
+    live.device = None;
+    // Before the reset: a receiver that times out after it must not be
+    // handed the old stream's ending.
+    shared.ended.store(0, Relaxed);
+    shared.seen.store(false, Relaxed);
+    live.publisher
+        .fail(StageError::capture(CaptureErrorKind::Timeout));
+    let published = shared.published.load(SeqCst);
+    let failed = shared.failed.load(SeqCst);
+    *lock(&shared.acted) = None;
+    if shared.closing.load(SeqCst) {
+        return;
+    }
+    match reopen_device(camera, cause, fixed) {
+        Ok(device) => {
+            *lock(&shared.opened) = Some(device.opened);
+            let began = fixed.calls.now();
+            *lock(&shared.acted) = Some(Acted {
+                published,
+                failed,
+                began,
+            });
+            live.idle_turns = 0;
+            live.device = Some(device);
+            tracing::info!("camera reopened");
+        }
+        Err(error) if !shared.closing.load(SeqCst) => {
+            shared.end(kind_of(error));
+            live.publisher.fail(error);
+            tracing::info!(error = ?error.stage, "camera reopen failed");
+        }
+        Err(_) => {}
+    }
+}
+
+/// The device a reopen opens: the camera at the recorded node, if it is
+/// still among the nodes and answers with the recorded identity; else
+/// `NotFound`, except for the user's request, which opens the camera a
+/// fresh start would open (the first listed), once. `Busy` or a refused
+/// access at the recorded node is that error, with no fallback. The node
+/// and identity of what was opened are recorded for the next reopen.
+fn reopen_device<'a, C: Calls>(
+    camera: &mut Camera,
+    cause: u8,
+    fixed: &Fixed<'a, C>,
+) -> Result<Device<'a, C>, StageError> {
+    let present = video_nodes(fixed.root).contains(&camera.node);
+    let at_node = if present {
+        fixed.open(&camera.node, camera.identity.as_ref())
+    } else {
+        Err(StageError::capture(CaptureErrorKind::NotFound))
+    };
+    let (node, device) = match at_node {
+        Ok(device) => (camera.node.clone(), device),
+        Err(error)
+            if kind_of(error) == CaptureErrorKind::NotFound && cause == rank(ReopenCause::User) =>
+        {
+            let node = default_node(fixed)?;
+            let device = fixed.open(&node, None)?;
+            (node, device)
+        }
+        Err(error) => return Err(error),
+    };
+    camera.identity = Some(device.identity.clone());
+    camera.node = node;
+    Ok(device)
+}
+
+/// The first camera listed under the thread's device root: the one a
+/// fresh start opens. `NotFound` when none is listed.
+fn default_node<C: Calls>(fixed: &Fixed<'_, C>) -> Result<PathBuf, StageError> {
+    let cameras = list_cameras(fixed.calls, &video_nodes(fixed.root))?;
+    let first = cameras.into_iter().next();
+    first
+        .map(|camera| PathBuf::from(camera.id.0))
+        .ok_or(StageError::capture(CaptureErrorKind::NotFound))
 }
 
 /// The open device: the node, its mappings and what was started, torn
@@ -405,19 +878,41 @@ pub(crate) struct Device<'a, C: Calls> {
     streaming: bool,
     granted: Granted,
     opened: Opened,
+    identity: Identity,
+}
+
+/// `Other` once `closing` is set: an open checks it between its steps, so
+/// the camera's drop during a slow open never leaves a stream started.
+fn given_up(closing: &AtomicBool) -> Result<(), StageError> {
+    if closing.load(SeqCst) {
+        return Err(other());
+    }
+    Ok(())
 }
 
 /// The device at `node` streaming YUYV or Motion-JPEG for `request`, or
-/// why not.
+/// why not. With `expect`, a node that answers `QUERYCAP` with another
+/// identity is `NotFound` before anything is configured. Gives up with
+/// `Other` once `closing` is set: after that check, after the format and
+/// rate, and after the buffers are mapped, before `STREAMON`.
 pub(crate) fn open_device<'a, C: Calls>(
     calls: &'a C,
     node: &Path,
     request: CaptureRequest,
+    closing: &AtomicBool,
+    expect: Option<&Identity>,
 ) -> Result<Device<'a, C>, StageError> {
-    let (node, modes) = open_camera(calls, node)?;
+    let (open, modes) = open_camera(calls, node)?;
+    let identity = open.identity(node);
+    if expect.is_some_and(|expected| *expected != identity) {
+        tracing::info!("another camera answers at the camera's node");
+        return Err(StageError::capture(CaptureErrorKind::NotFound));
+    }
+    given_up(closing)?;
     let chosen = choose_mode(&modes, request.output_size, request.fps)?;
-    let granted = set_format(calls, node.fd(), chosen)?;
-    let interval = set_rate(calls, node.fd(), chosen)?;
+    let granted = set_format(calls, open.fd(), chosen)?;
+    let interval = set_rate(calls, open.fd(), chosen)?;
+    given_up(closing)?;
     let fps = f64::from(interval.denominator) / f64::from(interval.numerator);
     let opened = Opened {
         active: ActiveFormat {
@@ -429,7 +924,7 @@ pub(crate) fn open_device<'a, C: Calls>(
         colour: granted.colour,
     };
     let mut device = Device {
-        node,
+        node: open,
         calls,
         mappings: Vec::new(),
         decoder: None,
@@ -437,15 +932,10 @@ pub(crate) fn open_device<'a, C: Calls>(
         streaming: false,
         granted,
         opened,
+        identity,
     };
-    let largest = device.map_buffers()?;
-    if chosen.pixel_format == PIX_FMT_MJPEG {
-        let decoder = Decoder::new(granted.size, largest).ok_or_else(|| {
-            tracing::warn!("the Motion-JPEG buffers could not be allocated");
-            other()
-        })?;
-        device.decoder = Some(decoder);
-    }
+    device.map_buffers_and_decoder(chosen)?;
+    given_up(closing)?;
     device.start()?;
     Ok(device)
 }
@@ -668,6 +1158,19 @@ impl<C: Calls> Device<'_, C> {
         Ok(largest)
     }
 
+    /// [`Device::map_buffers`], then for Motion-JPEG the decode's buffers.
+    fn map_buffers_and_decoder(&mut self, chosen: Chosen) -> Result<(), StageError> {
+        let largest = self.map_buffers()?;
+        if chosen.pixel_format == PIX_FMT_MJPEG {
+            let decoder = Decoder::new(self.granted.size, largest).ok_or_else(|| {
+                tracing::warn!("the Motion-JPEG buffers could not be allocated");
+                other()
+            })?;
+            self.decoder = Some(decoder);
+        }
+        Ok(())
+    }
+
     /// Queues every buffer and starts streaming.
     fn start(&mut self) -> Result<(), StageError> {
         let fd = self.node.fd();
@@ -705,39 +1208,40 @@ impl<C: Calls> Drop for Device<'_, C> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Flow {
     Next,
-    /// The camera dropped.
+    /// The wake pipe was written to or its write end closed.
     Woken,
     /// The stream ended with an error already published.
     Ended,
 }
 
-/// The loop's state on the capture thread. Fields drop in order: the
-/// publisher first, so every receiver is closed before the device's
-/// teardown, which may block.
-pub(crate) struct Stream<'a, C: Calls> {
-    pub(crate) publisher: Publisher,
-    pub(crate) device: Device<'a, C>,
-    pub(crate) wake: &'a WakeRead,
-    pub(crate) shared: &'a Shared,
+/// One run of the loop on the capture thread, over the thread's
+/// publisher and device.
+pub(crate) struct Stream<'s, 'a, C: Calls> {
+    pub(crate) publisher: &'s mut Publisher,
+    pub(crate) device: &'s mut Device<'a, C>,
+    pub(crate) wake: &'s WakeRead,
+    pub(crate) shared: &'s Shared,
     /// Turns in a row that returned at once without a frame.
     pub(crate) idle_turns: u32,
 }
 
 /// Waits on the wake pipe alone (`Calls::poll` with a negative device)
-/// until the camera drops: its drop closes the write end, which makes the
-/// read end report hang-up, so this ends without a timeout even when the
-/// wake write failed. A `poll` error ends it rather than spinning.
-fn park<C: Calls>(calls: &C, wake: &WakeRead) {
+/// until it is written to or its write end closes: the camera's drop
+/// closes it, which makes the read end report hang-up, so this ends
+/// without a timeout even when the wake write failed. A `poll` error is
+/// `PollFailed` rather than a spin.
+fn park<C: Calls>(calls: &C, wake: &WakeRead) -> Turn {
     loop {
         match calls.poll(Fd(-1), wake, Duration::MAX) {
-            Ok(Ready { woken: true, .. }) | Err(_) => return,
+            Ok(Ready { woken: true, .. }) => return Turn::Woken,
+            Err(_) => return Turn::PollFailed,
             Ok(_) => {}
         }
     }
 }
 
-impl<C: Calls> Stream<'_, C> {
-    /// Runs the loop until the camera drops (`Woken`) or the stream ends
+impl<C: Calls> Stream<'_, '_, C> {
+    /// Runs the loop until a wake (`Woken`) or the stream ends
     /// with an error already published (`Ended`). A panic in the loop ends
     /// it with `Other`.
     fn run(&mut self) -> Flow {
