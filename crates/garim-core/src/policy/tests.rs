@@ -17,11 +17,12 @@ const WIDTH: u32 = 640;
 const HEIGHT: u32 = 480;
 const GRACE: u64 = 500;
 
-const SETTINGS: [FaceLostSetting; 4] = [
+const SETTINGS: [FaceLostSetting; 5] = [
     FaceLostSetting::StrongBlur,
     FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
     FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
     FaceLostSetting::ShowAsIs,
+    FaceLostSetting::Freeze,
 ];
 
 const MARGINS: [CoverMargin; 3] = [
@@ -314,6 +315,19 @@ fn loss_past_the_grace_period_follows_each_face_lost_setting() {
         assert_eq!(output, PolicyOutput::FaceNotFound(setting));
         assert!(rig.rects().is_empty(), "{setting:?}");
     }
+}
+
+/// The freeze needs no logic of the policy's: it passes through as any
+/// other setting, and the cover judges the kept frame's age.
+#[test]
+fn a_lost_face_is_decided_as_the_freeze_when_the_setting_says_so() {
+    let mut rig = Rig::new();
+    rig.face_lost = FaceLostSetting::Freeze;
+    rig.step(0, &[seen(1, face_at(100))]);
+    assert_eq!(rig.step(GRACE, &[]), PolicyOutput::Holding);
+    let output = rig.step(GRACE + 100, &[]);
+    assert_eq!(output, PolicyOutput::FaceNotFound(FaceLostSetting::Freeze));
+    assert!(rig.rects().is_empty());
 }
 
 #[test]

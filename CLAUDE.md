@@ -15,8 +15,9 @@ open (the preview), and sleeps afterwards.
    found it is covered. A brief loss (head turn, hand, partial exit) holds
    and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
-   (default), a whole-frame cover (solid frame or a chosen image), or show
-   as is. Nobody in the picture: the scene
+   (default), a whole-frame cover (a solid frame or a picture), the last
+   covered frame held still (for at most 60 seconds, then the solid
+   cover), or show as is. Nobody in the picture: the scene
    passes through. Start-up, device changes and errors send a neutral
    frame; an error never falls through to the raw frame. Garim covers faces
    for appearance; it is not an anonymity tool and is never described as
