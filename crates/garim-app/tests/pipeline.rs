@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use garim_app::pipeline::Status;
 use garim_app::pipeline::{InferenceState, Limits, Pipeline, Preview};
+use garim_app::platform::{self, LoopThread, RaiseStep, Raised, ThreadClass};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
@@ -1406,6 +1407,55 @@ fn a_panic_on_the_output_thread_outside_the_frame_stops_the_loop() {
     harness.deliver(2, 1100);
     harness.wait_status(|status| status.inference == InferenceState::Stopped);
     assert_eq!(harness.observer.sent(), 1);
+}
+
+/// The class and the answer of a fresh thread raised for `role`, or of a
+/// plain one for `None`.
+fn reference_thread(role: Option<LoopThread>) -> (Option<Raised>, ThreadClass) {
+    std::thread::spawn(move || {
+        let raised = role.map(platform::raise_loop_thread);
+        (raised, platform::current_thread_class())
+    })
+    .join()
+    .unwrap()
+}
+
+/// Takes the report from `thread` ("output" or "inference").
+fn report_from(reports: &mpsc::Receiver<(&'static str, ThreadClass)>, thread: &str) -> ThreadClass {
+    let (from, class) = reports
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|error| panic!("no report from the {thread} thread: {error}"));
+    assert_eq!(from, thread, "the reports came in another order");
+    class
+}
+
+#[test]
+fn each_loop_thread_raises_itself_and_the_starter_does_not() {
+    let (output_raised, output_reference) = reference_thread(Some(LoopThread::Output));
+    let (inference_raised, inference_reference) = reference_thread(Some(LoopThread::Inference));
+    let (_, plain) = reference_thread(None);
+    let (sender, reports) = mpsc::channel();
+    let starter_before = platform::current_thread_class();
+    let mut harness = Setup {
+        thread_report: Some(sender),
+        ..Setup::default()
+    }
+    .start();
+    let starter_after = platform::current_thread_class();
+    let output = report_from(&reports, "output");
+    harness.deliver(1, 0);
+    let inference = report_from(&reports, "inference");
+    assert_eq!(output, output_reference, "the output thread");
+    assert_eq!(inference, inference_reference, "the inference thread");
+    assert_eq!(starter_before, starter_after, "the starting thread");
+    for (raised, reference) in [
+        (output_raised, output_reference),
+        (inference_raised, inference_reference),
+    ] {
+        if raised.map(|raised| raised.speed) == Some(RaiseStep::Done) {
+            assert_ne!(reference, plain, "{raised:?} left the default class");
+        }
+    }
 }
 
 #[test]
