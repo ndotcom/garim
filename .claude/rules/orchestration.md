@@ -84,6 +84,13 @@ the lanes, the paths each owns and the session that holds each.
   lane's accepted design needs in the root `Cargo.toml` is the one
   shared change a lane makes in its own pull request; it tells the
   coordinator, who orders the merges.
+- By the owner's leave (maintainer, 2026-12-03): a session, a lane's or
+  the coordinator's, may change lines in a path another lane owns when
+  that lane's session has said yes to that change, named by file and by
+  what changes, and reads the hunk before the merge. The leave is for
+  that one change; it is asked and given in messages, and the pull
+  request says who gave it. Without it the rule above holds. The
+  coordinator's shared files stay the coordinator's to change.
 - The coordinator owns the shared files, the roadmap and the ADRs,
   decides the order of merges where two lanes meet, keeps the lanes'
   work from colliding, and is the one voice to the maintainer: a lane
