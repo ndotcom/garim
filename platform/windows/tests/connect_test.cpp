@@ -3,8 +3,9 @@
 // IPin::Connect against the probe's sink: the order types are tried in,
 // partial and full requested types, a refused type, the allocator fallback,
 // and the connection rules; and what IPin::QueryAccept admits in each state
-// (README.md, "Behaviour"). Nothing streams: Run is called only on an
-// unconnected filter, which starts no thread, so no time passes.
+// (README.md, "Behaviour"). One test streams, the one on a stop from inside
+// Receive, and waits for the thread it leaves unjoined to go; every other
+// test calls Run only on an unconnected filter, which starts no thread.
 
 #include "check.h"
 #include "com_util.h"
@@ -14,6 +15,9 @@
 #include "sink.h"
 
 #include <uuids.h>
+
+#include <atomic>
+#include <cstdio>
 
 using namespace garim;
 using garim::probe::AskingOptions;
@@ -395,6 +399,103 @@ void a_stopped_reconnection_to_another_format_after_asking_succeeds() {
   disconnect(p);
 }
 
+// What the allocator's Decommit saw on its first call. Static: the filter's
+// last Decommit may come from its destructor on the detached streaming
+// thread, after the test's own frame is gone.
+struct LockAsk {
+  Filter *filter = nullptr;
+  UniqueHandle asked; // manual reset
+  std::atomic<int> calls{0};
+  std::atomic<bool> was_free{false};
+  std::atomic<DWORD> thread{0};
+};
+
+void ask_whether_the_lock_is_free(void *context) {
+  auto *ask = static_cast<LockAsk *>(context);
+  if (ask->calls.fetch_add(1) != 0) {
+    return;
+  }
+  ask->was_free = ask->filter->lock_is_free_for_test();
+  ask->thread = GetCurrentThreadId();
+  SetEvent(ask->asked.get());
+}
+
+// A Stop made by the sink from inside Receive decommits while the stopping
+// thread still holds the filter's lock, so a Run from another thread cannot
+// slip in between and have its stream decommitted (issue #229). The streaming
+// thread here runs from the test executable and leaves through that module's
+// handle. Null readers and wake names: no table is opened and no host is
+// started, and the first tick's "not running" placeholder reaches Receive.
+void a_stop_from_receive_decommits_while_holding_the_filters_lock() {
+  wchar_t frames[64];
+  swprintf_s(frames, L"Local\\garim-connect-test-%lu", GetCurrentProcessId());
+  Filter *filter = Filter::create(frames, nullptr, nullptr);
+  static LockAsk ask;
+  ask.filter = filter;
+  ask.asked.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  Pair p;
+  p.filter.Attach(filter);
+  CHECK(p.filter && ask.asked);
+  if (!p.filter || !ask.asked) {
+    return;
+  }
+  CHECK(p.filter->FindPin(kPinName, &p.out) == S_OK);
+  SinkOptions options;
+  options.stop_in_receive = p.filter.Get();
+  options.asking.pin = p.out.Get();
+  options.asking.in_decommit = ask_whether_the_lock_is_free;
+  options.asking.in_decommit_context = &ask;
+  p.sink.Attach(Sink::create(options));
+  CHECK(p.sink);
+  connect_as(p, Format::I420);
+  p.sink->hold_next_receive();
+
+  const HRESULT run = p.filter->Run(0);
+  CHECK(run == S_OK);
+  if (run != S_OK) {
+    disarm_and_disconnect(p);
+    return;
+  }
+  // No filter method is called until the hook has answered: even a shared
+  // hold of the lock here would make its try fail on any code.
+  const DWORD wait = WaitForSingleObject(ask.asked.get(), 5000);
+  CHECK(wait == WAIT_OBJECT_0);
+  if (wait != WAIT_OBJECT_0) {
+    disarm_and_disconnect(p);
+    return;
+  }
+  CHECK(!ask.was_free);
+  CHECK(ask.thread != GetCurrentThreadId());
+
+  // Signalled after Stop has returned inside Receive, when the streaming
+  // thread holds its own reference to the filter.
+  WaitForSingleObject(p.sink->held_event(), INFINITE);
+  HRESULT stopped = E_FAIL;
+  CHECK(p.sink->stopped_in_receive(stopped) && stopped == S_OK);
+  // Before the releases, while the thread is held: Disconnect lets the
+  // filter's allocator go, so no later Decommit of the destructor reaches
+  // the sink's allocator after the test.
+  disarm_and_disconnect(p);
+  p.sink->release_hold();
+  p.sink.Reset(); // first: it points at the camera
+  p.out.Reset();
+  p.filter.Reset();
+
+  // The thread stopped from inside Receive drops its reference to the filter
+  // and to the module only as it leaves; polled as the probe's
+  // stop-in-receive pass does (probe/main.cpp), since a module cannot signal
+  // its own last release.
+  HRESULT unload = S_FALSE;
+  for (int waited_ms = 0; waited_ms <= 5000; waited_ms += 50) {
+    unload = DllCanUnloadNow();
+    if (unload == S_OK) {
+      break;
+    }
+    Sleep(50);
+  }
+  CHECK(unload == S_OK);
+}
+
 } // namespace
 
 int main() {
@@ -417,6 +518,7 @@ int main() {
   RUN(query_accept_pairs_commitments_with_stops);
   RUN(query_accept_follows_set_format_while_unconnected);
   RUN(a_stopped_reconnection_to_another_format_after_asking_succeeds);
+  RUN(a_stop_from_receive_decommits_while_holding_the_filters_lock);
   CHECK(DllCanUnloadNow() == S_OK);
   return TEST_EXIT_CODE();
 }

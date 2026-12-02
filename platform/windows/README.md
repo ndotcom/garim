@@ -561,8 +561,11 @@ elsewhere together and run there.
   while paused, `GetState` answers `VFW_S_CANT_CUE`. The streaming thread
   exists from the first Run to Stop; a filter that is loaded but not run has
   no thread. Pause does not join the thread; Stop sets the state, wakes the
-  thread, decommits the allocator and joins (the order of the base classes'
-  `CSourceStream::Inactive`). Called from inside `Receive`, on the
+  thread and decommits the allocator while holding the filter's lock, then
+  joins (the order of the base classes' `CSourceStream::Inactive`); under
+  the lock, so that a stop from inside `Receive` followed at once by a Run
+  from another thread cannot wake or decommit that new run. Called from
+  inside `Receive`, on the
   streaming thread itself, Stop does not join: the thread ends after that
   `Receive` returns, keeping the filter and the DLL loaded until it has
   left their code (`FreeLibraryAndExitThread`).

@@ -343,6 +343,9 @@ public:
     return options_.fail_commit ? E_FAIL : inner_->Commit();
   }
   STDMETHODIMP Decommit() noexcept override {
+    if (options_.in_decommit != nullptr) {
+      options_.in_decommit(options_.in_decommit_context);
+    }
     if (options_.on_decommit) {
       record(ask(pin_.load(), format_, interval_), report_.decommits,
              report_.decommit_calls);
@@ -1006,7 +1009,8 @@ STDMETHODIMP Sink::InputPin::GetAllocator(IMemAllocator **allocator) noexcept {
       return hr;
     }
     const AskingOptions &asking = sink_.options_.asking;
-    if (asking.on_commit || asking.on_decommit || asking.fail_commit) {
+    if (asking.on_commit || asking.on_decommit || asking.fail_commit ||
+        asking.in_decommit != nullptr) {
       sink_.asking_.Attach(new (std::nothrow) AskingAllocator(
           memory.Get(), sink_.format_, sink_.interval_, asking));
       if (!sink_.asking_) {

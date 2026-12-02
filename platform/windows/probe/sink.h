@@ -64,6 +64,10 @@ struct AskingOptions {
   // Receive asks just before the Stop of SinkOptions::stop_in_receive and
   // again after it returned.
   bool around_stop_in_receive = false;
+  // Called at the start of the allocator's Decommit, on the thread that
+  // decommits, before the inner allocator is asked.
+  void (*in_decommit)(void *context) = nullptr;
+  void *in_decommit_context = nullptr;
 };
 
 // What was asked and answered, each call apart (the first kCalls of each).

@@ -15,11 +15,11 @@
 //   costs nothing. Pause does not join the thread: the thread checks the
 //   state before each GetBuffer and waits on the stop and run events while
 //   paused. Stop sets the state, signals the thread, decommits the
-//   allocator so a blocked GetBuffer returns, and then joins. Called on the
-//   streaming thread itself (a sink stopping the filter from inside
-//   Receive), Stop does not join: that thread ends after the Receive
-//   returns, and holds a reference to the filter and to the DLL until it
-//   has left their code.
+//   allocator so a blocked GetBuffer returns, and then joins, holding the
+//   filter's lock for all but the join. Called on the streaming thread
+//   itself (a sink stopping the filter from inside Receive), Stop does not
+//   join: that thread ends after the Receive returns, and holds a reference
+//   to the filter and to the DLL until it has left their code.
 // - Frames come from the host's section through a FrameSource (ADR-0021),
 //   which also keeps the filter's record in the host's readers table. Pause
 //   and Stop suspend it (it clears the record, lets go of all three objects
@@ -51,9 +51,19 @@ class Filter final : public IBaseFilter, public IAMFilterMiscFlags {
 public:
   // A new filter with one reference, which the caller owns; null when out of
   // memory or when its events cannot be created. It reads the frames
-  // section named `frames_name` (tests pass their own).
-  static Filter *
-  create(const wchar_t *frames_name = GARIM_FRAMES_NAME) noexcept;
+  // section named `frames_name` and keeps its record in the readers table
+  // `readers_name`, setting the wake event `wake_name` (tests pass their own;
+  // a null name is an empty one, which opens nothing).
+  static Filter *create(const wchar_t *frames_name = GARIM_FRAMES_NAME,
+                        const wchar_t *readers_name = GARIM_READERS_NAME,
+                        const wchar_t *wake_name = GARIM_WAKE_NAME) noexcept;
+
+  // For tests: whether nobody holds the filter's lock at this instant
+  // (TryAcquireSRWLockExclusive; an owner's own try fails, it does not
+  // deadlock). The one use: a probe allocator asks from inside Decommit
+  // whether a stop decommits while holding the lock. Not for use under
+  // Application Verifier, whose SRW checks flag an owner's try.
+  bool lock_is_free_for_test() const noexcept;
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;
@@ -143,7 +153,8 @@ private:
   // How the streaming thread leaves the paused state.
   enum class Resume { Running, AfterPause, Stop };
 
-  explicit Filter(const wchar_t *frames_name) noexcept;
+  Filter(const wchar_t *frames_name, const wchar_t *readers_name,
+         const wchar_t *wake_name) noexcept;
   ~Filter();
   Filter(const Filter &) = delete;
   Filter &operator=(const Filter &) = delete;
@@ -190,8 +201,17 @@ private:
   std::atomic<ULONG> refs_{1};
 
   // Guards every member below except the events and the streaming thread's
-  // next_index_.
+  // next_index_. clock_ and start_time_ are read by the streaming thread
+  // under time_lock_ alone; their writers hold both.
   mutable SRWLOCK lock_ = SRWLOCK_INIT;
+  // Guards clock_ and start_time_ for the streaming thread: taken after
+  // lock_ by the two writers (Run, SetSyncSource) and alone by stamp, so the
+  // streaming thread holds none of lock_ while it holds a sample, and a stop
+  // that decommits under lock_ cannot wait on it. The base classes keep the
+  // stream-time read off the filter lock for the same reason
+  // (CBaseFilter::StreamTime). No test can show a stream that took lock_
+  // while holding a sample; review keeps it.
+  SRWLOCK time_lock_ = SRWLOCK_INIT;
   FILTER_STATE state_ = State_Stopped;
   IFilterGraph *graph_ = nullptr; // not AddRef'd: the graph owns the filter
   wchar_t name_[MAX_FILTER_NAME] = {};
