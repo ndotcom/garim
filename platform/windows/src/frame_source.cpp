@@ -3,6 +3,7 @@
 #include "frame_source.h"
 
 #include "convert.h"
+#include "module.h"
 #include "section_check.h"
 
 #include <aclapi.h>
@@ -27,8 +28,10 @@ uint64_t qpc_frequency() noexcept {
   return static_cast<uint64_t>(frequency.QuadPart);
 }
 
-HANDLE open_readers(const wchar_t *name) noexcept {
-  return OpenFileMappingW(kReadersAccess, FALSE, name);
+HANDLE open_readers(const wchar_t *name, DWORD *error) noexcept {
+  HANDLE table = OpenFileMappingW(kReadersAccess, FALSE, name);
+  *error = table != nullptr ? ERROR_SUCCESS : GetLastError();
+  return table;
 }
 
 // A part of every token, so two claims of one reader in one counter tick
@@ -153,12 +156,14 @@ FrameSource::FrameSource(const wchar_t *name, const Clock &clock,
 
 FrameSource::FrameSource(const wchar_t *frames, const wchar_t *readers,
                          const wchar_t *wake, const Clock &clock, MapView map,
-                         OpenTable open_table) noexcept
+                         OpenTable open_table,
+                         const std::atomic<uint64_t> *under_way) noexcept
     : clock_(clock), map_(map != nullptr ? map : map_for_reading),
       open_table_(open_table != nullptr ? open_table : open_readers),
       allowance_ticks_(ms_to_ticks(clock.frequency, kStartAllowanceMs)),
       timeout_ticks_(ms_to_ticks(clock.frequency, GARIM_HOST_BEAT_TIMEOUT_MS)),
-      period_ticks_(ms_to_ticks(clock.frequency, GARIM_HOST_BEAT_PERIOD_MS)) {
+      period_ticks_(ms_to_ticks(clock.frequency, GARIM_HOST_BEAT_PERIOD_MS)),
+      under_way_(under_way != nullptr ? under_way : &g_start_under_way) {
   copy_name(name_, frames);
   copy_name(readers_name_, readers);
   copy_name(wake_name_, wake);
@@ -169,19 +174,41 @@ FrameSource::~FrameSource() {
   release_record_locked();
 }
 
+// The word is loaded before the tick's clock is read, so a stamp written
+// by another filter in between reads as later than `now`, which counts. A
+// tick while suspended (a thread that left GetBuffer after a Pause still
+// fills its sample) belongs to no run: it reads a scratch copy of the wait
+// state and changes nothing. There is no generation guard: an older
+// generation's thread stopped inside GetBuffer reads the same host and can
+// at worst mark the new run served or counting a moment early.
 Delivered FrameSource::fill(Format format, uint8_t *dst,
                             ReaderState &state) noexcept {
+  const uint64_t under_way = under_way_->load();
   ExclusiveLock lock(lock_);
-  if (suspended_ || (view_ == nullptr && !open_locked())) {
+  if (suspended_) {
+    WaitState scratch = wait_;
     fill_neutral(format, dst);
-    return absent_tick(state, clock_, allowance_ticks_);
+    return absent_tick(scratch, under_way, clock_, allowance_ticks_);
   }
-  const TickResult result =
-      read_tick(view_, format, dst, state, clock_, allowance_ticks_);
+  if (view_ == nullptr && !open_locked()) {
+    fill_neutral(format, dst);
+    return absent_tick(wait_, under_way, clock_, allowance_ticks_);
+  }
+  const TickResult result = read_tick(view_, format, dst, state, wait_,
+                                      under_way, clock_, allowance_ticks_);
+  served_ = served_ || result.served;
   if (!result.keep_open) {
     close_locked();
   }
   return result.delivered;
+}
+
+void FrameSource::begin_run_locked() noexcept {
+  ++epoch_;
+  wish_ = false;
+  decided_ = false;
+  served_ = false;
+  wait_ = WaitState{};
 }
 
 void FrameSource::suspend() noexcept {
@@ -189,6 +216,7 @@ void FrameSource::suspend() noexcept {
   suspended_ = true;
   close_locked();
   release_record_locked();
+  begin_run_locked();
 }
 
 void FrameSource::resume(uint64_t run) noexcept {
@@ -197,6 +225,7 @@ void FrameSource::resume(uint64_t run) noexcept {
   if (run != run_) {
     release_record_locked();
     run_ = run;
+    begin_run_locked();
   }
 }
 
@@ -205,6 +234,28 @@ void FrameSource::close(uint64_t run) noexcept {
   close_locked();
   if (run == run_) {
     release_record_locked();
+  }
+}
+
+bool FrameSource::take_start_wish(uint64_t run, uint64_t &epoch) noexcept {
+  ExclusiveLock lock(lock_);
+  if (suspended_ || run != run_ || decided_ || served_ || !wish_) {
+    return false;
+  }
+  wish_ = false;
+  epoch = epoch_;
+  return true;
+}
+
+void FrameSource::settle_start(uint64_t epoch, StepOutcome outcome,
+                               uint64_t stamp) noexcept {
+  ExclusiveLock lock(lock_);
+  if (epoch != epoch_ || outcome == StepOutcome::NotYet) {
+    return;
+  }
+  decided_ = true;
+  if (outcome == StepOutcome::Submitted) {
+    begin_own_start(wait_, stamp);
   }
 }
 
@@ -222,8 +273,15 @@ void FrameSource::beat(uint64_t run) noexcept {
     if (now < record_.next_try) {
       return;
     }
-    if (!open_table_locked()) {
+    const DWORD error = open_table_locked();
+    if (error != ERROR_SUCCESS) {
       record_.next_try = now + period_ticks_;
+      // Only a name nobody created is absence; a refused table, a name held
+      // by another kind of object, or a header of another layout is
+      // someone else's.
+      if (error == ERROR_FILE_NOT_FOUND && !decided_ && !served_) {
+        wish_ = true;
+      }
       return;
     }
   }
@@ -315,15 +373,22 @@ bool FrameSource::trusted_locked(HANDLE object) noexcept {
 }
 
 // Under the lock. Absent, or refused for writing (a reader below medium
-// integrity): nothing held, nothing counted.
-bool FrameSource::open_table_locked() noexcept {
-  UniqueHandle section(open_table_(readers_name_));
+// integrity): nothing held, nothing counted. Of the three virtual cameras
+// read, none tells an absent mapping from a refused one (akvirtualcamera
+// VCamUtils/src/sharedmemory.cpp L342-348 logs and fails; softcam
+// src/softcamcore/Misc.cpp L142-144 and UnityCapture Source/shared.inl
+// L133-134 test the handle only), as none acts on absence; Firefox tells
+// "is not there" from every other failure by exactly ERROR_FILE_NOT_FOUND
+// (browser/app/winlauncher/LauncherProcessWin.cpp L152-156 @124a6f50).
+DWORD FrameSource::open_table_locked() noexcept {
+  DWORD error = ERROR_SUCCESS;
+  UniqueHandle section(open_table_(readers_name_, &error));
   if (!section) {
-    return false;
+    return error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
   }
   if (!trusted_locked(section.get())) {
     ++counters_.table_refused;
-    return false;
+    return ERROR_ACCESS_DENIED;
   }
   auto *view = static_cast<uint8_t *>(
       MapViewOfFile(section.get(), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
@@ -333,12 +398,12 @@ bool FrameSource::open_table_locked() noexcept {
       UnmapViewOfFile(view);
     }
     ++counters_.table_refused;
-    return false;
+    return ERROR_ACCESS_DENIED;
   }
   readers_.reset(section.release());
   table_ = view;
   ++counters_.table_opened;
-  return true;
+  return ERROR_SUCCESS;
 }
 
 // Under the lock. Without Wake the record is still claimed and counted;

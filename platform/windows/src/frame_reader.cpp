@@ -40,27 +40,57 @@ uint32_t sequence_of(const uint8_t *view, size_t slot) noexcept {
       ReadNoFence(word_at(view, slot + GARIM_SLOT_OFFSET_SEQUENCE)));
 }
 
-// Neutral while a start seen in this run is inside its allowance; once the
-// allowance has ended the run never chooses Neutral this way again, even if
-// the header still says "starting" or a new section does. The current host
-// state is not looked at: a host seen starting that dies inside the
-// allowance gives Neutral until the allowance ends.
-Delivered placeholder_kind(ReaderState &s, uint64_t now,
-                           uint64_t allowance_ticks) noexcept {
-  if (s.saw_starting && !s.allowance_over &&
-      now - s.starting_since < allowance_ticks) {
-    return Delivered::Neutral;
-  }
-  if (s.saw_starting) {
-    s.allowance_over = true;
-  }
-  return Delivered::NotRunning;
+// A stamp `t` the run may count from: set, and inside its allowance or
+// later than `now` (another filter stamped it after this tick's clock).
+bool counts(uint64_t t, uint64_t now, uint64_t allowance_ticks) noexcept {
+  return t != 0 && (t > now || now - t < allowance_ticks);
 }
 
-TickResult no_fresh_frame(Format format, uint8_t *dst, ReaderState &s,
-                          uint64_t now, uint64_t allowance_ticks) noexcept {
+// On every tick whose header says "starting", whatever the tick delivers:
+// the count begins at the tick that sees the header, unless the word's
+// stamp counts, which is preferred. A count already running is not moved.
+void note_header(WaitState &w, uint64_t now, uint64_t under_way,
+                 uint64_t allowance_ticks) noexcept {
+  w.header_said = true;
+  if (w.wait == Wait::Fresh) {
+    const bool stamped = counts(under_way, now, allowance_ticks);
+    w.wait = Wait::Counting;
+    w.since = stamped ? under_way : now;
+    w.remembered = stamped ? under_way : 0;
+  }
+}
+
+// Only on a tick with no fresh frame to show. A fresh frame and the lapped
+// reader's Neutral leave the state alone.
+Delivered placeholder_kind(WaitState &w, uint64_t now, uint64_t allowance_ticks,
+                           uint64_t under_way) noexcept {
+  if (w.wait == Wait::Fresh && counts(under_way, now, allowance_ticks)) {
+    w.wait = Wait::Counting;
+    w.since = under_way;
+    w.remembered = under_way;
+  }
+  if (w.wait != Wait::Counting) {
+    return Delivered::NotRunning;
+  }
+  if (!(w.since > now) && now - w.since >= allowance_ticks) {
+    w.wait = Wait::Over;
+    return Delivered::NotRunning;
+  }
+  // The start counted from failed before creating the host (its stamp was
+  // cleared), and no header said "starting": the run may count again.
+  if (w.remembered != 0 && under_way == 0 && !w.header_said) {
+    w.wait = Wait::Fresh;
+    w.remembered = 0;
+    return Delivered::NotRunning;
+  }
+  return Delivered::Neutral;
+}
+
+TickResult no_fresh_frame(Format format, uint8_t *dst, WaitState &w,
+                          uint64_t now, uint64_t allowance_ticks,
+                          uint64_t under_way, bool served) noexcept {
   fill_neutral(format, dst);
-  return {placeholder_kind(s, now, allowance_ticks), false};
+  return {placeholder_kind(w, now, allowance_ticks, under_way), false, served};
 }
 
 enum class Try { Failed, Stale, Delivered };
@@ -100,22 +130,28 @@ Try try_slot(const uint8_t *view, uint32_t p, Format format, uint8_t *dst,
 
 } // namespace
 
+void begin_own_start(WaitState &w, uint64_t stamp) noexcept {
+  w.wait = Wait::Counting;
+  w.since = stamp;
+  w.remembered = stamp;
+}
+
 TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
-                     ReaderState &s, const Clock &clock,
-                     uint64_t allowance_ticks, void (*between_checks)(void *),
-                     void *seam) noexcept {
+                     ReaderState &s, WaitState &w, uint64_t under_way,
+                     const Clock &clock, uint64_t allowance_ticks,
+                     void (*between_checks)(void *), void *seam) noexcept {
   const uint64_t limit = limit_ticks(clock.frequency);
   const uint32_t host_state = static_cast<uint32_t>(
       ReadNoFence(word_at(view, GARIM_FRAMES_OFFSET_HOST_STATE)));
-  if (host_state == GARIM_HOST_STARTING && !s.saw_starting) {
-    s.saw_starting = true;
-    s.starting_since = clock.now(clock.context);
+  const bool starting = host_state == GARIM_HOST_STARTING;
+  if (starting) {
+    note_header(w, clock.now(clock.context), under_way, allowance_ticks);
   }
   // Any other value than starting or stopping reads as running: the
   // frames' stamps decide.
   if (host_state == GARIM_HOST_STOPPING) {
-    return no_fresh_frame(format, dst, s, clock.now(clock.context),
-                          allowance_ticks);
+    return no_fresh_frame(format, dst, w, clock.now(clock.context),
+                          allowance_ticks, under_way, false);
   }
   const uint32_t previous = s.last_published;
   const bool had_previous = s.has_published;
@@ -139,38 +175,43 @@ TickResult read_tick(const uint8_t *view, Format format, uint8_t *dst,
     if (got == Try::Stale &&
         (attempt == 1 || static_cast<uint32_t>(ReadAcquire(word_at(
                              view, GARIM_FRAMES_OFFSET_PUBLISHED))) == p)) {
-      return no_fresh_frame(format, dst, s, clock.now(clock.context),
-                            allowance_ticks);
+      return no_fresh_frame(format, dst, w, clock.now(clock.context),
+                            allowance_ticks, under_way, starting);
     }
     if (got == Try::Delivered) {
       s.has_last = true;
       s.last_stamp = stamp;
-      return {Delivered::HostFrame, true};
+      return {Delivered::HostFrame, true, true};
     }
   }
   // Both tries failed. `dst` may hold a torn conversion and is never
-  // delivered as it is.
+  // delivered as it is. A published value that moves proves a running host
+  // that lapped this reader: such a host serves the run.
+  const bool lapped = moved || (had_previous && first != previous);
+  const bool served = starting || lapped;
   const uint64_t now = clock.now(clock.context);
   if (s.has_last && is_fresh(s.last_stamp, now, limit)) {
     // Not delivered; neutral all the same, so the torn bytes do not stay in
     // a buffer the consumer owns.
     fill_neutral(format, dst);
-    return {Delivered::Nothing, true};
+    return {Delivered::Nothing, true, served};
   }
-  // A published value that moves proves a running host that lapped this
-  // reader: Neutral, whatever the allowance says, and the section is kept.
-  if (moved || (had_previous && first != previous)) {
+  // The lapped reader: Neutral, whatever the allowance says, and the
+  // section is kept.
+  if (lapped) {
     fill_neutral(format, dst);
-    return {Delivered::Neutral, true};
+    return {Delivered::Neutral, true, served};
   }
   // A sequence that never matches under a published value that never
   // moves: a broken section, judged as one with no fresh frame.
-  return no_fresh_frame(format, dst, s, now, allowance_ticks);
+  return no_fresh_frame(format, dst, w, now, allowance_ticks, under_way,
+                        served);
 }
 
-Delivered absent_tick(ReaderState &s, const Clock &clock,
+Delivered absent_tick(WaitState &w, uint64_t under_way, const Clock &clock,
                       uint64_t allowance_ticks) noexcept {
-  return placeholder_kind(s, clock.now(clock.context), allowance_ticks);
+  return placeholder_kind(w, clock.now(clock.context), allowance_ticks,
+                          under_way);
 }
 
 } // namespace garim

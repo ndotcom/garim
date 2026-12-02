@@ -523,6 +523,16 @@ jobs:
           if ('${{ steps.toolchain.outputs.arm64 }}' -eq 'true') { $arch += 'arm64' }
           if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
           scripts/build.ps1 -Arch ($arch -join ',')
+      # host_start_test compares the integrity its token reader reads with
+      # this independent measurement of the job's own (the RID of the
+      # S-1-16-<rid> mandatory label whoami lists).
+      - name: the job's integrity for the unit tests
+        run: |
+          $label = whoami /groups | Select-String 'S-1-16-(\d+)'
+          if (-not $label) { Write-Output "::error::whoami /groups lists no mandatory label"; exit 1 }
+          $rid = $label.Matches[0].Groups[1].Value
+          Write-Output "GARIM_TEST_EXPECT_INTEGRITY=$rid"
+          Add-Content -Path $env:GITHUB_ENV -Value "GARIM_TEST_EXPECT_INTEGRITY=$rid"
       - name: unit tests x64 and x86
         run: |
           foreach ($a in 'x64', 'x86') {

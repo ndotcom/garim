@@ -680,3 +680,137 @@ user.
   with nothing registered and 70 with a registration (medians of 1000;
   the largest 434 and 346; Windows 11 on ARM, in a virtual machine).
 - **Crate features.** `Win32_System_Registry` joins the list above.
+
+## Amendment, 2026-12-02: the filter starts the host
+
+This replaces the provisional "Starting the host" of the decision and
+narrows three of its sentences. Wording entered on the maintainer's word of
+2026-12-02 to proceed, to be reviewed by them. The measurements are in
+`docs/roadmap.md`; they were taken in session 0 of the test guest, with
+built tokens, and the rows that need a logged-on desktop are listed there
+as hands-on.
+
+- **Where the host is.** The installer writes the full path of the host's
+  executable as a `REG_SZ` value `HostPath` under
+  `HKEY_LOCAL_MACHINE\SOFTWARE\Garim`. The filter reads it in the 64-bit
+  view from every architecture, with no expansion of environment strings,
+  and uses it only when it is absolute, holds no quotation mark and ends in
+  the host's file name. The names are provisional until the installer's
+  design (ADR-0019) and are defined once, in the generated header
+  (`GARIM_HOST_PATH_KEY`, `GARIM_HOST_PATH_VALUE`, `GARIM_HOST_FILE_NAME`,
+  and the argument `GARIM_STARTED_BY_CAMERA_ARGUMENT`); no byte of the
+  layout changes, and the layout's tests are unchanged. Until an installer
+  writes the value the filter starts nothing: the value is the switch.
+  Precedents: 7-Zip's installer (`ip7z/7zip@d3296e39`,
+  `C/Util/7zipInstall/7zipInstall.c` L61, L97-108) and Git for Windows
+  (`git-for-windows/build-extra@90357eb9`, `installer/install.iss` L158)
+  write such a value; both store a directory. The components that run
+  inside another program and were read (akvirtualcamera
+  `webcamoid/akvirtualcamera@9cf77ae6`, `windows/PlatformUtils/src/utils.cpp`
+  L1776-1778; OBS `plugins/win-dshow/virtualcam-module/placeholder.cpp`
+  L95-106 at `6b658101`; 7-Zip's shell extension,
+  `CPP/7zip/UI/Common/CompressCall.cpp` L79-83) find their files beside
+  their own module instead; the installer's design chooses between the two
+  once, since three filters for three architectures need not sit beside
+  the executable.
+- **When.** A streaming run is the time from Run out of Stopped or Paused
+  to the next Pause or Stop. A run starts the host at most once, and only
+  until the host has served it (a header that says "starting", a host
+  frame, or a published value that moved): on a look at the readers table
+  that finds no table at all (the open fails with "not found"; a table
+  that exists and is refused belongs to someone else and is never a
+  reason). `Readers` lives for the host's whole life and `Frames` only
+  while it feeds, so a host resting in the tray is not started twice, and
+  a run that meets a host that is leaving starts one when the table has
+  gone (ADR-0012, "one arriving during exit starts it again"). A run the
+  host has served never starts one: a host the user quits during a call
+  stays quit for that run (akvirtualcamera starts its service only when a
+  filter is created, `windows/VCamIPC/src/ipcbridge.cpp` L752, L829-866,
+  never during a stream). One process starts the host at most once in ten
+  seconds, with no count (launchd's fixed ten seconds,
+  launchd.plist(5) `ThrottleInterval`; systemd and the browsers' own
+  process supervisors cap a count instead, which here would leave a
+  long-lived reader unable to start Garim until it restarts).
+- **How.** Off every COM call and off the streaming thread, as a
+  thread-pool work item that holds a reference on the filter's module
+  until it returns (microsoft/STL `0cabaf3c`, `stl/src/taskscheduler.cpp`
+  L121, L140-144; Raymond Chen, "The Old New Thing", 2013-11-07). One
+  `CreateProcessW`: the path as the application name, the command line the
+  quoted path and the argument, which carries nothing else (ADR-0012); no
+  handles inherited; the path's directory as the working directory; an
+  environment built for the user and not the reader's
+  (`CreateEnvironmentBlock` with the process's own token and no
+  inheritance, as Firefox's `PostUpdateEnvironment.cpp` L19-30 at
+  `mozilla-firefox/firefox@124a6f50`; when it cannot be built nothing is
+  started, never an empty block); detached, with the default error mode
+  and the normal priority class, on the interactive desktop
+  (`toolkit/xre/nsWindowsRestart.cpp` L144, same revision); a breakaway
+  from the reader's job asked for, and after a refusal with error 5 once
+  more without it. Measured: in a job that forbids breakaway the first try
+  fails with 5 and the second works; in a job that kills on close the
+  child that broke away lives and one that did not dies with the job.
+  A 32-bit filter needs nothing more to start the 64-bit host: the block
+  it builds holds the 32-bit program directories, and the native child
+  still sees its own (measured from an x86 parent to ARM64 and x64
+  children; Microsoft, "WOW64 Implementation Details": "when a 64-bit
+  process is created by a 32-bit process, WOW64 sets the environment
+  variables for the created process").
+- **Who starts nothing.** A filter in session 0; below medium integrity;
+  in an AppContainer; whose user is not the user of the session's shell
+  (a reader running as SYSTEM or as another account on the user's
+  desktop; Chromium, `base/win/elevation_util.cc` L60-89 at `ee172d13`,
+  and Firefox, `browser/app/winlauncher/LaunchUnelevated.cpp` L120-125,
+  take the shell's process as the session's user); elevated, meaning the
+  full half of a split token (`TokenElevationTypeFull`; with account
+  control off every program of an administrator is at high integrity with
+  no split, and is not refused: Firefox tells the two apart the same way,
+  same file L214-235; that an elevated reader starts no host, and is
+  not given a host started without its elevation, was decided by the
+  maintainer on 2026-12-02: the projects that start such a program
+  unelevated do it through the shell or a copied token and fall back to
+  running elevated when that fails, which Garim would not, and
+  akvirtualcamera starts its service elevated); with a restricted token; or with registry
+  virtualization on (measured: such a 32-bit reader is shown a value
+  another program of the user planted, ahead of the installer's). These
+  readers show Garim when Garim runs. A reader inside a packaged
+  desktop application is not refused: measured, and documented by
+  Microsoft (`UpdateProcThreadAttribute`, the desktop-app policy: "This
+  behavior is the default"), its child runs outside the package.
+  "Not supported" of the decision gains these rows, and "a restricted
+  token that lacks the user's SID" becomes any restricted token. The
+  sentence of "Access" that a host started by an elevated reader is
+  elevated now holds only with account control off.
+- **Freshness, replacing "from its own start of the host, or from first
+  seeing the header say 'starting'".** A streaming run shows the neutral
+  frame for one start-up allowance, counted from the first of these it
+  sees: a start of the host made by a filter in this process (every filter
+  instance of a process shares the time of the last such start), from that
+  start's own time if it is still inside its allowance when the run sees
+  it; or a header that says "starting", from the tick that sees it. A
+  start by this process is preferred when both are seen on one tick. When
+  a run sees, inside the allowance and while it has seen no header say
+  "starting", that the start it counts from failed to create the host's
+  process, the neutral frame ends at once and the run may count again from
+  a later start or header; a host that is created and dies is not such a
+  failure, and its allowance runs out. When an allowance has run out,
+  nothing shows the neutral frame in that run again except a start the run
+  itself makes, which is counted like any other, its failure included.
+  The host can shorten a frame's life and never extend the neutral time: a
+  "starting" header seen while a run is counting does not move the count's
+  beginning. A reader the host has lapped shows the neutral frame whatever
+  the allowance says, as before. Sharing a start's time between the filter
+  instances of one process is Garim's own rule; no project read has two
+  readers in a process share a start.
+- **Limits, stated.** A run that held the table of a resting host and was
+  never served starts the host again if the user quits it then. A host
+  that ends during a call it was serving is not started again until the
+  reader's next run; the filter cannot tell a quit from a crash. A new run
+  starts a host the user quit a moment ago: that is what waking for a
+  reader means, and the host keeps no memory of a quit. A run that has
+  seen a header say "starting" does not start the host itself. A filter of
+  an older layout kept loaded across an upgrade finds its own table's name
+  absent while a newer host runs and starts a second host at each run; a
+  host started with the argument that finds another instance writes one
+  log line and ends, with no window and no notice. While the session's
+  shell has no window (it is restarting, or the session has another kind
+  of shell) nothing is started.

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The child host_start_test starts under the host's file name: it reports
+// its command line, directory, environment, error mode, priority class, job
+// and whether the test's inheritable handle is usable in it, then waits for
+// the test's "done" event or the test's exit and leaves with a fixed code,
+// so a test that dies leaves no child behind.
+//
+// It imports kernel32 alone (the static CRT included): no user32 or gdi32,
+// since a child given winsta0\Default by a runner in session 0 must not
+// need the window station to initialise.
+
+#include "start_report.h"
+
+#include <cstdlib>
+#include <cwchar>
+
+using garim::test::StartReport;
+
+namespace {
+
+// The test's process id, from this image's directory, `garim-start-<pid>`.
+unsigned long test_pid() {
+  wchar_t path[MAX_PATH];
+  const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+  if (length == 0 || length >= MAX_PATH) {
+    return 0;
+  }
+  wchar_t *file = wcsrchr(path, L'\\');
+  if (file == nullptr) {
+    return 0;
+  }
+  *file = L'\0';
+  const wchar_t *directory = wcsrchr(path, L'\\');
+  const wchar_t *prefix = L"garim-start-";
+  if (directory == nullptr ||
+      wcsncmp(directory + 1, prefix, wcslen(prefix)) != 0) {
+    return 0;
+  }
+  return wcstoul(directory + 1 + wcslen(prefix), nullptr, 10);
+}
+
+bool has_variable(const wchar_t *name) {
+  wchar_t value[8];
+  return GetEnvironmentVariableW(name, value, 8) != 0 ||
+         GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+}
+
+void fill(StartReport &r) {
+  r.pid = GetCurrentProcessId();
+  r.error_mode = GetErrorMode();
+  r.priority_class = GetPriorityClass(GetCurrentProcess());
+  BOOL in_job = FALSE;
+  IsProcessInJob(GetCurrentProcess(), nullptr, &in_job);
+  r.in_job = in_job ? 1 : 0;
+  r.has_test_variable = has_variable(L"GARIM_START_TEST") ? 1 : 0;
+  r.has_system_root = has_variable(L"SystemRoot") ? 1 : 0;
+  // A handle value the test made inheritable: usable here only if it was
+  // inherited (it can collide with one of this process's own handles and
+  // then fail the test falsely, never pass it falsely).
+  r.set_inherited = SetEvent(reinterpret_cast<HANDLE>(
+                        static_cast<uintptr_t>(r.inherited_handle)))
+                        ? 1
+                        : 0;
+  wcsncpy_s(r.command_line, GetCommandLineW(), _TRUNCATE);
+  GetCurrentDirectoryW(static_cast<DWORD>(_countof(r.directory)), r.directory);
+  r.reported_number = r.start_number;
+}
+
+} // namespace
+
+int wmain() {
+  const unsigned long pid = test_pid();
+  wchar_t section_name[64];
+  wchar_t report_name[64];
+  wchar_t done_name[64];
+  garim::test::report_names(pid, section_name, report_name, done_name);
+  HANDLE section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, section_name);
+  HANDLE report = OpenEventW(EVENT_MODIFY_STATE, FALSE, report_name);
+  HANDLE done = OpenEventW(SYNCHRONIZE, FALSE, done_name);
+  HANDLE test = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (section == nullptr || report == nullptr || done == nullptr ||
+      test == nullptr) {
+    return 2;
+  }
+  auto *r = static_cast<StartReport *>(
+      MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, sizeof(StartReport)));
+  if (r == nullptr) {
+    return 3;
+  }
+  fill(*r);
+  MemoryBarrier();
+  SetEvent(report);
+  const HANDLE waits[] = {done, test};
+  WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+  return static_cast<int>(garim::test::kChildExitCode);
+}

@@ -43,6 +43,7 @@ mod macos;
 mod no_driver;
 mod reader_count;
 mod reader_watch;
+mod start;
 mod taken;
 mod usage;
 mod windows;
@@ -82,6 +83,7 @@ pub use no_driver::system_camera;
 pub use reader_watch::ReaderWatch;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub use reader_watch::system_reader_watch;
+pub use start::STARTED_BY_CAMERA_ARGUMENT;
 pub use usage::{CameraUsageMonitor, CameraUse, DeviceUid, DeviceUse};
 #[cfg(windows)]
 pub use windows::SectionCamera;
