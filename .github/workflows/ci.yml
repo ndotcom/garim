@@ -500,7 +500,8 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    # The sum of the step limits below, with room for the C++ build.
+    # A bound on the whole job, above what its steps take together in a run
+    # (each step also has its own limit); not the sum of those limits.
     timeout-minutes: 110
     defaults:
       run:
