@@ -101,13 +101,32 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
             keeper,
             strings,
             english_start(),
-            system,
+            recording(system).0,
             None,
             unsaved(),
             false,
         ),
         starts,
     )
+}
+
+/// The addresses an app was asked to open, in order.
+type Asked = Rc<RefCell<Vec<Address>>>;
+
+/// A desktop on `system` whose opener records what it is asked to open
+/// and opens nothing; what it records. No test calls the real opener.
+fn recording(system: System) -> (Desktop, Asked) {
+    let asked = Asked::default();
+    let sink = Rc::clone(&asked);
+    let open = Box::new(move |address| sink.borrow_mut().push(address));
+    (Desktop { system, open }, asked)
+}
+
+/// Gives `app` a fresh recording opener; what it records.
+fn opener_on(app: &mut App) -> Asked {
+    let (desktop, asked) = recording(app.system);
+    app.open = desktop.open;
+    asked
 }
 
 /// Gives `app` a recording tray; what it records.
@@ -310,7 +329,7 @@ fn reading_source(
         keeper,
         strings,
         language,
-        System::Macos,
+        recording(System::Macos).0,
         None,
         unsaved(),
         false,
@@ -1335,7 +1354,7 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
         keeper,
         strings,
         language,
-        System::Macos,
+        recording(System::Macos).0,
         None,
         unsaved(),
         false,
@@ -2621,11 +2640,15 @@ fn nothing_is_chosen_in_settings_under_the_refusal_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     pass_of(&run.ctx, &mut run.app);
-    for id in ["settings-margin-snug", AS_IS_ID, "settings-about"] {
+    for (id, role) in [
+        ("settings-margin-snug", Role::RadioButton),
+        (AS_IS_ID, Role::RadioButton),
+        ("settings-about", Role::Link),
+    ] {
         run.app.refusal = None;
         // The list is longer than the window: the click must land on the row.
         let name = run.app.strings.label(id);
-        reveal(&run.ctx, &mut run.app, &name);
+        wheel_until_node_inside(&run.ctx, &mut run.app, role, &name);
         click_as_quit_is_refused(&mut run, id);
         assert_eq!(run.app.saved.user, UserSettings::default(), "{id}");
         assert!(run.app.confirm.is_none(), "{id}: asked under the dialog");
@@ -2851,25 +2874,10 @@ fn no_warning_strip_on_settings_for_a_covered_state() {
 
 // 언어.
 
-/// Wheels the list down until the node named `name` is wholly inside the
-/// window; panics after twenty turns.
-fn reveal(ctx: &egui::Context, app: &mut App, name: &str) {
-    for _ in 0..20 {
-        let tree = pass_of(ctx, app);
-        let node = tree.named(name).unwrap_or_else(|| panic!("no {name}"));
-        let rect = bounds(node);
-        if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
-            return;
-        }
-        frame(ctx, wheel(-120.0), |ui| app.both(ui));
-    }
-    panic!("{name} cannot be scrolled into view");
-}
-
 /// Scrolls the radio item named by the message `id` into view and clicks it.
 fn choose_language(ctx: &egui::Context, app: &mut App, id: &str) {
     let name = app.strings.label(id);
-    reveal(ctx, app, &name);
+    wheel_until_node_inside(ctx, app, Role::RadioButton, &name);
     choose_item(ctx, app, id);
 }
 
@@ -2930,7 +2938,7 @@ fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
     let mut run = reading();
     run.app.set_screen(&run.ctx, Screen::Settings);
     let name = run.app.strings.label("language-name-ko");
-    reveal(&run.ctx, &mut run.app, &name);
+    wheel_until_node_inside(&run.ctx, &mut run.app, Role::RadioButton, &name);
     click_as_quit_is_refused(&mut run, "language-name-ko");
     assert_eq!(run.app.saved.user, UserSettings::default());
     shown_twice(&run.ctx, |ui| run.app.both(ui));
@@ -2940,7 +2948,7 @@ fn nothing_is_chosen_in_the_language_group_under_a_dialog() {
     // Under the confirmation, opened as a click on 그대로 보여주기 opens it,
     // with the language row in view.
     let (ctx, mut app, _) = on_settings(UserSettings::default());
-    reveal(&ctx, &mut app, &name);
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
     app.confirm = Some(Confirm {
         focus_pending: true,
         shown_at: None,
@@ -3016,6 +3024,9 @@ fn every_tab_stop_in_the_settings_list_is_in_view() {
     let tree = pass_of(&ctx, &mut app);
     let (_, face_lost) = node_of(&tree, Role::RadioGroup, &groups[0]).expect("no group");
     assert_eq!(face_lost.children().len(), 4, "four face-lost options");
+    // Below the window before any Tab, so the loop proves Tab scrolls it in.
+    let (_, about_row) = node_of(&tree, Role::Link, &about).expect("no about row");
+    assert!(!in_view(bounds(about_row)), "the about row starts in view");
     let mut stops = Vec::new();
     for _ in 0..15 {
         frame(&ctx, key(Key::Tab), |ui| app.both(ui));
@@ -4259,15 +4270,17 @@ fn on_about(system: System, locale: Locale) -> (egui::Context, App) {
     (ctx, app)
 }
 
-/// The first node whose name or value is `text`.
+/// The first node whose name, value or description is `text`.
 fn showing<'a>(tree: &'a Tree, text: &str) -> Option<&'a Node> {
     tree.nodes.iter().find(|node| shows(node, text))
 }
 
-/// Whether `node` is named `text` or holds it as its value; a text run,
-/// which is the text inside such a node, is not one of its own.
+/// Whether `node` is named `text`, holds it as its value, or is described
+/// by it (an address link describes itself by the address it shows); a
+/// text run, which is the text inside such a node, is not one of its own.
 fn shows(node: &Node, text: &str) -> bool {
-    node.role() != Role::TextRun && (node.label() == Some(text) || node.value() == Some(text))
+    let carried = [node.label(), node.value(), node.description()];
+    node.role() != Role::TextRun && carried.contains(&Some(text))
 }
 
 /// The addresses each `OpenUrl` of `trees` asks for.
@@ -4336,8 +4349,12 @@ const ABOUT_KOREAN: [(&str, &str); 10] = [
 
 #[test]
 fn about_shows_the_story_the_author_and_the_two_addresses() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_about(System::Macos, locale);
+    for (system, locale) in [
+        (System::Macos, Locale::En),
+        (System::Macos, Locale::Ko),
+        (System::Windows, Locale::En),
+    ] {
+        let (ctx, mut app) = on_about(system, locale);
         let tree = pass_of(&ctx, &mut app);
         let texts = tree.texts();
         for (id, _) in ABOUT_KOREAN {
@@ -4347,6 +4364,10 @@ fn about_shows_the_story_the_author_and_the_two_addresses() {
         }
         for data in [about_view::HOMEPAGE, about_view::EMAIL] {
             assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
+            // A link only describes itself by its address: it must also be
+            // drawn.
+            let drawn = painted(&tree, data);
+            assert_eq!(drawn.len(), 1, "{system:?} {locale:?} {data} drawn");
         }
     }
     let korean = Strings::for_system(Locale::Ko, System::Macos);
@@ -4417,73 +4438,450 @@ fn about_has_no_licences_or_diagnostics_row() {
 }
 
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons() {
-    for system in SYSTEMS {
+fn tab_on_about_reaches_only_the_bars_buttons_on_linux() {
+    let (ctx, mut app) = on_about(System::Linux, Locale::En);
+    let mut reached = 0;
+    for _ in 0..12 {
+        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        // With nothing focused, AccessKit reports the window itself.
+        let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+            continue;
+        };
+        reached += 1;
+        assert_eq!(node.role(), Role::Button, "{:?}", node.label());
+        let rect = bounds(&node);
+        assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+    }
+    assert!(reached > 0, "Tab reached nothing");
+    assert_eq!(app.screen, Screen::About);
+}
+
+#[test]
+fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
+    for system in LINKING {
         let (ctx, mut app) = on_about(system, Locale::En);
-        let mut reached = 0;
-        for _ in 0..12 {
+        let names = ADDRESS_ROWS.map(|(id, _, _)| app.strings.label(id));
+        let mut links = Vec::new();
+        for _ in 0..16 {
             let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
             // With nothing focused, AccessKit reports the window itself.
             let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
                 continue;
             };
-            reached += 1;
-            assert_eq!(node.role(), Role::Button, "{system:?} {:?}", node.label());
-            let rect = bounds(&node);
-            assert!(rect.bottom() <= tokens::size::TOPBAR, "{system:?} {rect:?}");
+            let (role, label) = (node.role(), node.label().map(str::to_owned));
+            let in_bar = bounds(&node).bottom() <= tokens::size::TOPBAR;
+            match (role, label) {
+                (Role::Button, _) if in_bar => {}
+                (Role::Link, Some(name)) if names.contains(&name) => links.push(name),
+                (role, label) => panic!("{system:?}: Tab reached {role:?} {label:?}"),
+            }
         }
-        assert!(reached > 0, "{system:?}: Tab reached nothing");
+        for name in &names {
+            assert!(links.contains(name), "{system:?}: Tab never reached {name}");
+        }
         assert_eq!(app.screen, Screen::About, "{system:?}");
     }
 }
 
+/// The systems on which About's addresses are links.
+const LINKING: [System; 2] = [System::Macos, System::Windows];
+
+/// About's two address rows: the message naming each, the address shown
+/// and what it asks to open.
+const ADDRESS_ROWS: [(&str, &str, Address); 2] = [
+    ("about-homepage", about_view::HOMEPAGE, Address::Homepage),
+    ("about-email", about_view::EMAIL, Address::Email),
+];
+
+/// An app on About on `system` with a recording opener, scrolled until
+/// the address row named by the message `id` lies inside the window; the
+/// recorder and the row's name.
+fn at_address_row(system: System, id: &str) -> (egui::Context, App, Asked, String) {
+    let (ctx, mut app) = on_about(system, Locale::En);
+    let asked = opener_on(&mut app);
+    let name = app.strings.label(id);
+    wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+    (ctx, app, asked, name)
+}
+
+/// The link node named `name` in a fresh pass, and its id.
+fn link_of(ctx: &egui::Context, app: &mut App, name: &str) -> (NodeId, Rect) {
+    let tree = pass_of(ctx, app);
+    let (id, node) = node_of(&tree, Role::Link, name).unwrap_or_else(|| panic!("no {name}"));
+    (id, bounds(node))
+}
+
 #[test]
-fn the_addresses_are_plain_text_on_every_system() {
+fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
     for system in SYSTEMS {
         let (ctx, mut app) = on_about(system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
-        for address in [about_view::HOMEPAGE, about_view::EMAIL] {
-            let node = showing(&tree, address).expect("no address");
-            assert_eq!(node.role(), Role::Label, "{system:?} {address}");
+        for (id, shown, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            let showing_it = tree.nodes.iter().filter(|node| shows(node, shown)).count();
+            assert_eq!(showing_it, 1, "{system:?} {shown}");
+            let named = tree.nodes.iter().filter(|node| shows(node, &name)).count();
+            if system == System::Linux {
+                assert!(node_of(&tree, Role::Link, &name).is_none(), "{name}");
+                let node = showing(&tree, shown).expect("no address");
+                assert_eq!(node.role(), Role::Label, "{shown}");
+                assert_eq!(named, 1, "{name}");
+            } else {
+                let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+                assert_eq!(link.description(), Some(shown), "{system:?}");
+                // One node per row: neither the name nor the address is a
+                // node of its own beside the link.
+                assert_eq!(named, 1, "{system:?} {name}");
+                assert_eq!(showing(&tree, shown).map(Node::role), Some(Role::Link));
+            }
         }
-        assert!(tree.of_role(Role::Link).is_none(), "{system:?}: a link");
+        let version = showing(&tree, env!("CARGO_PKG_VERSION")).expect("no version");
+        assert_eq!(version.role(), Role::Label, "{system:?}");
+        let links = tree.nodes.iter().filter(|node| node.role() == Role::Link);
+        let expected = if system == System::Linux { 0 } else { 2 };
+        assert_eq!(links.count(), expected, "{system:?}");
     }
 }
 
-/// Clicks every node of Main, Settings and About whose name or value is
-/// one of the two addresses, whatever its role, on `system`; how many
-/// clicks were made and what they asked to open.
-fn click_every_address(system: System) -> (usize, Vec<String>) {
+/// A click on the row named by `id` asks for `address`, once, and the
+/// passes after it ask for nothing more.
+fn a_click_asks_once(id: &str, address: Address) {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, id);
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [address], "{system:?}");
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [address], "{system:?}");
+    }
+}
+
+#[test]
+fn clicking_the_homepage_row_asks_for_the_homepage_once() {
+    a_click_asks_once("about-homepage", Address::Homepage);
+}
+
+#[test]
+fn clicking_the_email_row_asks_for_the_email_once() {
+    a_click_asks_once("about-email", Address::Email);
+}
+
+#[test]
+fn enter_and_space_on_a_focused_address_row_ask_once_each() {
+    for system in LINKING {
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_about(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address], "{system:?} Enter");
+            frame(&ctx, key(Key::Space), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address; 2], "{system:?} Space");
+            assert_eq!(app.screen, Screen::About, "{system:?}");
+        }
+    }
+}
+
+#[test]
+fn a_held_enter_on_an_address_row_asks_once() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let asked = opener_on(&mut app);
+        let name = app.strings.label("about-homepage");
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+        for _ in 0..3 {
+            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), [Address::Homepage], "{system:?}");
+    }
+}
+
+#[test]
+fn an_accessibility_click_on_an_address_row_asks_once() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let asked = opener_on(&mut app);
+        let name = app.strings.label("about-email");
+        // No scrolling: an assistive client acts on a node out of view too.
+        let (target, _) = link_of(&ctx, &mut app, &name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+            app.both(ui)
+        });
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::Email], "{system:?}");
+    }
+}
+
+#[test]
+fn a_double_click_on_an_address_row_asks_twice() {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, "about-homepage");
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        // Two clicks well inside egui's double-click time.
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::Homepage; 2], "{system:?}");
+    }
+}
+
+#[test]
+fn a_secondary_click_on_an_address_row_asks_nothing() {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, "about-email");
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        let at = rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            frame(&ctx, events, |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
+    }
+}
+
+#[test]
+fn passes_without_input_ask_nothing() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        let asked = opener_on(&mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        for screen in [Screen::Settings, Screen::About] {
+            app.set_screen(&ctx, screen);
+            shown_twice(&ctx, |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
+    }
+}
+
+#[test]
+fn nothing_is_opened_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::About);
+    let asked = opener_on(&mut run.app);
+    let name = run.app.strings.label("about-homepage");
+    wheel_until_node_inside(&run.ctx, &mut run.app, Role::Link, &name);
+    let (_, rect) = link_of(&run.ctx, &mut run.app, &name);
+    let at = rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // A click whose release falls in the pass the dialog opens.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "the dialog's pass");
+    // A click on the row while the dialog is open.
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "a click");
+    // Enter on the focused row in the pass the dialog opens, then while it
+    // is open.
+    run.app.refusal = None;
+    tab_to(&run.ctx, &mut run.app, &name);
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(
+        *asked.borrow(),
+        Vec::<Address>::new(),
+        "Enter, the dialog's pass"
+    );
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "Enter");
+}
+
+/// Clicks, on Main, Settings and About on `system`, every node whose name,
+/// value or description is one of the two addresses, and on About each
+/// address link by its role and name; how many clicks were made, the
+/// addresses egui was asked to open, and what the opener was asked for on
+/// each screen.
+fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Address)>) {
     let mut clicks = 0;
+    let mut urls = Vec::new();
     let mut asked = Vec::new();
     for screen in [Screen::Main, Screen::Settings, Screen::About] {
         let (ctx, mut app) = on_about(system, Locale::En);
+        let recorder = opener_on(&mut app);
         app.set_screen(&ctx, screen);
         let tree = pass_of(&ctx, &mut app);
-        let centres: Vec<Pos2> = tree
+        let mut centres: Vec<Pos2> = tree
             .nodes
             .iter()
-            .filter(|node| {
-                [about_view::HOMEPAGE, about_view::EMAIL]
-                    .iter()
-                    .any(|text| shows(node, text))
-            })
+            .filter(|node| ADDRESS_ROWS.iter().any(|(_, text, _)| shows(node, text)))
             .map(|node| bounds(node).center())
             .collect();
+        if screen == Screen::About && system != System::Linux {
+            centres.clear();
+            for (id, _, _) in ADDRESS_ROWS {
+                let name = app.strings.label(id);
+                wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+                centres.push(link_of(&ctx, &mut app, &name).1.center());
+            }
+        }
         for at in centres {
             clicks += 1;
-            asked.extend(opened(&click_all(&ctx, &mut app, at)));
+            urls.extend(opened(&click_all(&ctx, &mut app, at)));
         }
+        asked.extend(recorder.borrow().iter().map(|address| (screen, *address)));
     }
-    (clicks, asked)
+    (clicks, urls, asked)
 }
 
 #[test]
 fn no_screen_emits_an_open_url() {
     for system in SYSTEMS {
-        let (clicks, asked) = click_every_address(system);
+        let (clicks, urls, asked) = click_every_address(system);
         assert!(clicks >= 2, "{system:?}: only {clicks} clicks");
-        assert_eq!(asked, Vec::<String>::new(), "{system:?}");
+        assert_eq!(urls, Vec::<String>::new(), "{system:?}");
+        let expected = if system == System::Linux {
+            Vec::new()
+        } else {
+            vec![
+                (Screen::About, Address::Homepage),
+                (Screen::About, Address::Email),
+            ]
+        };
+        assert_eq!(asked, expected, "{system:?}");
+    }
+}
+
+#[test]
+fn tab_reaches_the_address_rows_and_brings_them_into_view() {
+    let inside =
+        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    for system in LINKING {
+        // In the pseudo locale the story pushes the rows below the window.
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, _, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            if id == "about-homepage" {
+                let (_, rect) = link_of(&ctx, &mut app, &name);
+                assert!(
+                    !inside(rect),
+                    "{system:?}: in view already, this proves nothing"
+                );
+            }
+            tab_to(&ctx, &mut app, &name);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(inside(rect), "{system:?} {name}: {rect:?}");
+        }
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
+}
+
+#[test]
+fn escape_on_a_focused_address_row_drops_the_focus_first() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let name = app.strings.label("about-email");
+        tab_to(&ctx, &mut app, &name);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{system:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+    }
+}
+
+#[test]
+fn the_address_rows_fit_in_the_pseudo_locale() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, _, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(rect.left() >= 0.0, "{system:?} {rect:?}");
+            assert!(
+                rect.right() <= tokens::size::WINDOW_WIDTH + 0.5,
+                "{system:?} {rect:?}"
+            );
+            // One line: the row never wraps.
+            assert_eq!(rect.height(), tokens::size::ROW_MIN, "{system:?} {name}");
+        }
+    }
+}
+
+/// The painted text shapes of `tree` reading `text`: where each is and
+/// whether it was cut.
+fn painted(tree: &Tree, text: &str) -> Vec<(Rect, bool)> {
+    tree.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some((clipped.shape.visual_bounding_rect(), shape.galley.elided))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The window is one width (`chrome::viewport` fixes its minimum and its
+/// maximum), so its narrowest is that width; the pseudo locale's long
+/// names press on the address from the left.
+#[test]
+fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
+    let width = tokens::size::WINDOW_WIDTH;
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, shown, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+            let tree = pass_of(&ctx, &mut app);
+            let (_, row) = node_of(&tree, Role::Link, &name).expect("no row");
+            let row = bounds(row);
+            let [(address, cut)] = painted(&tree, shown)[..] else {
+                panic!("{system:?}: {shown} is not painted once");
+            };
+            assert!(!cut, "{system:?}: {shown} cut");
+            // The glyph's box lies between the address and the row's end.
+            let glyph =
+                Rect::from_x_y_ranges(address.right()..=width - tokens::space::X4, row.y_range());
+            assert!(glyph.width() >= 12.0, "{system:?}: no room for the glyph");
+            let strokes = tree
+                .shapes
+                .iter()
+                .map(|clipped| &clipped.shape)
+                .filter(|shape| {
+                    matches!(
+                        shape,
+                        egui::Shape::Path(_) | egui::Shape::LineSegment { .. }
+                    )
+                })
+                .filter(|shape| glyph.contains_rect(shape.visual_bounding_rect()))
+                .count();
+            assert_eq!(strokes, 3, "{system:?}: the glyph's strokes");
+            for (rect, _) in painted(&tree, &name) {
+                assert!(
+                    rect.right() <= address.left(),
+                    "{system:?}: {name} over {shown}"
+                );
+            }
+        }
     }
 }
 
@@ -4606,7 +5004,15 @@ fn scripted(
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
     let language = english_start();
-    let mut app = App::new(keeper, strings, language, system, None, unsaved(), false);
+    let mut app = App::new(
+        keeper,
+        strings,
+        language,
+        recording(system).0,
+        None,
+        unsaved(),
+        false,
+    );
     let record = tray_on(&mut app);
     let run = Reading {
         app,
@@ -4697,9 +5103,9 @@ fn try_again_starts_again_after_a_failed_start() {
     await_running(&run);
     assert_eq!(starts.load(Ordering::SeqCst), 2);
     // The picture comes back, and the row and its button are gone. Each
-    // step waits for its own frame to be composed: the start-up neutral
-    // is composed before any pass asks for copies, so a count above zero
-    // alone says nothing about a frame the window could take.
+    // step waits for a frame composed after its delivery was made (a late
+    // start-up neutral also satisfies that wait, so the loop re-checks the
+    // picture rather than trusting one wait).
     let mut millis = 0;
     while run.app.preview.picture_policy().is_none() && millis < 40 * 300 {
         millis += 300;

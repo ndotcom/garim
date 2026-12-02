@@ -293,10 +293,9 @@ where
                     self.neutral_after_start = true;
                 }
                 // Any `Ok` clears a recorded failure, not only the one
-                // above: a plain `Ok` after a failure is unreachable today
-                // (a failed start leaves the transport unfed, so the next
-                // call tries, and a try writes `NotFeeding` first), but the
-                // status must not rest on that.
+                // above: on Linux a start that rests (`Ok` with the session
+                // `Owner`, because Garim's camera helper holds the device)
+                // can follow a failed one, and resting is not a failure.
                 if let Some(failed) = self.start_error.take() {
                     self.clear_start_error(context, failed);
                 }

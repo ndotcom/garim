@@ -198,6 +198,24 @@ The window in each state (the controls stay usable in all of them):
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
+Reopening the camera of a running loop (entered on the maintainer's word
+of 2026-12-02 to proceed; wording to be reviewed by them):
+
+- The row for a camera that cannot be opened ("카메라 확인") has 다시 시도
+  also while the loop runs, where the camera can be reopened inside a
+  running loop (macOS today; on Windows and Linux the running row has no
+  button yet).
+- After a press the row reads 준비 중 (neutral, no button) until the camera
+  answers: the picture returns, or the row and its button return (after
+  about four seconds with no answer, or at once when the system reports an
+  error). The Starting row is therefore also shown while a running loop's
+  camera is being reopened; while the system is still starting the device
+  (for instance a camera another program holds) this can last as long as
+  that takes; the loop sends neutral frames throughout and the tray shows
+  the hollow mask.
+- During a reopen the badge is the plain 준비 중: it does not name the
+  reading application, as the camera row it replaces did not.
+
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
@@ -451,12 +469,17 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 
 - The note is the maker's own words: translators keep its plain,
   spoken tone and do not embellish it.
-- The homepage and e-mail rows hand the address to the system browser or
-  mail client. Garim itself opens no connection (invariant 3, ADR-0010).
-  Until the address opener exists (issue #220) the two rows are plain
-  text, neither a link nor copyable (2026-12-02): eframe's `links`
-  feature cannot open a mail client, and its `clipboard` feature is not
-  turned on for two short addresses.
+- On macOS and Windows the 홈페이지 and 이메일 rows are links: the whole
+  row, the address shown at its end followed by an external-link glyph;
+  role link, the address as its description. A click, or Enter or Space
+  on the focused row, hands the address to the system's browser or mail
+  client (`https://netwalk.me`, `mailto:` the e-mail address). Garim
+  itself opens no connection (invariant 3, ADR-0010). Nothing is opened
+  while a dialog is up. A failure is silent in the window (one line in
+  the log). The address is not copyable.
+- On Linux the two rows are plain text until ADR-0010's rule for child
+  processes is met.
+- 버전 is plain text on every system.
 - The note is shown only here: not in first run, not in the main window.
 
 ## 8. Language and accessibility
