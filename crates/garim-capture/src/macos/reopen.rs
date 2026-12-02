@@ -4,10 +4,18 @@
 //! The camera's session parts live behind one lock in [`Inner`], shared by
 //! the owner (`camera_diagnostics`, `Drop`) and the camera's private serial
 //! reopen queue, so start, stop and reconfigure never overlap. A handle
-//! only queues a request. A run takes the strongest cause asked; requests
-//! made while a run is queued or running join it, so a fresh session is
-//! never torn down by a request made while it started. Only a stronger
-//! cause asked during a pass that did nothing gets one more pass. A
+//! merges its cause into the request and queues one block. A block takes
+//! the strongest cause asked and makes one pass; requests made before its
+//! read, or during a pass that acted, join it, so a fresh session is never
+//! torn down by a request made while it started. A pass that did nothing
+//! clears only the cause it ran with, so a stronger cause asked after its
+//! read is run by a block queued behind it. The limit: a request of equal
+//! or weaker rank made after a declined pass read the cause is dropped
+//! with it, even if the camera's state changed meanwhile; the fact then
+//! reads false, and the user or the next retry can ask again. All three
+//! backends share this rule: a declined pass clears with a
+//! compare-exchange of the cause it ran with, here as in
+//! `linux/stream.rs` `after_wake` and `windows/owner.rs` `run_reopen`. A
 //! reopen that acts reuses the `AVCaptureSession`, as OBS
 //! (`plugins/mac-avcapture/OBSAVCapture.m` L193-251 at obs-studio
 //! 6b65810), libwebrtc (`sdk/objc/components/capturer/
@@ -44,6 +52,7 @@
 //! L1466-1520, `RequestCapturePermission`, at mozilla-firefox/firefox
 //! 229b0fe).
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::SeqCst;
@@ -56,7 +65,7 @@ use garim_core::{CaptureErrorKind, CaptureTime, StageError};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_av_foundation::AVCaptureDevice;
 
-use super::delegate::{Shared, capture_now, guarded};
+use super::delegate::{Shared, capture_now};
 use super::session::SessionParts;
 use crate::capture::{ActiveFormat, CaptureRequest, ReopenCause, Reopener};
 
@@ -207,9 +216,9 @@ pub(crate) struct Inner {
     /// Set first thing in the close; a request or a queued reopen that
     /// sees it does nothing.
     pub(crate) closed: AtomicBool,
-    /// A run is queued or running; requests made meanwhile join it.
-    pending: AtomicBool,
-    /// The strongest cause asked since the last run ended ([`rank`]).
+    /// The strongest cause asked and not yet cleared ([`rank`]); 0 is
+    /// none. Not 0 from a request until a block clears it: the one that
+    /// serves it, or one it joined.
     cause: AtomicU8,
     /// "me.netwalk.garim.reopen", serial, private to this camera.
     pub(crate) queue: DispatchRetained<DispatchQueue>,
@@ -217,6 +226,10 @@ pub(crate) struct Inner {
     /// Called in a reopen right after its `closed` check, under the lock.
     #[cfg(test)]
     pub(crate) pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called on the reopen queue by every block that ran a pass, just
+    /// before it clears `cause` (after the block's one read of it).
+    #[cfg(test)]
+    pub(crate) before_clear: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Inner {
@@ -224,12 +237,13 @@ impl Inner {
         Arc::new(Inner {
             state: Mutex::new(state),
             closed: AtomicBool::new(false),
-            pending: AtomicBool::new(false),
             cause: AtomicU8::new(0),
             queue: DispatchQueue::new("me.netwalk.garim.reopen", DispatchQueueAttr::SERIAL),
             shared,
             #[cfg(test)]
             pause: OnceLock::new(),
+            #[cfg(test)]
+            before_clear: OnceLock::new(),
         })
     }
 
@@ -253,31 +267,28 @@ impl Inner {
         drop(parts);
     }
 
-    /// The reopen block's body, on the reopen queue: one pass for the
-    /// strongest cause asked. A request made during a pass joins it, so a
-    /// fresh session is never torn down by a request made while it
-    /// started; only a stronger cause asked during a pass that did nothing
-    /// gets one more pass (at most one per strength).
+    /// One block's body, on the reopen queue: one read of `cause`, at most
+    /// one pass for it, one clear. Nothing when the cause was cleared
+    /// already (an earlier block served it). A pass that acted clears every
+    /// request made meanwhile, so a fresh session is never torn down by a
+    /// request made while it started; a pass that did nothing clears only
+    /// the cause it read, so a stronger one asked since stays for the block
+    /// queued behind this one. The clear is the last statement.
     fn run_reopen(&self) {
-        let mut ran = 0;
-        loop {
-            let asked = self.cause.load(SeqCst);
-            let Some(cause) = cause_of(asked).filter(|_| asked > ran) else {
-                return;
-            };
-            ran = asked;
-            if self.reopen_once(cause) {
-                return;
-            }
+        let asked = self.cause.load(SeqCst);
+        let Some(cause) = cause_of(asked) else {
+            return;
+        };
+        let acted = self.reopen_once(cause);
+        #[cfg(test)]
+        if let Some(hook) = self.before_clear.get() {
+            hook();
         }
-    }
-
-    /// Ends a run, after `run_reopen` returned or panicked: the requests
-    /// made during it are dropped with it, and the next request queues a
-    /// new run. A request arriving while this runs joins the run that ends.
-    fn end_run(&self) {
-        self.cause.store(0, SeqCst);
-        self.pending.store(false, SeqCst);
+        if acted {
+            self.cause.store(0, SeqCst);
+        } else {
+            let _ = self.cause.compare_exchange(asked, 0, SeqCst, SeqCst);
+        }
     }
 
     /// One pass for `cause`: nothing once closed, else the rule decides.
@@ -326,8 +337,8 @@ impl Inner {
         let baseline = self.shared.reset_and_count();
         match self.restart(parts, device, *request, cause) {
             Ok((code, format)) => {
-                // Before `end_run` clears `pending`, so a reader never
-                // sees neither half in the middle of a reopen.
+                // Before the block clears `cause`, so a reader never sees
+                // neither half in the middle of a reopen.
                 self.shared.note_acted(baseline, capture_now());
                 (*requested_code, *active) = (code, format);
                 tracing::info!(?cause, "camera reopened");
@@ -383,19 +394,21 @@ pub(crate) fn handle(inner: &Arc<Inner>) -> Reopener {
 }
 
 impl Inner {
-    /// The fact of [`Reopener::reopening`]. `pending` is read before the
-    /// acted half: `act` records that half before `end_run` clears
-    /// `pending`. Takes no lock a reopen run holds (never `state`).
+    /// The fact of [`Reopener::reopening`]: a cause is asked and not yet
+    /// cleared, or a reopen acted and is unanswered. `cause` is read before
+    /// the acted half: `act` records that half before its block clears
+    /// `cause`. Takes no lock a reopen block holds (never `state`).
     fn reopening(&self) -> bool {
-        if self.closed.load(SeqCst) {
-            return false;
-        }
-        self.pending.load(SeqCst) || self.shared.acted_unanswered(capture_now())
+        !self.closed.load(SeqCst)
+            && (self.cause.load(SeqCst) != 0 || self.shared.acted_unanswered(capture_now()))
     }
 }
 
-/// Remembers `cause` and queues one run unless one is queued or running.
-/// Never blocks: `dispatch_async` returns at once.
+/// Remembers `cause` and queues one small block on the reopen queue; a
+/// block that finds the cause cleared does nothing. Callers ask rarely (a
+/// user's press, a device arrival, a permission answer; the keeper asks
+/// once per retry count that grew). Never blocks: `dispatch_async`
+/// returns at once.
 fn request(weak: &Weak<Inner>, cause: ReopenCause) {
     let Some(inner) = weak.upgrade() else {
         return;
@@ -404,17 +417,21 @@ fn request(weak: &Weak<Inner>, cause: ReopenCause) {
         return;
     }
     inner.cause.fetch_max(rank(cause), SeqCst);
-    if inner.pending.swap(true, SeqCst) {
-        return;
-    }
     let weak = Weak::clone(weak);
     inner.queue.exec_async(move || {
         let Some(inner) = weak.upgrade() else {
             return;
         };
         // A panic must not unwind into libdispatch; it fails the receivers
-        // with `capture(Other)` instead.
-        autoreleasepool(|_| guarded(&inner.shared, || inner.run_reopen()));
-        inner.end_run();
+        // with `capture(Other)` instead and clears the request, which the
+        // panicking block did not reach.
+        autoreleasepool(|_| {
+            if catch_unwind(AssertUnwindSafe(|| inner.run_reopen())).is_err() {
+                inner
+                    .shared
+                    .fail(StageError::capture(CaptureErrorKind::Other));
+                inner.cause.store(0, SeqCst);
+            }
+        });
     });
 }
