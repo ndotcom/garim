@@ -115,7 +115,15 @@ that weakens one needs an ADR and explicit user approval.
    when the user turns on the setting that lets an app's use of Garim
    Camera start Garim, and removed when they turn it off. The setting is
    off until the user turns it on; nothing writes the entry unasked
-   (maintainer, 2026-12-02: "응"; wording to be reviewed by them).
+   (maintainer, 2026-12-02: "응"; wording to be reviewed by them). What
+   writing it takes is part of this and nothing more: the `autostart`
+   directory is created when it is missing and left in place, and the
+   entry is written through a sibling file
+   `garim-camera-helper.desktop.<pid>` that exists only until it is
+   renamed over the entry (removed on failure, and a left-over one of a
+   killed process removed at the next write), so that a desktop never
+   reads half an entry (entered by the coordinator on 2026-12-02 on the
+   maintainer's word to proceed; to be reviewed by them).
 3. Is any biometric-looking data computed, stored or sent?
 4. Do new error paths go to `Neutral` or `Holding`, never to pass-through?
 5. Is ONNX Runtime still initialised in one place, behind the two
