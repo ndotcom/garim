@@ -102,6 +102,12 @@ pub(super) trait Nodes {
     /// The loaded module's `/sys/module/v4l2loopback/version`, read into a
     /// buffer on the stack; the `errno` when it cannot be read.
     fn module_version(&mut self) -> Result<ModuleVersion, Errno>;
+    /// Whether Garim's camera helper holds its "holding" lock: the lock
+    /// file opened read-only (never made) and tried with a shared,
+    /// non-blocking `flock`, released by closing. `false` when the file is
+    /// missing, the lock was obtained, the probe failed, or the nodes were
+    /// built without the lock's path (the helper's own camera).
+    fn helper_holds(&mut self) -> bool;
 }
 
 /// The text of the module's `version` attribute: at most 64 bytes, less
@@ -332,9 +338,24 @@ fn read_attribute(path: &Path, buffer: &mut [u8; 64]) -> Result<usize, Errno> {
 /// The system's nodes. Used by `start` only (the take); a send never scans
 /// or opens a node, so the stack-built paths below keep a scan cheap
 /// rather than serving a per-frame path.
-pub(super) struct RealNodes;
+pub(super) struct RealNodes {
+    /// The helper's holding lock (`crate::helper::LockPaths::holding`);
+    /// `None` for the helper's own camera, which must never read its own
+    /// exclusive lock as "the helper holds" (a shared try on a second open
+    /// of the file is refused within one process too).
+    holding_lock: Option<PathBuf>,
+    /// The `errno` of the last failed probe logged, so it is logged once.
+    probe_trouble: Option<Errno>,
+}
 
 impl RealNodes {
+    pub(super) fn new(holding_lock: Option<PathBuf>) -> RealNodes {
+        RealNodes {
+            holding_lock,
+            probe_trouble: None,
+        }
+    }
+
     /// Whether `video<number>`'s `name` is `label`, read into a buffer on
     /// the stack: no allocation, and no node is opened. `ENOENT` or
     /// `ENODEV` when the entry is gone.
@@ -393,6 +414,51 @@ impl Nodes for RealNodes {
         let len = read_attribute(Path::new(MODULE_VERSION), &mut contents)?;
         Ok(ModuleVersion::new(contents, len))
     }
+
+    /// One `open`, one `flock` and one `close`, on every pass while the
+    /// host rests. `std` builds the C string of a path under 384 bytes on
+    /// the stack (`run_path_with_cstr`), so such a probe allocates nothing.
+    fn helper_holds(&mut self) -> bool {
+        let Some(path) = &self.holding_lock else {
+            return false;
+        };
+        match probe_lock(path) {
+            Probe::Yes => true,
+            Probe::No => {
+                self.probe_trouble = None;
+                false
+            }
+            Probe::Unknown(errno) => {
+                if self.probe_trouble != Some(errno) {
+                    tracing::info!(
+                        errno = errno.0,
+                        "the camera helper's lock cannot be probed; counted as not holding"
+                    );
+                    self.probe_trouble = Some(errno);
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Whether another open of `path` holds a `flock` on it: the file opened
+/// read-only (never made) and tried with a shared lock, the kind of lock
+/// the host and the helper hold (`std`'s `try_lock` is `flock` on Linux,
+/// and `flock` and `fcntl` locks do not see each other, `flock(2)`).
+/// `flock` has no probe that does not take: for the instant until the file
+/// closes here an exclusive try of the lock's owner is refused, which its
+/// own retries absorb. A missing file is `No`.
+fn probe_lock(path: &Path) -> Probe {
+    match File::open(path) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => Probe::No,
+            Err(TryLockError::WouldBlock) => Probe::Yes,
+            Err(TryLockError::Error(error)) => Probe::Unknown(errno_of(&error)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Probe::No,
+        Err(error) => Probe::Unknown(errno_of(&error)),
+    }
 }
 
 /// The system, for creating Garim Camera's device; the scan and the
@@ -403,7 +469,7 @@ impl Creator for RealCreator {
     type Control = RealControl;
 
     fn labelled(&mut self, found: &mut NodeNumbers) -> Result<(), Errno> {
-        RealNodes.labelled(super::take::LABEL, found)
+        RealNodes::new(None).labelled(super::take::LABEL, found)
     }
 
     fn module_loaded(&mut self) -> bool {
@@ -411,7 +477,7 @@ impl Creator for RealCreator {
     }
 
     fn module_version(&mut self) -> Result<ModuleVersion, Errno> {
-        RealNodes.module_version()
+        RealNodes::new(None).module_version()
     }
 
     fn open_control(&mut self) -> Result<RealControl, Errno> {
@@ -923,6 +989,19 @@ pub(super) enum Probe {
     Unknown(Errno),
 }
 
+/// What a try of the helper's holding lock found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LockTry {
+    /// The helper holds it now (or held it already).
+    Held,
+    /// Another open holds it: a host's probe, for the length of two system
+    /// calls.
+    WouldBlock,
+    /// It could not be tried (the directory unreadable, no `flock` there):
+    /// the `errno`.
+    Unavailable(Errno),
+}
+
 /// What one read of the watches saw; several can be set at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) struct Changes {
@@ -978,6 +1057,12 @@ pub(super) trait HelperSystem {
     fn take(&mut self) -> Result<(), Taken>;
     /// Lets the taken device go.
     fn stop(&mut self);
+    /// Takes the helper's holding lock (exclusive, non-blocking; the file
+    /// made if missing). Idempotent: while it is held, `Held` with nothing
+    /// opened.
+    fn hold_lock(&mut self) -> LockTry;
+    /// Releases the holding lock, if held.
+    fn release_lock(&mut self);
     fn host_running(&mut self) -> Probe;
     /// Whether a host this helper started is still running (not yet
     /// reaped), whether or not it has taken its lock.
@@ -1201,6 +1286,50 @@ fn subscribe_usage(node: &RealNode) -> Result<(), Errno> {
     }
 }
 
+/// The helper's holding lock: the open file while it is held; closing it
+/// releases the lock.
+pub(super) struct HoldingLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl HoldingLock {
+    pub(super) fn new(path: PathBuf) -> HoldingLock {
+        HoldingLock { path, file: None }
+    }
+
+    /// The file opened (made if missing, never truncated: it is empty and
+    /// stays so, as the instance locks are) and locked exclusively without
+    /// blocking. While held, `Held` with nothing opened: a second open
+    /// would meet this one's own lock and read as contention for ever.
+    pub(super) fn hold(&mut self) -> LockTry {
+        if self.file.is_some() {
+            return LockTry::Held;
+        }
+        let opened = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => return LockTry::Unavailable(errno_of(&error)),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                self.file = Some(file);
+                LockTry::Held
+            }
+            Err(TryLockError::WouldBlock) => LockTry::WouldBlock,
+            Err(TryLockError::Error(error)) => LockTry::Unavailable(errno_of(&error)),
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.file = None;
+    }
+}
+
 /// The system of the camera helper. Every descriptor is opened
 /// close-on-exec, so a started host inherits none of them.
 pub(super) struct RealHelper {
@@ -1212,6 +1341,7 @@ pub(super) struct RealHelper {
     /// The directory of the host's lock, to watch it again.
     lock_dir: PathBuf,
     host_lock: PathBuf,
+    holding: HoldingLock,
     keep_alive: Option<RealNode>,
     host: Vec<OsString>,
     /// Started hosts not yet reaped.
@@ -1231,6 +1361,7 @@ impl RealHelper {
         camera: super::LoopbackCamera,
         host: Vec<OsString>,
         host_lock: PathBuf,
+        holding_lock: PathBuf,
     ) -> Result<RealHelper, Errno> {
         let (Some(lock_dir), Some(lock_name)) = (host_lock.parent(), host_lock.file_name()) else {
             return Err(Errno(libc::EINVAL));
@@ -1257,6 +1388,7 @@ impl RealHelper {
             inotify,
             lock_dir,
             host_lock,
+            holding: HoldingLock::new(holding_lock),
             keep_alive: None,
             host,
             children: Vec::new(),
@@ -1383,22 +1515,18 @@ impl HelperSystem for RealHelper {
         self.camera.stop();
     }
 
-    /// The lock file opened read-only (never made) and probed with a
-    /// shared `flock`, the kind of lock the host holds (`std`'s
-    /// `try_lock` is `flock` on Linux, and `flock` and `fcntl` locks do not
-    /// see each other, `flock(2)`). `flock` has no probe that does not
-    /// take: for the instant until the file closes here a host's
-    /// exclusive try is refused, which its own retries absorb.
+    fn hold_lock(&mut self) -> LockTry {
+        self.holding.hold()
+    }
+
+    fn release_lock(&mut self) {
+        self.holding.release();
+    }
+
+    /// [`probe_lock`] on the host's lock: a host's exclusive try is refused
+    /// for the instant of the probe, which its own retries absorb.
     fn host_running(&mut self) -> Probe {
-        match File::open(&self.host_lock) {
-            Ok(file) => match file.try_lock_shared() {
-                Ok(()) => Probe::No,
-                Err(TryLockError::WouldBlock) => Probe::Yes,
-                Err(TryLockError::Error(error)) => Probe::Unknown(errno_of(&error)),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Probe::No,
-            Err(error) => Probe::Unknown(errno_of(&error)),
-        }
+        probe_lock(&self.host_lock)
     }
 
     fn started_host_running(&mut self) -> bool {
@@ -1472,7 +1600,98 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
 
-    use super::Mapping;
+    use super::{HoldingLock, LockTry, Mapping, Nodes, RealNodes};
+
+    /// A fresh directory under the system's temporary directory, removed
+    /// when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("garim-lock-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn lock(&self) -> std::path::PathBuf {
+            self.0.join("garim-camera-holding.lock")
+        }
+
+        /// The lock file made and held exclusively, as the helper holds it.
+        fn held(&self) -> File {
+            let file = File::create(self.lock()).unwrap();
+            file.try_lock().unwrap();
+            file
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_free_probe_leaves_no_lock() {
+        let scratch = Scratch::new("free");
+        File::create(scratch.lock()).unwrap();
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+        let other = File::open(scratch.lock()).unwrap();
+        assert!(other.try_lock().is_ok(), "the probe's lock outlived it");
+    }
+
+    #[test]
+    fn a_held_lock_reads_as_the_helper_holding() {
+        let scratch = Scratch::new("held");
+        let _helper = scratch.held();
+        let mut nodes = RealNodes::new(Some(scratch.lock()));
+        assert!(nodes.helper_holds());
+        assert!(nodes.helper_holds(), "a probe changes nothing");
+    }
+
+    #[test]
+    fn a_missing_lock_file_reads_as_not_holding() {
+        let scratch = Scratch::new("missing");
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+        assert!(!scratch.lock().exists(), "the probe made the file");
+    }
+
+    #[test]
+    fn a_probe_that_fails_reads_as_not_holding() {
+        let scratch = Scratch::new("failing");
+        File::create(scratch.lock()).unwrap();
+        // A path through a file: `ENOTDIR`.
+        let below_a_file = scratch.lock().join("lock");
+        assert!(!RealNodes::new(Some(below_a_file)).helper_holds());
+    }
+
+    #[test]
+    fn a_camera_without_a_holding_lock_never_reads_the_helper_as_holding() {
+        let scratch = Scratch::new("none");
+        let _helper = scratch.held();
+        assert!(!RealNodes::new(None).helper_holds());
+    }
+
+    #[test]
+    fn hold_lock_twice_is_held_not_contended() {
+        let scratch = Scratch::new("twice");
+        let mut lock = HoldingLock::new(scratch.lock());
+        assert_eq!(lock.hold(), LockTry::Held);
+        assert_eq!(lock.hold(), LockTry::Held);
+        assert!(RealNodes::new(Some(scratch.lock())).helper_holds());
+        lock.release();
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+    }
+
+    #[test]
+    fn a_holding_lock_another_open_holds_is_contended() {
+        let scratch = Scratch::new("contended");
+        let probe = File::create(scratch.lock()).unwrap();
+        probe.try_lock_shared().unwrap();
+        assert_eq!(HoldingLock::new(scratch.lock()).hold(), LockTry::WouldBlock);
+    }
 
     /// An anonymous memory file of `len` bytes of 0xFF, standing in for a
     /// driver buffer.

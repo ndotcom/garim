@@ -312,6 +312,56 @@ host that dies. The rule the helper follows is:
   the host is not a unit of its own, and a unit file without that line
   ends the host with the helper.
 
+**Amendment, 2026-12-02: a host rests while the helper holds.** The
+paragraph above has the host open the device "before it does anything
+else". When the helper holds the device and nobody reads, that take
+is refused, and the host must not read it as a failure. The helper
+therefore holds a second lock while it is, or is about to be, the
+writer (ADR-0010's lock paragraph: `garim-camera-holding.lock`, taken
+before its take and released after it has stopped its stream,
+unmapped and closed). A host whose take finds the device held looks
+at that lock: locked means Garim's own helper holds the device, and
+the host RESTS: its start answers without taking, its session reads
+as the owner's with no reader, it opens nothing and writes nothing,
+and on every later pass it looks at the lock again and takes the
+device, by the ordinary take, on the first pass after the helper has
+let go; the neutral frame goes first, as after any start. Not locked
+means another program holds the device, as before. So between helper
+and host go the start request and the two facts the locks tell, and
+nothing else. Precedents for the lock order (lock, then act; stop,
+then unlock): dpkg takes its locks before it touches its database and
+gives them back last (`lib/dpkg/dbmodify.c` at d840dfd, `modstatdb_open`
+and `modstatdb_shutdown`); systemd's device-locking convention is the
+same order (https://systemd.io/BLOCK_DEVICE_LOCKING/). No project was
+found with a holder beside a producer, so none for the resting state
+itself (searched: v4l2-relayd, droidcam2v4l2, Omarchy's camera relay,
+nvidia-broadcast-linux, OBS, Webcamoid).
+What stays open, stated:
+- A resting host holds no descriptor and reads no count: "no reader"
+  is what it reports, not what it measured. It is wrong from a
+  reader's arrival until the helper has let go (one wake of the
+  helper's), and for as long as a helper that is alive fails to let
+  go; a helper that dies frees its lock through the kernel and the
+  host takes on its next pass.
+- A host enters rest only from a take that opened the device's node
+  and closed it again: that close is what makes the helper look again
+  when a reader was already on its placeholder before the host came
+  (the host's own lock file usually exists and is not closed, so it
+  raises no event). A take refused before any open (the module's
+  opener limit) does not rest.
+- A host whose window is hidden runs no loop, so nothing calls its
+  start: when a reader comes the helper lets go and nobody feeds until
+  the window is shown. That is the application's side (ADR-0012 rule
+  2: a host in the tray reads the count), not built yet.
+- At a hand-over one pass can read "held by another writer": the
+  host's refused take wakes the helper, which can have unlocked before
+  the host looks; the next pass takes.
+- The helper holds its lock for the length of each of its own tries,
+  also one that fails (a device whose buffers are busy): a host whose
+  refused take lands inside such a try rests for one pass and reads
+  "held" on the next, until the helper's try succeeds or it stops
+  wanting the device; bounded by the helper's retry period.
+
 What a reader sees while "a reader is there, a host is running, and
 nobody is writing" (a host that is starting, or one that hangs): the
 reader that is streaming gets the placeholder, and a new reader is

@@ -11,10 +11,11 @@
 //!
 //! It maps each outcome to an exit code itself, as the app's binary does:
 //! 0 when another helper of this user already runs; 1 when its own lock
-//! cannot be tried (no configuration directory, the directory or file
-//! cannot be made, or the lock is not supported there) or the helper
-//! stops on an error; 2 for arguments it refuses, and on a system other
-//! than Linux. It does not return otherwise; `SIGTERM` ends it.
+//! cannot be tried (no configuration directory, which is always so on a
+//! system other than Linux, the directory or file cannot be made, or the
+//! lock is not supported there) or the helper stops on an error; 2 for
+//! arguments it refuses. It does not return otherwise; `SIGTERM` ends it.
+//! Its locks are where `garim_vcam::helper::locks` puts them.
 //!
 //! The log goes to standard error and carries call names, error kinds and
 //! `errno` values, never a path or the host command.
@@ -22,20 +23,11 @@
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use garim_vcam::helper::{self, Config, HelperError};
+use garim_vcam::helper::{self, Config, HelperError, LockPaths};
 
-/// Garim's directory under the local configuration directory, where the
-/// app keeps its settings and its one-instance lock (`garim-app`'s
-/// `settings::default_path` and `instance`).
-const APP_DIR: &str = "garim";
-/// The host's one-instance lock file (`garim-app`'s `instance`).
-const HOST_LOCK: &str = "garim.lock";
-/// The helper's own one-instance lock file, beside the host's.
-const HELPER_LOCK: &str = "garim-camera-helper.lock";
 /// The start allowance, and the longest one accepted: the Windows
 /// driver's figure (`platform/windows/src/frame_source.h`,
 /// `kStartAllowanceMs`), set with the drivers' once the host's start-up
@@ -83,27 +75,22 @@ enum LockRefusal {
 
 /// Makes Garim's configuration directory (as the app's `instance` does)
 /// and takes the helper's lock in it, held for the process's life.
-fn own_lock(dir: &Path) -> Result<File, LockRefusal> {
+fn own_lock(locks: &LockPaths) -> Result<File, LockRefusal> {
     let unavailable =
         |call| move |error: std::io::Error| LockRefusal::Unavailable(call, error.kind());
-    std::fs::create_dir_all(dir).map_err(unavailable("create_dir_all"))?;
+    std::fs::create_dir_all(&locks.dir).map_err(unavailable("create_dir_all"))?;
     // Never truncated: the file is empty and stays so.
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(dir.join(HELPER_LOCK))
+        .open(&locks.helper)
         .map_err(unavailable("open"))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(LockRefusal::Held),
         Err(TryLockError::Error(error)) => Err(unavailable("try_lock")(error)),
     }
-}
-
-/// Garim's directory under the local configuration directory.
-fn config_dir() -> Option<PathBuf> {
-    dirs::config_local_dir().map(|dir| dir.join(APP_DIR))
 }
 
 fn logging() {
@@ -123,11 +110,11 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    let Some(dir) = config_dir() else {
+    let Some(locks) = helper::locks() else {
         tracing::error!(call = "config_local_dir", kind = ?ErrorKind::NotFound, "no configuration directory");
         return ExitCode::from(1);
     };
-    let _lock = match own_lock(&dir) {
+    let _lock = match own_lock(&locks) {
         Ok(lock) => lock,
         Err(LockRefusal::Held) => {
             tracing::info!("another camera helper of this user runs");
@@ -140,11 +127,14 @@ fn main() -> ExitCode {
     };
     let config = Config {
         host,
-        host_lock: dir.join(HOST_LOCK),
+        host_lock: locks.host,
+        holding_lock: locks.holding,
         start_allowance,
     };
     match helper::run(config) {
         Ok(never) => match never {},
+        // Not reached by this program outside Linux: there it exits 1
+        // above, before `run`, since `helper::locks` gives no directory.
         Err(HelperError::Unsupported) => {
             tracing::error!("the camera helper runs on Linux only");
             ExitCode::from(2)
@@ -218,11 +208,14 @@ mod tests {
         assert!(!lines.contains(&"[Install]"), "{unit}");
     }
 
-    /// The helper probes the lock the app's window start takes: the same
-    /// directory and file name as `garim-app` (its settings' directory,
-    /// where `main` puts the lock, and `instance`'s file name).
+    /// The helper probes the lock the app's window start takes: the one
+    /// definition of the locks (`garim_vcam::helper::locks`) names the same
+    /// directory and file name as `garim-app`, which computes its own (its
+    /// settings' directory, where `main` puts the lock, and `instance`'s
+    /// file name).
     #[test]
     fn the_host_lock_is_where_the_app_takes_it() {
+        use garim_vcam::helper::{APP_DIR, HOST_LOCK};
         let settings = include_str!("../../../../crates/garim-app/src/settings.rs");
         let directory = format!("dirs::config_local_dir().map(|dir| dir.join({APP_DIR:?})");
         assert!(

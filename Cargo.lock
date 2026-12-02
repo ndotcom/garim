@@ -1518,7 +1518,6 @@ dependencies = [
 name = "garim-camera-helper"
 version = "0.0.0"
 dependencies = [
- "dirs",
  "garim-vcam",
  "tracing",
  "tracing-subscriber",
@@ -1580,6 +1579,7 @@ version = "0.0.0"
 dependencies = [
  "block2 0.6.2",
  "criterion",
+ "dirs",
  "dispatch2",
  "garim-core",
  "garim-vcam",

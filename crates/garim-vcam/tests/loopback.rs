@@ -246,13 +246,48 @@ struct Feeder {
     /// Closing it ends the child cleanly.
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
+    /// The child's own configuration directory, when the feeder made one:
+    /// its camera reads the helper's holding lock there, so no lock of
+    /// the machine's own configuration directory is read.
+    _home: Option<Home>,
 }
 
 impl Feeder {
+    /// `loopback_feed` with a scratch configuration directory of its own,
+    /// where no helper holds a lock.
     fn start(colour: &str, extra: &[&str]) -> Feeder {
-        let mut child = Command::new(example())
+        let home = Home::new();
+        let mut command = Command::new(example());
+        command
             .arg(colour)
             .args(extra)
+            .env("XDG_CONFIG_HOME", &home.path);
+        Feeder::spawn(&mut command, Some(home))
+    }
+
+    /// `loopback_feed red` as a host the user starts beside the helper of
+    /// `home`: it reads that directory's holding lock, and holds that
+    /// directory's host lock (`garim.lock`) while it runs. The shell opens
+    /// the file on descriptor 9 for appending (made if missing, never
+    /// truncated, never closed before the feeder ends), `flock` locks that
+    /// descriptor exclusively, and the shell becomes `loopback_feed`,
+    /// which inherits it, as `flock(1)` describes for its descriptor form.
+    /// The child's id is the feeder's own, so killing it frees the lock.
+    fn start_as_host(home: &Home) -> Feeder {
+        let script = format!(
+            "exec 9>>'{}' && flock -n 9 && exec '{}' red",
+            home.host_lock().display(),
+            example().display()
+        );
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &script])
+            .env("XDG_CONFIG_HOME", &home.path);
+        Feeder::spawn(&mut command, None)
+    }
+
+    fn spawn(command: &mut Command, home: Option<Home>) -> Feeder {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -270,6 +305,7 @@ impl Feeder {
             stdin: child.stdin.take(),
             child,
             lines,
+            _home: home,
         }
     }
 
@@ -283,6 +319,24 @@ impl Feeder {
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => panic!("no line {wanted:?}"),
                 Err(RecvTimeoutError::Disconnected) => panic!("the child ended before {wanted:?}"),
+            }
+        }
+    }
+
+    /// Waits for a line equal to `wanted`; every line before it. Fails on
+    /// `PATIENCE` or exit.
+    fn lines_until(&self, wanted: &str) -> Vec<String> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut before = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) if line == wanted => return before,
+                Ok(line) => before.push(line),
+                Err(RecvTimeoutError::Timeout) => panic!("no line {wanted:?}: {before:?}"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the child ended before {wanted:?}: {before:?}")
+                }
             }
         }
     }
@@ -1049,8 +1103,16 @@ impl Home {
             .as_nanos();
         let path =
             std::env::temp_dir().join(format!("garim-helper-test-{}-{unique}", std::process::id()));
+        // `dirs` ignores a relative `XDG_CONFIG_HOME` and falls back to
+        // `$HOME/.config`, the machine's own.
+        assert!(path.is_absolute(), "{}", path.display());
         std::fs::create_dir_all(path.join("garim")).unwrap();
         Home { path }
+    }
+
+    /// The host's one-instance lock file in this directory.
+    fn host_lock(&self) -> PathBuf {
+        self.path.join("garim/garim.lock")
     }
 
     /// Takes the host's one-instance lock as a running host does.
@@ -1059,7 +1121,7 @@ impl Home {
             .create(true)
             .write(true)
             .truncate(false)
-            .open(self.path.join("garim/garim.lock"))
+            .open(self.host_lock())
             .unwrap();
         file.try_lock().unwrap();
         file
@@ -1527,7 +1589,7 @@ fn ending_the_helper_leaves_the_device_removable() {
 fn locking_host(home: &Home, fifo: &Path) -> Vec<String> {
     let script = format!(
         "echo {HOST_STARTED}$$ >&2; exec flock '{}' '{}' red <'{}' >&2",
-        home.path.join("garim/garim.lock").display(),
+        home.host_lock().display(),
         example().display(),
         fifo.display()
     );
@@ -1553,4 +1615,83 @@ fn a_host_taking_while_the_helper_retries_feeds_and_no_other_byte_is_seen() {
     let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
     assert_only_garims_bytes(&frames);
     assert_eq!(helper.count(HOST_STARTED), 1, "{:?}", helper.seen);
+}
+
+// --- a host beside the helper: resting ---------------------------------------
+//
+// The host is `loopback_feed` started by the test as the user starts Garim
+// (`Feeder::start_as_host`), holding the host lock of the helper's
+// directory; the helper's own host command is inert, so a started host
+// would show as `HOST_STARTED` and none may.
+
+/// The helper holds the device and nobody reads: a host started now rests
+/// instead of reporting the device held; a reader's arrival makes the
+/// helper let go (a host runs), and the host's next pass takes the device
+/// and feeds.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_host_started_while_the_helper_holds_rests_and_feeds_when_a_reader_comes() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let host = Feeder::start_as_host(&home);
+    // Rest, not a refusal first: no start reported the device held.
+    let before = host.lines_until("resting");
+    assert!(
+        before.iter().all(|line| !line.starts_with("start_error")),
+        "{before:?}"
+    );
+    let mut reader = Reader::start(&device, 300);
+    helper.wait_for(LET_GO);
+    host.wait_for_prefix("started ");
+    reader.wait_for_picture(RED);
+    let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert_eq!(helper.count(HOST_STARTED), 0, "{:?}", helper.seen);
+}
+
+/// A hand-over row: a reader already streams the helper's placeholder
+/// when the host starts, and the host lock's file exists, so opening it
+/// gives the helper no event; the host's first take, refused, opens and
+/// closes the node, which wakes the helper to let go, and the host feeds.
+/// It does not tell rest from waiting: a transport without rest, which
+/// tries again on every pass, passes it too.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_that_came_before_the_host_is_fed_once_the_host_starts() {
+    let device = Device::add(true, Some(4));
+    let home = Home::new();
+    drop(std::fs::File::create(home.host_lock()).unwrap());
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(HELD);
+    let mut reader = Reader::start(&device, 600);
+    helper.wait_for(HOST_STARTED);
+    helper.wait_for(LET_GO);
+    // No host took its lock within the allowance: the helper takes back.
+    helper.wait_for(HELD);
+    let host = Feeder::start_as_host(&home);
+    host.wait_for_prefix("started ");
+    reader.wait_for_picture(RED);
+    let frames = reader.until(Instant::now() + Duration::from_millis(ALLOWANCE_MS));
+    assert_only_garims_bytes(&frames);
+    assert_eq!(helper.count(HOST_STARTED), 1, "{:?}", helper.seen);
+}
+
+/// Another program writes the device and the helper waits for it: the
+/// holding lock is free, so a host started now reads the device held, not
+/// resting.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_host_beside_a_foreign_writer_does_not_rest() {
+    let _device = Device::add(true, Some(4));
+    let foreign = Feeder::start("green", &[]);
+    foreign.wait_for("sent");
+    let home = Home::new();
+    let mut helper = HelperRun::start(&home, &idle_host());
+    helper.wait_for(WAITING);
+    let host = Feeder::start_as_host(&home);
+    host.wait_for("start_error=WaitForDevice");
+    host.assert_no_line("resting", Duration::from_millis(ALLOWANCE_MS));
+    assert_eq!(helper.count(HELD), 0, "{:?}", helper.seen);
 }

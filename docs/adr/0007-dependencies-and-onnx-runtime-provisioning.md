@@ -319,6 +319,17 @@ disallowed methods; the gungraun job. Telemetry, on every pull request:
   licence of egui's default fonts (avoided by not enabling them).
 - Relates to ADR-0001, ADR-0006, ADR-0008, ADR-0009.
 
+## Amendment, 2026-12-02: `garim-vcam` names `dirs` on Linux
+
+`garim-vcam` names `dirs` on Linux, to find the directory of the locks
+the camera helper and the transport share (ADR-0010's lock paragraph,
+ADR-0022); no new package: it is the crate approved below for
+`garim-app`, already in the lock file. The directory and the three
+lock file names are defined once, in `garim-vcam`
+(`helper::locks()`), and the helper's program uses that definition.
+Self-approved by the coordinator under the maintainer's delegation of
+2026-12-02 and listed for the maintainer.
+
 ## Amendment, 2026-12-01 (maintainer): dependencies of the tray app and window (track A4)
 
 Approved for `garim-app`, all MIT OR Apache-2.0 unless said:
