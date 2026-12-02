@@ -15,7 +15,11 @@
 //! `--self-check` the self-check loads them, without it the window's camera
 //! loop does. Any other start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
-//! taken; no mode here opens a camera itself.
+//! taken; no mode here opens a camera itself. A window start or a
+//! reader's start in a process that may not feed the camera
+//! (`garim_vcam::may_feed`, ADR-0021) ends with exit 1, no window and no
+//! lock: the window start writes one line saying so, the reader's start
+//! only logs.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -38,6 +42,7 @@ pub const START_IDS: &[&str] = &[
     "start-could-not-start",
     "start-already-running",
     "start-instance-check-failed",
+    "start-limited-rights",
 ];
 
 /// What the arguments ask for.
@@ -186,13 +191,16 @@ const USAGE_EXIT: u8 = 2;
 /// without opening the window (qBittorrent and LinuxBroadcast end a second
 /// launch with success); a
 /// lock that could not be tried writes another line and exits 1, also
-/// without the window. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
+/// without the window, and so does a process that may not feed the camera
+/// ([`Refusal::BelowMedium`], ADR-0021: the lock was not tried), with
+/// its own line. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
 /// window can be shown.
 ///
 /// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike (it shows
 /// nothing, so it needs no display), calls `lock` and never `open_window`:
 /// whether the lock is taken (and dropped at once) or held by another
-/// Garim it exits 0, and when the lock could not be tried it exits 1. In
+/// Garim it exits 0, and when the lock could not be tried, or the process
+/// may not feed the camera ([`Refusal::BelowMedium`]), it exits 1. In
 /// each case `run` logs one line about this start and writes nothing to
 /// `messages`: a reader's start ends with no window and no notice
 /// (ADR-0021).
@@ -267,8 +275,10 @@ pub fn run(
 
 /// A start by a camera reader. Takes the one-instance lock; when another
 /// instance holds it, or when this one got it, writes one log line and
-/// ends: a host with no window is not built yet. Writes nothing for the
-/// user and opens nothing, so the lines name no path and no argument.
+/// ends: a host with no window is not built yet. A process that may not
+/// feed the camera ([`Refusal::BelowMedium`]) also writes one log line and
+/// exits 1. Writes nothing for the user and opens nothing, so the lines
+/// name no path and no argument.
 fn by_camera(lock: impl FnOnce() -> Result<InstanceLock, Refusal>) -> ExitCode {
     match lock() {
         Ok(instance) => {
@@ -286,6 +296,12 @@ fn by_camera(lock: impl FnOnce() -> Result<InstanceLock, Refusal>) -> ExitCode {
             tracing::error!(
                 ?kind,
                 "started by a camera reader; the one-instance lock could not be tried"
+            );
+            ExitCode::FAILURE
+        }
+        Err(Refusal::BelowMedium) => {
+            tracing::warn!(
+                "started by a camera reader; this process may not feed Garim Camera; this start ends"
             );
             ExitCode::FAILURE
         }
@@ -311,6 +327,13 @@ fn open_locked(
         Err(Refusal::Unavailable(kind)) => {
             tracing::error!(?kind, "the one-instance lock could not be tried");
             tell(messages, system_locale(), "start-instance-check-failed");
+            return ExitCode::FAILURE;
+        }
+        Err(Refusal::BelowMedium) => {
+            tracing::error!(
+                "this process may not feed Garim Camera (its integrity level is below medium or could not be judged); this start ends"
+            );
+            tell(messages, system_locale(), "start-limited-rights");
             return ExitCode::FAILURE;
         }
     };
@@ -1078,6 +1101,48 @@ mod tests {
             assert!(!body.contains(name), "{name} in {body}");
         }
     }
+
+    /// ADR-0021, "Who may feed": a start whose lock answers
+    /// [`Refusal::BelowMedium`] ends with exit 1 and no window. This test
+    /// proves what a start does with the refusal; its other half,
+    /// `the_lock_is_not_tried_below_medium` in `main.rs`, proves that
+    /// `take_instance_lock` gives the refusal before the lock is tried.
+    #[test]
+    fn a_host_started_below_medium_exits_before_the_instance_check() {
+        let (_, settled) = settled();
+        for (list, environment) in [
+            (args(&[]), &settled),
+            (by_camera_args(), &settled),
+            (by_camera_args(), &NO_DISPLAY),
+        ] {
+            let window = list.is_empty();
+            let mut calls = 0;
+            let mut result = None;
+            let text = logged(|| {
+                let lock = || {
+                    calls += 1;
+                    Err(Refusal::BelowMedium)
+                };
+                result = Some(ran_locked(list.clone(), false, &done(), environment, lock));
+            });
+            let result = result.unwrap();
+            let case = format!("{list:?} {environment:?}");
+            assert_eq!(calls, 1, "{case}");
+            assert_eq!(result.code, ExitCode::FAILURE, "{case}");
+            assert_eq!(result.opened, None, "{case}");
+            if window {
+                assert_eq!(result.messages, line("start-limited-rights"), "{case}");
+                assert_one_line(&text, " ERROR ", BELOW_MEDIUM_WINDOW);
+            } else {
+                assert_eq!(result.messages, "", "{case}");
+                assert_one_line(&text, " WARN ", BELOW_MEDIUM_READER);
+            }
+        }
+    }
+
+    const BELOW_MEDIUM_WINDOW: &str = "this process may not feed Garim Camera (its integrity level is below medium or could not be judged); this start ends";
+    const BELOW_MEDIUM_READER: &str =
+        "started by a camera reader; this process may not feed Garim Camera; this start ends";
 
     #[test]
     fn the_lock_is_held_while_the_window_runs() {
