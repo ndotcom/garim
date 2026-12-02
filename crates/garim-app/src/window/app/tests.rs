@@ -34,7 +34,7 @@ use std::fs;
 use std::num::NonZeroU8;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SYSTEMS: [System; 3] = [System::Macos, System::Windows, System::Linux];
@@ -101,13 +101,32 @@ fn counted_with(system: System, kind: CaptureErrorKind) -> (App, Arc<AtomicU64>)
             keeper,
             strings,
             english_start(),
-            system,
+            recording(system).0,
             None,
             unsaved(),
             false,
         ),
         starts,
     )
+}
+
+/// The addresses an app was asked to open, in order.
+type Asked = Rc<RefCell<Vec<Address>>>;
+
+/// A desktop on `system` whose opener records what it is asked to open
+/// and opens nothing; what it records. No test calls the real opener.
+fn recording(system: System) -> (Desktop, Asked) {
+    let asked = Asked::default();
+    let sink = Rc::clone(&asked);
+    let open = Box::new(move |address| sink.borrow_mut().push(address));
+    (Desktop { system, open }, asked)
+}
+
+/// Gives `app` a fresh recording opener; what it records.
+fn opener_on(app: &mut App) -> Asked {
+    let (desktop, asked) = recording(app.system);
+    app.open = desktop.open;
+    asked
 }
 
 /// Gives `app` a recording tray; what it records.
@@ -136,6 +155,37 @@ struct ReadingSource {
     clock: Arc<AtomicU64>,
     /// The signals keep the loop while the count is unknown too.
     keep_unknown: bool,
+    /// What each loop's `reopen` and `reopening` are wired to; with `None`
+    /// loops come with neither, as on a backend that cannot reopen.
+    reopens: Option<Reopens>,
+}
+
+/// The test's side of [`Started::reopen`] and [`Started::reopening`]: every
+/// cause a loop's `reopen` is called with is sent on `causes`, and every
+/// `reopening` reads `reopening`, which the test sets and clears as the
+/// capture side would. `reopen` does not set it: a test sets it only once
+/// it has received the cause, so the switch never runs ahead of the
+/// request.
+#[derive(Clone)]
+struct Reopens {
+    causes: std::sync::mpsc::Sender<RetryCause>,
+    reopening: Arc<AtomicBool>,
+}
+
+impl Reopens {
+    fn reopen(&self) -> Box<dyn FnMut(RetryCause) + Send> {
+        let causes = self.causes.clone();
+        Box::new(move |cause| {
+            // The receiver outlives the loop in every test; a send after it
+            // went is a test that ended, and nothing waits for the cause.
+            let _ = causes.send(cause);
+        })
+    }
+
+    fn reopening(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let reopening = Arc::clone(&self.reopening);
+        Arc::new(move || reopening.load(Ordering::SeqCst))
+    }
 }
 
 /// Closes the loop's camera when dropped.
@@ -244,8 +294,8 @@ impl ReadingSource {
             pipeline,
             signals: Arc::new(CountSignals(Arc::clone(&self.count), self.keep_unknown)),
             camera: Box::new(Closes(Arc::clone(&self.camera))),
-            reopen: None,
-            reopening: None,
+            reopen: self.reopens.as_ref().map(Reopens::reopen),
+            reopening: self.reopens.as_ref().map(Reopens::reopening),
         })
     }
 }
@@ -302,6 +352,7 @@ fn reading_source(
         driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown,
+        reopens: None,
     });
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, System::Macos);
@@ -310,7 +361,7 @@ fn reading_source(
         keeper,
         strings,
         language,
-        System::Macos,
+        recording(System::Macos).0,
         None,
         unsaved(),
         false,
@@ -349,6 +400,19 @@ impl Reading {
     fn refuse_frames(&self) {
         let driver = self.driver.lock().expect("the driver slot");
         driver.as_ref().expect("a virtual camera").set_room(false);
+    }
+
+    /// Posts a capture error of `kind` into the running loop, as a backend
+    /// does when its camera fails. Marked `Retry` so the loop's inference
+    /// thread does not pause the rig's capture timeout before it reads the
+    /// next delivered frame; the window reads only the kind.
+    fn fail_capture(&self, kind: CaptureErrorKind) {
+        let error = StageError {
+            stage: Stage::Capture(kind),
+            recovery: Recovery::Retry,
+        };
+        let mut camera = self.camera.lock().expect("the camera slot");
+        camera.as_mut().expect("the camera is open").fail(error);
     }
 
     /// Sets the reader count and waits until the keeper reports it.
@@ -638,6 +702,8 @@ fn covered_facts() -> Facts {
         normal_camera_app: None,
         start_failure: None,
         camera_unavailable: false,
+        can_reopen: false,
+        reopening: false,
     }
 }
 
@@ -1335,7 +1401,7 @@ fn remembering() -> (App, Arc<Mutex<Vec<pipeline::Settings>>>) {
         keeper,
         strings,
         language,
-        System::Macos,
+        recording(System::Macos).0,
         None,
         unsaved(),
         false,
@@ -4251,15 +4317,17 @@ fn on_about(system: System, locale: Locale) -> (egui::Context, App) {
     (ctx, app)
 }
 
-/// The first node whose name or value is `text`.
+/// The first node whose name, value or description is `text`.
 fn showing<'a>(tree: &'a Tree, text: &str) -> Option<&'a Node> {
     tree.nodes.iter().find(|node| shows(node, text))
 }
 
-/// Whether `node` is named `text` or holds it as its value; a text run,
-/// which is the text inside such a node, is not one of its own.
+/// Whether `node` is named `text`, holds it as its value, or is described
+/// by it (an address link describes itself by the address it shows); a
+/// text run, which is the text inside such a node, is not one of its own.
 fn shows(node: &Node, text: &str) -> bool {
-    node.role() != Role::TextRun && (node.label() == Some(text) || node.value() == Some(text))
+    let carried = [node.label(), node.value(), node.description()];
+    node.role() != Role::TextRun && carried.contains(&Some(text))
 }
 
 /// The addresses each `OpenUrl` of `trees` asks for.
@@ -4328,8 +4396,12 @@ const ABOUT_KOREAN: [(&str, &str); 10] = [
 
 #[test]
 fn about_shows_the_story_the_author_and_the_two_addresses() {
-    for locale in [Locale::En, Locale::Ko] {
-        let (ctx, mut app) = on_about(System::Macos, locale);
+    for (system, locale) in [
+        (System::Macos, Locale::En),
+        (System::Macos, Locale::Ko),
+        (System::Windows, Locale::En),
+    ] {
+        let (ctx, mut app) = on_about(system, locale);
         let tree = pass_of(&ctx, &mut app);
         let texts = tree.texts();
         for (id, _) in ABOUT_KOREAN {
@@ -4339,6 +4411,10 @@ fn about_shows_the_story_the_author_and_the_two_addresses() {
         }
         for data in [about_view::HOMEPAGE, about_view::EMAIL] {
             assert!(showing(&tree, data).is_some(), "{locale:?} {data}");
+            // A link only describes itself by its address: it must also be
+            // drawn.
+            let drawn = painted(&tree, data);
+            assert_eq!(drawn.len(), 1, "{system:?} {locale:?} {data} drawn");
         }
     }
     let korean = Strings::for_system(Locale::Ko, System::Macos);
@@ -4409,73 +4485,450 @@ fn about_has_no_licences_or_diagnostics_row() {
 }
 
 #[test]
-fn tab_on_about_reaches_only_the_bars_buttons() {
-    for system in SYSTEMS {
+fn tab_on_about_reaches_only_the_bars_buttons_on_linux() {
+    let (ctx, mut app) = on_about(System::Linux, Locale::En);
+    let mut reached = 0;
+    for _ in 0..12 {
+        let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
+        // With nothing focused, AccessKit reports the window itself.
+        let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
+            continue;
+        };
+        reached += 1;
+        assert_eq!(node.role(), Role::Button, "{:?}", node.label());
+        let rect = bounds(&node);
+        assert!(rect.bottom() <= tokens::size::TOPBAR, "{rect:?}");
+    }
+    assert!(reached > 0, "Tab reached nothing");
+    assert_eq!(app.screen, Screen::About);
+}
+
+#[test]
+fn tab_on_about_reaches_only_the_bars_buttons_and_the_address_links() {
+    for system in LINKING {
         let (ctx, mut app) = on_about(system, Locale::En);
-        let mut reached = 0;
-        for _ in 0..12 {
+        let names = ADDRESS_ROWS.map(|(id, _, _)| app.strings.label(id));
+        let mut links = Vec::new();
+        for _ in 0..16 {
             let tree = frame(&ctx, key(Key::Tab), |ui| app.both(ui));
             // With nothing focused, AccessKit reports the window itself.
             let Some(node) = tree.focus.filter(|node| node.role() != Role::Window) else {
                 continue;
             };
-            reached += 1;
-            assert_eq!(node.role(), Role::Button, "{system:?} {:?}", node.label());
-            let rect = bounds(&node);
-            assert!(rect.bottom() <= tokens::size::TOPBAR, "{system:?} {rect:?}");
+            let (role, label) = (node.role(), node.label().map(str::to_owned));
+            let in_bar = bounds(&node).bottom() <= tokens::size::TOPBAR;
+            match (role, label) {
+                (Role::Button, _) if in_bar => {}
+                (Role::Link, Some(name)) if names.contains(&name) => links.push(name),
+                (role, label) => panic!("{system:?}: Tab reached {role:?} {label:?}"),
+            }
         }
-        assert!(reached > 0, "{system:?}: Tab reached nothing");
+        for name in &names {
+            assert!(links.contains(name), "{system:?}: Tab never reached {name}");
+        }
         assert_eq!(app.screen, Screen::About, "{system:?}");
     }
 }
 
+/// The systems on which About's addresses are links.
+const LINKING: [System; 2] = [System::Macos, System::Windows];
+
+/// About's two address rows: the message naming each, the address shown
+/// and what it asks to open.
+const ADDRESS_ROWS: [(&str, &str, Address); 2] = [
+    ("about-homepage", about_view::HOMEPAGE, Address::Homepage),
+    ("about-email", about_view::EMAIL, Address::Email),
+];
+
+/// An app on About on `system` with a recording opener, scrolled until
+/// the address row named by the message `id` lies inside the window; the
+/// recorder and the row's name.
+fn at_address_row(system: System, id: &str) -> (egui::Context, App, Asked, String) {
+    let (ctx, mut app) = on_about(system, Locale::En);
+    let asked = opener_on(&mut app);
+    let name = app.strings.label(id);
+    wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+    (ctx, app, asked, name)
+}
+
+/// The link node named `name` in a fresh pass, and its id.
+fn link_of(ctx: &egui::Context, app: &mut App, name: &str) -> (NodeId, Rect) {
+    let tree = pass_of(ctx, app);
+    let (id, node) = node_of(&tree, Role::Link, name).unwrap_or_else(|| panic!("no {name}"));
+    (id, bounds(node))
+}
+
 #[test]
-fn the_addresses_are_plain_text_on_every_system() {
+fn the_about_addresses_are_links_on_macos_and_windows_and_text_on_linux() {
     for system in SYSTEMS {
         let (ctx, mut app) = on_about(system, Locale::En);
         let tree = pass_of(&ctx, &mut app);
-        for address in [about_view::HOMEPAGE, about_view::EMAIL] {
-            let node = showing(&tree, address).expect("no address");
-            assert_eq!(node.role(), Role::Label, "{system:?} {address}");
+        for (id, shown, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            let showing_it = tree.nodes.iter().filter(|node| shows(node, shown)).count();
+            assert_eq!(showing_it, 1, "{system:?} {shown}");
+            let named = tree.nodes.iter().filter(|node| shows(node, &name)).count();
+            if system == System::Linux {
+                assert!(node_of(&tree, Role::Link, &name).is_none(), "{name}");
+                let node = showing(&tree, shown).expect("no address");
+                assert_eq!(node.role(), Role::Label, "{shown}");
+                assert_eq!(named, 1, "{name}");
+            } else {
+                let (_, link) = node_of(&tree, Role::Link, &name).expect("no link");
+                assert_eq!(link.description(), Some(shown), "{system:?}");
+                // One node per row: neither the name nor the address is a
+                // node of its own beside the link.
+                assert_eq!(named, 1, "{system:?} {name}");
+                assert_eq!(showing(&tree, shown).map(Node::role), Some(Role::Link));
+            }
         }
-        assert!(tree.of_role(Role::Link).is_none(), "{system:?}: a link");
+        let version = showing(&tree, env!("CARGO_PKG_VERSION")).expect("no version");
+        assert_eq!(version.role(), Role::Label, "{system:?}");
+        let links = tree.nodes.iter().filter(|node| node.role() == Role::Link);
+        let expected = if system == System::Linux { 0 } else { 2 };
+        assert_eq!(links.count(), expected, "{system:?}");
     }
 }
 
-/// Clicks every node of Main, Settings and About whose name or value is
-/// one of the two addresses, whatever its role, on `system`; how many
-/// clicks were made and what they asked to open.
-fn click_every_address(system: System) -> (usize, Vec<String>) {
+/// A click on the row named by `id` asks for `address`, once, and the
+/// passes after it ask for nothing more.
+fn a_click_asks_once(id: &str, address: Address) {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, id);
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [address], "{system:?}");
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [address], "{system:?}");
+    }
+}
+
+#[test]
+fn clicking_the_homepage_row_asks_for_the_homepage_once() {
+    a_click_asks_once("about-homepage", Address::Homepage);
+}
+
+#[test]
+fn clicking_the_email_row_asks_for_the_email_once() {
+    a_click_asks_once("about-email", Address::Email);
+}
+
+#[test]
+fn enter_and_space_on_a_focused_address_row_ask_once_each() {
+    for system in LINKING {
+        for (id, _, address) in ADDRESS_ROWS {
+            let (ctx, mut app) = on_about(system, Locale::En);
+            let asked = opener_on(&mut app);
+            let name = app.strings.label(id);
+            tab_to(&ctx, &mut app, &name);
+            frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address], "{system:?} Enter");
+            frame(&ctx, key(Key::Space), |ui| app.both(ui));
+            assert_eq!(*asked.borrow(), [address; 2], "{system:?} Space");
+            assert_eq!(app.screen, Screen::About, "{system:?}");
+        }
+    }
+}
+
+#[test]
+fn a_held_enter_on_an_address_row_asks_once() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let asked = opener_on(&mut app);
+        let name = app.strings.label("about-homepage");
+        tab_to(&ctx, &mut app, &name);
+        frame(&ctx, pressed(Key::Enter, false), |ui| app.both(ui));
+        for _ in 0..3 {
+            frame(&ctx, pressed(Key::Enter, true), |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), [Address::Homepage], "{system:?}");
+    }
+}
+
+#[test]
+fn an_accessibility_click_on_an_address_row_asks_once() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let asked = opener_on(&mut app);
+        let name = app.strings.label("about-email");
+        // No scrolling: an assistive client acts on a node out of view too.
+        let (target, _) = link_of(&ctx, &mut app, &name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::Click,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: target,
+            data: None,
+        };
+        frame(&ctx, vec![Event::AccessKitActionRequest(request)], |ui| {
+            app.both(ui)
+        });
+        shown_twice(&ctx, |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::Email], "{system:?}");
+    }
+}
+
+#[test]
+fn a_double_click_on_an_address_row_asks_twice() {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, "about-homepage");
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        // Two clicks well inside egui's double-click time.
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        click(&ctx, rect.center(), |ui| app.both(ui));
+        assert_eq!(*asked.borrow(), [Address::Homepage; 2], "{system:?}");
+    }
+}
+
+#[test]
+fn a_secondary_click_on_an_address_row_asks_nothing() {
+    for system in LINKING {
+        let (ctx, mut app, asked, name) = at_address_row(system, "about-email");
+        let (_, rect) = link_of(&ctx, &mut app, &name);
+        let at = rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![button(true)],
+            vec![button(false)],
+        ] {
+            frame(&ctx, events, |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
+    }
+}
+
+#[test]
+fn passes_without_input_ask_nothing() {
+    for system in SYSTEMS {
+        let ctx = themed();
+        let mut app = app(system);
+        let asked = opener_on(&mut app);
+        shown_twice(&ctx, |ui| app.both(ui));
+        for screen in [Screen::Settings, Screen::About] {
+            app.set_screen(&ctx, screen);
+            shown_twice(&ctx, |ui| app.both(ui));
+        }
+        assert_eq!(*asked.borrow(), Vec::<Address>::new(), "{system:?}");
+    }
+}
+
+#[test]
+fn nothing_is_opened_under_a_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::About);
+    let asked = opener_on(&mut run.app);
+    let name = run.app.strings.label("about-homepage");
+    wheel_until_node_inside(&run.ctx, &mut run.app, Role::Link, &name);
+    let (_, rect) = link_of(&run.ctx, &mut run.app, &name);
+    let at = rect.center();
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // A click whose release falls in the pass the dialog opens.
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "the dialog's pass");
+    // A click on the row while the dialog is open.
+    shown_twice(&run.ctx, |ui| run.app.both(ui));
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "a click");
+    // Enter on the focused row in the pass the dialog opens, then while it
+    // is open.
+    run.app.refusal = None;
+    tab_to(&run.ctx, &mut run.app, &name);
+    run.record.borrow_mut().queued.push(TrayEvent::Quit);
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert!(run.app.refusal.is_some(), "the Quit was not refused");
+    assert_eq!(
+        *asked.borrow(),
+        Vec::<Address>::new(),
+        "Enter, the dialog's pass"
+    );
+    frame(&run.ctx, key(Key::Enter), |ui| run.app.both(ui));
+    assert_eq!(*asked.borrow(), Vec::<Address>::new(), "Enter");
+}
+
+/// Clicks, on Main, Settings and About on `system`, every node whose name,
+/// value or description is one of the two addresses, and on About each
+/// address link by its role and name; how many clicks were made, the
+/// addresses egui was asked to open, and what the opener was asked for on
+/// each screen.
+fn click_every_address(system: System) -> (usize, Vec<String>, Vec<(Screen, Address)>) {
     let mut clicks = 0;
+    let mut urls = Vec::new();
     let mut asked = Vec::new();
     for screen in [Screen::Main, Screen::Settings, Screen::About] {
         let (ctx, mut app) = on_about(system, Locale::En);
+        let recorder = opener_on(&mut app);
         app.set_screen(&ctx, screen);
         let tree = pass_of(&ctx, &mut app);
-        let centres: Vec<Pos2> = tree
+        let mut centres: Vec<Pos2> = tree
             .nodes
             .iter()
-            .filter(|node| {
-                [about_view::HOMEPAGE, about_view::EMAIL]
-                    .iter()
-                    .any(|text| shows(node, text))
-            })
+            .filter(|node| ADDRESS_ROWS.iter().any(|(_, text, _)| shows(node, text)))
             .map(|node| bounds(node).center())
             .collect();
+        if screen == Screen::About && system != System::Linux {
+            centres.clear();
+            for (id, _, _) in ADDRESS_ROWS {
+                let name = app.strings.label(id);
+                wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+                centres.push(link_of(&ctx, &mut app, &name).1.center());
+            }
+        }
         for at in centres {
             clicks += 1;
-            asked.extend(opened(&click_all(&ctx, &mut app, at)));
+            urls.extend(opened(&click_all(&ctx, &mut app, at)));
         }
+        asked.extend(recorder.borrow().iter().map(|address| (screen, *address)));
     }
-    (clicks, asked)
+    (clicks, urls, asked)
 }
 
 #[test]
 fn no_screen_emits_an_open_url() {
     for system in SYSTEMS {
-        let (clicks, asked) = click_every_address(system);
+        let (clicks, urls, asked) = click_every_address(system);
         assert!(clicks >= 2, "{system:?}: only {clicks} clicks");
-        assert_eq!(asked, Vec::<String>::new(), "{system:?}");
+        assert_eq!(urls, Vec::<String>::new(), "{system:?}");
+        let expected = if system == System::Linux {
+            Vec::new()
+        } else {
+            vec![
+                (Screen::About, Address::Homepage),
+                (Screen::About, Address::Email),
+            ]
+        };
+        assert_eq!(asked, expected, "{system:?}");
+    }
+}
+
+#[test]
+fn tab_reaches_the_address_rows_and_brings_them_into_view() {
+    let inside =
+        |rect: Rect| rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT;
+    for system in LINKING {
+        // In the pseudo locale the story pushes the rows below the window.
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, _, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            if id == "about-homepage" {
+                let (_, rect) = link_of(&ctx, &mut app, &name);
+                assert!(
+                    !inside(rect),
+                    "{system:?}: in view already, this proves nothing"
+                );
+            }
+            tab_to(&ctx, &mut app, &name);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(inside(rect), "{system:?} {name}: {rect:?}");
+        }
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+    }
+}
+
+#[test]
+fn escape_on_a_focused_address_row_drops_the_focus_first() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::En);
+        let name = app.strings.label("about-email");
+        tab_to(&ctx, &mut app, &name);
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::About, "{system:?}");
+        assert_eq!(ctx.memory(|memory| memory.focused()), None, "{system:?}");
+        escape(&ctx, &mut app);
+        assert_eq!(app.screen, Screen::Settings, "{system:?}");
+    }
+}
+
+#[test]
+fn the_address_rows_fit_in_the_pseudo_locale() {
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, _, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+            let (_, rect) = link_of(&ctx, &mut app, &name);
+            assert!(rect.left() >= 0.0, "{system:?} {rect:?}");
+            assert!(
+                rect.right() <= tokens::size::WINDOW_WIDTH + 0.5,
+                "{system:?} {rect:?}"
+            );
+            // One line: the row never wraps.
+            assert_eq!(rect.height(), tokens::size::ROW_MIN, "{system:?} {name}");
+        }
+    }
+}
+
+/// The painted text shapes of `tree` reading `text`: where each is and
+/// whether it was cut.
+fn painted(tree: &Tree, text: &str) -> Vec<(Rect, bool)> {
+    tree.shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                Some((clipped.shape.visual_bounding_rect(), shape.galley.elided))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The window is one width (`chrome::viewport` fixes its minimum and its
+/// maximum), so its narrowest is that width; the pseudo locale's long
+/// names press on the address from the left.
+#[test]
+fn at_the_narrowest_width_the_address_and_glyph_are_whole() {
+    let width = tokens::size::WINDOW_WIDTH;
+    for system in LINKING {
+        let (ctx, mut app) = on_about(system, Locale::Pseudo);
+        for (id, shown, _) in ADDRESS_ROWS {
+            let name = app.strings.label(id);
+            wheel_until_node_inside(&ctx, &mut app, Role::Link, &name);
+            let tree = pass_of(&ctx, &mut app);
+            let (_, row) = node_of(&tree, Role::Link, &name).expect("no row");
+            let row = bounds(row);
+            let [(address, cut)] = painted(&tree, shown)[..] else {
+                panic!("{system:?}: {shown} is not painted once");
+            };
+            assert!(!cut, "{system:?}: {shown} cut");
+            // The glyph's box lies between the address and the row's end.
+            let glyph =
+                Rect::from_x_y_ranges(address.right()..=width - tokens::space::X4, row.y_range());
+            assert!(glyph.width() >= 12.0, "{system:?}: no room for the glyph");
+            let strokes = tree
+                .shapes
+                .iter()
+                .map(|clipped| &clipped.shape)
+                .filter(|shape| {
+                    matches!(
+                        shape,
+                        egui::Shape::Path(_) | egui::Shape::LineSegment { .. }
+                    )
+                })
+                .filter(|shape| glyph.contains_rect(shape.visual_bounding_rect()))
+                .count();
+            assert_eq!(strokes, 3, "{system:?}: the glyph's strokes");
+            for (rect, _) in painted(&tree, &name) {
+                assert!(
+                    rect.right() <= address.left(),
+                    "{system:?}: {name} over {shown}"
+                );
+            }
+        }
     }
 }
 
@@ -4577,6 +5030,16 @@ fn scripted(
     system: System,
     settings: pipeline::Settings,
 ) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
+    scripted_with(system, settings, None)
+}
+
+/// As [`scripted`], with loops whose `reopen` and `reopening` are wired to
+/// `reopens` when given.
+fn scripted_with(
+    system: System,
+    settings: pipeline::Settings,
+    reopens: Option<Reopens>,
+) -> (Reading, std::sync::mpsc::Sender<Step>, Arc<AtomicU64>) {
     let (steps, script) = std::sync::mpsc::channel();
     let starts = Arc::new(AtomicU64::new(0));
     let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
@@ -4589,6 +5052,7 @@ fn scripted(
         driver: Arc::clone(&driver),
         clock: Arc::clone(&clock),
         keep_unknown: false,
+        reopens,
     };
     let source = Box::new(Scripted {
         steps: script,
@@ -4598,7 +5062,15 @@ fn scripted(
     let keeper = Keeper::spawn(source, settings).expect("the keeper starts");
     let strings = Strings::for_system(Locale::En, system);
     let language = english_start();
-    let mut app = App::new(keeper, strings, language, system, None, unsaved(), false);
+    let mut app = App::new(
+        keeper,
+        strings,
+        language,
+        recording(system).0,
+        None,
+        unsaved(),
+        false,
+    );
     let record = tray_on(&mut app);
     let run = Reading {
         app,
@@ -5014,4 +5486,243 @@ fn after_a_key_press_the_returning_button_is_the_first_tab_stop_after_the_bar() 
         let next = at.and_then(|at| order.get(at + 1));
         assert_eq!(next, Some(&Some(name)), "{system:?}: {order:?}");
     }
+}
+
+// 다시 시도 on a running loop's camera row, and 준비 중 while the reopen is
+// unanswered.
+
+/// A shown [`Scripted`] app whose loop can reopen its camera, standing on a
+/// busy camera.
+struct Reopenable {
+    run: Reading,
+    /// Kept so the source's script stays open while the test runs.
+    _steps: std::sync::mpsc::Sender<Step>,
+    starts: Arc<AtomicU64>,
+    /// The causes the loop's `reopen` was called with.
+    causes: std::sync::mpsc::Receiver<RetryCause>,
+    /// What the loop's `reopening` reads; the test plays the capture side.
+    reopening: Arc<AtomicBool>,
+    /// The capture time of the next frame to deliver.
+    millis: u64,
+}
+
+/// The loop runs and has sent frames; then its capture reports a busy
+/// camera, and this waits on the keeper's view until that error stands and
+/// the last composed frame is nothing or the neutral one, which is what the
+/// running camera row needs.
+fn standing_on_a_busy_camera() -> Reopenable {
+    let (sender, causes) = std::sync::mpsc::channel();
+    let reopening = Arc::new(AtomicBool::new(false));
+    let reopens = Reopens {
+        causes: sender,
+        reopening: Arc::clone(&reopening),
+    };
+    let (mut run, steps, starts) = scripted_with(System::Macos, settings(), Some(reopens));
+    steps.send(Step::Start).expect("sent");
+    show(&mut run);
+    await_running(&run);
+    let millis = deliver_until(&run, 300, |published| {
+        published.is_some_and(|policy| policy != PolicyOutput::Neutral)
+    });
+    run.fail_capture(CaptureErrorKind::Busy);
+    await_view(&run, |view| {
+        view.status.is_some_and(|status| {
+            status.capture_standing == Some(CaptureErrorKind::Busy)
+                && matches!(status.composed, None | Some(PolicyOutput::Neutral))
+        })
+    });
+    Reopenable {
+        run,
+        _steps: steps,
+        starts,
+        causes,
+        reopening,
+        millis,
+    }
+}
+
+impl Reopenable {
+    /// Waits until the loop's `reopen` is called with the user's cause
+    /// (another cause, such as the keeper's own for a device event, may come
+    /// first and is passed over), then until the keeper finished a turn.
+    fn await_user_reopen(&self) {
+        loop {
+            match self.causes.recv_timeout(GUARD) {
+                Ok(RetryCause::User) => break,
+                Ok(_) => {}
+                Err(error) => panic!("no reopen with the user's cause: {error}"),
+            }
+        }
+        assert!(self.run.app.keeper.wait_for_turn(GUARD));
+    }
+
+    /// Sets what the loop's `reopening` reads, as the capture side would.
+    fn set_reopening(&self, reopening: bool) {
+        self.reopening.store(reopening, Ordering::SeqCst);
+    }
+
+    /// A pass; whether it drew the camera row with its strip and button.
+    fn camera_row_with_button(&mut self) -> bool {
+        let tree = pass_run(&mut self.run);
+        let strip = self.run.app.strings.label("state-strip-cannot-open-camera");
+        badge_is(&self.run, &tree, "state-badge-check-camera")
+            && tree.texts().contains(&strip)
+            && try_again_at(&tree, &self.run.app.strings).is_some()
+    }
+
+    /// A pass; whether it drew 준비 중 with no strip and no button.
+    fn starting_without_button(&mut self) -> bool {
+        let tree = pass_run(&mut self.run);
+        let strip = self.run.app.strings.label("state-strip-cannot-open-camera");
+        badge_is(&self.run, &tree, "state-badge-preparing")
+            && !tree.texts().contains(&strip)
+            && try_again_at(&tree, &self.run.app.strings).is_none()
+    }
+
+    /// Delivers frames until the error no longer stands and a composed
+    /// frame that is not the neutral one is on the keeper's view.
+    fn deliver_until_answered(&mut self) {
+        for _ in 0..40 {
+            self.run.deliver(self.millis);
+            self.millis += 300;
+            let answered = self.run.app.keeper.wait_for_view(
+                |view| {
+                    view.status.is_some_and(|status| {
+                        status.capture_standing.is_none()
+                            && status
+                                .composed
+                                .is_some_and(|policy| policy != PolicyOutput::Neutral)
+                    })
+                },
+                5,
+            );
+            if answered.is_some() {
+                return;
+            }
+        }
+        panic!("the frames never cleared the error");
+    }
+
+    /// Delivers frames, a pass after each, until a pass draws a picture
+    /// that is not the neutral frame; that pass's tree. The preview stopped
+    /// copying while the row drew no picture, so the first pass that asks
+    /// again finds none yet. Each step waits for a frame composed after its
+    /// delivery.
+    fn pictured(&mut self) -> Tree {
+        for _ in 0..40 {
+            let view = self.run.app.keeper.view();
+            let before = view.status.map_or(0, |status| status.composed_frames);
+            self.run.deliver(self.millis);
+            self.millis += 300;
+            await_view(&self.run, |view| {
+                view.status
+                    .is_some_and(|status| status.composed_frames > before)
+            });
+            let tree = pass_run(&mut self.run);
+            let picture = self.run.app.preview.picture_policy();
+            if picture.is_some_and(|policy| policy != PolicyOutput::Neutral) {
+                return tree;
+            }
+        }
+        panic!("no picture came back");
+    }
+}
+
+#[test]
+fn try_again_on_a_running_loops_camera_row_asks_for_one_reopen_with_the_users_cause() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    // The same loop runs on: a reopen, not a restart.
+    let view = rig.run.app.keeper.view();
+    assert_eq!(view.phase, crate::keeper::Phase::Running);
+    assert_eq!(view.generation, 1);
+    assert_eq!(rig.starts.load(Ordering::SeqCst), 1);
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "one click, a second reopen");
+}
+
+#[test]
+fn after_the_press_the_row_reads_starting_until_the_stream_answers() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    // The warm-up bound passed with the error still standing.
+    rig.set_reopening(false);
+    assert!(rig.camera_row_with_button(), "the row did not return");
+    // Another press; then the stream answers with frames.
+    click_try_again(&mut rig.run);
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    rig.deliver_until_answered();
+    rig.set_reopening(false);
+    let tree = rig.pictured();
+    assert!(try_again_at(&tree, &rig.run.app.strings).is_none());
+    assert!(!badge_is(&rig.run, &tree, "state-badge-check-camera"));
+    assert!(!badge_is(&rig.run, &tree, "state-badge-preparing"));
+}
+
+/// As on a failed start's row: the dialog opens in the pass that releases
+/// the click, so the app's own state must refuse it.
+#[test]
+fn try_again_on_the_running_camera_row_under_the_refusal_dialog_makes_no_reopen() {
+    let mut rig = standing_on_a_busy_camera();
+    let tree = pass_run(&mut rig.run);
+    let at = try_again_at(&tree, &rig.run.app.strings).expect("no button");
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let run = &mut rig.run;
+    frame(&run.ctx, vec![Event::PointerMoved(at)], |ui| {
+        run.app.both(ui)
+    });
+    frame(&run.ctx, vec![button(true)], |ui| run.app.both(ui));
+    run.app.refusal = Some(Refusal {
+        text: String::new(),
+        focus_pending: true,
+    });
+    frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "reopened under the dialog");
+}
+
+/// Enter on the focused button asks once; the button then leaves with the
+/// row, so a second Enter has nothing to press.
+#[test]
+fn enter_on_the_running_camera_rows_button_asks_once() {
+    let mut rig = standing_on_a_busy_camera();
+    assert!(rig.camera_row_with_button(), "not the camera row");
+    let name = rig.run.app.strings.label("state-action-try-again");
+    tab_to(&rig.run.ctx, &mut rig.run.app, &name);
+    frame(&rig.run.ctx, key(Key::Enter), |ui| rig.run.app.both(ui));
+    rig.await_user_reopen();
+    rig.set_reopening(true);
+    assert!(rig.starting_without_button(), "not 준비 중 while reopening");
+    frame(&rig.run.ctx, key(Key::Enter), |ui| rig.run.app.both(ui));
+    assert!(rig.run.app.keeper.wait_for_turn(GUARD));
+    assert!(rig.causes.try_recv().is_err(), "the second Enter reopened");
+}
+
+/// The tray's facts, built without a drawn pass, carry the two facts from
+/// the same view as the rest.
+#[test]
+fn unseen_facts_carry_the_two_reopen_facts() {
+    let mut rig = standing_on_a_busy_camera();
+    let now = Instant::now();
+    let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
+    assert!(facts.can_reopen && !facts.reopening, "{facts:?}");
+    assert_eq!(window_view(&facts).row, Row::CameraCannotOpen);
+    rig.set_reopening(true);
+    let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
+    assert!(facts.can_reopen && facts.reopening, "{facts:?}");
+    assert_eq!(window_view(&facts).row, Row::Starting);
 }

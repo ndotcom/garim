@@ -143,6 +143,14 @@ pub struct Facts {
     /// The running loop's standing capture error is one the camera row
     /// names (busy, not found).
     pub camera_unavailable: bool,
+    /// The running loop can be asked to reopen its camera
+    /// (`LoopView::can_reopen`); false with no loop and while one stops.
+    pub can_reopen: bool,
+    /// A reopen asked of the running loop's camera is still unanswered
+    /// (`LoopView::reopening`, read live from the capture side); false with
+    /// no loop and while one stops. It may stay true without a bound while
+    /// the system is still starting the device.
+    pub reopening: bool,
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -174,7 +182,8 @@ pub enum Row {
     CameraPermissionOff,
     /// The loop ended, went silent, or could not start.
     Stopped,
-    /// No loop has started yet.
+    /// No loop has started yet, or a running loop's camera is being
+    /// reopened (rule 13 of [`window_row`]).
     Starting,
     /// The Garim Camera is not installed, approved or alive.
     GarimCameraMissing,
@@ -294,7 +303,8 @@ pub enum Action {
     /// Explain how to switch the meeting app to the Garim Camera.
     HowToSwitch,
     /// Start the loop again after a start that failed or a loop that ended
-    /// by itself (`Keeper::retry` with the user's cause).
+    /// by itself, or ask a running loop to reopen its camera
+    /// (`Keeper::retry` with the user's cause).
     TryAgain,
 }
 
@@ -372,14 +382,17 @@ impl StateView {
 /// 8. The loop is stopped, or the last start failed.
 /// 9. No loop has started, its transport's start has not returned, or a
 ///    start of the transport is in flight (`SessionState::NotFeeding` with
-///    no failed transport start).
+///    no failed transport start): [`Row::Starting`], which rule 13 also
+///    gives while a running loop's camera is being reopened.
 /// 10. The Garim Camera is missing.
 /// 11. The Garim Camera cannot be fed: `SessionState::NotFeeding` after the
 ///     transport's start failed, whatever the reader count.
 /// 12. Another program feeds the Garim Camera while it has a reader.
 /// 13. A live loop's picture on screen, or its last composed frame when
 ///     none is, is nothing or the neutral frame while its camera is busy or
-///     missing ([`Facts::camera_unavailable`]): [`Row::CameraCannotOpen`].
+///     missing ([`Facts::camera_unavailable`]): [`Row::Starting`] while a
+///     reopen of that camera is unanswered ([`Facts::reopening`]), else
+///     [`Row::CameraCannotOpen`].
 /// 14. Face covering could not start.
 /// 15. No reader: resting.
 /// 16. Otherwise by the policy of the picture on screen, or of the last
@@ -439,13 +452,40 @@ impl StateView {
 ///   pass. It comes after the Garim Camera rows, which name a nearer cause
 ///   for a picture that reaches nobody, and before rule 14, because with
 ///   both the camera is the cause the user can act on; once frames return
-///   the row becomes rule 14's. It leaves these accepted oddities:
+///   the row becomes rule 14's.
+/// - Inside rule 13, an unanswered reopen wins over the standing error: by
+///   the capture side's contract that error is either the silence the
+///   reopen was asked about or a receiver's own timeout while the new
+///   session warms up, so "cannot open" is not known to be true while the
+///   system opens the camera, and a button then would say the press did
+///   nothing. Signal Desktop's network row and Telegram Desktop's
+///   connecting widget likewise replace a retry link by a connecting state
+///   while it runs (Firefox's error page instead keeps the text and
+///   disables the button). When the fact turns false with the error still
+///   standing (the warm-up bound passed, or the backend posted an error),
+///   the camera row and its button return at once. The sub-case sits
+///   inside rule 13 only, so it never hides a row above it, and it is never
+///   reached over a covered picture.
+///
+///   Rule 13 leaves these accepted oddities:
 ///   - the standing kind is replaced by any later capture error that is not
 ///     a timeout, so on a backend that answers busy or not found once and
 ///     then another kind, the row gives way to the neutral frame's row;
 ///   - a start that answers "no camera" because no camera is connected at
 ///     all reads "…or it was disconnected" (rule 5), until a row for "no
-///     camera" exists.
+///     camera" exists;
+///   - while a reopen is queued or the system is still starting the device
+///     (a camera another program holds, for one), the row reads "준비 중",
+///     neutral and with no button, for as long as that takes: the capture
+///     side bounds a reopen only once it has acted. Every other control
+///     works meanwhile, and the loop keeps sending the neutral frame;
+///   - a press that races returning frames can show "준비 중" for a pass or
+///     two between the camera row and the picture;
+///   - a reopen that is not the user's (a camera arriving) while the
+///     session is only interrupted reads true while it is queued, until the
+///     capture side decides it is not needed, so the camera row's button is
+///     gone for a pass or two without a press; a click aimed at it then is
+///     lost, and the next press acts.
 /// - Rule 16 reads the picture's own policy first, because the state shown
 ///   must be the state of the frame on screen.
 pub fn window_row(facts: &Facts) -> Row {
@@ -478,7 +518,11 @@ pub fn window_row(facts: &Facts) -> Row {
     } else if facts.session == SessionState::NotOwner && reader_may_hold {
         Row::OtherFeeder
     } else if running_on_unavailable_camera(facts) {
-        Row::CameraCannotOpen
+        if facts.reopening {
+            Row::Starting
+        } else {
+            Row::CameraCannotOpen
+        }
     } else if facts.inference_failed {
         Row::InferenceUnavailable
     } else if !reader_may_hold {
@@ -697,13 +741,17 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
     }
 }
 
-/// The action `row` offers under `facts`. [`Action::TryAgain`] exactly
-/// after a failed start (or a loop that ended by itself) with no live loop,
-/// on the four rows that say so: a live loop's camera row and a stopping or
-/// silent loop are excluded by the same condition, since neither has a
-/// failed start. The camera-format row has none: a retry fails the same way.
+/// The action `row` offers under `facts`. [`Action::TryAgain`] after a
+/// failed start (or a loop that ended by itself) with no live loop, on the
+/// four rows that say so; a stopping or silent loop is excluded by that
+/// condition, since it has no failed start. It is also on a live loop's
+/// camera row when that loop can reopen its camera ([`Facts::can_reopen`]);
+/// a loop that cannot has no button there, since a press would do nothing.
+/// While a reopen is unanswered the row is [`Row::Starting`], which offers
+/// nothing. The camera-format row has none: a retry fails the same way.
 fn action_for(row: Row, facts: &Facts) -> Option<Action> {
     let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
+    let live = facts.liveness == Liveness::Live && !facts.start_failed;
     match row {
         Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
         Row::NormalCameraInUse => Some(Action::HowToSwitch),
@@ -712,6 +760,7 @@ fn action_for(row: Row, facts: &Facts) -> Option<Action> {
         {
             Some(Action::TryAgain)
         }
+        Row::CameraCannotOpen if live && facts.can_reopen => Some(Action::TryAgain),
         _ => None,
     }
 }
@@ -885,6 +934,8 @@ mod tests {
             normal_camera_app: None,
             start_failure: None,
             camera_unavailable: false,
+            can_reopen: false,
+            reopening: false,
         }
     }
 
@@ -2161,6 +2212,8 @@ mod tests {
     /// No start failure is named and no camera is unavailable here; those
     /// two facts are swept by
     /// `new_rows_never_outrank_bare_face_normal_camera_or_permission`.
+    /// Whether the loop can reopen and is reopening is swept here too
+    /// (x 4): without an unavailable camera neither may move a row.
     fn every_facts() -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
@@ -2179,10 +2232,11 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2;
+        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
+            let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
             Facts {
                 liveness: pick(&liveness, &mut i),
                 picture,
@@ -2199,9 +2253,15 @@ mod tests {
                 normal_camera_app,
                 start_failure: None,
                 camera_unavailable: false,
+                can_reopen,
+                reopening,
             }
         })
     }
+
+    /// Every (`can_reopen`, `reopening`) pair.
+    const REOPEN_FACTS: [(bool, bool); 4] =
+        [(false, false), (true, false), (false, true), (true, true)];
 
     /// The design's decision table, written out again so a wrong order in
     /// `window_row` disagrees with it.
@@ -2340,9 +2400,11 @@ mod tests {
 
     /// The action the design gives `row` under `input`, written out again:
     /// the permission row's and the normal camera's own, and 다시 시도 on
-    /// the four rows of a failed start with no live loop.
+    /// the four rows of a failed start with no live loop, and on a live
+    /// loop's camera row when the loop can reopen its camera.
     fn expected_action(row: Row, input: &Facts) -> Option<Action> {
         let failed_with_no_loop = input.start_failed && input.liveness != Liveness::Live;
+        let live = input.liveness == Liveness::Live && !input.start_failed;
         match row {
             Row::CameraPermissionOff => Some(Action::OpenCameraSettings),
             Row::NormalCameraInUse => Some(Action::HowToSwitch),
@@ -2351,6 +2413,7 @@ mod tests {
             {
                 Some(Action::TryAgain)
             }
+            Row::CameraCannotOpen if live && input.can_reopen => Some(Action::TryAgain),
             _ => None,
         }
     }
@@ -2424,7 +2487,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 287_712);
+        assert_eq!(count, 2 * 4 * 287_712);
         // The recovery rows' facts are swept on their own, below.
         for input in recovery_facts(&facts()) {
             returned.add_view(&window_view(&input));
@@ -2543,8 +2606,9 @@ mod tests {
 
     const LIVENESS: [Liveness; 3] = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
 
-    /// The rows 다시 시도 may be offered on; the camera-format row is not
-    /// one (retrying fails the same way), nor is any row of a live loop.
+    /// The rows 다시 시도 may be offered on after a failed start; the
+    /// camera-format row is not one (retrying fails the same way). A live
+    /// loop's camera row has its own rule, which needs `can_reopen`.
     const TRY_AGAIN_ROWS: [Row; 4] = [
         Row::CameraCannotOpen,
         Row::CoverNotStarted,
@@ -2743,9 +2807,216 @@ mod tests {
         }
     }
 
+    // 다시 시도 on a running loop's camera row, and the row while a reopen of
+    // that camera is unanswered.
+
+    /// `camera_unavailable()` on a loop that can reopen its camera, with
+    /// `reopening` as given.
+    fn reopen(reopening: bool) -> Facts {
+        Facts {
+            can_reopen: true,
+            reopening,
+            ..camera_unavailable()
+        }
+    }
+
+    /// The (picture, composed) pairs the running camera row's rule takes:
+    /// nothing or the neutral frame.
+    const NOTHING_OR_NEUTRAL: [(Option<PolicyOutput>, Option<PolicyOutput>); 3] = [
+        (None, None),
+        (None, Some(PolicyOutput::Neutral)),
+        (Some(PolicyOutput::Neutral), Some(PolicyOutput::Neutral)),
+    ];
+
+    #[test]
+    fn a_reopening_loop_reads_starting_with_no_button() {
+        let expected = plain_view(
+            Row::Starting,
+            "state-badge-preparing",
+            Tone::Neutral,
+            nothing(None),
+        );
+        for (picture, composed) in NOTHING_OR_NEUTRAL {
+            let input = Facts {
+                picture,
+                composed,
+                ..reopen(true)
+            };
+            let shown = view(&input);
+            assert_eq!(shown, expected, "{input:?}");
+            assert_eq!(shown.strip(), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_running_camera_row_returns_when_reopening_ends() {
+        let expected = StateView {
+            action: Some(Action::TryAgain),
+            ..plain_view(
+                Row::CameraCannotOpen,
+                "state-badge-check-camera",
+                Tone::Warning,
+                preview(Some(CANNOT_OPEN)),
+            )
+        };
+        assert_eq!(view(&reopen(true)).row, Row::Starting);
+        assert_eq!(view(&reopen(false)), expected);
+    }
+
+    /// A backend that cannot reopen inside a running loop (no
+    /// `Started::reopen`) gets no button there: a press would do nothing.
+    #[test]
+    fn the_running_camera_row_has_no_button_when_the_loop_cannot_reopen() {
+        for (picture, composed) in NOTHING_OR_NEUTRAL {
+            let input = Facts {
+                picture,
+                composed,
+                ..camera_unavailable()
+            };
+            assert!(!input.can_reopen);
+            let shown = view(&input);
+            assert_eq!(shown.row, Row::CameraCannotOpen, "{input:?}");
+            assert_eq!(shown.action, None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn try_again_is_not_offered_while_reopening() {
+        for can_reopen in [false, true] {
+            let input = Facts {
+                can_reopen,
+                ..reopen(true)
+            };
+            assert_eq!(view(&input).action, None, "{can_reopen}");
+            assert_eq!(action_for(Row::Starting, &input), None, "{can_reopen}");
+        }
+    }
+
+    /// Over the recovery sweep, which crosses `can_reopen`, `reopening` and
+    /// `start_failed`: 다시 시도 is on a live loop's camera row exactly when
+    /// the loop can reopen, and elsewhere only on a failed start's rows.
+    #[test]
+    fn try_again_on_a_live_loop_is_only_for_the_camera_row() {
+        let mut live_offers = 0;
+        for f in recovery_sweep() {
+            let shown = view(&f);
+            let failed_with_no_loop = f.start_failed && f.liveness != Liveness::Live;
+            let on_failed_start = failed_with_no_loop && TRY_AGAIN_ROWS.contains(&shown.row);
+            let on_live_camera_row = shown.row == Row::CameraCannotOpen
+                && f.liveness == Liveness::Live
+                && !f.start_failed
+                && f.can_reopen;
+            let offered = shown.action == Some(Action::TryAgain);
+            assert_eq!(offered, on_failed_start || on_live_camera_row, "{f:?}");
+            if on_live_camera_row {
+                assert!(!f.reopening, "{f:?}");
+                live_offers += 1;
+            }
+        }
+        assert!(live_offers > 0);
+    }
+
+    #[test]
+    fn a_bare_face_row_wins_over_a_reopening_loop() {
+        let sent = Facts {
+            published: Some(AS_IS),
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&sent), Row::BareFaceSent);
+        let shown_here = Facts {
+            picture: Some(AS_IS),
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&shown_here), Row::BareFaceShownHere);
+        let composed_here = Facts {
+            picture: None,
+            composed: Some(AS_IS),
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&composed_here), Row::BareFaceShownHere);
+    }
+
+    #[test]
+    fn reopening_does_not_hide_the_garim_camera_rows() {
+        let cases = [
+            (SessionState::DriverAbsent, false, Row::GarimCameraMissing),
+            (SessionState::NotFeeding, true, Row::NotFeeding),
+            (SessionState::NotOwner, false, Row::OtherFeeder),
+        ];
+        for (session, transport_start_failed, row) in cases {
+            let input = Facts {
+                session,
+                transport_start_failed,
+                ..reopen(true)
+            };
+            assert_eq!(window_row(&input), row, "{session:?}");
+        }
+    }
+
+    #[test]
+    fn reopening_does_not_hide_the_permission_panel() {
+        let input = Facts {
+            capture_error: Some(CaptureErrorKind::Permission),
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&input), Row::CameraPermissionOff);
+        let normal = Facts {
+            normal_camera_in_use: true,
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&normal), Row::NormalCameraInUse);
+    }
+
+    /// Frames flow again while the fact may still read true for a moment
+    /// (until the capture side sees the frame handed over): the row is the
+    /// picture's, never 준비 중.
+    #[test]
+    fn a_reopening_loop_over_a_covered_picture_reads_its_policy() {
+        let policies = [
+            PolicyOutput::Covered,
+            PolicyOutput::Holding,
+            BLUR,
+            SOLID,
+            IMAGE,
+            FREEZE,
+            PolicyOutput::NoPerson,
+        ];
+        for policy in policies {
+            for composed in [Some(policy), Some(PolicyOutput::Neutral)] {
+                let input = Facts {
+                    picture: Some(policy),
+                    composed,
+                    ..reopen(true)
+                };
+                let settled = Facts {
+                    camera_unavailable: false,
+                    reopening: false,
+                    ..input.clone()
+                };
+                assert_ne!(window_row(&input), Row::Starting, "{input:?}");
+                assert_eq!(view(&input), view(&settled), "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reopening_on_a_stopped_loop_reads_stopped() {
+        let stopping = Facts {
+            liveness: Liveness::Stopped,
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&stopping), Row::Stopped);
+        let stale_failed_start = Facts {
+            start_failed: true,
+            ..reopen(true)
+        };
+        assert_eq!(window_row(&stale_failed_start), Row::Stopped);
+    }
+
     /// The reduced domains of the sweep below: liveness, published,
     /// picture, last composed frame, readers, session, capture error,
-    /// normal camera, failed start, start failure, camera unavailable.
+    /// normal camera, failed start, start failure, camera unavailable, and
+    /// whether the loop can reopen and is reopening.
     fn recovery_sweep() -> impl Iterator<Item = Facts> {
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
         let policies = [None, Some(AS_IS), COVERED, Some(PolicyOutput::Neutral)];
@@ -2766,9 +3037,10 @@ mod tests {
             Some(FAILURES[1]),
             Some(FAILURES[2]),
         ];
-        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 4 * 2;
+        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 4 * 2 * 4;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
+            let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
             Facts {
                 liveness: pick(&liveness, &mut i),
                 picture: pick(&policies, &mut i),
@@ -2785,6 +3057,8 @@ mod tests {
                 normal_camera_app: None,
                 start_failure: pick(&failures, &mut i),
                 camera_unavailable: pick(&[false, true], &mut i),
+                can_reopen,
+                reopening,
             }
         })
     }
@@ -2834,6 +3108,15 @@ mod tests {
         }
     }
 
+    /// The facts of the running camera row's rule, written out again: a
+    /// live loop with no failed start, on an unavailable camera, showing
+    /// nothing or the neutral frame.
+    fn running_camera_row_facts(f: &Facts) -> bool {
+        let shown = f.picture.or(f.composed);
+        let neutral = matches!(shown, None | Some(PolicyOutput::Neutral));
+        f.liveness == Liveness::Live && !f.start_failed && f.camera_unavailable && neutral
+    }
+
     fn assert_recovery_row(f: &Facts, row: Row) {
         let live = f.liveness == Liveness::Live;
         match row {
@@ -2842,9 +3125,11 @@ mod tests {
                 assert_eq!(Some(row), f.start_failure.map(start_row), "{f:?}");
             }
             Row::CameraCannotOpen if live => {
-                let shown = f.picture.or(f.composed);
-                let neutral = matches!(shown, None | Some(PolicyOutput::Neutral));
-                assert!(f.camera_unavailable && neutral, "{f:?}");
+                assert!(running_camera_row_facts(f) && !f.reopening, "{f:?}");
+            }
+            // The sweep has no other way to a live loop's 준비 중.
+            Row::Starting if live => {
+                assert!(running_camera_row_facts(f) && f.reopening, "{f:?}");
             }
             Row::CameraCannotOpen => {
                 assert!(f.start_failed, "{f:?}");
@@ -2877,9 +3162,39 @@ mod tests {
             {
                 assert_eq!(row, start_row(failure), "{f:?}");
             }
+            assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 221_184);
+        assert_eq!(count, 4 * 221_184);
+    }
+
+    /// Whether the rows between the recovery rows and the running camera
+    /// row's rule apply to `f`, from their own conditions as `window_row`
+    /// writes them: a transport start in flight (rule 9's session part),
+    /// the Garim Camera missing, not fed after a failed transport start, or
+    /// fed by another program while a reader may hold it.
+    fn session_row_applies(f: &Facts) -> bool {
+        let reader_may_hold = f.readers != Readers::NoReader;
+        f.session == SessionState::NotStarted
+            || (f.session == SessionState::NotFeeding && !f.transport_start_failed)
+            || f.session == SessionState::DriverAbsent
+            || (f.session == SessionState::NotFeeding && f.transport_start_failed)
+            || (f.session == SessionState::NotOwner && reader_may_hold)
+    }
+
+    /// The reverse of [`assert_recovery_row`]'s check on a live loop: when
+    /// nothing above applies and the running camera row's facts hold, the
+    /// row is that rule's, 준비 중 while reopening.
+    fn assert_running_camera_row_is_reached(f: &Facts, row: Row) {
+        if row_above_recovery(f).is_none() && running_camera_row_facts(f) && !session_row_applies(f)
+        {
+            let expected = if f.reopening {
+                Row::Starting
+            } else {
+                Row::CameraCannotOpen
+            };
+            assert_eq!(row, expected, "{f:?}");
+        }
     }
 
     /// The new English lines are drafts, and of the Korean only the format
