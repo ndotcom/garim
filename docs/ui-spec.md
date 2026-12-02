@@ -198,6 +198,24 @@ The window in each state (the controls stay usable in all of them):
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
 | Neutral frame going out (start-up, device change, an error) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
+Reopening the camera of a running loop (entered on the maintainer's word
+of 2026-12-02 to proceed; wording to be reviewed by them):
+
+- The row for a camera that cannot be opened ("카메라 확인") has 다시 시도
+  also while the loop runs, where the camera can be reopened inside a
+  running loop (macOS today; on Windows and Linux the running row has no
+  button yet).
+- After a press the row reads 준비 중 (neutral, no button) until the camera
+  answers: the picture returns, or the row and its button return (after
+  about four seconds with no answer, or at once when the system reports an
+  error). The Starting row is therefore also shown while a running loop's
+  camera is being reopened; while the system is still starting the device
+  (for instance a camera another program holds) this can last as long as
+  that takes; the loop sends neutral frames throughout and the tray shows
+  the hollow mask.
+- During a reopen the badge is the plain 준비 중: it does not name the
+  reading application, as the camera row it replaces did not.
+
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
@@ -360,7 +378,7 @@ operating-system notification needs a permission and can be switched off.
 | ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
-| 언어 | 시스템 언어 따르기 (default) / each shipped language by its own name |
+| 언어 | 시스템 언어 따르기 (default, first) / each shipped language by its own name, the same in every window language: "English", "한국어". The pseudo locale is never listed. A change applies the next time Garim opens: no string of the running window changes, and while the stored choice gives another language than the running one the note "다음에 가림을 열 때 바뀌어요." is shown under the group |
 | 가림을 트레이에 계속 두기 | off (default): Garim starts when an app reads Garim Camera and quits 30 s after the last one leaves, unless the user started it or opened its window. On: Garim starts at login and stays; registered only once Garim Camera is installed (ADR-0012) |
 | 새 버전 자동 확인 | off |
 | Garim Camera | status ("정상 작동 중") · 고치기 · 제거 (disabled while an app is connected) |
@@ -388,6 +406,8 @@ image there too
 ([community](https://community.zoom.com/meetings-2/image-when-camera-off-47336)).
 The image is a whole-frame substitute like the solid frame: no pixel of the
 camera picture is sent.
+
+The list scrolls when it is taller than the window. Keyboard focus brings its group or row into view by the least scroll (a group that gains the focus, the item an arrow steps to, the 가림 정보 row); a pointer click does not scroll. (Entered on the maintainer's word of 2026-12-02 to proceed; wording, and the Korean of the note above, to be reviewed by them.)
 
 ### 7.0 Choosing 그대로 보여주기
 
@@ -449,12 +469,17 @@ Opened from the last row of Settings, in the same window. Top to bottom:
 
 - The note is the maker's own words: translators keep its plain,
   spoken tone and do not embellish it.
-- The homepage and e-mail rows hand the address to the system browser or
-  mail client. Garim itself opens no connection (invariant 3, ADR-0010).
-  Until the address opener exists (issue #220) the two rows are plain
-  text, neither a link nor copyable (2026-12-02): eframe's `links`
-  feature cannot open a mail client, and its `clipboard` feature is not
-  turned on for two short addresses.
+- On macOS and Windows the 홈페이지 and 이메일 rows are links: the whole
+  row, the address shown at its end followed by an external-link glyph;
+  role link, the address as its description. A click, or Enter or Space
+  on the focused row, hands the address to the system's browser or mail
+  client (`https://netwalk.me`, `mailto:` the e-mail address). Garim
+  itself opens no connection (invariant 3, ADR-0010). Nothing is opened
+  while a dialog is up. A failure is silent in the window (one line in
+  the log). The address is not copyable.
+- On Linux the two rows are plain text until ADR-0010's rule for child
+  processes is met.
+- 버전 is plain text on every system.
 - The note is shown only here: not in first run, not in the main window.
 
 ## 8. Language and accessibility

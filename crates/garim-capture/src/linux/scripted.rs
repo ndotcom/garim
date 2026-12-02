@@ -12,7 +12,12 @@
 //!
 //! A [`PollAnswer::UntilWoken`] blocks the polling thread until another
 //! thread wakes the pipe or closes its write end, as the real read end
-//! reports `POLLIN` or `POLLHUP` then.
+//! reports `POLLIN` or `POLLHUP` then; `drain` clears the wake, not the
+//! hang-up. `node_index` answers from [`Scripted::index`] and, like
+//! `node_name`, is not logged. `now` reads a clock that starts at zero and moves only by
+//! [`Scripted::advance`]. A `wake` after `close_wake` panics: a write to
+//! a descriptor already closed, which the real system may have given to
+//! another file.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -114,6 +119,18 @@ pub(crate) enum Call {
     WakePipe,
     Wake(Fd),
     CloseWake(Fd),
+    Drain(Fd),
+}
+
+/// Whether the next `wake` blocks ([`Scripted::hold_wake`]).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum WakeHold {
+    #[default]
+    Off,
+    /// The next `wake` will block.
+    Armed,
+    /// A `wake` is blocked until `release`.
+    Holding,
 }
 
 /// What `poll` answers.
@@ -168,6 +185,11 @@ struct State {
     fail_wake: bool,
     /// Calls of this kind block, after being recorded, until `release`.
     held: Option<std::mem::Discriminant<Answer>>,
+    /// The indexes `node_index` answers.
+    indexes: Vec<(PathBuf, u32)>,
+    /// What `now` answers.
+    clock: Duration,
+    wake_hold: WakeHold,
 }
 
 #[derive(Default)]
@@ -232,9 +254,31 @@ impl Scripted {
         self.shared.changed.notify_all();
     }
 
+    /// Makes the next `wake` block, once recorded, until
+    /// [`Scripted::release`]; later ones do not.
+    pub(crate) fn hold_wake(&self) {
+        self.shared.lock().wake_hold = WakeHold::Armed;
+    }
+
+    /// Ends every hold.
     pub(crate) fn release(&self) {
-        self.shared.lock().held = None;
+        let mut state = self.shared.lock();
+        state.held = None;
+        state.wake_hold = WakeHold::Off;
+        drop(state);
         self.shared.changed.notify_all();
+    }
+
+    /// Makes `node_index(node)` answer `index`, in place of an earlier one.
+    pub(crate) fn index(&self, node: &Path, index: u32) {
+        let indexes = &mut self.shared.lock().indexes;
+        indexes.retain(|(at, _)| at != node);
+        indexes.push((node.to_path_buf(), index));
+    }
+
+    /// Moves the clock `now` reads forward by `by`.
+    pub(crate) fn advance(&self, by: Duration) {
+        self.shared.lock().clock += by;
     }
 
     /// Waits at most `timeout` for the log to satisfy `done`; whether it
@@ -478,6 +522,15 @@ impl Calls for Scripted {
     fn wake(&self, end: &WakeWrite) -> CallResult<()> {
         let mut state = self.shared.lock();
         state.log.push(Call::Wake(end.0));
+        assert!(!state.wake_closed, "scripted: wake after close_wake");
+        if state.wake_hold == WakeHold::Armed {
+            state.wake_hold = WakeHold::Holding;
+            self.shared.changed.notify_all();
+            let holding = |state: &mut State| state.wake_hold == WakeHold::Holding;
+            state = (self.shared.changed.wait_while(state, holding))
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(!state.wake_closed, "scripted: closed during a held wake");
+        }
         if state.fail_wake {
             return Err(Errno(libc::EBADF));
         }
@@ -494,8 +547,21 @@ impl Calls for Scripted {
         Ok(())
     }
 
+    fn drain(&self, wake: &WakeRead) {
+        let mut state = self.shared.lock();
+        state.log.push(Call::Drain(wake.fd()));
+        state.woken = false;
+        self.shared.changed.notify_all();
+    }
+
     fn now(&self) -> CaptureTime {
-        CaptureTime::from_duration(Duration::ZERO)
+        CaptureTime::from_duration(self.shared.lock().clock)
+    }
+
+    fn node_index(&self, node: &Path) -> Option<u32> {
+        let state = self.shared.lock();
+        let mut indexes = state.indexes.iter();
+        indexes.find(|(at, _)| at == node).map(|&(_, index)| index)
     }
 
     fn node_name(&self, node: &Path) -> Option<String> {

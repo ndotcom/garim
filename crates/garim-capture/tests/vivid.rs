@@ -11,7 +11,15 @@
 //!
 //! It never opens a real camera: it refuses to run unless the named node
 //! is listed under the name `vivid` drivers give their capture nodes.
-//! Frames stay in the pool; only counts, sizes and stamps are printed.
+//! Frames stay in the pool; only counts, sizes, stamps and generations are
+//! printed or compared.
+//!
+//! `vivid_reopens_after_a_silence_and_not_while_frames_arrive` checks the
+//! reopen (ADR-0013) through the public API, run the same way by its name.
+//! It needs `v4l2-ctl` (package `v4l-utils`): it silences the stream
+//! without ending it with vivid's `percentage_of_dropped_buffers` control
+//! (100: every buffer dropped), and sets the control back to 0 when it
+//! ends, a failed assertion included.
 //!
 //! vivid's "Disconnect" button control (`VIVID_CID_DISCONNECT`) would
 //! unregister the node as an unplug does, but setting it needs
@@ -25,16 +33,19 @@
 #![cfg(target_os = "linux")]
 #![expect(
     clippy::unwrap_used,
+    clippy::expect_used,
     reason = "a manual test on a test machine; a failed step fails the test"
 )]
 
 use std::num::{NonZeroU8, NonZeroU32};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-use garim_capture::{Capture, CaptureRequest, DeviceId, SystemCapture, camera_diagnostics};
-use garim_core::FrameSize;
-
-const RUN: Duration = Duration::from_secs(2);
+use garim_capture::{
+    Capture, CaptureRequest, DeviceId, FrameReceiver, ReopenCause, SystemCapture, V4l2Camera,
+    camera_diagnostics,
+};
+use garim_core::{CaptureErrorKind, CaptureGeneration, CaptureTime, FrameSize, Stage};
 
 fn request() -> CaptureRequest {
     CaptureRequest {
@@ -50,60 +61,203 @@ fn report(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-/// Whether this process holds a descriptor on `node` (`/proc/self/fd`).
-fn holds(node: &str) -> bool {
+/// How many descriptors this process holds on `node` (`/proc/self/fd`).
+fn descriptors(node: &str) -> usize {
     std::fs::read_dir("/proc/self/fd")
         .unwrap()
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .any(|target| target.as_os_str() == node)
+        .filter(|target| target.as_os_str() == node)
+        .count()
 }
 
-/// Opens `device`, takes frames for two seconds, checks the diagnostics
-/// and closes; returns how many frames arrived.
-fn stream(device: &DeviceId) -> usize {
-    let (camera, mut receivers) = SystemCapture.open(device, request()).unwrap();
-    assert!(holds(&device.0), "the device is not open");
-    let started = Instant::now();
-    let mut frames = 0;
-    let mut last = None;
-    while started.elapsed() < RUN {
-        let frame = receivers[0].next_frame(Duration::from_secs(1)).unwrap();
-        assert_eq!(frame.frame().size(), request().output_size);
-        let stamp = frame.stamp();
-        assert!(last < Some(stamp.time()), "stamps go back");
-        last = Some(stamp.time());
-        frames += 1;
-    }
-    let diagnostics = camera_diagnostics(&camera).unwrap();
-    report(&format!("diagnostics={diagnostics:?} frames={frames}"));
-    assert_eq!(diagnostics.active.code, *b"YUYV");
-    assert_eq!(diagnostics.active.size, request().output_size);
-    assert_eq!(diagnostics.last_buffer_code, Some(*b"YUYV"));
-    assert_eq!(diagnostics.out_of_bounds, 0, "frames were skipped");
-    assert_eq!(diagnostics.flagged, 0, "flagged frames were skipped");
-    assert_eq!(diagnostics.undecoded, 0, "undecoded frames were skipped");
-    drop(camera);
-    assert!(!holds(&device.0), "the descriptor outlived the camera");
-    frames
+/// Whether this process holds a descriptor on `node`.
+fn holds(node: &str) -> bool {
+    descriptors(node) > 0
 }
 
-#[test]
-#[ignore = "needs the vivid kernel module; run by name in a Linux test machine"]
-fn vivid_lists_opens_streams_and_closes() {
+/// The node `GARIM_VIVID_NODE` names, once the listing shows it is a vivid
+/// capture node; the test fails before opening anything otherwise.
+fn vivid_device() -> DeviceId {
     let node = std::env::var("GARIM_VIVID_NODE").expect("GARIM_VIVID_NODE names the vivid node");
     let devices = SystemCapture.devices().unwrap();
     report(&format!("listed={}", devices.len()));
     let device = devices
-        .iter()
+        .into_iter()
         .find(|device| device.id.0 == node)
         .expect("the vivid node is listed");
     assert_eq!(
         device.name, "vivid",
         "not a vivid node: refusing to open it"
     );
+    device.id
+}
+
+/// The diagnostics of a camera that has streamed YUYV with no frame
+/// refused.
+fn check_diagnostics(camera: &V4l2Camera) {
+    let diagnostics = camera_diagnostics(camera).unwrap();
+    report(&format!("diagnostics={diagnostics:?}"));
+    assert_eq!(diagnostics.active.code, *b"YUYV");
+    assert_eq!(diagnostics.active.size, request().output_size);
+    assert_eq!(diagnostics.last_buffer_code, Some(*b"YUYV"));
+    assert_eq!(diagnostics.out_of_bounds, 0, "frames were skipped");
+    assert_eq!(diagnostics.flagged, 0, "flagged frames were skipped");
+    assert_eq!(diagnostics.undecoded, 0, "undecoded frames were skipped");
+}
+
+/// Frames the listing row takes per round.
+const STREAMED: usize = 10;
+
+/// Opens `device`, takes [`STREAMED`] frames with [`take`], checks the
+/// diagnostics and closes.
+fn stream(device: &DeviceId) {
+    let (camera, mut receivers) = SystemCapture.open(device, request()).unwrap();
+    assert!(holds(&device.0), "the device is not open");
+    take(&mut receivers[0], STREAMED, None, &mut None);
+    check_diagnostics(&camera);
+    drop(camera);
+    assert!(!holds(&device.0), "the descriptor outlived the camera");
+}
+
+#[test]
+#[ignore = "needs the vivid kernel module; run by name in a Linux test machine"]
+fn vivid_lists_opens_streams_and_closes() {
+    let device = vivid_device();
     for round in 0..2 {
-        let frames = stream(&device.id);
-        report(&format!("round={round} frames={frames}"));
-        assert!(frames >= 10, "too few frames in two seconds");
+        stream(&device);
+        report(&format!("round={round} frames={STREAMED}"));
     }
+}
+
+// The rows must not depend on the test machine's speed (vivid's delivery
+// varies a lot in a virtual machine with a desktop session): they take a
+// number of frames, each waited for generously, and assert no rate. Only
+// the reopen row's step 3 has a short wait: it detects the silence.
+/// Frames the reopen row takes at each step.
+const FRAMES: usize = 5;
+/// How long the reopen row waits for a frame that should arrive.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a receiver waits before its wait ends empty in the silence.
+const WAIT: Duration = Duration::from_millis(500);
+/// The most frames or waits a step takes before it fails instead of hangs.
+const BOUND: usize = 60;
+
+/// vivid's `percentage_of_dropped_buffers` on a node; set back to 0 when
+/// dropped, also when an assertion failed.
+struct Dropping<'a>(&'a str);
+
+impl Dropping<'_> {
+    /// Sets the control to `percent` with `v4l2-ctl`; whether it did.
+    fn set(&self, percent: u8) -> bool {
+        let control = format!("percentage_of_dropped_buffers={percent}");
+        let status = Command::new("v4l2-ctl")
+            .args(["-d", self.0, "-c", &control])
+            .status();
+        status.is_ok_and(|status| status.success())
+    }
+}
+
+impl Drop for Dropping<'_> {
+    fn drop(&mut self) {
+        if !self.set(0) {
+            report("could not set percentage_of_dropped_buffers back to 0");
+        }
+    }
+}
+
+/// Takes `n` frames, each waited for up to [`PATIENCE`], every one of the
+/// output size and of `generation` (the first one's when `None`) and each
+/// stamped later than the last: the generation.
+fn take(
+    receiver: &mut FrameReceiver,
+    n: usize,
+    generation: Option<CaptureGeneration>,
+    last: &mut Option<CaptureTime>,
+) -> CaptureGeneration {
+    let mut generation = generation;
+    for _ in 0..n {
+        let frame = receiver.next_frame(PATIENCE).unwrap();
+        assert_eq!(frame.frame().size(), request().output_size);
+        let stamp = frame.stamp();
+        let current = *generation.get_or_insert(stamp.generation());
+        assert_eq!(stamp.generation(), current, "the generation changed");
+        assert!(*last < Some(stamp.time()), "stamps go back");
+        *last = Some(stamp.time());
+    }
+    generation.unwrap()
+}
+
+#[test]
+#[ignore = "needs the vivid kernel module and v4l2-ctl; run by name in a Linux test machine"]
+fn vivid_reopens_after_a_silence_and_not_while_frames_arrive() {
+    let device = vivid_device();
+    let node = device.0.as_str();
+    let dropping = Dropping(node);
+    assert!(dropping.set(0), "v4l2-ctl could not set the control");
+    let (camera, mut receivers) = SystemCapture.open(&device, request()).unwrap();
+    let reopener = SystemCapture
+        .reopener(&camera)
+        .expect("the Linux backend reopens");
+    let receiver = &mut receivers[0];
+    let mut last = None;
+    // 1. Frames arrive in one generation.
+    let old = take(receiver, FRAMES, None, &mut last);
+
+    // 2. A request while frames arrive does nothing: no error reaches the
+    // receiver, the generation stays, and the fact ends within a bound.
+    (reopener.ask)(ReopenCause::User);
+    let settled = (0..BOUND).position(|_| {
+        let stamp = receiver.next_frame(PATIENCE).unwrap().stamp();
+        assert_eq!(
+            stamp.generation(),
+            old,
+            "a request while delivering reopened"
+        );
+        !(reopener.reopening)()
+    });
+    report(&format!("step=2 frames_until_settled={settled:?}"));
+    assert!(settled.is_some(), "still reopening after {BOUND} frames");
+    let generation = take(receiver, FRAMES, Some(old), &mut last);
+    assert_eq!((generation, descriptors(node)), (old, 1));
+
+    // 3. Silence: every buffer dropped, until a receiver's wait ends empty.
+    assert!(dropping.set(100), "v4l2-ctl could not set the control");
+    let silent = (0..BOUND).find_map(|_| receiver.next_frame(WAIT).err());
+    report(&format!("step=3 silence={silent:?}"));
+    let timeout = silent.expect("frames kept arriving with every buffer dropped");
+    assert_eq!(timeout.stage, Stage::Capture(CaptureErrorKind::Timeout));
+
+    // 4. A request after the silence reads as under way at once.
+    assert!(dropping.set(0), "v4l2-ctl could not set the control");
+    (reopener.ask)(ReopenCause::User);
+    assert!(
+        (reopener.reopening)(),
+        "a request did not read as reopening"
+    );
+
+    // 5. The reopened stream: a new generation, frames again, the fact
+    // ended, stamps that do not go back.
+    let first = (0..BOUND).find_map(|_| receiver.next_frame(PATIENCE).ok());
+    let first = first.expect("no frame after the reopen").stamp();
+    report(&format!(
+        "step=5 first_frame_after_reopen={:?}",
+        first.time()
+    ));
+    assert_ne!(
+        first.generation(),
+        old,
+        "the reopen kept the old generation"
+    );
+    let mut last = Some(first.time());
+    let new = take(receiver, FRAMES, Some(first.generation()), &mut last);
+    // Read after later frames: the count of the first one is raised just
+    // after it is handed over.
+    assert!(!(reopener.reopening)(), "still reopening after frames");
+    assert_eq!((new, descriptors(node)), (first.generation(), 1));
+    check_diagnostics(&camera);
+
+    // 6. The drop releases the node.
+    drop(camera);
+    assert_eq!(descriptors(node), 0, "a descriptor outlived the camera");
+    assert!(!(reopener.reopening)());
 }

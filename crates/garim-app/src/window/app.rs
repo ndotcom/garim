@@ -46,6 +46,8 @@
 //!   so the focus has to be read one pass earlier). Nothing navigates
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
+//! - An address is handed to the system only through [`Desktop::open`],
+//!   from one place ([`App::draw_sub`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
@@ -59,7 +61,7 @@ use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{Keeper, LoopSource, RetryCause};
-use crate::platform::{self, NoTray, Settled, System, TrayLabels};
+use crate::platform::{self, Address, NoTray, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
@@ -153,6 +155,16 @@ pub struct Parts {
     pub whole_frame_picture: bool,
 }
 
+/// What the window asks of the system it runs on: which system it is, for
+/// layout and wording, and the opener of an address. A seam, so the
+/// window's tests record what would be opened instead of opening it.
+pub(crate) struct Desktop {
+    /// The system the window lays itself out for.
+    pub(crate) system: System,
+    /// Hands an address to the system's handler ([`platform::open`]).
+    pub(crate) open: Box<dyn Fn(Address)>,
+}
+
 /// Opens the window and the tray and runs them until Garim quits. Takes the
 /// settled start environment, which only `platform::settle_start_environment`
 /// makes, so no window can open before the start-up check (ADR-0010).
@@ -178,6 +190,10 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
             let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
+            let desktop = Desktop {
+                system: platform::SYSTEM,
+                open: Box::new(platform::open),
+            };
             let saved = Saved::new(parts.user, parts.save_path);
             let language = StartLanguage {
                 running: parts.strings.locale(),
@@ -187,7 +203,7 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
                 keeper,
                 parts.strings,
                 language,
-                platform::SYSTEM,
+                desktop,
                 tray,
                 saved,
                 parts.whole_frame_picture,
@@ -373,6 +389,8 @@ struct App {
     /// note.
     language: StartLanguage,
     system: System,
+    /// [`Desktop::open`].
+    open: Box<dyn Fn(Address)>,
     saved: Saved,
     pictures: EmojiPictures,
     /// `Some` exactly when a tray was built; closing then hides.
@@ -411,17 +429,19 @@ impl App {
         keeper: Keeper,
         strings: Strings,
         language: StartLanguage,
-        system: System,
+        desktop: Desktop,
         tray: Option<TrayState>,
         saved: Saved,
         whole_frame_picture: bool,
     ) -> App {
+        let Desktop { system, open } = desktop;
         App {
             keeper,
             preview: Preview::new(),
             strings,
             language,
             system,
+            open,
             saved,
             pictures: EmojiPictures::new(),
             tray,
@@ -481,7 +501,9 @@ impl App {
             self.choose(next, now.0);
         }
         // Not under a dialog either, for the same reason. One press is one
-        // retry; the row and its button leave while the start runs.
+        // retry: after a failed start it starts the loop again, and on a
+        // running loop's camera row it asks that loop to reopen its camera.
+        // Either way the row and its button leave while that runs.
         if main.try_again && !self.dialog_open() {
             self.keeper.retry(RetryCause::User);
         }
@@ -603,7 +625,8 @@ impl App {
     /// may hold the last one, so the warning must not wait. With no loop
     /// and no reader, `on_logic`'s poll is enough.
     ///
-    /// What the user did in the list is taken only when no dialog was open
+    /// What the user did in the list, and an address asked for on About
+    /// (the one call of the opener), is taken only when no dialog was open
     /// as the pass began (as in `draw`, the app's own state decides: egui
     /// blocks the layer under a modal only from the pass after the one that
     /// first shows it), and after the dialogs ran, so a confirmation asked
@@ -615,7 +638,7 @@ impl App {
         let facts = self.preview.unseen_facts(&self.keeper, now);
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (bar, list) = paint_sub(ui, self.system, strings, self.screen, &facts, &user);
+        let (bar, list, asked) = paint_sub(ui, self.system, strings, self.screen, &facts, &user);
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -628,6 +651,9 @@ impl App {
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
             self.take_settings(ui.ctx(), list, now);
+            if let Some(address) = asked {
+                (self.open)(address);
+            }
         }
         if facts.readers == Readers::Reading || facts.liveness == Liveness::Live {
             ui.ctx().request_repaint_after(REPAINT);
@@ -1057,8 +1083,9 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
 /// shows `user`, with the 언어 note decided against `language`. Returns
-/// what the user did in the bar and in the Settings list (nothing on
-/// About). Paints nothing below the bar for [`Screen::Main`], which is
+/// what the user did in the bar, in the Settings list (nothing on About),
+/// and the address whose About row was activated (nothing on Settings).
+/// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
 fn paint_sub(
     ui: &mut Ui,
@@ -1067,7 +1094,7 @@ fn paint_sub(
     screen: Screen,
     facts: &Facts,
     user: &UserSettings,
-) -> (BarOutput, SettingsOutput) {
+) -> (BarOutput, SettingsOutput, Option<Address>) {
     chrome::frame(ui, system);
     let title_id = match screen {
         Screen::Settings => settings_view::TITLE_ID,
@@ -1082,22 +1109,25 @@ fn paint_sub(
         .map(|message| strings.text(message));
     let palette = tokens::palette(ui.ctx().theme());
     let block = tokens::space::X4 as i8;
-    let list = egui::Frame::NONE
+    let (list, asked) = egui::Frame::NONE
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match screen {
-                Screen::Settings => settings_view(ui, strings, user, language, warning.as_deref()),
-                Screen::About => {
-                    about_view(ui, strings, warning.as_deref());
-                    SettingsOutput::default()
-                }
-                Screen::Main => SettingsOutput::default(),
+                Screen::Settings => (
+                    settings_view(ui, strings, user, language, warning.as_deref()),
+                    None,
+                ),
+                Screen::About => (
+                    SettingsOutput::default(),
+                    about_view(ui, strings, system, warning.as_deref()),
+                ),
+                Screen::Main => (SettingsOutput::default(), None),
             }
         })
         .inner;
-    (bar, list)
+    (bar, list, asked)
 }
 
 impl eframe::App for App {

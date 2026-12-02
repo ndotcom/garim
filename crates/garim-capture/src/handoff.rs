@@ -228,6 +228,9 @@ pub(crate) struct Publisher {
     /// `published` at the last error put in the mailboxes; shared, so a
     /// backend can also set it (a receiver's timeout, a restart).
     mark: Arc<AtomicU64>,
+    /// Errors put in the mailboxes; shared, so a backend can tell from
+    /// another thread whether the stream has answered since a moment.
+    failed: Arc<AtomicU64>,
 }
 
 /// Allocates the pool and the mailboxes for `consumers` consumers of frames
@@ -283,6 +286,7 @@ pub(crate) fn hand_off(
         dropped: 0,
         published: Arc::new(AtomicU64::new(0)),
         mark: Arc::new(AtomicU64::new(0)),
+        failed: Arc::new(AtomicU64::new(0)),
     };
     Ok((publisher, receivers))
 }
@@ -359,6 +363,7 @@ impl Publisher {
         self.current = None;
         self.mark
             .store(self.published.load(Relaxed), Ordering::SeqCst);
+        self.failed.fetch_add(1, Relaxed);
         for mailbox in &self.mailboxes {
             mailbox.put(Err(error));
         }
@@ -373,8 +378,8 @@ impl Publisher {
     /// frame handed over; a dropped or refused picture is not counted.
     /// Wraps at `u64::MAX`, which no camera reaches.
     #[cfg_attr(
-        not(any(test, target_os = "macos")),
-        expect(dead_code, reason = "only the macOS backend reads it")
+        not(any(test, target_os = "macos", target_os = "linux")),
+        expect(dead_code, reason = "only the macOS and Linux backends read it")
     )]
     pub(crate) fn published(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.published)
@@ -384,11 +389,22 @@ impl Publisher {
     /// a frame handed over since means frames arrive again. Others may set
     /// it too, to the same kind of value.
     #[cfg_attr(
-        not(any(test, target_os = "macos")),
-        expect(dead_code, reason = "only the macOS backend reads it")
+        not(any(test, target_os = "macos", target_os = "linux")),
+        expect(dead_code, reason = "only the macOS and Linux backends read it")
     )]
     pub(crate) fn mark(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.mark)
+    }
+
+    /// The count of errors put in the mailboxes ([`Publisher::fail`], a
+    /// refused picture's included); one per error, none per frame. Wraps
+    /// at `u64::MAX`, which no camera reaches.
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "linux")),
+        expect(dead_code, reason = "only the macOS and Linux backends read it")
+    )]
+    pub(crate) fn failed(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.failed)
     }
 
     /// The first slot only the pool holds (libwebrtc's `HasOneRef`).

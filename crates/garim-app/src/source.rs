@@ -33,8 +33,9 @@
 //! - a started loop's [`Started::reopen`] is the camera system's own
 //!   reopen handle (`Capture::reopener`), taken right after the open, with
 //!   the keeper's cause passed as the capture crate's; it only queues, and
-//!   after the camera is closed it reaches nothing. `None` where the
-//!   backend cannot reopen;
+//!   after the camera is closed it reaches nothing. Its
+//!   [`Started::reopening`] is the same handle's other half, whether a
+//!   reopen is under way. Both `None` where the backend cannot reopen;
 //! - no frame is touched here; every frame goes through the loop's cover
 //!   policy, so no path of this module reaches the raw frame;
 //! - a loop's reader count comes from the process's reader watch where
@@ -334,7 +335,8 @@ where
     /// for camera access, opens the default camera with one consumer at
     /// 1280x720 and 30 fps, and starts the loop with the preview on. The
     /// loop's `reopen` is the camera system's reopen handle for that
-    /// camera (`Capture::reopener`), or `None` where it has none.
+    /// camera (`Capture::reopener`), and its `reopening` the same
+    /// handle's "a reopen is under way"; both `None` where it has none.
     ///
     /// # Errors
     ///
@@ -366,7 +368,11 @@ where
         // A local until it moves into `Started`: every return below drops,
         // and so closes, it.
         let (camera, receivers) = self.capture.open(&device, request)?;
-        let reopen = self.capture.reopener(&camera);
+        let (reopen, reopening) = self
+            .capture
+            .reopener(&camera)
+            .map(|reopener| (reopener.ask, reopener.reopening))
+            .unzip();
         let receiver = receivers.into_iter().next().ok_or(NO_RECEIVER)?;
         let slot = Arc::new(OnceLock::new());
         let pipeline = Pipeline::start(
@@ -391,7 +397,7 @@ where
             reopen: reopen.map(|ask| {
                 Box::new(move |cause| ask(reopen_cause(cause))) as Box<dyn FnMut(RetryCause) + Send>
             }),
-            reopening: None,
+            reopening,
         })
     }
 

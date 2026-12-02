@@ -901,6 +901,21 @@ fn a_backend_that_cannot_reopen_gives_the_keeper_none() {
     let mut source = source(capture, Ok(files_that_do_not_load()), plain_transport());
     let started = start(&mut source).expect("the source started");
     assert!(started.reopen.is_none());
+    assert!(started.reopening.is_none());
+}
+
+#[test]
+fn the_started_loop_carries_the_cameras_reopening_fact() {
+    let (started, record) = started(plain_transport());
+    let reopening = started
+        .reopening
+        .clone()
+        .expect("the fake backend says whether it reopens");
+    assert!(!reopening());
+    record.set_reopening(true);
+    assert!(reopening());
+    record.set_reopening(false);
+    assert!(!reopening());
 }
 
 /// Takes turns until `until` holds, failing after [`GUARD`].

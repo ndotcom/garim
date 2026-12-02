@@ -9,6 +9,7 @@
 //! trait.
 
 use std::num::{NonZeroU8, NonZeroU32};
+use std::sync::Arc;
 
 use garim_core::{FrameSize, StageError};
 
@@ -95,9 +96,10 @@ pub trait Capture {
     /// starts a new capture generation (ADR-0017), so no frame of the old
     /// stream follows the reopen. A reopen that fails reports its error
     /// through those receivers, as any capture error, never to the caller.
-    /// See [`Reopen`] for what a call may do. `None` when this backend
+    /// See [`Reopener`] for what its two halves may do: one asks, the
+    /// other says whether a reopen is under way. `None` when this backend
     /// cannot reopen, the default. Opens nothing by itself; never fails.
-    fn reopener(&self, camera: &Self::Camera) -> Option<Reopen> {
+    fn reopener(&self, camera: &Self::Camera) -> Option<Reopener> {
         let _ = camera;
         None
     }
@@ -134,16 +136,35 @@ pub enum ReopenCause {
     User,
 }
 
-/// Asks a backend to reopen the camera it was made for
-/// ([`Capture::reopener`]).
-///
-/// A call only queues the request and returns: it looks nothing up and
-/// makes no system call that can block. It may be called from any thread,
-/// any number of times; calls made while a reopen is in flight count as
-/// that one request. Once the camera's drop has begun a call does nothing,
-/// and the handle never keeps the camera's device open. It returns
-/// nothing: a failure arrives through the camera's receivers.
-pub type Reopen = Box<dyn Fn(ReopenCause) + Send>;
+/// What a backend that can reopen a camera gives for it
+/// ([`Capture::reopener`]). Both halves hold the camera weakly: neither
+/// keeps its device open, and once the camera's drop has begun `ask` does
+/// nothing and `reopening` answers `false`.
+pub struct Reopener {
+    /// Asks for a reopen. A call only queues the request and returns: it
+    /// looks nothing up and makes no system call that can block. It may be
+    /// called from any thread, any number of times; calls made while a
+    /// reopen is in flight count as that one request. It returns nothing:
+    /// a failure arrives through the camera's receivers.
+    pub ask: Box<dyn Fn(ReopenCause) + Send>,
+    /// Whether a reopen is under way: `true` from a request until its run
+    /// decides it is not needed, or, once it has acted, until the stream
+    /// answers (a frame handed over, or an error the backend posts), the
+    /// backend's warm-up bound passes with neither, or the camera closes.
+    /// A receiver's own check of a silence (its plain timeout, or the
+    /// not-found its backend names for it) is no answer: a receiver can be
+    /// handed such an error while this still reads `true`, for at most the
+    /// warm-up bound once the reopen has acted, and while a request is
+    /// queued or running for as long as that takes. While a request is
+    /// queued or its run is starting the device, there is no bound: that
+    /// takes as long as the system takes. Once the bound has passed a
+    /// further request acts again: a camera silent that long after a start
+    /// is taken as not coming. Called from any thread, often (the keeper's
+    /// and the window's); it reads a few atomics, copies a small value
+    /// under a lock no reopen holds across a system call, and reads the
+    /// capture clock: it never blocks on a running reopen and never fails.
+    pub reopening: Arc<dyn Fn() -> bool + Send + Sync>,
+}
 
 /// Whether this process may use cameras.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

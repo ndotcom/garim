@@ -387,19 +387,27 @@ is unused.
 
 `garim-app` names two crates directly that are already in the lock file
 through the tray: `objc2-app-kit` with the feature `NSWorkspace`, and
-`objc2-foundation` with `NSURL` (both MIT). On macOS
+`objc2-foundation` with `NSURL` (at 0.3.2 the first declares
+`Zlib OR Apache-2.0 OR MIT`, the second `MIT`; each offers MIT). On macOS
 `NSWorkspace::sharedWorkspace().openURL(..)` is a safe function there
 (Apple: callable from any thread), so opening the camera-privacy
 settings page, the homepage and a `mailto:` address needs no `unsafe`.
 No new package enters the lock. On Windows the same is one
 `ShellExecuteW` call through `windows-sys` (already a dependency; the
-features `Win32_UI_Shell` and `Win32_UI_WindowsAndMessaging` join),
+features `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging` and
+`Win32_System_Com` join; the last for the COM initialise and
+uninitialise calls `rust.md` requires around the one `ShellExecuteW`
+call, added on 2026-12-02: a feature of the same crate, no new package),
 which is the fifth `unsafe` exception of `.claude/rules/rust.md`. Linux
 opens nothing until ADR-0010's rule for child processes is met. The
 addresses are a closed list of constants; a failure is one warning line
 and nothing else (no retry, no other address). Entered on the
 maintainer's word of 2026-12-02 to proceed, its wording to be reviewed
 by them. Precedents, read by lane A4 (pinned in the pull request that
-builds the opener): Chromium and Electron call `ShellExecuteW` on a
-worker thread that initialises COM, because it can block; Chromium,
+builds the opener): Chromium calls `ShellExecuteA` and Electron
+`ShellExecuteExW`, each on a worker thread that initialises COM
+(`chrome/browser/platform_util_win.cc` at 383fbde;
+`shell/common/platform_util_win.cc` at c5eff10, whose comment gives the
+reason: such calls "can block for an unbounded amount of time inside
+the OS"); Garim calls `ShellExecuteW`, the same family; Chromium,
 Signal, OBS and Firefox open the same settings pages by address.

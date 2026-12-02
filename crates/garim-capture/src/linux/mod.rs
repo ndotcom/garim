@@ -11,13 +11,14 @@
 //!
 //! Invariants: `unsafe` stays in `calls.rs`; only `/dev/video*` entries are
 //! ever opened as devices, and each one's sysfs name
-//! (`/sys/class/video4linux/video<N>/name`) is read first; of
+//! (`/sys/class/video4linux/video<N>/name`) is read first; every open also
+//! reads the node's `index` there while it holds the node open; of
 //! `/dev/v4l/by-path` only the names and the link targets are read, never
-//! a link opened; no pixel, card name, bus or path is logged. The wake pipe
-//! (`Calls::wake_pipe`) is made with `pipe2(O_CLOEXEC | O_NONBLOCK)`, has
-//! both ends in this process, is never inherited and carries one byte and
-//! no frame data: an in-process wake-up, not inter-process communication
-//! (ADR-0010).
+//! a link opened; no pixel, card name, bus, index or path is logged. The
+//! wake pipe (`Calls::wake_pipe`) is made with `pipe2(O_CLOEXEC |
+//! O_NONBLOCK)`, has both ends in this process, is never inherited and
+//! carries single bytes that say "look at the flags" and no frame data:
+//! an in-process wake-up, not inter-process communication (ADR-0010).
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
@@ -39,7 +40,7 @@ use self::calls::Real;
 pub use self::calls::boottime_now as capture_now;
 use self::stream::{Bounds, Running};
 use crate::capture::{
-    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, OnArrival,
+    Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics, OnArrival, Reopener,
 };
 use crate::handoff::FrameReceiver;
 
@@ -91,8 +92,39 @@ impl Capture for V4l2 {
         request: CaptureRequest,
     ) -> Result<(V4l2Camera, Vec<FrameReceiver>), StageError> {
         let node = known_node(device)?;
-        let (running, receivers) = stream::start(Real, node, request, Bounds::REAL)?;
+        let (running, receivers) =
+            stream::start(Real, node, PathBuf::from(DEV), request, Bounds::REAL)?;
         Ok((V4l2Camera { running }, receivers))
+    }
+
+    /// Reopens the camera on its own capture thread (`stream.rs`): the
+    /// device is torn down, `capture(Timeout)` goes to the receivers and
+    /// the device is opened again with the camera's request. Which device:
+    /// the node of the last successful open, if it is still listed and
+    /// answers `QUERYCAP` with the same `bus_info` and `card` from the
+    /// same sysfs `index`; a different camera at that node is never
+    /// configured. Otherwise `NotFound`, except for `User`, which opens the
+    /// camera a fresh start would open. A camera that came back under
+    /// another number or port is not followed, and two cameras of one model
+    /// exchanged on one port and node read as the same camera.
+    ///
+    /// V4L2 has no interruption, so a request acts whenever the camera is
+    /// not closing, no frame has been handed over since the last error,
+    /// receiver timeout or reopen, and no reopen that acted is still in
+    /// its warm-up (4 s) unanswered; the first open has no warm-up, so a
+    /// request in its first seconds acts. A request that arrives while a
+    /// reopen is running counts as that one, also when its cause is
+    /// stronger: a user's "try again" during a pass for a device's arrival
+    /// is not tried again by itself (the contract of [`Reopener::ask`], as
+    /// on macOS). A receiver waits about five
+    /// frame periods, so a camera slower than about 6 frames a second
+    /// reads as silent between its frames, and a request made then
+    /// reopens it. A frame that fails its checks is skipped and counted,
+    /// not reported, so it answers no warm-up: a camera whose every frame
+    /// is refused reads as reopening for the warm-up, then as silent. A
+    /// reopen stuck in an ioctl reads as reopening until it returns.
+    fn reopener(&self, camera: &V4l2Camera) -> Option<Reopener> {
+        Some(camera.running.reopener())
     }
 
     /// Reports a camera whose udev link appears in `/dev/v4l/by-path`
@@ -130,7 +162,8 @@ impl Capture for V4l2 {
 ///
 /// When capture ends with an error (an unplug, a driver error), the device
 /// is released at once, before the camera is dropped; the receivers keep
-/// reporting the error, and a new open stays `Busy` until this value drops.
+/// reporting the error until a reopen ([`Capture::reopener`]), and a new
+/// open stays `Busy` until this value drops.
 pub struct V4l2Camera {
     running: Running<Real>,
 }

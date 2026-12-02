@@ -433,6 +433,19 @@ fn a_failure_sets_the_mark_to_the_published_count() {
 }
 
 #[test]
+fn a_failure_counts() {
+    let (mut publisher, _receivers) = open(TWO);
+    let failed = publisher.failed();
+    publish_fill(&mut publisher, 1);
+    assert_eq!(failed.load(Ordering::SeqCst), 0, "a frame is not a failure");
+    publisher.fail(other());
+    assert_eq!(failed.load(Ordering::SeqCst), 1);
+    // A refused picture (no centred crop of 3x3 to 2x2) counts too.
+    publisher.publish(&picture(&[0; 36], 3), at(2));
+    assert_eq!(failed.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn trait_types_are_send_and_sync() {
     fn send<T: Send>() {}
     fn sync<T: Sync>() {}

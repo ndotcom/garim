@@ -6,7 +6,7 @@
 use super::*;
 use crate::capture::ActiveFormat;
 use crate::macos::AvFoundationCamera;
-use crate::macos::reopen::{Inner, State, cause_of, rank, reopen_acts};
+use crate::macos::reopen::{Acted, Inner, State, WARM_UP, cause_of, rank, reopen_acts, reopening};
 use objc2_av_foundation::AVCaptureSessionInterruptionEndedNotification;
 
 /// A BGRA picture the frame path publishes.
@@ -128,23 +128,103 @@ fn reopen_acts_follows_its_table() {
         for delivering in [false, true] {
             for interrupted in [false, true] {
                 for disconnected in [false, true] {
-                    let expected = !delivering && (cause == User || !interrupted || disconnected);
-                    assert_eq!(
-                        reopen_acts(cause, delivering, interrupted, disconnected),
-                        expected,
-                        "{cause:?} delivering {delivering} interrupted {interrupted} \
-                         disconnected {disconnected}"
-                    );
+                    for warming in [false, true] {
+                        let expected = !delivering
+                            && (!warming || disconnected)
+                            && (cause == User || !interrupted || disconnected);
+                        assert_eq!(
+                            reopen_acts(cause, delivering, interrupted, disconnected, warming),
+                            expected,
+                            "{cause:?} delivering {delivering} interrupted {interrupted} \
+                             disconnected {disconnected} warming {warming}"
+                        );
+                    }
                 }
             }
         }
     }
     // The rows the rule exists for, spelled out.
-    assert!(!reopen_acts(User, true, false, false));
-    assert!(reopen_acts(User, false, true, false));
-    assert!(!reopen_acts(Device, false, true, false));
-    assert!(reopen_acts(Device, false, true, true));
-    assert!(!reopen_acts(Permission, false, true, false));
+    assert!(!reopen_acts(User, true, false, false, false));
+    assert!(reopen_acts(User, false, true, false, false));
+    assert!(!reopen_acts(Device, false, true, false, false));
+    assert!(reopen_acts(Device, false, true, true, false));
+    assert!(!reopen_acts(Permission, false, true, false, false));
+}
+
+/// A session a reopen started is not torn down by a request made inside
+/// its warm-up, whatever the cause; a device known to be gone overrides it.
+#[test]
+fn a_request_during_a_warm_up_does_nothing() {
+    use ReopenCause::{Device, Permission, User};
+    for cause in [Permission, Device, User] {
+        assert!(!reopen_acts(cause, false, false, false, true), "{cause:?}");
+        assert!(reopen_acts(cause, false, false, false, false), "{cause:?}");
+        assert!(reopen_acts(cause, false, false, true, true), "{cause:?}");
+    }
+}
+
+// --- the fact: a reopen is under way --------------------------------------------
+
+fn acted(published: u64, failed: u64, began: u64) -> Option<Acted> {
+    Some(Acted {
+        published,
+        failed,
+        began: at(began),
+    })
+}
+
+#[test]
+fn the_fact_follows_its_table() {
+    let warm_up = u64::try_from(WARM_UP.as_millis()).unwrap();
+    // A request queued or running, with no bound.
+    assert!(reopening(true, None, 0, 0, at(1_000_000)));
+    assert!(reopening(true, acted(1, 1, 0), 9, 9, at(1_000_000)));
+    // None acted. (A failed restart leaves an older value, which its
+    // reset and its error have moved `failed` past: the "an error" row.)
+    assert!(!reopening(false, None, 0, 0, at(0)));
+    // Acted, unanswered, inside the warm-up.
+    assert!(reopening(false, acted(3, 2, 100), 3, 2, at(100)));
+    assert!(reopening(
+        false,
+        acted(3, 2, 100),
+        3,
+        2,
+        at(100 + warm_up - 1)
+    ));
+    // A frame handed over; an error.
+    assert!(!reopening(false, acted(3, 2, 100), 4, 2, at(101)));
+    assert!(!reopening(false, acted(3, 2, 100), 3, 3, at(101)));
+    // The bound passed with neither.
+    assert!(!reopening(false, acted(3, 2, 100), 3, 2, at(100 + warm_up)));
+}
+
+/// A receiver's timeout moves neither count, so a silence shorter than the
+/// warm-up leaves the fact standing; the bound alone ends it.
+#[test]
+fn reopening_survives_timeouts_shorter_than_the_warm_up() {
+    let (shared, mut receivers) = new_hand_off(size(64, 32), NonZeroU8::MIN, no_device).unwrap();
+    shared.note_acted(shared.reset_and_count(), at(1000));
+    let _ = receivers[0].next_frame(Duration::ZERO);
+    for _ in 0..3 {
+        assert!(receivers[0].next_frame(Duration::ZERO).is_err());
+    }
+    let warm_up = u64::try_from(WARM_UP.as_millis()).unwrap();
+    assert!(shared.acted_unanswered(at(1000 + warm_up - 1)));
+    assert!(!shared.acted_unanswered(at(1000 + warm_up)));
+}
+
+/// The silence check's load of `published` can be stale by the time it
+/// writes the mark (the capture side published and failed in between); the
+/// mark must not move back to it, or the ended stream reads as delivering.
+#[test]
+fn a_stale_silence_check_never_moves_the_mark_back() {
+    let (shared, _receivers) = new_shared(size(64, 32), 1);
+    let test = bgra();
+    on_pixel_buffer(&shared, &test.buffer, at(1));
+    on_pixel_buffer(&shared, &test.buffer, at(2));
+    shared.fail(other());
+    shared.mark_at(0);
+    assert!(!shared.delivering());
 }
 
 #[test]
@@ -172,6 +252,9 @@ struct Lookup {
     /// serial it ran under and its answer.
     check: Option<Arc<Shared>>,
     checked: Vec<(u64, Option<StageError>)>,
+    /// A getter the lookup calls, recording its answers.
+    probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    probed: Vec<bool>,
 }
 
 impl Lookup {
@@ -183,6 +266,8 @@ impl Lookup {
             panic: false,
             check: None,
             checked: Vec::new(),
+            probe: None,
+            probed: Vec::new(),
         }
     }
 }
@@ -222,6 +307,9 @@ fn recording(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> 
         panic!("planted in the lookup");
     }
     publish_and_record(&mut record);
+    if let Some(probe) = record.probe.take() {
+        record.probed.push(probe());
+    }
     if let Some(shared) = record.check.take() {
         // The check looks the device up through this lookup: unlock first.
         drop(record);
@@ -274,8 +362,13 @@ fn camera(
     (camera, inner, receivers)
 }
 
-fn reopener(camera: &AvFoundationCamera) -> crate::capture::Reopen {
-    AvFoundation.reopener(camera).unwrap()
+fn reopener(camera: &AvFoundationCamera) -> Box<dyn Fn(ReopenCause) + Send> {
+    AvFoundation.reopener(camera).unwrap().ask
+}
+
+/// The camera's "a reopen is under way" getter.
+fn fact(camera: &AvFoundationCamera) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    AvFoundation.reopener(camera).unwrap().reopening
 }
 
 /// Waits for every block queued on the camera's reopen queue.
@@ -740,4 +833,186 @@ fn a_permission_reopen_after_a_failed_user_reopen_during_an_interruption_acts() 
             (NO_SUCH_DEVICE.to_owned(), ReopenCause::Permission),
         ]
     );
+}
+
+// --- the fact through the camera's getter ------------------------------------------
+
+/// A session that began after any clock reading: inside the warm-up
+/// whatever the clock says, since a reading earlier than `began` counts as
+/// inside ([`reopening`]).
+const STILL_WARMING: CaptureTime = CaptureTime::from_duration(Duration::MAX);
+
+/// A session that began at the clock's origin: the getter's clock (time
+/// since boot) is past the warm-up on any machine that runs the tests.
+const LONG_AGO: CaptureTime = CaptureTime::from_duration(Duration::ZERO);
+
+/// Records an acting reopen's baseline as `act` does once `start_device`
+/// returned `Ok`, with its session begun at `began`. That return is the
+/// one step no test can reach without a device; the hands-on row is still
+/// to show it end to end.
+fn note_acted(inner: &Inner, began: CaptureTime) {
+    inner
+        .shared
+        .note_acted(inner.shared.reset_and_count(), began);
+}
+
+#[test]
+fn a_request_reads_as_reopening_at_once() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let reopening = fact(&camera);
+    assert!(!reopening());
+    let release = hold(&inner);
+    reopener(&camera)(ReopenCause::User);
+    assert!(reopening(), "queued, not yet run");
+    release.send(()).unwrap();
+    flush(&inner);
+}
+
+#[test]
+fn a_reopen_that_fails_ends_the_fact() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    lookup().probe = Some(fact(&camera));
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls().len(), 1, "the run acted");
+    assert_eq!(lookup().probed, [true], "under way inside the lookup");
+    assert!(!fact(&camera)());
+}
+
+#[test]
+fn a_request_that_is_not_needed_ends_the_fact() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let test = bgra();
+    on_pixel_buffer(&inner.shared, &test.buffer, at(1));
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert!(calls().is_empty());
+    assert!(!fact(&camera)());
+}
+
+#[test]
+fn the_getter_does_not_wait_for_a_running_reopen() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let (arrived, release) = pause_until_released(&inner);
+    reopener(&camera)(ReopenCause::User);
+    arrived.recv().unwrap();
+    let reopening = fact(&camera);
+    let (answer, answer_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _ = answer.send(reopening());
+    });
+    let answered = answer_rx.recv_timeout(Duration::from_secs(5));
+    drop(release);
+    reader.join().unwrap();
+    flush(&inner);
+    assert_eq!(answered, Ok(true), "the getter waited for the run");
+}
+
+#[test]
+fn a_frame_after_a_reopen_clears_reopening() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    note_acted(&inner, STILL_WARMING);
+    assert!(fact(&camera)());
+    let test = bgra();
+    on_pixel_buffer(&inner.shared, &test.buffer, at(1));
+    assert!(!fact(&camera)());
+}
+
+#[test]
+fn a_refused_picture_after_a_reopen_clears_reopening() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    note_acted(&inner, STILL_WARMING);
+    assert!(fact(&camera)());
+    let small = bars(Layout::Bgra, size(30, 30), ColourRange::Full);
+    let refused = packed_buffer(&small.picture(), *b"BGRA");
+    on_pixel_buffer(&inner.shared, &refused.buffer, at(1));
+    assert!(!fact(&camera)());
+}
+
+#[test]
+fn a_closed_camera_is_not_reopening() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    note_acted(&inner, STILL_WARMING);
+    let reopening = fact(&camera);
+    assert!(reopening());
+    drop(camera);
+    assert!(!reopening());
+}
+
+#[test]
+fn a_request_inside_the_warm_up_does_nothing_and_after_it_acts() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    note_acted(&inner, STILL_WARMING);
+    for cause in [
+        ReopenCause::Permission,
+        ReopenCause::Device,
+        ReopenCause::User,
+    ] {
+        reopener(&camera)(cause);
+        flush(&inner);
+    }
+    assert!(calls().is_empty(), "a request tore a starting session down");
+    note_acted(&inner, LONG_AGO);
+    reopener(&camera)(ReopenCause::User);
+    flush(&inner);
+    assert_eq!(calls().len(), 1);
+}
+
+#[test]
+fn a_device_retry_after_an_unplug_acts_during_a_warm_up() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    assert!(inner.shared.note_disconnected(inner.shared.serial()));
+    for cause in [ReopenCause::Device, ReopenCause::User] {
+        note_acted(&inner, STILL_WARMING);
+        reopener(&camera)(cause);
+        flush(&inner);
+    }
+    assert_eq!(
+        calls(),
+        [
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::Device),
+            (NO_SUCH_DEVICE.to_owned(), ReopenCause::User),
+        ]
+    );
+}
+
+/// The drop's first step makes the fact `false`, even while a run it waits
+/// for is still under way (`pending`). The waits are bounded only to turn
+/// a hang into a failure; no timing decides the result.
+#[test]
+fn a_camera_whose_drop_has_begun_is_not_reopening() {
+    let _flag = recorder();
+    let (camera, inner, _receivers) = camera(1, |_| {});
+    let reopening = fact(&camera);
+    let (arrived, release) = pause_until_released(&inner);
+    reopener(&camera)(ReopenCause::User);
+    arrived.recv().unwrap();
+    assert!(reopening(), "a running reopen reads as under way");
+    let closer = std::thread::spawn(move || drop(camera));
+    wait_until(|| inner.closed.load(Ordering::SeqCst));
+    let during_drop = reopening();
+    drop(release);
+    closer.join().unwrap();
+    assert!(!during_drop, "the drop had begun");
+}
+
+/// Waits, at most about ten seconds, until `done` holds.
+fn wait_until(done: impl Fn() -> bool) {
+    let (_never, tick) = std::sync::mpsc::channel::<()>();
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        let _ = tick.recv_timeout(Duration::from_millis(1));
+    }
+    panic!("the condition never held");
 }
