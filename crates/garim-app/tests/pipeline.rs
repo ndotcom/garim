@@ -702,7 +702,9 @@ fn a_resting_start_clears_a_failed_one_and_the_first_frame_after_rest_is_neutral
     driver.set_present(true);
     driver.set_resting(false);
     harness.deliver(2, 200);
-    assert!(is_neutral(&harness.next()));
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(frame_number(&sent.bytes), None);
     assert!(covered(&harness.send(3, 300), 3, face_a()));
 }
 
@@ -729,7 +731,9 @@ fn the_first_frame_after_a_rest_from_the_start_is_neutral() {
     assert_eq!(harness.observer.sent(), 0);
     driver.set_resting(false);
     harness.deliver(2, 200);
-    assert!(is_neutral(&harness.next()));
+    let sent = harness.next();
+    assert!(is_neutral(&sent));
+    assert_eq!(frame_number(&sent.bytes), None);
     assert!(covered(&harness.send(3, 300), 3, face_a()));
 }
 

@@ -43,12 +43,13 @@
 //! camera before it joins the loop, so the camera goes off at once
 //! (ADR-0012 rule 3) while the loop's threads may take longer. Frames
 //! already inside the loop are still composed and sent under their own
-//! policy (never the raw picture). Between the camera closing and the
-//! loop's stop being requested ([`Pipeline::stop`]) the loop may send
-//! neutral frames (a capture error's pair, or the output's watchdog),
-//! never the raw picture; nothing is sent after the stop returns, since it
-//! joins the output thread. The driver then replaces the last frame
-//! within its freshness limit (ADR-0011, ADR-0021, ADR-0022). Settings set
+//! policy (never the raw picture outside the cover policy's two allowed
+//! cases). Between the camera closing and the loop's stop being requested
+//! ([`Pipeline::stop`]) the loop may send neutral frames (a capture
+//! error's pair, or the output's watchdog); nothing is sent after the stop
+//! returns, since it joins the output thread. The driver then replaces the
+//! last frame within its freshness limit; on Windows a host that stops in
+//! order says "stopping" first (ADR-0011, ADR-0021, ADR-0022). Settings set
 //! while a loop is being stopped, or in the turn that decides the stop, go
 //! to the next loop; the frames still inside the stopping loop (at most the
 //! one in inference and the one in the mailbox) are composed under the
