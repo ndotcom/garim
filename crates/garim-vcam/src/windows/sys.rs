@@ -968,11 +968,12 @@ pub(super) mod testing {
     }
 
     /// The calling thread impersonating a duplicate of the process's token
-    /// whose integrity level is lowered; reverted when dropped, on the same
-    /// thread. No privilege is needed: "the authenticated identity is same
-    /// as the caller" (Microsoft, `ImpersonateLoggedOnUser`, which applies
-    /// to all impersonate functions; "the calling thread does not need to
-    /// have any particular privileges"), and a thread's token may be set to
+    /// (see its constructors, `impersonate_at` and `impersonate_anonymous`);
+    /// reverted when dropped, on the same thread. No privilege is needed:
+    /// "the authenticated identity is same as the caller" (Microsoft,
+    /// `ImpersonateLoggedOnUser`, which applies to all impersonate
+    /// functions; "the calling thread does not need to have any particular
+    /// privileges"), and a thread's token may be set to
     /// a level not higher than the process's (Microsoft, "Windows Integrity
     /// Mechanism Design": "The new integrity level cannot be higher than
     /// the integrity level in the primary access token of the process").
@@ -982,8 +983,8 @@ pub(super) mod testing {
 
     impl Drop for Impersonating {
         fn drop(&mut self) {
-            // SAFETY: ends this thread's impersonation, which `impersonate_at`
-            // began on this thread (`Impersonating` is not `Send`).
+            // SAFETY: ends this thread's impersonation, which this thread
+            // began (`Impersonating` is not `Send`).
             let _ = unsafe { RevertToSelf() };
         }
     }

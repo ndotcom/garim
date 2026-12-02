@@ -122,6 +122,15 @@ pub(crate) fn admit(process_rid: u32, impersonating: bool) -> bool {
     process_rid >= MEDIUM_RID && !impersonating
 }
 
+/// [`admit`] over what could be read of the token: refused when the
+/// process's level or the thread's impersonation could not be read.
+pub(crate) fn admit_read(process_rid: Option<u32>, impersonating: Option<bool>) -> bool {
+    matches!(
+        (process_rid, impersonating),
+        (Some(rid), Some(impersonating)) if admit(rid, impersonating)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,6 +245,25 @@ mod tests {
                 admit(rid, impersonating),
                 admitted,
                 "{rid:#x} {impersonating}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_read_refuses_below_medium_impersonating_or_unreadable() {
+        for (rid, impersonating, admitted) in [
+            (Some(MEDIUM_RID), Some(false), true),
+            (Some(0x3000), Some(false), true),
+            (Some(0x1000), Some(false), false),
+            (Some(MEDIUM_RID), Some(true), false),
+            (None, Some(false), false),
+            (Some(MEDIUM_RID), None, false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                admit_read(rid, impersonating),
+                admitted,
+                "{rid:?} {impersonating:?}"
             );
         }
     }

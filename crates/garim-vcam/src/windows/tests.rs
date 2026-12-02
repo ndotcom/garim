@@ -54,7 +54,7 @@ use super::sys::{
     TableView, View, Waited,
 };
 use super::watch::{self, Hook, PROCESS_WATCH, Seams, Watch};
-use super::watch_plan::{self, Turn, WAKE_TIMEOUT_MS, Woke};
+use super::watch_plan::{Turn, WAKE_TIMEOUT_MS, Woke};
 use super::writer::FramesWriter;
 use crate::VirtualCamera;
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Written};
@@ -681,9 +681,11 @@ fn an_impersonating_thread_gets_no_watch() {
 fn may_feed_is_true_without_impersonation_at_medium_or_above() {
     print_level();
     let rid = sys::process_integrity_rid().unwrap();
-    let expected = watch_plan::admit(rid, false);
-    assert_eq!(super::may_feed(), expected);
-    assert_eq!(expected, rid >= MEDIUM_RID);
+    assert!(
+        rid >= MEDIUM_RID,
+        "the test process must run at medium or above"
+    );
+    assert!(super::may_feed());
 }
 
 #[test]
