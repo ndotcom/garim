@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The body of the Settings screen, which replaces the main view in the
 //! same window under a top bar with a back button (`docs/ui-spec.md`
-//! section 7): a scrolling list of 영상에서 얼굴을 못 찾을 때, 가리는 범위
-//! and the 가림 정보 row that opens About. The other rows of ui-spec 7 come
-//! with later steps.
+//! section 7): a scrolling list of 영상에서 얼굴을 못 찾을 때, 가리는 범위,
+//! 언어 and the 가림 정보 row that opens About. The other rows of ui-spec 7
+//! come with later steps.
 //!
 //! Invariants:
+//! - 언어 applies at the next start (Signal, Firefox and OBS also ask for
+//!   a restart): a choice is stored and changes no string of the running
+//!   window; a note says so while the stored choice gives another locale
+//!   than this run's.
 //! - While a bare face is sent or may be held by a reader, the state
 //!   table's warning for it is shown under the top bar on this screen too,
 //!   in the main view's strip look, with no close button (ui-spec 6;
@@ -34,7 +38,7 @@ use egui::{
 };
 use garim_core::CoverMargin;
 
-use crate::i18n::Strings;
+use crate::i18n::{LanguageChoice, Locale, Strings, resolve};
 use crate::settings::{FaceLost, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
@@ -65,6 +69,11 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     MARGINS[0].label_id,
     MARGINS[1].label_id,
     MARGINS[2].label_id,
+    LANGUAGE_ID,
+    LANGUAGES[0].label_id,
+    LANGUAGES[1].label_id,
+    LANGUAGES[2].label_id,
+    LANGUAGE_NOTE_ID,
     ABOUT_ID,
 ];
 
@@ -72,6 +81,8 @@ const FACE_LOST_ID: &str = "settings-face-lost";
 const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
 const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
 const MARGIN_ID: &str = "settings-margin";
+const LANGUAGE_ID: &str = "settings-language";
+const LANGUAGE_NOTE_ID: &str = "settings-language-note";
 const ABOUT_ID: &str = "settings-about";
 
 /// The confirmation shown before 그대로 보여주기 is stored: its title, its
@@ -136,6 +147,49 @@ const MARGINS: &[Choice<CoverMargin>] = &[
     },
 ];
 
+/// 언어: 시스템 언어 따르기 first, the default, then each shipped language
+/// by its own name, the same text in every locale (Firefox and OBS list
+/// languages by their own names). The pseudo locale is not a choice.
+const LANGUAGES: &[Choice<LanguageChoice>] = &[
+    Choice {
+        value: LanguageChoice::System,
+        label_id: "settings-language-system",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: LanguageChoice::En,
+        label_id: "language-name-en",
+        asks_first: false,
+        detail_id: None,
+    },
+    Choice {
+        value: LanguageChoice::Ko,
+        label_id: "language-name-ko",
+        asks_first: false,
+        detail_id: None,
+    },
+];
+
+/// What the 언어 note compares a stored choice with: the locale this run
+/// uses and the system's languages, both as they were at start. The
+/// window's strings never change while it runs, so the note says when the
+/// stored choice will give another locale at the next start.
+pub(crate) struct StartLanguage {
+    /// The locale of this run's strings.
+    pub(crate) running: Locale,
+    /// The system's languages, read once at start.
+    pub(crate) system: Vec<String>,
+}
+
+impl StartLanguage {
+    /// Whether `choice`, read at the next start, gives another locale than
+    /// this run's (assuming the system's languages are unchanged).
+    fn changes_at_next_start(&self, choice: LanguageChoice) -> bool {
+        resolve(choice, &self.system) != self.running
+    }
+}
+
 /// The 영상에서 얼굴을 못 찾을 때 group's id, so the caller can give it the
 /// keyboard focus back when its confirmation closes.
 pub(crate) fn face_lost_group() -> Id {
@@ -154,11 +208,13 @@ pub(crate) struct SettingsOutput {
 }
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
-/// the top, then the list showing `user`. Never fails.
+/// the top, then the list showing `user`, with the 언어 note decided
+/// against `language`. Never fails.
 pub(crate) fn settings_view(
     ui: &mut Ui,
     strings: &Strings,
     user: &UserSettings,
+    language: &StartLanguage,
     warning: Option<&str>,
 ) -> SettingsOutput {
     if let Some(text) = warning {
@@ -167,13 +223,22 @@ pub(crate) fn settings_view(
     egui::ScrollArea::vertical()
         .id_salt("garim-settings-list")
         .auto_shrink([false; 2])
-        .show(ui, |ui| list(ui, strings, user))
+        // `scroll_to_*` only (the wheel is unchanged): an animated area lands
+        // a focused control's scroll one pass later, so the ring would be
+        // drawn off-screen for a frame.
+        .animated(false)
+        .show(ui, |ui| list(ui, strings, user, language))
         .inner
 }
 
 /// The rows, top to bottom: 영상에서 얼굴을 못 찾을 때 and its note,
-/// 가리는 범위, 가림 정보.
-fn list(ui: &mut Ui, strings: &Strings, user: &UserSettings) -> SettingsOutput {
+/// 가리는 범위, 언어 and its note while it applies, 가림 정보.
+fn list(
+    ui: &mut Ui,
+    strings: &Strings,
+    user: &UserSettings,
+    language: &StartLanguage,
+) -> SettingsOutput {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut out = SettingsOutput::default();
@@ -188,6 +253,14 @@ fn list(ui: &mut Ui, strings: &Strings, user: &UserSettings) -> SettingsOutput {
     let margin = Id::unique("garim-settings-margin");
     if let Some(choice) = choice_rows(ui, strings, margin, MARGIN_ID, MARGINS, user.margin) {
         next.margin = choice.value;
+    }
+    let group = Id::unique("garim-settings-language");
+    if let Some(choice) = choice_rows(ui, strings, group, LANGUAGE_ID, LANGUAGES, user.language) {
+        next.language = choice.value;
+    }
+    // From this pass's choice, so the note never lags the radio mark.
+    if language.changes_at_next_start(next.language) {
+        note(ui, &strings.label(LANGUAGE_NOTE_ID));
     }
     out.chosen = (next != *user).then_some(next);
     ui.add_space(space::X4);
@@ -403,6 +476,10 @@ fn about_row(ui: &mut Ui, strings: &Strings) -> bool {
     response.widget_info(|| WidgetInfo::labeled(Role::Link, true, &name));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_description(VERSION));
+    let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
+    if response.gained_focus() && !pointer {
+        group::bring_into_view(ui, rect);
+    }
     let painter = ui.painter();
     if response.has_focus() {
         focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);

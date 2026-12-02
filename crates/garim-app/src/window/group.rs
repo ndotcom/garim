@@ -107,6 +107,12 @@ pub(crate) fn group_asking(
         ui.ctx().memory_mut(|memory| memory.request_focus(id));
     }
     let ring = keyboard_mark(ui, id, had_focus, pointer_inside, stepped.is_some());
+    if focus_arrived(ui, id) && !pointer_inside {
+        bring_into_view(ui, area);
+    }
+    if let Some(index) = stepped {
+        bring_into_view(ui, items[index].rect);
+    }
     describe(ui, id, area, label, items, now);
     for (index, item) in items.iter().enumerate() {
         let look = ItemLook {
@@ -202,6 +208,25 @@ fn step(ui: &Ui, chosen: usize, count: usize) -> Option<usize> {
         .memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
     let last = count.saturating_sub(1);
     Some((chosen + forward).saturating_sub(back).min(last))
+}
+
+/// Whether the group has the focus now and did not when it was last drawn.
+/// Unlike egui's "had focus last frame", this also counts a focus asked for
+/// after the group was drawn, as the confirmation's return of the focus is.
+fn focus_arrived(ui: &Ui, id: Id) -> bool {
+    let key = id.with("garim-focused-when-drawn");
+    let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+    let before = ui.data(|data| data.get_temp::<bool>(key).unwrap_or(false));
+    ui.data_mut(|data| data.insert_temp(key, focused));
+    focused && !before
+}
+
+/// Scrolls the enclosing scroll area, if any, by the least that shows
+/// `rect`, at once: a control that takes the keyboard focus is brought into
+/// view, as HTML's `focus()`, Qt's scroll area and GTK's viewport do.
+/// Without a scroll area egui ignores the request.
+pub(crate) fn bring_into_view(ui: &Ui, rect: Rect) {
+    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
 }
 
 /// Whether the pointer was pressed or released inside `area` this pass.

@@ -3,9 +3,9 @@
 //! options they are given, not by a count or a position.
 
 use super::*;
-use crate::i18n::Locale;
+use crate::i18n::{LanguageChoice, Locale};
 use crate::platform::System;
-use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
+use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use egui::Key;
 use egui::accesskit::{Role, Toggled};
 
@@ -132,5 +132,177 @@ fn each_option_is_a_whole_row() {
         assert!(item.height() >= tokens::size::ROW_MIN, "{name}: {item:?}");
         assert!(item.top() >= above, "{name} is out of order");
         above = item.bottom();
+    }
+}
+
+/// A run that started in English with no system language reported, so
+/// 시스템 언어 따르기 resolves to English too.
+fn english_start() -> StartLanguage {
+    StartLanguage {
+        running: Locale::En,
+        system: Vec::new(),
+    }
+}
+
+/// One pass of the whole Settings body in `locale`, showing `user`, tall
+/// enough that no row is scrolled out; its tree.
+fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
+    let strings = Strings::for_system(locale, System::Macos);
+    frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
+        settings_view(ui, &strings, user, start, None);
+    })
+}
+
+/// The items of the radio group named `group`, in order: each name and
+/// whether it is chosen.
+fn items_of(tree: &Tree, group: &str) -> Vec<(String, bool)> {
+    let node = tree
+        .nodes
+        .iter()
+        .find(|node| node.role() == Role::RadioGroup && node.label() == Some(group))
+        .unwrap_or_else(|| panic!("no group {group}"));
+    node.children()
+        .iter()
+        .filter_map(|id| tree.node(*id))
+        .map(|node| {
+            let name = node.label().unwrap_or_default().to_owned();
+            (name, node.toggled() == Some(Toggled::True))
+        })
+        .collect()
+}
+
+fn names_of(tree: &Tree, group: &str) -> Vec<String> {
+    items_of(tree, group)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[test]
+fn the_language_group_lists_system_then_each_language_by_its_own_name() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let tree = settings_in(locale, &UserSettings::default(), &english_start());
+        let names = names_of(&tree, &strings.label("settings-language"));
+        let follow = strings.label("settings-language-system");
+        assert_eq!(names, [follow.as_str(), "English", "한국어"], "{locale:?}");
+    }
+    // The follow row is in the window's language; the two names are not.
+    let english = Strings::for_system(Locale::En, System::Macos);
+    let korean = Strings::for_system(Locale::Ko, System::Macos);
+    assert_eq!(
+        english.label("settings-language-system"),
+        "Follow the system language"
+    );
+    assert_eq!(
+        korean.label("settings-language-system"),
+        "시스템 언어 따르기"
+    );
+}
+
+/// The options are the stored type's values, which have no pseudo locale,
+/// and the list holds those three only, in every window language.
+#[test]
+fn language_row_lists_no_pseudo_locale() {
+    let values: Vec<LanguageChoice> = LANGUAGES.iter().map(|choice| choice.value).collect();
+    assert_eq!(
+        values,
+        [
+            LanguageChoice::System,
+            LanguageChoice::En,
+            LanguageChoice::Ko
+        ]
+    );
+    for locale in [Locale::En, Locale::Ko, Locale::Pseudo] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let tree = settings_in(locale, &UserSettings::default(), &english_start());
+        let names = names_of(&tree, &strings.label("settings-language"));
+        let expected: Vec<String> = LANGUAGES
+            .iter()
+            .map(|choice| strings.label(choice.label_id))
+            .collect();
+        assert_eq!(names, expected, "{locale:?}");
+        for name in &names {
+            let lower = name.to_lowercase();
+            assert!(!lower.contains("xa") && !lower.contains("pseudo"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn the_language_group_shows_the_stored_choice() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let all = [
+        LanguageChoice::System,
+        LanguageChoice::En,
+        LanguageChoice::Ko,
+    ];
+    for (index, stored) in all.into_iter().enumerate() {
+        let user = UserSettings {
+            language: stored,
+            ..UserSettings::default()
+        };
+        let tree = settings_in(Locale::En, &user, &english_start());
+        let chosen: Vec<bool> = items_of(&tree, &strings.label("settings-language"))
+            .into_iter()
+            .map(|(_, on)| on)
+            .collect();
+        let expected: Vec<bool> = (0..3).map(|at| at == index).collect();
+        assert_eq!(chosen, expected, "{stored:?}");
+    }
+}
+
+/// The note under the group follows the stored choice against the locale
+/// of this run, with the system's languages kept from the start.
+#[test]
+fn the_language_note_shows_only_when_the_next_start_differs() {
+    let strings = Strings::for_system(Locale::Ko, System::Macos);
+    let note = strings.label("settings-language-note");
+    let korean_system = StartLanguage {
+        running: Locale::Ko,
+        system: vec!["ko-KR".to_owned()],
+    };
+    for (stored, shown) in [
+        (LanguageChoice::System, false),
+        (LanguageChoice::Ko, false),
+        (LanguageChoice::En, true),
+    ] {
+        let user = UserSettings {
+            language: stored,
+            ..UserSettings::default()
+        };
+        let tree = settings_in(Locale::Ko, &user, &korean_system);
+        assert_eq!(tree.texts().contains(&note), shown, "{stored:?}");
+    }
+}
+
+/// The note for a run whose locale is not the system's own: a stored
+/// language decided this run, so following the system changes it.
+#[test]
+fn the_language_note_follows_the_system_list_against_the_running_locale() {
+    let cases = [
+        // A Korean system, running English (a stored `en`).
+        (Locale::En, "ko-KR", LanguageChoice::System, true),
+        (Locale::En, "ko-KR", LanguageChoice::En, false),
+        (Locale::En, "ko-KR", LanguageChoice::Ko, true),
+        // An English system, running Korean (a stored `ko`).
+        (Locale::Ko, "en-US", LanguageChoice::System, true),
+        (Locale::Ko, "en-US", LanguageChoice::Ko, false),
+        // An unshipped system language falls back to English.
+        (Locale::En, "fr-FR", LanguageChoice::System, false),
+    ];
+    for (running, system, stored, shown) in cases {
+        let start = StartLanguage {
+            running,
+            system: vec![system.to_owned()],
+        };
+        let user = UserSettings {
+            language: stored,
+            ..UserSettings::default()
+        };
+        let note = Strings::for_system(running, System::Macos).label("settings-language-note");
+        let tree = settings_in(running, &user, &start);
+        let context = format!("{running:?} {system} {stored:?}");
+        assert_eq!(tree.texts().contains(&note), shown, "{context}");
     }
 }

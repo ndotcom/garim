@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use proptest::prelude::*;
 
 use super::*;
+use crate::i18n::LanguageChoice;
 
 /// A unique directory, removed with everything in it when dropped.
 struct Scratch(PathBuf);
@@ -87,6 +88,7 @@ fn all_changed() -> UserSettings {
         face_lost: FaceLost::Cover,
         face_lost_fill: WholeFrameFill::Image,
         margin: CoverMargin::VeryGenerous,
+        language: LanguageChoice::Ko,
     }
 }
 
@@ -115,6 +117,7 @@ fn the_defaults_are_the_ones_the_spec_names() {
     assert_eq!(defaults.face_lost, FaceLost::Blur);
     assert_eq!(defaults.face_lost_fill, WholeFrameFill::Solid);
     assert_eq!(defaults.margin, CoverMargin::Generous);
+    assert_eq!(defaults.language, LanguageChoice::System);
 }
 
 #[test]
@@ -205,6 +208,7 @@ fn unknown_keys_survive_a_save() {
     assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
     assert_eq!(table["section"]["x"].as_integer(), Some(1));
     assert_eq!(table["style"].as_str(), Some("emoji"));
+    assert_eq!(table["language"].as_str(), Some("ko"));
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -213,7 +217,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
     let scratch = Scratch::new("unparseable");
     fs::write(scratch.file(), "not toml [[").unwrap();
     save(&scratch.file(), &all_changed()).unwrap();
-    assert_eq!(table_of(&scratch.file()).len(), 7);
+    assert_eq!(table_of(&scratch.file()).len(), 8);
     assert_eq!(load(&scratch.file()), all_changed());
 }
 
@@ -221,7 +225,7 @@ fn save_over_an_unparseable_file_writes_the_known_keys() {
 /// variant does not compile here until its count is raised, and then
 /// `every_type_lists_all_its_variants` fails until the type's `ALL_*` array
 /// in `settings.rs` lists it too, so no variant can load as the default.
-fn variant_counts() -> [(usize, usize); 8] {
+fn variant_counts() -> [(usize, usize); 9] {
     let style = |it: CoverStyle| match it {
         CoverStyle::Mask | CoverStyle::WholeFace | CoverStyle::Mosaic | CoverStyle::Emoji => 4,
     };
@@ -253,6 +257,9 @@ fn variant_counts() -> [(usize, usize); 8] {
     let margin = |it: CoverMargin| match it {
         CoverMargin::Snug | CoverMargin::Generous | CoverMargin::VeryGenerous => 3,
     };
+    let language = |it: LanguageChoice| match it {
+        LanguageChoice::System | LanguageChoice::En | LanguageChoice::Ko => 3,
+    };
     // `FaceLostSetting` is not stored, but `pipeline()` maps `FaceLost` onto
     // it, so a new face-lost variant in the core must be mapped there too.
     let face_lost_setting = |it: FaceLostSetting| match it {
@@ -268,6 +275,7 @@ fn variant_counts() -> [(usize, usize); 8] {
         (face_lost(ALL_FACE_LOST[0]), ALL_FACE_LOST.len()),
         (fill(ALL_FILLS[0]), ALL_FILLS.len()),
         (margin(ALL_MARGINS[0]), ALL_MARGINS.len()),
+        (language(ALL_LANGUAGES[0]), ALL_LANGUAGES.len()),
         (
             face_lost_setting(FaceLostSetting::StrongBlur),
             ALL_FACE_LOST.len(),
@@ -293,6 +301,7 @@ fn every_type_lists_all_its_variants() {
     assert!(distinct(&ALL_FACE_LOST));
     assert!(distinct(&ALL_FILLS));
     assert!(distinct(&ALL_MARGINS));
+    assert!(distinct(&ALL_LANGUAGES));
 }
 
 /// Every combination of every key's values.
@@ -305,15 +314,18 @@ fn every_combination() -> Vec<UserSettings> {
                     for face_lost in ALL_FACE_LOST {
                         for face_lost_fill in ALL_FILLS {
                             for margin in ALL_MARGINS {
-                                all.push(UserSettings {
-                                    style,
-                                    colour,
-                                    mosaic,
-                                    emoji,
-                                    face_lost,
-                                    face_lost_fill,
-                                    margin,
-                                });
+                                for language in ALL_LANGUAGES {
+                                    all.push(UserSettings {
+                                        style,
+                                        colour,
+                                        mosaic,
+                                        emoji,
+                                        face_lost,
+                                        face_lost_fill,
+                                        margin,
+                                        language,
+                                    });
+                                }
                             }
                         }
                     }
@@ -327,9 +339,9 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 2592 takes minutes on macOS.
+    // syncs to disk, which for all 7776 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 3 * 2 * 3);
+    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 3 * 2 * 3 * 3);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -344,6 +356,7 @@ fn every_value_round_trips() {
             face_lost: ALL_FACE_LOST[step % ALL_FACE_LOST.len()],
             face_lost_fill: ALL_FILLS[step % ALL_FILLS.len()],
             margin: ALL_MARGINS[step % ALL_MARGINS.len()],
+            language: ALL_LANGUAGES[step % ALL_LANGUAGES.len()],
         };
         save(&scratch.file(), &settings).unwrap();
         assert_eq!(load(&scratch.file()), settings);
@@ -467,6 +480,9 @@ fn file_names_match_the_module_doc() {
         ("face-lost", "cover"),
         ("face-lost-fill", "image"),
         ("face-lost-fill", "solid"),
+        ("language", "en"),
+        ("language", "ko"),
+        ("language", "system"),
         ("margin", "generous"),
         ("margin", "snug"),
         ("margin", "very-generous"),
@@ -663,5 +679,53 @@ fn pipeline_settings_follow_the_user_settings() {
             ..UserSettings::default()
         };
         assert_eq!(settings.pipeline(true).face_lost, expected);
+    }
+}
+
+#[test]
+fn language_round_trips_and_an_unknown_value_is_system() {
+    let scratch = Scratch::new("language");
+    for language in [
+        LanguageChoice::System,
+        LanguageChoice::En,
+        LanguageChoice::Ko,
+    ] {
+        let settings = UserSettings {
+            language,
+            ..UserSettings::default()
+        };
+        save(&scratch.file(), &settings).unwrap();
+        assert_eq!(load(&scratch.file()), settings, "{language:?}");
+    }
+    for unknown in ["\"fr\"", "\"pseudo\"", "\"EN\"", "3"] {
+        fs::write(
+            scratch.file(),
+            format!("language = {unknown}\nmargin = \"snug\"\n"),
+        )
+        .unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings.language, LanguageChoice::System, "{unknown}");
+        assert_eq!(settings.margin, CoverMargin::Snug, "{unknown}");
+        assert_eq!(warnings.len(), 1, "{unknown}: {warnings:?}");
+    }
+}
+
+/// The language takes effect at the next start only: the running loop's
+/// settings do not depend on it.
+#[test]
+fn the_language_is_not_a_pipeline_setting() {
+    for picture in [true, false] {
+        let base = all_changed().pipeline(picture);
+        for language in [
+            LanguageChoice::System,
+            LanguageChoice::En,
+            LanguageChoice::Ko,
+        ] {
+            let settings = UserSettings {
+                language,
+                ..all_changed()
+            };
+            assert_eq!(settings.pipeline(picture), base, "{language:?}");
+        }
     }
 }

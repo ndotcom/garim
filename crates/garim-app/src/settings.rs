@@ -17,6 +17,11 @@
 //! | `face-lost` | `blur`, `cover`, `as-is` |
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
+//! | `language` | `system`, `en`, `ko` |
+//!
+//! `language` is read once, at start, to choose the window's locale; a
+//! change is used from the next start and is not part of
+//! [`UserSettings::pipeline`].
 //!
 //! The colour is stored by name, not value, so a hand-edited file cannot
 //! pick a colour the settings screen could not show as selected.
@@ -63,6 +68,7 @@ use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
 use garim_render::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
+use crate::i18n::LanguageChoice;
 use crate::pipeline;
 
 /// The longest file read; anything longer is not a settings file.
@@ -88,6 +94,8 @@ pub struct UserSettings {
     pub face_lost_fill: WholeFrameFill,
     /// 가리는 범위.
     pub margin: CoverMargin,
+    /// 언어: the locale of the next start.
+    pub language: LanguageChoice,
 }
 
 impl Default for UserSettings {
@@ -100,6 +108,7 @@ impl Default for UserSettings {
             face_lost: FaceLost::Blur,
             face_lost_fill: WholeFrameFill::default(),
             margin: CoverMargin::default(),
+            language: LanguageChoice::default(),
         }
     }
 }
@@ -290,6 +299,13 @@ fn settings_from(table: &Table) -> UserSettings {
             defaults.face_lost_fill,
         ),
         margin: read_key(table, "margin", &ALL_MARGINS, margin_name, defaults.margin),
+        language: read_key(
+            table,
+            "language",
+            &ALL_LANGUAGES,
+            language_name,
+            defaults.language,
+        ),
     }
 }
 
@@ -330,6 +346,7 @@ fn write_keys(table: &mut Table, settings: &UserSettings) {
         ("face-lost", face_lost_name(settings.face_lost)),
         ("face-lost-fill", fill_name(settings.face_lost_fill)),
         ("margin", margin_name(settings.margin)),
+        ("language", language_name(settings.language)),
     ] {
         table.insert(key.to_owned(), Value::String(name.to_owned()));
     }
@@ -463,6 +480,20 @@ const fn margin_name(margin: CoverMargin) -> &'static str {
         CoverMargin::Snug => "snug",
         CoverMargin::Generous => "generous",
         CoverMargin::VeryGenerous => "very-generous",
+    }
+}
+
+const ALL_LANGUAGES: [LanguageChoice; 3] = [
+    LanguageChoice::System,
+    LanguageChoice::En,
+    LanguageChoice::Ko,
+];
+
+const fn language_name(language: LanguageChoice) -> &'static str {
+    match language {
+        LanguageChoice::System => "system",
+        LanguageChoice::En => "en",
+        LanguageChoice::Ko => "ko",
     }
 }
 

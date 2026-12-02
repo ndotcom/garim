@@ -70,7 +70,7 @@ use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
-use crate::window::settings_view::{self, SettingsOutput, settings_view};
+use crate::window::settings_view::{self, SettingsOutput, StartLanguage, settings_view};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -133,6 +133,9 @@ const SAVE_AFTER: Duration = Duration::from_millis(500);
 pub struct Parts {
     /// The window's strings, in the locale chosen at start-up.
     pub strings: Strings,
+    /// The system's languages as read for choosing that locale; Settings
+    /// compares a stored 언어 with them, so they are not read again.
+    pub system_languages: Vec<String>,
     /// Where the frame loop comes from.
     pub source: Box<dyn LoopSource>,
     /// The user's settings: the first loop starts with them, and the
@@ -176,9 +179,14 @@ pub fn run(settled: &Settled, parts: Parts) -> eframe::Result {
             let labels = tray_labels(&parts.strings);
             let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
             let saved = Saved::new(parts.user, parts.save_path);
+            let language = StartLanguage {
+                running: parts.strings.locale(),
+                system: parts.system_languages,
+            };
             let app = App::new(
                 keeper,
                 parts.strings,
+                language,
                 platform::SYSTEM,
                 tray,
                 saved,
@@ -361,6 +369,9 @@ struct App {
     keeper: Keeper,
     preview: Preview,
     strings: Strings,
+    /// This run's locale and the system's languages at start, for the 언어
+    /// note.
+    language: StartLanguage,
     system: System,
     saved: Saved,
     pictures: EmojiPictures,
@@ -399,6 +410,7 @@ impl App {
     fn new(
         keeper: Keeper,
         strings: Strings,
+        language: StartLanguage,
         system: System,
         tray: Option<TrayState>,
         saved: Saved,
@@ -408,6 +420,7 @@ impl App {
             keeper,
             preview: Preview::new(),
             strings,
+            language,
             system,
             saved,
             pictures: EmojiPictures::new(),
@@ -601,7 +614,8 @@ impl App {
         }
         let facts = self.preview.unseen_facts(&self.keeper, now);
         let user = self.saved.user;
-        let (bar, list) = paint_sub(ui, self.system, &self.strings, self.screen, &facts, &user);
+        let strings = (&self.strings, &self.language);
+        let (bar, list) = paint_sub(ui, self.system, strings, self.screen, &facts, &user);
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -1042,13 +1056,14 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// the body on the layer's background, with the bare-face warning when
 /// the facts' row is one of the three that say a bare face is sent or
 /// shown (the sentence the main view's strip has for that row); Settings
-/// shows `user`. Returns what the user did in the bar and in the Settings
-/// list (nothing on About). Paints nothing below the bar for
-/// [`Screen::Main`], which is never passed.
+/// shows `user`, with the 언어 note decided against `language`. Returns
+/// what the user did in the bar and in the Settings list (nothing on
+/// About). Paints nothing below the bar for [`Screen::Main`], which is
+/// never passed.
 fn paint_sub(
     ui: &mut Ui,
     system: System,
-    strings: &Strings,
+    (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
     user: &UserSettings,
@@ -1073,7 +1088,7 @@ fn paint_sub(
         .show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             match screen {
-                Screen::Settings => settings_view(ui, strings, user, warning.as_deref()),
+                Screen::Settings => settings_view(ui, strings, user, language, warning.as_deref()),
                 Screen::About => {
                     about_view(ui, strings, warning.as_deref());
                     SettingsOutput::default()
