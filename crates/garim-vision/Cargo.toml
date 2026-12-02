@@ -30,6 +30,12 @@ garim-vision = { workspace = true, features = ["test-hooks"] }
 proptest.workspace = true
 criterion.workspace = true
 
+# Measures the detector's boxes and scores on raw frames; `test = true`
+# runs its unit tests with the crate's.
+[[example]]
+name = "detector_dump"
+test = true
+
 [[bench]]
 name = "vision"
 harness = false
