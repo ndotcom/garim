@@ -5,7 +5,7 @@
 
 use egui::accesskit::{Node, NodeId, Role};
 use egui::epaint::{ClippedShape, ImageData};
-use egui::{ColorImage, Event, Pos2, RawInput, Rect, TextureId, Ui, pos2, vec2};
+use egui::{ColorImage, Event, OutputCommand, Pos2, RawInput, Rect, TextureId, Ui, pos2, vec2};
 
 use crate::theme::{self, tokens};
 
@@ -27,6 +27,8 @@ pub(crate) struct Tree {
     /// The node holding keyboard focus, if any.
     pub(crate) focus: Option<Node>,
     pub(crate) shapes: Vec<ClippedShape>,
+    /// What the pass asked of the platform, such as an address to open.
+    pub(crate) commands: Vec<OutputCommand>,
 }
 
 impl Tree {
@@ -117,6 +119,7 @@ pub(crate) fn frame_high(
         uploads,
         focus,
         shapes: output.shapes,
+        commands: output.platform_output.commands,
     }
 }
 

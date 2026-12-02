@@ -1053,7 +1053,7 @@ fn paint_sub(
             match screen {
                 Screen::Settings => settings_view(ui, strings, user, warning.as_deref()),
                 Screen::About => {
-                    about_view(ui, warning.as_deref());
+                    about_view(ui, strings, warning.as_deref());
                     SettingsOutput::default()
                 }
                 Screen::Main => SettingsOutput::default(),
