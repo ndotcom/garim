@@ -237,6 +237,18 @@ made; issue #262), a system message box says so ("가림 창을 열 수 없어�
 컴퓨터의 그래픽 드라이버를 업데이트하면 해결될 수 있어요.", a draft), only
 where somebody can see it, and Garim then ends as before.
 
+While the tray's menu is open, the icon and the menu's first line are not
+updated on Windows: the menu is tracked on the thread that also updates
+them, and nothing of it runs until the menu closes (measured on the
+tray's code in a windowless example, 2026-12-02: four due updates skipped
+while a menu was held open for 20 s). A change of state in that time, a
+bare face being sent included, shows when the menu is closed. The camera
+loop is on another thread and goes on. On macOS this has not been
+measured (the window library's loop is built to keep turning while a menu
+is tracked, so the icon is expected to go on updating; whether an open
+menu's line is redrawn is not known). A stated limit, entered on the
+maintainer's word of 2026-12-02 to proceed; to be reviewed by them.
+
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
@@ -300,6 +312,16 @@ and dragging it moves the window. The window has the same rounded corners
 | --- | --- | --- |
 | macOS | the three system window buttons, app name, Settings, Help | Hides the window; Garim stays in the menu bar |
 | Windows, Linux | app name, Settings, Help, Close (×) | Hides the window to the tray. On Linux without a tray host: minimises instead, so the window is never unreachable |
+
+On Windows, until Garim can know that its icon is in the notification area
+(the tray's second step), closing the window quits although a tray exists;
+macOS is unaffected. A temporary departure from the row above (the
+maintainer's entry of 2026-12-02), self-approved by the coordinator under
+their delegation and listed for them: the tray library answers that an
+icon was built even when Windows refused it, so hiding the window could
+leave Garim running with nothing on screen. Until then the window's close
+quits also while an application reads Garim Camera, while Quit in the
+tray is refused then: two ways out that differ, with the maintainer.
 
 Until the tray exists (track A4's tray task), closing the window quits
 Garim on every system, so the camera is certainly off and a new launch

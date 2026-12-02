@@ -828,6 +828,21 @@ fn close_without_a_tray_quits() {
     }
 }
 
+/// A tray that cannot tell whether its icon is on screen (Windows) could
+/// leave a hidden window unreachable, so closing quits as with none.
+#[test]
+fn closing_quits_when_the_tray_presence_is_unknown() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    tray_on(&mut app).borrow_mut().unknown = true;
+    for visible in [Some(true), Some(false)] {
+        let sent = logic(&ctx, &mut app, visible, true);
+        assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+        assert!(!sent.contains(&ViewportCommand::Visible(false)), "{sent:?}");
+        assert!(!app.hidden);
+    }
+}
+
 #[test]
 fn a_close_request_in_a_logic_only_pass_hides() {
     let ctx = themed();
@@ -1210,6 +1225,22 @@ fn the_tray_is_told_only_of_changes() {
         logic(&ctx, &mut app, Some(false), false);
     }
     assert_eq!(record.borrow().shown.len(), 1);
+}
+
+/// A drawn pass (`ui` alone) and an unseen one (`logic` alone) each
+/// refresh the tray, so a taskbar's change of theme is followed whether
+/// the window is drawn or not.
+#[test]
+fn the_tray_is_refreshed_on_drawn_and_on_unseen_passes() {
+    let ctx = themed();
+    let mut app = app(System::Windows);
+    let unseen = tray_on(&mut app);
+    logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(unseen.borrow().refreshed, 1);
+    let drawn = tray_on(&mut app);
+    frame(&ctx, Vec::new(), |ui| app.on_ui(ui, now()));
+    assert!(!app.hidden);
+    assert_eq!(drawn.borrow().refreshed, 1);
 }
 
 #[test]

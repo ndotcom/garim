@@ -72,6 +72,26 @@ set_target_properties(Garim PROPERTIES
   XCODE_EMBED_PLUGINS CameraExtension
   XCODE_EMBED_PLUGINS_PATH ../Library/SystemExtensions)
 
+# The host bundle (ADR-0019): the cargo-built host, the ONNX Runtime library,
+# the model, the licences and this extension, assembled by
+# scripts/bundle-host.sh into build/HostBundle/Garim.app and checked by
+# scripts/check-bundle.sh. Unsigned; not part of the default build, so
+# scripts/build.sh and the tool bundle above are unchanged. Configuring with
+# both paths empty works; the script refuses empty paths when the target is
+# built.
+set(GARIM_HOST_EXECUTABLE "" CACHE FILEPATH "the cargo-built host (garim-app) for GarimHostBundle")
+set(GARIM_ONNXRUNTIME_DIR "" CACHE PATH "a directory with libonnxruntime.dylib, LICENSE and ThirdPartyNotices.txt")
+configure_file(HostApp/Info.plist.in HostApp/Info.plist @ONLY)
+add_custom_target(GarimHostBundle
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/bundle-host.sh
+          --host "${GARIM_HOST_EXECUTABLE}"
+          --runtime-dir "${GARIM_ONNXRUNTIME_DIR}"
+          --extension "$<TARGET_BUNDLE_DIR:CameraExtension>"
+          --plist "${CMAKE_BINARY_DIR}/HostApp/Info.plist"
+          --out "${CMAKE_BINARY_DIR}/HostBundle"
+  VERBATIM)
+add_dependencies(GarimHostBundle CameraExtension)
+
 find_package(XCTest REQUIRED)
 xctest_add_bundle(PictureTests TestPicture
   Tests/TestPictureTests.swift

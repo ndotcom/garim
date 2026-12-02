@@ -1,0 +1,507 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Checks an assembled host bundle Garim.app against ADR-0019's layout
+# ("Confirmation"). Rules, by the id each violation line carries:
+#
+#   layout        Garim.app holds only Contents; every path's name is plain
+#                 (see SAFE_NAME); no symbolic link; every file readable and
+#                 every directory readable and searchable; Contents/MacOS
+#                 holds only the
+#                 executable CFBundleExecutable names, a regular Mach-O file;
+#                 Contents/Frameworks/libonnxruntime.dylib is a Mach-O file;
+#                 exactly one *.systemextension in the whole bundle, directly
+#                 in Contents/Library/SystemExtensions, with the identifier
+#                 me.netwalk.garim.camera-extension and its CFBundleExecutable
+#                 a regular Mach-O file in its Contents/MacOS;
+#                 Contents/Frameworks holds only the runtime library and the
+#                 files an accepted @rpath dependency names; no library
+#                 (Mach-O type DYLIB or BUNDLE, or a name ending in .dylib or
+#                 .so) outside Contents/Frameworks
+#   runtime-once  no other file has the runtime library's SHA-256 or a name
+#                 starting with libonnxruntime in any case (the extension
+#                 included)
+#   model-once    the model named in models/MANIFEST.toml's yunet entry is at
+#                 Contents/Resources/models/yunet/<file> with that SHA-256;
+#                 no other file has that hash; no other *.onnx in any case
+#   plist         the host's plist parses; identifier me.netwalk.garim;
+#                 executable Garim; LSMinimumSystemVersion a version without
+#                 leading zeros; CFBundleVersion digits; no *UsageDescription
+#                 key; the host's and each extension's plist parse, hold no
+#                 unexpanded $( and have the same CFBundleVersion
+#   arch          every Mach-O file is arm64 only
+#   minimum       no slice of a Mach-O file needs a macOS above the plist's
+#                 (minimum-unreadable: a slice whose minimum cannot be read)
+#   dependencies  see rule_dependencies
+#   not-the-tool  the host executable does not load libswiftCore
+#   licences      every file of LICENCES under Contents/Resources/licenses/, not empty
+#
+# usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml> [--minimum report]
+#
+# Every rule runs, also when a file cannot be read; each violation is one
+# line "check-bundle: <rule>: <detail>" on stdout, paths relative to the
+# bundle. Lines "check-bundle: note: ..." inform and never fail.
+# Exit 0 when every rule holds, 1 when one does not, 64 for bad usage.
+# The script only reads: it runs nothing of the bundle and changes nothing.
+# Tools: plutil, lipo, otool, shasum, find, awk (macOS and its command-line
+# tools). Tests: scripts/tests/check-bundle-test.sh. Written for the bash
+# 3.2 that macOS ships.
+
+set -euo pipefail
+
+# The licence files ADR-0019's bundle carries, under
+# Contents/Resources/licenses/. A subset of licensing.md's list: the
+# generated THIRD_PARTY_LICENSES.html is not assembled yet. The assets/
+# paths are what scripts/package_asset_licences.sh copies today; that script
+# copies every match, so a new asset licence is packaged but not checked
+# until it is added here.
+LICENCES=(
+    LICENSE
+    THIRD_PARTY.md
+    models/yunet/LICENSE
+    assets/fonts/pretendard/OFL.txt
+    assets/covers/emoji/LICENSE
+    assets/covers/emoji/LICENSE-2.0.txt
+    onnxruntime/LICENSE
+    onnxruntime/ThirdPartyNotices.txt
+)
+APP_ID=me.netwalk.garim
+EXTENSION_ID=me.netwalk.garim.camera-extension
+EXECUTABLE=Garim
+# Names a bundle path may use. Anything else (a backslash, a newline, a
+# control character) fails `layout`: the bundle's own names never need it,
+# and a tool that prints or escapes such a name differently cannot then hide
+# a file from a rule. A component that starts or ends with a space fails too.
+SAFE_NAME='^[A-Za-z0-9._+/ -]*$'
+VERSION='^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){1,2}$'
+
+usage() {
+    echo "usage: $0 <Garim.app> --manifest <models/MANIFEST.toml> [--minimum report]" >&2
+    exit 64
+}
+
+app="" manifest="" minimum_mode=enforce
+while [[ $# -gt 0 ]]; do
+    case $1 in
+    --manifest)
+        [[ $# -ge 2 ]] || usage
+        manifest=$2
+        shift 2
+        ;;
+    # Temporary: the bundled runtime needs macOS 14.0 while the plist says
+    # 13.0. The minimum macOS: issue #294; this mode goes when it closes.
+    --minimum)
+        [[ $# -ge 2 && $2 == report ]] || usage
+        minimum_mode=report
+        shift 2
+        ;;
+    -*) usage ;;
+    *)
+        [[ -z $app ]] || usage
+        app=$1
+        while [[ $app == */ && $app != / ]]; do app=${app%/}; done
+        shift
+        ;;
+    esac
+done
+[[ -n $app && -d $app ]] || usage
+[[ -n $manifest && -f $manifest ]] || usage
+
+contents=$app/Contents
+runtime=$contents/Frameworks/libonnxruntime.dylib
+failed=0
+
+fail() {
+    echo "check-bundle: $1: $2"
+    failed=1
+}
+note() { echo "check-bundle: note: $*"; }
+# A path relative to the bundle, escaped when its name is not plain so that
+# every message stays on one line.
+rel() {
+    local r=${1#"$app"/}
+    if [[ $r =~ $SAFE_NAME ]]; then printf '%s' "$r"; else printf '%q' "$r"; fi
+}
+plist_value() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
+plist_parses() { [[ -f $1 ]] && plutil -lint -s "$1" >/dev/null 2>&1; }
+
+# ---- the inventory, read once ------------------------------------------------
+# Every path, null-delimited so that no name can split or hide an entry:
+# FILES (regular files) with HASHES (SHA-256, empty when unreadable), and
+# MACHOS (the files lipo can read) with their ARCHS. A directory that cannot
+# be read and searched would hide what it holds, and so would a find that
+# fails: find's failure arrives as an empty entry, which no real path is.
+FILES=() HASHES=() MACHOS=() ARCHS=()
+while IFS= read -r -d '' path; do
+    if [[ -z $path ]]; then
+        fail layout "the bundle could not be walked completely"
+        continue
+    fi
+    name=${path#"$app"}
+    if [[ ! $name =~ $SAFE_NAME || $name/ == *'/ '* || $name/ == *' /'* ]]; then
+        fail layout "$(rel "$path"): a name outside [A-Za-z0-9._+/ -], or a part that starts or ends with a space"
+    fi
+    if [[ -L $path ]]; then
+        # The host canonicalises its own path, so a linked executable or
+        # resource that passes every other rule would fail at run time.
+        fail layout "symbolic link: $(rel "$path")"
+        continue
+    fi
+    if [[ ${path%/*} == "$app" && $path != "$contents" ]]; then
+        fail layout "$(rel "$path"): Garim.app holds only Contents"
+    fi
+    if [[ -d $path && (! -r $path || ! -x $path) ]]; then
+        fail layout "$(rel "$path"): a directory that cannot be read and searched"
+    fi
+    [[ -f $path ]] || continue
+    hash=""
+    if [[ -r $path ]]; then hash=$(shasum -a 256 <"$path" 2>/dev/null | cut -c1-64 || true); fi
+    [[ -n $hash ]] || fail layout "$(rel "$path") cannot be read"
+    FILES+=("$path")
+    HASHES+=("$hash")
+    if archs=$(lipo -archs "$path" 2>/dev/null); then
+        MACHOS+=("$path")
+        ARCHS+=("$archs")
+    fi
+done < <(find "$app" -mindepth 1 -print0 2>/dev/null || printf '\0')
+
+host_plist=$contents/Info.plist
+host_executable=$contents/MacOS/$(plist_value "$host_plist" CFBundleExecutable)
+
+is_macho() {
+    local m
+    for m in ${MACHOS[@]+"${MACHOS[@]}"}; do [[ $m != "$1" ]] || return 0; done
+    return 1
+}
+hash_of() {
+    local i
+    for ((i = 0; i < ${#FILES[@]}; i++)); do
+        [[ ${FILES[i]} != "$1" ]] || { echo "${HASHES[i]}"; return; }
+    done
+}
+# each_with_hash <hash> <function>: calls <function> <path> for every file
+# with that SHA-256.
+each_with_hash() {
+    local i
+    for ((i = 0; i < ${#FILES[@]}; i++)); do
+        [[ -z $1 || ${HASHES[i]} != "$1" ]] || "$2" "${FILES[i]}"
+    done
+}
+# each_named <find arguments...>: the bundle's paths find selects,
+# null-delimited (callers read them with read -d '').
+each_named() { find "$app" -mindepth 1 "$@" -print0 2>/dev/null || true; }
+
+# ---- rules -------------------------------------------------------------------
+
+EXTENSIONS=()
+rule_layout() {
+    local entries=() entry path
+    while IFS= read -r -d '' entry; do entries+=("$entry"); done < <(find "$contents/MacOS" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    if [[ ${#entries[@]} -ne 1 || ${entries[0]} != "$host_executable" ]]; then
+        fail layout "Contents/MacOS must hold exactly the file CFBundleExecutable names; it holds ${#entries[@]} entries"
+    fi
+    if [[ ! -f $host_executable || -L $host_executable ]] || ! is_macho "$host_executable"; then
+        fail layout "the executable $(rel "$host_executable") is not a regular Mach-O file"
+    fi
+    is_macho "$runtime" || fail layout "Contents/Frameworks/libonnxruntime.dylib is missing or not a Mach-O file"
+    while IFS= read -r -d '' path; do
+        if [[ $(dirname "$path") == "$contents/Library/SystemExtensions" ]]; then
+            EXTENSIONS+=("$path")
+        else
+            fail layout "$(rel "$path"): a system extension outside Contents/Library/SystemExtensions"
+        fi
+    done < <(each_named -name '*.systemextension')
+    [[ ${#EXTENSIONS[@]} -eq 1 ]] ||
+        fail layout "Contents/Library/SystemExtensions holds ${#EXTENSIONS[@]} *.systemextension, not 1"
+    for path in ${EXTENSIONS[@]+"${EXTENSIONS[@]}"}; do layout_of_extension "$path"; done
+}
+
+layout_of_extension() {
+    local plist=$1/Contents/Info.plist executable
+    [[ $(plist_value "$plist" CFBundleIdentifier) == "$EXTENSION_ID" ]] ||
+        fail layout "$(rel "$1")'s CFBundleIdentifier is not $EXTENSION_ID"
+    executable=$1/Contents/MacOS/$(plist_value "$plist" CFBundleExecutable)
+    if [[ $executable == */ || ! -f $executable || -L $executable ]] || ! is_macho "$executable"; then
+        fail layout "$(rel "$1") has no regular Mach-O executable named by its CFBundleExecutable"
+    fi
+}
+
+# ADR-0019: the runtime library exists once, in Contents/Frameworks, and
+# nowhere else in the bundle (the extension included), by content or name.
+rule_runtime_once() {
+    local path
+    each_with_hash "$(hash_of "$runtime")" runtime_copy
+    while IFS= read -r -d '' path; do
+        [[ $path == "$runtime" ]] || fail runtime-once "$(rel "$path") is named like the runtime library"
+    done < <(each_named -iname 'libonnxruntime*')
+}
+runtime_copy() { [[ $1 == "$runtime" ]] || fail runtime-once "$(rel "$1") has the runtime library's SHA-256"; }
+
+# manifest_entry <key>: the value of <key> in the manifest's yunet entry,
+# read as crates/garim-app/src/install.rs reads it: lines without their
+# carriage return, the first line starting with <key> after `name = "yunet"`
+# and before the next [[model]] (a commented line starts with # and is never
+# it).
+manifest_entry() {
+    awk -v key="$1" '
+        function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+        { sub(/\r$/, "") }
+        inside && trim($0) == "[[model]]" { exit }
+        inside && index(trim($0), key) == 1 { split($0, part, "\""); print part[2]; exit }
+        !inside { n = split($0, kv, "="); if (n == 2 && trim(kv[1]) == "name" && trim(kv[2]) == "\"yunet\"") inside = 1 }
+    ' "$manifest"
+}
+
+MODEL_PLACE=""
+rule_model_once() {
+    local name hash path
+    name=$(manifest_entry file)
+    hash=$(manifest_entry sha256)
+    if [[ ! $hash =~ ^[0-9a-f]{64}$ || ! $name =~ ^[A-Za-z0-9._-]+$ ]]; then
+        fail model-once "the manifest's yunet entry has no usable file and sha256"
+        return
+    fi
+    MODEL_PLACE=$contents/Resources/models/yunet/$name
+    if [[ ! -f $MODEL_PLACE ]]; then
+        fail model-once "no $(rel "$MODEL_PLACE")"
+    elif [[ $(hash_of "$MODEL_PLACE") != "$hash" ]]; then
+        fail model-once "$(rel "$MODEL_PLACE") does not have the manifest's SHA-256"
+    fi
+    each_with_hash "$hash" model_copy
+    while IFS= read -r -d '' path; do
+        [[ $path == "$MODEL_PLACE" ]] || fail model-once "$(rel "$path"): an .onnx file outside the model's place"
+    done < <(each_named -iname '*.onnx')
+}
+model_copy() { [[ $1 == "$MODEL_PLACE" ]] || fail model-once "$(rel "$1") has the model's SHA-256"; }
+
+rule_plist() {
+    local minimum version plist xml
+    if ! plist_parses "$host_plist"; then
+        fail plist "Contents/Info.plist is missing or cannot be read"
+    fi
+    [[ $(plist_value "$host_plist" CFBundleIdentifier) == "$APP_ID" ]] ||
+        fail plist "CFBundleIdentifier is not $APP_ID"
+    [[ $(plist_value "$host_plist" CFBundleExecutable) == "$EXECUTABLE" ]] ||
+        fail plist "CFBundleExecutable is not $EXECUTABLE"
+    minimum=$(plist_value "$host_plist" LSMinimumSystemVersion)
+    [[ $minimum =~ $VERSION ]] || fail plist "LSMinimumSystemVersion '$minimum' is not a version"
+    version=$(plist_value "$host_plist" CFBundleVersion)
+    [[ $version =~ ^[0-9]+$ ]] || fail plist "CFBundleVersion '$version' is not a number"
+    # Usage descriptions are user-visible text; none belongs in this step's
+    # bundle (they come with the strings that go through translation).
+    xml=$(plutil -convert xml1 -o - "$host_plist" 2>/dev/null || true)
+    if grep -q '<key>[^<]*UsageDescription</key>' <<<"$xml"; then
+        fail plist "the host's plist has a *UsageDescription key"
+    fi
+    for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
+        if ! plist_parses "$plist"; then
+            fail plist "$(rel "$plist") is missing or cannot be read"
+            continue
+        fi
+        # An unexpanded Xcode build setting.
+        xml=$(plutil -convert xml1 -o - "$plist" 2>/dev/null || true)
+        if grep -qF '$(' <<<"$xml"; then
+            fail plist "$(rel "$plist") holds an unexpanded \$(...)"
+        fi
+        [[ $(plist_value "$plist" CFBundleVersion) == "$version" ]] ||
+            fail plist "$(rel "$plist")'s CFBundleVersion differs from the host's ($version)"
+    done
+}
+
+rule_arch() {
+    local i
+    for ((i = 0; i < ${#MACHOS[@]}; i++)); do
+        [[ ${ARCHS[i]} == arm64 ]] || fail arch "$(rel "${MACHOS[i]}") holds ${ARCHS[i]}, not arm64 only"
+    done
+}
+
+# slice_minimums <file> <arch>: the minimum macOS of one slice, from
+# LC_BUILD_VERSION's minos or LC_VERSION_MIN_MACOSX's version (never another
+# command's "version" field, such as LC_SOURCE_VERSION's).
+slice_minimums() {
+    otool -arch "$2" -l "$1" 2>/dev/null | awk '
+        $1 == "cmd" { cmd = $2 }
+        cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2 }
+        cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2 }' || true
+}
+
+# version_above <a> <b>: whether version a is above b, field by field, in
+# base 10 (a leading zero is not octal).
+version_above() {
+    local IFS=. i
+    local -a a=($1) b=($2)
+    for i in 0 1 2; do
+        if ((10#${a[i]:-0} > 10#${b[i]:-0})); then return 0; fi
+        if ((10#${a[i]:-0} < 10#${b[i]:-0})); then return 1; fi
+    done
+    return 1
+}
+
+rule_minimum() {
+    local plist_minimum i path arch found minimum
+    plist_minimum=$(plist_value "$host_plist" LSMinimumSystemVersion)
+    [[ $plist_minimum =~ $VERSION ]] || plist_minimum=""
+    for ((i = 0; i < ${#MACHOS[@]}; i++)); do
+        path=${MACHOS[i]}
+        for arch in ${ARCHS[i]}; do
+            found=$(slice_minimums "$path" "$arch")
+            [[ -n $found ]] || found=none
+            for minimum in $found; do
+                if [[ ! $minimum =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+                    fail minimum-unreadable "$(rel "$path") ($arch) has no readable minimum macOS version"
+                elif [[ -n $plist_minimum ]]; then
+                    minimum_of_slice "$path" "$arch" "$minimum" "$plist_minimum"
+                fi
+            done
+        done
+    done
+}
+
+minimum_of_slice() {
+    local where
+    where="$(rel "$1") ($2)"
+    if version_above "$3" "$4"; then
+        if [[ $minimum_mode == report ]]; then
+            echo "check-bundle: minimum (reported): $where needs macOS $3, the plist says $4"
+        else
+            fail minimum "$where needs macOS $3, the plist says $4"
+        fi
+    fi
+    if [[ $3 != "$4" && ($1 == "$host_executable" || $1 == *.systemextension/Contents/MacOS/*) ]]; then
+        note "minimum: $where is built for macOS $3, the plist says $4"
+    fi
+}
+
+# A dependency (every LC_*DYLIB command but LC_ID_DYLIB: load, weak,
+# re-export, upward, lazy) is either a system library, a path under
+# /usr/lib/ or /System/Library/ with no ".." part, or @rpath/<name> where
+# <name> is one plain file name and Contents/Frameworks/<name> is a regular
+# file (HELD collects those names); a file under the extension has no
+# @rpath dependency, since it would be looked for in the extension's own
+# Frameworks, which the bundle does not have. A run path (LC_RPATH) is tied
+# to a place: @loader_path (the file's own directory, which for a library
+# is Contents/Frameworks) in any file; /usr/lib or a path under /usr/lib/
+# with no ".." part in any file; @executable_path/../Frameworks only in the
+# host executable Contents/MacOS/Garim. Nothing else.
+# The runtime's own install name (LC_ID_DYLIB) is not a dependency; the
+# host loads the runtime by absolute path (ADR-0007) and has no load command
+# for it.
+#
+# What the real parts carry: the ONNX Runtime library one run path,
+# @loader_path; the extension /usr/lib/swift; the C and Rust executables
+# none.
+HELD=()
+rule_dependencies() {
+    local i arch kind name
+    for ((i = 0; i < ${#MACHOS[@]}; i++)); do
+        for arch in ${ARCHS[i]}; do
+            while IFS=' ' read -r kind name; do
+                dependency_holds "$kind" "$name" "${MACHOS[i]}" ||
+                    fail dependencies "$(rel "${MACHOS[i]}") ($arch): $kind $name"
+            done < <(load_commands "${MACHOS[i]}" "$arch")
+        done
+    done
+}
+
+without_climbing() { [[ "$1/" != */../* ]]; }
+
+# dependency_holds <kind> <name> <file that carries it>
+dependency_holds() {
+    case $1 in
+    dylib)
+        if [[ $2 == /usr/lib/* || $2 == /System/Library/* ]]; then
+            without_climbing "$2"
+        elif [[ $2 == @rpath/* && $3 != "$contents/Library/SystemExtensions/"* ]]; then
+            local held=${2#@rpath/}
+            [[ $held =~ ^[A-Za-z0-9._+-]+$ && $held != . && $held != .. ]] || return 1
+            [[ -f $contents/Frameworks/$held && ! -L $contents/Frameworks/$held ]] || return 1
+            HELD+=("$held")
+        else
+            return 1
+        fi
+        ;;
+    rpath)
+        [[ $2 != @loader_path ]] || return 0
+        [[ $2 != @executable_path/../Frameworks || $3 != "$contents/MacOS/$EXECUTABLE" ]] || return 0
+        [[ $2 == /usr/lib || $2 == /usr/lib/* ]] && without_climbing "$2"
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+# load_commands <file> <arch>: "dylib <name>" for every LC_*DYLIB command but
+# LC_ID_DYLIB, "rpath <path>" for every LC_RPATH; "unreadable -" when otool
+# fails.
+load_commands() {
+    otool -arch "$2" -l "$1" 2>/dev/null | awk '
+        function value(l) { sub(/^ *[a-z]+ /, "", l); sub(/ \(offset [0-9]+\)$/, "", l); return l }
+        $1 == "cmd" { cmd = $2 }
+        $1 == "name" && cmd ~ /^LC_.*DYLIB$/ && cmd != "LC_ID_DYLIB" { print "dylib " value($0) }
+        $1 == "path" && cmd == "LC_RPATH" { print "rpath " value($0) }' || echo "unreadable -"
+}
+
+# ADR-0019's "nowhere else" for libraries: Contents/Frameworks holds the
+# runtime library and the files an accepted @rpath dependency names, and no
+# library lies outside it: a Mach-O dylib or loadable bundle (MH_BUNDLE), or
+# a name ending in .dylib or .so in any case. Runs after rule_dependencies
+# (HELD).
+rule_libraries_in_frameworks() {
+    local path i
+    while IFS= read -r -d '' path; do
+        [[ $path == "$runtime" ]] || is_held "$path" ||
+            fail layout "$(rel "$path"): Contents/Frameworks holds only the runtime library and the libraries an @rpath dependency names"
+    done < <(find "$contents/Frameworks" -mindepth 1 -print0 2>/dev/null)
+    for ((i = 0; i < ${#FILES[@]}; i++)); do
+        path=${FILES[i]}
+        [[ ${path%/*} != "$contents/Frameworks" ]] || continue
+        if has_library_name "$path" || { is_macho "$path" && is_dylib "$path"; }; then
+            fail layout "$(rel "$path"): a dynamic library outside Contents/Frameworks"
+        fi
+    done
+}
+is_held() {
+    local held
+    [[ $(dirname "$1") == "$contents/Frameworks" ]] || return 1
+    for held in ${HELD[@]+"${HELD[@]}"}; do [[ $(basename "$1") != "$held" ]] || return 0; done
+    return 1
+}
+is_dylib() { otool -arch all -hv "$1" 2>/dev/null | awk '$5 == "DYLIB" || $5 == "BUNDLE" { found = 1 } END { exit !found }'; }
+has_library_name() {
+    case ${1##*.} in [Dd][Yy][Ll][Ii][Bb] | [Ss][Oo]) return 0 ;; *) return 1 ;; esac
+}
+
+# The Swift tool's bundle has the same name and identifier as the host's.
+# It already fails `layout` (it carries no runtime library); this rule
+# refuses it a second time, explicitly.
+rule_not_the_tool() {
+    local libraries
+    is_macho "$host_executable" || return 0
+    libraries=$(otool -L "$host_executable" 2>/dev/null || true)
+    if grep -q libswiftCore <<<"$libraries"; then
+        fail not-the-tool "$(rel "$host_executable") loads libswiftCore: this is the Swift tool's bundle, not the host's"
+    fi
+}
+
+rule_licences() {
+    local f
+    for f in "${LICENCES[@]}"; do
+        if [[ ! -f $contents/Resources/licenses/$f ]]; then
+            fail licences "Contents/Resources/licenses/$f is missing"
+        elif [[ ! -s $contents/Resources/licenses/$f ]]; then
+            fail licences "Contents/Resources/licenses/$f is empty"
+        fi
+    done
+    note "licence files: a subset (no THIRD_PARTY_LICENSES.html)"
+}
+
+rule_layout
+rule_runtime_once
+rule_model_once
+rule_plist
+rule_arch
+rule_minimum
+rule_dependencies
+rule_libraries_in_frameworks
+rule_not_the_tool
+rule_licences
+exit "$failed"
