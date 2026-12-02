@@ -20,43 +20,23 @@
 
 use std::sync::{Arc, mpsc};
 
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 
+use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
 use super::{Address, NoTray, TrayLabels, log_failure};
-use crate::view_model::tray::Glyph;
+use crate::view_model::tray::{Glyph, TrayPresence};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle};
-
-const OPEN_ID: &str = "garim-tray-open";
-const SETTINGS_ID: &str = "garim-tray-settings";
-const QUIT_ID: &str = "garim-tray-quit";
-
-/// The side of the renders used, in pixels.
-const SIDE: u32 = 32;
-
-/// The 32 px render of each glyph (`assets/tray/<glyph>-32.png`).
-fn render(glyph: Glyph) -> &'static [u8] {
-    match glyph {
-        Glyph::Camera => include_bytes!("../../../../assets/tray/camera-32.png"),
-        Glyph::MaskWithDot => include_bytes!("../../../../assets/tray/mask-dot-32.png"),
-        Glyph::SolidMask => include_bytes!("../../../../assets/tray/mask-solid-32.png"),
-        Glyph::HollowMask => include_bytes!("../../../../assets/tray/mask-hollow-32.png"),
-    }
-}
 
 /// The icon of `glyph`, decoded from its render: `None` when it does not
 /// decode to `SIDE` x `SIDE`.
 fn icon(glyph: Glyph) -> Option<Icon> {
-    let decoded = eframe::icon_data::from_png_bytes(render(glyph)).ok()?;
-    if decoded.width != SIDE || decoded.height != SIDE {
-        return None;
-    }
     // Two pixels per point: a literal, since `from_rgba_with_scale`
     // asserts that the factor is valid.
-    Icon::from_rgba_with_scale(decoded.rgba, SIDE, SIDE, 2.0).ok()
+    Icon::from_rgba_with_scale(decoded(glyph)?, SIDE, SIDE, 2.0).ok()
 }
 
 /// The four icons, decoded once.
@@ -85,33 +65,6 @@ impl Icons {
             Glyph::HollowMask => &self.hollow_mask,
         }
     }
-}
-
-/// The event a menu item stands for; `None` for the state line, which is
-/// disabled, and for any other id.
-fn event_for(id: &MenuId) -> Option<TrayEvent> {
-    if id == OPEN_ID {
-        Some(TrayEvent::Open)
-    } else if id == SETTINGS_ID {
-        Some(TrayEvent::Settings)
-    } else if id == QUIT_ID {
-        Some(TrayEvent::Quit)
-    } else {
-        None
-    }
-}
-
-/// The menu's items under the state line and its separator, in
-/// `docs/ui-spec.md` section 5's order, leaving out the items not built
-/// yet: 가림 열기, 설정, 가림 종료. Making them needs no main thread; only
-/// adding them to a menu does (muda 0.22 creates the native item then).
-fn actions(labels: &TrayLabels) -> [MenuItem; 3] {
-    [
-        (OPEN_ID, &labels.open),
-        (SETTINGS_ID, &labels.settings),
-        (QUIT_ID, &labels.quit),
-    ]
-    .map(|(id, text)| MenuItem::with_id(id, menu_text(text), true, None))
 }
 
 /// The status item, its state line and its icons.
@@ -179,13 +132,6 @@ fn listen(wake: Box<dyn Fn() + Send + Sync>) -> mpsc::Receiver<TrayEvent> {
     receiver
 }
 
-/// `text` as muda shows it: a lone `&` marks a mnemonic and is dropped on
-/// macOS, so each is doubled to be drawn as itself (muda 0.22
-/// `src/platform_impl/macos/util.rs`, `strip_mnemonic`).
-fn menu_text(text: &str) -> String {
-    text.replace('&', "&&")
-}
-
 impl MacTray {
     /// Every icon change goes through here, and through
     /// `set_icon_templated` only: on macOS tray-icon's plain `set_icon`
@@ -202,15 +148,25 @@ impl MacTray {
 }
 
 impl TrayHandle for MacTray {
-    fn show(&mut self, shown: &Shown) {
+    /// Always true: a status item has no shell that could lose it, so a
+    /// failed call is not tried again; the next change sets it anew.
+    fn show(&mut self, shown: &Shown) -> bool {
         self.set_glyph(shown.glyph);
         let _ = self.tray.set_tooltip(Some(&shown.sentence));
         self.state.set_text(menu_text(&shown.sentence));
+        true
     }
 
     fn events(&mut self) -> Vec<TrayEvent> {
         self.events.try_iter().collect()
     }
+
+    fn presence(&self) -> TrayPresence {
+        TrayPresence::Present
+    }
+
+    /// Nothing: the menu bar recolours the template image itself.
+    fn refresh(&mut self) {}
 }
 
 /// Hands `address` to the handler macOS has for its scheme. Plain
@@ -249,54 +205,9 @@ mod tests {
     #[test]
     fn every_glyph_has_a_32_px_render_that_decodes() {
         for glyph in GLYPHS {
-            let decoded = eframe::icon_data::from_png_bytes(render(glyph));
-            let decoded = decoded.unwrap_or_else(|_| panic!("{glyph:?} does not decode"));
-            assert_eq!((decoded.width, decoded.height), (32, 32), "{glyph:?}");
             assert!(icon(glyph).is_some(), "{glyph:?}");
         }
         assert!(Icons::decode().is_some());
-    }
-
-    #[test]
-    fn each_glyph_has_its_own_render() {
-        for (index, glyph) in GLYPHS.iter().enumerate() {
-            for other in &GLYPHS[index + 1..] {
-                assert_ne!(render(*glyph), render(*other), "{glyph:?} {other:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_menu_ids_map_to_their_events() {
-        assert_eq!(event_for(&MenuId::new(OPEN_ID)), Some(TrayEvent::Open));
-        assert_eq!(
-            event_for(&MenuId::new(SETTINGS_ID)),
-            Some(TrayEvent::Settings)
-        );
-        assert_eq!(event_for(&MenuId::new(QUIT_ID)), Some(TrayEvent::Quit));
-        assert_eq!(event_for(&MenuId::new("1")), None);
-    }
-
-    #[test]
-    fn the_menu_lists_open_then_settings_then_quit() {
-        let labels = TrayLabels {
-            open: "open".to_owned(),
-            settings: "settings".to_owned(),
-            quit: "quit".to_owned(),
-        };
-        let items =
-            actions(&labels).map(|item| (item.id().clone(), item.text(), item.is_enabled()));
-        let expected = [
-            (MenuId::new(OPEN_ID), "open".to_owned(), true),
-            (MenuId::new(SETTINGS_ID), "settings".to_owned(), true),
-            (MenuId::new(QUIT_ID), "quit".to_owned(), true),
-        ];
-        assert_eq!(items, expected);
-    }
-
-    #[test]
-    fn an_ampersand_in_a_menu_line_is_drawn_as_itself() {
-        assert_eq!(menu_text("AT&T"), "AT&&T");
     }
 
     /// On macOS tray-icon's plain `set_icon` clears the template flag

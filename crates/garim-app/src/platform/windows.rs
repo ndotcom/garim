@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Windows address opener: one `ShellExecuteW` with the "open" verb,
+//! The Windows tray, the address opener and the message box that says the
+//! window could not be opened.
+//!
+//! The tray is a notification-area icon made with tray-icon:
+//!
+//! - The glyph is the committed 32 px render, black with alpha, drawn
+//!   white on a dark taskbar; the taskbar's theme is the one registry
+//!   value `SystemUsesLightTheme`, read with one `RegGetValueW`
+//!   (`.claude/rules/rust.md`, the fourth `unsafe` exception), when a view
+//!   is shown and at each refresh.
+//! - A left click opens the window; a right click opens the menu, whose
+//!   ids and order are shared with macOS (`tray_menu`).
+//! - Windows does not tell whether the icon is on screen in a way Garim
+//!   can trust, so the presence is `Unknown` and closing the window
+//!   quits. What can be seen (whether the last show took, whether the
+//!   shell reports the icon's place) is logged as two booleans when it
+//!   changes.
+//!
+//! The address opener: one `ShellExecuteW` with the "open" verb,
 //! between `CoInitializeEx` and `CoUninitialize`, on a short-lived thread
-//! of its own for each address (`.claude/rules/rust.md`, the fifth
-//! `unsafe` exception); and the message box that says the window could not
-//! be opened, shown only on a visible window station (the sixth).
+//! of its own for each address (the fifth `unsafe` exception); and the
+//! message box, shown only on a visible window station (the sixth).
 //!
 //! A thread per call, because the shell's call can block for an unbounded
 //! time inside the system (Electron's `shell/common/platform_util_win.cc`
@@ -13,10 +30,15 @@
 
 use std::iter;
 use std::ptr::null_mut;
+use std::sync::{Arc, mpsc};
 
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
 };
@@ -25,7 +47,234 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MessageBoxW, SW_SHOWNORMAL, WSF_VISIBLE,
 };
 
-use super::{Address, log_failure};
+use super::tray_menu::{
+    SIDE, Theme, actions, click_event, decoded, event_for, next_theme, theme_of, tinted_white,
+    tray_texts,
+};
+use super::{Address, NoTray, TrayLabels, log_failure};
+use crate::view_model::tray::{Glyph, TrayPresence};
+use crate::window::tray::{Shown, TrayEvent, TrayHandle};
+
+/// A glyph's icon for each taskbar.
+struct Pair {
+    /// For a light taskbar: the render as it is.
+    black: Icon,
+    /// For a dark taskbar.
+    white: Icon,
+}
+
+impl Pair {
+    fn decode(glyph: Glyph) -> Option<Pair> {
+        let black = decoded(glyph)?;
+        let white = tinted_white(&black);
+        Some(Pair {
+            white: Icon::from_rgba(white, SIDE, SIDE).ok()?,
+            black: Icon::from_rgba(black, SIDE, SIDE).ok()?,
+        })
+    }
+}
+
+/// The eight icons, decoded once.
+struct Icons {
+    camera: Pair,
+    mask_with_dot: Pair,
+    solid_mask: Pair,
+    hollow_mask: Pair,
+}
+
+impl Icons {
+    fn decode() -> Option<Icons> {
+        Some(Icons {
+            camera: Pair::decode(Glyph::Camera)?,
+            mask_with_dot: Pair::decode(Glyph::MaskWithDot)?,
+            solid_mask: Pair::decode(Glyph::SolidMask)?,
+            hollow_mask: Pair::decode(Glyph::HollowMask)?,
+        })
+    }
+
+    fn of(&self, glyph: Glyph, theme: Theme) -> Icon {
+        let pair = match glyph {
+            Glyph::Camera => &self.camera,
+            Glyph::MaskWithDot => &self.mask_with_dot,
+            Glyph::SolidMask => &self.solid_mask,
+            Glyph::HollowMask => &self.hollow_mask,
+        };
+        match theme {
+            Theme::DarkTaskbar => pair.white.clone(),
+            Theme::LightTaskbar => pair.black.clone(),
+        }
+    }
+}
+
+/// What was last observed of the icon, logged when it changes: whether
+/// the last show took, and whether the shell reported the icon's place.
+/// Two booleans and nothing else, never the sentence.
+#[derive(Default)]
+struct Signals {
+    took: Option<bool>,
+    rect: Option<bool>,
+}
+
+impl Signals {
+    fn observe(&mut self, took: Option<bool>, rect: Option<bool>) {
+        let next = Signals {
+            took: took.or(self.took),
+            rect: rect.or(self.rect),
+        };
+        if (next.took, next.rect) != (self.took, self.rect) {
+            tracing::info!(took = ?next.took, rect = ?next.rect);
+            *self = next;
+        }
+    }
+}
+
+/// The notification-area icon, its state line and its icons.
+struct WinTray {
+    tray: TrayIcon,
+    state: MenuItem,
+    icons: Icons,
+    /// The theme of the icon last taken.
+    theme: Theme,
+    /// The glyph last asked for.
+    glyph: Glyph,
+    events: mpsc::Receiver<TrayEvent>,
+    signals: Signals,
+}
+
+/// Builds the icon. A failure is logged once, as its kind only.
+pub(super) fn build_tray(
+    labels: &TrayLabels,
+    wake: Box<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn TrayHandle>, NoTray> {
+    let built = build(labels, wake);
+    if built.is_err() {
+        tracing::warn!("the tray could not be built; closing the window quits");
+    }
+    built
+}
+
+fn build(
+    labels: &TrayLabels,
+    wake: Box<dyn Fn() + Send + Sync>,
+) -> Result<Box<dyn TrayHandle>, NoTray> {
+    let icons = Icons::decode().ok_or(NoTray::Failed)?;
+    let events = listen(wake);
+    let state = MenuItem::new("", false, None);
+    let [open, settings, quit] = actions(labels);
+    let menu = Menu::new();
+    let separator = PredefinedMenuItem::separator();
+    menu.append_items(&[&state, &separator, &open, &settings, &quit])
+        .map_err(|_| NoTray::Failed)?;
+    let glyph = Glyph::HollowMask;
+    let theme = theme_of(read_taskbar_value());
+    // No GUID: Windows ties a GUID icon to the executable's path, and a
+    // build moved elsewhere would then fail to add its icon.
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icons.of(glyph, theme))
+        .build()
+        .map_err(|_| NoTray::Failed)?;
+    Ok(Box::new(WinTray {
+        tray,
+        state,
+        icons,
+        theme,
+        glyph,
+        events,
+        signals: Signals::default(),
+    }))
+}
+
+/// Sets both handlers, before the icon exists: tray-icon keeps its icon
+/// handler in a set-once cell that the first event fixes to "none" when
+/// no handler was set (`src/lib.rs`, `TRAY_EVENT_HANDLER`). A left click's
+/// release and the menu's choices are queued and wake the window; other
+/// icon events are dropped.
+fn listen(wake: Box<dyn Fn() + Send + Sync>) -> mpsc::Receiver<TrayEvent> {
+    let (sender, receiver) = mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(wake);
+    let (icon_sender, icon_wake) = (sender.clone(), Arc::clone(&wake));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let Some(chosen) = click_event(&event) {
+            // The receiver goes with the tray; a send after that is moot.
+            let _ = icon_sender.send(chosen);
+            icon_wake();
+        }
+    }));
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        if let Some(chosen) = event_for(event.id()) {
+            let _ = sender.send(chosen);
+            wake();
+        }
+    })));
+    receiver
+}
+
+impl TrayHandle for WinTray {
+    /// Takes when both the icon and the tooltip were set; the menu's line
+    /// cannot fail.
+    fn show(&mut self, shown: &Shown) -> bool {
+        self.glyph = shown.glyph;
+        let theme = theme_of(read_taskbar_value());
+        let icon = self.tray.set_icon(Some(self.icons.of(shown.glyph, theme)));
+        if icon.is_ok() {
+            self.theme = theme;
+        }
+        let (tooltip, line) = tray_texts(&shown.sentence);
+        let tip = self.tray.set_tooltip(Some(tooltip));
+        self.state.set_text(line);
+        let took = icon.is_ok() && tip.is_ok();
+        self.signals.observe(Some(took), None);
+        took
+    }
+
+    fn events(&mut self) -> Vec<TrayEvent> {
+        self.events.try_iter().collect()
+    }
+
+    fn presence(&self) -> TrayPresence {
+        TrayPresence::Unknown
+    }
+
+    /// Follows the taskbar's theme: a changed reading sets the glyph's
+    /// other icon, and is recorded only once that took, so a refused one
+    /// is set again at the next refresh.
+    fn refresh(&mut self) {
+        let read = theme_of(read_taskbar_value());
+        if read != self.theme {
+            let set = self.tray.set_icon(Some(self.icons.of(self.glyph, read)));
+            self.theme = next_theme(self.theme, read, set.is_ok());
+        }
+        self.signals.observe(None, Some(self.tray.rect().is_some()));
+    }
+}
+
+/// The value of `SystemUsesLightTheme`, or `None` when it cannot be read
+/// as a DWORD.
+fn read_taskbar_value() -> Option<u32> {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name = wide("SystemUsesLightTheme");
+    let mut value: u32 = 0;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: both names are locals, NUL-terminated, and outlive the call,
+    // which only reads them; `value` is a local of exactly the `size`
+    // passed, and `RRF_RT_REG_DWORD` makes the call refuse any value that
+    // is not a 4-byte DWORD rather than write more; the type pointer is
+    // null, which the call allows.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &raw mut size,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(value)
+}
 
 /// The verb "open", NUL-terminated UTF-16.
 const OPEN: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
@@ -154,6 +403,25 @@ mod tests {
         assert!(station_is_visible(Some(VISIBLE | 0b110)));
         assert!(!station_is_visible(Some(0b110)));
         assert!(!station_is_visible(Some(!VISIBLE)));
+    }
+
+    /// One line per change, carrying the two booleans; no line while
+    /// nothing changes.
+    #[test]
+    fn the_signals_are_logged_once_per_change() {
+        let mut signals = Signals::default();
+        let first = crate::test_log::captured(|| signals.observe(Some(true), None));
+        assert!(first.contains("took=Some(true)"), "{first}");
+        assert!(first.contains("rect=None"), "{first}");
+        let same = crate::test_log::captured(|| {
+            signals.observe(Some(true), None);
+            signals.observe(None, None);
+        });
+        assert!(same.is_empty(), "{same}");
+        let rect = crate::test_log::captured(|| signals.observe(None, Some(false)));
+        assert!(rect.contains("took=Some(true)"), "{rect}");
+        assert!(rect.contains("rect=Some(false)"), "{rect}");
+        assert_eq!(rect.lines().count(), 1, "{rect}");
     }
 
     #[test]
