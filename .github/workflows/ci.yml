@@ -407,7 +407,8 @@ jobs:
         run: sudo xcode-select --switch /Applications/Xcode_26.5.app
       - if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: xcodebuild -version
-      - if: ${{ !cancelled() && runner.os == 'macOS' }}
+      - id: extension
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: platform/macos/scripts/build.sh 1
       - name: test-picture tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
@@ -420,12 +421,18 @@ jobs:
       # build.sh built; check-bundle.sh then checks its layout and the host
       # runs its self-check from inside it. This is ADR-0019's Confirmation
       # on a real assembled bundle, not only on the check's synthetic ones.
+      # The bundled host here is a debug build with the workspace's test
+      # features, so this is not the release check ADR-0019 asks for,
+      # which comes with the release workflow.
       # `--minimum report` is temporary: it stays until issue #294 settles
       # the minimum macOS, and the check's default (failing) mode replaces
       # it then. The bundle is unsigned and holds a debug host built with
       # test features: it is never uploaded as an artifact.
       # Not failing yet: shellcheck 0.10.0 reports findings in two of these
       # scripts (issue #301); the step fails the job once that is closed.
+      # If the runner has no shellcheck, the step warns and checks nothing;
+      # making the step failing (issue #301) will need it installed, or the
+      # step will still check nothing.
       - name: shellcheck host bundle scripts
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         continue-on-error: true
@@ -434,7 +441,7 @@ jobs:
           if command -v shellcheck >/dev/null; then
             shellcheck bundle-host.sh check-bundle.sh tests/check-bundle-test.sh
           else
-            echo "shellcheck is not installed on this runner; the host bundle scripts were not checked"
+            echo "::warning::shellcheck is not installed on this runner; the host bundle scripts were not checked"
           fi
       - name: check-bundle tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
@@ -444,7 +451,8 @@ jobs:
       # left the host at target/debug/garim-app, with the workspace's
       # all-features set.
       - name: configure host bundle
-        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}
+        id: host-configure
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' && steps.extension.outcome == 'success' }}
         run: |
           if [ ! -x "$PWD/target/debug/garim-app" ]; then
             echo "::error::no executable target/debug/garim-app: the nextest step was expected to build it for garim-app's integration tests"
@@ -454,13 +462,14 @@ jobs:
             -DGARIM_HOST_EXECUTABLE="$PWD/target/debug/garim-app" \
             -DGARIM_ONNXRUNTIME_DIR="$(dirname "$GARIM_ONNXRUNTIME_TEST_LIBRARY")"
       - name: build host bundle
-        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}
+        id: host-build
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-configure.outcome == 'success' }}
         run: >-
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -target GarimHostBundle
           -configuration Release CODE_SIGNING_ALLOWED=NO
           SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
       - name: check host bundle
-        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
           --manifest models/MANIFEST.toml --minimum report
@@ -468,7 +477,7 @@ jobs:
       # builds one detector; no camera, no window, no lock. The telemetry
       # switches are in the workflow's env (and main sets them itself).
       - name: host self-check from the bundle
-        if: ${{ !cancelled() && runner.os == 'macOS' && steps.nextest.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: platform/macos/build/HostBundle/Garim.app/Contents/MacOS/Garim --self-check
       # The Mac spike script's real-camera gate, with stubs only (no camera).
       - name: spike S3 camera gate
