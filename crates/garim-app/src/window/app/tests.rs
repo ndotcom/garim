@@ -2547,6 +2547,10 @@ fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
 #[test]
 fn a_setting_chosen_with_no_loop_running_reaches_the_next_loop() {
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
+    // The face-lost group's lines push this item below the 588-point
+    // window in English: a mouse user scrolls to it first.
+    let name = app.strings.label("settings-margin-very-generous");
+    wheel_until_node_inside(&ctx, &mut app, Role::RadioButton, &name);
     choose_item(&ctx, &mut app, "settings-margin-very-generous");
     assert!(app.keeper.wait_for_turn(GUARD));
     assert!(seen.lock().expect("the list").is_empty(), "a loop started");
@@ -2603,16 +2607,21 @@ fn the_about_row_is_a_link_and_enter_opens_it() {
 /// Turns the mouse wheel over the list until the link named `name` lies
 /// wholly between the top bar and the window's bottom; panics after 20.
 fn wheel_until_inside(ctx: &egui::Context, app: &mut App, name: &str) {
+    wheel_until_node_inside(ctx, app, Role::Link, name);
+}
+
+/// As [`wheel_until_inside`], for the node of `role` named `name`.
+fn wheel_until_node_inside(ctx: &egui::Context, app: &mut App, role: Role, name: &str) {
     for _ in 0..20 {
         let tree = pass_of(ctx, app);
-        let (_, link) = node_of(&tree, Role::Link, name).expect("no link");
-        let rect = bounds(link);
+        let (_, node) = node_of(&tree, role, name).expect("no node");
+        let rect = bounds(node);
         if rect.top() >= tokens::size::TOPBAR && rect.bottom() <= tokens::WINDOW_HEIGHT {
             return;
         }
         frame(ctx, wheel(-120.0), |ui| app.both(ui));
     }
-    panic!("the link cannot be reached");
+    panic!("{name} cannot be reached");
 }
 
 #[test]
