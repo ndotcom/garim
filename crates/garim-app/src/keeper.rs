@@ -175,7 +175,11 @@ pub struct Timing {
     /// clock. A test passes the real clock plus an offset it scripts, so it
     /// can show which instant the keeper stores (a start's beginning for the
     /// spacing; the return of `start` for the allowance; the first turn that
-    /// found a loop not feeding) without sleeping.
+    /// found a loop not feeding) without sleeping. A test that moves this
+    /// clock forward must not also rely on the real pass lease: a pass's
+    /// time comes from the window ([`Keeper::shown`]), not from here, so an
+    /// offset larger than [`PASS_LEASE`] makes a pass dated by the real
+    /// clock lapse at once.
     pub now: Arc<dyn Fn() -> Instant + Send + Sync>,
 }
 
@@ -507,8 +511,9 @@ struct State {
     can_reopen: bool,
     /// Set by `shown`; cleared by `not_shown`.
     last_pass: Option<Instant>,
-    /// One more whenever the window stops or starts counting as shown, and
-    /// for each new reader demand (see `reader_demand`).
+    /// One more whenever the window stops counting as shown, and, on a
+    /// source that answers the count, when it starts to and for each new
+    /// reader demand (see `reader_demand`).
     demand_epoch: u64,
     failed: Option<Failed>,
     retries: Retries,
@@ -1029,14 +1034,17 @@ impl Shared {
     }
 
     /// Asks the source for the reader count, with no lock held; a panic
-    /// reads as `Some(Unknown)` and the first one is logged, without its
+    /// reads as `Some(Unknown)` when the source has `answered` `Some`
+    /// before, else as `None`, and the first one is logged, without its
     /// payload.
-    fn ask_readers(&self, source: &dyn LoopSource) -> Option<ReaderCount> {
+    fn ask_readers(&self, source: &dyn LoopSource, answered: bool) -> Option<ReaderCount> {
         catch_unwind(AssertUnwindSafe(|| source.readers())).unwrap_or_else(|_| {
             if !self.readers_panic_logged.swap(true, Ordering::Relaxed) {
                 tracing::error!("asking the reader count panicked");
             }
-            Some(ReaderCount::Unknown)
+            // Only a source that has answered `Some` reads a panic as an
+            // unknown count; one that never has stays on today's path.
+            answered.then_some(ReaderCount::Unknown)
         })
     }
 
@@ -1113,6 +1121,8 @@ struct Current {
 /// What one turn read under the lock.
 struct Look {
     shown: bool,
+    /// The window began to count as shown at this look.
+    appeared: bool,
     /// The keeper's clock at the look.
     now: Instant,
     demand_epoch: u64,
@@ -1129,6 +1139,8 @@ struct ReaderState {
     /// When the last start made while the window was not shown BEGAN (the
     /// clock read before `LoopSource::start`), for the spacing.
     last_reader_start: Option<Instant>,
+    /// The source has answered `Some` at least once.
+    answered: bool,
 }
 
 /// The keeper thread.
@@ -1167,20 +1179,21 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
     }
 }
 
-/// Copies what the turn needs at `now`, and counts both edges of the
-/// window's demand: its end, and its return, so a start that failed while
-/// the window was not shown (a reader's) is tried once more when it is
-/// shown.
+/// Copies what the turn needs at `now`, and counts the end of the window's
+/// demand. Its return is counted by `reader_demand`, on a source that
+/// answers the count only.
 fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
     let mut state = shared.lock();
     state.poked = false;
     let shown = window_shown(state.last_pass, now);
-    if *was_shown != shown {
+    if *was_shown && !shown {
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
     }
+    let appeared = !*was_shown && shown;
     *was_shown = shown;
     Look {
         shown,
+        appeared,
         now,
         demand_epoch: state.demand_epoch,
         failed: state.failed,
@@ -1197,8 +1210,9 @@ struct Turn<'a> {
 }
 
 fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look: &mut Look) {
-    let count = shared.ask_readers(source);
+    let count = shared.ask_readers(source, turn.readers.answered);
     if let Some(count) = count {
+        turn.readers.answered = true;
         reader_demand(shared, turn.readers, count, look);
     }
     let (kept, failed) = look_at_running(shared, turn, look, count);
@@ -1208,9 +1222,13 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         StartLeave::No => false,
         // An event re-armed it: never held by the spacing.
         StartLeave::Retry(_) => true,
-        StartLeave::Demand => {
-            look.shown || reader_start_due(turn.readers.last_reader_start, look.now, spacing)
+        // A loop that died by itself is re-armed by the user only: a demand
+        // the window's hiding re-armed starts nothing for a reader.
+        StartLeave::Demand if !look.shown => {
+            let died = failed.is_some_and(|failed| failed.ended == Ended::ByItself);
+            !died && reader_start_due(turn.readers.last_reader_start, look.now, spacing)
         }
+        StartLeave::Demand => true,
     };
     // With no loop a reader keeps nothing: a known count asks for one.
     let by_a_reader = kept || (turn.current.is_none() && count.is_some_and(reader_wants));
@@ -1239,17 +1257,21 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     }
 }
 
-/// A new reader demand (a known zero, then a known count above zero)
-/// grows the demand's epoch, and this turn uses the grown one, so a failed
-/// start or a release is tried again; except over a loop that ended by
-/// itself, which opened the camera and died, and is re-armed by the user
-/// only, so a count that flickers cannot reopen the camera on every edge
-/// while such loops keep dying. Then the last known count follows `count`.
+/// On a source that answers the count: the window's demand returning
+/// (`Look::appeared`) grows the demand's epoch, so a reader's start that
+/// failed while the window was not shown is tried once more when it is
+/// shown; and a new reader demand (a known zero, then a known count above
+/// zero) grows it, so a failed start or a release is tried again, except
+/// over a loop that ended by itself, which opened the camera and died, and
+/// is re-armed by the user only, so a count that flickers cannot reopen the
+/// camera on every edge while such loops keep dying. This turn uses the
+/// grown epoch. Then the last known count follows `count`. On a source
+/// that answers `None` neither grows it, as before reader demand existed.
 fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount, look: &mut Look) {
     let died = look
         .failed
         .is_some_and(|failed| failed.ended == Ended::ByItself);
-    if new_reader_demand(readers.last_known, count) && !died {
+    if look.appeared || (new_reader_demand(readers.last_known, count) && !died) {
         let mut state = shared.lock();
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
         look.demand_epoch = state.demand_epoch;
@@ -1518,6 +1540,10 @@ fn publish(
     // Nothing can be unanswered where nothing could have asked.
     state.reopening = reopening.filter(|_| reopen.is_some());
     state.access = access;
+    // A start that succeeded has no failure standing: a later loop's end
+    // writes its own record, and an old one's retry counts must not let a
+    // later reader start skip the spacing.
+    state.failed = None;
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -2089,12 +2115,20 @@ mod tests {
         }
     }
 
+    /// A source that never answered `Some` stays a `None` source: a panic
+    /// must not move it onto the reader's path.
+    #[test]
+    fn a_panicking_readers_call_of_a_source_that_never_answered_stays_none() {
+        let shared = Shared::new(crate::settings::UserSettings::default().pipeline(false));
+        assert_eq!(shared.ask_readers(&PanickingReaders, false), None);
+    }
+
     #[test]
     fn a_panicking_readers_call_is_logged_once() {
         let shared = Shared::new(crate::settings::UserSettings::default().pipeline(false));
         let lines = crate::test_log::captured(|| {
             for _ in 0..3 {
-                let read = shared.ask_readers(&PanickingReaders);
+                let read = shared.ask_readers(&PanickingReaders, true);
                 assert_eq!(read, Some(ReaderCount::Unknown));
             }
         });

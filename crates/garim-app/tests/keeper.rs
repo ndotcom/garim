@@ -131,8 +131,8 @@ struct Faults {
     /// What the source's `readers` answers: `Some` of this cell's count,
     /// or `None` without it.
     demand: Option<Arc<Mutex<ReaderCount>>>,
-    /// The source's `readers` panics.
-    demand_panics: bool,
+    /// The source's `readers` panics while the flag is set.
+    demand_panics: Option<Arc<AtomicBool>>,
     /// The signals' session is this, from the start, instead of the fake
     /// virtual camera's.
     session: Option<Arc<Mutex<SessionState>>>,
@@ -342,7 +342,9 @@ impl LoopSource for FakeSource {
     }
 
     fn readers(&self) -> Option<ReaderCount> {
-        assert!(!self.faults.demand_panics, "scripted readers panic");
+        if let Some(armed) = &self.faults.demand_panics {
+            assert!(!armed.load(Ordering::SeqCst), "scripted readers panic");
+        }
         self.faults
             .demand
             .as_ref()
@@ -3109,16 +3111,20 @@ fn the_views_count_with_a_loop_is_the_keepers_copy_with_the_session_overrides() 
 /// thread; here, that the keeper reads it as unknown and lives.
 #[test]
 fn a_panicking_readers_call_reads_as_unknown_and_is_logged_once() {
+    let armed = Arc::new(AtomicBool::new(false));
     let rig = reader_rig_with(
         Arc::new(|_| Attempt::Start),
         Arc::new(|_| Setup::default()),
-        ReaderCount::Known(1),
+        ReaderCount::Known(0),
         SessionState::Owner,
         Faults {
-            demand_panics: true,
+            demand_panics: Some(Arc::clone(&armed)),
             ..Faults::default()
         },
     );
+    // The source has answered: its copy is a known zero.
+    rig.wait(|view| view.readers == ReaderCount::Known(0));
+    armed.store(true, Ordering::SeqCst);
     assert_eq!(starts_after_three_turns(&rig), 0);
     let view = rig.answers(Keeper::view);
     assert_eq!(view.readers, ReaderCount::Unknown);
@@ -3136,4 +3142,158 @@ fn the_camera_is_closed_when_the_last_reader_leaves() {
     rig.stopped();
     assert_eq!(rig.closed(), 1);
     assert!(rig.capture_closed());
+}
+
+/// A panic in `readers` from a source that never answered `Some` keeps it
+/// on today's path: a reader still keeps its loop through the loop's own
+/// signals, and the panic does not move it onto the reader's path, where
+/// an unknown count would stop the loop.
+#[test]
+fn a_readers_call_that_panics_before_any_answer_keeps_the_source_off_the_readers_path() {
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        demand_panics: Some(Arc::new(AtomicBool::new(true))),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(3);
+    assert_eq!(
+        rig.view().phase,
+        Phase::Running,
+        "the panic stopped the loop"
+    );
+    assert_eq!(rig.closed(), 0);
+}
+
+/// A start an event re-armed leaves no failure standing once it succeeds:
+/// later reader starts are spaced as any new demand is.
+#[test]
+fn a_start_an_event_rearmed_leaves_later_reader_starts_paced() {
+    let mut rig = reader_rig_attempting(failing_once_with(PERMISSION), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.retry(RetryCause::Permission);
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(
+        rig.starts(),
+        2,
+        "the old failure's retry skipped the spacing"
+    );
+}
+
+/// A loop that died by itself while a reader read is re-armed by the user
+/// only: hiding the window ends a demand and must not start it again for
+/// the standing count, with no window on screen.
+#[test]
+fn hiding_the_window_does_not_restart_a_loop_that_died_by_itself_for_a_reader() {
+    let rig = reader_loop_died_with(OUTPUT_FATAL, true);
+    rig.keeper().not_shown();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "restarted behind a hidden window");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+/// On a source without reader demand (Windows, Linux) a loop that died by
+/// itself while the window was not shown waits for the user when the
+/// window opens, as it did before reader demand existed.
+#[test]
+fn a_loop_that_died_while_hidden_waits_for_the_user_when_the_window_opens() {
+    let mut rig = rig_faulty(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|k| Setup {
+            // The clock panics on frame 1's age: the output thread ends.
+            clock_panics_at: (k == 0).then_some(1000),
+            ..Setup::default()
+        }),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            readers: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(2);
+    assert_eq!(
+        rig.view().phase,
+        Phase::Running,
+        "the reader did not keep it"
+    );
+    rig.last_feed().deliver(1, 1000);
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "opening the window restarted it");
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// While a reader's start waits on the system's permission prompt the
+/// keeper takes no turn, so its count is not refreshed: the menu bar's
+/// Quit stays refused for as long as the prompt stands, even after the
+/// count went to zero. Pins today's behaviour (stated for the maintainer).
+#[test]
+fn quit_during_a_readers_start_blocked_on_the_prompt_is_refused() {
+    use garim_app::view_model::tray::quit_allowed;
+    use garim_app::window::pass::{facts, shown_liveness};
+    let rig = reader_rig_attempting(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::HoldThenStart
+            } else {
+                Attempt::Start
+            }
+        }),
+        ReaderCount::Known(1),
+    );
+    rig.gate.wait_entered();
+    let quit = || {
+        let view = rig.answers(Keeper::view);
+        assert_eq!(view.phase, Phase::Starting);
+        let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
+        quit_allowed(facts.readers, facts.loop_exists_or_starting)
+    };
+    assert!(!quit(), "a Quit cut a reader's start");
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(0);
+    assert!(!quit(), "the count was refreshed during the start");
+    rig.gate.open();
+}
+
+/// A count that flaps between zero and one on every turn makes at most one
+/// start per spacing: the first, then none until the spacing has passed
+/// since that start began, then one more.
+#[test]
+fn a_count_flapping_every_turn_starts_at_most_once_per_spacing() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    for _ in 0..3 {
+        rig.readers_now(ReaderCount::Known(0));
+        rig.readers_now(ReaderCount::Known(1));
+    }
+    rig.turns(2);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "a flap started the camera inside the spacing"
+    );
+    rig.advance(PAST);
+    rig.running(2);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(rig.starts(), 2);
 }
