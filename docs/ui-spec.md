@@ -353,7 +353,7 @@ operating-system notification needs a permission and can be switched off.
 
 | Setting | Values |
 | --- | --- |
-| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." |
+| 영상에서 얼굴을 못 찾을 때 | 화면 전체를 강하게 흐리기 (default) / 화면 전체를 가리기 / 그대로 보여주기, with the line under it: "얼굴을 못 찾으면 화면이 가려지지 않고 그대로 나가요."; note: "잠깐 놓친 정도면 마스크를 그대로 둬요." Choosing 그대로 보여주기 asks first (7.0). |
 | ↳ 가릴 화면 (shown under 화면 전체를 가리기 while it is chosen) | 단색 (default) / 이미지. 이미지 shows the chosen picture's thumbnail and name with "이미지 바꾸기", which opens the background picker (4.4). It starts with the image chosen for 배경, or the first default image |
 | 가리는 범위 | 넉넉하게 (default) / 딱 맞게 / 아주 넉넉하게 |
 | 성능 | 자동 (default) / 배터리 절약 / 고화질 |
@@ -385,6 +385,38 @@ image there too
 ([community](https://community.zoom.com/meetings-2/image-when-camera-off-47336)).
 The image is a whole-frame substitute like the solid frame: no pixel of the
 camera picture is sent.
+
+### 7.0 Choosing 그대로 보여주기
+
+"그대로 보여주기" is the only setting under which a bare face is sent, so
+it is never chosen by moving through the list. Choosing it by an arrow
+key, a click or an assistive action opens a confirmation; the choice
+is stored and sent only by the dialog's own button. Only this
+direction asks: leaving 그대로 보여주기 for another option applies at
+once.
+
+- Title: "얼굴을 못 찾으면 화면을 그대로 보여줄까요?"
+- Body: "얼굴을 찾지 못하는 동안에는 얼굴이 가려지지 않은 화면이 회의
+  앱에 그대로 나가요."
+- Buttons, in this order on every system: "가린 채로 두기", then "그대로
+  보여주기". 가린 채로 두기 holds the focus when the dialog opens;
+  Enter, Escape and a click outside the dialog all keep the cover.
+  (Apple's and GNOME's guidance and Signal Desktop put the cancelling
+  button first; Microsoft's guidance and Firefox on Windows order them
+  the other way; Garim draws one window design on every system.)
+- The dialog is built so that 그대로 보여주기 is not pressed by accident:
+  arrow keys do nothing in it (Tab moves between the two buttons); a
+  double or triple click does not confirm; the button is disabled for
+  half a second after the dialog appears (Chromium ignores input on a
+  new dialog's buttons for one double-click interval; Firefox disables
+  the accept button of its security prompts for a delay); and the
+  dialog closes, keeping the cover, when Garim's window loses focus,
+  so the click that brings the window back finds no button.
+- When the dialog closes, the keyboard focus returns to the 영상에서
+  얼굴을 못 찾을 때 group.
+- A setting already stored as 그대로 보여주기 is shown as the chosen
+  option; the window's and the tray's bare-face warnings (sections 4
+  and 5) say so while it is in effect, on Settings and About too.
 
 ### 7.1 About (가림 정보)
 
