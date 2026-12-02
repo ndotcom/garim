@@ -73,7 +73,12 @@ Camera, no loop runs, and the last start failed, or the loop was released
 because it fed nothing (ADR-0012, amendment on a reader's demand). That
 state shows the failed start's row, by rule 5 or by the failure's own row,
 and is not resting. A start that waits out the 10 s pacing of reader
-starts reads as starting (row 6). On macOS, an application that starts
+starts reads as starting (row 6) when no failed start stands; with one
+standing, the row stays the failure's. While a reader's start is held
+by the system's camera prompt, Quit in the tray is refused for as long
+as the prompt stands, also if the application has stopped reading
+meanwhile (the count cannot be read again until the start returns); a
+stated limit, with the maintainer. On macOS, an application that starts
 reading also re-arms a failed start while the window is shown: the start
 is tried again with nobody pressing 다시 시도, the window shows 준비 중, and
 it returns to the row if the start fails again. (Entered on the

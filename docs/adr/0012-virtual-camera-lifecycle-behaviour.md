@@ -309,7 +309,25 @@ minimised, covered, or on Settings or About).
 - **The 10 s is a stand-in.** It is the Windows filter's start-up
   allowance (`kStartAllowanceMs`), which is not measured and covers a
   host's whole start-up. It is an upper bound on what is bounded here,
-  and it follows the measured value when rule 1 sets one.
+  and it follows the measured value when rule 1 sets one. Other
+  projects that give up on a capture they started use the same figure
+  or a longer one: Chromium fails a capture that has not reported
+  "started" after `kCaptureStartTimeout = base::Seconds(10)` (on Media
+  Foundation "started" is the first sample;
+  `third_party/blink/renderer/platform/video_capture/video_capture_impl.h`
+  at 0579b287b6ff); OpenCV fails a read, the first included, after 10 s
+  on Media Foundation (`reader->Wait(..., 10000, ...)`, `cap_msmf.cpp`)
+  and on V4L2 (`OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT`, default 10,
+  `cap_v4l.cpp`, both at 3fef633b), and after 30 s for a GStreamer
+  pipeline, which may be a network source (`cap_gstreamer.cpp`). They
+  disagree with the projects that never give up: Firefox has no start
+  deadline, libwebrtc on Linux waits a second at a time for ever, OBS's
+  virtual camera and v4l2loopback show a placeholder for as long as
+  nothing is sent. Garim gives up because what it holds meanwhile is
+  the user's camera, open with nothing going out. Not measured: Garim's
+  own time from a loop's start to its first fed frame, which includes
+  loading the runtime and the model and the virtual camera's hand-shake
+  and which Chromium's deadline does not cover.
 - **A new bounded state.** The camera can be open behind a window that is
   not shown with nothing going out, for at most the start allowance per
   start, while a reader's count is above zero. This is not rule 3's case,
