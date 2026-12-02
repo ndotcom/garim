@@ -68,7 +68,8 @@ fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::
 /// (or the system's, by default), and the camera loop's source with the
 /// runtime and model at `paths` (a development build's `--onnxruntime` and
 /// `--model`) or the installation's; returns 1 when the window could not
-/// be opened.
+/// be opened, after telling the user where `platform::tell_window_failed`
+/// can.
 fn open_window(
     settled: &garim_app::platform::Settled,
     paths: Option<garim_app::install::Paths>,
@@ -94,12 +95,23 @@ fn open_window(
         // time leaves its thread behind (ADR-0010's amendment).
         fallback_theme: fallback_theme_for(garim_app::platform::system_theme(settled)),
     };
+    // Resolved before `run` takes the strings, in the language the window
+    // would have used: the message that says it could not be opened.
+    let failed_title = parts.strings.label("window-app-name");
+    let failed_text = parts.strings.label("window-failed-text");
     match garim_app::window::run(settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // eframe reports window-system and GL errors: they carry no user
-            // data, and may name a system library.
-            tracing::error!(%error, "the window could not be opened");
+        Err(failed) => {
+            // eframe's errors carry no user data, and may name a system
+            // library. Logged first: a box left open must not hold it back.
+            tracing::error!(
+                error = %failed.error,
+                opened = failed.opened,
+                "the window could not be opened"
+            );
+            if failed.drawing_surface_could_not_be_made() {
+                garim_app::platform::tell_window_failed(&failed_title, &failed_text);
+            }
             ExitCode::FAILURE
         }
     }
@@ -210,6 +222,103 @@ mod tests {
         ] {
             assert!(body.contains(expected), "open_window is: {body}");
         }
+    }
+
+    /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
+    /// so no test's text counts.
+    fn compact_outside_tests(text: &str) -> String {
+        let compact: String = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        compact
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    }
+
+    /// The window's failure is logged before the message box, so a box
+    /// left open holds nothing back, and the box is shown only for a
+    /// drawing surface that could not be made.
+    #[test]
+    fn the_failure_is_logged_before_the_user_is_told() {
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let body = &file[start..];
+        let positions: Vec<Option<usize>> = [
+            "tracing::error!(error=%failed.error,opened=failed.opened,",
+            "iffailed.drawing_surface_could_not_be_made(){",
+            // Assembled, so this text is not one more call site for
+            // `the_message_box_is_called_once_and_from_no_test`.
+            concat!(
+                "garim_app::platform::tell_window",
+                "_failed(&failed_title,&failed_text);"
+            ),
+            "ExitCode::FAILURE",
+        ]
+        .iter()
+        .map(|call| body.find(call))
+        .collect();
+        assert!(positions.iter().all(Option::is_some), "{body}");
+        assert!(positions.is_sorted(), "{body}");
+        assert!(!body.contains("/*"), "{body}");
+    }
+
+    /// Every `.rs` file of the crate (sources, tests, examples, benches),
+    /// tests included, without `//` comments and whitespace.
+    fn crate_sources() -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pending: Vec<_> = ["src", "tests", "examples", "benches"]
+            .iter()
+            .map(|dir| root.join(dir))
+            .collect();
+        let mut texts = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let compact: String = text
+                    .lines()
+                    .map(|line| line.split("//").next().unwrap_or(""))
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                texts.push(compact);
+            }
+        }
+        texts
+    }
+
+    /// The message box is reached from one place, `open_window`, and from
+    /// no test, example or bench; `platform` makes each of its three system
+    /// calls once. The names are assembled with `concat!` so this test's
+    /// own text does not count. A `use` line names a function without a
+    /// parenthesis, so only call sites and definitions are counted.
+    #[test]
+    fn the_message_box_is_called_once_and_from_no_test() {
+        let sources = crate_sources();
+        let count = |name: &str| -> usize { sources.iter().map(|s| s.matches(name).count()).sum() };
+        // Its definition and its Windows body's, the dispatch in
+        // `platform`, and `open_window`'s call.
+        assert_eq!(count(concat!("tell_window", "_failed(")), 4);
+        let main = compact_outside_tests(include_str!("main.rs"));
+        assert_eq!(main.matches(concat!("tell_window", "_failed(")).count(), 1);
+        for call in [
+            concat!("MessageBox", "W("),
+            concat!("GetProcessWindow", "Station("),
+            concat!("GetUserObjectInformation", "W("),
+        ] {
+            assert_eq!(count(call), 1, "{call}");
+        }
+        // The window-station query: its definition and its one call, so no
+        // test reaches the real query either.
+        assert_eq!(count(concat!("station", "_flags(")), 2);
     }
 
     #[test]

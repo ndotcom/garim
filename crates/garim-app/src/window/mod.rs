@@ -34,4 +34,4 @@ pub(crate) mod settings_view;
 pub(crate) mod test_support;
 pub(crate) mod tray;
 
-pub use app::{Parts, run};
+pub use app::{Failed, Parts, run};

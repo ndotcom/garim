@@ -126,10 +126,15 @@ fn main() -> ExitCode {
     };
     match garim_app::window::run(&settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        Err(failed) => {
             // eframe reports window-system and GL errors: they carry no user
-            // data, and may name a system library.
-            tracing::error!(%error, "the window could not be opened");
+            // data, and may name a system library. The example shows no
+            // message box: the line is its whole report.
+            tracing::error!(
+                error = %failed.error,
+                opened = failed.opened,
+                "the window could not be opened"
+            );
             ExitCode::FAILURE
         }
     }
