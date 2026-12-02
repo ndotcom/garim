@@ -75,6 +75,25 @@ solid mask though no reader is known: the over-claim is "an app reads",
 never "covered". A transient that lasts (a permission prompt, a repeating
 neutral frame) stays hollow on purpose.
 
+On macOS an application that starts reading Garim Camera starts the loop
+of a running Garim whose window is not shown, while Garim's menu-bar icon
+is present and camera access is granted; the tray then follows rows 5 to
+7 (준비 중 with the hollow mask while it starts). Row 4 does not cover that
+state, nor the one in which an application is known to read, no loop
+runs and the last start failed: that shows the failed start's row and
+its glyph for as long as the reader stays known. Opening the window while
+a reader's loop runs shows that loop; nothing restarts. While the window
+is shown, an application that starts reading (a count of zero, then
+above zero) starts a failed start again at once, whatever its error; a
+loop that ended by itself is not started again by it, only by the user.
+While the window is not shown that also needs the icon present and ten
+seconds since the last start made for a reader. A loop kept for a reader
+that feeds Garim Camera nothing is released after ten seconds. The count
+reads unknown until camera access is known to be granted and while a
+running loop's session is not feeding, on macOS as on Windows and Linux.
+(Entered on the maintainer's word to proceed; wording to be reviewed by
+them.)
+
 Precedents: Mullvad VPN maps its tray icon by what the user is exposed to
 (row 1); Nextcloud and Syncthing Tray give failures their own icon, worst
 first, and Nextcloud gives "please sign in" its own (rows 3, 5); Tailscale
@@ -374,9 +393,12 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 가림 종료.
 
 On Linux without a tray host, a one-time note says the app list opens
-Garim. Quit is refused while an app is connected, with the reason: the
+Garim. Quit is refused while an application is known to be reading Garim
+Camera and Garim's loop is running or starting; when the count is not
+known, Quit goes ahead. Refused, the
 window comes to the front and says it in a dialog inside the window,
-with one button ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
+with one button, which closes by itself when the application stops
+reading ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
 뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and
 any bare-face warning stay as they are. OBS and qBittorrent likewise show
 their window and then ask in a dialog (maintainer, 2026-12-02).
