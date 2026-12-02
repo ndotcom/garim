@@ -19,6 +19,7 @@
 
 use std::fmt;
 use std::num::NonZeroU8;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -221,6 +222,9 @@ pub(crate) struct Publisher {
     current: Option<Current>,
     next_sequence: u64,
     dropped: u64,
+    /// Frames handed to the mailboxes; shared, so a backend can tell from
+    /// another thread whether frames still arrive.
+    published: Arc<AtomicU64>,
 }
 
 /// Allocates the pool and the mailboxes for `consumers` consumers of frames
@@ -274,6 +278,7 @@ pub(crate) fn hand_off(
         current: None,
         next_sequence: 0,
         dropped: 0,
+        published: Arc::new(AtomicU64::new(0)),
     };
     Ok((publisher, receivers))
 }
@@ -338,6 +343,7 @@ impl Publisher {
             for mailbox in &self.mailboxes {
                 mailbox.put(Ok(PooledFrame(Arc::clone(slot))));
             }
+            self.published.fetch_add(1, Relaxed);
         }
     }
 
@@ -353,6 +359,17 @@ impl Publisher {
     /// Pictures dropped because every slot was held.
     pub(crate) fn dropped_frames(&self) -> u64 {
         self.dropped
+    }
+
+    /// The count of frames handed to the mailboxes, which grows by one per
+    /// frame handed over; a dropped or refused picture is not counted.
+    /// Wraps at `u64::MAX`, which no camera reaches.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        expect(dead_code, reason = "only the macOS backend reads it")
+    )]
+    pub(crate) fn published(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.published)
     }
 
     /// The first slot only the pool holds (libwebrtc's `HasOneRef`).

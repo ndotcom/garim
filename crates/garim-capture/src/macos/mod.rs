@@ -7,6 +7,8 @@
 //! the system then decodes), and converts each buffer once, on the private
 //! serial capture queue, into the pool. Errors after open arrive through
 //! notifications and the receivers' timeout hook and reach every receiver.
+//! `AvFoundation::reopener` stops and starts the session again inside
+//! the same hand-off, on the camera's own serial queue (`reopen`).
 //!
 //! The device stays locked for configuration from before `activeFormat` is
 //! set until the camera is closed. A session with no preset that can be
@@ -43,6 +45,7 @@
 mod access;
 mod choose;
 mod delegate;
+mod reopen;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -50,7 +53,6 @@ mod tests;
 use std::num::NonZeroU32;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use block2::RcBlock;
 
@@ -72,12 +74,13 @@ use self::choose::{
 };
 use self::delegate::Shared;
 pub use self::delegate::capture_now;
-use self::session::{SessionParts, find_device, observe, set_delegate, timeout_hook};
+use self::reopen::{Found, Inner, State};
+use self::session::{SessionParts, find_device, new_hand_off, observe, set_delegate};
 use crate::capture::{
     Access, ActiveFormat, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, Diagnostics,
-    RateRange,
+    RateRange, Reopen, ReopenCause,
 };
-use crate::handoff::{FrameReceiver, hand_off};
+use crate::handoff::FrameReceiver;
 use crate::open_guard::OpenGuard;
 use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode};
 
@@ -148,6 +151,23 @@ impl Capture for AvFoundation {
             start_request();
         }
         access
+    }
+
+    /// A handle that reopens `camera` on its private serial queue
+    /// (`reopen`'s module doc has the order of the steps and what the
+    /// receivers see). A request acts only while no frame has been handed
+    /// over since the last error, timeout or reopen; one for a device or
+    /// permission cause also waits out an interruption of the session
+    /// (AVFoundation restarts it itself) unless the device is known to be
+    /// gone. It reopens the device with the session's unique id; when that
+    /// is gone, a request of the user's opens the camera a fresh start
+    /// would ([`Capture::default_device`]), the others leave `NotFound`
+    /// standing. A frame the receiver took just before the reset can still
+    /// be shown; it passes the cover policy as every frame does. A late
+    /// notification of the old run on the reused session gives the neutral
+    /// frame and a standing error. Always `Some`.
+    fn reopener(&self, camera: &AvFoundationCamera) -> Option<Reopen> {
+        Some(reopen::handle(&camera.inner))
     }
 }
 
@@ -271,33 +291,81 @@ fn start_request() {
     unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &handler) };
 }
 
+/// The product's lookup ([`reopen::Find`]): the device with `id`; when it
+/// is gone and the user asked, the camera a fresh start would open
+/// ([`Capture::default_device`], the first listed that is not Garim
+/// Camera). OBS reopens only the device whose `uniqueID` it stored
+/// (`plugins/mac-avcapture/OBSAVCapture.m` L1141-1183 at obs-studio
+/// 6b65810) and Apple says the id "persists on one system across device
+/// connections and disconnections" (`AVCaptureDevice.h`, `uniqueID`); but
+/// FFmpeg reads a USB camera's id as containing its port
+/// (`libavdevice/avfoundation.m` L940 at FFmpeg abbe8ec), so the same camera
+/// in another port has another id. No precedent falls back to another
+/// camera; Garim does so only on the user's request, and only to what a
+/// start would open anyway. Never returns Garim Camera.
+fn find_camera(id: &str, cause: ReopenCause) -> Result<Option<Found>, StageError> {
+    let found = |id: String| find_device(&id).map(|device| Found { device, id });
+    if let Some(same) = found(id.to_owned()) {
+        return Ok(Some(same));
+    }
+    if cause != ReopenCause::User {
+        return Ok(None);
+    }
+    Ok(AvFoundation
+        .default_device()?
+        .and_then(|DeviceId(id)| found(id)))
+}
+
 fn open(
     id: &DeviceId,
     request: CaptureRequest,
 ) -> Result<(AvFoundationCamera, Vec<FrameReceiver>), StageError> {
     let guard = OpenGuard::acquire()?;
     let device = find_device(&id.0).ok_or(capture(CaptureErrorKind::NotFound))?;
-    // Read, never requested: a prompt here would have no one to answer.
-    permission_for_status(video_status().ok_or(capture(CaptureErrorKind::Other))?)?;
-    let formats = formats_of(&device);
-    let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
-    let choice = choose_format(&described, request.output_size, request.fps)?;
-    let (format, chosen) = formats
-        .get(choice.format)
-        .ok_or(capture(CaptureErrorKind::Other))?;
-    let disconnected = Arc::new(AtomicBool::new(false));
-    let opened = Retained::as_ptr(&device).addr();
-    let hook = timeout_hook(id.0.clone(), opened, Arc::clone(&disconnected));
-    let (publisher, receivers) = hand_off(request.output_size, request.consumers, Some(hook))?;
-    let shared = Arc::new(Shared::new(publisher, disconnected));
+    check_permission()?;
+    let (shared, receivers) = new_hand_off(request.output_size, request.consumers, find_camera)?;
+    shared.set_device(&id.0, Retained::as_ptr(&device).addr());
     // SAFETY: a plain constructor.
     let session = unsafe { AVCaptureSession::new() };
     // From here on, every exit, a panic included, drops `parts`, which
     // tears down whatever was started.
     let mut parts = SessionParts::new(session, Arc::clone(&shared), Some(guard));
+    let (requested_code, active) = start_device(&mut parts, &device, request)?;
+    let state = State {
+        parts: Some(parts),
+        device: Some(device),
+        request,
+        requested_code,
+        active,
+    };
+    Ok((AvFoundationCamera::from_state(state, shared), receivers))
+}
+
+/// Access as the system states it now: read, never requested (a prompt
+/// here would have no one to answer). `Permission` unless granted.
+fn check_permission() -> Result<(), StageError> {
+    permission_for_status(video_status().ok_or(capture(CaptureErrorKind::Other))?)
+}
+
+/// Chooses the device's format for `request`, configures and starts the
+/// session (the one start path of `open` and a reopen), then checks the
+/// format the device runs. Returns the code asked of the system and the
+/// active format. On an error the caller undoes what `parts` records.
+fn start_device(
+    parts: &mut SessionParts,
+    device: &Retained<AVCaptureDevice>,
+    request: CaptureRequest,
+) -> Result<([u8; 4], ActiveFormat), StageError> {
+    let formats = formats_of(device);
+    let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
+    let choice = choose_format(&described, request.output_size, request.fps)?;
+    let (format, chosen) = formats
+        .get(choice.format)
+        .ok_or(capture(CaptureErrorKind::Other))?;
+    let shared = Arc::clone(&parts.shared);
     let rate = (choice.rate, request.fps);
-    let requested = start(&mut parts, &device, (format, chosen.code), rate, &shared)?;
-    let active = read_back(&device);
+    let requested = start(parts, device, (format, chosen.code), rate, &shared)?;
+    let active = read_back(device);
     tracing::info!(
         chosen_size = ?chosen.size,
         chosen_code = ?chosen.code,
@@ -307,13 +375,7 @@ fn open(
     );
     choose::check_active(active.map(|active| active.size), request.output_size)?;
     let active = active.ok_or(capture(CaptureErrorKind::FormatNotOffered))?;
-    let camera = AvFoundationCamera {
-        parts,
-        _device: device,
-        requested_code: requested,
-        active,
-    };
-    Ok((camera, receivers))
+    Ok((requested, active))
 }
 
 /// Configures the session inside one exception catch, then installs the
@@ -510,45 +572,56 @@ fn read_back(device: &AVCaptureDevice) -> Option<ActiveFormat> {
 }
 
 /// An open AVFoundation camera. Dropping it closes it as
-/// [`Capture::Camera`] describes. When the drop returns: the session has
-/// stopped (`stopRunning` is synchronous); the observers are removed; the
-/// output's delegate is cleared and its capture queue drained, so no frame
-/// callback is running or will run; every receiver has been woken and is
-/// closed; the input and output are removed; and another camera may be
-/// opened.
+/// [`Capture::Camera`] describes: it first makes every reopen handle do
+/// nothing and waits for a reopen that is running (at most one
+/// `stopRunning` and one `startRunning`), then tears down. When the drop
+/// returns: the session has stopped (`stopRunning` is synchronous); the
+/// observers are removed; the output's delegate is cleared and its
+/// capture queue drained, so no frame callback is running or will run;
+/// every receiver has been woken and is closed; the input and output are
+/// removed; and another camera may be opened. A reopen that panicked does
+/// not stop the drop. Must not be dropped on the camera's reopen queue,
+/// which no caller can reach.
 pub struct AvFoundationCamera {
-    /// Dropped first, which tears the session down.
-    parts: SessionParts,
-    /// Kept so the timeout hook's stored address names this instance.
-    _device: Retained<AVCaptureDevice>,
-    requested_code: [u8; 4],
-    active: ActiveFormat,
+    inner: Arc<Inner>,
+}
+
+impl AvFoundationCamera {
+    fn from_state(state: State, shared: Arc<Shared>) -> AvFoundationCamera {
+        AvFoundationCamera {
+            inner: Inner::new(state, shared),
+        }
+    }
+}
+
+impl Drop for AvFoundationCamera {
+    fn drop(&mut self) {
+        self.inner.close();
+    }
 }
 
 impl std::fmt::Debug for AvFoundationCamera {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AvFoundationCamera")
-            .field("active", &self.active)
-            .finish_non_exhaustive()
+        f.debug_struct("AvFoundationCamera").finish_non_exhaustive()
     }
 }
 
-// SAFETY: the session, input, output, delegate and device are reached only
-// through the camera's owner, one call at a time (`open`,
-// `camera_diagnostics`, `Drop`); the capture queue and the notification
-// blocks reach only the `Arc<Shared>`, which is `Send + Sync`. The camera
-// is not `Sync`.
-unsafe impl Send for AvFoundationCamera {}
-
 /// What `camera` has seen so far: always `Some` on macOS. Takes the
-/// publisher's lock briefly; never fails. `flagged` and `undecoded` are
-/// always 0 here.
+/// camera's state lock, so it waits while a reopen runs (it is a
+/// diagnostics call, never per frame), and the publisher's lock briefly;
+/// never fails. After a reopen, `active` and `requested_code` are the
+/// reopened session's; after a failed one, the last started session's.
+/// `flagged` and `undecoded` are always 0 here.
 pub fn camera_diagnostics(camera: &AvFoundationCamera) -> Option<Diagnostics> {
     use std::sync::atomic::Ordering::Relaxed;
-    let shared = &camera.parts.shared;
+    let (active, requested_code) = {
+        let state = camera.inner.lock();
+        (state.active, state.requested_code)
+    };
+    let shared = &camera.inner.shared;
     Some(Diagnostics {
-        active: camera.active,
-        requested_code: camera.requested_code,
+        active,
+        requested_code,
         last_buffer_code: delegate::last_code(shared),
         last_matrix: delegate::last_matrix(shared),
         pool_drops: delegate::pool_drops(shared),

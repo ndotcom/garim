@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Reopening the camera inside a running hand-off.
+//!
+//! The camera's session parts live behind one lock in [`Inner`], shared by
+//! the owner (`camera_diagnostics`, `Drop`) and the camera's private serial
+//! reopen queue, so start, stop and reconfigure never overlap. A handle
+//! only queues a request; requests made while one is queued or running
+//! join it, with the strongest cause. A reopen that acts reuses the
+//! `AVCaptureSession`, as OBS (`plugins/mac-avcapture/OBSAVCapture.m`
+//! L193-251 at obs-studio 6b65810), libwebrtc (`sdk/objc/components/
+//! capturer/RTCCameraVideoCapturer.m` L542-565 at webrtc db2fab0) and
+//! Apple's AVCam sample (`CaptureService.swift`, `reconnectVideoInput`) do,
+//! and replaces its input and output as Chromium does
+//! (`media/capture/video/apple/video_capture_device_avfoundation.mm`
+//! L452-478 at chromium 345b502), through the one start path `open` uses.
+//! The blocking `startRunning` runs on a serial queue, as Apple asks
+//! (`AVCaptureSession.h`, `startRunning`) and as OBS (L47) and libwebrtc
+//! (L161-238) do.
+//!
+//! In order, a reopen that acts: stops the session and drains its
+//! delegate, so no callback of the old run publishes after; puts
+//! `capture(Timeout)` in every mailbox, which displaces a waiting frame
+//! and makes the next frame start a new capture generation; raises the
+//! session serial and clears the session's flags; looks the device up and
+//! starts. A frame a receiver took just before the reset can still be
+//! shown; it passes the cover policy as every frame does. A runtime error
+//! of the old run that AVFoundation posts late, on the same session
+//! object, reaches the new run's observers: it gives the neutral frame
+//! and a standing error, which a further reopen answers. A reopen that
+//! fails stops the session again and reports its error through the
+//! receivers; the camera stays open but stopped until a later reopen or
+//! its drop.
+//!
+//! No precedent coalesces reopen requests; the nearest shapes are
+//! libwebrtc's one-retry latch (`RTCCameraVideoCapturer.m` L404-431) and
+//! Firefox's single pending permission request.
+
+#[cfg(test)]
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::atomic::{AtomicBool, AtomicU8};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use garim_core::{CaptureErrorKind, StageError};
+use objc2::rc::{Retained, autoreleasepool};
+use objc2_av_foundation::AVCaptureDevice;
+
+use super::delegate::{Shared, guarded};
+use super::session::SessionParts;
+use crate::capture::{ActiveFormat, CaptureRequest, Reopen, ReopenCause};
+
+/// A device a lookup found, with its unique id.
+pub(crate) struct Found {
+    pub(crate) device: Retained<AVCaptureDevice>,
+    pub(crate) id: String,
+}
+
+/// Looks a device up for a session: by `id`, and for some causes by a
+/// fallback. `Ok(None)` when none is found. A plain function pointer: the
+/// product's needs no state, and the tests' finds nothing or records.
+pub(crate) type Find = fn(&str, ReopenCause) -> Result<Option<Found>, StageError>;
+
+/// Whether a reopen asked for `cause` acts. Never while frames arrive
+/// (`delivering`). During an interruption only the user's, or one for a
+/// device known to be gone: AVFoundation restarts an interrupted session by
+/// itself (`AVCaptureSession.h`, `AVCaptureSessionWasInterruptedNotification`
+/// and `AVCaptureSessionInterruptionEndedNotification`, MacOSX 27.0 SDK), but
+/// whether macOS posts the end is not shown (libwebrtc registers its
+/// interruption handlers on iOS only: `sdk/objc/components/capturer/
+/// RTCCameraVideoCapturer.m` L84-101 at webrtc db2fab0), so a remembered
+/// interruption must not block a device that is known to be gone.
+pub(crate) fn reopen_acts(
+    cause: ReopenCause,
+    delivering: bool,
+    interrupted: bool,
+    disconnected: bool,
+) -> bool {
+    !delivering && (cause == ReopenCause::User || !interrupted || disconnected)
+}
+
+/// A cause's strength when requests are merged: the user's beats a
+/// device's, which beats a permission change. 0 is "none".
+pub(crate) fn rank(cause: ReopenCause) -> u8 {
+    match cause {
+        ReopenCause::Permission => 1,
+        ReopenCause::Device => 2,
+        ReopenCause::User => 3,
+    }
+}
+
+/// The cause of `rank`, `None` for 0 or an unknown rank.
+pub(crate) fn cause_of(rank: u8) -> Option<ReopenCause> {
+    match rank {
+        1 => Some(ReopenCause::Permission),
+        2 => Some(ReopenCause::Device),
+        3 => Some(ReopenCause::User),
+        _ => None,
+    }
+}
+
+/// What a camera holds that only one thread may touch at a time.
+pub(crate) struct State {
+    /// `None` once the camera has closed.
+    pub(crate) parts: Option<SessionParts>,
+    /// The device the session was last started with, kept so the address
+    /// the timeout hook compares names a live instance; `None` only in
+    /// tests, which have no device.
+    pub(crate) device: Option<Retained<AVCaptureDevice>>,
+    pub(crate) request: CaptureRequest,
+    pub(crate) requested_code: [u8; 4],
+    pub(crate) active: ActiveFormat,
+}
+
+// SAFETY: the session, its input, output, delegate and observers, and the
+// device are reached only through `Inner::state`'s lock, so by one thread
+// at a time: the owner's `camera_diagnostics` and `Drop`, and the reopen
+// block on the camera's serial queue. Apple asks for session calls on a
+// serial queue other than the main one (`AVCaptureSession.h`,
+// `startRunning`); nothing here is bound to the thread that made it. The
+// capture queue and the notification blocks reach only `Arc<Shared>`.
+unsafe impl Send for State {}
+
+/// The camera's state and its reopen queue, shared by the owner's handle
+/// and, weakly, by every reopen handle. Has no `Drop` of its own: the
+/// session is torn down by [`Inner::close`], never here, so the last
+/// reference may drop on the reopen queue itself.
+pub(crate) struct Inner {
+    pub(crate) state: Mutex<State>,
+    /// Set first thing in the close; a request or a queued reopen that
+    /// sees it does nothing.
+    closed: AtomicBool,
+    /// A reopen is queued and has not yet begun.
+    pending: AtomicBool,
+    /// The strongest cause asked since the last reopen began ([`rank`]).
+    cause: AtomicU8,
+    /// "me.netwalk.garim.reopen", serial, private to this camera.
+    pub(crate) queue: DispatchRetained<DispatchQueue>,
+    pub(crate) shared: Arc<Shared>,
+    /// Called in a reopen right after its `closed` check, under the lock.
+    #[cfg(test)]
+    pub(crate) pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Inner {
+    pub(crate) fn new(state: State, shared: Arc<Shared>) -> Arc<Inner> {
+        Arc::new(Inner {
+            state: Mutex::new(state),
+            closed: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            cause: AtomicU8::new(0),
+            queue: DispatchQueue::new("me.netwalk.garim.reopen", DispatchQueueAttr::SERIAL),
+            shared,
+            #[cfg(test)]
+            pause: OnceLock::new(),
+        })
+    }
+
+    /// The state's lock. A reopen that panicked poisons it; the parts are
+    /// then still consistent enough to tear down (`tear_down` is safe to
+    /// repeat and undoes whatever the fields record), so it is recovered.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the camera: from the first step on, every request does
+    /// nothing; then waits for a reopen that is running (a queued one runs,
+    /// finds `closed` and returns); then tears the session down, which
+    /// closes every mailbox and releases the one-camera guard. A reopen
+    /// checks `closed` under the lock, so none can start a session after
+    /// the wait returns. Must not run on the reopen queue. Never panics.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, SeqCst);
+        self.queue.exec_sync(|| {});
+        let parts = self.lock().parts.take();
+        drop(parts);
+    }
+
+    /// The reopen block's body, on the reopen queue. `pending` is cleared
+    /// before the cause is taken, so a request arriving now queues one more
+    /// run rather than being lost.
+    fn run_reopen(&self) {
+        self.pending.store(false, SeqCst);
+        let Some(cause) = cause_of(self.cause.swap(0, SeqCst)) else {
+            return;
+        };
+        let mut state = self.lock();
+        if self.closed.load(SeqCst) {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(pause) = self.pause.get() {
+            pause();
+        }
+        if state.parts.is_none() {
+            return;
+        }
+        // `interrupted` before `delivering`: a frame arriving between the
+        // two reads then shows as delivering, so a stream that has just
+        // come back is never reopened.
+        let interrupted = self.shared.interrupted();
+        let delivering = self.shared.delivering();
+        let disconnected = self.shared.disconnected.load(SeqCst);
+        if !reopen_acts(cause, delivering, interrupted, disconnected) {
+            tracing::debug!(?cause, delivering, interrupted, "reopen not needed");
+            return;
+        }
+        self.act(&mut state, cause);
+    }
+
+    /// The reopen itself, in the module's order.
+    fn act(&self, state: &mut State, cause: ReopenCause) {
+        let State {
+            parts: Some(parts),
+            device,
+            request,
+            requested_code,
+            active,
+        } = state
+        else {
+            return;
+        };
+        parts.stop_session();
+        self.shared
+            .fail(StageError::capture(CaptureErrorKind::Timeout));
+        self.shared.begin_session();
+        match self.restart(parts, device, *request, cause) {
+            Ok((code, format)) => {
+                (*requested_code, *active) = (code, format);
+                tracing::info!(?cause, "camera reopened");
+            }
+            Err(error) => {
+                parts.stop_session();
+                self.shared.fail(error);
+                tracing::info!(?cause, error = ?error.stage, "camera reopen failed");
+            }
+        }
+    }
+
+    /// Looks the device up from the session's id, records what was found,
+    /// checks access and starts.
+    fn restart(
+        &self,
+        parts: &mut SessionParts,
+        device: &mut Option<Retained<AVCaptureDevice>>,
+        request: CaptureRequest,
+        cause: ReopenCause,
+    ) -> Result<([u8; 4], ActiveFormat), StageError> {
+        let (id, _) = self.shared.device();
+        let found = (self.shared.find)(&id, cause)?
+            .ok_or(StageError::capture(CaptureErrorKind::NotFound))?;
+        self.shared
+            .set_device(&found.id, Retained::as_ptr(&found.device).addr());
+        let started = device.insert(found.device);
+        super::check_permission()?;
+        super::start_device(parts, started, request)
+    }
+}
+
+/// The handle [`crate::Capture::reopener`] returns for `inner`. It holds
+/// `inner` weakly, so it never keeps the camera's device open.
+pub(crate) fn handle(inner: &Arc<Inner>) -> Reopen {
+    let weak = Arc::downgrade(inner);
+    Box::new(move |cause| request(&weak, cause))
+}
+
+/// Remembers `cause` and queues one reopen unless one is already queued.
+/// Never blocks: `dispatch_async` returns at once.
+fn request(weak: &Weak<Inner>, cause: ReopenCause) {
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    if inner.closed.load(SeqCst) {
+        return;
+    }
+    inner.cause.fetch_max(rank(cause), SeqCst);
+    if inner.pending.swap(true, SeqCst) {
+        return;
+    }
+    let weak = Weak::clone(weak);
+    inner.queue.exec_async(move || {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+        // A panic must not unwind into libdispatch; it fails the receivers
+        // with `capture(Other)` instead.
+        autoreleasepool(|_| guarded(&inner.shared, || inner.run_reopen()));
+    });
+}
