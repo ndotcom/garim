@@ -63,8 +63,17 @@
 # differs prints `core_pattern_changed=1` and `failure=core_pattern changed
 # during the run`.
 #
-# The `v4l2loopback` module, which Garim Camera would use, refuses when it
-# appears in /sys/module or /proc/modules.
+# Garim Camera's own device is refused before the runner's own `v4l2-ctl`
+# opens it (the device state, and `system-rate`'s stream): with
+# `v4l2loopback` any open can take the image-loading role from a running
+# writer (`crates/garim-capture/src/linux/nodes.rs`). The device is known
+# by its sysfs name, /sys/class/video4linux/video<n>/name, being the label
+# `Garim Camera` (with or without the one newline the kernel prints); a
+# name that cannot be read refuses too, since judging by driver and card
+# would itself open the node. Other loopback devices are not refused. The
+# example's listing and opens need no such guard: the backend refuses the
+# device itself. Nor does `list`: its `v4l2-ctl` opens only the nodes the
+# example listed, and the backend's listing leaves Garim Camera's out.
 #
 # Before a run, a running `Video/Source` node in `pw-dump` (read with
 # python3) refuses when its `api.v4l2.path` is this device or it has none
@@ -107,17 +116,13 @@
 # few are expected: while it waits the example lists the devices every
 # 250 ms, which opens each node for a moment). Then `probe_exit_plus_1s`.
 #
-# Environment, for showing the runner without a camera only; each one set
+# Environment, for testing the runner only; each one set
 # is printed as `override=` at the start of `case`, `watch` and
 # `system-rate`:
 #   SPIKE_S3_LIMIT_SECONDS  outside limit per run (default 60)
 #   SPIKE_S3_EXAMPLE        the example binary (default: the release build)
 #   SPIKE_S3_PROBE          the probe (default: scripts/camera_in_use_linux.sh)
 #   SPIKE_S3_SETTLE_SECONDS wait before the crash-trace scan (default 10)
-#   SPIKE_S3_SYS_MODULE     where loaded modules are listed (default /sys/module)
-#   SPIKE_S3_PROC_MODULES   the kernel's module list (default /proc/modules)
-#   SPIKE_S3_REGULAR_FILE_DEVICE=1  accepts a regular file at /dev/video<n>
-# The last three are refused when /dev/video<n> is a real character device.
 #
 # Exit status: 0 the run was measured (its own result is in `exit=`; a
 # `failure=` line says it does not count); 1 `list` failed; 2 usage; 3 a
@@ -138,8 +143,7 @@ limit=${SPIKE_S3_LIMIT_SECONDS:-60}
 settle=${SPIKE_S3_SETTLE_SECONDS:-10}
 example=$(absolute "${SPIKE_S3_EXAMPLE:-$root/target/release/examples/spike_s3}")
 probe=$(absolute "${SPIKE_S3_PROBE:-$root/scripts/camera_in_use_linux.sh}")
-sys_module=$(absolute "${SPIKE_S3_SYS_MODULE:-/sys/module}")
-proc_modules=$(absolute "${SPIKE_S3_PROC_MODULES:-/proc/modules}")
+video4linux=/sys/class/video4linux
 apport_log=/var/log/apport.log
 core_pattern_file=/proc/sys/kernel/core_pattern
 # Set by `guard_crash_reports`, compared by `recheck_core_pattern`, which
@@ -197,17 +201,8 @@ device_path() {
   echo "/dev/video$1"
 }
 
-# The testing variables that bypass a device check are refused on a real
-# device, so that they cannot hide a loaded `v4l2loopback` there.
 check_device() {
-  local name
-  if [ -c "$1" ]; then
-    for name in SPIKE_S3_SYS_MODULE SPIKE_S3_PROC_MODULES SPIKE_S3_REGULAR_FILE_DEVICE; do
-      [ -z "${!name+set}" ] || refuse "$name is for testing only and is refused with the character device $1"
-    done
-    return
-  fi
-  { [ "${SPIKE_S3_REGULAR_FILE_DEVICE-}" = 1 ] && [ -f "$1" ]; } || refuse "$1 is not a character device"
+  [ -c "$1" ] || refuse "$1 is not a character device"
 }
 
 print_overrides() {
@@ -333,18 +328,25 @@ guard_crash_reports() {
   guard_gnome
 }
 
-guard_no_loopback() {
-  [ ! -e "$sys_module/v4l2loopback" ] || refuse "v4l2loopback is loaded ($sys_module); Garim Camera cannot be excluded on Linux"
-  [ -r "$proc_modules" ] || refuse "cannot read $proc_modules"
-  ! grep -q '^v4l2loopback ' "$proc_modules" || refuse "v4l2loopback is loaded ($proc_modules); Garim Camera cannot be excluded on Linux"
-  echo "v4l2loopback=absent"
+# `guard_not_garim_camera <sysfs root> <n>`: refuses when video<n>'s name
+# is Garim Camera's label or cannot be read (header). The label is
+# compared as the backend's `is_garims_name` does: exactly, or followed by
+# one newline.
+guard_not_garim_camera() {
+  local file=$1/video$2/name name
+  # The `x` keeps every trailing newline from `$(...)`, so that only one
+  # is taken off.
+  name=$(cat "$file" 2>/dev/null && echo x) || refuse "cannot read $file, so Garim Camera cannot be excluded"
+  name=${name%x}
+  name=${name%$'\n'}
+  [ "$name" != "Garim Camera" ] || refuse "video$2 is Garim Camera; the runner does not open it"
+  echo "garim_camera=not video$2"
 }
 
 # `guard_capture <binary>`
 guard_capture() {
   print_overrides
   guard_crash_reports "$1"
-  guard_no_loopback
 }
 
 # `pipewire_states <device path> <pw-dump file>`: two words, the states of
@@ -743,6 +745,7 @@ mode_case() {
   [ -x "$example" ] || refuse "build the example first: $example"
   guard_capture "$example"
   guard_pipewire "$path"
+  guard_not_garim_camera "$video4linux" "$1"
   print_device_state "$path"
   start_trace_scan
   start_probe "$path"
@@ -825,6 +828,7 @@ mode_watch() {
   [ -x "$example" ] || refuse "build the example first: $example"
   guard_capture "$example"
   guard_pipewire "$path"
+  guard_not_garim_camera "$video4linux" "$1"
   print_device_state "$path"
   start_trace_scan
   start_probe "$path"
@@ -859,6 +863,7 @@ mode_system_rate() {
   command -v v4l2-ctl >/dev/null || refuse "v4l2-ctl is not installed"
   guard_capture "$(command -v v4l2-ctl)"
   guard_pipewire "$path"
+  guard_not_garim_camera "$video4linux" "$1"
   print_device_state "$path"
   start_trace_scan
   # No --stream-to: nothing is written.
