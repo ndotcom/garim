@@ -125,7 +125,12 @@ fn glyph_for(row: Row) -> Glyph {
 }
 
 /// Whether the tray's Quit goes ahead: refused only while an app is known
-/// to read the Garim Camera ([`Readers::Reading`]; ui-spec section 5).
+/// to read the Garim Camera ([`Readers::Reading`]; ui-spec section 5) and
+/// a loop exists or is starting (`loop_exists_or_starting`, from the same
+/// view of the keeper as `readers`): with no loop a quit drops nothing an
+/// app reads, and a reader's count is known with no loop where the source
+/// reads it for the keeper. A Quit while a loop is starting for a reader
+/// is refused, since it would cut a call just being served.
 ///
 /// An unknown count lets Quit go ahead, a deliberate exception to
 /// [`Readers::Unknown`]'s "never treated as no reader": a refusal would make
@@ -134,8 +139,8 @@ fn glyph_for(row: Row) -> Glyph {
 /// That reason holds where ADR-0012 rule 1 holds: settled for macOS and
 /// Windows, while Linux's frame is still to be settled in that ADR. On a
 /// system without that frame this rule is revisited with it.
-pub fn quit_allowed(readers: Readers) -> bool {
-    readers != Readers::Reading
+pub fn quit_allowed(readers: Readers, loop_exists_or_starting: bool) -> bool {
+    !(readers == Readers::Reading && loop_exists_or_starting)
 }
 
 /// Whether a tray is known to be there.
@@ -219,6 +224,7 @@ mod tests {
             can_reopen: false,
             reopening: false,
             access: None,
+            loop_exists_or_starting: true,
         }
     }
 
@@ -633,6 +639,8 @@ mod tests {
                 can_reopen: false,
                 reopening: false,
                 access: None,
+                // No row reads it: fixed, so the sweep does not double.
+                loop_exists_or_starting: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -920,17 +928,67 @@ mod tests {
 
     #[test]
     fn quit_is_refused_with_a_known_reader() {
-        assert!(!quit_allowed(Readers::Reading));
+        assert!(!quit_allowed(Readers::Reading, true));
     }
 
     #[test]
     fn quit_with_unknown_readers_is_allowed() {
-        assert!(quit_allowed(Readers::Unknown));
+        for loop_exists_or_starting in [false, true] {
+            assert!(quit_allowed(Readers::Unknown, loop_exists_or_starting));
+        }
     }
 
     #[test]
     fn quit_with_no_reader_is_allowed() {
-        assert!(quit_allowed(Readers::NoReader));
+        for loop_exists_or_starting in [false, true] {
+            assert!(quit_allowed(Readers::NoReader, loop_exists_or_starting));
+        }
+    }
+
+    #[test]
+    fn quit_is_allowed_with_no_loop_while_a_reader_is_present() {
+        assert!(quit_allowed(Readers::Reading, false));
+    }
+
+    /// The bool is true from the keeper's `Starting` on, so a Quit in the
+    /// second before a reader's loop sends its first frame is refused.
+    #[test]
+    fn quit_is_refused_while_a_loop_starts_for_a_reader() {
+        let starting = Facts {
+            liveness: Liveness::NotStarted,
+            loop_exists_or_starting: true,
+            ..idle()
+        };
+        let reading = Facts {
+            readers: Readers::Reading,
+            ..starting
+        };
+        assert!(!quit_allowed(
+            reading.readers,
+            reading.loop_exists_or_starting
+        ));
+    }
+
+    /// A reader is known, no loop runs and a start failed (a reader's start,
+    /// or a loop released for feeding nothing): the tray shows the failed
+    /// start's row, not resting.
+    #[test]
+    fn a_failed_reader_start_shows_its_error_in_the_tray_not_resting() {
+        let base = Facts {
+            readers: Readers::Reading,
+            start_failed: true,
+            ..idle()
+        };
+        let busy = Facts {
+            capture_error: Some(CaptureErrorKind::Busy),
+            start_failure: Some(StartFailure::CameraUnavailable),
+            ..base.clone()
+        };
+        for input in [base, busy] {
+            let shown = tray_view(&input, false);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{input:?}");
+            assert_ne!(shown.sentence.id(), RESTING, "{input:?}");
+        }
     }
 
     #[test]

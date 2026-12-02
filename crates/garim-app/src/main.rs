@@ -82,7 +82,10 @@ fn open_window(
         .map_or_else(UserSettings::default, settings::load);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
-    let source = garim_app::source::RealSource::new(paths);
+    // The system's answer, passed as a value: the source does not ask the
+    // `platform` module itself.
+    let reader_demand = garim_app::platform::reader_demand(garim_app::platform::SYSTEM);
+    let source = garim_app::source::RealSource::new(paths, reader_demand);
     let parts = garim_app::window::Parts {
         strings: i18n::Strings::new(locale),
         system_languages,

@@ -68,6 +68,18 @@ The tray decides in this order; the first match wins.
 | 6 | Starting, preparing, resting | Hollow mask | That row's sentence |
 | 7 | Face covered, the three face-not-found covers (blur, solid, image), nobody in the picture | Solid mask | That row's sentence |
 
+Row 4 does not cover this state: an application is known to read Garim
+Camera, no loop runs, and the last start failed, or the loop was released
+because it fed nothing (ADR-0012, amendment on a reader's demand). That
+state shows the failed start's row, by rule 5 or by the failure's own row,
+and is not resting. A start that waits out the 10 s pacing of reader
+starts reads as starting (row 6). On macOS, an application that starts
+reading also re-arms a failed start while the window is shown: the start
+is tried again with nobody pressing 다시 시도, the window shows 준비 중, and
+it returns to the row if the start fails again. (Entered on the
+maintainer's word of 2026-12-02 to proceed, wording to be reviewed by
+them.)
+
 Under "show as is", once such a frame was sent, a hidden Garim keeps row 1
 until it quits or a new loop sends. Where the reader count is unknown
 (Windows and Linux today), a shown window with a covered picture gives the
@@ -331,7 +343,10 @@ State sentence (disabled item) · 가리는 방식 ▸ · 가림 열기 · 설�
 가림 종료.
 
 On Linux without a tray host, a one-time note says the app list opens
-Garim. Quit is refused while an app is connected, with the reason: the
+Garim. Quit is refused while an app is connected and Garim is feeding it
+or starting to (with no loop running, a quit drops nothing an app reads;
+entered on the maintainer's word of 2026-12-02 to proceed, wording to be
+reviewed by them), with the reason: the
 window comes to the front and says it in a dialog inside the window,
 with one button ("Zoom에서 Garim Camera를 쓰고 있어요. 그 앱에서 비디오를 끈
 뒤에 가림을 종료해 주세요.", the app's name filled in); the state strip and

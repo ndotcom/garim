@@ -91,6 +91,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         can_reopen: view.can_reopen,
         reopening: view.reopening,
         access: view.access,
+        loop_exists_or_starting: matches!(view.phase, Phase::Starting | Phase::Running),
     }
 }
 
@@ -813,6 +814,20 @@ mod tests {
         assert_eq!(row_of(&view), Row::Starting);
         let read = facts(&idle(), Liveness::NotStarted, None);
         assert!(!read.can_reopen && !read.reopening);
+    }
+
+    #[test]
+    fn facts_say_whether_a_loop_exists_or_is_starting() {
+        for (phase, exists) in [
+            (Phase::Idle, false),
+            (Phase::Starting, true),
+            (Phase::Running, true),
+            (Phase::Stopping, false),
+        ] {
+            let view = LoopView { phase, ..running() };
+            let read = facts(&view, Liveness::NotStarted, None);
+            assert_eq!(read.loop_exists_or_starting, exists, "{phase:?}");
+        }
     }
 
     #[test]

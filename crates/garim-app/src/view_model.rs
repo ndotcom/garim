@@ -158,6 +158,12 @@ pub struct Facts {
     /// source that cannot tell. Read only together with a permission
     /// error: `Pending` then means the system's prompt is still up.
     pub access: Option<Access>,
+    /// A loop exists or is starting: the keeper's phase is `Starting` or
+    /// `Running`; `Stopping` and `Idle` give false. Read from the same
+    /// keeper view as `readers`, so the tray's Quit never pairs a count of
+    /// one turn with a phase of another. No row reads it; only the tray's
+    /// Quit does (`tray::quit_allowed`).
+    pub loop_exists_or_starting: bool,
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -975,6 +981,7 @@ mod tests {
             can_reopen: false,
             reopening: false,
             access: None,
+            loop_exists_or_starting: true,
         }
     }
 
@@ -2471,6 +2478,8 @@ mod tests {
                 can_reopen,
                 reopening,
                 access,
+                // No row reads it: fixed, so the sweep does not double.
+                loop_exists_or_starting: false,
             }
         })
     }
@@ -3288,6 +3297,8 @@ mod tests {
                 can_reopen,
                 reopening,
                 access: None,
+                // No row reads it: fixed, so the sweep does not double.
+                loop_exists_or_starting: false,
             }
         })
     }
