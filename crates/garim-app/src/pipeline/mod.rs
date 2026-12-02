@@ -49,6 +49,7 @@ use garim_render::RenderSettings;
 use garim_vcam::VirtualCamera;
 use garim_vision::Detection;
 
+use crate::platform::{self, LoopThread};
 use handoff::Slot;
 use preview::PreviewTap;
 pub use preview::{Preview, PreviewImage, PreviewReader, PreviewStop};
@@ -181,10 +182,14 @@ impl Pipeline {
         let for_output = context.clone();
         pipeline.output = Some(spawn("garim-output", move || {
             let _done = OutputDone(&for_output.shared);
+            let raised = platform::raise_loop_thread(LoopThread::Output);
+            tracing::debug!(?raised, "output thread raised");
             output::run(&for_output, make_camera, make_cover, tap);
         })?);
         pipeline.inference = Some(spawn("garim-inference", move || {
             let _done = InferenceDone(&context.shared);
+            let raised = platform::raise_loop_thread(LoopThread::Inference);
+            tracing::debug!(?raised, "inference thread raised");
             inference::run(&context, receiver, make_detector, first);
         })?);
         Ok(pipeline)

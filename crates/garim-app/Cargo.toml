@@ -32,7 +32,8 @@ toml.workspace = true
 dirs.workspace = true
 zune-jpeg.workspace = true
 
-# The start-up calls that switch off core dumps (ADR-0018, `harden`).
+# The start-up calls that switch off core dumps (ADR-0018, `harden`); on
+# macOS also the call that raises a loop thread's class (`platform::macos`).
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true
 
@@ -51,6 +52,9 @@ tray-icon = { workspace = true, features = ["ksni"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
+# The autorelease pool around a loop thread's class read
+# (`platform::macos::current_thread_class`).
+objc2.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com","Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_System_Registry", "Win32_System_StationsAndDesktops", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
