@@ -69,13 +69,6 @@ pub use watch::system_reader_watch;
 /// Anything that cannot be read is `false`.
 #[cfg(windows)]
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the crate's root exposes it in the same pull request"
-    )
-)]
 pub(crate) fn may_feed() -> bool {
     matches!(
         (sys::process_integrity_rid(), sys::impersonating()),
