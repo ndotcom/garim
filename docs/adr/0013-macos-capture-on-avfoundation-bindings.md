@@ -413,3 +413,25 @@ the kind is the one value that already reaches the keeper's re-arm rule,
 the window and the tray, where a fact beside it would need a change of
 `LoopSource::start`'s return type and new fields in the keeper's
 `Failed`, `StartError` and the window's `Facts`.
+
+## Amendment, 2026-12-03: a camera the user chose is never replaced by another
+
+`CaptureRequest` is to carry what a reopen for the user's request does
+when it finds the opened camera gone, fixed at `open` for the life of
+that camera: open the camera a fresh start would open (the behaviour
+described above, for a user who has chosen none), or open no other
+camera and report `NotFound` through the receivers, as a reopen for a
+device's or a permission's cause already does (for a camera the user
+chose; the camera picker, not built yet). Reopens for the other causes
+are the same under both, and a chosen camera that returns is reopened
+by them.
+
+This corrects a sentence above: "no project read falls back to another
+camera" was true of the projects read then. The picker's research
+found both: OBS opens nothing for a missing device and, on macOS,
+switches back when the same id returns; WirePlumber links a stream
+with `node.dont-fallback` to nothing ("defined target not found",
+`linking.rst` at d7f68f0); Chromium's device ranking, Jitsi Meet,
+GNOME Snapshot, Apple's preferred-camera API and WirePlumber's default
+substitute another device. Garim's two behaviours are those two, and
+which one applies follows whether the user chose the camera.
