@@ -338,7 +338,8 @@ minimised, covered, or on Settings or About).
   and by a retry cause that fits the failure (`may_start`). A count that
   stands does not re-arm it, so a count that stays at 1 for an hour makes
   one start. A loop that opened the camera and died is re-armed by the
-  user only, as before, so a reader cannot reopen the camera on every
+  user only, as before (their press; hiding the window and showing it
+  again also counts, as before), so a reader cannot reopen the camera on every
   edge while such loops keep dying. A release is re-armed as a failed
   start is. A new demand also re-arms a failed start while the window is
   shown: a meeting application that starts reading is a reason to try
