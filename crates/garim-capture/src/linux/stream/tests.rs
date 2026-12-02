@@ -139,6 +139,7 @@ fn request_of(size: FrameSize) -> CaptureRequest {
         output_size: size,
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
     }
 }
 

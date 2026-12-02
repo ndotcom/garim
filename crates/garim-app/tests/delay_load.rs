@@ -27,6 +27,7 @@ fn media_foundation_is_not_loaded_at_process_start() {
         output_size: FrameSize::new(64, 32).unwrap(),
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
+        when_gone: garim_capture::WhenGone::OpenDefault,
     };
     let not_found = StageError::capture(CaptureErrorKind::NotFound);
     assert!(SystemCapture.devices().is_ok());

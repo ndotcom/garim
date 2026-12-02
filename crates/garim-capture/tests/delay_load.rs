@@ -16,7 +16,7 @@
 fn media_foundation_is_not_loaded_at_process_start() {
     use std::num::{NonZeroU8, NonZeroU32};
 
-    use garim_capture::{Capture, CaptureRequest, DeviceId, SystemCapture};
+    use garim_capture::{Capture, CaptureRequest, DeviceId, SystemCapture, WhenGone};
     use garim_core::{CaptureErrorKind, FrameSize, StageError};
 
     assert_eq!(
@@ -31,6 +31,7 @@ fn media_foundation_is_not_loaded_at_process_start() {
         output_size: FrameSize::new(64, 32).unwrap(),
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
     };
     let not_found = StageError::capture(CaptureErrorKind::NotFound);
     assert!(SystemCapture.devices().is_ok());

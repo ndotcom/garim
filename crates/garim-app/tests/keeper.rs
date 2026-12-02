@@ -5,10 +5,10 @@
 //!
 //! The source starts real pipelines from the shared harness with the
 //! virtual camera made inside `make_camera`, as a real source must. Tests
-//! keep the window shown with a pass dated an hour ahead, so only the
-//! lease test depends on real time passing. The source hands each loop's
-//! fake capture over in `Started::camera`, behind a guard whose drop closes
-//! it and is counted; a test holds a stop open with a held cover or
+//! keep the window shown with a pass dated an hour ahead of the keeper's
+//! clock, and no test depends on real time passing. The source hands each
+//! loop's fake capture over in `Started::camera`, behind a guard whose drop
+//! closes it and is counted; a test holds a stop open with a held cover or
 //! detector.
 //!
 //! Retries: the source keeps the handle `attach` gives it, and each loop's
@@ -20,10 +20,11 @@
 //! A reader's demand: the source answers `readers` from a cell the test
 //! sets (`None` unless the faults give one: today's reader path, kept by
 //! the loop's own signals), the signals' session can be set by the test
-//! too, and the keeper's clock is the real one plus an offset the test
-//! moves forward, never frozen (the window's passes and the lease are
-//! dated by the real clock). A test changes one of them and then waits for
-//! a turn that began after the change.
+//! too, and the keeper's clock is an instant fixed when the rig is built
+//! plus an offset the test moves forward: it stands still unless a test
+//! advances it (the window's passes are dated on that clock, `Rig::now`).
+//! A test changes one of them and then waits for a turn that began after
+//! the change.
 
 #![expect(
     clippy::unwrap_used,
@@ -40,8 +41,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    Keeper, LoopSignals, LoopSource, LoopView, Phase, READER_START_SPACING, RetryCause,
-    RetryHandle, START_ALLOWANCE, StartError, Started, Timing,
+    Keeper, LoopSignals, LoopSource, LoopView, PASS_LEASE, Phase, READER_START_SPACING, RetryCause,
+    RetryHandle, START_ALLOWANCE, StartError, Started, TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_capture::Access;
@@ -189,11 +190,12 @@ struct FakeSource {
     /// Told when the source is dropped: the keeper thread owns it, so this
     /// is that thread ending.
     dropped: mpsc::Sender<()>,
-    /// The offset of the keeper's clock from the real one.
+    /// The offset of the keeper's clock from the rig's fixed start instant.
     clock: Clock,
 }
 
-/// The offset of the keeper's clock from the real one, moved only forward.
+/// The offset of the keeper's clock from the rig's fixed start instant,
+/// moved only forward: the clock stands still unless a test advances it.
 type Clock = Arc<Mutex<Duration>>;
 
 impl Drop for FakeSource {
@@ -422,6 +424,8 @@ struct Rig {
     retry: Retry,
     /// A message once the keeper thread dropped the source.
     source_dropped: mpsc::Receiver<()>,
+    /// The keeper's clock reads `base + clock`.
+    base: Instant,
     clock: Clock,
 }
 
@@ -459,8 +463,9 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         clock: Arc::clone(&clock),
     };
     let offset = Arc::clone(&clock);
+    let base = Instant::now();
     let timing = Timing {
-        now: Arc::new(move || Instant::now() + *offset.lock().unwrap()),
+        now: Arc::new(move || base + *offset.lock().unwrap()),
         reader_start_spacing: faults.spacing.unwrap_or(READER_START_SPACING),
         ..Timing::default()
     };
@@ -479,6 +484,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         faults,
         retry,
         source_dropped,
+        base,
         clock,
     }
 }
@@ -533,11 +539,15 @@ impl Rig {
         self.keeper.as_ref().unwrap()
     }
 
+    /// The keeper's own clock: it moves only by `advance`.
+    fn now(&self) -> Instant {
+        self.base + *self.clock.lock().unwrap()
+    }
+
     /// A pass dated an hour ahead: the window counts as shown for the
     /// whole test, until `not_shown`.
     fn show(&self) {
-        self.keeper()
-            .shown(Instant::now() + Duration::from_secs(3600));
+        self.keeper().shown(self.now() + Duration::from_secs(3600));
     }
 
     fn view(&self) -> LoopView {
@@ -1062,15 +1072,18 @@ fn a_setting_changed_while_a_start_runs_wins() {
     );
 }
 
-/// Takes about `PASS_LEASE + TICK` of real time: the keeper thread reads
-/// the clock itself. The decision is pinned without time by the pure tests
-/// in `keeper.rs`.
+/// The pass is dated at the keeper's clock, which then moves past the
+/// lease by `advance` alone. The plain rig's source starts without moving
+/// the clock (`Attempt::Start`), so the pass is still in force while the
+/// loop starts and is fed. The decision is pinned without time by the pure
+/// tests in `keeper.rs`.
 #[test]
 fn the_lease_lapsing_stops_the_camera() {
     let mut rig = rig();
-    rig.keeper().shown(Instant::now());
+    rig.keeper().shown(rig.now());
     rig.running(1);
     rig.feed();
+    rig.advance(PASS_LEASE + TICK);
     // No pass renews the lease; the waits call `view` and `take_preview`
     // all along, which must not renew it.
     let _ = rig.keeper().take_preview();
@@ -1704,9 +1717,13 @@ fn a_start_after_a_dead_loop_that_fails_at_detect_says_no_camera_was_opened() {
     let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
     assert_eq!(view.start_error, Some(ended_by_itself(OUTPUT_FATAL)));
     rig.retry(RetryCause::User);
-    let view = rig
-        .wait(|view| rig.starts() == 2 && view.phase == Phase::Idle && view.start_error.is_some());
+    // The wait names a record that only the new start can leave, and the
+    // count is read after it: a wait's closure sees a view taken before
+    // anything else it reads, and the retry wakes the wait before the view
+    // has changed.
+    let view = rig.wait(|view| view.start_error.is_some_and(|error| !error.ended_by_itself));
     assert_eq!(view.start_error, Some(start_failed(MODEL)));
+    assert_eq!(rig.starts(), 2);
 }
 
 #[test]
@@ -2133,7 +2150,8 @@ fn reopening_is_asked_with_the_keepers_lock_released() {
     let keeper = Arc::clone(rig.keeper.as_ref().unwrap());
     let viewer = std::thread::spawn(move || keeper.view());
     gate.wait_entered();
-    rig.answers(|keeper| keeper.shown(Instant::now() + Duration::from_secs(3600)));
+    let ahead = rig.now() + Duration::from_secs(3600);
+    rig.answers(move |keeper| keeper.shown(ahead));
     rig.answers(|keeper| keeper.retry(RetryCause::User));
     rig.answers(Keeper::not_shown);
     gate.open();

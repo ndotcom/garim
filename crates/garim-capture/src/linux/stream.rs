@@ -88,7 +88,7 @@ use super::sys::{
     RequestBuffers, StreamParm, VIDEO_MAX_FRAME, YCBCR_ENC_601, YCBCR_ENC_709, YCBCR_ENC_BT2020,
     YCBCR_ENC_DEFAULT, YCBCR_ENC_SMPTE240M, YCBCR_ENC_XV601, YCBCR_ENC_XV709, Zeroed,
 };
-use crate::capture::{ActiveFormat, CaptureRequest, Diagnostics, ReopenCause, Reopener};
+use crate::capture::{ActiveFormat, CaptureRequest, Diagnostics, ReopenCause, Reopener, WhenGone};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, Publisher, TimeoutHook, hand_off};
 use crate::open_guard::OpenGuard;
@@ -824,8 +824,9 @@ fn reopen_pass<'a, C: Calls>(
 
 /// The device a reopen opens: the camera at the recorded node, if it is
 /// still among the nodes and answers with the recorded identity; else
-/// `NotFound`, except for the user's request, which opens the camera a
-/// fresh start would open (the first listed), once. `Busy` or a refused
+/// `NotFound`, except for the user's request under
+/// `WhenGone::OpenDefault`, which opens the camera a fresh start would open
+/// (the first listed), once. `Busy` or a refused
 /// access at the recorded node is that error, with no fallback. The node
 /// and identity of what was opened are recorded for the next reopen.
 fn reopen_device<'a, C: Calls>(
@@ -842,7 +843,9 @@ fn reopen_device<'a, C: Calls>(
     let (node, device) = match at_node {
         Ok(device) => (camera.node.clone(), device),
         Err(error)
-            if kind_of(error) == CaptureErrorKind::NotFound && cause == rank(ReopenCause::User) =>
+            if kind_of(error) == CaptureErrorKind::NotFound
+                && cause == rank(ReopenCause::User)
+                && fixed.request.when_gone == WhenGone::OpenDefault =>
         {
             let node = default_node(fixed)?;
             let device = fixed.open(&node, None)?;

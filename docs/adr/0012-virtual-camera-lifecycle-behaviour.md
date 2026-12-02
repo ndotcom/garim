@@ -423,6 +423,16 @@ minimised, covered, or on Settings or About).
   System Settings while a reader stands is seen at the next arrival
   (macOS asks for Garim to be quit then anyway: one Mac, 2026-12-03).
   An answer of "allow" removes the guard in one line.
+- **The tray's icon as the second guard (#307), and its limits.** The
+  keeper starts a loop for a reader only while the app has said its
+  tray icon is present; the app says so after it has shown or
+  refreshed the tray. How soon the icon says what is being sent is
+  bounded by the app's tray poll (0.5 s) while the app's timer runs;
+  whether macOS delays that timer for a hidden app is not measured. A
+  reader-started loop whose tray presence is lost afterwards goes on
+  (it cannot happen on macOS today: presence is constant once the tray
+  is built). On Windows presence is unknown until the tray's icon can
+  be known, so no loop starts for a reader there.
 - **Decided by the maintainer on 2026-12-03** ("설정한대로 나가도록 해"):
   under the setting "show as is", a reader's loop sends what the setting
   says, a bare face included when the face is not found, without the

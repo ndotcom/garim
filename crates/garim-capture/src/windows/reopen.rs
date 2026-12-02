@@ -35,10 +35,12 @@
 //! never comes does. No project read waits for a flush at all (Chromium's
 //! `StopAndDeAllocate`, L1657-1678, does not; Qt and OpenCV never flush).
 //!
-//! The device: the same symbolic link; when it is not listed, a `User`
-//! request opens what a fresh start would open (`Capture::default_device`,
-//! the first listed) and the others fail with `NotFound` (ADR-0013's
-//! amendment). Chromium and GStreamer fail when the link is gone
+//! The device: the same symbolic link; when it is not listed, under
+//! `WhenGone::OpenDefault` a `User` request opens what a fresh start would
+//! open (`Capture::default_device`, the first listed) and the others fail
+//! with `NotFound` (ADR-0013's amendment); under `WhenGone::NotFound` no
+//! other camera is opened for anyone and every cause fails with `NotFound`
+//! (`CaptureRequest::when_gone`). Chromium and GStreamer fail when the link is gone
 //! (`video_capture_device_factory_win.cc` L658-660 at 7d89ae6;
 //! `gstmfsourcereader.cpp` L808-817 at f81c681); OBS falls back to a device
 //! of the same name (`libdshowcapture` `source/dshow-base.cpp` L110-123 at

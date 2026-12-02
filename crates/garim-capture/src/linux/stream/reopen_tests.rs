@@ -95,6 +95,14 @@ fn two_consumers() -> CaptureRequest {
     }
 }
 
+/// A request for a camera the user chose: a reopen opens no other one.
+fn request_not_found() -> CaptureRequest {
+    CaptureRequest {
+        when_gone: WhenGone::NotFound,
+        ..request()
+    }
+}
+
 fn ask(running: &Running<Scripted>, cause: ReopenCause) {
     (running.reopener().ask)(cause);
 }
@@ -709,6 +717,127 @@ fn garims_own_camera_is_never_the_one_reopened() {
     assert_eq!(count(&calls, |call| *call == Call::Open(root.node(1))), 0);
     let next = receivers[0].next_frame(Duration::ZERO);
     assert_eq!(kind_of(&next), Some(CaptureErrorKind::NotFound));
+}
+
+// --- a camera the user chose (`WhenGone::NotFound`) -------------------------------
+
+/// The other camera's answers at `video1`, as a fall-back would take them:
+/// the listing's open, then a whole open and stream.
+fn push_another_camera(calls: &Scripted) {
+    let other = camera_with_bus("usb-0000:00:14.0-2");
+    calls.push(Answer::Open(Ok(())));
+    calls.push(Answer::QueryCapability(Ok(other.capability())));
+    other.push_again(calls);
+}
+
+/// Opens `video0` under `WhenGone::NotFound` with a camera at `video1`,
+/// unplugs `video0`, asks `causes` as one merged request and checks that
+/// the reopen reported `NotFound` and opened nothing at `video1`.
+fn reports_not_found_when_gone(test: &str, causes: &[ReopenCause]) {
+    let root = Root::new(test, &[0, 1]);
+    let calls = Scripted::new();
+    Script::yuyv().push(&calls);
+    calls.push(until_woken());
+    push_another_camera(&calls);
+    spare_polls(&calls);
+    let held = holding(&calls, &until_woken());
+    let (running, mut receivers) = begin_with(&calls, &root, request_not_found(), TESTING);
+    wait_polls(&calls, 1);
+    root.unplug(0);
+    for &cause in causes {
+        ask(&running, cause);
+    }
+    drop(held);
+    wait_settled(&calls, 1);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(1))), 0);
+    assert_eq!(streams(&calls), 1);
+    let next = receivers[0].next_frame(Duration::ZERO);
+    assert_eq!(kind_of(&next), Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn when_gone_not_found_reports_not_found_on_a_user_reopen() {
+    let _one = one_at_a_time();
+    reports_not_found_when_gone("chosen-gone", &[User]);
+    // On Linux causes merge before the wake: a user's request merged into
+    // a pass asked for others is the same pass.
+    reports_not_found_when_gone(
+        "chosen-gone-merged",
+        &[Permission, User, ReopenCause::Device],
+    );
+}
+
+#[test]
+fn when_gone_not_found_reports_not_found_when_another_camera_answers_at_its_path() {
+    let _one = one_at_a_time();
+    let root = Root::new("chosen-at-path", &[0]);
+    let calls = Scripted::new();
+    Script::yuyv().push(&calls);
+    calls.push(until_woken());
+    camera_with_bus("usb-0000:00:14.0-2").push_camera(&calls);
+    push_another_camera(&calls);
+    spare_polls(&calls);
+    let (running, mut receivers) = begin_with(&calls, &root, request_not_found(), TESTING);
+    wait_polls(&calls, 1);
+    ask(&running, User);
+    wait_settled(&calls, 1);
+    // The first open and the check; no listing, no open of what it found.
+    let counted = (opens(&calls), set_formats(&calls), streams(&calls));
+    assert_eq!(counted, (2, 1, 1));
+    let next = receivers[0].next_frame(Duration::ZERO);
+    assert_eq!(kind_of(&next), Some(CaptureErrorKind::NotFound));
+}
+
+#[test]
+fn when_gone_not_found_still_reopens_the_same_camera_on_a_user_reopen() {
+    let _one = one_at_a_time();
+    let root = Root::new("chosen-present", &[0, 1]);
+    let calls = Scripted::new();
+    let script = Script::yuyv();
+    script.push(&calls);
+    calls.push(until_woken());
+    script.push_again(&calls);
+    push_frame(&calls, 1, FRAME, 0);
+    // After `video0`'s answers, so its reopen takes its own.
+    push_another_camera(&calls);
+    spare_polls(&calls);
+    let (running, mut receivers) = begin_with(&calls, &root, request_not_found(), TESTING);
+    wait_polls(&calls, 1);
+    ask(&running, User);
+    let _ = next_picture(&mut receivers[0]);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(0))), 2);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(1))), 0);
+    assert_eq!(streams(&calls), 2);
+}
+
+/// A refused user's reopen leaves the recorded node and identity as they
+/// were, so a device's request finds the chosen camera when it returns.
+#[test]
+fn when_gone_not_found_a_device_request_reopens_the_chosen_camera_when_it_returns() {
+    let _one = one_at_a_time();
+    let root = Root::new("chosen-returns", &[0, 1]);
+    let calls = Scripted::new();
+    let script = Script::yuyv();
+    script.push(&calls);
+    push_unplug(&calls);
+    calls.push(until_woken());
+    calls.push(until_woken());
+    script.push_again(&calls);
+    push_frame(&calls, 1, FRAME, 0);
+    // After `video0`'s answers, so its reopen takes its own.
+    push_another_camera(&calls);
+    spare_polls(&calls);
+    let (running, mut receivers) = begin_with(&calls, &root, request_not_found(), TESTING);
+    wait_parks(&calls, 1);
+    root.unplug(0);
+    ask(&running, User);
+    wait_parks(&calls, 2);
+    std::fs::write(root.node(0), b"").unwrap();
+    ask(&running, ReopenCause::Device);
+    let _ = next_picture(&mut receivers[0]);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(0))), 2);
+    assert_eq!(count(&calls, |call| *call == Call::Open(root.node(1))), 0);
+    assert_eq!(streams(&calls), 2);
 }
 
 #[test]

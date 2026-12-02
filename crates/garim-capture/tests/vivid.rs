@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use garim_capture::{
     Capture, CaptureRequest, DeviceId, FrameReceiver, ReopenCause, SystemCapture, V4l2Camera,
-    camera_diagnostics,
+    WhenGone, camera_diagnostics,
 };
 use garim_core::{CaptureErrorKind, CaptureGeneration, CaptureTime, FrameSize, Stage};
 
@@ -52,6 +52,7 @@ fn request() -> CaptureRequest {
         output_size: FrameSize::new(1280, 720).unwrap(),
         fps: NonZeroU32::new(30).unwrap(),
         consumers: NonZeroU8::MIN,
+        when_gone: WhenGone::OpenDefault,
     }
 }
 

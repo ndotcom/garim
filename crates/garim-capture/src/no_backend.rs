@@ -72,6 +72,7 @@ mod tests {
     use garim_core::FrameSize;
 
     use super::*;
+    use crate::capture::WhenGone;
 
     #[test]
     fn opening_a_camera_without_a_backend_is_fatal() {
@@ -79,6 +80,7 @@ mod tests {
             output_size: FrameSize::new(1280, 720).unwrap(),
             fps: NonZeroU32::new(30).unwrap(),
             consumers: NonZeroU8::MIN,
+            when_gone: WhenGone::OpenDefault,
         };
         let id = DeviceId(String::from("any"));
         assert_eq!(NoBackend.devices(), Err(NO_BACKEND));

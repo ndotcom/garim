@@ -47,7 +47,8 @@
 //!   and nothing is chosen under a dialog (the refused Quit's or the
 //!   confirmation below), by the app's own state.
 //! - An address is handed to the system only through [`Desktop::open`],
-//!   from one place ([`App::draw_sub`]), and never under a dialog.
+//!   from two places (About's rows in [`App::draw_sub`], the permission
+//!   panel's 카메라 설정 열기 in [`App::draw`]), and never under a dialog.
 //! - 그대로 보여주기, the one setting that sends a bare face (ADR-0004), is
 //!   stored only by its confirmation's 그대로 보여주기 button. Every other
 //!   way the confirmation closes (its other button, Escape, the backdrop,
@@ -546,6 +547,9 @@ impl App {
         // Either way the row and its button leave while that runs.
         if main.try_again && !self.dialog_open() {
             self.keeper.retry(RetryCause::User);
+        }
+        if main.open_camera_settings && !self.dialog_open() {
+            (self.open)(Address::CameraSettings);
         }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
@@ -1080,7 +1084,7 @@ fn paint(
         .fill(palette.bg_layer_default.color32())
         .inner_margin(Margin::symmetric(0, block))
         .show(ui, |ui| {
-            let main = main_view(ui, shown, strings);
+            let main = main_view(ui, shown, system, strings);
             (main, controls(ui, strings, user, pictures))
         })
         .inner;

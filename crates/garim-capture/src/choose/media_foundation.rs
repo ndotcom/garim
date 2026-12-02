@@ -124,6 +124,7 @@ mod tests {
 
     use super::Subtype::{Mjpg, Nv12, Yuy2};
     use super::*;
+    use crate::capture::WhenGone;
 
     fn native(subtype: Subtype, width: u32, height: u32, rate: (u32, u32)) -> NativeType {
         NativeType {
@@ -138,6 +139,7 @@ mod tests {
             output_size: FrameSize::new(1280, 720).unwrap(),
             fps: NonZeroU32::new(fps).unwrap(),
             consumers: NonZeroU8::new(2).unwrap(),
+            when_gone: WhenGone::OpenDefault,
         }
     }
 
