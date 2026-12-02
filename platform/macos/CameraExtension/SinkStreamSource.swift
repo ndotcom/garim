@@ -85,7 +85,9 @@ final class SinkStreamSource: NSObject, CMIOExtensionStreamSource {
 
     /// Any client may feed in this spike.
     func authorizedToStartStream(for client: CMIOExtensionClient) -> Bool {
-        let signingID = client.signingID
+        // `signingID` exists from macOS 13; before it the feeder is counted
+        // without one.
+        let signingID: String? = if #available(macOS 13.0, *) { client.signingID } else { nil }
         let pid = client.pid
         source.queue.async { [weak self] in
             guard let self else { return }
