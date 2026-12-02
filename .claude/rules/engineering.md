@@ -130,43 +130,48 @@ guess, or by picking the first thing that works.
 - When a fix is "try this", stop and find the cause; a guess that passes is
   not a fix.
 
-## Checks on a real camera
+## Development with a real camera
 
-- By default an agent judges output on synthetic input: generated
-  sequences, or a synthetic clip fed in as the camera.
-- When synthetic input cannot show the thing (real light, real motion, how
-  a meeting app draws the picture), an agent may look at real camera
-  output, under all of these:
-  - the developer at the machine has agreed in that session, knowing that a
-    screenshot the agent reads is sent to the model provider;
-  - only that developer is in the picture, with nobody else and nothing
-    private in view;
-  - the covered output is used; the raw frame only when the question is
-    about the raw frame;
-  - the capture lives in a scratch directory outside the repository and is
-    deleted when the check ends. It never goes into the repository,
-    fixtures, snapshots, logs, an issue or a pull request.
-- Development tools that open a camera to stream (the `spike_s3`
-  example's and the spike scripts' modes that start a stream) do so only
-  when the variable `GARIM_OPEN_REAL_CAMERA` holds its exact value;
-  without it they refuse before the device is opened to stream. Listing
-  the devices and their formats starts no stream and is not gated. An agent sets the variable only while the
-  maintainer has allowed real cameras. The maintainer allowed them on
-  2026-12-02, for agents in every lane, until withdrawn: runs that
-  record counts, timings and error kinds need nothing more. Looking at
-  a picture from a real camera still needs the conditions above.
-  On the development Mac the coordinator's session may also change
-  system settings and click system permission and approval prompts
-  (Garim's camera prompt, the camera extension's approval) where
-  Garim's work needs it (maintainer, 2026-12-03: the Mac holds nothing
-  sensitive and may be treated like a test guest); a lane session
-  asks the coordinator. What stays as it was: an agent types no
-  password, so a step that asks for one waits for the maintainer; a
+The premise (maintainer, 2026-12-03): Garim is developed on machines
+that hold nothing private. The development Mac and the test guests are
+treated as clean machines, and what a camera there sees is not treated
+as personal data to be guarded. A session that is ever run on a machine
+for which this is not true says so before it opens a camera.
+
+On that premise an agent in any lane works with a real camera as freely
+as with a synthetic clip, without asking:
+
+- It may open any camera, stream from it, and look at its picture, raw
+  or covered, with whoever and whatever is in view, as often as the work
+  needs. A picture an agent looks at is sent to the model provider; the
+  maintainer knows this and accepts it for these machines.
+- It may record frames and clips and keep them in a scratch directory
+  outside the repository for as long as the work needs them (measuring
+  the detector, comparing before and after, reproducing a fault), and
+  it removes them when that work is done.
+- Development tools that open a camera need no switch and no
+  permission. Where a tool still asks for the variable
+  `GARIM_OPEN_REAL_CAMERA`, an agent sets it; such a check may be
+  removed when the tool is next changed.
+- It may use published benchmark images and clips for measurement,
+  kept outside the repository; what may be downloaded follows each
+  set's licence (`licensing.md`), and nothing of it is bundled.
+- On the development Mac an agent may change system settings and click
+  system permission and approval prompts (Garim's camera prompt, the
+  camera extension's approval) where the work needs it. An agent types
+  no password, so a step that asks for one waits for the maintainer; a
   protection of the system is switched off only after the maintainer
-  has been told which one; and what was changed is recorded where the
-  run is reported.
-- This is about development only. The product still never stores or sends
-  a frame (`privacy-invariants.md`).
+  has been told which one; what was changed is recorded where the run
+  is reported.
+
+Two things are not development controls and stay:
+
+- A picture of a real person does not go into the repository, its
+  fixtures or snapshots, an issue or a pull request. The repository is
+  public, and its fixtures are synthetic or CC0 (`testing.md`,
+  `tests/fixtures/SOURCES.md`).
+- All of this is about development. The product still never stores or
+  sends a frame and never logs pixels (`privacy-invariants.md`).
 
 ## Documentation and comments
 

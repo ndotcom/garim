@@ -133,10 +133,10 @@ the lanes, the paths each owns and the session that holds each.
   packages, loading and unloading kernel modules, changing the guest's
   settings (maintainer, 2026-12-01 and again 2026-12-02). What was
   changed in a guest is recorded where the run is reported.
-- This is for the guests. On the Mac host the coordinator's session
-  may change system settings and click system prompts for Garim's work
-  (maintainer, 2026-12-03; `engineering.md`, "Checks on a real
-  camera"); `sudo` there asks for a password, which no agent types.
+- This is for the guests. On the Mac host an agent may change system
+  settings and click system prompts for Garim's work (maintainer,
+  2026-12-03; `engineering.md`, "Development with a real camera");
+  `sudo` there asks for a password, which no agent types.
 - A password is never typed by an agent, and the maintainer's and the
   Mac's are never read or stored either (a guest's own credentials: the
   last item of this list). When a guest
