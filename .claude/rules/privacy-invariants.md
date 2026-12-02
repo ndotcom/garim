@@ -26,9 +26,22 @@ that weakens one needs an ADR and explicit user approval.
   purpose, and the status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the
   background effect.
-- `Neutral`: start-up, device switch, resolution change, wake from sleep,
-  inference timeout or any `Err` on the hot path send a neutral frame until
-  the next processed frame. An error never falls through to the raw frame.
+- `Neutral`: start-up, device switch, resolution change, wake from sleep
+  or any `Err` on the hot path send a neutral frame until the next
+  processed frame. An error never falls through to the raw frame.
+  A loop that is late (no processed frame in time, and no error) may
+  send a frame that is at most one second old by its capture: either
+  again the last frame it already sent, unchanged, or a late frame
+  composed under the plan made for that same frame. It sends nothing by
+  this that the cover policy had not decided for that very frame. A
+  frame that shows the kept frame of "the last covered frame held still"
+  is neither held nor sent late beyond the usual limit. After an error,
+  panic, restart or start nothing is held: the next frame sent is one
+  that is not a resend (a pair's, or the neutral frame), and, if no new
+  pair is sent first, the neutral frame comes no later than the output
+  limit after the last attempt to send; after the bound it is the
+  neutral frame (maintainer, 2026-12-03; ADR-0004's amendment of that
+  day; built for macOS and Windows, not for Linux).
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at
@@ -62,7 +75,10 @@ that weakens one needs an ADR and explicit user approval.
   telling faces apart would be recognition.
 - Tests for every new vision/render feature include a "model returns
   nothing" case (expects the cover policy above) and a "model errors or
-  times out" case (expects the neutral frame).
+  reports a timeout" case (expects the neutral frame at once); the
+  output loop's hold of an already sent frame while the model does not
+  answer, and the neutral frame after the bound, are tested once in
+  `garim-app`'s pipeline tests.
 - What the cover is for (maintainer, 2026-12-03): Garim exists for how
   its user looks in front of others. A cover on something that is not a
   face, a cover that flickers, or a grey flash is a failure of that

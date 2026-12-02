@@ -44,7 +44,10 @@ send and 71 ms to a browser frame.
   only while younger than 333 ms, counted from when the host queued it, on
   a clock that counts sleep; after sleep, queued frames are dropped until
   the queue is empty. Otherwise the extension sends its placeholder. The
-  host's timestamp can shorten a frame's life, never extend it.
+  host's timestamp can shorten a frame's life, never extend it. (A host
+  that is alive and late may send a frame it already sent again, with a
+  new stamp, within its own bound: ADR-0004's amendment of 2026-12-03.
+  The extension's rule is unchanged.)
 - **Reader signal.** The extension pushes the number of reading clients as
   a custom device property (a string), from the stream's list of streaming
   clients, not from start and stop calls, which a killed reader never
