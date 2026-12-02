@@ -827,9 +827,12 @@ here. A reader's graph starting a real host has not been run.
   absent while a newer host runs and starts a second host at each run; a
   host started with the argument that finds another instance is to write
   one log line and end, with no window and no notice. That, and accepting
-  the argument at all, is the app's half, which does not exist yet: until
-  it does, a host started by the filter ends at once with a usage error,
-  and the reader shows the neutral frame for the allowance and then
+  the argument at all, is the app's half. Its first step exists (amended
+  on 2026-12-02): the app accepts the argument, takes the one-instance
+  lock and, until a host without a window is built, ends at once with one
+  log line and nothing shown (exit 0 whether the lock was free or held, 1
+  only if the lock could not be tried); until that host exists
+  the reader shows the neutral frame for the allowance and then
   "Garim is not running"; the installer writes the value only after the
   app's half exists, and "exists" means more than accepting the argument
   (amended on 2026-12-02; ADR-0019's note lists the gates: the silent
