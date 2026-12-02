@@ -37,6 +37,17 @@ A4-9.
 C4e, C3c (a lost permission prompt), the camera choice, K1c-3 (plan only
 until the maintainer is at the Mac), B1a.
 
+**UI** (2026-12-02, late). K1c-2, the app's half of "a reader starts
+Garim": K1c-2a merged (the argument accepted); K1c-2b (a host with no
+window, with the idle quit) after K1c-1 merges; the host that may not
+feed leaving before the instance check (ADR-0021, "Who may feed"), on a
+`pub` asked of the Windows lane; K2c (the "no camera" row); T3b (the
+Windows tray), step 1; K2b2a waits on a hands-on row.
+
+**Windows** (2026-12-02, late). The `pub` for the UI lane's check; #229
+(a stop from inside `Receive` racing a run); the measurements the UI
+lane's tray and windowless host will ask for.
+
 **Coordinator.** Phase 2: the scenarios through the whole loop; the
 real loop source (the capture clock and default device, a transport
 with no driver under ADR-0023, the source itself). macOS: the sink

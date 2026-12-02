@@ -418,10 +418,13 @@ breakaway; a host created that way lives under the consumer's job and ends
 with it if the job kills on close. It waits for nothing. If anything fails it
 clears the word, if the word still holds its stamp.
 
-The app's half (accepting `--started-by-camera`, and ending silently when
-another instance runs) is not built yet: until it is, a host the filter
-starts exits at once with a usage error, and the reader shows the neutral
-frame for the allowance and then "Garim is not running". The installer
+The app accepts `--started-by-camera` as its one argument, alone, in every
+build. Until a host without a window is built, such a start takes the
+one-instance lock, writes one log line and ends at once, with no window and
+nothing shown: exit code 0 whether it took the lock or another Garim holds
+it, 1 when the lock could not be tried. So a reader whose filter started the
+host shows the neutral frame for the allowance and then "Garim is not
+running". The installer
 writes the value only once every gate ADR-0019 lists for it is met (its note
 of 2026-12-02 on where the host is). userenv and user32 are loaded from System32
 when first needed; the DLLs import neither.
