@@ -60,6 +60,19 @@ instance's window forward is a later task and needs its own row here
 (maintainer, 2026-12-02; LinuxBroadcast guards with a lock file and
 activates over a bus name, `crates/app/src/lock.rs`).
 
+Garim's two programs on Linux, the host and the camera helper
+(ADR-0022), read each other's presence from locks and from nothing
+else: beside the host's one-instance lock the configuration directory
+holds the helper's own one-instance lock and, with the resting state, a
+lock the helper holds while it holds Garim Camera's writer stream. Each
+is an empty file that carries one fact, held or not; nothing is read
+from or written to any of them, and a process that dies frees its lock
+through the kernel. The helper also probes the host's lock (a shared,
+non-blocking try, let go at once) to know whether a host runs. (Entered
+on 2026-12-02 on the maintainer's word to proceed, the wording to be
+reviewed by them. Considered and not taken: a socket between the two,
+which would be a channel; signalling by process id.)
+
 Handing a web or mail address to the system's browser or mail client is a
 request to an operating-system service; Garim opens no connection.
 

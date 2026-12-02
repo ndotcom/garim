@@ -147,6 +147,16 @@ private:
   Filter(const Filter &) = delete;
   Filter &operator=(const Filter &) = delete;
 
+  // format_ and interval_ in one word for QueryAccept: the entry in the low
+  // eight bits, the interval above them.
+  static constexpr uint64_t pack_stream_type(Format format,
+                                             REFERENCE_TIME interval) noexcept {
+    return (static_cast<uint64_t>(interval) << 8) |
+           static_cast<uint64_t>(format);
+  }
+  static_assert(static_cast<uint64_t>(kMaxInterval) < (uint64_t{1} << 56),
+                "the largest interval fits above the entry's eight bits");
+
   HRESULT pause_locked() noexcept;
   // True when called on the streaming thread itself, which it then did not
   // join.
@@ -190,6 +200,24 @@ private:
   ComPtr<IMemAllocator> allocator_;
   Format format_ = Format::I420;
   REFERENCE_TIME interval_ = kDefaultInterval;
+  // Not guarded by lock_: read by QueryAccept, which takes no lock (a
+  // renderer may ask from inside the allocator's Commit, which runs under
+  // lock_). Both are sequentially consistent; not to be relaxed: QueryAccept
+  // loads committed_ before stream_type_. stream_type_ changes only while
+  // state_ is Stopped, the Filter Graph Manager serialising connection and
+  // state changes; a reconnection while a joined stop still waits (state
+  // already Stopped, committed_ not yet down) is an older gap of Connect and
+  // SetFormat, which check only the state, and is not widened here.
+  //
+  // Allocator commitments in force: one from just before Commit on a step
+  // out of Stopped (also with no allocator) until after the Decommit, and
+  // the join where there is one, of the stop that ended it. Above zero,
+  // QueryAccept admits only the stream's type.
+  std::atomic<int32_t> committed_{0};
+  // format_ and interval_ (pack_stream_type), stored wherever they change
+  // (try_connect, SetFormat), under lock_. Initialised from the two members
+  // above.
+  std::atomic<uint64_t> stream_type_{pack_stream_type(format_, interval_)};
   UniqueHandle thread_;
   // Of thread_, set by Run and cleared by Stop (atomic for the assertion in
   // Release, which reads it without the lock).

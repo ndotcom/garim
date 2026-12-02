@@ -1,0 +1,15 @@
+[package]
+name = "garim-camera-helper"
+description = "Garim's Linux camera helper: holds Garim Camera's device while no host feeds it (ADR-0022)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+garim-vcam.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

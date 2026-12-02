@@ -245,7 +245,7 @@ fn variant_counts() -> [(usize, usize); 8] {
         | EmojiChoice::Panda => 6,
     };
     let face_lost = |it: FaceLost| match it {
-        FaceLost::Blur | FaceLost::Cover | FaceLost::AsIs => 3,
+        FaceLost::Blur | FaceLost::Cover | FaceLost::Freeze | FaceLost::AsIs => 4,
     };
     let fill = |it: WholeFrameFill| match it {
         WholeFrameFill::Solid | WholeFrameFill::Image => 2,
@@ -258,7 +258,8 @@ fn variant_counts() -> [(usize, usize); 8] {
     let face_lost_setting = |it: FaceLostSetting| match it {
         FaceLostSetting::StrongBlur
         | FaceLostSetting::WholeFrameCover(_)
-        | FaceLostSetting::ShowAsIs => 3,
+        | FaceLostSetting::ShowAsIs
+        | FaceLostSetting::Freeze => 4,
     };
     [
         (style(ALL_STYLES[0]), ALL_STYLES.len()),
@@ -327,9 +328,9 @@ fn every_combination() -> Vec<UserSettings> {
 #[test]
 fn every_value_round_trips() {
     // Every combination through the file's text form, in memory: a save
-    // syncs to disk, which for all 2592 takes minutes on macOS.
+    // syncs to disk, which for all 3456 takes minutes on macOS.
     let all = every_combination();
-    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 3 * 2 * 3);
+    assert_eq!(all.len(), 4 * 6 * 3 * 6 * 4 * 2 * 3);
     for settings in all {
         assert_eq!(settings_from(&text_form(&settings)), settings);
     }
@@ -465,6 +466,7 @@ fn file_names_match_the_module_doc() {
         ("face-lost", "as-is"),
         ("face-lost", "blur"),
         ("face-lost", "cover"),
+        ("face-lost", "freeze"),
         ("face-lost-fill", "image"),
         ("face-lost-fill", "solid"),
         ("margin", "generous"),
@@ -638,6 +640,7 @@ fn pipeline_settings_follow_the_user_settings() {
             colour: Swatch::Blue.bgr(),
             mosaic: MosaicSize::Coarse,
             emoji: EmojiChoice::Panda,
+            keep_covered: false,
         }
     );
     for (face_lost, fill, expected) in [
@@ -656,6 +659,11 @@ fn pipeline_settings_follow_the_user_settings() {
             WholeFrameFill::Image,
             FaceLostSetting::ShowAsIs,
         ),
+        (
+            FaceLost::Freeze,
+            WholeFrameFill::Image,
+            FaceLostSetting::Freeze,
+        ),
     ] {
         let settings = UserSettings {
             face_lost,
@@ -663,5 +671,53 @@ fn pipeline_settings_follow_the_user_settings() {
             ..UserSettings::default()
         };
         assert_eq!(settings.pipeline(true).face_lost, expected);
+    }
+}
+
+/// The cover keeps a frame (and holds the memory for it) only for the
+/// freeze: `keep_covered` is true exactly for it, whatever the fill and
+/// whether or not a picture exists.
+#[test]
+fn keep_covered_is_set_exactly_for_the_freeze() {
+    for face_lost in ALL_FACE_LOST {
+        for fill in ALL_FILLS {
+            for picture in [false, true] {
+                let settings = UserSettings {
+                    face_lost,
+                    face_lost_fill: fill,
+                    ..UserSettings::default()
+                };
+                let keep = settings.pipeline(picture).render.keep_covered;
+                assert_eq!(keep, face_lost == FaceLost::Freeze, "{face_lost:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_freeze_is_stored_as_freeze_and_read_back() {
+    let scratch = Scratch::new("freeze");
+    let settings = UserSettings {
+        face_lost: FaceLost::Freeze,
+        ..UserSettings::default()
+    };
+    save(&scratch.file(), &settings).unwrap();
+    assert_eq!(
+        table_of(&scratch.file())
+            .get("face-lost")
+            .and_then(|v| v.as_str()),
+        Some("freeze")
+    );
+    assert_eq!(load(&scratch.file()).face_lost, FaceLost::Freeze);
+}
+
+#[test]
+fn an_unknown_face_lost_value_reads_as_blur() {
+    let scratch = Scratch::new("unknown-face-lost");
+    for text in ["frozen", "Freeze", "still", ""] {
+        fs::write(scratch.file(), format!("face-lost = \"{text}\"\n")).unwrap();
+        let (settings, warnings) = warnings_during(|| load(&scratch.file()));
+        assert_eq!(settings.face_lost, FaceLost::Blur, "{text:?}");
+        assert_eq!(warnings.len(), 1, "{text:?}: {warnings:?}");
     }
 }

@@ -4,24 +4,32 @@
 //! system calls; the unit tests script both traits, which is the only way to
 //! test the readings of each `errno` without a kernel. [`Creator`] and
 //! [`ControlDevice`] are the same seam for creating the device (`create`),
-//! [`RealCreator`] and [`RealControl`] their system calls.
+//! [`RealCreator`] and [`RealControl`] their system calls. [`HelperSystem`]
+//! is the seam of the camera helper (`helper`), [`RealHelper`] its system
+//! calls: inotify, `poll`, the keep-alive descriptor, the host's lock and
+//! the spawn.
 //!
 //! Invariants: no video node is opened unless its sysfs `name` was just
-//! read as the label; a node closes when dropped; nothing here logs a path,
-//! a buffer address or a byte of a picture.
+//! read as the label (the helper's keep-alive descriptor opens the node
+//! `ensure_device` named by that label); a node closes when dropped;
+//! nothing here logs a path, a buffer address or a byte of a picture.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
 
+use super::create::{EnsureError, Ensured};
 use super::sys;
+use crate::camera::VirtualCamera;
 
 /// An `errno` value a call failed with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +102,12 @@ pub(super) trait Nodes {
     /// The loaded module's `/sys/module/v4l2loopback/version`, read into a
     /// buffer on the stack; the `errno` when it cannot be read.
     fn module_version(&mut self) -> Result<ModuleVersion, Errno>;
+    /// Whether Garim's camera helper holds its "holding" lock: the lock
+    /// file opened read-only (never made) and tried with a shared,
+    /// non-blocking `flock`, released by closing. `false` when the file is
+    /// missing, the lock was obtained, the probe failed, or the nodes were
+    /// built without the lock's path (the helper's own camera).
+    fn helper_holds(&mut self) -> bool;
 }
 
 /// The text of the module's `version` attribute: at most 64 bytes, less
@@ -324,9 +338,24 @@ fn read_attribute(path: &Path, buffer: &mut [u8; 64]) -> Result<usize, Errno> {
 /// The system's nodes. Used by `start` only (the take); a send never scans
 /// or opens a node, so the stack-built paths below keep a scan cheap
 /// rather than serving a per-frame path.
-pub(super) struct RealNodes;
+pub(super) struct RealNodes {
+    /// The helper's holding lock (`crate::helper::LockPaths::holding`);
+    /// `None` for the helper's own camera, which must never read its own
+    /// exclusive lock as "the helper holds" (a shared try on a second open
+    /// of the file is refused within one process too).
+    holding_lock: Option<PathBuf>,
+    /// The `errno` of the last failed probe logged, so it is logged once.
+    probe_trouble: Option<Errno>,
+}
 
 impl RealNodes {
+    pub(super) fn new(holding_lock: Option<PathBuf>) -> RealNodes {
+        RealNodes {
+            holding_lock,
+            probe_trouble: None,
+        }
+    }
+
     /// Whether `video<number>`'s `name` is `label`, read into a buffer on
     /// the stack: no allocation, and no node is opened. `ENOENT` or
     /// `ENODEV` when the entry is gone.
@@ -385,6 +414,51 @@ impl Nodes for RealNodes {
         let len = read_attribute(Path::new(MODULE_VERSION), &mut contents)?;
         Ok(ModuleVersion::new(contents, len))
     }
+
+    /// One `open`, one `flock` and one `close`, on every pass while the
+    /// host rests. `std` builds the C string of a path under 384 bytes on
+    /// the stack (`run_path_with_cstr`), so such a probe allocates nothing.
+    fn helper_holds(&mut self) -> bool {
+        let Some(path) = &self.holding_lock else {
+            return false;
+        };
+        match probe_lock(path) {
+            Probe::Yes => true,
+            Probe::No => {
+                self.probe_trouble = None;
+                false
+            }
+            Probe::Unknown(errno) => {
+                if self.probe_trouble != Some(errno) {
+                    tracing::info!(
+                        errno = errno.0,
+                        "the camera helper's lock cannot be probed; counted as not holding"
+                    );
+                    self.probe_trouble = Some(errno);
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Whether another open of `path` holds a `flock` on it: the file opened
+/// read-only (never made) and tried with a shared lock, the kind of lock
+/// the host and the helper hold (`std`'s `try_lock` is `flock` on Linux,
+/// and `flock` and `fcntl` locks do not see each other, `flock(2)`).
+/// `flock` has no probe that does not take: for the instant until the file
+/// closes here an exclusive try of the lock's owner is refused, which its
+/// own retries absorb. A missing file is `No`.
+fn probe_lock(path: &Path) -> Probe {
+    match File::open(path) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => Probe::No,
+            Err(TryLockError::WouldBlock) => Probe::Yes,
+            Err(TryLockError::Error(error)) => Probe::Unknown(errno_of(&error)),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Probe::No,
+        Err(error) => Probe::Unknown(errno_of(&error)),
+    }
 }
 
 /// The system, for creating Garim Camera's device; the scan and the
@@ -395,7 +469,7 @@ impl Creator for RealCreator {
     type Control = RealControl;
 
     fn labelled(&mut self, found: &mut NodeNumbers) -> Result<(), Errno> {
-        RealNodes.labelled(super::take::LABEL, found)
+        RealNodes::new(None).labelled(super::take::LABEL, found)
     }
 
     fn module_loaded(&mut self) -> bool {
@@ -403,7 +477,7 @@ impl Creator for RealCreator {
     }
 
     fn module_version(&mut self) -> Result<ModuleVersion, Errno> {
-        RealNodes.module_version()
+        RealNodes::new(None).module_version()
     }
 
     fn open_control(&mut self) -> Result<RealControl, Errno> {
@@ -570,8 +644,10 @@ impl RealNode {
 ///
 /// No `MADV_DONTFORK`: the product never forks; its one process call on
 /// Linux is an `exec` at start-up, which drops every mapping, and the
-/// device is opened `O_CLOEXEC`. A later `Command::spawn` duplicates no
-/// mapping only while `std` takes its `posix_spawn` path (not with
+/// device is opened `O_CLOEXEC`. The camera helper's start of the host
+/// (`RealHelper::start_host`, while it may hold these maps) is a plain
+/// `Command::spawn` with none of the options below. A `Command::spawn`
+/// duplicates no mapping only while `std` takes its `posix_spawn` path (not with
 /// `pre_exec`, a uid, gid, groups, chroot, or a changed `PATH` with a
 /// program that is not a path: `library/std/src/sys/process/unix/unix.rs`
 /// at 1f67e1b8), so whoever adds one adds `MADV_DONTFORK` to these maps
@@ -809,6 +885,38 @@ impl Node for RealNode {
     }
 }
 
+/// The keep-alive descriptor of the camera helper.
+impl RealNode {
+    /// `video<number>` opened read-only and non-blocking (`DQEVENT` then
+    /// answers `ENOENT` when nothing is pending): an opener that never
+    /// writes, maps or streams, which keeps the module from freeing the
+    /// device's buffers and receives its usage event (measured on 0.15.0
+    /// and 0.15.3: a read-only opener may subscribe and read controls).
+    fn open_read_only(number: u32) -> Result<RealNode, Errno> {
+        let path = StackPath::new(format_args!("/dev/video{number}"))?;
+        // `std` adds `O_CLOEXEC` itself, so a started host inherits none.
+        let file = retrying(|| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path.path())
+        })?;
+        Ok(RealNode {
+            maps: Vec::new(),
+            file,
+        })
+    }
+
+    /// `VIDIOC_G_CTRL`: the control's value.
+    fn control(&self, id: u32) -> Result<i32, Errno> {
+        let mut control = sys::Control { id, value: 0 };
+        let arg = ptr::from_mut(&mut control);
+        // SAFETY: as `format_call`, for a live, exclusive `v4l2_control`.
+        retrying(|| unsafe { sys::VIDIOC_G_CTRL.ioctl(&self.file, arg) })?;
+        Ok(control.value)
+    }
+}
+
 /// The capture side, as a camera client calls it, for the ignored device
 /// tests only (`device_tests`): they need a reader that maps, queues,
 /// streams and dequeues by raw calls to see what the module hands out.
@@ -861,13 +969,729 @@ impl RealNode {
     }
 }
 
+// --- the camera helper's seam ----------------------------------------------
+
+/// Why [`HelperSystem::take`] did not take the device.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Taken {
+    /// Another writer holds it, or its buffers are busy.
+    Held,
+    /// Every other refusal of the take.
+    Refused,
+}
+
+/// Whether a host runs, read from its one-instance lock (ADR-0010).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Probe {
+    Yes,
+    No,
+    /// The lock could not be probed: the `errno`.
+    Unknown(Errno),
+}
+
+/// What a try of the helper's holding lock found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LockTry {
+    /// The helper holds it now (or held it already).
+    Held,
+    /// Another open holds it: a host's probe, for the length of two system
+    /// calls.
+    WouldBlock,
+    /// It could not be tried (the directory unreadable, no `flock` there):
+    /// the `errno`.
+    Unavailable(Errno),
+}
+
+/// What one read of the watches saw; several can be set at once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct Changes {
+    /// A `video*` node or the control node was made, changed, closed after
+    /// writing, or removed in `/dev`.
+    pub(super) dev: bool,
+    /// The watched node was closed.
+    pub(super) node: bool,
+    /// The host's lock file was made or closed after writing.
+    pub(super) host_lock: bool,
+}
+
+impl Changes {
+    const ALL: Changes = Changes {
+        dev: true,
+        node: true,
+        host_lock: true,
+    };
+}
+
+/// What woke the helper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Wake {
+    /// The usage event: readers now streaming (0 or 1).
+    Count(u32),
+    Changed(Changes),
+    /// The bound given to [`HelperSystem::wait`] has passed.
+    Deadline,
+    /// The node's watch or the keep-alive descriptor was lost: the
+    /// `errno`, or `EIO` for an error the descriptor reported.
+    WatchLost(Errno),
+}
+
+/// What the camera helper needs of the system. Nothing here decides; the
+/// decisions are `helper`'s.
+pub(super) trait HelperSystem {
+    /// [`super::ensure_device`].
+    fn ensure(&mut self) -> Result<Ensured, EnsureError>;
+    /// Opens the keep-alive descriptor on node `number` (read-only,
+    /// subscribed to the usage event with its initial value), places the
+    /// watch on the node, and answers the initial count. Replaces an
+    /// earlier watch.
+    fn watch(&mut self, number: u32) -> Result<u32, Errno>;
+    /// Removes the node's watch and closes the keep-alive descriptor.
+    fn unwatch(&mut self);
+    /// Whether `video<number>`'s sysfs entry still carries the label.
+    fn labelled(&mut self, number: u32) -> bool;
+    /// Whether a writer holds the device's stream: its sysfs `state`
+    /// reads `capture` and `keep_format`, read on the keep-alive
+    /// descriptor, is 0. Opens nothing.
+    fn writer_holds(&mut self, number: u32) -> Result<bool, Errno>;
+    /// Takes the device as the host's writer does and sends nothing.
+    fn take(&mut self) -> Result<(), Taken>;
+    /// Lets the taken device go.
+    fn stop(&mut self);
+    /// Takes the helper's holding lock (exclusive, non-blocking; the file
+    /// made if missing). Idempotent: while it is held, `Held` with nothing
+    /// opened.
+    fn hold_lock(&mut self) -> LockTry;
+    /// Releases the holding lock, if held.
+    fn release_lock(&mut self);
+    fn host_running(&mut self) -> Probe;
+    /// Whether a host this helper started is still running (not yet
+    /// reaped), whether or not it has taken its lock.
+    fn started_host_running(&mut self) -> bool;
+    fn start_host(&mut self) -> Result<(), Errno>;
+    /// Waits for the next thing, never past `until`.
+    fn wait(&mut self, until: Option<Instant>) -> Wake;
+    fn now(&mut self) -> Instant;
+}
+
+/// Whether a writer holds the stream, from the sysfs `state` attribute's
+/// text and, only when it reads `capture`, `keep_format`. The module shows
+/// `capture` while a writer streams or `keep_format` is set
+/// (`attr_show_state`, v4l2loopback `v4l2loopback.c` at v0.15.4; measured
+/// on 0.15.0 and 0.15.3: `output` exactly while neither); `keep_format` 1
+/// is "not held", because a device another program left with it set and
+/// no writer must still be taken (the take clears it).
+pub(super) fn writer_holds_from(
+    state: &[u8],
+    keep_format: impl FnOnce() -> Result<i32, Errno>,
+) -> Result<bool, Errno> {
+    if !name_matches(state, "capture") {
+        return Ok(false);
+    }
+    Ok(keep_format()? == 0)
+}
+
+/// The watch descriptors of the helper's inotify instance and the name
+/// of the host's lock file.
+pub(super) struct Watches {
+    pub(super) dev: i32,
+    pub(super) node: Option<i32>,
+    pub(super) dir: Option<i32>,
+    pub(super) lock_name: OsString,
+}
+
+/// What one read of the inotify descriptor said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct WatchRead {
+    pub(super) changes: Changes,
+    /// The kernel dropped the node's watch (`IN_IGNORED`, or the node was
+    /// deleted).
+    pub(super) node_lost: bool,
+    /// The kernel dropped the configuration directory's watch.
+    pub(super) dir_lost: bool,
+    /// The kernel dropped the watch on `/dev`.
+    pub(super) dev_lost: bool,
+}
+
+/// The size of `struct inotify_event` before its name (16, asserted in
+/// `sys`).
+const INOTIFY_HEADER: usize = size_of::<libc::inotify_event>();
+
+impl Watches {
+    /// The events in `bytes`, whole `inotify_event` records as `read`
+    /// returns them; a truncated record at the end is ignored.
+    pub(super) fn read(&self, bytes: &[u8]) -> WatchRead {
+        let mut seen = WatchRead::default();
+        let mut rest = bytes;
+        while let Some((header, after)) = rest.split_first_chunk::<INOTIFY_HEADER>() {
+            let word = |at: usize| [header[at], header[at + 1], header[at + 2], header[at + 3]];
+            let wd = i32::from_ne_bytes(word(0));
+            let mask = u32::from_ne_bytes(word(4));
+            let len = usize::try_from(u32::from_ne_bytes(word(12))).unwrap_or(usize::MAX);
+            let Some((name, next)) = after.split_at_checked(len) else {
+                break;
+            };
+            let end = name
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(name.len());
+            self.note(&mut seen, wd, mask, &name[..end]);
+            rest = next;
+        }
+        seen
+    }
+
+    fn note(&self, seen: &mut WatchRead, wd: i32, mask: u32, name: &[u8]) {
+        let lost = mask & sys::IN_IGNORED != 0;
+        if mask & sys::IN_Q_OVERFLOW != 0 {
+            // A lost event may have been the directory's removal or
+            // rename: its watch is placed again (on the same directory the
+            // kernel answers the same descriptor).
+            seen.changes = Changes::ALL;
+            seen.dir_lost = true;
+        } else if self.node == Some(wd) {
+            seen.node_lost |= lost || mask & sys::IN_DELETE_SELF != 0;
+            seen.changes.node = true;
+        } else if self.dir == Some(wd) {
+            // A renamed directory keeps its watch and gives no
+            // `IN_IGNORED`, so its move is a loss too.
+            let gone = lost || mask & (sys::IN_MOVE_SELF | sys::IN_DELETE_SELF) != 0;
+            seen.dir_lost |= gone;
+            seen.changes.host_lock |= gone || name == self.lock_name.as_bytes();
+        } else if self.dev == wd {
+            seen.dev_lost |= lost;
+            seen.changes.dev |= lost || name.starts_with(b"video") || name == b"v4l2loopback";
+        }
+    }
+}
+
+/// What the helper watches in `/dev`: a node made, its group or mode set
+/// (udev's rule), a close after writing (another creator's control node),
+/// a node removed.
+const DEV_EVENTS: u32 = sys::IN_CREATE | sys::IN_ATTRIB | sys::IN_DELETE | sys::IN_CLOSE_WRITE;
+/// On the node: closes only (an open changes nothing the helper reads).
+const NODE_EVENTS: u32 = sys::IN_CLOSE_WRITE | sys::IN_CLOSE_NOWRITE | sys::IN_DELETE_SELF;
+/// In the configuration directory: the host's lock made, or closed by a
+/// host that opened it for writing (its exit or death). The helper's own
+/// read-only probe closes it without writing, which is not watched. And
+/// the directory itself moved or removed, to watch the path again.
+const DIR_EVENTS: u32 =
+    sys::IN_CREATE | sys::IN_CLOSE_WRITE | sys::IN_MOVE_SELF | sys::IN_DELETE_SELF;
+/// The most usage events read per wake (see `EVENTS_PER_SEND` in `mod`).
+const EVENTS_PER_WAKE: usize = 4;
+
+fn last_errno() -> Errno {
+    errno_of(&io::Error::last_os_error())
+}
+
+/// A new inotify instance, close-on-exec and non-blocking.
+fn inotify_init() -> Result<File, Errno> {
+    // SAFETY: no pointer is passed; the call makes a new descriptor.
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if fd < 0 {
+        return Err(last_errno());
+    }
+    // SAFETY: `fd` was just returned by `inotify_init1` and nothing else
+    // owns it.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// `inotify_add_watch` of `path` for `mask`; the watch descriptor.
+fn add_watch(inotify: &File, path: &Path, mask: u32) -> Result<i32, Errno> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Errno(libc::EINVAL))?;
+    // SAFETY: `inotify` is an open inotify descriptor and `path` a live C
+    // string the kernel only reads.
+    let wd = unsafe { libc::inotify_add_watch(inotify.as_raw_fd(), path.as_ptr(), mask) };
+    if wd < 0 { Err(last_errno()) } else { Ok(wd) }
+}
+
+fn remove_watch(inotify: &File, wd: i32) {
+    // SAFETY: no pointer; a watch already gone answers `EINVAL`, ignored.
+    let _ = unsafe { libc::inotify_rm_watch(inotify.as_raw_fd(), wd) };
+}
+
+/// `poll` of the inotify descriptor for input and of the keep-alive
+/// descriptor, when there is one, for the usage event (`POLLPRI`); the
+/// `revents` of each. `timeout` in milliseconds, -1 for none.
+fn poll(inotify: &File, keep_alive: Option<&File>, timeout: i32) -> Result<(i16, i16), Errno> {
+    let entry = |file: &File, events| libc::pollfd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    let mut fds = [entry(inotify, libc::POLLIN), entry(inotify, 0)];
+    let mut count: libc::nfds_t = 1;
+    if let Some(file) = keep_alive {
+        fds[1] = entry(file, libc::POLLPRI);
+        count = 2;
+    }
+    // SAFETY: `fds` is a live array of at least `count` `pollfd`s, each
+    // naming an open descriptor; the kernel writes only their `revents`.
+    let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout) };
+    if ready < 0 {
+        return Err(last_errno());
+    }
+    Ok((fds[0].revents, if count == 2 { fds[1].revents } else { 0 }))
+}
+
+/// Milliseconds from now until `until`, rounded up so a wake is never
+/// early; -1 for no bound.
+fn timeout_ms(until: Option<Instant>) -> i32 {
+    let Some(until) = until else {
+        return -1;
+    };
+    let left = until.saturating_duration_since(Instant::now());
+    let ms = left
+        .as_nanos()
+        .div_ceil(Duration::from_millis(1).as_nanos());
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
+/// The newest usage count pending on `node` (0 or 1, as the transport
+/// reads it), or `None` when no usage event was pending.
+fn newest_count(node: &RealNode) -> Option<u32> {
+    let mut newest = None;
+    for _ in 0..EVENTS_PER_WAKE {
+        match node.next_event() {
+            Ok(Some(event))
+                if event.kind == sys::USAGE_UPSTREAM || event.kind == sys::USAGE_UBUNTU =>
+            {
+                newest = Some(u32::from(event.count != 0));
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(errno) => {
+                tracing::trace!(errno = errno.0, "reading the usage event failed");
+                break;
+            }
+        }
+    }
+    newest
+}
+
+/// Subscribes `node` to the usage event under either id; `EINVAL` when the
+/// module knows neither (as the take's `listen`).
+fn subscribe_usage(node: &RealNode) -> Result<(), Errno> {
+    let mut subscribed = false;
+    for event in [sys::USAGE_UPSTREAM, sys::USAGE_UBUNTU] {
+        match node.subscribe(event) {
+            Ok(()) => subscribed = true,
+            Err(Errno(libc::EINVAL)) => {}
+            Err(errno) => return Err(errno),
+        }
+    }
+    if subscribed {
+        Ok(())
+    } else {
+        Err(Errno(libc::EINVAL))
+    }
+}
+
+/// The helper's holding lock: the open file while it is held; closing it
+/// releases the lock.
+pub(super) struct HoldingLock {
+    path: PathBuf,
+    file: Option<File>,
+}
+
+impl HoldingLock {
+    pub(super) fn new(path: PathBuf) -> HoldingLock {
+        HoldingLock { path, file: None }
+    }
+
+    /// The file opened (made if missing, never truncated: it is empty and
+    /// stays so, as the instance locks are) and locked exclusively without
+    /// blocking. While held, `Held` with nothing opened: a second open
+    /// would meet this one's own lock and read as contention for ever.
+    pub(super) fn hold(&mut self) -> LockTry {
+        if self.file.is_some() {
+            return LockTry::Held;
+        }
+        let opened = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => return LockTry::Unavailable(errno_of(&error)),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                self.file = Some(file);
+                LockTry::Held
+            }
+            Err(TryLockError::WouldBlock) => LockTry::WouldBlock,
+            Err(TryLockError::Error(error)) => LockTry::Unavailable(errno_of(&error)),
+        }
+    }
+
+    pub(super) fn release(&mut self) {
+        self.file = None;
+    }
+}
+
+/// The system of the camera helper. Every descriptor is opened
+/// close-on-exec, so a started host inherits none of them.
+pub(super) struct RealHelper {
+    /// The one camera the helper takes the device with for its whole life,
+    /// so its own dedupe of log lines works.
+    camera: super::LoopbackCamera,
+    inotify: File,
+    watches: Watches,
+    /// The directory of the host's lock, to watch it again.
+    lock_dir: PathBuf,
+    host_lock: PathBuf,
+    holding: HoldingLock,
+    keep_alive: Option<RealNode>,
+    host: Vec<OsString>,
+    /// Started hosts not yet reaped.
+    children: Vec<Child>,
+}
+
+impl RealHelper {
+    /// Watches `/dev` and the directory of `host_lock`, which must exist.
+    /// Only a failed inotify instance or watch on `/dev` is an error: a
+    /// directory that cannot be watched leaves the host's lock probed at
+    /// every evaluation and the host's writer still waking the helper, with
+    /// one warning. PipeWire's V4L2 monitor does the same: a failed
+    /// `inotify_init1` ends its monitor, a failed watch leaves that one node
+    /// unwatched (`spa/plugins/v4l2/v4l2-udev.c` at b7779e8, L485-486 and
+    /// L608-609; L102 and L107).
+    pub(super) fn new(
+        camera: super::LoopbackCamera,
+        host: Vec<OsString>,
+        host_lock: PathBuf,
+        holding_lock: PathBuf,
+    ) -> Result<RealHelper, Errno> {
+        let (Some(lock_dir), Some(lock_name)) = (host_lock.parent(), host_lock.file_name()) else {
+            return Err(Errno(libc::EINVAL));
+        };
+        let lock_dir = lock_dir.to_path_buf();
+        let inotify = inotify_init()?;
+        let dev = add_watch(&inotify, Path::new("/dev"), DEV_EVENTS)?;
+        let dir = add_watch(&inotify, &lock_dir, DIR_EVENTS)
+            .inspect_err(|errno| {
+                tracing::warn!(
+                    errno = errno.0,
+                    "the configuration directory cannot be watched; the host's lock is still probed"
+                );
+            })
+            .ok();
+        Ok(RealHelper {
+            camera,
+            watches: Watches {
+                dev,
+                node: None,
+                dir,
+                lock_name: lock_name.to_os_string(),
+            },
+            inotify,
+            lock_dir,
+            host_lock,
+            holding: HoldingLock::new(holding_lock),
+            keep_alive: None,
+            host,
+            children: Vec::new(),
+        })
+    }
+
+    /// Reaps the started hosts that have ended.
+    fn reap(&mut self) {
+        self.children.retain_mut(|child| match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(status)) => {
+                tracing::info!(code = status.code(), "a started host ended");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(
+                    errno = errno_of(&error).0,
+                    "waiting for a started host failed"
+                );
+                false
+            }
+        });
+    }
+
+    /// Everything pending on the inotify descriptor; the watches the kernel
+    /// dropped on `/dev` and on the configuration directory are made again
+    /// here (the directory first), and the node's is answered as lost.
+    fn read_watches(&mut self) -> Option<Wake> {
+        let mut seen = WatchRead::default();
+        let mut buffer = [0u8; 4096];
+        loop {
+            match (&self.inotify).read(&mut buffer) {
+                Ok(0) => break,
+                Ok(len) => {
+                    let read = self.watches.read(&buffer[..len]);
+                    seen.changes.dev |= read.changes.dev;
+                    seen.changes.node |= read.changes.node;
+                    seen.changes.host_lock |= read.changes.host_lock;
+                    seen.node_lost |= read.node_lost;
+                    seen.dir_lost |= read.dir_lost;
+                    seen.dev_lost |= read.dev_lost;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        self.watch_again(seen);
+        if seen.node_lost {
+            return Some(Wake::WatchLost(Errno(libc::ENODEV)));
+        }
+        (seen.changes != Changes::default()).then_some(Wake::Changed(seen.changes))
+    }
+
+    fn watch_again(&mut self, seen: WatchRead) {
+        if seen.dev_lost {
+            match add_watch(&self.inotify, Path::new("/dev"), DEV_EVENTS) {
+                Ok(wd) => self.watches.dev = wd,
+                Err(errno) => tracing::warn!(errno = errno.0, "watching /dev again failed"),
+            }
+        }
+        if seen.dir_lost {
+            // A moved directory keeps its old watch; it goes first.
+            if let Some(old) = self.watches.dir.take() {
+                remove_watch(&self.inotify, old);
+            }
+            let made = fs::create_dir_all(&self.lock_dir).map_err(|error| errno_of(&error));
+            match made.and_then(|()| add_watch(&self.inotify, &self.lock_dir, DIR_EVENTS)) {
+                Ok(wd) => self.watches.dir = Some(wd),
+                Err(errno) => tracing::warn!(
+                    errno = errno.0,
+                    "watching the configuration directory again failed"
+                ),
+            }
+        }
+    }
+}
+
+impl HelperSystem for RealHelper {
+    fn ensure(&mut self) -> Result<Ensured, EnsureError> {
+        super::ensure_device()
+    }
+
+    fn watch(&mut self, number: u32) -> Result<u32, Errno> {
+        self.unwatch();
+        let node = RealNode::open_read_only(number)?;
+        subscribe_usage(&node)?;
+        let path = StackPath::new(format_args!("/dev/video{number}"))?;
+        self.watches.node = Some(add_watch(&self.inotify, path.path(), NODE_EVENTS)?);
+        let count = newest_count(&node).unwrap_or(0);
+        self.keep_alive = Some(node);
+        Ok(count)
+    }
+
+    fn unwatch(&mut self) {
+        if let Some(wd) = self.watches.node.take() {
+            remove_watch(&self.inotify, wd);
+        }
+        self.keep_alive = None;
+    }
+
+    fn labelled(&mut self, number: u32) -> bool {
+        RealNodes::label_is(number, super::take::LABEL).unwrap_or(false)
+    }
+
+    fn writer_holds(&mut self, number: u32) -> Result<bool, Errno> {
+        let path = StackPath::new(format_args!("{SYSFS_VIDEO4LINUX}/video{number}/state"))?;
+        let mut contents = [0; 64];
+        let len = read_attribute(path.path(), &mut contents)?;
+        let keep_alive = self.keep_alive.as_ref().ok_or(Errno(libc::EBADF))?;
+        writer_holds_from(&contents[..len], || {
+            keep_alive.control(sys::CID_KEEP_FORMAT)
+        })
+    }
+
+    fn take(&mut self) -> Result<(), Taken> {
+        match self.camera.start() {
+            Ok(()) => Ok(()),
+            Err(_) if self.camera.held() => Err(Taken::Held),
+            Err(_) => Err(Taken::Refused),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.camera.stop();
+    }
+
+    fn hold_lock(&mut self) -> LockTry {
+        self.holding.hold()
+    }
+
+    fn release_lock(&mut self) {
+        self.holding.release();
+    }
+
+    /// [`probe_lock`] on the host's lock: a host's exclusive try is refused
+    /// for the instant of the probe, which its own retries absorb.
+    fn host_running(&mut self) -> Probe {
+        probe_lock(&self.host_lock)
+    }
+
+    fn started_host_running(&mut self) -> bool {
+        self.reap();
+        !self.children.is_empty()
+    }
+
+    /// Standard input and output null, standard error inherited, so the
+    /// host's log lines reach the journal with the helper's.
+    fn start_host(&mut self) -> Result<(), Errno> {
+        let Some((program, args)) = self.host.split_first() else {
+            return Err(Errno(libc::EINVAL));
+        };
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|error| errno_of(&error))?;
+        self.children.push(child);
+        Ok(())
+    }
+
+    fn wait(&mut self, until: Option<Instant>) -> Wake {
+        loop {
+            self.reap();
+            let keep_alive = self.keep_alive.as_ref().map(|node| &node.file);
+            let (watches, node) = match poll(&self.inotify, keep_alive, timeout_ms(until)) {
+                Ok(ready) => ready,
+                Err(Errno(libc::EINTR)) => continue,
+                Err(errno) => {
+                    // No descriptor can be waited on when the wait itself
+                    // fails, so the bound is slept out: a `poll` that keeps
+                    // failing then costs one wake per bound, not a spin.
+                    if let Some(left) =
+                        until.map(|until| until.saturating_duration_since(Instant::now()))
+                    {
+                        std::thread::sleep(left);
+                    }
+                    return Wake::WatchLost(errno);
+                }
+            };
+            if node & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Wake::WatchLost(Errno(libc::EIO));
+            }
+            if node & libc::POLLPRI != 0
+                && let Some(count) = self.keep_alive.as_ref().and_then(newest_count)
+            {
+                return Wake::Count(count);
+            }
+            if watches != 0
+                && let Some(wake) = self.read_watches()
+            {
+                return wake;
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return Wake::Deadline;
+            }
+        }
+    }
+
+    fn now(&mut self) -> Instant {
+        Instant::now()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
 
-    use super::Mapping;
+    use super::{HoldingLock, LockTry, Mapping, Nodes, RealNodes};
+
+    /// A fresh directory under the system's temporary directory, removed
+    /// when dropped.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("garim-lock-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Scratch(path)
+        }
+
+        fn lock(&self) -> std::path::PathBuf {
+            self.0.join("garim-camera-holding.lock")
+        }
+
+        /// The lock file made and held exclusively, as the helper holds it.
+        fn held(&self) -> File {
+            let file = File::create(self.lock()).unwrap();
+            file.try_lock().unwrap();
+            file
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_free_probe_leaves_no_lock() {
+        let scratch = Scratch::new("free");
+        File::create(scratch.lock()).unwrap();
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+        let other = File::open(scratch.lock()).unwrap();
+        assert!(other.try_lock().is_ok(), "the probe's lock outlived it");
+    }
+
+    #[test]
+    fn a_held_lock_reads_as_the_helper_holding() {
+        let scratch = Scratch::new("held");
+        let _helper = scratch.held();
+        let mut nodes = RealNodes::new(Some(scratch.lock()));
+        assert!(nodes.helper_holds());
+        assert!(nodes.helper_holds(), "a probe changes nothing");
+    }
+
+    #[test]
+    fn a_missing_lock_file_reads_as_not_holding() {
+        let scratch = Scratch::new("missing");
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+        assert!(!scratch.lock().exists(), "the probe made the file");
+    }
+
+    #[test]
+    fn a_probe_that_fails_reads_as_not_holding() {
+        let scratch = Scratch::new("failing");
+        File::create(scratch.lock()).unwrap();
+        // A path through a file: `ENOTDIR`.
+        let below_a_file = scratch.lock().join("lock");
+        assert!(!RealNodes::new(Some(below_a_file)).helper_holds());
+    }
+
+    #[test]
+    fn a_camera_without_a_holding_lock_never_reads_the_helper_as_holding() {
+        let scratch = Scratch::new("none");
+        let _helper = scratch.held();
+        assert!(!RealNodes::new(None).helper_holds());
+    }
+
+    #[test]
+    fn hold_lock_twice_is_held_not_contended() {
+        let scratch = Scratch::new("twice");
+        let mut lock = HoldingLock::new(scratch.lock());
+        assert_eq!(lock.hold(), LockTry::Held);
+        assert_eq!(lock.hold(), LockTry::Held);
+        assert!(RealNodes::new(Some(scratch.lock())).helper_holds());
+        lock.release();
+        assert!(!RealNodes::new(Some(scratch.lock())).helper_holds());
+    }
+
+    #[test]
+    fn a_holding_lock_another_open_holds_is_contended() {
+        let scratch = Scratch::new("contended");
+        let probe = File::create(scratch.lock()).unwrap();
+        probe.try_lock_shared().unwrap();
+        assert_eq!(HoldingLock::new(scratch.lock()).hold(), LockTry::WouldBlock);
+    }
 
     /// An anonymous memory file of `len` bytes of 0xFF, standing in for a
     /// driver buffer.

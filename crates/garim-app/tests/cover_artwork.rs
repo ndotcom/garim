@@ -433,3 +433,126 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     assert_eq!(status.published, Some(PolicyOutput::Neutral));
     harness.detector.release();
 }
+
+/// 마지막 화면에서 멈추기 as the settings send it: the freeze, and the cover
+/// told to keep its last covered frame.
+fn freeze_settings() -> Settings {
+    let user = UserSettings {
+        face_lost: FaceLost::Freeze,
+        ..UserSettings::default()
+    };
+    let asked = user.pipeline(false);
+    assert!(asked.render.keep_covered);
+    Settings {
+        face_lost: asked.face_lost,
+        render: RenderSettings {
+            keep_covered: asked.render.keep_covered,
+            ..render(COLOUR)
+        },
+        ..settings(asked.face_lost)
+    }
+}
+
+/// A loop with the bundled covers under the freeze whose model finds face
+/// A on frames 1 and 2 when `face` and nothing after.
+fn freeze_loop(face: bool) -> Harness {
+    freeze_loop_finding(move |n| face && n <= 2)
+}
+
+/// A loop with the bundled covers under the freeze whose model finds face
+/// A on the frames `found` names and nothing on the others.
+fn freeze_loop_finding(found: impl Fn(u32) -> bool + Send + Sync + 'static) -> Harness {
+    let step = move |n: u32| if found(n) { one(face_a()) } else { NOTHING };
+    let mut harness = Setup {
+        detect: script(step),
+        settings: freeze_settings(),
+        ..Setup::default()
+    }
+    .start_with_cover(cover_factory(load(), size()));
+    harness.next();
+    harness
+}
+
+const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+const SOLID: PolicyOutput =
+    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+
+/// No face ever found, so nothing was kept: the cover draws the solid fill
+/// and says so through the output thread's wrapper, and the frame is sent
+/// and published as the solid cover, never as the freeze.
+#[test]
+fn a_freeze_without_a_kept_frame_is_published_as_solid_through_the_output_thread() {
+    let mut harness = freeze_loop(false);
+    assert!(is_neutral(&harness.send(1, 0)), "start-up");
+    let sent = harness.send(2, 600);
+    assert_eq!((sent.policy, sent.fallback), (SOLID, None));
+    assert!(filled(&sent, whole_frame(), COLOUR));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.published, Some(SOLID));
+}
+
+/// Frames 1 and 2 covered, frame 3 held, then the face stays lost: the
+/// frames sent are frame 2's covered output, published as the freeze,
+/// while it is at most `FREEZE_BOUND` old by capture time; then the solid
+/// cover, published as such.
+#[test]
+fn a_frozen_frame_is_published_as_the_freeze() {
+    let mut harness = freeze_loop(true);
+    assert_eq!(harness.send(1, 0).policy, PolicyOutput::Covered);
+    let covered = harness.send(2, 33);
+    assert_eq!(covered.policy, PolicyOutput::Covered);
+    assert_eq!(bare_pixels(&covered, 2, face_a()), 0);
+    assert_eq!(harness.send(3, 66).policy, PolicyOutput::Holding);
+    let bound = garim_core::FREEZE_BOUND.as_millis() as u64;
+    for (n, millis) in [(4, 700), (5, 30_000), (6, 33 + bound)] {
+        let sent = harness.send(n, millis);
+        assert_eq!((sent.policy, sent.fallback), (FREEZE, None), "{millis}");
+        assert!(sent.bytes == covered.bytes, "{millis}: not frame 2");
+        let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
+        assert_eq!(status.published, Some(FREEZE), "{millis}");
+    }
+    let sent = harness.send(7, 34 + bound);
+    assert_eq!((sent.policy, sent.fallback), (SOLID, None));
+    assert!(filled(&sent, whole_frame(), COLOUR));
+    let status = harness.wait_status(|status| status.sent == 8);
+    assert_eq!(status.published, Some(SOLID));
+}
+
+/// A render setting changed while frozen (another colour, the freeze still
+/// chosen) rebuilds the cover, which keeps nothing: the next frame is the
+/// solid cover in the new colour, published as the solid cover. The next
+/// covered frame with every face detected is kept, and the freeze holds it.
+#[test]
+fn a_render_setting_changed_while_frozen_sends_solid() {
+    let mut harness = freeze_loop_finding(|n| matches!(n, 1 | 2 | 6));
+    assert_eq!(harness.send(1, 0).policy, PolicyOutput::Covered);
+    let covered = harness.send(2, 33);
+    assert_eq!(harness.send(3, 66).policy, PolicyOutput::Holding);
+    let frozen = harness.send(4, 700);
+    assert_eq!(frozen.policy, FREEZE);
+    assert!(frozen.bytes == covered.bytes, "not frame 2");
+
+    let recoloured = Settings {
+        render: RenderSettings {
+            colour: OTHER_COLOUR,
+            ..freeze_settings().render
+        },
+        ..freeze_settings()
+    };
+    harness.pipeline().set_settings(recoloured);
+    let sent = harness.send(5, 733);
+    assert_eq!((sent.policy, sent.fallback), (SOLID, None));
+    assert!(filled(&sent, whole_frame(), OTHER_COLOUR));
+    let status = harness.wait_status(|status| status.sent == 6);
+    assert_eq!(status.published, Some(SOLID));
+
+    let covered = harness.send(6, 766);
+    assert_eq!(covered.policy, PolicyOutput::Covered);
+    assert!(filled(&covered, face_a(), OTHER_COLOUR));
+    assert_eq!(harness.send(7, 800).policy, PolicyOutput::Holding);
+    let sent = harness.send(8, 1400);
+    assert_eq!((sent.policy, sent.fallback), (FREEZE, None));
+    assert!(sent.bytes == covered.bytes, "not frame 6");
+    let status = harness.wait_status(|status| status.sent == 9);
+    assert_eq!(status.published, Some(FREEZE));
+}

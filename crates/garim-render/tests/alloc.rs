@@ -97,6 +97,7 @@ fn settings(style: CoverStyle) -> RenderSettings {
         },
         mosaic: MosaicSize::Fine,
         emoji: EmojiChoice::default(),
+        keep_covered: false,
     }
 }
 
@@ -176,6 +177,7 @@ fn cover_allocates_nothing_after_construction() {
         PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
         PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
         PolicyOutput::FaceNotFound(ShowAsIs),
+        PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
         PolicyOutput::NoPerson,
     ];
     let plans: Vec<CoverPlan> = policies
@@ -290,4 +292,44 @@ fn changing_the_colour_retints_without_allocating_per_frame() {
         run_cover(&mut cover, frame, &plan, out.frame_mut()).unwrap();
     });
     assert_eq!(counted, 0);
+}
+
+/// With the frame kept for the freeze: the copy into the kept frame after
+/// a covered frame, the freeze from it, and the solid fill once it is too
+/// old or of another generation.
+#[test]
+fn keeping_and_freezing_allocate_nothing() {
+    let size = FrameSize::new(320, 180).unwrap();
+    let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let at = |generation: u64, secs: u64| {
+        camera.frame(
+            fixed_generation(generation),
+            secs,
+            CaptureTime::from_duration(Duration::from_secs(secs)),
+        )
+    };
+    let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    let covered = at(1, 0);
+    let steps = [
+        (covered, PolicyOutput::Covered, tracked_regions(0)),
+        (at(1, 1), freeze, Vec::new()),
+        (at(1, 61), freeze, Vec::new()),
+        (at(2, 62), freeze, Vec::new()),
+    ];
+    let plans: Vec<_> = steps
+        .iter()
+        .map(|(frame, policy, regions)| (*frame, fake_plan(frame.stamp(), *policy, regions)))
+        .collect();
+    let keeping = RenderSettings {
+        keep_covered: true,
+        ..settings(CoverStyle::WholeFace)
+    };
+    let mut cover = FrameCover::new(size, keeping, artwork()).unwrap();
+    for (frame, plan) in &plans {
+        let counted = allocations_in(|| {
+            run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
+        });
+        assert_eq!(counted, 0, "{:?} at {:?}", plan.policy(), frame.time());
+    }
 }

@@ -40,6 +40,9 @@ windows.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 uoctl.workspace = true
 libc.workspace = true
+# The directory of the locks the camera helper and the transport share
+# (`helper::locks`), found as the app finds its own (ADR-0007, ADR-0010).
+dirs.workspace = true
 
 [dev-dependencies]
 garim-core = { workspace = true, features = ["test-support"] }

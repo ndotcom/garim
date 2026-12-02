@@ -767,6 +767,7 @@ fn frame_path_does_not_allocate() {
     }
 }
 
+mod arrival;
 mod log_count;
 mod reopen;
 mod teardown;

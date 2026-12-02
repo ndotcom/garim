@@ -3,7 +3,8 @@
 //! capture, scripts its device list, records each request, counts lists,
 //! opens and closes, forwards camera access to the fake, and shares the
 //! open camera with the test, so the test delivers frames to the loop the
-//! source started. The virtual camera is
+//! source started, and passes a camera's arrival through to the fake. The
+//! virtual camera is
 //! `garim-vcam`'s fake, made through `from_parts`.
 
 use std::path::{Path, PathBuf};
@@ -19,8 +20,8 @@ use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
 use garim_capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, Reopen,
-    ReopenCause, capture_now,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, OnArrival,
+    Reopen, ReopenCause, capture_now,
 };
 use garim_core::{FrameSize, StageError};
 use garim_vcam::fake::FakeCamera as Transport;
@@ -162,6 +163,12 @@ impl Capture for TestCapture {
 
     fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
         self.inner.request_access(on_answer)
+    }
+
+    /// Kept by the inner fake: a test holding a clone of it calls
+    /// `FakeCapture::arrive`.
+    fn on_arrival(&self, notify: OnArrival) {
+        self.inner.on_arrival(notify);
     }
 
     /// The fake camera's handle: the shared camera is the one `Held` keeps.
