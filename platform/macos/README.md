@@ -20,7 +20,7 @@ the app opens a camera, and neither has a camera entitlement. Plan: issue
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
 
 The usage description macOS shows for the extension is set in one place,
 `GARIM_SYSEXT_USAGE_DESCRIPTION` in `CMakeLists.txt`.
@@ -72,13 +72,38 @@ scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIF
 scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
 ```
 
-The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies
-only; it prints each input's path and SHA-256. `check-bundle.sh` prints one
+The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
+and writes only the camera usage description (below); it prints each
+input's path and SHA-256. `check-bundle.sh` prints one
 line per violation and exits 1; `--minimum report` reports a library
 built for a newer macOS than the plist's instead of failing on it, until
 that minimum is settled. Without `--minimum report` the check fails on the
 runtime library's macOS 14.0 until issue #294 is decided. The plist carries
-no usage description and no window keys yet.
+no window keys yet.
+
+The bundle carries the camera usage description, the text macOS shows when
+Garim asks for the camera: `NSCameraUsageDescription` in the plist (the
+English text) and in `Contents/Resources/en.lproj/InfoPlist.strings` and
+`Contents/Resources/ko.lproj/InfoPlist.strings`. The text comes from
+`i18n/<language>/macos.ftl`; `bundle-host.sh` reads it with
+`scripts/usage-string.sh`, which accepts only comment lines, blank lines
+and the one message on one line, and fails the assembly on anything else.
+It also refuses a text holding `{`, `}`, a control character, a bidi
+control (U+202A-202E, U+2066-2069) or a zero-width space (U+200B): a guard
+against the known reordering trick and against accidents, not a filter for
+every invisible character; the wording itself is read by people before it
+is merged. `check-bundle.sh` requires exactly this key, these two
+languages and the plist's text equal to the English one. Two limits:
+
+- That the permission prompt shows the Korean text on a Korean system is
+  not proven without a real prompt. What is tested is that CoreFoundation
+  picks `ko.lproj` for `ko-KR` and `ko` on this bundle, and `en.lproj` for
+  `en-US` and `de-DE`.
+- The prompt, and the text macOS draws for the app (the application menu,
+  system dialogs), follow the language macOS chooses for the bundle (the
+  system's language order, or the app's language in System Settings), not
+  Garim's own language setting. With `ko.lproj` present, that text is
+  Korean on a Korean system whatever Garim's setting says.
 
 ## Sign and notarise (maintainer's Mac)
 
@@ -121,9 +146,8 @@ to the check while issue #294 is open; nothing in the bundle shows it was
 used, so `sign.sh` says so at the start and at the end, and such a bundle
 is not notarised or given to anyone.
 
-The signed host bundle is still not installed for use: it carries no
-camera usage description yet, so it cannot ask for the camera. Where it
-may and may not be copied is in "The host bundle" above.
+The signed host bundle is still not installed for use. Where it may and
+may not be copied is in "The host bundle" above.
 
 ## Install and remove
 

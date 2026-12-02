@@ -4,9 +4,11 @@
 # Assembles the host bundle Garim.app in ADR-0019's layout from files that
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
-# model and the licences come from this repository. Builds nothing, signs
-# nothing, runs nothing of what it copies. Check the result with
-# check-bundle.sh. Called by CMake's GarimHostBundle target.
+# model, the licences and the camera usage description
+# (i18n/<language>/macos.ftl, read by usage-string.sh) come from this
+# repository. Builds nothing, signs nothing, runs nothing of what it copies.
+# Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
+# target.
 #
 # usage: bundle-host.sh --host <file> --runtime-dir <dir> --extension <dir.systemextension>
 #                       --plist <file> --out <.../HostBundle>
@@ -60,7 +62,8 @@ model=${models[0]}
 
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
-for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model"; do
+for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
+    "$repository"/i18n/{en,ko}/macos.ftl; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
 
@@ -94,5 +97,17 @@ cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxru
 # That script reads assets/ relative to the working directory.
 (cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")
 ditto "$extension" "$contents/Library/SystemExtensions/$(basename "$extension")"
+
+# The camera usage description, from the fluent files: one InfoPlist.strings
+# per language, and the English text in the plist. usage-string.sh refuses
+# a text it cannot carry safely, and that fails the assembly. plutil sets
+# the plist's value, so the text is never pasted into XML.
+for language in en ko; do
+    mkdir -p "$contents/Resources/$language.lproj"
+    "$(dirname "$0")/usage-string.sh" "$repository/i18n/$language/macos.ftl" \
+        "$contents/Resources/$language.lproj/InfoPlist.strings"
+done
+english=$(plutil -extract NSCameraUsageDescription raw -o - "$contents/Resources/en.lproj/InfoPlist.strings")
+plutil -replace NSCameraUsageDescription -string "$english" "$contents/Info.plist"
 
 echo "bundle-host: assembled $app (unsigned)"

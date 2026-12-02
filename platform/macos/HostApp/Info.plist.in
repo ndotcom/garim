@@ -2,8 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- The host bundle's plist (ADR-0019), filled by CMake's configure_file.
-     No usage description: those are user-visible strings and come with the
-     host's translated text. -->
+     The camera usage description is not in this template:
+     scripts/bundle-host.sh sets it from i18n/<language>/macos.ftl when the
+     bundle is assembled. -->
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>

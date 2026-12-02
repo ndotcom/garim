@@ -135,6 +135,16 @@ for f in "${licences[@]}"; do
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
 done
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
+# The camera usage description, written directly (not by usage-string.sh):
+# the plist's value equals the English file's.
+plutil -insert NSCameraUsageDescription -string 'Fixture camera text.' "$good/Contents/Info.plist"
+# write_strings <file> <value>: an InfoPlist.strings holding the usage key.
+write_strings() {
+    mkdir -p "$(dirname "$1")"
+    printf '"NSCameraUsageDescription" = "%s";\n' "$2" >"$1"
+}
+write_strings "$good/Contents/Resources/en.lproj/InfoPlist.strings" 'Fixture camera text.'
+write_strings "$good/Contents/Resources/ko.lproj/InfoPlist.strings" 'Fixture camera text, Korean.'
 
 # ---- the case runner ------------------------------------------------------
 
@@ -286,10 +296,97 @@ plutil -replace CFBundleVersion -string 2 "$ext/Contents/Info.plist"
 run_check
 verdict mismatched_build_numbers_fail 1 'check-bundle: plist:'
 
-fresh a_usage_description_fails
-plutil -insert NSCameraUsageDescription -string x "$app/Contents/Info.plist"
+# The camera usage description: the one key, in the plist and in en.lproj
+# and ko.lproj, the plist's value the English one.
+fresh a_missing_usage_key_fails
+plutil -remove NSCameraUsageDescription "$app/Contents/Info.plist"
 run_check
-verdict a_usage_description_fails 1 'check-bundle: plist:'
+verdict a_missing_usage_key_fails 1 'check-bundle: usage:'
+
+fresh a_second_usage_key_fails
+plutil -insert NSMicrophoneUsageDescription -string x "$app/Contents/Info.plist"
+run_check
+verdict a_second_usage_key_fails 1 'check-bundle: usage:'
+
+fresh an_empty_usage_value_fails
+plutil -replace NSCameraUsageDescription -string '' "$app/Contents/Info.plist"
+run_check
+verdict an_empty_usage_value_fails 1 'check-bundle: usage:'
+
+fresh the_usage_key_without_localizations_fails
+rm -r "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/ko.lproj"
+run_check
+verdict the_usage_key_without_localizations_fails 1 'check-bundle: usage:'
+
+fresh a_missing_korean_localization_fails
+rm -r "$app/Contents/Resources/ko.lproj"
+run_check
+verdict a_missing_korean_localization_fails 1 'check-bundle: usage:'
+
+fresh an_extra_french_localization_fails
+cp -R "$app/Contents/Resources/en.lproj" "$app/Contents/Resources/fr.lproj"
+run_check
+verdict an_extra_french_localization_fails 1 'check-bundle: usage:'
+
+fresh a_strings_file_that_does_not_lint_fails
+echo '"NSCameraUsageDescription" = "unterminated' >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
+run_check
+verdict a_strings_file_that_does_not_lint_fails 1 'check-bundle: usage:'
+
+fresh a_second_key_in_a_strings_file_fails
+echo '"CFBundleName" = "x";' >>"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
+run_check
+verdict a_second_key_in_a_strings_file_fails 1 'check-bundle: usage:'
+
+# plutil keeps only the last of a repeated key, so the line is counted.
+fresh the_key_twice_in_a_strings_file_fails
+echo '"NSCameraUsageDescription" = "Fixture camera text.";' >>"$app/Contents/Resources/en.lproj/InfoPlist.strings"
+run_check
+verdict the_key_twice_in_a_strings_file_fails 1 'is not the one line bundle-host.sh writes'
+
+# The check accepts only the one line bundle-host.sh writes.
+fresh an_unquoted_second_key_in_a_strings_file_fails
+# The same text as the plist's, so only the one-line rule can fail it.
+echo 'NSCameraUsageDescription = "Fixture camera text.";' >>"$app/Contents/Resources/en.lproj/InfoPlist.strings"
+run_check
+verdict an_unquoted_second_key_in_a_strings_file_fails 1 'is not the one line bundle-host.sh writes' '!differs from'
+
+fresh a_value_over_two_lines_in_a_strings_file_fails
+printf '"NSCameraUsageDescription" = "Fixture camera\ntext, Korean.";\n' >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
+run_check
+verdict a_value_over_two_lines_in_a_strings_file_fails 1 'is not the one line bundle-host.sh writes'
+
+fresh a_comment_line_in_a_strings_file_fails
+printf '/* a comment */\n"NSCameraUsageDescription" = "Fixture camera text, Korean.";\n' \
+    >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
+run_check
+verdict a_comment_line_in_a_strings_file_fails 1 'is not the one line bundle-host.sh writes'
+
+fresh a_strings_file_without_its_newline_fails
+printf '"NSCameraUsageDescription" = "Fixture camera text, Korean.";' >"$app/Contents/Resources/ko.lproj/InfoPlist.strings"
+run_check
+verdict a_strings_file_without_its_newline_fails 1 'is not the one line bundle-host.sh writes'
+
+# Nothing else that macOS could read the plist's text from.
+fresh an_extra_file_in_a_localization_fails
+echo 'fixture' >"$app/Contents/Resources/en.lproj/InfoPlist.stringsdict"
+run_check
+verdict an_extra_file_in_a_localization_fails 1 'en.lproj must hold only InfoPlist.strings'
+
+fresh an_info_plist_table_in_resources_fails
+echo 'fixture' >"$app/Contents/Resources/InfoPlist.loctable"
+run_check
+verdict an_info_plist_table_in_resources_fails 1 'Contents/Resources holds no InfoPlist.* beside the .lproj directories'
+
+fresh an_empty_value_in_a_strings_file_fails
+write_strings "$app/Contents/Resources/ko.lproj/InfoPlist.strings" ''
+run_check
+verdict an_empty_value_in_a_strings_file_fails 1 'check-bundle: usage:'
+
+fresh a_plist_value_that_differs_from_english_fails
+plutil -replace NSCameraUsageDescription -string 'Other text.' "$app/Contents/Info.plist"
+run_check
+verdict a_plist_value_that_differs_from_english_fails 1 'check-bundle: usage:'
 
 fresh a_minimum_that_is_not_a_version_fails
 plutil -replace LSMinimumSystemVersion -string 13 "$app/Contents/Info.plist"
@@ -593,6 +690,36 @@ if [[ $status -eq 0 ]]; then
 fi
 verdict the_assembled_fixture_passes_the_check 0
 
+# fluent_text <language>: the message's text in the repository's fluent
+# file, read here with sed and not with usage-string.sh; trailing spaces
+# are dropped, as Fluent drops them.
+fluent_text() {
+    sed -n -e '/^camera-usage-description = /{' -e 's/^camera-usage-description = //' -e 's/ *$//' -e p -e '}' \
+        "$repository/i18n/$1/macos.ftl"
+}
+# usage_value <file>: NSCameraUsageDescription of a plist or .strings file.
+usage_value() { plutil -extract NSCameraUsageDescription raw -o - "$1" 2>&1; }
+
+assembled=$tmp/HostBundle/Garim.app
+status=0
+out=""
+for language in en ko; do
+    [[ -n $(fluent_text "$language") ]] || status=999
+    [[ $(usage_value "$assembled/Contents/Resources/$language.lproj/InfoPlist.strings") == "$(fluent_text "$language")" ]] ||
+        status=999
+done
+[[ $(usage_value "$assembled/Contents/Info.plist") == "$(fluent_text en)" ]] || status=999
+verdict the_assembled_bundle_holds_the_ftl_texts 0
+
+# Which localisation CoreFoundation picks for a system language, and the
+# text it holds. Fails, never skips, when swift cannot run.
+status=0
+out=$(xcrun swift "$scripts/tests/localization.swift" "$assembled" 2>&1) || status=$?
+expected=$(printf '%s\t%s\t%s\n' ko-KR ko "$(fluent_text ko)" ko ko "$(fluent_text ko)" \
+    en-US en "$(fluent_text en)" de-DE en "$(fluent_text en)")
+[[ $status -ne 0 || $out == "$expected" ]] || status=999
+verdict the_bundle_gives_korean_for_a_korean_system 0
+
 run_bundle --host "" --runtime-dir "$runtime_dir" --extension "$extension_src" \
     --plist "$host_plist" --out "$tmp/HostBundle"
 verdict an_empty_argument_is_refused 64 '--host'
@@ -622,6 +749,112 @@ run_bundle --host "$bin/main" --runtime-dir "$runtime_dir" --extension "$extensi
     --plist "$host_plist" --out "$tmp/linked-app/HostBundle"
 [[ -f $tmp/victim2/Garim.app/marker && -L $tmp/linked-app/HostBundle/Garim.app ]] || status=999
 verdict a_linked_garim_app_is_refused 64
+
+# ---- cases: usage-string.sh, the reader of the usage description ---------
+
+usage_string=$scripts/usage-string.sh
+mkdir -p "$tmp/ftl"
+
+# extract <case> <content>: usage-string.sh on a file holding exactly
+# <content>; $out is what it printed on both streams.
+extract() {
+    printf '%s' "$2" >"$tmp/ftl/$1.ftl"
+    status=0
+    out=$("$usage_string" "$tmp/ftl/$1.ftl" 2>&1) || status=$?
+}
+# text_is <text>: $out is exactly <text>, else $status is 999.
+text_is() { [[ $out == "$1" ]] || status=999; }
+
+extract the_usage_string_is_read_from_one_line $'camera-usage-description = Garim covers faces.\n'
+text_is 'Garim covers faces.'
+verdict the_usage_string_is_read_from_one_line 0
+
+extract trailing_spaces_are_dropped_as_fluent_drops_them $'camera-usage-description = Text.   \n'
+text_is 'Text.'
+verdict trailing_spaces_are_dropped_as_fluent_drops_them 0
+
+extract comments_and_blank_lines_are_allowed \
+    $'# one\n## two\n### three\n#\n\ncamera-usage-description = Text.\n\n# after\n'
+text_is 'Text.'
+verdict comments_and_blank_lines_are_allowed 0
+
+status=0
+out=$("$usage_string" 2>&1) || status=$?
+verdict the_extractor_without_a_file_is_usage 64 'usage:'
+
+# extract_fails <case> <content> <reason words>: the file is refused with
+# exit 1 and the reason, on one line naming the extractor and the file.
+extract_fails() {
+    extract "$1" "$2"
+    verdict "$1" 1 "usage-string.sh: $tmp/ftl/$1.ftl: " "$3"
+}
+not_read='a line the extractor does not read'
+extract_fails a_missing_message $'# only a comment\n' 'no camera-usage-description message'
+extract_fails a_message_twice $'camera-usage-description = A\ncamera-usage-description = B\n' 'more than once'
+extract_fails an_empty_message $'camera-usage-description =   \n' 'the text is empty'
+extract_fails a_continuation_line $'camera-usage-description = A\n    continued\n' "line 2: $not_read"
+extract_fails a_continuation_after_a_blank_line $'camera-usage-description = A\n\n    continued\n' "line 3: $not_read"
+extract_fails an_attribute_line $'camera-usage-description = A\n    .title = T\n' "line 2: $not_read"
+extract_fails another_message_in_the_file $'other = B\ncamera-usage-description = A\n' "line 1: $not_read"
+extract_fails an_id_that_starts_with_the_usage_id \
+    $'camera-usage-description-extra = B\ncamera-usage-description = A\n' "line 1: $not_read"
+extract_fails a_comment_without_a_space $'#text\ncamera-usage-description = A\n' "line 1: $not_read"
+extract_fails a_placeable $'camera-usage-description = A { $name }\n' 'holds { or }'
+extract_fails a_tab_in_the_text $'camera-usage-description = A\tB\n' 'a control character'
+extract_fails a_trailing_tab_fails $'camera-usage-description = A\t\n' 'a control character'
+extract_fails two_spaces_after_the_equals_sign $'camera-usage-description =  A\n' 'starts with a space or a tab'
+extract_fails no_space_around_the_equals_sign $'camera-usage-description=A\n' "line 1: $not_read"
+extract_fails a_carriage_return_in_the_message $'camera-usage-description = A\r\n' 'a control character'
+extract_fails a_carriage_return_on_another_line $'# a comment\r\ncamera-usage-description = A\n' "line 1: $not_read"
+extract_fails a_byte_order_mark $'\xef\xbb\xbfcamera-usage-description = A\n' 'starts with a byte-order mark'
+extract_fails invalid_utf8 $'camera-usage-description = A\xff\n' 'not valid UTF-8'
+extract_fails a_bidi_override $'camera-usage-description = A\xe2\x80\xaeB\n' 'a bidi control or a zero-width space'
+extract_fails a_bidi_isolate $'camera-usage-description = A\xe2\x81\xa6B\n' 'a bidi control or a zero-width space'
+extract_fails a_zero_width_space $'camera-usage-description = A\xe2\x80\x8bB\n' 'a bidi control or a zero-width space'
+
+# A shell string cannot hold a NUL byte, so this file is written apart.
+printf '# a\0b\ncamera-usage-description = A\n' >"$tmp/ftl/nul.ftl"
+status=0
+out=$("$usage_string" "$tmp/ftl/nul.ftl" 2>&1) || status=$?
+verdict a_nul_byte_elsewhere_in_the_file 1 'a NUL byte'
+
+# The second form, usage-string.sh <ftl> <InfoPlist.strings>, writes the
+# .strings file that bundle-host.sh puts into each .lproj.
+# write_strings_from <case> <content>: the .strings file of a fluent file
+# holding <content>, at $strings.
+write_strings_from() {
+    printf '%s' "$2" >"$tmp/ftl/$1.ftl"
+    strings=$tmp/ftl/$1.strings
+    status=0
+    out=$("$usage_string" "$tmp/ftl/$1.ftl" "$strings" 2>&1) || status=$?
+}
+
+# macOS's iconv lets this code point through; the written file does not lint.
+write_strings_from a_code_point_above_10ffff_fails_the_assembly_step \
+    $'camera-usage-description = A\xf4\x90\x80\x80\n'
+[[ ! -e $strings ]] || status=999
+verdict a_code_point_above_10ffff_fails_the_assembly_step 1 'does not pass plutil -lint'
+
+status=0
+out=$("$usage_string" "$repository/i18n/ko/macos.ftl" "$tmp/ftl/ko.strings" 2>&1) || status=$?
+[[ -n $(fluent_text ko) && $(usage_value "$tmp/ftl/ko.strings") == "$(fluent_text ko)" ]] || status=999
+verdict the_korean_text_round_trips_byte_for_byte 0
+
+quoted='Say "hi" \ and \" and \\n end'
+write_strings_from a_text_with_quotes_and_backslashes_round_trips \
+    "camera-usage-description = $quoted"$'\n'
+[[ $(usage_value "$strings") == "$quoted" ]] || status=999
+verdict a_text_with_quotes_and_backslashes_round_trips 0
+
+# The plist's value goes in as bundle-host.sh puts it: read from the
+# English .strings file and given to plutil -replace, never as XML text.
+marked='A & <b>c</b> > d; %s %%'
+write_strings_from a_text_with_ampersand_and_angle_brackets_round_trips_in_the_plist \
+    "camera-usage-description = $marked"$'\n'
+cp "$host_plist" "$tmp/ftl/Info.plist"
+plutil -replace NSCameraUsageDescription -string "$(usage_value "$strings")" "$tmp/ftl/Info.plist"
+[[ $(usage_value "$tmp/ftl/Info.plist") == "$marked" ]] || status=999
+verdict a_text_with_ampersand_and_angle_brackets_round_trips_in_the_plist 0
 
 # ---- sign.sh: stand-ins for security and codesign -------------------------
 #
@@ -878,7 +1111,7 @@ verdict a_mistyped_bundle_with_the_host_option_is_not_the_host_bundle 64 'not th
     echo "FAIL no assembled host bundle at $host_app; the sign.sh --host cases cannot run"
     failures=$((failures + 1))
 }
-rule_ids=(layout runtime-once model-once plist arch minimum minimum-unreadable dependencies not-the-tool licences)
+rule_ids=(layout runtime-once model-once plist usage arch minimum minimum-unreadable dependencies not-the-tool licences)
 no_rule_fails=()
 for rule in "${rule_ids[@]}"; do no_rule_fails+=("!check-bundle: $rule:"); done
 
