@@ -60,9 +60,11 @@
 //! (the user's fits any error, a permission answer a permission error, a
 //! camera that arrived a "not found" only): the turn compares the counts copied in its look with those the loop last
 //! saw a reopen at (or was started at), calls once with the cause it picks,
-//! and remembers those counts. A retry that meets a healthy loop is kept,
-//! so an event that arrives before its error reaches the status still
-//! reopens once when the error stands. A loop the turn stops gets no
+//! and remembers those counts. A device or permission event that meets a
+//! healthy loop is kept, so an event that arrives before its error reaches
+//! the status still reopens once when the error stands; a user's press that
+//! meets a healthy loop is used up, so a press made as the camera recovers
+//! cannot reopen it at some later error. A loop the turn stops gets no
 //! reopen, and the keeper never stops a loop for a capture error.
 //!
 //! Invariants:
@@ -73,7 +75,8 @@
 //!   move small values, never across [`LoopSource::start`],
 //!   [`LoopSource::attach`], [`Pipeline::stop`], [`Pipeline::set_settings`],
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
-//!   [`PreviewStop::stop`], or the drop of a reader or of the signals;
+//!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
+//!   of a reader or of the signals;
 //! - a start that failed is not tried again until the window's demand ended
 //!   and returned, or a retry that fits it was made (`may_start`); the
 //!   keeper never retries by itself;
@@ -153,11 +156,24 @@ pub trait LoopSource: Send {
     ///   a request made while the answer was already decided, and never
     ///   from inside [`LoopSource::start`] for a state `start` itself
     ///   reports;
-    /// - `retry(Device)` only for a camera that arrived after the source
-    ///   began listening; never for the cameras present when it began.
+    /// - `retry(Device)` for a camera the source's camera system reports as
+    ///   arrived; a system may also report one that was already present, at
+    ///   most once per camera for as long as the source listens (from
+    ///   `attach`), and never because of a call of `start`.
     ///
-    /// The worst case of a source that breaks it: no camera opens (those
-    /// two causes re-arm only starts that opened none), but the starts run
+    /// The worst case of a source that keeps it: its device events re-arm
+    /// a failed "not found" start at most once per camera present when it
+    /// began listening, besides once per arrival (a camera that leaves and
+    /// returns is two); the same reported camera also becomes one reopen of
+    /// a running loop standing on "not found". A device event re-arms only
+    /// a start that failed "not found", never one that failed for another
+    /// reason. Repeating `retry(Device)` for the same camera breaks the
+    /// contract.
+    ///
+    /// The worst case of a source that breaks it: no camera opens (a device
+    /// event re-arms only a start that failed "not found", a permission
+    /// answer only one that failed for permission or "not found": starts
+    /// that opened none), but the starts run
     /// back to back, as fast as one start runs, not at the keeper's tick;
     /// each costs a detector build, an access question, a device listing
     /// and one warning line in the log. And while a capture error stands on
@@ -233,6 +249,23 @@ pub struct Started {
     /// panic is caught and logged once per loop. `None` from a source that
     /// cannot reopen: a retry then does not reach the running loop.
     pub reopen: Option<Box<dyn FnMut(RetryCause) + Send>>,
+    /// Whether a reopen asked through [`Started::reopen`] is still
+    /// unanswered: true from the request until the stream answers (a frame
+    /// handed over, an error), and withdrawn at once when the request was
+    /// unneeded; true without a bound while a reopen is queued or running
+    /// (a start on a camera another program holds takes as long as the
+    /// system takes); false within the source's warm-up bound once a
+    /// session has begun; false once the camera is closed.
+    ///
+    /// Contract: it never blocks (it reads values the source keeps), and it
+    /// may be called from the window's thread as well as the keeper's, with
+    /// the keeper's lock released. It is cheap to drop: the window's thread
+    /// may drop the last reference. A panic reads as false and is logged
+    /// once per loop. `None` exactly when `reopen` is `None`; a source that
+    /// gives a reopen and no `reopening` reads as false, and one given
+    /// without a reopen is ignored. Read by [`Keeper::view`] into
+    /// [`LoopView::reopening`].
+    pub reopening: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// What the running loop's transport reports. None of the three blocks, and
@@ -285,6 +318,17 @@ pub struct LoopView {
     /// Why the last start failed or the last loop ended by itself; cleared
     /// when a start begins.
     pub start_error: Option<StartError>,
+    /// The running loop can be asked to reopen its camera (its source gave
+    /// [`Started::reopen`]); false with no loop and from the moment a loop
+    /// is stopping. A retry button on a standing capture error relies on
+    /// the source's side of it: a source that gives a reopen must not leave
+    /// a capture error standing while it delivers frames, or a retry on that
+    /// state would do nothing.
+    pub can_reopen: bool,
+    /// A reopen the keeper asked for is still unanswered
+    /// ([`Started::reopening`], read now); false with no loop and from the
+    /// moment a loop is stopping.
+    pub reopening: bool,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -316,7 +360,12 @@ struct Shared {
     signals_panic_logged: AtomicBool,
     /// The same for the current loop's `reopen`.
     reopen_panic_logged: AtomicBool,
+    /// The same for the current loop's `reopening`.
+    reopening_panic_logged: AtomicBool,
 }
+
+/// A loop's [`Started::reopening`].
+type Reopening = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct State {
     phase: Phase,
@@ -327,6 +376,9 @@ struct State {
     reader: Option<PreviewReader>,
     stopper: Option<PreviewStop>,
     signals: Option<Arc<dyn LoopSignals>>,
+    /// Of the running loop; both taken when it begins to stop.
+    reopening: Option<Reopening>,
+    can_reopen: bool,
     /// Set by `shown`; cleared by `not_shown`.
     last_pass: Option<Instant>,
     /// One more whenever the window stops counting as shown.
@@ -514,6 +566,7 @@ impl Keeper {
             changed: Condvar::new(),
             signals_panic_logged: AtomicBool::new(false),
             reopen_panic_logged: AtomicBool::new(false),
+            reopening_panic_logged: AtomicBool::new(false),
         });
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
@@ -565,14 +618,16 @@ impl Keeper {
     }
 
     /// What the window needs for one pass. Never waits behind a start, a
-    /// stop or a join: the status and the signals are read after the lock
-    /// is released.
+    /// stop or a join: the status, the signals and the loop's `reopening`
+    /// are read after the lock is released.
     pub fn view(&self) -> LoopView {
         let state = self.shared.lock();
         let (phase, generation) = (state.phase, state.generation);
         let (handle, signals) = (state.status.clone(), state.signals.clone());
         let (last_published, start_error) = (state.last_published, state.start_error);
+        let (can_reopen, reopening) = (state.can_reopen, state.reopening.clone());
         drop(state);
+        let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
         let readers = signals.as_ref().map_or(ReaderCount::Unknown, |signals| {
             self.shared
@@ -594,6 +649,8 @@ impl Keeper {
                 .and_then(|status| status.published)
                 .or(last_published),
             start_error,
+            can_reopen,
+            reopening,
         }
     }
 
@@ -679,6 +736,8 @@ impl State {
             reader: None,
             stopper: None,
             signals: None,
+            reopening: None,
+            can_reopen: false,
             last_pass: None,
             demand_epoch: 0,
             failed: None,
@@ -723,6 +782,16 @@ impl Shared {
         answer
     }
 
+    /// Calls a loop's `reopening` with the lock released; a panic reads as
+    /// false and the first one of each loop is logged, without its payload.
+    fn ask_reopening(&self, reopening: &Reopening) -> bool {
+        let answer = catch_unwind(AssertUnwindSafe(|| reopening())).ok();
+        if answer.is_none() && !self.reopening_panic_logged.swap(true, Ordering::Relaxed) {
+            tracing::error!("asking whether the camera is reopening panicked");
+        }
+        answer.unwrap_or(false)
+    }
+
     /// Counts a change, releases the lock, and wakes whoever waits.
     fn announce(&self, mut state: MutexGuard<'_, State>) {
         state.changes = state.changes.wrapping_add(1);
@@ -743,7 +812,10 @@ struct Current {
     signals: Arc<dyn LoopSignals>,
     /// The counts a retry must exceed to reach this loop as a reopen: those
     /// copied for its start, then those of the turn that last called
-    /// `reopen`. A retry that meets a healthy loop is not used up.
+    /// `reopen`; the user's count also that of each turn that found the
+    /// loop wanted and healthy. So a device or permission event that meets
+    /// a healthy loop is kept (an event that arrives before its error still
+    /// reopens once), and a user's press that meets one is used up.
     reopen_seen: Retries,
 }
 
@@ -853,10 +925,12 @@ fn look_at_running(
     }
     let kept = keeps_loop(shared, running.signals.as_ref());
     // A loop that is not wanted is stopped by this same turn: no reopen.
-    if loop_wanted(look.shown, kept)
-        && let Some(kind) = status.capture_standing
-    {
-        forward_retry(shared, &mut running, kind, look.retries);
+    if loop_wanted(look.shown, kept) {
+        match status.capture_standing {
+            Some(kind) => forward_retry(shared, &mut running, kind, look.retries),
+            // A healthy loop uses up the user's press; events are kept.
+            None => running.reopen_seen.user = look.retries.user,
+        }
     }
     *current = Some(running);
     (kept, look.failed)
@@ -936,9 +1010,13 @@ fn publish(shared: &Shared, started: Started, retries: Retries) -> Current {
         signals,
         camera,
         reopen,
+        reopening,
     } = started;
     shared.signals_panic_logged.store(false, Ordering::Relaxed);
     shared.reopen_panic_logged.store(false, Ordering::Relaxed);
+    shared
+        .reopening_panic_logged
+        .store(false, Ordering::Relaxed);
     let reader = pipeline.take_preview();
     let stopper = reader.as_ref().map(PreviewReader::stopper);
     let handle = pipeline.status_handle();
@@ -948,6 +1026,9 @@ fn publish(shared: &Shared, started: Started, retries: Retries) -> Current {
     state.signals = Some(Arc::clone(&signals));
     state.reader = reader;
     state.stopper = stopper.clone();
+    state.can_reopen = reopen.is_some();
+    // Nothing can be unanswered where nothing could have asked.
+    state.reopening = reopening.filter(|_| reopen.is_some());
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -975,13 +1056,15 @@ fn stop(shared: &Shared, running: Current) {
         signals,
         reopen_seen: _,
     } = running;
-    let (reader, kept_stopper, kept_signals) = {
+    let (reader, kept_stopper, kept_signals, reopening) = {
         let mut state = shared.lock();
         state.phase = Phase::Stopping;
+        state.can_reopen = false;
         let taken = (
             state.reader.take(),
             state.stopper.take(),
             state.signals.take(),
+            state.reopening.take(),
         );
         shared.announce(state);
         taken
@@ -990,7 +1073,8 @@ fn stop(shared: &Shared, running: Current) {
         stopper.stop();
     }
     close_camera(camera);
-    drop((reader, kept_stopper, kept_signals, stopper, signals, reopen));
+    drop((reader, kept_stopper, kept_signals, stopper, signals));
+    drop((reopening, reopen));
     pipeline.stop();
     let last = handle.status();
     let kept_handle = {

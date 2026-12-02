@@ -423,6 +423,8 @@ mod tests {
             session: SessionState::Owner,
             published: Some(PolicyOutput::Covered),
             start_error: None,
+            can_reopen: false,
+            reopening: false,
         }
     }
 
