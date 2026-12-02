@@ -81,9 +81,12 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         garim_camera_app: None,
         normal_camera_app: None,
         start_failure: start_failure_of(view.start_error),
+        // `NoCamera` is a failed start's kind (only `Source::start` makes
+        // it); it stands here beside `NotFound` so that the two rules do not
+        // part if a running loop ever gets it.
         camera_unavailable: matches!(
             status.and_then(|status| status.capture_standing),
-            Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound)
+            Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera)
         ),
         can_reopen: view.can_reopen,
         reopening: view.reopening,
@@ -95,10 +98,12 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
 /// opened, and for every error those rows do not name. A permission error
 /// is left to [`Facts::capture_error`], which has its own row.
 pub(crate) fn start_failure_of(start: Option<StartError>) -> Option<StartFailure> {
-    use CaptureErrorKind::{Busy, FormatNotOffered, NotFound, Other, Permission, Timeout};
+    use CaptureErrorKind::{
+        Busy, FormatNotOffered, NoCamera, NotFound, Other, Permission, Timeout,
+    };
     let start = start.filter(|start| !start.ended_by_itself)?;
     match start.error.stage {
-        Stage::Capture(Busy | NotFound) => Some(StartFailure::CameraUnavailable),
+        Stage::Capture(Busy | NotFound | NoCamera) => Some(StartFailure::CameraUnavailable),
         Stage::Capture(FormatNotOffered) => Some(StartFailure::CameraFormat),
         Stage::Detect => Some(StartFailure::Detector),
         Stage::Capture(Permission | Timeout | Other)
@@ -667,8 +672,9 @@ mod tests {
 
     use view_model::Row;
 
-    const KINDS: [CaptureErrorKind; 6] = [
+    const KINDS: [CaptureErrorKind; 7] = [
         CaptureErrorKind::Permission,
+        CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
         CaptureErrorKind::Busy,
         CaptureErrorKind::FormatNotOffered,
@@ -725,7 +731,9 @@ mod tests {
     #[test]
     fn failed_start_kinds_table() {
         let expected = |kind| match kind {
-            CaptureErrorKind::Busy | CaptureErrorKind::NotFound => Row::CameraCannotOpen,
+            CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera => {
+                Row::CameraCannotOpen
+            }
             CaptureErrorKind::Permission => Row::CameraPermissionOff,
             CaptureErrorKind::FormatNotOffered => Row::CameraFormatUnusable,
             CaptureErrorKind::Timeout | CaptureErrorKind::Other => Row::Stopped,
@@ -762,9 +770,14 @@ mod tests {
     fn running_standing_kinds_table() {
         for kind in KINDS {
             let view = standing(kind);
-            let unavailable = matches!(kind, CaptureErrorKind::Busy | CaptureErrorKind::NotFound);
+            let unavailable = matches!(
+                kind,
+                CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera
+            );
             let expected = match kind {
-                CaptureErrorKind::Busy | CaptureErrorKind::NotFound => Row::CameraCannotOpen,
+                CaptureErrorKind::Busy
+                | CaptureErrorKind::NotFound
+                | CaptureErrorKind::NoCamera => Row::CameraCannotOpen,
                 CaptureErrorKind::Permission => Row::CameraPermissionOff,
                 // The policy's row for the neutral frame.
                 CaptureErrorKind::FormatNotOffered
@@ -823,6 +836,10 @@ mod tests {
         use StartFailure::{CameraFormat, CameraUnavailable, Detector};
         let table = [
             (Stage::Capture(CaptureErrorKind::Permission), None),
+            (
+                Stage::Capture(CaptureErrorKind::NoCamera),
+                Some(CameraUnavailable),
+            ),
             (
                 Stage::Capture(CaptureErrorKind::NotFound),
                 Some(CameraUnavailable),

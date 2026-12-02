@@ -1355,6 +1355,7 @@ fn a_panicking_source_is_reported_not_fatal_to_the_keeper() {
 }
 
 const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+const NO_CAMERA: StageError = StageError::capture(CaptureErrorKind::NoCamera);
 const PERMISSION: StageError = StageError::capture(CaptureErrorKind::Permission);
 const BUSY: StageError = StageError::capture(CaptureErrorKind::Busy);
 const MODEL: StageError = StageError {
@@ -1510,6 +1511,14 @@ fn a_device_event_during_a_start_that_fails_for_permission_does_not_rearm_it() {
 #[test]
 fn a_permission_answer_rearms_a_not_found_start() {
     let rig = failed_with(NOT_FOUND);
+    rig.retry(RetryCause::Permission);
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn a_permission_answer_rearms_a_no_camera_start() {
+    let rig = failed_with(NO_CAMERA);
     rig.retry(RetryCause::Permission);
     rig.running(1);
     assert_eq!(rig.starts(), 2);

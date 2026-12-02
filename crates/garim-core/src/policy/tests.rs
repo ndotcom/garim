@@ -377,6 +377,7 @@ fn policy_follows_cover_policy_when_model_returns_nothing() {
 fn all_stages() -> Vec<Stage> {
     let kinds = [
         CaptureErrorKind::Permission,
+        CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
         CaptureErrorKind::Busy,
         CaptureErrorKind::FormatNotOffered,
@@ -393,6 +394,29 @@ fn all_stages() -> Vec<Stage> {
         Stage::Output,
     ]);
     stages
+}
+
+/// `all_stages()` is a list written by hand; the tests that walk it would
+/// still pass if it lost a kind.
+#[test]
+fn all_stages_names_every_capture_kind() {
+    // Exhaustive, so a new kind does not compile until it has an index.
+    let index = |kind| match kind {
+        CaptureErrorKind::Permission => 0,
+        CaptureErrorKind::NoCamera => 1,
+        CaptureErrorKind::NotFound => 2,
+        CaptureErrorKind::Busy => 3,
+        CaptureErrorKind::FormatNotOffered => 4,
+        CaptureErrorKind::Timeout => 5,
+        CaptureErrorKind::Other => 6,
+    };
+    let mut seen = [false; 7];
+    for stage in all_stages() {
+        if let Stage::Capture(kind) = stage {
+            seen[index(kind)] = true;
+        }
+    }
+    assert_eq!(seen, [true; 7]);
 }
 
 const RECOVERIES: [Recovery; 5] = [

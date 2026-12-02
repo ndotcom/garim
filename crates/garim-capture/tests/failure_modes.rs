@@ -112,10 +112,18 @@ fn capture_sends_neutral_frame_when_camera_errors_or_times_out() {
     use CaptureErrorKind::*;
     let capture = FakeCapture::new();
     let (mut camera, mut receiver) = open(&capture);
-    for kind in [Permission, NotFound, Busy, FormatNotOffered, Timeout, Other] {
+    for kind in [
+        Permission,
+        NoCamera,
+        NotFound,
+        Busy,
+        FormatNotOffered,
+        Timeout,
+        Other,
+    ] {
         // Exhaustive, so a new kind does not compile until it is listed.
         match kind {
-            Permission | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
+            Permission | NoCamera | NotFound | Busy | FormatNotOffered | Timeout | Other => {}
         }
         camera.deliver(&marker().picture(), at(1));
         camera.fail(StageError::capture(kind));
