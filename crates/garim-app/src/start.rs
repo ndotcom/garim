@@ -3,14 +3,19 @@
 //! to stderr, the hardening report, and the mode its arguments choose.
 //! Here rather than in `main.rs` so it can be tested.
 //!
-//! A release build accepts no argument. A build with debug assertions also
-//! accepts `--self-check`, which loads the runtime and builds one detector,
-//! so the order of `main`'s first actions can be observed from outside
-//! (ADR-0007), and `--onnxruntime <absolute path>` with `--model <path>`
-//! (ADR-0019), always together: with `--self-check` the self-check loads
-//! them, without it the window's camera loop does. No `--self-check` opens
-//! the window, through the opener `main` passes in, once the one-instance
-//! lock `main` also passes in is taken; no mode here opens a camera itself.
+//! Every build accepts the one argument a camera reader starts the host
+//! with (`garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, ADR-0012 item 2), alone:
+//! such a start, once the start environment is settled or has no display,
+//! takes the one-instance lock, logs one line about itself and ends, with
+//! no window. A release build accepts no other argument. A
+//! build with debug assertions also accepts `--self-check`, which loads
+//! the runtime and builds one detector, so the order of `main`'s first
+//! actions can be observed from outside (ADR-0007), and `--onnxruntime
+//! <absolute path>` with `--model <path>` (ADR-0019), always together: with
+//! `--self-check` the self-check loads them, without it the window's camera
+//! loop does. Any other start opens the window, through the opener
+//! `main` passes in, once the one-instance lock `main` also passes in is
+//! taken; no mode here opens a camera itself.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -46,6 +51,9 @@ pub enum Mode {
     /// of `--onnxruntime` and `--model`, or, without both, from the
     /// installation (`install::installed`).
     SelfCheck(Option<Paths>),
+    /// Started by a camera reader (ADR-0012 item 2): the one argument
+    /// `garim_vcam::STARTED_BY_CAMERA_ARGUMENT`, alone, in every build.
+    ByCamera,
 }
 
 /// The arguments are not ones this build accepts.
@@ -88,24 +96,34 @@ pub fn report(hardened: &Report) {
 
 /// Reads the arguments after the program's name.
 ///
+/// The camera reader's argument alone is [`Mode::ByCamera`] in every build;
+/// it is never taken together with another argument.
+///
 /// # Errors
 ///
-/// [`UsageError`] for any argument when `accept_development` is false; else
-/// for an unknown, repeated or value-less argument, or for `--onnxruntime`
-/// or `--model` without the other one.
+/// [`UsageError`] for any other argument when `accept_development` is
+/// false; else for an unknown, repeated or value-less argument (the camera
+/// reader's among them when it is not alone), or for `--onnxruntime` or
+/// `--model` without the other one.
 pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
 ) -> Result<Mode, UsageError> {
-    let mut args = args.into_iter().zip(1..);
+    let mut args = args.into_iter().fuse();
+    let (first, second) = (args.next(), args.next());
+    let camera = std::ffi::OsStr::new(garim_vcam::STARTED_BY_CAMERA_ARGUMENT);
+    if second.is_none() && first.as_deref() == Some(camera) {
+        return Ok(Mode::ByCamera);
+    }
+    let mut args = first.into_iter().chain(second).chain(args).zip(1..);
     let (mut self_check, mut runtime, mut model) = (false, None, None);
     // Where the first path argument stood, for the error when the other
     // path does not follow.
     let mut first_path = None;
     while let Some((arg, position)) = args.next() {
         let error = UsageError { position };
-        // Today a release build refuses every argument; the tray app
-        // (track A4) must revisit this before a launcher passes one.
+        // A release build takes no argument but the camera reader's, alone
+        // (above).
         if !accept_development {
             return Err(error);
         }
@@ -169,9 +187,20 @@ const USAGE_EXIT: u8 = 2;
 /// launch with success); a
 /// lock that could not be tried writes another line and exits 1, also
 /// without the window. With `NoLocalDisplay` `Mode::Idle` exits 1, since no
-/// window can be shown. The self-check, usage errors and every outcome but
-/// `Mode::Idle` with `Settled` call neither `lock` nor `open_window`, and
-/// do not look at `NoLocalDisplay` or `Settled`.
+/// window can be shown.
+///
+/// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike (it shows
+/// nothing, so it needs no display), calls `lock` and never `open_window`:
+/// whether the lock is taken (and dropped at once) or held by another
+/// Garim it exits 0, and when the lock could not be tried it exits 1. In
+/// each case `run` logs one line about this start and writes nothing to
+/// `messages`: a reader's start ends with no window and no notice
+/// (ADR-0021).
+///
+/// The self-check, usage errors and every outcome but `Mode::Idle` with
+/// `Settled`, and `Mode::ByCamera` with `Settled` or `NoLocalDisplay`, call
+/// neither `lock` nor `open_window`, and do not look at `NoLocalDisplay` or
+/// `Settled`.
 ///
 /// `Failed` and `NoLocalDisplay` in `Mode::Idle` also write one line, in
 /// the system's language, to `messages` (`main` passes standard error).
@@ -225,12 +254,40 @@ pub fn run(
             }
         },
         Ok(Mode::SelfCheck(paths)) => self_check_exit(build_detector(paths).is_ok(), hardened),
+        Ok(Mode::ByCamera) => by_camera(lock),
         Err(UsageError { position }) => {
             tracing::error!(
                 position,
                 "this build does not accept the argument at this position"
             );
             ExitCode::from(USAGE_EXIT)
+        }
+    }
+}
+
+/// A start by a camera reader. Takes the one-instance lock; when another
+/// instance holds it, or when this one got it, writes one log line and
+/// ends: a host with no window is not built yet. Writes nothing for the
+/// user and opens nothing, so the lines name no path and no argument.
+fn by_camera(lock: impl FnOnce() -> Result<InstanceLock, Refusal>) -> ExitCode {
+    match lock() {
+        Ok(instance) => {
+            drop(instance);
+            tracing::info!(
+                "started by a camera reader; a start without a window is not built yet; this start ends"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(Refusal::Held) => {
+            tracing::info!("started by a camera reader; Garim is already running; this start ends");
+            ExitCode::SUCCESS
+        }
+        Err(Refusal::Unavailable(kind)) => {
+            tracing::error!(
+                ?kind,
+                "started by a camera reader; the one-instance lock could not be tried"
+            );
+            ExitCode::FAILURE
         }
     }
 }
@@ -363,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_without_development_arguments_refuses_every_one() {
+    fn a_build_without_development_arguments_refuses_every_other_one() {
         for list in [
             &["--self-check"][..],
             &[
@@ -822,14 +879,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_window_start_takes_the_lock() {
+    fn only_a_window_start_or_a_readers_start_takes_the_lock() {
         let (_, settled) = settled();
         let failed = StartEnvironment::Failed(Failure::Exec);
-        for (list, environment) in [
-            (a_missing_runtime(), &settled),
-            (args(&["--verbose"]), &settled),
-            (args(&[]), &NO_DISPLAY),
-            (args(&[]), &failed),
+        for (list, environment, expected) in [
+            (a_missing_runtime(), &settled, false),
+            (args(&["--verbose"]), &settled, false),
+            (args(&[]), &NO_DISPLAY, false),
+            (args(&[]), &failed, false),
+            (by_camera_args(), &failed, false),
+            (args(&[]), &settled, true),
+            (by_camera_args(), &settled, true),
+            (by_camera_args(), &NO_DISPLAY, true),
         ] {
             let mut taken = false;
             let lock = || {
@@ -837,8 +898,177 @@ mod tests {
                 Err(Refusal::Held)
             };
             let result = ran_locked(list.clone(), true, &done(), environment, lock);
-            assert!(!taken, "{list:?} {environment:?}");
+            assert_eq!(taken, expected, "{list:?} {environment:?}");
             assert_eq!(result.opened, None, "{list:?} {environment:?}");
+        }
+    }
+
+    fn by_camera_args() -> Vec<OsString> {
+        vec![OsString::from(garim_vcam::STARTED_BY_CAMERA_ARGUMENT)]
+    }
+
+    #[test]
+    fn the_camera_argument_alone_is_by_camera_in_every_build() {
+        for accept_development in [true, false] {
+            assert_eq!(
+                parse(by_camera_args(), accept_development),
+                Ok(Mode::ByCamera),
+                "{accept_development}"
+            );
+        }
+    }
+
+    /// The parser follows the constant the driver side is generated from;
+    /// a near spelling is not it.
+    #[test]
+    fn the_camera_argument_is_the_one_the_driver_side_spells() {
+        let spelled = garim_vcam::STARTED_BY_CAMERA_ARGUMENT;
+        assert_eq!(parse(args(&[spelled]), false), Ok(Mode::ByCamera));
+        let longer = format!("{spelled}x");
+        let upper = spelled.to_uppercase();
+        let shorter = &spelled[..spelled.len() - 1];
+        for near in [longer.as_str(), upper.as_str(), shorter] {
+            assert_eq!(parse(args(&[near]), false), at(1), "{near}");
+            assert_eq!(parse(args(&[near]), true), at(1), "{near}");
+        }
+    }
+
+    #[test]
+    fn the_camera_argument_with_anything_else_is_a_usage_error() {
+        let camera = garim_vcam::STARTED_BY_CAMERA_ARGUMENT;
+        let release = [
+            &[camera, "extra"][..],
+            &["extra", camera],
+            &[camera, camera],
+            &[camera, ""],
+            &["--self-check", camera],
+            &[camera, "--onnxruntime", "/lib/ort", "--model", "m.onnx"],
+        ];
+        for list in release {
+            assert_eq!(parse(args(list), false), at(1), "{list:?}");
+        }
+        let development: [(&[&str], usize); 8] = [
+            (&[camera, "extra"], 1),
+            (&["extra", camera], 1),
+            (&[camera, camera], 1),
+            (&[camera, ""], 1),
+            (&[camera, "--self-check"], 1),
+            (&["--self-check", camera], 2),
+            (
+                &["--onnxruntime", "/lib/ort", "--model", "m.onnx", camera],
+                5,
+            ),
+            (
+                &[camera, "--onnxruntime", "/lib/ort", "--model", "m.onnx"],
+                1,
+            ),
+        ];
+        for (list, position) in development {
+            assert_eq!(parse(args(list), true), at(position), "{list:?}");
+        }
+    }
+
+    /// One call of `run` with the camera argument, the lines it logged,
+    /// and how often `lock` was called.
+    fn ran_by_camera(
+        environment: &StartEnvironment,
+        lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+    ) -> (Ran, String, usize) {
+        let mut calls = 0;
+        let mut result = None;
+        let text = logged(|| {
+            let counted = || {
+                calls += 1;
+                lock()
+            };
+            result = Some(ran_locked(
+                by_camera_args(),
+                false,
+                &done(),
+                environment,
+                counted,
+            ));
+        });
+        (result.unwrap(), text, calls)
+    }
+
+    fn assert_one_line(text: &str, level: &str, words: &str) {
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(
+            lines[0].contains(level) && lines[0].contains(words),
+            "{text}"
+        );
+    }
+
+    const READER_FIRST: &str =
+        "started by a camera reader; a start without a window is not built yet; this start ends";
+    const READER_SECOND: &str =
+        "started by a camera reader; Garim is already running; this start ends";
+    const READER_NO_LOCK: &str =
+        "started by a camera reader; the one-instance lock could not be tried";
+
+    #[test]
+    fn a_reader_started_first_instance_ends_at_once_with_one_log_line() {
+        let (_, settled) = settled();
+        for environment in [&settled, &NO_DISPLAY] {
+            let scratch = Scratch::new("reader-first");
+            let (result, text, calls) = ran_by_camera(environment, a_lock(&scratch));
+            assert_eq!(result.code, ExitCode::SUCCESS, "{environment:?}");
+            assert_eq!(result.opened, None, "{environment:?}");
+            assert_eq!(result.messages, "", "{environment:?}");
+            assert_eq!(calls, 1, "{environment:?}");
+            assert_one_line(&text, " INFO ", READER_FIRST);
+            // The lock was released before `run` returned.
+            assert!(instance::acquire(Some(&scratch.dir()), 1, &mut || {}).is_ok());
+        }
+    }
+
+    /// Silently: nothing is written for the user; the log line still is.
+    #[test]
+    fn a_reader_started_second_instance_ends_silently() {
+        let (_, settled) = settled();
+        for environment in [&settled, &NO_DISPLAY] {
+            let scratch = Scratch::new("reader-second");
+            let first = instance::acquire(Some(&scratch.dir()), 1, &mut || {});
+            assert!(first.is_ok());
+            let (result, text, calls) = ran_by_camera(environment, a_lock(&scratch));
+            assert_eq!(result.code, ExitCode::SUCCESS, "{environment:?}");
+            assert_eq!(result.opened, None, "{environment:?}");
+            assert_eq!(result.messages, "", "{environment:?}");
+            assert_eq!(calls, 1, "{environment:?}");
+            assert_one_line(&text, " INFO ", READER_SECOND);
+            drop(first);
+        }
+    }
+
+    /// Silently: nothing is written for the user; the log line still is.
+    #[test]
+    fn a_reader_start_whose_lock_cannot_be_tried_exits_1_silently() {
+        let (_, settled) = settled();
+        for environment in [&settled, &NO_DISPLAY] {
+            let unavailable = || Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
+            let (result, text, calls) = ran_by_camera(environment, unavailable);
+            assert_eq!(result.code, ExitCode::FAILURE, "{environment:?}");
+            assert_eq!(result.opened, None, "{environment:?}");
+            assert_eq!(result.messages, "", "{environment:?}");
+            assert_eq!(calls, 1, "{environment:?}");
+            assert_one_line(&text, " ERROR ", READER_NO_LOCK);
+            assert!(text.contains("PermissionDenied"), "{text}");
+        }
+    }
+
+    /// The window opener is what builds the source (`main.rs`'s
+    /// `open_window`); a reader's start never reaches it, which the tests
+    /// above assert, and `by_camera` names neither.
+    #[test]
+    fn a_reader_start_builds_no_source() {
+        let source = include_str!("start.rs");
+        let start = source.find("fn by_camera(").unwrap();
+        let length = source[start..].find("\n}\n").unwrap();
+        let body = &source[start..start + length];
+        for name in ["open_window", "RealSource", "open_locked", "tell("] {
+            assert!(!body.contains(name), "{name} in {body}");
         }
     }
 

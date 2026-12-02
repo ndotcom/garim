@@ -4,10 +4,10 @@
 //! A window start takes an exclusive lock on the empty file `garim.lock`
 //! in the local configuration directory, beside the settings file, and
 //! holds it until the window has closed and `start::run` returns (a
-//! process that ends earlier releases it with the file handle). The file
-//! carries nothing and nothing
-//! is read from it or written to it (ADR-0010's row for this lock); no
-//! path is logged, only an error kind.
+//! process that ends earlier releases it with the file handle). A start
+//! by a camera reader takes the same lock and drops it before it ends.
+//! The file carries nothing and nothing is read from it or written to it
+//! (ADR-0010's row for this lock); no path is logged, only an error kind.
 //!
 //! The file lives beside the settings, as Firefox keeps its lock in the
 //! profile directory (`toolkit/profile/nsProfileLock.cpp`) and qBittorrent
@@ -30,10 +30,10 @@
 //! Anything that clears Garim's configuration directory must leave
 //! `garim.lock` alone while Garim runs: on Unix a deleted file would let a
 //! second Garim lock a new one. Every way of starting Garim's loop takes
-//! this lock: today only the window start does, and a start by a reader
-//! (ADR-0012 rule 2) must take it too. Known limit: a lock file left
-//! read-only refuses the start, since the file is opened for writing so it
-//! can be created.
+//! this lock: the window start and a start by a reader (ADR-0012 rule 2)
+//! both take it, and a reader's start builds no loop yet. Known limit: a
+//! lock file left read-only refuses the start, since the file is opened
+//! for writing so it can be created.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;

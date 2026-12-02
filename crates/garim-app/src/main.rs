@@ -53,8 +53,8 @@ fn main() -> ExitCode {
 
 /// Takes the one-instance lock beside the settings file, waiting about a
 /// second for a Garim that is quitting (`instance`). Called only by a
-/// window start, after the Linux restart, so the first process image never
-/// holds it.
+/// window start or a start by a camera reader, after the Linux restart, so
+/// the first process image never holds it.
 fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
     use garim_app::instance;
     let settings = garim_app::settings::default_path();
