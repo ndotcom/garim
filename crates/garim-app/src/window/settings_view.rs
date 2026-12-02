@@ -355,10 +355,10 @@ const RADIOMARK: f32 = 24.0;
 /// `.radiomark.on::after`'s side: the dot in the chosen mark.
 const RADIOMARK_DOT: f32 = 10.0;
 /// `.row .body`'s `padding-right`, between the text and the mark.
-const BODY_END: f32 = 10.0;
+pub(crate) const BODY_END: f32 = 10.0;
 /// How far inside a row its focus ring is drawn, so the list's clip at the
 /// window's edges never cuts it.
-const RING_INSET: f32 = 4.0;
+pub(crate) const RING_INSET: f32 = 4.0;
 
 fn row_text<T>(ui: &Ui, strings: &Strings, option: &Choice<T>, width: f32) -> RowText {
     let room = width - 2.0 * space::X4 - RADIOMARK - BODY_END;
@@ -390,7 +390,7 @@ fn stacked(area: Rect, rows: &[RowText]) -> Vec<Item<'_>> {
 
 /// `text` in `token`'s style at `width`, wrapped or cut with an ellipsis
 /// as `wrap` says, in `fg-neutral`, or in `fg-neutral-muted` when `muted`.
-fn text(
+pub(crate) fn text(
     ui: &Ui,
     text: &str,
     token: &TextToken,

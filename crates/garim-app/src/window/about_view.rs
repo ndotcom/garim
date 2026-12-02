@@ -8,20 +8,28 @@
 //!   table's warning for it is shown under the top bar here too, as on
 //!   Settings ([`super::settings_view::warning_strip`]), with no close
 //!   button (ADR-0004).
-//! - The homepage and the e-mail address are shown as text only; opening
-//!   them is issue #220 (<https://github.com/ndotcom/garim/issues/220>).
-//!   No text here is selectable: with eframe's clipboard off, a copy
+//! - On macOS and Windows the homepage and the e-mail rows are links: the
+//!   view returns the [`Address`] activated, and the caller hands it to
+//!   the system's handler. On Linux they are plain text: no link may start
+//!   a child process there while ADR-0010's rule for child processes is
+//!   not met. egui's own `OpenUrl` is never emitted.
+//! - A row acts once per click, and once per first press of Enter or
+//!   Space, never on a held key's repeats ([`pressed`]).
+//! - No text here is selectable: with eframe's clipboard off, a copy
 //!   would reach only egui's own clipboard, never another program.
-//! - No link may start a child process on Linux: ADR-0010's rule for
-//!   child processes is not met there yet. Whoever adds a link keeps that
-//!   rule.
 
-use egui::{Align, Layout, Margin, Ui, vec2};
+use egui::accesskit::Role;
+use egui::{
+    Align, Color32, Id, Layout, Margin, Painter, Pos2, Sense, Stroke, TextWrapMode, Ui, WidgetInfo,
+    pos2, vec2,
+};
 
 use crate::i18n::Strings;
+use crate::platform::{Address, System};
 use crate::theme::fonts;
-use crate::theme::tokens::{self, TextToken, size, space};
-use crate::window::settings_view::warning_strip;
+use crate::theme::tokens::{self, TextToken, radius, size, space};
+use crate::window::group::{bring_into_view, focus_ring, pressed};
+use crate::window::settings_view::{self, BODY_END, RING_INSET, warning_strip};
 
 /// The screen's title in the top bar.
 pub(crate) const TITLE_ID: &str = "about-title";
@@ -52,29 +60,42 @@ const HOMEPAGE_ID: &str = "about-homepage";
 const EMAIL_ID: &str = "about-email";
 const VERSION_ID: &str = "about-version";
 
-/// The homepage and the e-mail address, shown as text only.
+/// The homepage and the e-mail address as shown, without their schemes;
+/// [`Address::text`] is what is opened.
 pub(crate) const HOMEPAGE: &str = "netwalk.me";
 pub(crate) const EMAIL: &str = "sh@netwalk.me";
 
 /// This build's own version.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Draws the About body into `ui`: `warning`, when given, as a strip at
-/// the top that stays put, then the scrolling text. Nothing here asks for
-/// an address to be opened. Never fails.
-pub(crate) fn about_view(ui: &mut Ui, strings: &Strings, warning: Option<&str>) {
+/// Draws the About body into `ui` as laid out on `system`: `warning`,
+/// when given, as a strip at the top that stays put, then the scrolling
+/// text. Returns the address whose row was activated in this pass; always
+/// `None` on Linux, where the addresses are plain text. Never fails.
+pub(crate) fn about_view(
+    ui: &mut Ui,
+    strings: &Strings,
+    system: System,
+    warning: Option<&str>,
+) -> Option<Address> {
     if let Some(text) = warning {
         warning_strip(ui, text);
     }
     egui::ScrollArea::vertical()
         .id_salt("garim-about")
         .auto_shrink([false; 2])
-        .show(ui, |ui| body(ui, strings));
+        // `scroll_to_*` only (the wheel is unchanged), as on Settings: an
+        // animated area stores even an unanimated request as a target and
+        // lands it a pass later, so a row reached by Tab would stay below
+        // the window, its focus ring unseen, for one more pass.
+        .animated(false)
+        .show(ui, |ui| body(ui, strings, system))
+        .inner
 }
 
 /// Top to bottom: 가림을 만든 이야기 and its three paragraphs, 만든이 with
 /// the name and its sentence, 홈페이지, 이메일, 버전.
-fn body(ui: &mut Ui, strings: &Strings) {
+fn body(ui: &mut Ui, strings: &Strings, system: System) -> Option<Address> {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
     header(ui, &strings.label(STORY_ID));
@@ -99,9 +120,21 @@ fn body(ui: &mut Ui, strings: &Strings) {
             true,
         );
     });
-    row(ui, &strings.label(HOMEPAGE_ID), |ui| plain(ui, HOMEPAGE));
-    row(ui, &strings.label(EMAIL_ID), |ui| plain(ui, EMAIL));
+    let rows = [
+        (Address::Homepage, HOMEPAGE_ID, HOMEPAGE),
+        (Address::Email, EMAIL_ID, EMAIL),
+    ];
+    let mut asked = None;
+    for (address, id, shown) in rows {
+        let name = strings.label(id);
+        if system == System::Linux {
+            row(ui, &name, |ui| plain(ui, shown));
+        } else if link_row(ui, Id::unique(("garim-about-link", id)), &name, shown) {
+            asked = Some(address);
+        }
+    }
     row(ui, &strings.label(VERSION_ID), |ui| plain(ui, VERSION));
+    asked
 }
 
 /// `.row`'s padding: 12 above and below, 16 at the sides.
@@ -158,4 +191,66 @@ fn row(ui: &mut Ui, name: &str, suffix: impl FnOnce(&mut Ui)) {
 /// `.suffix`: `t4-regular`, muted, never a link.
 fn plain(ui: &mut Ui, value: &str) {
     text(ui, value, &tokens::T4_REGULAR, true);
+}
+
+/// An address row as a link, built as Settings' 가림 정보 row: one
+/// interactive rect the list's width and [`size::ROW_MIN`] tall, its node a
+/// `Link` named `name` and described by `value`, the address shown. The
+/// name on the left, cut with an ellipsis when short of room; the address
+/// (`.suffix`) and the external-link glyph at the end, never cut. The
+/// focus ring shows while it has the focus, and it is brought into view
+/// when the keyboard gives it the focus. Whether it was activated
+/// ([`pressed`]).
+fn link_row(ui: &mut Ui, id: Id, name: &str, value: &str) -> bool {
+    let palette = tokens::palette(ui.ctx().theme());
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, size::ROW_MIN), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Link, true, name));
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_description(value));
+    let pointer = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released());
+    if response.gained_focus() && !pointer {
+        bring_into_view(ui, rect);
+    }
+    let painter = ui.painter();
+    if response.has_focus() {
+        focus_ring(painter, rect.shrink(RING_INSET), radius::R2, palette);
+    }
+    let glyph_centre = pos2(rect.right() - space::X4 - GLYPH / 2.0, rect.center().y);
+    let stroke = Stroke::new(1.5, palette.fg_neutral.color32());
+    external_link(painter, glyph_centre, stroke);
+    let cut = TextWrapMode::Truncate;
+    let address = settings_view::text(ui, value, &tokens::T4_REGULAR, f32::INFINITY, cut, true);
+    let suffix_right = glyph_centre.x - GLYPH / 2.0 - space::X1;
+    let suffix_left = suffix_right - address.size().x;
+    let centre_y = rect.center().y;
+    let address_at = pos2(suffix_left, centre_y - address.size().y / 2.0);
+    painter.galley(address_at, address, Color32::PLACEHOLDER);
+    let room = suffix_left - BODY_END - (rect.left() + space::X4);
+    let label = settings_view::text(ui, name, &tokens::T5_REGULAR, room, cut, false);
+    let label_at = pos2(rect.left() + space::X4, centre_y - label.size().y / 2.0);
+    painter.galley(label_at, label, Color32::PLACEHOLDER);
+    pressed(ui, &response)
+}
+
+/// The glyph's box: the bar's icon box, as the chevron's.
+const GLYPH: f32 = 18.0;
+
+/// The external-link glyph, an own drawing 12 points square in the
+/// 18-point box: a box open at its top right corner and an arrow leaving
+/// through that corner. It says the row leaves the app, where Settings'
+/// chevron leads to a screen inside it.
+fn external_link(painter: &Painter, centre: Pos2, stroke: Stroke) {
+    let at = |x: f32, y: f32| centre + vec2(x, y);
+    let frame = vec![
+        at(0.0, -6.0),
+        at(-6.0, -6.0),
+        at(-6.0, 6.0),
+        at(6.0, 6.0),
+        at(6.0, 0.0),
+    ];
+    painter.line(frame, stroke);
+    painter.line_segment([at(-1.0, 1.0), at(6.0, -6.0)], stroke);
+    painter.line(vec![at(1.0, -6.0), at(6.0, -6.0), at(6.0, -1.0)], stroke);
 }

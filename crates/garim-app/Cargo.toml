@@ -44,8 +44,14 @@ zbus.workspace = true
 # StatusNotifierItem over the session bus without GTK.
 tray-icon = { workspace = true, features = ["ksni"] }
 
+# The address opener's calls (ADR-0007, the opener amendment): `openURL:`
+# on macOS, `ShellExecuteW` inside COM on Windows (`platform::windows`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting"] }
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_ErrorReporting", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 # `fake_plan` and `run_cover`, with which `tests/cover_artwork.rs` draws one

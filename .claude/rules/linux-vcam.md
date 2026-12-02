@@ -16,8 +16,9 @@ paths:
   allowed: a device node appearing or getting its group, the device's
   node being closed, the host's lock file being closed, and the
   helper's own autostart entry being removed from the `autostart`
-  directory (acted on only for an event that names that entry, and
-  decided by whether the entry exists), so that turning the setting off
+  directory (acted on only for an event that names that entry or for
+  the loss of that watch, and decided either way by whether the entry
+  exists), so that turning the setting off
   ends the helper at once (ADR-0022, "The helper"; the last entered on
   2026-12-02 on the maintainer's word to proceed, its wording to be
   reviewed by them).
