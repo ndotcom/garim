@@ -136,7 +136,12 @@ the lanes, the paths each owns and the session that holds each.
 - This is for the guests. On the Mac host an agent may change system
   settings and click system prompts for Garim's work (maintainer,
   2026-12-03; `engineering.md`, "Development with a real camera");
-  `sudo` there asks for a password, which no agent types.
+  `sudo` there asks for a password, which no agent types. An
+  agent may also install what a measurement or a check needs at user
+  level into a scratch directory outside the repository (a Python
+  virtual environment, a downloaded benchmark set), recorded with
+  versions and removed when the work is done; nothing is installed
+  system-wide without the maintainer.
 - A password is never typed by an agent, and the maintainer's and the
   Mac's are never read or stored either (a guest's own credentials: the
   last item of this list). When a guest
