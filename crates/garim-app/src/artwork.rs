@@ -196,7 +196,11 @@ fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
 /// [`FrameCover`] of `size` with the render settings it is given, sharing
 /// `artwork`'s pictures (no decode and no copy per build). The background
 /// is fitted to `size` once, here, off the frame path; every cover shares
-/// the fitted pixels.
+/// the fitted pixels. The fit is paid at every loop start (the source
+/// calls this on the keeper's thread), whatever the face-lost setting:
+/// 1920x1080 to 1280x720 took 5.4 ms in `garim-render`'s bench
+/// `cover/fit_1080p_picture_to_720p` (one run on a loaded Apple M-series
+/// laptop, 2026-12-02) and allocates 3.7 MB.
 ///
 /// When `artwork` is an error (what [`load`] returned), or the fit fails
 /// (only for a size whose byte count overflows), every build fails with

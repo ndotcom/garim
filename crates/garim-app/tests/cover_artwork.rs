@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use garim_app::artwork::{BundledArtwork, cover_factory, load};
-use garim_app::pipeline::Settings;
+use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
 use garim_core::{
@@ -351,6 +351,17 @@ fn with_background(background: Option<CoverPicture>) -> BundledArtwork {
 /// `fails` names, with 배경 이미지 stored and the face-lost settings asked
 /// for as the window asks for them.
 fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness {
+    image_cover_loop_with(artwork, fails, Step::Fail(DETECT_RETRY), PACED)
+}
+
+/// [`image_cover_loop`] whose model does `failure` on the frames `fails`
+/// names, under `limits`.
+fn image_cover_loop_with(
+    artwork: BundledArtwork,
+    fails: fn(u32) -> bool,
+    failure: Step,
+    limits: Limits,
+) -> Harness {
     let user = UserSettings {
         face_lost: FaceLost::Cover,
         face_lost_fill: WholeFrameFill::Image,
@@ -358,14 +369,9 @@ fn image_cover_loop(artwork: BundledArtwork, fails: fn(u32) -> bool) -> Harness 
     };
     let face_lost = user.pipeline(artwork.has_background()).face_lost;
     let mut harness = Setup {
-        detect: script(move |n| {
-            if fails(n) {
-                Step::Fail(DETECT_RETRY)
-            } else {
-                NOTHING
-            }
-        }),
+        detect: script(move |n| if fails(n) { failure } else { NOTHING }),
         settings: settings(face_lost),
+        limits,
         ..Setup::default()
     }
     .start_with_cover(cover_factory(Ok(artwork), size()));
@@ -407,4 +413,23 @@ fn image_cover_sends_neutral_frame_when_model_errors_or_times_out() {
     assert!(is_neutral(&sent), "{sent:?}");
     let status = harness.wait_status(|status| status.sent == 3);
     assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    drop(harness);
+    // The time-out: the model hangs on frame 2; the watchdog's neutral
+    // frames are sent in its place.
+    let mut harness = image_cover_loop_with(
+        with_background(Some(quadrants())),
+        |n| n == 2,
+        Step::Hold([None, None]),
+        WATCHDOG,
+    );
+    harness.deliver(2, 600);
+    harness.detector.wait_held(1);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{sent:?}");
+    }
+    let status = harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    assert_eq!(status.published, Some(PolicyOutput::Neutral));
+    harness.detector.release();
 }
