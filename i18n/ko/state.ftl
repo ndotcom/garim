@@ -40,6 +40,7 @@ state-strip-cannot-open-camera = 카메라를 열 수 없어요. 다른 앱이 �
 # draft (A4-7): not yet confirmed by the maintainer
 state-strip-camera-format = 이 카메라의 화면 형식은 가림이 쓸 수 없어요
 state-strip-cover-not-started = 얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요
+state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시작해요
 state-strip-close = 닫기
 
 ## Camera permission panel

@@ -110,7 +110,11 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
         | Row::InferenceUnavailable => Glyph::MaskWithDot,
-        Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
+        // A permission prompt still up stays hollow (ui-spec section 3): it
+        // is a camera being started, not something gone wrong.
+        Row::Starting | Row::CameraAccessAsking | Row::Preparing | Row::Resting => {
+            Glyph::HollowMask
+        }
         Row::FaceCovered
         | Row::FaceNotFoundBlurred
         | Row::FaceNotFoundSolid
@@ -168,6 +172,7 @@ pub fn close_action(tray: TrayPresence) -> CloseAction {
 mod tests {
     use super::*;
     use crate::view_model::{AppName, StartFailure, StateView, Tone, strip_can_close, window_row};
+    use garim_capture::Access;
     use garim_core::{FaceLostSetting, PolicyOutput, WholeFrameFill};
     use garim_vcam::SessionState;
 
@@ -213,6 +218,7 @@ mod tests {
             camera_unavailable: false,
             can_reopen: false,
             reopening: false,
+            access: None,
         }
     }
 
@@ -240,7 +246,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 22] = [
+    const ALL_ROWS: [Row; 23] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -263,6 +269,7 @@ mod tests {
         Row::CameraFormatUnusable,
         Row::CoverNotStarted,
         Row::FaceNotFoundFrozen,
+        Row::CameraAccessAsking,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -290,6 +297,7 @@ mod tests {
             Row::CameraFormatUnusable => 19,
             Row::CoverNotStarted => 20,
             Row::FaceNotFoundFrozen => 21,
+            Row::CameraAccessAsking => 22,
         }
     }
 
@@ -322,6 +330,7 @@ mod tests {
                 capture_error: Some(CaptureErrorKind::Permission),
                 ..facts()
             },
+            Row::CameraAccessAsking => pending_prompt(),
             Row::Stopped => Facts {
                 liveness: Liveness::Stopped,
                 ..facts()
@@ -380,7 +389,9 @@ mod tests {
             | Row::CameraFormatUnusable
             | Row::CoverNotStarted
             | Row::InferenceUnavailable => Glyph::MaskWithDot,
-            Row::Starting | Row::Preparing | Row::Resting => Glyph::HollowMask,
+            Row::Starting | Row::CameraAccessAsking | Row::Preparing | Row::Resting => {
+                Glyph::HollowMask
+            }
             Row::FaceCovered
             | Row::FaceNotFoundBlurred
             | Row::FaceNotFoundSolid
@@ -388,6 +399,55 @@ mod tests {
             | Row::FaceNotFoundFrozen
             | Row::NoPerson => Glyph::SolidMask,
         }
+    }
+
+    /// No loop after a start the system's prompt left pending, with a
+    /// reader known.
+    fn pending_prompt() -> Facts {
+        Facts {
+            liveness: Liveness::NotStarted,
+            picture: None,
+            start_failed: true,
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Pending),
+            ..facts()
+        }
+    }
+
+    #[test]
+    fn tray_shows_the_hollow_mask_while_access_is_pending() {
+        let shown = tray_view(&pending_prompt(), true);
+        assert_eq!(shown.glyph, Glyph::HollowMask);
+        assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
+    }
+
+    #[test]
+    fn tray_keeps_setup_needed_for_refused() {
+        let refused = Facts {
+            access: Some(Access::Refused),
+            ..pending_prompt()
+        };
+        for wanted in [true, false] {
+            let shown = tray_view(&refused, wanted);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
+            let setup = Message::plain("state-badge-setup-needed");
+            assert_eq!(shown.sentence, setup, "{wanted}");
+        }
+    }
+
+    /// Hidden, with nothing known of readers: the prompt is not resting,
+    /// it reads as a camera being started.
+    #[test]
+    fn tray_while_hidden_with_a_pending_prompt_reads_as_starting() {
+        let input = Facts {
+            start_failed: true,
+            capture_error: Some(CaptureErrorKind::Permission),
+            access: Some(Access::Pending),
+            ..idle()
+        };
+        let shown = tray_view(&input, false);
+        assert_eq!(shown.glyph, Glyph::HollowMask);
+        assert_eq!(shown.sentence, Message::plain("state-badge-preparing"));
     }
 
     /// No loop after a start that failed as `failure` says, with a reader
@@ -572,6 +632,7 @@ mod tests {
                 camera_unavailable: false,
                 can_reopen: false,
                 reopening: false,
+                access: None,
             };
             (facts, pick(&[false, true], &mut i))
         })

@@ -90,6 +90,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         ),
         can_reopen: view.can_reopen,
         reopening: view.reopening,
+        access: view.access,
     }
 }
 
@@ -395,6 +396,7 @@ impl std::fmt::Debug for Preview {
 mod tests {
     use super::*;
     use crate::pipeline::Status;
+    use garim_capture::Access;
     use garim_core::{FaceLostSetting, Recovery};
     use garim_vcam::SessionState;
 
@@ -432,6 +434,7 @@ mod tests {
             start_error: None,
             can_reopen: false,
             reopening: false,
+            access: None,
         }
     }
 
@@ -810,6 +813,29 @@ mod tests {
         assert_eq!(row_of(&view), Row::Starting);
         let read = facts(&idle(), Liveness::NotStarted, None);
         assert!(!read.can_reopen && !read.reopening);
+    }
+
+    #[test]
+    fn facts_carry_the_access_state() {
+        let permission = failed_start(StageError::capture(CaptureErrorKind::Permission));
+        for access in [
+            None,
+            Some(Access::Granted),
+            Some(Access::Pending),
+            Some(Access::Refused),
+        ] {
+            let view = LoopView {
+                access,
+                ..after(permission)
+            };
+            assert_eq!(facts(&view, Liveness::NotStarted, None).access, access);
+            let row = if access == Some(Access::Pending) {
+                Row::CameraAccessAsking
+            } else {
+                Row::CameraPermissionOff
+            };
+            assert_eq!(row_of(&view), row, "{access:?}");
+        }
     }
 
     #[test]

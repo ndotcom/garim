@@ -414,6 +414,11 @@ where
             .on_arrival(Box::new(move || arrived.retry(RetryCause::Device)));
         self.on_access_answered(Arc::new(move || retry.retry(RetryCause::Permission)));
     }
+
+    /// [`Source::access_state`].
+    fn access(&self) -> Option<Access> {
+        self.access_state()
+    }
 }
 
 /// The keeper's cause as the capture crate names it.
