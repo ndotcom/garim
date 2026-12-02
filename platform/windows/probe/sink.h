@@ -41,6 +41,42 @@ enum class AllocatorFault {
   ShortSamples,
 };
 
+// The camera pin's answers (IPin::QueryAccept) to one asking: for the
+// stream's own type (the connection's format and interval) and for another
+// format at that interval. E_FAIL: not asked.
+struct Answers {
+  HRESULT own = E_FAIL;
+  HRESULT other = E_FAIL;
+};
+
+// The sink asks the camera's pin at the moments a renderer may ask. `pin`
+// is not AddRef'd: a counted reference, held by the allocator the camera
+// keeps, would keep the camera alive. The caller keeps the pin alive and
+// calls Sink::disarm_asking() before it lets the camera go. With any of the
+// allocator's options, GetAllocator hands out a memory allocator wrapped in
+// one that asks (not combined with refuse_allocator, allocator_fault or
+// attach_media_type).
+struct AskingOptions {
+  IPin *pin = nullptr;
+  bool on_commit = false;   // the allocator asks inside Commit
+  bool on_decommit = false; // the allocator asks inside Decommit
+  bool fail_commit = false; // its Commit answers E_FAIL, committing nothing
+  // Receive asks just before the Stop of SinkOptions::stop_in_receive and
+  // again after it returned.
+  bool around_stop_in_receive = false;
+};
+
+// What was asked and answered, each call apart (the first kCalls of each).
+struct AskingReport {
+  static constexpr size_t kCalls = 4;
+  Answers commits[kCalls];
+  size_t commit_calls = 0;
+  Answers decommits[kCalls];
+  size_t decommit_calls = 0;
+  Answers before_stop;
+  Answers after_stop;
+};
+
 struct SinkOptions {
   // GetAllocator answers VFW_E_NO_ALLOCATOR, so the source must make its own.
   bool refuse_allocator = false;
@@ -63,6 +99,7 @@ struct SinkOptions {
   // The first Receive calls Stop on this filter (not AddRef'd; the caller
   // keeps it alive).
   IBaseFilter *stop_in_receive = nullptr;
+  AskingOptions asking;
 };
 
 // What the faulty allocator saw (AllocatorFault::ShortSamples).
@@ -127,6 +164,9 @@ public:
   bool stopped_in_receive(HRESULT &result) const noexcept;
   // The next Receive calls Stop again (SinkOptions::stop_in_receive).
   void rearm_stop_in_receive() noexcept;
+  AskingReport asking_report() const noexcept;
+  // Nothing asks the pin of SinkOptions::asking from now on.
+  void disarm_asking() noexcept;
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID iid, void **out) noexcept override;
@@ -203,6 +243,7 @@ private:
   bool fails_as_host_frame() noexcept;
   void count_picture(const uint8_t *data) noexcept;
   void wait_if_paused() noexcept;
+  void record_around_stop(Answers &answers) noexcept;
 
   const SinkOptions options_;
   std::atomic<ULONG> refs_{1};
@@ -217,6 +258,11 @@ private:
   REFERENCE_TIME interval_ = kDefaultInterval;
   ComPtr<IMemAllocator> allocator_;
   ComPtr<IMemAllocator> faulty_; // the allocator of options_.allocator_fault
+  ComPtr<IMemAllocator> asking_; // the allocator of options_.asking
+  std::atomic<IPin *> asking_pin_{
+      nullptr};         // options_.asking.pin until disarmed
+  Answers before_stop_; // guarded by lock_
+  Answers after_stop_;  // guarded by lock_
 
   // Counters, guarded by lock_.
   SinkStats stats_;

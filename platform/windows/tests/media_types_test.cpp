@@ -11,6 +11,8 @@
 
 #include <uuids.h>
 
+#include <cstring>
+
 using namespace garim;
 
 namespace {
@@ -212,11 +214,90 @@ void set_format_rules() {
   CHECK(config->SetFormat(&t.type) == S_OK);
 }
 
+void describes_stream_same_entry_and_interval() {
+  TypeWithHeader t(Format::YUY2, 666666);
+  CHECK(describes_stream(t.type, Format::YUY2, 666666));
+  CHECK(!describes_stream(t.type, Format::I420, 666666));
+  CHECK(!describes_stream(t.type, Format::YUY2, kDefaultInterval));
+}
+
+void describes_stream_reads_interval_zero_as_the_default() {
+  TypeWithHeader t(Format::NV12, kDefaultInterval);
+  t.header.AvgTimePerFrame = 0;
+  CHECK(describes_stream(t.type, Format::NV12, kDefaultInterval));
+  CHECK(!describes_stream(t.type, Format::NV12, 666666));
+}
+
+void describes_stream_refuses_a_sub_rectangle() {
+  TypeWithHeader target(Format::I420);
+  target.header.rcTarget = {0, 0, 640, 360};
+  CHECK(!describes_stream(target.type, Format::I420, kDefaultInterval));
+  TypeWithHeader source(Format::I420);
+  source.header.rcSource = {0, 0, 640, 360};
+  CHECK(!describes_stream(source.type, Format::I420, kDefaultInterval));
+}
+
+// The picture's size is not enough: it must be the picture itself.
+void describes_stream_refuses_an_offset_rectangle() {
+  TypeWithHeader source(Format::I420);
+  source.header.rcSource = {10, 10, 1290, 730};
+  CHECK(!describes_stream(source.type, Format::I420, kDefaultInterval));
+  TypeWithHeader target(Format::I420);
+  target.header.rcTarget = {-1, 0, 1279, 720};
+  CHECK(!describes_stream(target.type, Format::I420, kDefaultInterval));
+}
+
+void describes_stream_admits_empty_or_whole_rectangles() {
+  TypeWithHeader whole(Format::I420);
+  CHECK(describes_stream(whole.type, Format::I420, kDefaultInterval));
+  TypeWithHeader zero(Format::I420);
+  zero.header.rcSource = {};
+  zero.header.rcTarget = {};
+  CHECK(describes_stream(zero.type, Format::I420, kDefaultInterval));
+  // Empty without being zero: no area, as IsRectEmpty reads it.
+  TypeWithHeader no_area(Format::I420);
+  no_area.header.rcSource = {10, 10, 10, 400};
+  no_area.header.rcTarget = {100, 50, 20, 30};
+  CHECK(IsRectEmpty(&no_area.header.rcSource));
+  CHECK(IsRectEmpty(&no_area.header.rcTarget));
+  CHECK(describes_stream(no_area.type, Format::I420, kDefaultInterval));
+}
+
+void describes_stream_ignores_fields_that_change_no_byte() {
+  TypeWithHeader t(Format::YUY2);
+  t.header.dwBitRate = 1;
+  t.header.dwBitErrorRate = 7;
+  t.header.bmiHeader.biSizeImage = 0;
+  t.type.lSampleSize = 0;
+  t.type.bFixedSizeSamples = FALSE;
+  CHECK(describes_stream(t.type, Format::YUY2, kDefaultInterval));
+
+  // A VIDEOINFO-sized format block: the header plus colour table room.
+  VIDEOINFO larger{};
+  std::memcpy(&larger, &t.header, sizeof(VIDEOINFOHEADER));
+  t.type.cbFormat = sizeof(VIDEOINFO);
+  t.type.pbFormat = reinterpret_cast<BYTE *>(&larger);
+  CHECK(describes_stream(t.type, Format::YUY2, kDefaultInterval));
+}
+
+void describes_stream_refuses_what_validation_refuses() {
+  TypeWithHeader t(Format::I420);
+  t.header.bmiHeader.biWidth = 1536; // a renderer's stride request
+  CHECK(!describes_stream(t.type, Format::I420, kDefaultInterval));
+}
+
 } // namespace
 
 int main() {
   RUN(media_types_table);
   RUN(stream_caps);
   RUN(set_format_rules);
+  RUN(describes_stream_same_entry_and_interval);
+  RUN(describes_stream_reads_interval_zero_as_the_default);
+  RUN(describes_stream_refuses_a_sub_rectangle);
+  RUN(describes_stream_refuses_an_offset_rectangle);
+  RUN(describes_stream_admits_empty_or_whole_rectangles);
+  RUN(describes_stream_ignores_fields_that_change_no_byte);
+  RUN(describes_stream_refuses_what_validation_refuses);
   return TEST_EXIT_CODE();
 }

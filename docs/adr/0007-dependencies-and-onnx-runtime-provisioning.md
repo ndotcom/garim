@@ -319,6 +319,20 @@ disallowed methods; the gungraun job. Telemetry, on every pull request:
   licence of egui's default fonts (avoided by not enabling them).
 - Relates to ADR-0001, ADR-0006, ADR-0008, ADR-0009.
 
+## Amendment, 2026-12-02: `garim-vcam` names `dirs` on Linux
+
+`garim-vcam` names `dirs` on Linux, to find the directory of the locks
+the camera helper and the transport share (ADR-0010's lock paragraph,
+ADR-0022). It is the crate approved below for `garim-app`: no new
+package in the root lock; the fuzz workspace's own lock gains the
+same packages (`dirs`, `dirs-sys`, `option-ext`, `libredox`,
+`redox_users`, `windows-sys`, each at the root lock's version and
+checksum), because it depends on `garim-vcam`. The directory and the three
+lock file names are defined once, in `garim-vcam`
+(`helper::locks()`), and the helper's program uses that definition.
+Self-approved by the coordinator under the maintainer's delegation of
+2026-12-02 and listed for the maintainer.
+
 ## Amendment, 2026-12-01 (maintainer): dependencies of the tray app and window (track A4)
 
 Approved for `garim-app`, all MIT OR Apache-2.0 unless said:
@@ -368,3 +382,24 @@ opener (issue #220), which is decided separately: it needs the
 maintainer's word on one `unsafe` call on Windows and a dependency line
 on macOS. The approval stays as it was given; this note records why it
 is unused.
+
+## Amendment, 2026-12-02: the address opener's dependency lines (issue #220)
+
+`garim-app` names two crates directly that are already in the lock file
+through the tray: `objc2-app-kit` with the feature `NSWorkspace`, and
+`objc2-foundation` with `NSURL` (both MIT). On macOS
+`NSWorkspace::sharedWorkspace().openURL(..)` is a safe function there
+(Apple: callable from any thread), so opening the camera-privacy
+settings page, the homepage and a `mailto:` address needs no `unsafe`.
+No new package enters the lock. On Windows the same is one
+`ShellExecuteW` call through `windows-sys` (already a dependency; the
+features `Win32_UI_Shell` and `Win32_UI_WindowsAndMessaging` join),
+which is the fifth `unsafe` exception of `.claude/rules/rust.md`. Linux
+opens nothing until ADR-0010's rule for child processes is met. The
+addresses are a closed list of constants; a failure is one warning line
+and nothing else (no retry, no other address). Entered on the
+maintainer's word of 2026-12-02 to proceed, its wording to be reviewed
+by them. Precedents, read by lane A4 (pinned in the pull request that
+builds the opener): Chromium and Electron call `ShellExecuteW` on a
+worker thread that initialises COM, because it can block; Chromium,
+Signal, OBS and Firefox open the same settings pages by address.

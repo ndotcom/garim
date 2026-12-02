@@ -135,6 +135,8 @@ fn follows_cover_policy_when_model_returns_nothing(style: CoverStyle) {
                 FaceLostSetting::StrongBlur => {
                     assert_eq!(got, pixel(&expected, x as u32, y as u32));
                 }
+                // Sealed as another state: `freeze_follows_cover_policy_when_model_returns_nothing`.
+                FaceLostSetting::Freeze => unreachable!("not in `settings_under_test`"),
             }
         }
         if setting == FaceLostSetting::StrongBlur {
@@ -393,5 +395,126 @@ fn compose_sends_neutral_for_a_frame_of_another_size() {
     assert!(output.is_neutral());
     for (x, y) in output_positions(&output) {
         assert_eq!(output_pixel(&output, x, y), NEUTRAL);
+    }
+}
+
+const FREEZE: FaceLostSetting = FaceLostSetting::Freeze;
+const SOLID: PolicyOutput =
+    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+
+impl Pipeline {
+    /// 얼굴 전체 with the frame kept for 마지막 화면에서 멈추기.
+    fn freezing(camera: &FrameBuffer) -> Pipeline {
+        let mut pipeline = Pipeline::new(camera);
+        pipeline.cover = cover(camera.size(), keeping(CoverStyle::WholeFace));
+        pipeline
+    }
+}
+
+fn pixels(output: &OutputFrame<'_>) -> Vec<[u8; 4]> {
+    output_positions(output)
+        .map(|(x, y)| output_pixel(output, x, y))
+        .collect()
+}
+
+/// A camera picture other than `pattern`, so a frame drawn from it differs.
+fn other_camera(size: garim_core::FrameSize) -> FrameBuffer {
+    uniform(size, [0x10, 0x20, 0x30, 0x80])
+}
+
+/// Nothing ever found: nothing was kept, so the solid cover, sealed as the
+/// solid cover. After a covered face: that covered frame, sealed as the
+/// freeze.
+#[test]
+fn freeze_follows_cover_policy_when_model_returns_nothing() {
+    let camera = pattern(size(64, 36));
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut pipeline = Pipeline::freezing(&camera);
+    assert!(
+        pipeline
+            .run(&camera, (0, 0), Ok(&[]), FREEZE, &mut slot)
+            .is_neutral()
+    );
+    let output = pipeline.run(&camera, (1, 600), Ok(&[]), FREEZE, &mut slot);
+    assert_eq!((output.policy(), output.fallback()), (SOLID, None));
+    assert!(pixels(&output).iter().all(|px| *px == COLOUR_PIXEL));
+
+    let mut pipeline = Pipeline::freezing(&camera);
+    let face = [detected_face()];
+    let covered = pixels(&pipeline.run(&camera, (0, 0), Ok(&face), FREEZE, &mut slot));
+    let other = other_camera(camera.size());
+    let output = pipeline.run(&other, (1, 600), Ok(&[]), FREEZE, &mut slot);
+    assert_eq!(output.policy(), PolicyOutput::FaceNotFound(FREEZE));
+    assert_eq!(output.fallback(), None);
+    assert_eq!(pixels(&output), covered);
+}
+
+/// An error after a covered frame is the neutral frame, not the kept one,
+/// and leaves the kept frame as it was.
+#[test]
+fn freeze_sends_neutral_frame_when_model_errors_or_times_out() {
+    let camera = pattern(size(64, 36));
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut pipeline = Pipeline::freezing(&camera);
+    let face = [detected_face()];
+    let covered = pixels(&pipeline.run(&camera, (0, 0), Ok(&face), FREEZE, &mut slot));
+    let timed_out = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Restart,
+    };
+    let other = other_camera(camera.size());
+    let output = pipeline.run(&other, (1, 33), Err(timed_out), FREEZE, &mut slot);
+    assert!(output.is_neutral());
+    assert!(pixels(&output).iter().all(|px| *px == NEUTRAL));
+    // The kept frame, drawn straight from the cover, is still frame 0's.
+    let input = other.frame(garim_core::test_support::fixed_generation(1), 2, at(66));
+    let plan =
+        garim_core::test_support::fake_plan(input.stamp(), PolicyOutput::FaceNotFound(FREEZE), &[]);
+    let mut out = uniform(camera.size(), [0; 4]);
+    let (result, solid) = garim_core::test_support::run_cover_reporting(
+        &mut pipeline.cover,
+        input,
+        &plan,
+        out.frame_mut(),
+    );
+    assert_eq!((result, solid), (Ok(()), false));
+    let frozen: Vec<[u8; 4]> = positions(whole(&out))
+        .map(|(x, y)| pixel(&out, x, y))
+        .collect();
+    assert_eq!(frozen, covered);
+}
+
+/// A face covered at time zero, then lost: the covered frame is sent while
+/// it is at most `FREEZE_BOUND` old, and then the solid cover, each sealed
+/// as what it is.
+#[test]
+fn a_lost_face_is_frozen_for_the_bound_then_covered_solid() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut pipeline = Pipeline::freezing(&camera);
+    let face = [detected_face()];
+    let covered = pixels(&pipeline.run(&camera, (0, 0), Ok(&face), FREEZE, &mut slot));
+    let bound = garim_core::FREEZE_BOUND.as_millis() as u64;
+    for (sequence, millis) in [(1, 600), (2, 30_000), (3, bound)] {
+        let output = pipeline.run(&other, (sequence, millis), Ok(&[]), FREEZE, &mut slot);
+        assert_eq!(
+            output.policy(),
+            PolicyOutput::FaceNotFound(FREEZE),
+            "{millis}"
+        );
+        assert_eq!(pixels(&output), covered, "{millis}");
+    }
+    for (sequence, millis) in [(4, bound + 1), (5, 61_000)] {
+        let output = pipeline.run(&other, (sequence, millis), Ok(&[]), FREEZE, &mut slot);
+        assert_eq!(
+            (output.policy(), output.fallback()),
+            (SOLID, None),
+            "{millis}"
+        );
+        assert!(
+            pixels(&output).iter().all(|px| *px == COLOUR_PIXEL),
+            "{millis}"
+        );
     }
 }

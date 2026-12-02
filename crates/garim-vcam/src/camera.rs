@@ -115,7 +115,9 @@ pub trait VirtualCamera: Sealed {
     /// it (on Windows after two seconds of refusals, ADR-0021). A start
     /// that succeeds leaves `NotFeeding` until a send judges the session,
     /// so `Ok` while the session reads `NotFeeding` means a start just
-    /// succeeded.
+    /// succeeded; on Linux `Ok` with the session `Owner` before any send
+    /// means Garim's camera helper holds the device for this host (the
+    /// transport rests, and its sends answer `NotFeeding`).
     fn start(&mut self) -> Result<(), StageError>;
 
     /// Ends feeding; nothing more is sent until [`VirtualCamera::start`].
@@ -157,9 +159,11 @@ pub enum ReaderCount {
 /// Whether this host's frames are the ones the virtual camera shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SessionState {
-    /// The driver takes this host's frames. On Windows: Garim Camera's
-    /// filter was registered when the transport started, and a frame was
-    /// sent to it.
+    /// The driver takes this host's frames. On Linux also while Garim's
+    /// camera helper holds the device for this host and nobody reads: the
+    /// host rests, and `readers` reads `Known(0)`. On Windows: Garim
+    /// Camera's filter was registered when the transport started, and a
+    /// frame was sent to it.
     Owner,
     /// The driver does not take this host's frames while it has readers:
     /// another feeder holds it, and ADR-0011's notice applies.

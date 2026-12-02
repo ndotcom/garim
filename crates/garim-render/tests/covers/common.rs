@@ -41,6 +41,15 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
         colour: COLOUR,
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
+        keep_covered: false,
+    }
+}
+
+/// `settings(style)` with the frame kept for 마지막 화면에서 멈추기.
+pub fn keeping(style: CoverStyle) -> RenderSettings {
+    RenderSettings {
+        keep_covered: true,
+        ..settings(style)
     }
 }
 
@@ -303,8 +312,8 @@ pub fn mean(buffer: &FrameBuffer, area: PixelRect) -> [u8; 4] {
 }
 
 /// The whole-frame and per-face policies, every face-lost setting included.
-pub fn every_policy() -> [PolicyOutput; 7] {
-    use garim_core::FaceLostSetting::{ShowAsIs, StrongBlur, WholeFrameCover};
+pub fn every_policy() -> [PolicyOutput; 8] {
+    use garim_core::FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
     use garim_core::WholeFrameFill::{Image, Solid};
     [
         PolicyOutput::Covered,
@@ -313,6 +322,7 @@ pub fn every_policy() -> [PolicyOutput; 7] {
         PolicyOutput::FaceNotFound(WholeFrameCover(Solid)),
         PolicyOutput::FaceNotFound(WholeFrameCover(Image)),
         PolicyOutput::FaceNotFound(ShowAsIs),
+        PolicyOutput::FaceNotFound(Freeze),
         PolicyOutput::NoPerson,
     ]
 }

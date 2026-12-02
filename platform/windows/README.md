@@ -413,10 +413,145 @@ build/arm64/Release/garim-camera-probe.exe --host-frames 60 --host-exe target/de
   `CreateMediaType`, which allocates: softcam `src/baseclasses/amfilter.cpp`
   L3025-3054, `mtype.cpp` L371-383). Microsoft's rule differs, and
   Microsoft notes that it is "mainly a feature of video renderers" that
-  decoders and transform filters must answer. The pin's `QueryAccept`
-  answers `S_OK` for any canonical type of the three formats, so a renderer
-  that asks and then attaches another format gets the negotiated one:
-  [issue #175](https://github.com/ndotcom/garim/issues/175).
+  decoders and transform filters must answer. Because the stream never
+  switches, the pin's `QueryAccept` does not promise a switch while it
+  streams (next point).
+- `IPin::QueryAccept` answers by the allocator's commitment
+  ([issue #175](https://github.com/ndotcom/garim/issues/175)). From just
+  before `Commit` (the step out of Stopped) until after `Decommit` and the
+  streaming thread's end (the stop that ended it; on the streaming thread
+  itself, where there is no join, after `Decommit`), it answers `S_OK` only
+  for the type of the stream that runs, else `S_FALSE`. While stopped,
+  connected or not, it answers `S_OK` for any canonical type of the three
+  formats (`validate_requested`). Microsoft's contract
+  ([IPin::QueryAccept](https://learn.microsoft.com/en-us/windows/win32/api/strmif/nf-strmif-ipin-queryaccept)):
+  "A return value of S_OK indicates that the pin will accept the media
+  type, either on the next sample, or after a pin reconnection." While the
+  allocator is committed there is no reconnection, and the next sample is
+  the stream's format whatever is attached to it; while stopped, the pin
+  can be reconnected with any of the three. Where this comes from
+  (Windows-classic-samples 434f6002,
+  `Samples/Win7Samples/multimedia/directshow/baseclasses/` unless named):
+  - `CSourceStream::CheckMediaType` (`source.cpp` L258-270), which
+    `CBasePin::QueryAccept` calls (`amfilter.cpp`), accepts only the one
+    type its `GetMediaType` gives.
+  - `CTransInPlaceOutputPin::CheckMediaType` (`transip.cpp` L920-943)
+    answers `*pmt == m_mt` alone when
+    `m_pTIPFilter->UsingDifferentAllocators() && !m_pFilter->IsStopped()`,
+    because, in its comment, "it's too late to change the input allocator
+    size"; otherwise it asks the upstream pin
+    (`m_pInput->GetConnected()->QueryAccept(pmt)`). Its `CompleteConnect`
+    then reconnects that upstream pin with the new type (`ReconnectPin`,
+    L384-389). The Infinite Pin Tee does the same
+    (`filters/inftee/inftee.cpp`: `CTeeOutputPin::CheckMediaType` asks
+    `m_pTee->m_Input.m_Connected->QueryAccept(pmt)` at L1056,
+    `CTeeOutputPin::CompleteConnect` calls `ReconnectPin` on that pin at
+    L1155-1162). This is the "after a pin reconnection" of the contract, and
+    why a connected but stopped pin stays lenient. Garim's strictness has
+    the same reason as the in-place transform's: an allocator committed for
+    the stream.
+  - When the strict answer starts and ends: the base classes set the state
+    after the pins' `Active` (`CBaseFilter::Pause`, `amfilter.cpp`
+    L555-588: `Active`, hence `Commit`, then `m_State = State_Paused`), so
+    a pin keyed on `IsStopped()` is lenient inside `Commit`; and after
+    their `Inactive` (`CBaseFilter::Stop`, L512-547), which for a source
+    decommits and then joins its thread (`CSourceStream::Inactive`,
+    `source.cpp` L338-378), so it stays strict through `Decommit` and the
+    join. Garim keeps that end (the count falls last in Stop: the order
+    is kept by review, since a `Receive` asking while the join waits has no
+    deterministic test) and is stricter inside `Commit` on purpose: an
+    `S_OK` given there could not be followed by a reconnection.
+  - softcam (`src/baseclasses/source.cpp` L258-270 at fa38d892; its stream
+    does not override `CheckMediaType`) and UnityCapture
+    (`Source/UnityCaptureFilter.cpp` L840-849 at 3ed54c32:
+    `*pMediaType != m_mt ? E_INVALIDARG : S_OK`) are strict at all times,
+    with one type each. Garim offers three, so it is lenient while stopped
+    and departs from them there.
+  - Lenient at all times: libdshowcapture's output pin, on which OBS's
+    virtual camera is built, answers `S_OK` to every type
+    (`source/output-filter.cpp` L225-230 at c13d4b7b); akvirtualcamera
+    answers `S_OK` for any type in its list
+    (`windows/dshow/BaseFilter/src/pin.cpp` L1038-1055 at 9cf77ae6). Both
+    never read an attached type, the mismatch Garim's answer avoids.
+  - The base classes' `CSourceStream::CheckMediaType` takes the filter's
+    lock, a critical section, which the same thread may enter again from
+    inside `Commit`. Garim's lock is an SRW lock, which it may not, and is
+    held across `Commit`; so `QueryAccept` takes no lock and reads two
+    atomics (the count of commitments, then the stream's entry and
+    interval).
+
+  What is compared, while strict: the type must validate as `Connect`
+  would take it, to the stream's table entry and interval (an interval of
+  0 read as the default, as at connection: a stream at 15 fps refuses 0),
+  and its `rcSource` and `rcTarget` must each be empty or exactly
+  `{0, 0, 1280, 720}` (a sub-rectangle asks for bytes the stream does not
+  write; a rectangle of the picture's size but offset is refused too).
+  "Empty" is Win32's `IsRectEmpty`, as Microsoft's own code reads it ("If
+  rcTarget is empty, use the whole image." then `IsRectEmpty(&rcTarget)`,
+  `Samples/Win7Samples/multimedia/WMP/Wizards/wmpwiz/templates/1033/dspplugin/sample_video.cpp`
+  L2111-2112 at 434f6002; the base classes write "no rectangle" with
+  `SetRectEmpty`, `baseclasses/winutil.cpp`). A renderer's stride request
+  (a larger `biWidth`) is refused in every state.
+
+  Not compared, by Garim's own call: in the format block `dwBitRate`,
+  `dwBitErrorRate`, and of `bmiHeader` `biSize`, `biPlanes`, `biBitCount`,
+  `biSizeImage`, `biXPelsPerMeter`, `biYPelsPerMeter`, `biClrUsed` and
+  `biClrImportant`, and anything past the `VIDEOINFOHEADER` in a larger
+  `cbFormat`; in the type, `bFixedSizeSamples`, `bTemporalCompression`,
+  `lSampleSize` and `pUnk`. The base classes compare more:
+  `CMediaType::operator==` (`baseclasses/mtype.cpp` L76-92) compares the
+  three GUIDs, `cbFormat` and the whole format block with `memcmp` (it
+  leaves out the sample-size and temporal-compression fields itself). What
+  each pin read compares in `QueryAccept` where it would be strict:
+  - the base classes: `CSourceStream::CheckMediaType` (`source.cpp`
+    L258-270 at 434f6002) is `CMediaType::operator==` against its one
+    type, the whole block;
+  - softcam inherits that function (fa38d892);
+  - UnityCapture: `*pMediaType != m_mt` (`UnityCaptureFilter.cpp`
+    L840-849 at 3ed54c32), the same operator;
+  - screen-capture-recorder, after `SetFormat`: `m_mt == *pMediaType`
+    (`source_code/PushSourceDesktopAccessories.cpp`,
+    `CPushPinDesktop::CheckMediaType` L72-78 at c89929db), the same
+    operator;
+  - `CTransInPlaceOutputPin::CheckMediaType` while not stopped:
+    `*pmt == m_mt` (`transip.cpp` L925-930 at 434f6002), the same
+    operator.
+
+  The others compare less than Garim, so they admit such a type, and
+  more besides:
+  - libdshowcapture (OBS's virtual camera) answers `S_OK` to everything
+    (`OutputPin::QueryAccept`, `source/output-filter.cpp` L225-230 at
+    c13d4b7b);
+  - akvirtualcamera's `QueryAccept` (`pin.cpp` L1038-1055) calls
+    `EnumMediaTypes::contains` (`enummediatypes.cpp` L84-99), which uses
+    `isEqualMediaType` with `exact` defaulting to false
+    (`PlatformUtils/src/utils.h` L72-74, `utils.cpp` L707-746, at
+    9cf77ae6): the three GUIDs and `biWidth` and `biHeight`, not the
+    interval or the rectangles;
+  - obs-virtual-cam's `CVCamStream::CheckMediaType`
+    (`src/virtual-source/virtual-cam.cpp` L294-321 at 28fda816) checks the
+    major type, format type, YUY2, an interval range and
+    `ValidateResolution(biWidth, biHeight)`, whatever the state.
+
+  So no strict pin read admits a type that differs in those fields; Garim
+  admits it because Microsoft's contract is about the stream delivered,
+  and these fields change no byte of a sample (the subtype,
+  `biCompression`, the size and the rectangles fix the bytes, the interval
+  their timing). Which consumer a stricter comparison would refuse is not
+  observed: no consumer read sends such a type (a renderer echoing the
+  connection's type with `biSizeImage` recomputed or `dwBitRate` filled in
+  would be one). Which consumers call `QueryAccept` on the camera, and
+  with what, is a hands-on row.
+
+  Not checked: a renderer that asks while the filter is fully stopped and
+  attaches the type only after a later run without reconnecting. Microsoft
+  describes the attached type as one set on "the sample that the upstream
+  filter will obtain in its next call to IMemAllocator::GetBuffer"
+  ("QueryAccept (Upstream)"), which needs a committed allocator; no source
+  read asks otherwise. What Zoom and Teams
+  do with `QueryAccept` is not known. A stop from inside `Receive` that a
+  `Run` on another thread overtakes is a separate allocator race,
+  [issue #229](https://github.com/ndotcom/garim/issues/229).
 - The pin has its own COM identity but shares the filter's reference count,
   as `CBasePin` does; `DllCanUnloadNow` counts every object (factory,
   filter, enumerators) and `LockServer` (OBS issue 10566); an unlock

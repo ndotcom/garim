@@ -27,7 +27,8 @@ use crate::handoff::FrameReceiver;
 ///
 /// Every method runs on the host's control thread; for `default_device`
 /// and `open` that thread is the host's keeper thread. The handle
-/// [`Capture::reopener`] returns may be called from any thread.
+/// [`Capture::reopener`] returns may be called from any thread, and the
+/// callback given to [`Capture::on_arrival`] is called from any thread.
 pub trait Capture {
     /// An open camera. Dropping it closes it: when the drop returns,
     /// capture has stopped, no further frame is published, every receiver
@@ -100,7 +101,26 @@ pub trait Capture {
         let _ = camera;
         None
     }
+
+    /// Asks to be told of cameras that arrive: `notify` is called for a
+    /// camera that becomes available after this call, never for Garim
+    /// Camera and never for a device [`Capture::devices`] would leave out.
+    /// Whether a system also announces cameras that were already present
+    /// when it first looks is the backend's to state, so a caller must
+    /// take a call for a camera that was there all along. The call carries
+    /// no device: whoever is woken lists the devices afresh. `notify` runs
+    /// on any thread and must not block. The registration is for the life
+    /// of the process; a later call replaces `notify`. Opens and lists
+    /// nothing; never fails. Default, for a backend that cannot tell:
+    /// `notify` is dropped and nothing is ever reported.
+    fn on_arrival(&self, notify: OnArrival) {
+        drop(notify);
+    }
 }
+
+/// Called when a camera arrives ([`Capture::on_arrival`]). Any thread;
+/// must not block.
+pub type OnArrival = Box<dyn Fn() + Send + Sync>;
 
 /// Why a reopen is asked. The capture crate's own type: it names no
 /// caller's.
@@ -297,6 +317,17 @@ pub(crate) mod tests {
     #[test]
     fn the_default_backend_cannot_reopen() {
         assert!(Listing(Ok(Vec::new())).reopener(&()).is_none());
+    }
+
+    #[test]
+    fn the_default_backend_reports_no_arrival() {
+        use std::sync::Arc;
+
+        let kept = Arc::new(());
+        let held = Arc::clone(&kept);
+        Listing(Ok(Vec::new())).on_arrival(Box::new(move || drop(Arc::clone(&held))));
+        // The callback was dropped, not kept: only the test holds `kept`.
+        assert_eq!(Arc::strong_count(&kept), 1);
     }
 
     #[test]

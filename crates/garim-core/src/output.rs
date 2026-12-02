@@ -21,13 +21,14 @@
 
 mod sealed;
 
+use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 
 use crate::cover::{CoverPlan, CoverRegion};
-use crate::error::StageError;
+use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
-use crate::signal::{PolicyConfig, PolicyOutput};
+use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
 
 pub use sealed::{OutputFrame, Published};
 
@@ -114,9 +115,35 @@ pub(crate) fn ranges_overlap(a: Range<usize>, b: Range<usize>) -> bool {
 pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
+    /// Set by [`CoverInput::drew_solid_instead`]. A `Cell` makes the input
+    /// `!Sync`; it lives on the output thread for one `cover` call.
+    solid_instead: Cell<bool>,
 }
 
 impl<'a> CoverInput<'a> {
+    /// The input for one `cover` call, with nothing reported yet.
+    pub(crate) fn new(frame: Frame<'a>, plan: &'a CoverPlan) -> CoverInput<'a> {
+        CoverInput {
+            frame,
+            plan,
+            solid_instead: Cell::new(false),
+        }
+    }
+
+    /// Says that the cover drew the solid whole-frame cover over every pixel
+    /// in place of what the plan asked. [`compose`] honours it only for a
+    /// plan of `FaceNotFound(Freeze)`, sealing the frame as
+    /// `FaceNotFound(WholeFrameCover(Solid))`; under any other plan it sends
+    /// the neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
+    /// `Retry`). An `Err` from the same call wins over it.
+    pub fn drew_solid_instead(&self) {
+        self.solid_instead.set(true);
+    }
+
+    /// Whether [`CoverInput::drew_solid_instead`] was called.
+    pub(crate) fn reported_solid(&self) -> bool {
+        self.solid_instead.get()
+    }
     /// The input frame.
     pub fn frame(&self) -> Frame<'a> {
         self.frame
@@ -155,7 +182,13 @@ pub trait Cover {
     /// unchanged only outside the regions, and every pixel of every region
     /// is drawn over; under `FaceNotFound(StrongBlur)` only blurred pixels
     /// are written; under `FaceNotFound(WholeFrameCover(_))` no camera pixel
-    /// is written.
+    /// is written; under `FaceNotFound(Freeze)` the cover writes either a
+    /// frame it drew earlier under that rule (a `Covered` frame in which
+    /// every region was a detected face, of the same capture generation, at
+    /// most [`FREEZE_BOUND`](crate::FREEZE_BOUND) older by capture time) or
+    /// the solid fill, and no pixel of the current camera frame. It calls
+    /// [`CoverInput::drew_solid_instead`] only after it has written the
+    /// solid fill over every pixel, and under no other plan.
     /// [`compose`] cannot check this; each implementation's tests must
     /// (track A3).
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError>;
@@ -244,7 +277,11 @@ fn refusal(
 /// fills all of `out` with the neutral fill, then lets `cover` write over
 /// it, so bytes the cover leaves unwritten are neutral, never stale. If the
 /// cover errs, all of `out` is filled again and the error is recorded as
-/// [`Fallback::CoverFailed`]. It never copies the source into `out`.
+/// [`Fallback::CoverFailed`]. A cover that reports the solid fill
+/// ([`CoverInput::drew_solid_instead`]) under a `FaceNotFound(Freeze)` plan
+/// has its frame sealed as `FaceNotFound(WholeFrameCover(Solid))`; under
+/// any other plan the report is treated as that cover error (stage
+/// `Render`, `Retry`). It never copies the source into `out`.
 ///
 /// Called once per input frame. The preview is derived from the returned
 /// frame, never from a second call. A transport sends the slot only after
@@ -263,13 +300,35 @@ pub fn compose<'a>(
         return sealed::from_filled(out.into_neutral(), PolicyOutput::Neutral, Some(reason));
     }
     let mut filled = out.into_neutral();
-    let cover_input = CoverInput { frame: input, plan };
-    match filled.cover_with(|out| cover.cover(&cover_input, out)) {
-        Ok(()) => sealed::from_filled(filled, plan.policy(), None),
+    let cover_input = CoverInput::new(input, plan);
+    let drawn = filled.cover_with(|out| {
+        cover.cover(&cover_input, out)?;
+        policy_drawn(plan.policy(), cover_input.reported_solid())
+    });
+    match drawn {
+        Ok(policy) => sealed::from_filled(filled, policy, None),
         Err(error) => {
             let reason = Some(Fallback::CoverFailed(error));
             sealed::from_filled(filled, PolicyOutput::Neutral, reason)
         }
+    }
+}
+
+/// The policy a frame the cover drew is sealed with: the plan's, or, when
+/// the cover reported the solid fill, the solid whole-frame cover for a
+/// freeze plan and an error for any other. The only relabelling is freeze
+/// to solid, so the one state machine still decides every frame.
+fn policy_drawn(planned: PolicyOutput, solid_instead: bool) -> Result<PolicyOutput, StageError> {
+    const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    const SOLID: PolicyOutput =
+        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+    match (planned, solid_instead) {
+        (_, false) => Ok(planned),
+        (FREEZE, true) => Ok(SOLID),
+        (_, true) => Err(StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        }),
     }
 }
 
@@ -759,6 +818,7 @@ mod tests {
             FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid),
             FaceLostSetting::WholeFrameCover(WholeFrameFill::Image),
             FaceLostSetting::ShowAsIs,
+            FaceLostSetting::Freeze,
         ] {
             assert_cover_called_without_regions(PolicyOutput::FaceNotFound(setting));
         }
@@ -767,6 +827,126 @@ mod tests {
     #[test]
     fn compose_calls_cover_for_no_person() {
         assert_cover_called_without_regions(PolicyOutput::NoPerson);
+    }
+
+    const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    const SOLID: PolicyOutput =
+        PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+
+    /// The marker cover, which then says it drew the solid cover when
+    /// `reports` and returns `result`.
+    struct Reports {
+        reports: bool,
+        result: Result<(), StageError>,
+    }
+
+    impl Cover for Reports {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            FakeCover::marker().cover(input, out)?;
+            if self.reports {
+                input.drew_solid_instead();
+            }
+            self.result
+        }
+    }
+
+    /// The policy and fallback `compose` seals for a plan of `policy` (with
+    /// one region) and the cover `Reports { reports, result }`, and whether
+    /// the frame holds the marker (else it must be neutral).
+    fn sealed(
+        policy: PolicyOutput,
+        reports: bool,
+        result: Result<(), StageError>,
+    ) -> (PolicyOutput, Option<Fallback>, bool) {
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let plan = plan_for(&frame, policy);
+        let mut cover = Reports { reports, result };
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        let marked = !output.is_neutral();
+        if marked {
+            assert_marker(&output);
+        } else {
+            assert_neutral(&output);
+        }
+        (output.policy(), output.fallback(), marked)
+    }
+
+    /// What `compose` answers when a cover claims the solid cover for a
+    /// plan that did not ask for the freeze.
+    const CLAIMED: Fallback = Fallback::CoverFailed(StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Retry,
+    });
+
+    #[test]
+    fn compose_reports_solid_when_the_cover_fell_back_under_the_freeze() {
+        assert_eq!(sealed(FREEZE, true, Ok(())), (SOLID, None, true));
+        assert_eq!(sealed(FREEZE, false, Ok(())), (FREEZE, None, true));
+    }
+
+    #[test]
+    fn compose_goes_neutral_when_a_cover_claims_solid_for_another_plan() {
+        for policy in [
+            PolicyOutput::Covered,
+            PolicyOutput::Holding,
+            PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur),
+            PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
+            PolicyOutput::NoPerson,
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Image)),
+            SOLID,
+        ] {
+            let expected = (PolicyOutput::Neutral, Some(CLAIMED), false);
+            assert_eq!(sealed(policy, true, Ok(())), expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn a_cover_that_reports_solid_and_then_fails_is_neutral() {
+        let expected = (
+            PolicyOutput::Neutral,
+            Some(Fallback::CoverFailed(ERROR)),
+            false,
+        );
+        assert_eq!(sealed(FREEZE, true, Err(ERROR)), expected);
+        assert_eq!(sealed(PolicyOutput::Covered, true, Err(ERROR)), expected);
+    }
+
+    fn any_policy() -> impl Strategy<Value = PolicyOutput> {
+        use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        prop::sample::select(vec![
+            PolicyOutput::Covered,
+            PolicyOutput::Holding,
+            PolicyOutput::FaceNotFound(StrongBlur),
+            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
+            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(ShowAsIs),
+            PolicyOutput::FaceNotFound(Freeze),
+            PolicyOutput::NoPerson,
+            PolicyOutput::Neutral,
+        ])
+    }
+
+    proptest! {
+        #[test]
+        fn the_sealed_policy_is_the_plans_or_solid_for_a_freeze_or_neutral(
+            policy in any_policy(), reports in any::<bool>(), fails in any::<bool>(),
+        ) {
+            let result = if fails { Err(ERROR) } else { Ok(()) };
+            let (sealed, fallback, marked) = sealed(policy, reports, result);
+            let allowed = sealed == policy
+                || (policy == FREEZE && sealed == SOLID)
+                || sealed == PolicyOutput::Neutral;
+            prop_assert!(allowed, "{policy:?} sealed as {sealed:?}");
+            prop_assert_eq!(sealed == PolicyOutput::Neutral, fallback.is_some());
+            prop_assert_eq!(marked, sealed != PolicyOutput::Neutral);
+            if reports && sealed != PolicyOutput::Neutral {
+                prop_assert_eq!((policy, sealed), (FREEZE, SOLID));
+            }
+            if !reports && !fails && policy != PolicyOutput::Neutral {
+                prop_assert_eq!(sealed, policy);
+            }
+        }
     }
 
     #[test]
@@ -910,7 +1090,7 @@ mod tests {
         fill(&mut slot, |_| 0xAB);
         let frame = buffer.frame(fixed_generation(2), 0, at(0));
         let plan = plan_for(&frame, PolicyOutput::Covered);
-        let input = CoverInput { frame, plan: &plan };
+        let input = CoverInput::new(frame, &plan);
         let mut texts = vec![
             format!("{frame:?}"),
             format!("{frame:#?}"),
@@ -960,7 +1140,7 @@ mod tests {
         let mut plan = CoverPlan::new();
         plan.begin(frame.stamp(), PolicyOutput::Covered);
         assert!(plan.push(region));
-        let input = CoverInput { frame, plan: &plan };
+        let input = CoverInput::new(frame, &plan);
         let texts: Vec<String> = [
             format!("{point:?}"),
             format!("{point:#?}"),
