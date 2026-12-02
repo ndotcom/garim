@@ -19,7 +19,8 @@ the app opens a camera, and neither has a camera entitlement. Plan: issue
 | `CameraExtension/` | the system extension: provider, device, source and sink streams; the `TestPicture` library (the pictures, the block code, the frame policy, buffer acceptance, delay statistics; a static library so XCTest can host it) |
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh` |
+| `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle") |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
 
 The usage description macOS shows for the extension is set in one place,
 `GARIM_SYSEXT_USAGE_DESCRIPTION` in `CMakeLists.txt`.
@@ -40,6 +41,39 @@ xcrun swift-format lint --strict --recursive .
 The build number becomes `CFBundleVersion` of both bundles (default: seconds
 since the epoch), so each signed build is newer than the installed one and
 macOS replaces it.
+
+## The host bundle
+
+Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
+the host's bundle in ADR-0019's layout: the cargo-built host as
+`Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
+the YuNet model in `Contents/Resources/models/yunet`, the licence files in
+`Contents/Resources/licenses`, and this camera extension in
+`Contents/Library/SystemExtensions`. It is unsigned, and it is not what
+`sign.sh` signs or what is installed today; that is still
+`build/Release/Garim.app`. The target is not part of `scripts/build.sh`.
+Do not copy the host bundle to `/Applications` and do not sign it with
+`sign.sh`: it shares the tool bundle's name and identifier, and `sign.sh`
+refuses it.
+
+```sh
+scripts/build.sh [build number]          # builds the tool bundle and configures build/
+cmake -S . -B build -DGARIM_HOST_EXECUTABLE=<path to garim-app> \
+    -DGARIM_ONNXRUNTIME_DIR=<directory with libonnxruntime.dylib, LICENSE, ThirdPartyNotices.txt>
+xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release \
+    CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
+scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml \
+    --minimum report
+scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
+```
+
+The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies
+only; it prints each input's path and SHA-256. `check-bundle.sh` prints one
+line per violation and exits 1; `--minimum report` reports a library
+built for a newer macOS than the plist's instead of failing on it, until
+that minimum is settled. Without `--minimum report` the check fails on the
+runtime library's macOS 14.0 until issue #294 is decided. The plist carries
+no usage description and no window keys yet.
 
 ## Sign and notarise (maintainer's Mac)
 

@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Assembles the host bundle Garim.app in ADR-0019's layout from files that
+# already exist: the cargo-built host, the ONNX Runtime library and its two
+# licence files, the built camera extension and the configured plist; the
+# model and the licences come from this repository. Builds nothing, signs
+# nothing, runs nothing of what it copies. Check the result with
+# check-bundle.sh. Called by CMake's GarimHostBundle target.
+#
+# usage: bundle-host.sh --host <file> --runtime-dir <dir> --extension <dir.systemextension>
+#                       --plist <file> --out <.../HostBundle>
+#
+# Output: <out>/Garim.app, replaced if it exists. Exit 64 for bad usage.
+
+set -euo pipefail
+
+repository=$(cd "$(dirname "$0")/../../.." && pwd)
+
+usage() {
+    [[ -z ${1:-} ]] || echo "bundle-host: $1" >&2
+    echo "usage: $0 --host <file> --runtime-dir <dir> --extension <dir.systemextension> --plist <file> --out <.../HostBundle>" >&2
+    exit 64
+}
+
+host="" runtime_dir="" extension="" plist="" out=""
+while [[ $# -gt 0 ]]; do
+    # A value that is missing, empty or another option is refused: CMake
+    # passes an unset cache variable as an empty argument.
+    [[ $# -ge 2 && -n $2 && $2 != --* ]] || usage "$1 needs a value"
+    case $1 in
+    --host) host=$2 ;;
+    --runtime-dir) runtime_dir=${2%/} ;;
+    --extension) extension=${2%/} ;;
+    --plist) plist=$2 ;;
+    --out) out=${2%/} ;;
+    *) usage "unknown argument $1" ;;
+    esac
+    shift 2
+done
+for name in host runtime_dir extension plist out; do
+    [[ -n ${!name} ]] || usage "--${name/_/-} is required"
+done
+[[ -f $host ]] || usage "--host $host is not a file"
+[[ -f $plist ]] || usage "--plist $plist is not a file"
+for f in libonnxruntime.dylib LICENSE ThirdPartyNotices.txt; do
+    [[ -f $runtime_dir/$f ]] || usage "--runtime-dir $runtime_dir has no $f"
+done
+# A wrong path for the extension (a CMake generator expression gone wrong)
+# fails here, loudly.
+[[ -d $extension && $extension == *.systemextension ]] ||
+    usage "--extension $extension is not a .systemextension directory"
+# The output is removed and rewritten, so its place is fixed by name.
+[[ $(basename "$out") == HostBundle ]] || usage "--out $out must end in /HostBundle"
+
+models=("$repository"/models/yunet/*.onnx)
+[[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
+    { echo "bundle-host: models/yunet must hold exactly one .onnx file" >&2; exit 1; }
+model=${models[0]}
+
+# Each input with its SHA-256, so a stale path (an old CMake cache value)
+# shows in the build log.
+for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model"; do
+    echo "bundle-host: $(shasum -a 256 "$f")"
+done
+
+# The old bundle is removed below, so that removal must never leave the
+# named place: a linked HostBundle or Garim.app is refused, and the
+# directory is resolved (pwd -P, also absolute for the asset licences,
+# which are copied from the repository's root) and its name checked again.
+# A link in a PARENT of --out is followed; the place removed is still a
+# directory named HostBundle/Garim.app, checked after resolving.
+[[ ! -L $out ]] || usage "--out $out is a symbolic link"
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+[[ $(basename "$out") == HostBundle ]] || usage "--out resolves to $out, which does not end in /HostBundle"
+app=$out/Garim.app
+[[ ! -L $app ]] || usage "$app is a symbolic link"
+if [[ -e $app ]]; then
+    rm -r "$app"
+fi
+contents=$app/Contents
+licenses=$contents/Resources/licenses
+mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/models/yunet" \
+    "$contents/Library/SystemExtensions" "$licenses/models/yunet" "$licenses/onnxruntime"
+
+cp "$plist" "$contents/Info.plist"
+cp "$host" "$contents/MacOS/Garim"
+cp "$runtime_dir/libonnxruntime.dylib" "$contents/Frameworks/libonnxruntime.dylib"
+cp "$model" "$contents/Resources/models/yunet/"
+cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
+cp "$repository/models/yunet/LICENSE" "$licenses/models/yunet/LICENSE"
+cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxruntime/"
+# That script reads assets/ relative to the working directory.
+(cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")
+ditto "$extension" "$contents/Library/SystemExtensions/$(basename "$extension")"
+
+echo "bundle-host: assembled $app (unsigned)"

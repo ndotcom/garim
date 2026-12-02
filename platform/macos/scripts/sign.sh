@@ -24,6 +24,15 @@ app=${1%/}
 app_profile=$2
 extension_profile=$3
 
+# The host bundle (scripts/bundle-host.sh) shares this bundle's name and
+# identifier, but this script would give it the tool's entitlements and
+# leave its runtime library unsigned. Refused before any identity is read,
+# also when it is assembled only half-way (the model in, the library not).
+if [[ -e $app/Contents/Frameworks/libonnxruntime.dylib || -e $app/Contents/Resources/models ]]; then
+    echo "sign.sh: $app is the host bundle (it carries libonnxruntime.dylib); this script signs only the tool bundle of scripts/build.sh" >&2
+    exit 64
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 app_id=me.netwalk.garim
 extension_id=me.netwalk.garim.camera-extension
