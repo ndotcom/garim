@@ -861,9 +861,11 @@ impl Keeper {
     /// [`Keeper::shown`] does nothing, since each call would re-arm a
     /// reader's failed start. On a source that never has, every call ends a
     /// demand: those calls are how a loop that died unseen is tried again
-    /// when the window returns. A [`Keeper::shown`] before the keeper's next
-    /// turn coalesces with it: a running loop keeps running and its camera
-    /// stays open, while a failed start is still re-armed.
+    /// when the window returns (ADR-0012, the amendment on a reader's
+    /// demand, "A source that does not answer the count"). A
+    /// [`Keeper::shown`] before the keeper's next turn coalesces with it: a
+    /// running loop keeps running and its camera stays open, while a failed
+    /// start is still re-armed.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
         if state.last_pass.take().is_some() || !state.source_answers {
