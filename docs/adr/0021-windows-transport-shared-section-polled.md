@@ -77,11 +77,18 @@ below as Garim's own) has a precedent.
   process creates is readable at low integrity but neither writable nor,
   for an event, openable there; what a high process creates is not
   writable from medium.
-- **Who may feed.** A host whose own level is below medium (judged on
+- **Who may feed.** A host whose own level is below medium, or whose
+  level cannot be read (judged on
   the effective token: the thread's while it impersonates, else the
   process's, since that is the token a create is checked against;
   added 2026-12-02) leaves at
-  once, before anything else, as Looking Glass's helper refuses such
+  once, before anything that takes a shared resource (the one-instance
+  lock, these objects, the window, the reader watch; made exact on
+  2026-12-02: the process's own first actions, the ONNX Runtime
+  switches, hardening, logging, settling the environment and reading
+  the arguments, come first as ADR-0007 and ADR-0018 require; not built
+  in the app until its step lands, see the roadmap), as Looking Glass's
+  helper refuses such
   tokens: it could not create these objects and would only stand in a
   proper host's way; the transport itself refuses to be made in such a
   process, since there an access-denied answer from the session's own
