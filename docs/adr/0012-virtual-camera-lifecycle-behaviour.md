@@ -88,7 +88,9 @@ and both macOS shapes; the spike only picks between them.
 - Good, because nothing of Garim runs between calls (macOS: first shape)
   and an application never finds the camera missing.
 - Bad, because each call starts with the neutral frame while the host
-  starts, the normal-camera notice is lost in its main case, and security
+  starts (on Windows a run that waits for a resting host's proof first
+  delivers no frame for up to the freshness limit plus one tick,
+  ADR-0021), the normal-camera notice is lost in its main case, and security
   software may distrust a driver that starts a program (Windows).
 - License consequence: none; no code or dependency is taken here.
 
