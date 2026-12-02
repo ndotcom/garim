@@ -19,7 +19,8 @@ use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
 use garim_capture::{
-    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, capture_now,
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, FrameReceiver, Reopen,
+    ReopenCause, capture_now,
 };
 use garim_core::{FrameSize, StageError};
 use garim_vcam::fake::FakeCamera as Transport;
@@ -70,6 +71,25 @@ impl Record {
 
     pub fn delivered(&self) -> u64 {
         self.delivered.load(Ordering::SeqCst)
+    }
+
+    /// Reports `error` to the loop as the open camera's device error;
+    /// `false` when no camera is open.
+    pub fn fail(&self, error: StageError) -> bool {
+        let mut camera = lock(&self.camera);
+        let Some(camera) = camera.as_mut() else {
+            return false;
+        };
+        camera.fail(error);
+        true
+    }
+
+    /// The reopens asked of the open camera since the last call; none when
+    /// no camera is open.
+    pub fn take_reopens(&self) -> Vec<ReopenCause> {
+        lock(&self.camera)
+            .as_mut()
+            .map_or_else(Vec::new, CaptureCamera::take_reopens)
     }
 }
 
@@ -142,6 +162,13 @@ impl Capture for TestCapture {
 
     fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
         self.inner.request_access(on_answer)
+    }
+
+    /// The fake camera's handle: the shared camera is the one `Held` keeps.
+    fn reopener(&self, _: &Held) -> Option<Reopen> {
+        lock(&self.record.camera)
+            .as_ref()
+            .and_then(|camera| self.inner.reopener(camera))
     }
 }
 

@@ -11,11 +11,13 @@
 
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use garim_core::{CaptureErrorKind, CaptureTime, FrameSize, StageError};
 
-use crate::capture::{Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange};
+use crate::capture::{
+    Access, Capture, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, Reopen, ReopenCause,
+};
 pub use crate::convert::Layout;
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, Publisher, hand_off};
@@ -24,12 +26,14 @@ use crate::handoff::{FrameReceiver, Publisher, hand_off};
 const DEVICE: &str = "fake-camera";
 
 /// A camera system with one device, `fake-camera`, which one camera at a
-/// time may hold.
+/// time may hold. Its cameras can be asked to reopen unless
+/// [`FakeCapture::without_reopener`] said otherwise.
 #[derive(Debug, Default)]
 pub struct FakeCapture {
     open_error: Option<StageError>,
     in_use: Arc<AtomicBool>,
     access: FakeAccess,
+    no_reopener: bool,
 }
 
 /// The fake system's camera access, shared by every clone: what it says,
@@ -152,6 +156,15 @@ impl FakeCapture {
         }
     }
 
+    /// The same system, whose `reopener` answers `None`, as a backend that
+    /// cannot reopen does.
+    pub fn without_reopener(self) -> FakeCapture {
+        FakeCapture {
+            no_reopener: true,
+            ..self
+        }
+    }
+
     /// The id of the one device.
     pub fn device() -> DeviceId {
         DeviceId(String::from(DEVICE))
@@ -209,7 +222,12 @@ impl Capture for FakeCapture {
         match hand_off(request.output_size, request.consumers, None) {
             Ok((publisher, receivers)) => {
                 let in_use = Arc::clone(&self.in_use);
-                Ok((FakeCamera { publisher, in_use }, receivers))
+                let camera = FakeCamera {
+                    publisher,
+                    in_use,
+                    reopens: Arc::default(),
+                };
+                Ok((camera, receivers))
             }
             Err(error) => {
                 self.in_use.store(false, Ordering::SeqCst);
@@ -228,12 +246,33 @@ impl Capture for FakeCapture {
     fn request_access(&self, on_answer: Box<dyn FnOnce(bool) + Send>) -> Access {
         self.access.request(on_answer)
     }
+
+    /// A handle that records each cause with `camera`, for
+    /// [`FakeCamera::take_reopens`]; it reopens nothing; the test plays the
+    /// backend. It holds the record weakly, so it keeps nothing of the
+    /// camera alive and a call after the camera dropped does nothing.
+    fn reopener(&self, camera: &FakeCamera) -> Option<Reopen> {
+        if self.no_reopener {
+            return None;
+        }
+        let reopens: Weak<Mutex<Vec<ReopenCause>>> = Arc::downgrade(&camera.reopens);
+        Some(Box::new(move |cause| {
+            if let Some(reopens) = reopens.upgrade() {
+                reopens
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(cause);
+            }
+        }))
+    }
 }
 
 /// An open fake camera. Dropping it closes it as the trait describes.
 pub struct FakeCamera {
     publisher: Publisher,
     in_use: Arc<AtomicBool>,
+    /// What the handles of [`FakeCapture::reopener`] asked, in order.
+    reopens: Arc<Mutex<Vec<ReopenCause>>>,
 }
 
 impl FakeCamera {
@@ -252,6 +291,11 @@ impl FakeCamera {
     /// Pictures dropped because every pool slot was held.
     pub fn dropped_frames(&self) -> u64 {
         self.publisher.dropped_frames()
+    }
+
+    /// The reopens asked of this camera since the last call, in order.
+    pub fn take_reopens(&mut self) -> Vec<ReopenCause> {
+        std::mem::take(&mut *self.reopens.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -432,5 +476,55 @@ mod tests {
         access.set(Access::Pending);
         assert_eq!(capture.access_status(), Access::Pending);
         assert_eq!((access.requests(), access.status_reads()), (0, 1));
+    }
+
+    fn opened(capture: &FakeCapture) -> FakeCamera {
+        let size = FrameSize::new(64, 64).unwrap();
+        open_fake(capture, size, NonZeroU8::MIN).unwrap().0
+    }
+
+    #[test]
+    fn a_reopen_request_reaches_the_camera_with_its_cause_in_order() {
+        let capture = FakeCapture::new();
+        let mut camera = opened(&capture);
+        let reopen = capture.reopener(&camera).unwrap();
+        reopen(ReopenCause::Device);
+        reopen(ReopenCause::User);
+        reopen(ReopenCause::Permission);
+        assert_eq!(
+            camera.take_reopens(),
+            [
+                ReopenCause::Device,
+                ReopenCause::User,
+                ReopenCause::Permission
+            ]
+        );
+        assert_eq!(camera.take_reopens(), []);
+    }
+
+    #[test]
+    fn a_request_after_the_camera_dropped_goes_nowhere() {
+        let capture = FakeCapture::new();
+        let camera = opened(&capture);
+        let reopen = capture.reopener(&camera).unwrap();
+        let list = Arc::downgrade(&camera.reopens);
+        drop(camera);
+        reopen(ReopenCause::User);
+        assert!(
+            list.upgrade().is_none(),
+            "the handle kept the camera's state"
+        );
+    }
+
+    #[test]
+    fn a_system_without_a_reopener_gives_none() {
+        let capture = FakeCapture::new().without_reopener();
+        assert!(capture.reopener(&opened(&capture)).is_none());
+    }
+
+    #[test]
+    fn the_handle_is_send() {
+        fn send<T: Send>() {}
+        send::<crate::capture::Reopen>();
     }
 }

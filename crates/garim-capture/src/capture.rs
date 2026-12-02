@@ -26,7 +26,8 @@ use crate::handoff::FrameReceiver;
 /// without a backend returns `Fatal` (`NoBackend`).
 ///
 /// Every method runs on the host's control thread; for `default_device`
-/// and `open` that thread is the host's keeper thread.
+/// and `open` that thread is the host's keeper thread. The handle
+/// [`Capture::reopener`] returns may be called from any thread.
 pub trait Capture {
     /// An open camera. Dropping it closes it: when the drop returns,
     /// capture has stopped, no further frame is published, every receiver
@@ -87,7 +88,42 @@ pub trait Capture {
         drop(on_answer);
         Access::Granted
     }
+
+    /// A handle that asks `camera` to release its device and open it again
+    /// inside the same hand-off: the receivers stay, and the next frame
+    /// starts a new capture generation (ADR-0017), so no frame of the old
+    /// stream follows the reopen. A reopen that fails reports its error
+    /// through those receivers, as any capture error, never to the caller.
+    /// See [`Reopen`] for what a call may do. `None` when this backend
+    /// cannot reopen, the default. Opens nothing by itself; never fails.
+    fn reopener(&self, camera: &Self::Camera) -> Option<Reopen> {
+        let _ = camera;
+        None
+    }
 }
+
+/// Why a reopen is asked. The capture crate's own type: it names no
+/// caller's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReopenCause {
+    /// The system's answer to the camera-access question changed.
+    Permission,
+    /// A camera arrived.
+    Device,
+    /// The user asked to try again.
+    User,
+}
+
+/// Asks a backend to reopen the camera it was made for
+/// ([`Capture::reopener`]).
+///
+/// A call only queues the request and returns: it looks nothing up and
+/// makes no system call that can block. It may be called from any thread,
+/// any number of times; calls made while a reopen is in flight count as
+/// that one request. Once the camera's drop has begun a call does nothing,
+/// and the handle never keeps the camera's device open. It returns
+/// nothing: a failure arrives through the camera's receivers.
+pub type Reopen = Box<dyn Fn(ReopenCause) + Send>;
 
 /// Whether this process may use cameras.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,8 +228,6 @@ pub struct Diagnostics {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::convert::Infallible;
-
     use garim_core::{CaptureErrorKind, Recovery, Stage};
 
     use super::*;
@@ -202,7 +236,7 @@ pub(crate) mod tests {
     pub(crate) struct Listing(pub(crate) Result<Vec<Device>, StageError>);
 
     impl Capture for Listing {
-        type Camera = Infallible;
+        type Camera = ();
 
         fn devices(&self) -> Result<Vec<Device>, StageError> {
             self.0.clone()
@@ -216,7 +250,7 @@ pub(crate) mod tests {
             &self,
             _: &DeviceId,
             _: CaptureRequest,
-        ) -> Result<(Infallible, Vec<FrameReceiver>), StageError> {
+        ) -> Result<((), Vec<FrameReceiver>), StageError> {
             Err(LISTING_FAILED)
         }
     }
@@ -258,6 +292,11 @@ pub(crate) mod tests {
         assert!(!called.load(Ordering::SeqCst));
         // The callback was dropped, not kept: only the test holds the flag.
         assert_eq!(Arc::strong_count(&called), 1);
+    }
+
+    #[test]
+    fn the_default_backend_cannot_reopen() {
+        assert!(Listing(Ok(Vec::new())).reopener(&()).is_none());
     }
 
     #[test]

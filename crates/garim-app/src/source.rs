@@ -26,6 +26,11 @@
 //! - on every `Err` of `start` the camera, if it was opened, is closed
 //!   before `start` returns: it is a local until it moves into
 //!   [`Started::camera`];
+//! - a started loop's [`Started::reopen`] is the camera system's own
+//!   reopen handle (`Capture::reopener`), taken right after the open, with
+//!   the keeper's cause passed as the capture crate's; it only queues, and
+//!   after the camera is closed it reaches nothing. `None` where the
+//!   backend cannot reopen;
 //! - no frame is touched here; every frame goes through the loop's cover
 //!   policy, so no path of this module reaches the raw frame;
 //! - a loop's reader count comes from the process's reader watch where
@@ -39,7 +44,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use garim_capture::{Access, Capture, CaptureRequest, SystemCapture};
+use garim_capture::{Access, Capture, CaptureRequest, ReopenCause, SystemCapture};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_render::CoverArtwork;
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
@@ -314,7 +319,9 @@ where
 {
     /// Checks the detector's files, runs the source's detector check, asks
     /// for camera access, opens the default camera with one consumer at
-    /// 1280x720 and 30 fps, and starts the loop with the preview on.
+    /// 1280x720 and 30 fps, and starts the loop with the preview on. The
+    /// loop's `reopen` is the camera system's reopen handle for that
+    /// camera (`Capture::reopener`), or `None` where it has none.
     ///
     /// # Errors
     ///
@@ -346,6 +353,7 @@ where
         // A local until it moves into `Started`: every return below drops,
         // and so closes, it.
         let (camera, receivers) = self.capture.open(&device, request)?;
+        let reopen = self.capture.reopener(&camera);
         let receiver = receivers.into_iter().next().ok_or(NO_RECEIVER)?;
         let slot = Arc::new(OnceLock::new());
         let pipeline = Pipeline::start(
@@ -367,7 +375,9 @@ where
                 watch: self.watch,
             }),
             camera: Box::new(camera),
-            reopen: None,
+            reopen: reopen.map(|ask| {
+                Box::new(move |cause| ask(reopen_cause(cause))) as Box<dyn FnMut(RetryCause) + Send>
+            }),
         })
     }
 
@@ -377,6 +387,15 @@ where
     /// itself. A second `attach` replaces the hook.
     fn attach(&mut self, retry: RetryHandle) {
         self.on_access_answered(Arc::new(move || retry.retry(RetryCause::Permission)));
+    }
+}
+
+/// The keeper's cause as the capture crate names it.
+fn reopen_cause(cause: RetryCause) -> ReopenCause {
+    match cause {
+        RetryCause::Permission => ReopenCause::Permission,
+        RetryCause::Device => ReopenCause::Device,
+        RetryCause::User => ReopenCause::User,
     }
 }
 
