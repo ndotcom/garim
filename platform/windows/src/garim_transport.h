@@ -16,6 +16,17 @@
 #define GARIM_WAKE_NAME L"Local\\GarimCamera.2.Wake"
 #define GARIM_CAMERA_CLSID_TEXT L"{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"
 
+// Starting the host (ADR-0012 item 2, ADR-0021 "Starting the host"), no part
+// of the layout: the one argument (STARTED_BY_CAMERA_ARGUMENT in garim-vcam),
+// and where the filter reads the host's full path, a REG_SZ value under
+// HKEY_LOCAL_MACHINE in the 64-bit view, whose last component must be the
+// file name below (the garim-app binary). Provisional until ADR-0019's
+// installer design.
+#define GARIM_STARTED_BY_CAMERA_ARGUMENT L"--started-by-camera"
+#define GARIM_HOST_PATH_KEY L"SOFTWARE\\Garim"
+#define GARIM_HOST_PATH_VALUE L"HostPath"
+#define GARIM_HOST_FILE_NAME L"garim-app.exe"
+
 /**
  * The layout version, the digit in the objects' names. A new layout takes
  * a new version and new names.

@@ -168,18 +168,18 @@ pub trait LoopSource: Send {
     ///   `attach`), and never because of a call of `start`.
     ///
     /// The worst case of a source that keeps it: its device events re-arm
-    /// a failed "not found" start at most once per camera present when it
-    /// began listening, besides once per arrival (a camera that leaves and
-    /// returns is two); the same reported camera also becomes one reopen of
-    /// a running loop standing on "not found". A device event re-arms only
-    /// a start that failed "not found", never one that failed for another
-    /// reason. Repeating `retry(Device)` for the same camera breaks the
-    /// contract.
+    /// a failed "not found" or "no camera" start at most once per camera
+    /// present when it began listening, besides once per arrival (a camera
+    /// that leaves and returns is two); the same reported camera also
+    /// becomes one reopen of a running loop standing on "not found" or "no
+    /// camera". A device event re-arms only a start that failed "not found"
+    /// or "no camera", never one that failed for another reason. Repeating
+    /// `retry(Device)` for the same camera breaks the contract.
     ///
     /// The worst case of a source that breaks it: no camera opens (a device
-    /// event re-arms only a start that failed "not found", a permission
-    /// answer only one that failed for permission or "not found": starts
-    /// that opened none), but the starts run
+    /// event re-arms only a start that failed "not found" or "no camera", a
+    /// permission answer only one that failed for permission, "not found"
+    /// or "no camera": starts that opened none), but the starts run
     /// back to back, as fast as one start runs, not at the keeper's tick;
     /// each costs a detector build, an access question, a device listing
     /// and one warning line in the log. And while a capture error stands on
@@ -489,15 +489,16 @@ pub(crate) fn may_start(failed: Option<&Failed>, epoch: u64, retries: Retries) -
 
 /// Whether `cause` re-arms a start that failed with `error`. The user
 /// re-arms every failure; a permission answer re-arms a permission error
-/// and a "not found" (a system that hides cameras until access is granted
-/// answers "not found" first); a camera that arrived re-arms a "not found"
-/// only. Nothing else re-arms: a busy camera, a model that cannot be built
-/// and an output that failed are not changed by either event.
+/// and a "not found" or "no camera" (a system that hides cameras until
+/// access is granted answers "no camera" first); a camera that arrived
+/// re-arms a "not found" or "no camera" only. Nothing else re-arms: a busy
+/// camera, a model that cannot be built and an output that failed are not
+/// changed by either event.
 pub(crate) fn rearms(error: &StageError, cause: RetryCause) -> bool {
     let by_event = match error.stage {
         Stage::Capture(kind) => match kind {
             CaptureErrorKind::Permission => cause == RetryCause::Permission,
-            CaptureErrorKind::NotFound => true,
+            CaptureErrorKind::NoCamera | CaptureErrorKind::NotFound => true,
             CaptureErrorKind::Busy
             | CaptureErrorKind::FormatNotOffered
             | CaptureErrorKind::Timeout
@@ -515,16 +516,24 @@ pub(crate) fn rearms(error: &StageError, cause: RetryCause) -> bool {
 
 /// The cause a retry reaches a loop standing on a capture error of `kind`
 /// with, if one counted up since `seen`: `User` fits any kind, `Permission`
-/// only a permission error, `Device` only a "not found" (as for a failed
-/// start, `rearms`: a camera that arrived says nothing about a busy one,
-/// and reopening on it at every event could make the camera's light blink).
+/// only a permission error, `Device` only a "not found" or "no camera" (as
+/// for a failed start, `rearms`: a camera that arrived says nothing about a
+/// busy one, and reopening on it at every event could make the camera's
+/// light blink).
 /// When several fit, `User` first (the capture side acts on the user's
 /// request where it ignores an event).
 fn reopen_cause(kind: CaptureErrorKind, seen: Retries, now: Retries) -> Option<RetryCause> {
     let fits = |cause| match cause {
         RetryCause::User => true,
         RetryCause::Permission => kind == CaptureErrorKind::Permission,
-        RetryCause::Device => kind == CaptureErrorKind::NotFound,
+        // `NoCamera` is a failed start's kind (only `Source::start` makes
+        // it); it stands here beside `NotFound` so that the two rules do not
+        // part if a running loop ever gets it. With no loop there is nothing
+        // to reopen: a device event then re-arms the start through `rearms`.
+        RetryCause::Device => matches!(
+            kind,
+            CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera
+        ),
     };
     [RetryCause::User, RetryCause::Permission, RetryCause::Device]
         .into_iter()
@@ -1235,8 +1244,9 @@ mod tests {
 
     const CAUSES: [RetryCause; 3] = [RetryCause::Permission, RetryCause::Device, RetryCause::User];
 
-    const KINDS: [CaptureErrorKind; 6] = [
+    const KINDS: [CaptureErrorKind; 7] = [
         CaptureErrorKind::Permission,
+        CaptureErrorKind::NoCamera,
         CaptureErrorKind::NotFound,
         CaptureErrorKind::Busy,
         CaptureErrorKind::FormatNotOffered,
@@ -1265,7 +1275,9 @@ mod tests {
     fn expected_row(stage: Stage) -> (bool, bool, bool) {
         match stage {
             Stage::Capture(CaptureErrorKind::Permission) => (true, false, true),
-            Stage::Capture(CaptureErrorKind::NotFound) => (true, true, true),
+            Stage::Capture(CaptureErrorKind::NoCamera | CaptureErrorKind::NotFound) => {
+                (true, true, true)
+            }
             Stage::Capture(
                 CaptureErrorKind::Busy
                 | CaptureErrorKind::FormatNotOffered
@@ -1348,7 +1360,10 @@ mod tests {
             assert_eq!(reopen_cause(kind, none, all), Some(RetryCause::User));
             assert_eq!(reopen_cause(kind, all, all), None, "{kind:?}");
             let permission_fits = kind == CaptureErrorKind::Permission;
-            let device_fits = kind == CaptureErrorKind::NotFound;
+            let device_fits = matches!(
+                kind,
+                CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera
+            );
             let device = one_more(RetryCause::Device);
             assert_eq!(
                 reopen_cause(kind, none, device),

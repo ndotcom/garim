@@ -14,14 +14,26 @@ autogen_warning = """
 // layout and the camera's identity of ADR-0021: a change of the layout takes a
 // new layout version and an ADR; the identity never changes."""
 line_endings = "LF"
-# The objects' names, with the layout version as the digit, and the camera's
-# CLSID; a Rust test compares them with the constants in layout.rs.
+# The objects' names, with the layout version as the digit, the camera's
+# CLSID, and the names for starting the host; Rust tests compare them with
+# the constants in layout.rs and start.rs.
 after_includes = '''
 
 #define GARIM_FRAMES_NAME L"Local\\GarimCamera.2.Frames"
 #define GARIM_READERS_NAME L"Local\\GarimCamera.2.Readers"
 #define GARIM_WAKE_NAME L"Local\\GarimCamera.2.Wake"
-#define GARIM_CAMERA_CLSID_TEXT L"{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"'''
+#define GARIM_CAMERA_CLSID_TEXT L"{D75DA6C3-A8AB-4E26-A7D9-52FCAD776E24}"
+
+// Starting the host (ADR-0012 item 2, ADR-0021 "Starting the host"), no part
+// of the layout: the one argument (STARTED_BY_CAMERA_ARGUMENT in garim-vcam),
+// and where the filter reads the host's full path, a REG_SZ value under
+// HKEY_LOCAL_MACHINE in the 64-bit view, whose last component must be the
+// file name below (the garim-app binary). Provisional until ADR-0019's
+// installer design.
+#define GARIM_STARTED_BY_CAMERA_ARGUMENT L"--started-by-camera"
+#define GARIM_HOST_PATH_KEY L"SOFTWARE\\Garim"
+#define GARIM_HOST_PATH_VALUE L"HostPath"
+#define GARIM_HOST_FILE_NAME L"garim-app.exe"'''
 # Every C++ file that includes the header checks the layout in its own
 # compile; transport_layout_test.cpp includes it in every tree.
 trailer = '''

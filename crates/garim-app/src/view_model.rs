@@ -471,7 +471,7 @@ impl StateView {
 ///   - the standing kind is replaced by any later capture error that is not
 ///     a timeout, so on a backend that answers busy or not found once and
 ///     then another kind, the row gives way to the neutral frame's row;
-///   - a start that answers "not found" because no camera is connected at
+///   - a start that answers "no camera" because no camera is connected at
 ///     all reads "…or it was disconnected" (rule 5), until a row for "no
 ///     camera" exists;
 ///   - while a reopen is queued or the system is still starting the device

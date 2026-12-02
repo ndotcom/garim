@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The object count, the class factory and the four exports. DllMain only
-// keeps the instance handle: nothing else is safe under the loader lock.
+// The object count, the words of starting the host, the class factory and
+// the four exports. DllMain only keeps the instance handle: nothing else is
+// safe under the loader lock.
 
 #include "module.h"
 
@@ -82,6 +83,9 @@ private:
 };
 
 } // namespace
+
+std::atomic<uint64_t> g_start_pacing{0};
+std::atomic<uint64_t> g_start_under_way{0};
 
 void module_lock() noexcept { ++g_objects; }
 void module_unlock() noexcept { --g_objects; }

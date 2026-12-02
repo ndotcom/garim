@@ -272,3 +272,65 @@ same camera (the three values are equal): stated, not detected.
 None of them changes what a frame is or where it goes: an error on any of
 these paths is a capture error, and the pipeline answers a capture
 error with the neutral frame.
+
+The capture error's kinds, with the W3C Media Capture name each stands
+for (entered on the maintainer's word of 2026-12-02 to proceed, wording
+to be reviewed by them): `Permission` is `NotAllowedError`; `NoCamera`
+is `NotFoundError`, no camera listed; `NotFound` is the camera asked for
+not listed at open, or unplugged while running (`ended`; Chromium reads
+a device removed while opening as `NotReadableError`,
+`third_party/blink/renderer/modules/mediastream/user_media_request.cc`
+L933-941 at 28b90ce, and Garim keeps one kind for both); `Busy` is
+`NotReadableError`; `FormatNotOffered` is `OverconstrainedError`;
+`Timeout` is `mute`; `Other` is `AbortError`. `NoCamera` is made by the
+application's source when the backend's device list is empty, after it
+has asked for access, and is returned by no backend; if one ever did,
+Linux's `Shared::end` (`linux/stream.rs`) would store it as "other".
+What an empty list means differs. On macOS: neither of the two listed
+device types (built-in wide angle, external), Garim Camera itself left
+out, so "only Garim Camera present" is also "no camera". An iPhone used
+as a camera is, per the SDK header, in that listing on macOS 14 and
+later with no plist key (Continuity Cameras then "report that their
+device type is AVCaptureDeviceTypeBuiltInWideAngleCamera"), and Apple's
+sample finds it on 13 with these two types; which type it reports on
+13, that its arrival raises the connect notification, and when macOS
+does not offer it at all are checked by hand. Desk View is a separate
+type and so (inferred) not listed. Neither Chromium (`chrome/app/app-Info.plist`
+at 2df100c3) nor OBS (`frontend/cmake/macos/Info.plist.in` at 6b65810)
+sets the plist key. On Linux (`linux/nodes.rs`): no `/dev/video*` node
+is listed; a node is left out when its open or `QUERYCAP` fails, when it
+is a metadata node or lacks `VIDEO_CAPTURE` or `STREAMING`, when it is
+Garim Camera's own node, or when its path is not UTF-8 (skipping a node
+that fails to open follows Chromium's `GetDevicesInfo` and OBS's
+`v4l2_device_list`, as cited in `linux/nodes.rs`); `/dev` unreadable lists none. One exception is not
+an empty list: when nothing is listed and some node refused with
+`EACCES` or `EPERM`, the listing returns `Permission`, which the source
+passes on and never reads as `NoCamera`. On Windows
+(`windows/owner.rs`): Media Foundation lists no video capture source,
+or only sources whose symbolic link cannot be read; a listing that
+times out or panics is an error, not an empty list; a source is never
+activated while listing; and, until the Windows lane's task lands,
+Media Foundation being absent also reads as an empty list. The Windows
+listing does not leave Garim Camera out; that Media Foundation's listing
+does not show Garim's DirectShow filter is recorded as measured in pull
+request #177, and is to be measured again through the listing itself in
+the Windows lane's capture task. The kind follows
+the precedents that decide "no camera" from the device list, never from
+a failed open: the W3C specification (`NotFoundError` when the candidate
+set is empty, `getusermedia.html` at 1eacad8), Chromium (`NO_HARDWARE`
+from the enumeration,
+`content/browser/renderer_host/media/media_stream_manager.cc` at
+28b90ce) and Firefox (an empty list after enumeration, with the oddity
+that an OS permission refusal also reads `NotFoundError`,
+`dom/media/MediaManager.cpp` at 124a6f5). They split on where the
+distinction lives: the W3C names, Chromium's result codes, Firefox,
+LiveKit, Jitsi (`NotFoundError` becomes lib-jitsi-meet's `NOT_FOUND`,
+shown as "Camera was not found.") and Microsoft's Camera app carry it as
+an error name or code; Chromium's camera preview and GNOME Snapshot
+(`ViewfinderState::NoCameras`) keep it as a fact or state beside the
+error, and Jitsi also keeps `hasAvailableDevices()` beside it; OBS shows
+no distinction. Garim carries it as a kind because
+the kind is the one value that already reaches the keeper's re-arm rule,
+the window and the tray, where a fact beside it would need a change of
+`LoopSource::start`'s return type and new fields in the keeper's
+`Failed`, `StartError` and the window's `Facts`.

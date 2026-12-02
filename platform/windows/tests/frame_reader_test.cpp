@@ -37,6 +37,8 @@ struct Rig {
   uint64_t now = 1000000000;
   Clock clock{read_clock, this, kFrequency};
   ReaderState state;
+  WaitState wait;
+  uint64_t word = 0; // the process's "start under way" word
   uint32_t published = 0;
   std::vector<uint8_t> dst =
       std::vector<uint8_t>(info(Format::I420).image_size, 0xA5);
@@ -50,8 +52,15 @@ struct Rig {
     published = write_frame(view, published, stamp, index);
   }
   TickResult tick(void (*seam)(void *) = nullptr) {
-    return read_tick(view, Format::I420, dst.data(), state, clock, kAllowance,
-                     seam, this);
+    return read_tick(view, Format::I420, dst.data(), state, wait, word, clock,
+                     kAllowance, seam, this);
+  }
+  // A tick with no section (or a paused filter).
+  Delivered absent() { return absent_tick(wait, word, clock, kAllowance); }
+  // The run's own start at `at`, as the decision stamps the word.
+  void start_own(uint64_t at) {
+    word = at;
+    begin_own_start(wait, at);
   }
   size_t slot() const { return test::slot_offset(published); }
   void break_sequence() {
@@ -146,8 +155,7 @@ void a_reader_always_lapped_gets_neutral_not_not_running() {
   rig.tick(); // sees "starting"
   test::set_state(rig.view, GARIM_HOST_RUNNING);
   rig.now += kAllowance;
-  CHECK(absent_tick(rig.state, rig.clock, kAllowance) ==
-        Delivered::NotRunning); // the allowance is over, latched
+  CHECK(rig.absent() == Delivered::NotRunning); // the allowance is over
   for (int i = 0; i < 20; ++i) {
     rig.now += 33000;
     const TickResult r = rig.tick(Rig::lap);
@@ -207,24 +215,23 @@ void starting_held_for_ever_gives_not_running_after_the_allowance_across_reopens
   Rig rig(GARIM_HOST_STARTING);
   CHECK(rig.tick().delivered == Delivered::Neutral);
   rig.now += 1000000;
-  CHECK(absent_tick(rig.state, rig.clock, kAllowance) == Delivered::Neutral);
+  CHECK(rig.absent() == Delivered::Neutral);
   rig.now += kAllowance;
   CHECK(rig.tick().delivered == Delivered::NotRunning);
   // A new section that says "starting" again does not bring Neutral back.
   Rig again(GARIM_HOST_STARTING);
   again.now = rig.now;
   again.state = rig.state;
+  again.wait = rig.wait;
   CHECK(again.tick().delivered == Delivered::NotRunning);
   again.now += 1;
-  CHECK(absent_tick(again.state, again.clock, kAllowance) ==
-        Delivered::NotRunning);
+  CHECK(again.absent() == Delivered::NotRunning);
 }
 
 void a_host_never_seen_starting_gives_not_running() {
   Rig rig;
   CHECK(rig.tick().delivered == Delivered::NotRunning);
-  ReaderState fresh;
-  CHECK(absent_tick(fresh, rig.clock, kAllowance) == Delivered::NotRunning);
+  CHECK(rig.absent() == Delivered::NotRunning);
 }
 
 void an_unknown_host_state_is_read_as_running() {
@@ -339,6 +346,318 @@ void two_failed_tries_with_a_moving_published_value_give_neutral() {
   CHECK(r.delivered == Delivered::Neutral && r.keep_open);
 }
 
+// --- Which placeholder: the starts a run counts (ADR-0021, "Freshness") ----
+//
+// A run is a fresh WaitState; the process's word is Rig::word. A tick with
+// no section is Rig::absent; a header that says "starting" is a section
+// tick of a Rig made with GARIM_HOST_STARTING.
+
+void a_decided_start_shows_neutral_until_the_allowance_ends() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void a_start_that_fails_says_not_running() {
+  Rig rig;
+  rig.start_own(rig.now);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.word = 0; // the work item cleared its stamp
+  rig.now += 1000;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Fresh);
+}
+
+void a_runs_own_start_after_an_expired_inherited_stamp_shows_neutral() {
+  Rig rig;
+  const uint64_t inherited = rig.now;
+  rig.word = inherited; // another instance's start
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = inherited + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.start_own(rig.now);
+  CHECK(rig.absent() == Delivered::Neutral);
+}
+
+// A section is held but has no fresh frame (nothing published): the word
+// decides there as it does with no section.
+void a_held_view_with_no_fresh_frame_reads_the_word_too() {
+  Rig rig;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+  rig.word = rig.now;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+}
+
+void a_stamp_and_a_starting_header_on_one_tick_count_from_the_stamp() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t stamp = rig.now - 2000000;
+  rig.word = stamp;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now = stamp + kAllowance - 1;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now = stamp + kAllowance;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+void a_runs_own_start_that_fails_after_an_inherited_stamp_says_not_running() {
+  Rig rig;
+  rig.word = rig.now; // another instance's start
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += 1000000;
+  rig.start_own(rig.now);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.word = 0;
+  rig.now += 1000;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_failed_start_after_the_header_said_starting_stays_neutral_until_the_allowance_ends() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  CHECK(rig.tick().delivered == Delivered::Neutral); // the header said so
+  rig.word = 0;
+  rig.now = t + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void another_stamp_in_the_word_is_not_a_clear() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  rig.word = t + 1000; // a later stamp, not "none"
+  rig.now = t + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+// Over once its first start's allowance ran out; the run's own start
+// fails and is cleared; a start by another instance after that counts.
+void after_the_runs_own_start_from_over_is_cleared_another_instances_start_shows_neutral() {
+  Rig rig;
+  rig.word = rig.now; // another instance's start
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now += kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+  rig.start_own(rig.now);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.word = 0;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Fresh);
+  const uint64_t other = rig.now + 500000;
+  rig.now = other;
+  rig.word = other;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = other + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_stamp_and_a_starting_header_on_one_tick_then_a_clear_stays_neutral() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  rig.word = t;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.word = 0;
+  rig.now = t + kAllowance - 1;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void after_a_cleared_start_a_hand_started_host_shows_neutral() {
+  Rig rig;
+  rig.start_own(rig.now);
+  rig.word = 0;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  Rig host(GARIM_HOST_STARTING); // started by hand
+  host.now = rig.now + 1000;
+  host.wait = rig.wait;
+  CHECK(host.tick().delivered == Delivered::Neutral);
+}
+
+void a_refusal_says_not_running() {
+  Rig rig; // nothing begun, the word empty
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Fresh);
+}
+
+void the_other_instance_in_the_process_sees_the_start() {
+  Rig first;
+  first.start_own(first.now);
+  Rig second;
+  second.now = first.now + 1000;
+  second.word = first.word;
+  CHECK(second.absent() == Delivered::Neutral);
+}
+
+void a_host_starting_late_does_not_extend_the_filters_allowance() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = t + kAllowance - 1;
+  CHECK(rig.tick().delivered == Delivered::Neutral); // "starting", late
+  rig.now = t + kAllowance;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+void a_start_after_a_long_pause_shows_neutral() {
+  Rig rig;
+  rig.start_own(rig.now);
+  rig.now += kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.now += 3600 * kFrequency; // paused for an hour
+  rig.wait = WaitState{};       // the next run
+  rig.start_own(rig.now);
+  CHECK(rig.absent() == Delivered::Neutral);
+}
+
+void an_instance_that_runs_after_the_others_start_shows_neutral() {
+  Rig rig;
+  const uint64_t first = rig.now;
+  rig.word = first; // the other instance's start
+  rig.now = first + 1000000;
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = first + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_stop_and_run_inside_a_start_shows_neutral() {
+  Rig rig;
+  const uint64_t first = rig.now;
+  rig.start_own(first);
+  rig.now = first + 1000000;
+  rig.wait = WaitState{}; // Stop, then Run
+  CHECK(rig.absent() == Delivered::Neutral);
+  rig.now = first + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_later_start_elsewhere_does_not_reopen_a_runs_neutral() {
+  Rig rig;
+  rig.start_own(rig.now);
+  rig.now += kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.word = rig.now; // another instance starts later
+  CHECK(rig.absent() == Delivered::NotRunning);
+}
+
+void a_pause_and_run_forgets_the_old_runs_header_time() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.wait = WaitState{}; // Pause, then Run
+  rig.now = t + 3000000;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now = t + kAllowance;
+  CHECK(rig.tick().delivered == Delivered::Neutral); // the old count is gone
+  rig.now = t + 3000000 + kAllowance;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+// The old stamp expired before this run began.
+void a_hand_started_host_after_an_old_start_shows_neutral() {
+  Rig rig(GARIM_HOST_STARTING);
+  rig.word = rig.now - 2 * kAllowance;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  CHECK(rig.wait.remembered == 0);
+}
+
+void a_starting_header_seen_with_a_fresh_frame_then_a_host_death_long_after_says_not_running() {
+  Rig rig(GARIM_HOST_STARTING);
+  rig.publish(rig.now, 5);
+  CHECK(rig.tick().delivered == Delivered::HostFrame);
+  CHECK(rig.wait.wait == Wait::Counting);
+  rig.now += 3600 * kFrequency; // an hour of frames, then the host dies
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+// A submit that failed starts nothing, so it is no start of the run's own
+// to count from: the run stays Over.
+void a_failed_submit_from_over_stays_over() {
+  Rig rig;
+  rig.start_own(rig.now);
+  rig.now += kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  rig.word = 0; // the failed submit cleared its stamp; no own start begun
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void a_hand_started_host_after_the_runs_allowance_ran_out_says_not_running() {
+  Rig rig(GARIM_HOST_STARTING);
+  rig.start_own(rig.now);
+  rig.now += kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+}
+
+void a_lapped_readers_neutral_leaves_the_wait_alone() {
+  Rig rig;
+  rig.publish(rig.now, 5);
+  const TickResult r = rig.tick(Rig::lap);
+  CHECK(r.delivered == Delivered::Neutral && r.served);
+  CHECK(rig.wait.wait == Wait::Fresh);
+}
+
+void a_stamp_in_the_future_counts_as_inside() {
+  Rig rig;
+  rig.word = rig.now + 1000; // stamped by another thread after our clock
+  CHECK(rig.absent() == Delivered::Neutral);
+  CHECK(rig.wait.wait == Wait::Counting);
+}
+
+void a_header_count_is_not_moved_by_a_later_stamp_and_ends_over() {
+  Rig rig(GARIM_HOST_STARTING);
+  const uint64_t t = rig.now;
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.word = t + 2000000; // another instance starts later
+  rig.now = t + kAllowance;
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void a_starting_header_while_over_leaves_over() {
+  Rig rig(GARIM_HOST_STARTING);
+  CHECK(rig.tick().delivered == Delivered::Neutral);
+  rig.now += kAllowance;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+  rig.now += 1000;
+  CHECK(rig.tick().delivered == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void a_clear_first_seen_after_the_allowance_is_over_not_fresh() {
+  Rig rig;
+  const uint64_t t = rig.now;
+  rig.start_own(t);
+  rig.word = 0;
+  rig.now = t + kAllowance; // no tick saw the clear inside the allowance
+  CHECK(rig.absent() == Delivered::NotRunning);
+  CHECK(rig.wait.wait == Wait::Over);
+}
+
+void served_is_said_for_a_starting_header_and_a_host_frame_only() {
+  Rig starting(GARIM_HOST_STARTING);
+  CHECK(starting.tick().served);
+  Rig framed;
+  framed.publish(framed.now, 5);
+  CHECK(framed.tick().served);
+  Rig stale;
+  CHECK(!stale.tick().served);
+}
+
 } // namespace
 
 int main() {
@@ -364,5 +683,34 @@ int main() {
   RUN(a_section_whose_sequence_never_matches_and_published_never_moves_gives_the_placeholder);
   RUN(two_failed_tries_with_a_stable_published_value_on_a_first_tick_give_the_placeholder_kind);
   RUN(two_failed_tries_with_a_moving_published_value_give_neutral);
+  RUN(a_decided_start_shows_neutral_until_the_allowance_ends);
+  RUN(a_start_that_fails_says_not_running);
+  RUN(a_runs_own_start_after_an_expired_inherited_stamp_shows_neutral);
+  RUN(a_held_view_with_no_fresh_frame_reads_the_word_too);
+  RUN(a_stamp_and_a_starting_header_on_one_tick_count_from_the_stamp);
+  RUN(a_runs_own_start_that_fails_after_an_inherited_stamp_says_not_running);
+  RUN(a_failed_start_after_the_header_said_starting_stays_neutral_until_the_allowance_ends);
+  RUN(another_stamp_in_the_word_is_not_a_clear);
+  RUN(after_the_runs_own_start_from_over_is_cleared_another_instances_start_shows_neutral);
+  RUN(a_stamp_and_a_starting_header_on_one_tick_then_a_clear_stays_neutral);
+  RUN(after_a_cleared_start_a_hand_started_host_shows_neutral);
+  RUN(a_refusal_says_not_running);
+  RUN(the_other_instance_in_the_process_sees_the_start);
+  RUN(a_host_starting_late_does_not_extend_the_filters_allowance);
+  RUN(a_start_after_a_long_pause_shows_neutral);
+  RUN(an_instance_that_runs_after_the_others_start_shows_neutral);
+  RUN(a_stop_and_run_inside_a_start_shows_neutral);
+  RUN(a_later_start_elsewhere_does_not_reopen_a_runs_neutral);
+  RUN(a_pause_and_run_forgets_the_old_runs_header_time);
+  RUN(a_hand_started_host_after_an_old_start_shows_neutral);
+  RUN(a_starting_header_seen_with_a_fresh_frame_then_a_host_death_long_after_says_not_running);
+  RUN(a_failed_submit_from_over_stays_over);
+  RUN(a_hand_started_host_after_the_runs_allowance_ran_out_says_not_running);
+  RUN(a_lapped_readers_neutral_leaves_the_wait_alone);
+  RUN(a_stamp_in_the_future_counts_as_inside);
+  RUN(a_header_count_is_not_moved_by_a_later_stamp_and_ends_over);
+  RUN(a_starting_header_while_over_leaves_over);
+  RUN(a_clear_first_seen_after_the_allowance_is_over_not_fresh);
+  RUN(served_is_said_for_a_starting_header_and_a_host_frame_only);
   return TEST_EXIT_CODE();
 }

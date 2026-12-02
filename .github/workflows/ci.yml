@@ -500,7 +500,8 @@ jobs:
       matrix:
         os: [windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
-    # The sum of the step limits below, with room for the C++ build.
+    # A bound on the whole job, above what its steps take together in a run
+    # (each step also has its own limit); not the sum of those limits.
     timeout-minutes: 110
     defaults:
       run:
@@ -523,15 +524,38 @@ jobs:
           if ('${{ steps.toolchain.outputs.arm64 }}' -eq 'true') { $arch += 'arm64' }
           if ('${{ steps.toolchain.outputs.arm64x }}' -eq 'true') { $arch += 'arm64x' }
           scripts/build.ps1 -Arch ($arch -join ',')
+      # host_start_test compares the integrity its token reader reads with
+      # this independent measurement of the job's own (the RID of the
+      # S-1-16-<rid> mandatory label whoami lists).
+      - name: the job's integrity for the unit tests
+        run: |
+          $label = whoami /groups | Select-String 'S-1-16-(\d+)'
+          if (-not $label) { Write-Output "::error::whoami /groups lists no mandatory label"; exit 1 }
+          $rid = $label.Matches[0].Groups[1].Value
+          Write-Output "GARIM_TEST_EXPECT_INTEGRITY=$rid"
+          Add-Content -Path $env:GITHUB_ENV -Value "GARIM_TEST_EXPECT_INTEGRITY=$rid"
       - name: unit tests x64 and x86
         run: |
           foreach ($a in 'x64', 'x86') {
             ctest --test-dir build/$a -C Release --output-on-failure
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      # CTest prints nothing for a passing test; this shows whether the
+      # product step ran ("RAN here") or was skipped ("NOT TESTED here").
+      - name: host_start output x64 and x86
+        timeout-minutes: 2
+        run: |
+          foreach ($a in 'x64', 'x86') {
+            ctest --test-dir build/$a -C Release -R '^host_start$' -V
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: unit tests arm64
         if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64 == 'true'
         run: ctest --test-dir build/arm64 -C Release --output-on-failure
+      - name: host_start output arm64
+        if: matrix.os == 'windows-11-arm' && steps.toolchain.outputs.arm64 == 'true'
+        timeout-minutes: 2
+        run: ctest --test-dir build/arm64 -C Release -R '^host_start$' -V
       - name: load_dll x64 and x86
         run: |
           build/x64/Release/load_dll.exe build/x64/Release/garim-camera-x64.dll

@@ -476,6 +476,27 @@ bool Filter::wait_until(HANDLE timer, int64_t deadline, int64_t frequency,
   }
 }
 
+// The one place a start of the host is decided (ADR-0021, "Starting the
+// host"), after the tick's beat: a beat (also a slice's) only stores the
+// wish. Neither lock is held across the step, which reads the token and one
+// registry value and queues the start on the thread pool. On NotYet nothing
+// is settled: a later beat stores the wish again, and the step's first act
+// is the pacing word. A Stop, or a Pause and Run, between the take and the
+// settle makes the settle a no-op; a host may then have been started for a
+// run that ended, which quits by its own rule.
+void Filter::start_host_if_wanted(uint64_t generation,
+                                  uint64_t gap_ticks) noexcept {
+  uint64_t epoch = 0;
+  if (!source_.take_start_wish(generation, epoch)) {
+    return;
+  }
+  uint64_t stamp = 0;
+  Refusal reason = Refusal::None;
+  const StepOutcome outcome = product_start_step(
+      static_cast<uint64_t>(qpc_now()), gap_ticks, stamp, reason);
+  source_.settle_start(epoch, outcome, stamp);
+}
+
 // Stream time from the graph's clock, so a renderer schedules the sample
 // for now: never negative, and strictly increasing within one thread's run.
 // Without a clock the sample carries no time.
@@ -574,6 +595,8 @@ void Filter::stream() noexcept {
   const int64_t period = s.interval * frequency.QuadPart / 10000000;
   const auto slice = static_cast<int64_t>(ms_to_ticks(
       static_cast<uint64_t>(frequency.QuadPart), GARIM_HOST_BEAT_PERIOD_MS));
+  const uint64_t gap_ticks =
+      ms_to_ticks(static_cast<uint64_t>(frequency.QuadPart), kStartGapMs);
   if (!timer || !s.input || !s.allocator || period <= 0) {
     debug_log(L"stream not started");
     return;
@@ -595,6 +618,7 @@ void Filter::stream() noexcept {
     // on a buffer or a frame, and the first claim of a run comes before
     // its first open of Frames.
     source_.beat(s.generation);
+    start_host_if_wanted(s.generation, gap_ticks);
     const int64_t now = qpc_now();
     if (resume == Resume::AfterPause) {
       deadline = now;
