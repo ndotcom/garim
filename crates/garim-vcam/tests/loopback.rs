@@ -839,6 +839,13 @@ fn no_unwritten_frame_after_a_hand_over_at_one_buffer() {
     no_unwritten_frame_after_a_hand_over_with(Some(1));
 }
 
+/// At the 4 buffers `ensure_device` gives Garim's device.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn no_unwritten_frame_after_a_hand_over_at_four_buffers() {
+    no_unwritten_frame_after_a_hand_over_with(Some(4));
+}
+
 /// Every pair of every frame is red, green or the placeholder: a frame of
 /// two of them is a tear of Garim's own pictures and passes; any other
 /// byte fails, with every frame's counts printed.
@@ -878,17 +885,12 @@ fn assert_no_gap(frames: &[Timed], from: Instant, to: Instant, row: &str) {
     );
 }
 
-/// A reader streams red; a second writer waits; the red writer is killed;
-/// the second takes and sends nothing for 2 s. The reader gets only red,
-/// green and placeholder pairs, with no gap above the suite's bound, and
-/// the placeholder after the take. Run 100 times in the guest when the
-/// writer changes (a frame of unknown make-up was seen once in 57 runs).
-#[test]
-#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
-fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time() {
-    const ROW: &str =
-        "a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time";
-    let device = Device::add(true, None);
+/// The row below on a device of `buffers` (as `Device::add`'s).
+fn a_reader_across_a_hand_over_with(buffers: Option<u32>) {
+    let row = format!(
+        "a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time buffers={buffers:?}"
+    );
+    let device = Device::add(true, buffers);
     let mut first = Feeder::start("red", &[]);
     first.wait_for("sent");
     let mut reader = Reader::start(&device, 100_000);
@@ -903,7 +905,7 @@ fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_tim
     let deadline = taken + Duration::from_secs(2);
     let frames = reader.until(deadline);
     assert_only_garims_bytes(&frames);
-    assert_no_gap(&frames, ended, deadline, ROW);
+    assert_no_gap(&frames, ended, deadline, &row);
     assert!(
         frames
             .iter()
@@ -911,6 +913,25 @@ fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_tim
         "no placeholder after the take: {}",
         timeline(&frames, RED)
     );
+}
+
+/// A reader streams red; a second writer waits; the red writer is killed;
+/// the second takes and sends nothing for 2 s. The reader gets only red,
+/// green and placeholder pairs, with no gap above the suite's bound, and
+/// the placeholder after the take. Run 100 times in the guest when the
+/// writer changes (a frame of unknown make-up was seen once in 57 runs).
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_across_a_hand_over_gets_only_garims_bytes_and_the_placeholder_in_time() {
+    a_reader_across_a_hand_over_with(None);
+}
+
+/// At the 4 buffers `ensure_device` gives Garim's device.
+#[test]
+#[ignore = "needs a loaded v4l2loopback module; run in the Linux test guest (module comment)"]
+fn a_reader_across_a_hand_over_at_four_buffers_gets_only_garims_bytes_and_the_placeholder_in_time()
+{
+    a_reader_across_a_hand_over_with(Some(4));
 }
 
 /// Another program wrote blue, closed, and left `keep_format` set: the

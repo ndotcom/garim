@@ -21,9 +21,13 @@
 //! values, counts, the node's number, a take's cause and recovery, and the
 //! module's version (at most 64 bytes read, shown escaped); a send allocates nothing
 //! in any state.
+//!
+//! `create` finds or makes the device itself through the module's control
+//! device ([`ensure_device`]), once, at the helper's start.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod create;
 mod device;
 #[cfg(test)]
 mod device_tests;
@@ -37,6 +41,7 @@ use std::num::NonZeroU32;
 use garim_core::{FrameSize, OutputFrame, OutputLoan, Published, Recovery, Stage, StageError};
 use tracing::field::DisplayValue;
 
+pub use self::create::{EnsureError, EnsureStep, Ensured, ensure_device};
 use self::device::{Errno, ModuleVersion, Node, Nodes, RealNodes};
 use self::take::{Cause, Hold, Refused, TakeOutcome, take};
 use crate::camera::{ReaderCount, SendOutcome, SessionState, Signals, Staging, VirtualCamera};
