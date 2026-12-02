@@ -9,3 +9,5 @@ start-could-not-start = 가림을 시작하지 못했어요. 다시 실행해 �
 start-already-running = 가림이 이미 실행 중이에요.
 # draft (A4-8): not yet confirmed by the maintainer
 start-instance-check-failed = 가림이 이미 실행 중인지 확인하지 못해서 시작하지 않았어요.
+# draft (K1c-2): not yet confirmed by the maintainer
+start-limited-rights = 가림은 제한된 권한으로는 실행할 수 없어요.
