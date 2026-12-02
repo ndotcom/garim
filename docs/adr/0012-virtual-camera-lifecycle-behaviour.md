@@ -246,3 +246,16 @@ That entry is a setting of the user's, off until they turn it on
 by the maintainer). So on Linux rule 2's "the first reader starts the
 host" holds while that setting is on, and with it off Garim runs only
 when the user starts it. The other systems are unchanged.
+
+## Note, 2026-12-02: the Windows filter's start
+
+ADR-0021's amendment "the filter starts the host" is the Windows form of
+item 2. It names the readers that start nothing (session 0, below medium
+integrity, an AppContainer, another user than the session's, an elevated
+or restricted token, registry virtualization) and the one rule under "the
+first reader starts the host" that item 2 did not have: a streaming run
+the host has served does not start it again, so a quit during a call stays
+quit for that run. It also answers, for the filter's side, "when a start
+that a reader asked for is tried again after it failed": at the reader's
+next run, and in one process not sooner than ten seconds after the last
+start.

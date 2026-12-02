@@ -397,7 +397,10 @@ No new package enters the lock. On Windows the same is one
 features `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging` and
 `Win32_System_Com` join; the last for the COM initialise and
 uninitialise calls `rust.md` requires around the one `ShellExecuteW`
-call, added on 2026-12-02: a feature of the same crate, no new package),
+call, added on 2026-12-02: a feature of the same crate, no new package;
+`Win32_System_StationsAndDesktops` joins for the two read-only calls
+that say whether the window station is visible before the sixth
+exception's message box, issue #262, the same day),
 which is the fifth `unsafe` exception of `.claude/rules/rust.md`. Linux
 opens nothing until ADR-0010's rule for child processes is met. The
 addresses are a closed list of constants; a failure is one warning line

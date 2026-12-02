@@ -29,8 +29,10 @@ paths:
 - Host absence: when no fresh frame arrives within the timeout, the filter
   outputs a placeholder frame, never the last real frame indefinitely. The
   placeholder is the neutral frame while a start of the host is under way
-  and its start-up allowance has not ended, and the "Garim is not running"
-  picture otherwise (ADR-0012).
+  and its start-up allowance has not ended; ADR-0021's Freshness rule says
+  which starts a streaming run counts and from when, and that a reader the
+  host has lapped is shown the neutral frame. Otherwise the placeholder is
+  the "Garim is not running" picture (ADR-0012).
 - C++17, `/W4 /WX`, no exceptions across the COM boundary, RAII for all
   handles. `clang-format` with the repo `.clang-format`.
 - Build with CMake + MSVC on Windows only; a Media Foundation virtual camera

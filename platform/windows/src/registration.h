@@ -3,7 +3,8 @@
 // Self-registration (regsvr32). The keys land in the registry view of the
 // process doing the writing: the native regsvr32 writes the 64-bit view, the
 // one in SysWOW64 the 32-bit view (WOW6432Node). No KEY_WOW64_* flag is used.
-// The filter touches the registry nowhere else.
+// Elsewhere the filter only reads one value, the host's path, when it starts
+// the host (host_start.h, read_host_path); it writes nothing else.
 #pragma once
 
 #include <windows.h>

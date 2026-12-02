@@ -203,7 +203,7 @@ of 2026-12-02 to proceed; wording to be reviewed by them):
 
 - The row for a camera that cannot be opened ("카메라 확인") has 다시 시도
   also while the loop runs, where the camera can be reopened inside a
-  running loop (macOS today; on Windows and Linux the running row has no
+  running loop (macOS and Linux today; on Windows the running row has no
   button yet).
 - After a press the row reads 준비 중 (neutral, no button) until the camera
   answers: the picture returns, or the row and its button return (after

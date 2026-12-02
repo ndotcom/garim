@@ -125,3 +125,20 @@ Apple, "Placing content in a bundle" and TN2206; Microsoft Learn,
 obs-backgroundremoval 1.1.13 `cmake/FetchOnnxruntime.cmake` and
 `src/ort-utils/ort-session-utils.cpp`; `ort`'s linking guide; Apple,
 "Requesting authorization to capture and save media".
+
+## Note, 2026-12-02: the installer tells the Windows filter where the host is
+
+On Windows the installer writes the host executable's full path to
+`HKEY_LOCAL_MACHINE\SOFTWARE\Garim`, value `HostPath` (`REG_SZ`), sets the
+key not to be virtualized (`REG_KEY_DONT_VIRTUALIZE`), and installs into a
+directory that carries no low integrity label (a program whose file is
+labelled low starts at low integrity whoever starts it). Garim Camera's
+filter starts the host from that value and from nowhere else (ADR-0021,
+amendment "the filter starts the host"). Order of work: the installer
+writes the value only once the app accepts the argument the filter passes
+(`--started-by-camera`) and ends silently when another instance runs;
+until then a host started by the filter exits at once with a usage error.
+The value names a file on a fixed local disk by drive letter; the filter
+refuses anything else. The names are provisional until
+the installer's design, which may instead have the filter find the host
+beside its own module.

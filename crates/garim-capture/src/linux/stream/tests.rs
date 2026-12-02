@@ -175,6 +175,8 @@ struct Script {
     /// The interval `S_PARM` grants.
     rate: Fract,
     stream_on: Result<(), Errno>,
+    /// `QUERYCAP`'s `bus_info`.
+    bus_info: &'static str,
 }
 
 impl Script {
@@ -200,12 +202,25 @@ impl Script {
                 denominator: 30,
             },
             stream_on: Ok(()),
+            bus_info: "usb-0000:00:14.0-1",
         }
     }
 
     /// Pushes the answers of a whole open, and of the teardown after it.
     fn push(&self, calls: &Scripted) {
         self.push_listing(calls);
+        self.push_stream(calls);
+    }
+
+    /// Pushes the answers of a reopen's whole open, and of the teardown
+    /// after it: [`Script::push`] without the wake pipe.
+    fn push_again(&self, calls: &Scripted) {
+        self.push_camera(calls);
+        self.push_stream(calls);
+    }
+
+    /// The answers from the format on, and the teardown's.
+    fn push_stream(&self, calls: &Scripted) {
         let mut format = Format::zeroed();
         format.type_ = BUF_TYPE_VIDEO_CAPTURE;
         format.pix = self.granted;
@@ -234,10 +249,13 @@ impl Script {
 
     fn push_listing(&self, calls: &Scripted) {
         calls.push(Answer::WakePipe(Ok(())));
+        self.push_camera(calls);
+    }
+
+    /// The answers of the open, `QUERYCAP` and the modes' enumeration.
+    fn push_camera(&self, calls: &Scripted) {
         calls.push(Answer::Open(Ok(())));
-        let mut capability = Capability::zeroed();
-        capability.device_caps = CAP_VIDEO_CAPTURE | CAP_STREAMING;
-        calls.push(Answer::QueryCapability(Ok(capability)));
+        calls.push(Answer::QueryCapability(Ok(self.capability())));
         let mut desc = FmtDesc::zeroed();
         desc.pixelformat = self.pixel_format;
         calls.push(Answer::EnumFormat(Ok(desc)));
@@ -256,10 +274,23 @@ impl Script {
         calls.push(Answer::EnumFrameIntervals(Ok(interval)));
         calls.push(Answer::EnumFrameIntervals(Err(errno(libc::EINVAL))));
     }
+
+    /// What the camera answers `QUERYCAP`.
+    fn capability(&self) -> Capability {
+        let mut capability = Capability::zeroed();
+        capability.device_caps = CAP_VIDEO_CAPTURE | CAP_STREAMING;
+        capability.bus_info[..self.bus_info.len()].copy_from_slice(self.bus_info.as_bytes());
+        capability
+    }
+}
+
+/// The device root of the tests that never reopen: never read.
+fn root() -> PathBuf {
+    PathBuf::from("/dev")
 }
 
 fn start_with(calls: &Scripted, bounds: Bounds) -> Result<Opening, StageError> {
-    start(calls.clone(), node(), request(), bounds)
+    start(calls.clone(), node(), root(), request(), bounds)
 }
 
 type Opening = (Running<Scripted>, Vec<FrameReceiver>);
@@ -272,7 +303,14 @@ fn open(script: &Script, then: impl FnOnce(&Scripted)) -> (Scripted, Opening) {
     then(&calls);
     calls.push(Answer::Poll(PollAnswer::UntilWoken));
     calls.push(Answer::Poll(PollAnswer::UntilWoken));
-    let opening = start(calls.clone(), node(), request_of(script.size), TESTING).unwrap();
+    let opening = start(
+        calls.clone(),
+        node(),
+        root(),
+        request_of(script.size),
+        TESTING,
+    )
+    .unwrap();
     (calls, opening)
 }
 
@@ -708,10 +746,11 @@ fn a_late_open_tears_down_and_frees_the_guard() {
             )
         })
         .collect();
-    let closed = [Call::Close(DEVICE), Call::Close(WAKE_READ)];
-    assert_eq!(tail.len(), 6, "{log:?}");
-    assert_eq!(*tail[4], closed[0]);
-    assert_eq!(*tail[5], closed[1]);
+    // The caller gave up during `S_FMT`, so the open stopped after the
+    // rate: nothing was requested or mapped, and only the closes remain.
+    let closed = [&Call::Close(DEVICE), &Call::Close(WAKE_READ)];
+    assert_eq!(tail, closed, "{log:?}");
+    assert!(!log.iter().any(|call| matches!(call, Call::Mmap { .. })));
 }
 
 // --- colour ----------------------------------------------------------------
@@ -1107,6 +1146,71 @@ fn an_ended_stream_releases_the_device_before_the_drop() {
     assert!(OpenGuard::acquire().is_ok());
 }
 
+/// Starts with the first open held at `held`, lets `start` time out, then
+/// releases the open and waits for its teardown; the log from the first
+/// call after `StreamOn` (or from the start), wake calls left out.
+fn timed_out_at(held: &Answer) -> Vec<Call> {
+    let calls = Scripted::new();
+    Script::yuyv().push(&calls);
+    calls.push(Answer::Poll(PollAnswer::UntilWoken));
+    calls.hold(held);
+    let opening = calls.clone();
+    let result = returns_in_time(move || start_with(&opening, SHORT).map(|_| ()));
+    calls.release();
+    assert_eq!(result, Err(other()));
+    wait_until_free();
+    let log = calls.log();
+    let on = log.iter().position(|c| matches!(c, Call::StreamOn { .. }));
+    (log[on.map_or(0, |at| at + 1)..].iter())
+        .filter(|call| !matches!(call, Call::Wake(_) | Call::CloseWake(_)))
+        .cloned()
+        .collect()
+}
+
+/// Held at `STREAMON`, after the open's last look at `closing`: the stream
+/// started, and the thread, whose answer nobody takes, turns it off again.
+#[test]
+fn a_late_open_that_streamed_turns_streaming_off() {
+    let _one = one_at_a_time();
+    let tail = timed_out_at(&Answer::StreamOn(Ok(())));
+    let expected = [
+        Call::StreamOff {
+            fd: DEVICE,
+            buffer_type: BUF_TYPE_VIDEO_CAPTURE,
+        },
+        Call::Munmap { offset: 0 },
+        Call::Munmap { offset: 4096 },
+        Call::RequestBuffers {
+            fd: DEVICE,
+            buffer_type: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            count: 0,
+        },
+        Call::Close(DEVICE),
+        Call::Close(WAKE_READ),
+    ];
+    assert_eq!(tail, expected);
+}
+
+/// Held at `QUERYCAP`, before the open's first look at `closing`: once
+/// released, nothing is configured.
+#[test]
+fn a_late_open_held_at_its_query_configures_nothing() {
+    let _one = one_at_a_time();
+    let log = timed_out_at(&Answer::QueryCapability(Ok(Capability::zeroed())));
+    let configuring = |call: &Call| {
+        matches!(
+            call,
+            Call::SetFormat { .. }
+                | Call::SetParm { .. }
+                | Call::RequestBuffers { .. }
+                | Call::StreamOn { .. }
+        )
+    };
+    assert!(!log.iter().any(configuring), "{log:?}");
+    assert!(log.ends_with(&[Call::Close(DEVICE), Call::Close(WAKE_READ)]));
+}
+
 #[test]
 fn a_late_open_never_leaves_the_stream_on() {
     let _one = one_at_a_time();
@@ -1328,12 +1432,13 @@ fn the_yuyv_frame_path_does_not_allocate() {
     }
     calls.reserve_log(4 * FRAMES + 8);
     let (read, _write) = calls.wake_pipe().unwrap();
-    let (publisher, mut receivers) = hand_off(size(), NonZeroU8::MIN, None).unwrap();
-    let device = open_device(&calls, &node(), request()).unwrap();
-    let shared = Shared::default();
+    let (mut publisher, mut receivers) = hand_off(size(), NonZeroU8::MIN, None).unwrap();
+    let closing = AtomicBool::new(false);
+    let mut device = open_device(&calls, &node(), request(), &closing, None).unwrap();
+    let shared = Shared::new(&publisher, None);
     let mut stream = Stream {
-        publisher,
-        device,
+        publisher: &mut publisher,
+        device: &mut device,
         wake: &read,
         shared: &shared,
         idle_turns: 0,
@@ -1599,12 +1704,13 @@ fn the_motion_jpeg_frame_path_allocates_only_inside_the_decode() {
     // Room for the open's calls too, which are logged after this.
     calls.reserve_log(4 * FRAMES + 64);
     let (read, _write) = calls.wake_pipe().unwrap();
-    let (publisher, mut receivers) = hand_off(hd, NonZeroU8::MIN, None).unwrap();
-    let device = open_device(&calls, &node(), request_of(hd)).unwrap();
-    let shared = Shared::default();
+    let (mut publisher, mut receivers) = hand_off(hd, NonZeroU8::MIN, None).unwrap();
+    let closing = AtomicBool::new(false);
+    let mut device = open_device(&calls, &node(), request_of(hd), &closing, None).unwrap();
+    let shared = Shared::new(&publisher, None);
     let mut stream = Stream {
-        publisher,
-        device,
+        publisher: &mut publisher,
+        device: &mut device,
         wake: &read,
         shared: &shared,
         idle_turns: 0,
@@ -1641,3 +1747,7 @@ fn a_header_claiming_a_huge_picture_is_skipped_without_a_large_allocation() {
     // A 1280x720 BGRA picture is 3.6 MB, a 16000x16000 one 1 GB.
     assert!(largest < 1 << 20, "{largest} bytes");
 }
+
+// The reopen (ADR-0013), with the helpers above.
+#[path = "reopen_tests.rs"]
+mod reopen_tests;

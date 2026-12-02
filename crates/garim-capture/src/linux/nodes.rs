@@ -264,10 +264,33 @@ fn is_camera(capability: &Capability) -> bool {
 
 /// A kernel text field up to its first NUL; empty when that is not UTF-8.
 fn name_of(card: &[u8]) -> String {
-    let end = card.iter().position(|&b| b == 0).unwrap_or(card.len());
-    std::str::from_utf8(&card[..end])
+    std::str::from_utf8(until_nul(card))
         .unwrap_or_default()
         .to_owned()
+}
+
+/// A kernel text field's bytes up to its first NUL.
+fn until_nul(field: &[u8]) -> &[u8] {
+    field.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+/// What a camera's node answered at an open, so that a later open at the
+/// same path can tell whether the same camera answers there: `QUERYCAP`'s
+/// `bus_info` and `card` up to their first NUL (the kernel's
+/// `Documentation/userspace-api/media/v4l/vidioc-querycap.rst` at v6.12:
+/// `card` "should be combined with the character device file name ... or
+/// the `bus_info` string to avoid ambiguities", L70-72, and `bus_info` is
+/// there "to distinguish multiple identical devices", L74-77), and the
+/// node's sysfs `index`, since every node of one device shares the first
+/// two (udev's by-path name adds the index for that reason: systemd's
+/// `rules.d/60-persistent-v4l.rules` L17 at v257 names a node
+/// `v4l/by-path/$env{ID_PATH}-video-index$attr{index}`). An empty `bus_info` and an index
+/// that cannot be read (`None`) are compared as they are. Never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Identity {
+    bus_info: Vec<u8>,
+    card: Vec<u8>,
+    index: Option<u32>,
 }
 
 /// A node opened for queries, closed when dropped, so every path out of
@@ -291,6 +314,19 @@ impl<'a, C: Calls> OpenNode<'a, C> {
     /// The open descriptor; valid until `self` drops.
     pub(crate) fn fd(&self) -> Fd {
         self.fd
+    }
+
+    /// The camera's identity, read while `self` holds `node` open, so the
+    /// index read is the open node's: the kernel frees a node's number
+    /// only in the device's release, once its last user has closed it
+    /// (`devnode_clear` in `v4l2_device_release`,
+    /// `drivers/media/v4l2-core/v4l2-dev.c` L174-197 at v6.12).
+    pub(crate) fn identity(&self, node: &Path) -> Identity {
+        Identity {
+            bus_info: until_nul(&self.capability.bus_info).to_vec(),
+            card: until_nul(&self.capability.card).to_vec(),
+            index: self.calls.node_index(node),
+        }
     }
 
     /// The node, open, when it is not Garim Camera's (module comment),

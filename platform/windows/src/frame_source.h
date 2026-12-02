@@ -28,6 +28,14 @@
 // record. Only the current run counts: a thread of an older run (stopped
 // from inside Receive) does nothing to the record.
 //
+// Starting the host (host_start.h): a beat that finds no readers table
+// (ERROR_FILE_NOT_FOUND, nothing else) stores a wish for the current run
+// unless the run has decided or been served; the streaming thread takes it
+// once (take_start_wish), runs the start step outside the lock and settles
+// the outcome. Which placeholder a tick shows follows the run's wait state
+// (frame_reader.h) and the process's "start under way" word. A run is
+// counted apart from the generation, which survives a Pause and Run.
+//
 // One lock guards the handles, the views, the record and the suspended
 // flag. A tick holds it for at most one open and one conversion (page-ins
 // included), a beat for at most the two opens of the table and the event
@@ -41,11 +49,13 @@
 #include "com_util.h"
 #include "frame_reader.h"
 #include "garim_transport.h"
+#include "host_start.h"
 #include "media_types.h"
 #include "reader_record.h"
 
 #include <windows.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace garim {
@@ -70,6 +80,11 @@ inline constexpr DWORD kWakeAccess = EVENT_MODIFY_STATE | READ_CONTROL;
 // set from phase 2's start-up measurement before that picture ships.
 inline constexpr uint64_t kStartAllowanceMs = 10000;
 
+// One start per pacing gap means a stamp in the process's word is never
+// replaced inside its allowance; the placeholder's rules (frame_reader) lean
+// on it.
+static_assert(kStartGapMs >= kStartAllowanceMs);
+
 // Whether a section whose descriptor names `owner` and `sacl` may be read
 // by `user`: the owner equals the user by value (EqualSid), and the first
 // mandatory-label entry that applies to the object (not inherit-only) is
@@ -85,9 +100,10 @@ public:
   // Maps the section for reading; null on failure. Tests replace it.
   using MapView = const uint8_t *(*)(HANDLE section);
   // Opens the readers table named `name` with kReadersAccess; null on
-  // failure. Tests replace it to refuse the open as a reader below medium
-  // integrity is refused.
-  using OpenTable = HANDLE (*)(const wchar_t *name);
+  // failure with the system's error in *error (ERROR_FILE_NOT_FOUND: there
+  // is no table). Tests replace it to refuse the open as a reader below
+  // medium integrity is refused.
+  using OpenTable = HANDLE (*)(const wchar_t *name, DWORD *error);
 
   struct Counters {
     uint64_t opened = 0;         // views mapped and accepted
@@ -116,17 +132,20 @@ public:
   // Tests' clock, and map (null: the product's); Frames alone.
   FrameSource(const wchar_t *name, const Clock &clock,
               MapView map = nullptr) noexcept;
-  // Tests': the three names, the clock, and the seams (null: the
-  // product's).
+  // Tests': the three names, the clock, the seams and the "start under
+  // way" word (null: the product's; for the word, the module's).
   FrameSource(const wchar_t *frames, const wchar_t *readers,
               const wchar_t *wake, const Clock &clock, MapView map,
-              OpenTable open_table) noexcept;
+              OpenTable open_table,
+              const std::atomic<uint64_t> *under_way = nullptr) noexcept;
   ~FrameSource();
   FrameSource(const FrameSource &) = delete;
   FrameSource &operator=(const FrameSource &) = delete;
 
   // One tick: opens when closed and not suspended, reads, lets go when told.
   // Writes every byte of the format's picture unless it returns Nothing.
+  // Which placeholder follows the run's wait state and the process's
+  // "start under way" word.
   Delivered fill(Format format, uint8_t *dst, ReaderState &state) noexcept;
   // One look at the readers table for run `run` (the filter's
   // generation), on every wake-up of the streaming thread: once per frame
@@ -144,13 +163,28 @@ public:
   // is signalled or after Stop advanced the run, so an older thread that
   // ends late never clears the new run's record.
   void close(uint64_t run) noexcept;
+  // True once per stored wish: a beat of generation `run` found no readers
+  // table (the open failed with ERROR_FILE_NOT_FOUND) while the current run
+  // had neither decided nor been served. Clears the wish; `epoch` names the
+  // run it was taken in. False while suspended or for another generation.
+  bool take_start_wish(uint64_t run, uint64_t &epoch) noexcept;
+  // What the start step did, for the run `epoch` names; ignored when a
+  // suspend or a new generation came in between. NotYet settles nothing;
+  // every other outcome makes the run decided; Submitted also begins the
+  // run's own start-up allowance from `stamp`.
+  void settle_start(uint64_t epoch, StepOutcome outcome,
+                    uint64_t stamp) noexcept;
   Counters counters() const noexcept;
 
 private:
   bool open_locked() noexcept;
   void close_locked() noexcept;
   bool trusted_locked(HANDLE object) noexcept;
-  bool open_table_locked() noexcept;
+  // ERROR_SUCCESS, the system's error, or ERROR_ACCESS_DENIED for a table
+  // refused for its owner, label or header (not absence: someone else's).
+  DWORD open_table_locked() noexcept;
+  // A new run: forgets the wish, the decision, the service and the wait.
+  void begin_run_locked() noexcept;
   void open_wake_locked(uint64_t now) noexcept;
   void close_table_locked() noexcept;
   // Clears the record with the table open, closes the table, forgets.
@@ -174,6 +208,16 @@ private:
   UniqueHandle wake_;
   RecordState record_;
   uint64_t run_ = 0;
+  // A RUN is the time from a resume to the next suspend; the generation
+  // (run_) outlives a Pause and Run, so runs are counted apart. The four
+  // fields after it are the run's and are reset only where it advances,
+  // not when a stream ends inside a run (close).
+  uint64_t epoch_ = 0;
+  bool wish_ = false;
+  bool decided_ = false;
+  bool served_ = false;
+  WaitState wait_;
+  const std::atomic<uint64_t> *under_way_;
   // The user's SID, read once from the effective token on the first open.
   alignas(void *) BYTE user_[SECURITY_MAX_SID_SIZE] = {};
   bool has_user_ = false;

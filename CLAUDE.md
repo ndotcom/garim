@@ -118,10 +118,11 @@ Platform drivers are built separately and only on their OS:
   laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
-- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (five
+- `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (six
   exceptions, in `main`, in a test-only counting allocator, in
-  `garim-app`'s `harden` module, and one registry read and one call
-  that opens an address in its `platform` module, see `rust.md`).
+  `garim-app`'s `harden` module, and one registry read, one call that
+  opens an address and one message box in its `platform` module, see
+  `rust.md`).
 - Every `.rs` file starts with `// SPDX-License-Identifier: GPL-3.0-or-later`.
 - Tests: unit tests next to code; integration tests in `crates/*/tests/`;
   golden-image tests under `crates/garim-render/tests/snapshots/`.
