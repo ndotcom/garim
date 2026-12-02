@@ -16,9 +16,9 @@ that weakens one needs an ADR and explicit user approval.
   default or one the user chose; with no pixel of the camera picture);
   the last covered frame held still; or show as is.
   "The last covered frame held still" sends again a frame Garim's cover
-  already drew covered: only a frame in which every face was detected in
-  that same frame, never one sent under "show as is", never one older
-  than 60 seconds; with no such frame the solid cover is sent and the
+  already drew covered: only a frame in which every cover region came
+  from a detection in that same frame (none held or remembered), never
+  one sent under "show as is", never one older than 60 seconds; with no such frame the solid cover is sent and the
   status says that. A face, or part of a face, that the frame did not
   cover stays visible while it is held, which is the stated limit of
   this setting.

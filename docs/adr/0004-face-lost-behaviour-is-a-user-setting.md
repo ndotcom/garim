@@ -177,22 +177,31 @@ does): neither sends a bare face on purpose.
 Considered and not taken: keeping `Holding` frames too (the last one is
 the likeliest to have missed the face); no bound (a frozen picture of a
 room the user has left); ending in the strong blur (it would send live
-camera pixels after a state that sent none). Precedents (read 2026-12-02; pinned links in
-the pull request that builds this): holding
-the last frame is common, a bound on it is not. OBS keeps a source's
-last frame for as long as the device stays silent (no timeout in
-libobs; an explicit stop clears the picture); WebRTC's zero-hertz mode
-re-sends the last frame every second without end, for screen sharing;
-the obs-freeze-filter's duration is optional and live video returns
-when it ends; FrostCam holds its frame until the user resumes. Where a
-hold does end, what follows is black or a placeholder (the W3C
-specification for a muted track; OBS's virtual camera), never a blur.
-obs-backgroundremoval reuses its last mask with no age limit when
-inference fails, and passes the raw frame through when rendering fails:
-the behaviour Garim's invariant exists to avoid. None of these bounds a
-hold in seconds, and none says that a held frame can show what the user
-did not mean to show: the 60 seconds, and the rule on which frame may
-be kept, are Garim's own.
+camera pixels after a state that sent none). Precedents (read 2026-12-02 at the commits named): holding the last
+frame is common, a bound on it is not.
+- OBS Studio keeps a source's last frame for as long as the device stays
+  silent: libobs has no timeout (an explicit
+  `obs_source_output_video(source, NULL)` clears the picture)
+  (<https://github.com/obsproject/obs-studio/blob/0b2c85845e20f41c612cfe2583e380bd436b6b3c/libobs/obs-source.c>).
+- WebRTC's zero-hertz mode re-sends the last frame every second without
+  end, for screen sharing
+  (<https://webrtc.googlesource.com/src/+/db2fab0f9df9c556dee402ada2004c44c9c68472/video/frame_cadence_adapter.h#40>).
+- The obs-freeze-filter's duration is optional (0 is unlimited) and live
+  video returns when it ends
+  (<https://github.com/exeldro/obs-freeze-filter/blob/5de212bd067672f9349a85e0494a65c8b0156bd4/freeze-filter.c>).
+- FrostCam holds its frame until the user resumes
+  (<https://apps.apple.com/app/id6763508388>, the vendor's listing).
+- Where a hold does end, what follows is black or a placeholder, never a
+  blur: a muted track gives black frames
+  (<https://www.w3.org/TR/2026/CRD-mediacapture-streams-20261119/>);
+  OBS's virtual camera shows its placeholder.
+- obs-backgroundremoval reuses its last mask with no age limit when
+  inference fails, and passes the raw frame through when rendering
+  fails: the behaviour Garim's invariant exists to avoid
+  (<https://github.com/locaal-ai/obs-backgroundremoval/blob/4b9a7ee6029ed0ede9f4ec8ede71243bdd5d739e/src/background-filter.cpp>).
+None of these bounds a hold in seconds, and none says that a held frame
+can show what the user did not mean to show: the 60 seconds, and the
+rule on which frame may be kept, are Garim's own.
 
 Entered on the maintainer's word of 2026-12-02 to proceed with the
 wording still to be reviewed by them; they asked for both choices, the
