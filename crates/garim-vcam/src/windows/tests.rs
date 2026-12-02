@@ -702,20 +702,29 @@ fn may_feed_is_false_while_impersonating() {
 /// An anonymous-level token on the thread: `OpenThreadToken` refuses to
 /// open it (`ERROR_CANT_OPEN_ANONYMOUS`, 1347), so whether the thread
 /// impersonates cannot be read, and `OpenProcessToken`, checked against
-/// that token, fails too (`ERROR_BAD_IMPERSONATION_LEVEL`, 1346).
+/// that token, fails too (`ERROR_BAD_IMPERSONATION_LEVEL`, 1346). The
+/// thread only reads under that token and asserts after reverting, since
+/// under it a failing assert may be unable to report itself.
 #[test]
 fn may_feed_is_false_when_the_token_cannot_be_read() {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                let anonymous = impersonate_anonymous().unwrap();
-                let impersonating = sys::impersonating();
-                let process = sys::process_integrity_rid();
-                println!("impersonating: {impersonating:?}; process level: {process:?}");
+                let (impersonating, process, fed) = {
+                    let _anonymous = impersonate_anonymous().unwrap();
+                    (
+                        sys::impersonating(),
+                        sys::process_integrity_rid(),
+                        super::may_feed(),
+                    )
+                };
+                println!(
+                    "impersonating: {impersonating:?}; process level: {process:?}; \
+                     may feed: {fed}"
+                );
                 assert_eq!(impersonating, Err(SysError(1347)));
                 assert_eq!(process, Err(SysError(1346)));
-                assert!(!super::may_feed());
-                drop(anonymous);
+                assert!(!fed);
             })
             .join()
             .unwrap();
