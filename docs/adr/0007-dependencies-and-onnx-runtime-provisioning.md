@@ -403,6 +403,10 @@ addresses are a closed list of constants; a failure is one warning line
 and nothing else (no retry, no other address). Entered on the
 maintainer's word of 2026-12-02 to proceed, its wording to be reviewed
 by them. Precedents, read by lane A4 (pinned in the pull request that
-builds the opener): Chromium and Electron call `ShellExecuteW` on a
-worker thread that initialises COM, because it can block; Chromium,
+builds the opener): Chromium calls `ShellExecuteA` and Electron
+`ShellExecuteExW`, each on a worker thread that initialises COM
+(`chrome/browser/platform_util_win.cc` at 383fbde;
+`shell/common/platform_util_win.cc` at c5eff10, whose comment gives the
+reason: such calls "can block for an unbounded amount of time inside
+the OS"); Garim calls `ShellExecuteW`, the same family; Chromium,
 Signal, OBS and Firefox open the same settings pages by address.
