@@ -245,6 +245,79 @@ camera exists only while OBS's virtual camera is started. Option 3 is
 not taken because it adds a second frame transport for no gain the
 measurements show; option 1 because it gives up ADR-0012 on Linux.
 
+**Amendment, 2026-12-02: when the helper holds the device and when it
+lets go.** The paragraph above says the helper starts the host on
+`count` 1 and closes the device, and takes it back when the host
+quits. Designing it showed three cases that text does not cover: a
+host that is already running when a reader comes (started by the user,
+or left in the tray), a host slower than the helper's patience, and a
+host that dies. The rule the helper follows is:
+
+> The helper holds the writer's stream unless a reader is there and
+> either a host is running or the start allowance is running.
+
+- A reader arrives (the count leaves 0): if no host is running the
+  helper starts one; in either case it lets the device go and the
+  start allowance begins: 10 s. The figure has no outside precedent
+  (searched: v4l2-relayd, droidcam2v4l2, Omarchy's camera relay and
+  nvidia-broadcast-linux, which each keep the producer in the watching
+  process and so never wait for another program to take a device; OBS
+  and Webcamoid have no helper). It is the Windows driver's own
+  placeholder figure (`platform/windows/src/frame_source.h`,
+  `kStartAllowanceMs`), itself not measured, and is to be set with the
+  drivers' from the host's measured start-up time (ADR-0012 rule 1). A reader that
+  leaves and returns inside the allowance starts nothing more.
+- While a reader is there and a host is running, the helper stays
+  out, however long the host takes: it never takes the device from
+  under a running host.
+- "A host is running" is read from the host's one-instance lock
+  (ADR-0010): the helper tries a shared, non-blocking lock on that
+  empty file and lets go at once. It reads and writes nothing, and a
+  host that dies frees its lock through the kernel. Precedent: dpkg's
+  front-ends ask whether dpkg runs by probing its lock
+  (`lib/dpkg/file.c` `file_is_locked`, `lib/dpkg/dbmodify.c`
+  `modstatdb_is_locked`, at d840dfd); apt and Firefox likewise read
+  "in use" from a held lock, never from a process id. So between
+  helper and host go the start request and this one fact, and nothing
+  else.
+- The helper takes the device (back) when the rule says hold and no
+  writer holds the stream. It learns that without opening the node:
+  the module's `state` attribute reads `capture` while a writer holds
+  the stream or `keep_format` is set, and the helper reads
+  `keep_format` on the descriptor it already has (both measured on
+  0.15.0 and 0.15.3). A device left with `keep_format` set and no
+  writer is taken, because the take is what clears the control and
+  primes the buffers. One window remains: a host's own take closes a
+  descriptor before its stream starts, and a helper that wants the
+  device at that instant tries once and is refused. It looks again
+  when the node is closed by anybody, when the host's lock file is
+  closed, and when the allowance ends; after a take that failed, not
+  before 2 s (nvidia-broadcast-linux reopens its descriptor on the
+  device every 2.0 s after a loss, `video/vcam_monitor.py` L40, L177).
+  It has no other timer. Accepted cost: while a writer feeds a device
+  on which another program has set `keep_format`, the helper cannot
+  tell that writer from the bare control and tries a take every 2 s
+  for as long as it wants the device; a try is refused at its first
+  call and writes nothing to the device.
+- The host is started by a plain spawn of the command the unit names.
+  Measured (Ubuntu 26.04): a user service is stopped with its whole
+  control group, a detached child included, so the unit the installer
+  ships sets `KillMode=process`, as Debian's cron unit does for the
+  same reason (`debian/cron.service` L11, `debian/changelog`
+  L957-960, at 5109af1). systemd's documentation advises against that
+  setting (`man/systemd.kill.xml` L73-81 at v257) and recommends a
+  unit per application through the user's service manager
+  (`docs/DESKTOP_ENVIRONMENTS.md` L54-66), which would be a call on
+  the user's bus that ADR-0010 does not name. What the spawn loses:
+  the host is not a unit of its own, and a unit file without that line
+  ends the host with the helper.
+
+What a reader sees while "a reader is there, a host is running, and
+nobody is writing" (a host that is starting, or one that hangs): the
+reader that is streaming gets the placeholder, and a new reader is
+refused, because the module lets nobody stream without a writer. For a
+healthy host this lasts as long as its start.
+
 **The writer queues mapped buffers** (amendment accepted by the
 maintainer on 2026-12-02). After the take has proved its role, set
 `keep_format` to 0 and loaded the timeout image as above, it asks for
@@ -468,7 +541,23 @@ the portal (Flatpak browsers) do not see the kernel device (measurement
     covered pictures or the placeholder.
 - Bad: while the helper runs, it holds the device open, so the module
   cannot be unloaded and Garim's device cannot be removed (measurement
-  9); the helper must be stopped first.
+  9; again on 2026-12-02 for a read-only descriptor: `EBUSY`, "Module
+  v4l2loopback is in use", and nothing tells the holder that somebody
+  tried); the helper must be stopped first. A host that keeps a
+  descriptor on the device for its reader watch will do the same.
+- Bad: at a hand-over the device has about five openers by count of
+  the parts, not measured (the helper's descriptor, the reader, the
+  host's writer and its image descriptor, a browser's or WirePlumber's
+  probe), and a host's reader watch will be one more. A device
+  somebody made with fewer cannot be served; Garim's own has 10.
+- Bad, until the app can be started by a reader without a window and a
+  host in the tray reads the count (ADR-0012 rule 2): a host left in
+  the tray does not take the device when the next reader comes, so
+  that reader stays on the placeholder; every start by a reader opens
+  the window; and, until the transport knows the helper from another
+  writer, a host the user opens while nobody reads says it cannot send
+  the picture to Garim Camera. The helper is not installed for users,
+  nor started on a user's machine, before both exist.
 - License consequence: none. The module stays an external dependency;
   the product takes numbers and layouts from its source and from the
   kernel's header, and no text.
