@@ -6,7 +6,7 @@
 # Builds a small GOOD Garim.app from synthetic parts: tiny C programs for
 # the host, the runtime library and the extension, a fake model whose name
 # and SHA-256 go into a fixture manifest in models/MANIFEST.toml's format,
-# and empty licence files. Each case copies the good bundle, breaks one
+# and one-line licence files. Each case copies the good bundle, breaks one
 # thing, runs the check and asserts its exit status and the rule ids in its
 # output. Nothing of the product is built or run, nothing is fetched.
 #
@@ -117,8 +117,8 @@ write_plist "$host_plist" me.netwalk.garim Garim 1
 runtime_dir=$tmp/parts/runtime
 mkdir -p "$runtime_dir"
 cp "$bin/runtime" "$runtime_dir/libonnxruntime.dylib"
-: >"$runtime_dir/LICENSE"
-: >"$runtime_dir/ThirdPartyNotices.txt"
+echo 'fixture licence' >"$runtime_dir/LICENSE"
+echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
@@ -129,7 +129,7 @@ cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
-    : >"$good/Contents/Resources/licenses/$f"
+    echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
 done
 cp -R "$extension_src" "$good/Contents/Library/SystemExtensions/"
 
@@ -378,6 +378,11 @@ fresh a_missing_licence_file_fails
 rm "$app/Contents/Resources/licenses/onnxruntime/ThirdPartyNotices.txt"
 run_check
 verdict a_missing_licence_file_fails 1 'check-bundle: licences:'
+
+fresh a_licence_file_that_is_empty_fails
+: >"$app/Contents/Resources/licenses/onnxruntime/ThirdPartyNotices.txt"
+run_check
+verdict a_licence_file_that_is_empty_fails 1 'check-bundle: licences:' 'empty'
 
 fresh a_model_with_one_byte_changed_at_its_place_fails
 printf 'X' | dd of="$app/Contents/Resources/models/yunet/$model_name" bs=1 seek=0 conv=notrunc 2>/dev/null

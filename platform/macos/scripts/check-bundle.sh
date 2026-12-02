@@ -34,7 +34,7 @@
 #                 (minimum-unreadable: a slice whose minimum cannot be read)
 #   dependencies  see rule_dependencies
 #   not-the-tool  the host executable does not load libswiftCore
-#   licences      every file of LICENCES under Contents/Resources/licenses/
+#   licences      every file of LICENCES under Contents/Resources/licenses/, not empty
 #
 # usage: check-bundle.sh <Garim.app> --manifest <models/MANIFEST.toml> [--minimum report]
 #
@@ -52,7 +52,9 @@ set -euo pipefail
 # The licence files ADR-0019's bundle carries, under
 # Contents/Resources/licenses/. A subset of licensing.md's list: the
 # generated THIRD_PARTY_LICENSES.html is not assembled yet. The assets/
-# paths are what scripts/package_asset_licences.sh copies.
+# paths are what scripts/package_asset_licences.sh copies today; that script
+# copies every match, so a new asset licence is packaged but not checked
+# until it is added here.
 LICENCES=(
     LICENSE
     THIRD_PARTY.md
@@ -483,8 +485,11 @@ rule_not_the_tool() {
 rule_licences() {
     local f
     for f in "${LICENCES[@]}"; do
-        [[ -f $contents/Resources/licenses/$f ]] ||
-            fail licences "no Contents/Resources/licenses/$f"
+        if [[ ! -f $contents/Resources/licenses/$f ]]; then
+            fail licences "Contents/Resources/licenses/$f is missing"
+        elif [[ ! -s $contents/Resources/licenses/$f ]]; then
+            fail licences "Contents/Resources/licenses/$f is empty"
+        fi
     done
     note "licence files: a subset (no THIRD_PARTY_LICENSES.html)"
 }
