@@ -63,6 +63,13 @@ that weakens one needs an ADR and explicit user approval.
 - Tests for every new vision/render feature include a "model returns
   nothing" case (expects the cover policy above) and a "model errors or
   times out" case (expects the neutral frame).
+- What the cover is for (maintainer, 2026-12-03): Garim exists for how
+  its user looks in front of others. A cover on something that is not a
+  face, a cover that flickers, or a grey flash is a failure of that
+  purpose as a bare face is, not a side cost: a detection rule, a hold
+  or a fallback is chosen with both measured, and none is traded for
+  the other unseen. This weighs choices; it loosens no rule above (an
+  error still never shows the raw frame).
 - Wording: Garim "covers" faces. Never claim anonymity or identity
   protection in UI, docs or release notes.
 
