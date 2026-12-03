@@ -1531,6 +1531,87 @@ fn a_busy_first_sample_is_an_answer_and_the_next_request_acts() {
     assert_eq!(owned.builds(), 3);
 }
 
+/// A layout whose picture has no centred crop to the request's output
+/// (`WIDTH` x `HEIGHT`): two rows short, and still inside the sample buffer
+/// `nv12_sample` makes, so the publisher refuses it rather than the read
+/// skipping it.
+fn uncroppable() -> SampleLayout {
+    SampleLayout {
+        size: size(WIDTH, 4),
+        ..layout(Packing::Nv12, None)
+    }
+}
+
+/// A driver's own type change during the stream to a picture with no
+/// centred crop: the publisher refuses it, and that marks the stream as not
+/// delivering, so a user's reopen acts while refused pictures keep coming.
+/// The mark is read before any `next`, so the timeout hook, which also
+/// marks the stream, cannot have run. The error's kind tells the refusal
+/// from a stream lost as `Other`, and the next sample requested with no
+/// lost kind stored tells it from a session that ended.
+#[test]
+fn a_refused_picture_marks_the_stream_as_not_delivering() {
+    let _mf = MediaFoundationForTest::start();
+    let mut first_script = scripted();
+    first_script.current = Some(uncroppable());
+    let requests = Arc::clone(&first_script.requests);
+    let sessions = vec![first_script, scripted()];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    let (_, cb) = owned.next_built();
+    let first = interface(cb);
+    deliver_to(&first, S_OK, 0, Some(&nv12_sample()));
+    assert!(owned.reopen().counts.delivering());
+    let before = requests.load(SeqCst);
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver_to(&first, S_OK, changed, Some(&nv12_sample()));
+    assert!(!owned.reopen().counts.delivering());
+    assert_eq!(requests.load(SeqCst), before + 1);
+    assert_eq!(owned.camera().shared.lost_kind(), None);
+    assert_eq!(
+        owned.next().err(),
+        Some(StageError::capture(CaptureErrorKind::FormatNotOffered))
+    );
+    assert_eq!(owned.camera().shared.skipped.load(SeqCst), 0);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.builds(), 2);
+}
+
+/// A reopened camera whose first picture is refused has answered: the
+/// refusal counts as a failure, which ends the warm-up, so the next press
+/// acts. The error's kind tells the refusal from a stream lost as `Other`,
+/// which would end the warm-up too, and the next sample requested with no
+/// lost kind stored tells it from a session that ended.
+#[test]
+fn a_refused_picture_after_a_reopen_clears_reopening() {
+    let _mf = MediaFoundationForTest::start();
+    let mut second_script = scripted();
+    second_script.current = Some(uncroppable());
+    let requests = Arc::clone(&second_script.requests);
+    let sessions = vec![scripted(), second_script, scripted()];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    let _ = owned.next_built();
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    owned.reopen().set_acted_began(far_future());
+    assert!(owned.reopening());
+    let (_, second) = owned.next_built();
+    let before = requests.load(SeqCst);
+    let changed = has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    deliver_to(&interface(second), S_OK, changed, Some(&nv12_sample()));
+    assert!(!owned.reopening());
+    assert_eq!(requests.load(SeqCst), before + 1);
+    assert_eq!(owned.camera().shared.lost_kind(), None);
+    assert_eq!(
+        owned.next().err(),
+        Some(StageError::capture(CaptureErrorKind::FormatNotOffered))
+    );
+    assert_eq!(owned.camera().shared.skipped.load(SeqCst), 0);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.builds(), 3);
+}
+
 #[test]
 fn the_timeout_hook_marks_the_stream_not_delivering() {
     let mf = MediaFoundationForTest::start();
