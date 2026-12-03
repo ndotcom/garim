@@ -24,11 +24,13 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Seven exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Eight exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
-  2026-12-03; the wording of the last three to be reviewed by them):
+  2026-12-03; the eighth on 2026-12-04, in a smaller form than the one
+  they were asked about; the wording of the last four to be reviewed by
+  them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -62,7 +64,16 @@ paths:
   class of the loop's own threads: one `pthread_set_qos_class_self_np`
   call through `libc`, made by a thread on itself as it starts, with a
   class from a closed list in the binary (macOS has no safe way to
-  raise a thread that is already running).
+  raise a thread that is already running). And the same module may,
+  on Windows, ask whether the user's session is locked: one
+  `WTSQuerySessionInformationW` call through `windows-sys` for the
+  current session with the class `WTSSessionInfoEx`, about once a
+  second on a thread of its own; from the returned buffer it reads two
+  fields, the level and the session's flags, each by an unaligned read
+  and only after checking the buffer's length, and nothing else; and
+  one `WTSFreeMemory` call frees that buffer; and a Windows-only test
+  makes the same call twice to check the buffer's level and length.
+  Nothing is written (ADR-0012's lock rule).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
