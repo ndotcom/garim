@@ -545,10 +545,15 @@ releases the camera, unless an application is reading Garim Camera (a
 meeting left running goes on). Only a lock counts; a covered window,
 another virtual desktop, a switched-out or a disconnected session are
 not a lock (the last two accepted by the coordinator under the
-delegation, to be confirmed).
+delegation, to be confirmed). Changed on 2026-12-04 for Windows, by the
+coordinator under the maintainer's word of that day and told to them:
+the Windows watcher takes the session's lock flags as they read, so a
+disconnected session counts as locked (nobody is at it) and a session
+reconnected over Remote Desktop as unlocked.
 
 The keeper's rule (pull request #354; inert until a platform watcher
-tells it "locked", which nothing does yet):
+tells it "locked": the Windows watcher described at the end of this
+amendment does, once it is built; on macOS nothing does yet):
 
 - When the screen locks, the window's demand ends: a loop only the
   window keeps is stopped within a turn of the keeper; a loop an
@@ -584,19 +589,55 @@ tells it "locked", which nothing does yet):
   before. A loop that died while the window was shown is restarted
   after lock, unlock and a drawn pass, as hiding and showing restarts
   it.
-- The lock state is the platform watcher's word; unknown counts as not
-  locked; each watcher also queries the state without the notice. A
-  lock never cleared (a watcher that dies or misses the unlock) leaves
-  the preview without a loop until Garim restarts; whether a press
-  inside Garim's window should clear it is open.
+- The lock state is the platform watcher's word. A watcher that cannot
+  tell for three looks in a row reports "not locked"; fewer keep what
+  was last reported (one silent look would light the camera behind a
+  lock for a second, since the window goes on being drawn there). A
+  lock never cleared cannot stand on Windows: the state is read again
+  every second, and three silent looks or the watch's end clear it.
 
-Not built: the watchers. On Windows one needs a message-only window on
-a thread of its own with the session notices, an `unsafe` exception
-and two `windows-sys` features (the maintainer's to approve); on macOS
-what is needed follows the hands-on row (whether the window goes on
-being drawn behind a lock, and whether the undocumented lock notices
-may be relied on). This ADR's "on sleep the host stops capture" is
-still not built either.
+The Windows watcher (decided 2026-12-04; not built when this was
+written, it follows the reader patience): a thread of its own asks the
+session service once a second whether the session is locked
+(`WTSQuerySessionInformationW`, class `WTSSessionInfoEx`; one
+`windows-sys` feature, `Win32_System_RemoteDesktop`; the `unsafe`
+exception in `rust.md`) and tells the keeper when the answer changes.
+There is no query before the first look and no wait at start, and Quit
+does not wait for the thread.
+
+This departs from every project read: Chromium, Electron, Firefox,
+KeePassXC and .NET's SystemEvents all take the session notices, and
+none polls (Chromium queries once at start and calls the query
+expensive). Garim polls because its keeper needs a state, not an
+event: a state read again every second cannot get stuck, where a
+missed unlock notice would leave the preview without a loop until a
+restart, and the poll needs two `unsafe` calls where the notices need
+about ten, a window class and a message loop. Measured on one Windows
+11 ARM64 guest (build 26300.9974): a call costs 113 µs on average
+(worst 4.6 ms; 92 ms and 233 ms once each at a session transition, on
+a thread that does nothing else); about 4,100 calls, never unknown and
+never a failure; eight lock-and-return rounds side by side with the
+notices: no notice missing, the query never wrong where a notice was
+right, locked by the time the lock notice came (72 to 235 ms) and
+unlocked 74 to 430 ms before the unlock notice.
+
+Its limits: a lock is seen up to a second later than a notice would
+show it, plus a turn of the keeper. The UAC secure desktop and a
+running screen saver are not a lock by this signal (with "on resume,
+display log-on screen" the session locks when the saver ends). For
+about 9 s after an automatic log-on the flags read unlocked while the
+log-on screen was still up. A Garim started behind a lock with its
+window shown may open its camera until the first look lands. Not
+measured: an unlock typed by a user (every unlock in the run was a
+reconnect to the console), sleep and wake, fast user switching, a
+Remote Desktop connection to the same session, real hardware, a second
+build.
+
+Not built on macOS: its watcher (the two distributed lock notices as
+Chromium, Electron and Firefox take them, registered for immediate
+delivery, plus a query of the session's state at start, which is
+Garim's own addition; the hands-on row for the notices is open). This
+ADR's "on sleep the host stops capture" is still not built either.
 
 ## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
 
