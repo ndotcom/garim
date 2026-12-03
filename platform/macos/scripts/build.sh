@@ -18,7 +18,7 @@ fi
 
 cmake -G Xcode -S "$root" -B "$root/build" \
     -DCMAKE_OSX_ARCHITECTURES=arm64 \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3 \
     -DCMAKE_OSX_SYSROOT=macosx \
     -DGARIM_BUILD_NUMBER="$build_number"
 

@@ -32,7 +32,7 @@ use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
 use super::preview::PreviewTap;
-use super::status::InferenceState;
+use super::status::{InferenceState, Timing};
 use super::{Context, catch};
 
 /// What a sent frame was published as.
@@ -58,9 +58,22 @@ const LATE: StageError = StageError {
 /// cannot be computed (the clock reads earlier than the capture) counts as
 /// late, as `compose` refuses a plan from the future.
 fn is_late(context: &Context, captured: CaptureTime) -> bool {
-    (context.clock)()
-        .checked_duration_since(captured)
-        .is_none_or(|age| age > context.limits.output_limit)
+    too_old(
+        (context.clock)().checked_duration_since(captured),
+        context.limits.output_limit,
+    )
+}
+
+/// The rule of [`is_late`] for an age already measured.
+fn too_old(age: Option<Duration>, limit: Duration) -> bool {
+    age.is_none_or(|age| age > limit)
+}
+
+/// The bucket of a gap from `prev` to `at` longer than `limit`, or one that
+/// cannot be computed; `None` for a gap within `limit`.
+fn gap(prev: CaptureTime, at: CaptureTime, limit: Duration) -> Option<usize> {
+    let since = at.checked_duration_since(prev);
+    too_old(since, limit).then(|| Timing::bucket(since))
 }
 
 /// The cover and how to make it.
@@ -195,6 +208,9 @@ struct Output<V, C, F> {
     /// Copies each composed frame for the window, sent or not, before it
     /// is published.
     preview: Option<PreviewTap>,
+    /// The capture time of the last pair the driver took as a processed
+    /// frame (not neutral): where the gap `Timing::gaps` counts starts.
+    last_pair: Option<CaptureTime>,
 }
 
 pub(super) fn run<V, C, F>(
@@ -224,6 +240,7 @@ pub(super) fn run<V, C, F>(
         neutral_after_start: false,
         start_error: None,
         preview,
+        last_pair: None,
     };
     output.start(context);
     output.send_neutral(context);
@@ -244,6 +261,7 @@ pub(super) fn run<V, C, F>(
         // Shelved before the next `take`, so this thread never holds two.
         shared.slot.shelve(pair.plan);
     }
+    output.close_gap(context);
 }
 
 /// The camera, or `None` after reporting why not. The thread's guard
@@ -324,8 +342,15 @@ where
     }
 
     fn send_pair(&mut self, context: &Context, pair: &Pair) {
-        if is_late(context, pair.captured) {
-            context.shared.update_status(|status| status.late += 1);
+        // The one reading of the clock for the late test, the pair's age,
+        // the gap and the cover's back-off.
+        let now = (context.clock)();
+        let age = now.checked_duration_since(pair.captured);
+        if too_old(age, context.limits.output_limit) {
+            context.shared.update_status(|status| {
+                status.late += 1;
+                status.timing.late_ages[Timing::bucket(age)] += 1;
+            });
             self.send_neutral(context);
             return;
         }
@@ -334,7 +359,7 @@ where
             return;
         }
         let render = context.shared.settings().render;
-        let (now, wait) = ((context.clock)(), context.limits.capture_timeout);
+        let wait = context.limits.capture_timeout;
         let sent = catch(|| {
             let cover = self.covers.cover_for(render, now, wait)?;
             let mut fresh = Fresh {
@@ -357,12 +382,7 @@ where
             Ok((result, seen))
         });
         match sent {
-            Some(Ok((result, seen))) => {
-                if seen.is_some_and(|(_, fallback)| fallback == Some(Fallback::CoverFailed(LATE))) {
-                    context.shared.update_status(|status| status.late += 1);
-                }
-                self.record(context, result, seen, true);
-            }
+            Some(Ok((result, seen))) => self.note_sent(context, pair, now, result, seen),
             Some(Err(error)) => {
                 context
                     .shared
@@ -373,6 +393,47 @@ where
                 tracing::warn!("the cover panicked; it is built again for the next frame");
                 self.covers.cover = None;
             }
+        }
+    }
+
+    /// Records a pair's send that ended without a panic or a cover error.
+    /// `now` is the clock reading taken at the top of `send_pair`.
+    fn note_sent(
+        &mut self,
+        context: &Context,
+        pair: &Pair,
+        now: CaptureTime,
+        result: Result<SendOutcome, StageError>,
+        seen: Seen,
+    ) {
+        if seen.is_some_and(|(_, fallback)| fallback == Some(Fallback::CoverFailed(LATE))) {
+            context.shared.update_status(|status| status.late += 1);
+        }
+        let sent_pair = result == Ok(SendOutcome::Sent)
+            && seen.is_some_and(|(policy, _)| policy != PolicyOutput::Neutral);
+        // Measured before `last_pair` moves on, and written in `record`'s
+        // one status update.
+        let closed = self
+            .last_pair
+            .filter(|_| sent_pair)
+            .and_then(|prev| gap(prev, now, context.limits.output_limit));
+        self.record(context, result, seen, true, closed);
+        if sent_pair {
+            self.last_pair = Some(pair.captured);
+        }
+    }
+
+    /// Counts the gap still open when the loop stops, from the last pair
+    /// sent to now. A loop that ends by a panic outside the frame's `catch`,
+    /// or that could not make its camera, does not get here.
+    fn close_gap(&mut self, context: &Context) {
+        let Some(prev) = self.last_pair else {
+            return;
+        };
+        if let Some(bucket) = gap(prev, (context.clock)(), context.limits.output_limit) {
+            context
+                .shared
+                .update_status(|status| status.timing.gaps[bucket] += 1);
         }
     }
 
@@ -389,19 +450,21 @@ where
             seen = Some((proof.policy(), proof.fallback()));
             Some(proof)
         });
-        self.record(context, result, seen, false);
+        self.record(context, result, seen, false, None);
     }
 
     /// Counts the outcome, and what was composed whatever the outcome. An
     /// output error is cleared only by a sent frame that was composed from a
     /// pair, not by the neutral frame sent because of it, so the report
-    /// outlives its own fallback.
+    /// outlives its own fallback. `closed` is the bucket of a gap that this
+    /// sent pair closes, if one counts.
     fn record(
         &mut self,
         context: &Context,
         result: Result<SendOutcome, StageError>,
         seen: Seen,
         composed: bool,
+        closed: Option<usize>,
     ) {
         self.force_neutral = result.is_err();
         if result == Ok(SendOutcome::Sent) {
@@ -409,6 +472,9 @@ where
         }
         context.shared.update_status(|status| {
             status.composed_frames += 1;
+            if let Some(bucket) = closed {
+                status.timing.gaps[bucket] += 1;
+            }
             if let Some((policy, _)) = seen {
                 status.composed = Some(policy);
             }
@@ -430,5 +496,27 @@ where
                 Err(error) => status.output = Some(error),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use garim_core::CaptureTime;
+
+    use super::gap;
+
+    #[test]
+    fn a_gap_counts_only_when_longer_than_the_limit() {
+        let limit = Duration::from_millis(100);
+        let prev = CaptureTime::from_duration(Duration::from_secs(1));
+        let at = |since: Duration| CaptureTime::from_duration(Duration::from_secs(1) + since);
+        assert_eq!(gap(prev, at(limit), limit), None);
+        assert_eq!(
+            gap(prev, at(limit + Duration::from_nanos(1)), limit),
+            Some(0)
+        );
+        assert_eq!(gap(prev, at(Duration::from_millis(700)), limit), Some(1));
     }
 }

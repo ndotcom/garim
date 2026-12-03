@@ -94,8 +94,9 @@ while [[ $# -gt 0 ]]; do
         manifest=$2
         shift 2
         ;;
-    # Temporary: the bundled runtime needs macOS 14.0 while the plist says
-    # 13.0. The minimum macOS: issue #294; this mode goes when it closes.
+    # Reports, instead of failing on, a library built for a newer macOS
+    # than the plist declares; for the time between pinning such a library
+    # and raising the declared minimum.
     --minimum)
         [[ $# -ge 2 && $2 == report ]] || usage
         minimum_mode=report

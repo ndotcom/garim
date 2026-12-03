@@ -24,7 +24,7 @@
     <key>CFBundleVersion</key>
     <string>@GARIM_BUILD_NUMBER@</string>
     <key>LSMinimumSystemVersion</key>
-    <string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
+    <string>@GARIM_HOST_MINIMUM_SYSTEM_VERSION@</string>
     <key>LSUIElement</key>
     <true/>
 </dict>
