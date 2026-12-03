@@ -524,9 +524,16 @@ window covered completely by another window, and Cmd-H each stopped the
 drawn passes at once (passes went on arriving without a drawn one), the
 keeper went idle within a second, and a new start followed when the
 window was drawn again. So on macOS a loop only the window keeps is
-already released behind a lock, through the window not being drawn;
-what the lock amendment below needs there is a test that pins it, and
-the undocumented lock notices are not needed for it. The menu-bar menu
+already released behind a lock, through the window not being drawn
+(the keeper's side is pinned by its tests: a pass that draws nothing
+never counts as a shown window, and the lease's lapse stops the camera;
+that macOS stops drawing a locked, covered or hidden window is the
+system's behaviour and rests on this run). What it does not give: with
+no watcher on macOS nothing tells the keeper "locked", so a reader that
+arrives behind a locked screen starts the camera there; if the
+maintainer decides that it must not (the question of the amendment
+below), macOS needs a lock watcher after all, and with it the question
+of the undocumented lock notices. The menu-bar menu
 held open for about twenty seconds did not stall the passes, which is
 why the stall bound stays a Windows matter. Not shown by this run: a
 real camera's light; a reader during the lock.
