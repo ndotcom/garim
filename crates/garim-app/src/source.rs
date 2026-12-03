@@ -172,6 +172,9 @@ pub struct Source<C: Capture, M> {
     grants_at_edge: AtomicU64,
     /// The camera the next start opens ([`LoopSource::set_camera`]).
     camera: CameraChoice,
+    /// The limits of every loop it starts: [`LIMITS`] unless a test
+    /// gives others ([`Source::with_limits`]).
+    limits: Limits,
 }
 
 /// [`Source::edge`]: the last count read was zero, unknown, or none yet.
@@ -233,6 +236,7 @@ impl<C: Capture, M> Source<C, M> {
             edge: AtomicU8::new(EDGE_NONE),
             grants_at_edge: AtomicU64::new(0),
             camera: CameraChoice::Automatic,
+            limits: LIMITS,
         }
     }
 
@@ -331,6 +335,23 @@ impl<C: Capture, M> Source<C, M> {
     /// in their process (the tests on fakes). Cannot fail.
     pub fn without_detector_check(self) -> Self {
         self.with_detector_check(|_| Ok(()))
+    }
+
+    /// This source with `limits` for every loop it starts, in place of the
+    /// product's. A seam for tests whose steps must not race the product's
+    /// timeouts; the product passes nothing here. `Pipeline::start` refuses
+    /// limits whose capture timeout is not below the output limit: the
+    /// start then fails with stage `Output`, `Fatal`. Every wait the loop
+    /// has scales with these limits: the pause after a capture error, the
+    /// rebuild back-off of the detector and of the cover, and `stop`'s wait
+    /// for a hung detection (twice the capture timeout). An output limit
+    /// above the driver's freshness limit (333 ms, ADR-0011) lets a pair
+    /// that old be sent as current, and the driver's own frame show before
+    /// the host's neutral one: never for a source that feeds a real camera
+    /// driver. Cannot fail.
+    #[doc(hidden)]
+    pub fn with_limits(self, limits: Limits) -> Self {
+        Source { limits, ..self }
     }
 
     /// This source with `watch` as the reader count of every loop it
@@ -468,7 +489,7 @@ where
             yunet_factory(detector),
             cover_factory(self.artwork.clone(), size),
             settings,
-            LIMITS,
+            self.limits,
             PolicyConfig::default(),
             Arc::new(garim_capture::capture_now),
             Preview::On,
@@ -765,9 +786,11 @@ mod tests {
     use garim_core::{Recovery, Stage, StageError};
     use garim_vision::DetectionRule;
 
-    use super::detector_builds;
+    use std::time::Duration;
+
+    use super::{LIMITS, Source, detector_builds};
     use crate::install::YUNET_SHA256;
-    use crate::pipeline::DetectorSource;
+    use crate::pipeline::{DetectorSource, Limits};
 
     /// An absolute path to a file that is not a library, as `garim-vision`'s
     /// runtime tests use.
@@ -789,6 +812,26 @@ mod tests {
             recovery: Recovery::Fatal,
         };
         assert_eq!(detector_builds(&source), Err(expected));
+    }
+
+    /// `Limits` has no `PartialEq`, so the two fields are compared.
+    #[test]
+    fn a_source_has_the_products_limits_unless_told() {
+        let source = Source::from_parts(
+            garim_capture::fake::FakeCapture::new(),
+            Err(super::SIZE_REFUSED),
+            Err(super::SIZE_REFUSED),
+            (),
+        );
+        assert_eq!(source.limits.capture_timeout, LIMITS.capture_timeout);
+        assert_eq!(source.limits.output_limit, LIMITS.output_limit);
+        let given = Limits {
+            capture_timeout: Duration::from_secs(3),
+            output_limit: Duration::from_secs(7),
+        };
+        let source = source.with_limits(given);
+        assert_eq!(source.limits.capture_timeout, given.capture_timeout);
+        assert_eq!(source.limits.output_limit, given.output_limit);
     }
 
     /// The keeper's test of the same name, over this file: no log call here

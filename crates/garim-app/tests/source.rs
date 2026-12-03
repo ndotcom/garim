@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{CameraChoice, Keeper, LoopSource, LoopView, Phase, RetryCause, Started};
-use garim_app::pipeline::InferenceState;
+use garim_app::pipeline::{InferenceState, Limits};
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
 use garim_capture::{Access, CaptureRequest, Device, DeviceId, ReopenCause, WhenGone};
@@ -97,28 +97,78 @@ where
 
 #[test]
 fn frames_reach_the_loop_without_a_detector() {
-    let (started, record) = started(plain_transport());
+    let capture = capture();
+    let record = capture.record.clone();
+    // Under the product's limits a starved machine lets a capture timeout
+    // come between deliveries and write an error into the newest status
+    // again and again; with `UNHURRIED` none comes within the test, and
+    // nothing asserted here depends on the limits.
+    let mut source =
+        source(capture, Ok(files_that_do_not_load()), plain_transport()).with_limits(UNHURRIED);
+    let started = start(&mut source).expect("the source started");
     let picture = camera_picture();
     let mut seen = None;
-    // A capture timeout (167 ms) may come between two frames, so each
-    // frame gets its own look; the condition is read on one status.
+    // The only composes are the start-up neutral frame and pairs, so two
+    // composes with the detector failed mean a pair was composed; the
+    // condition is read on one status. A starved run stays a slow pass;
+    // only the wall-time bound, just under the runner's limit, ends it,
+    // with the counts that explain it.
+    let mut deliveries = 0;
+    let mut misses = 0;
+    let began = Instant::now();
     for _ in 0..50 {
         assert!(record.deliver(&picture), "the camera was closed");
-        let delivered = record.delivered();
+        deliveries += 1;
         seen = wait(
             &started,
-            |status| delivered >= 2 && status.capture.is_none() && status.composed_frames >= 2,
+            |status| {
+                status.inference == InferenceState::Failed(DETECT_FATAL)
+                    && status.capture.is_none()
+                    && status.composed_frames >= 2
+            },
             3,
         );
         if seen.is_some() {
             break;
         }
+        misses += 1;
+        assert!(
+            began.elapsed() < Duration::from_secs(150),
+            "no frame reached the loop after {:?}: {deliveries} deliveries, {misses} waits ran \
+             out, {:?} deliveries dropped by the camera, status {:?}",
+            began.elapsed(),
+            record.dropped_deliveries(),
+            started.pipeline.status()
+        );
     }
-    let status = seen.expect("no frame reached the loop");
+    let status = seen.unwrap_or_else(|| {
+        panic!(
+            "no frame reached the loop: {deliveries} deliveries, {misses} waits ran out, {:?} \
+             deliveries dropped by the camera, status {:?}",
+            record.dropped_deliveries(),
+            started.pipeline.status()
+        )
+    });
     assert_eq!(status.inference, InferenceState::Failed(DETECT_FATAL));
     // The model errors, so what is composed is the neutral frame.
     assert_eq!(status.composed, Some(PolicyOutput::Neutral));
     assert!(status.running);
+}
+
+/// 200 ms / 200 ms lies between the product's two values: wired through,
+/// the pipeline refuses them (the capture timeout is not below the output
+/// limit); with either field still the product's, the start succeeds.
+#[test]
+fn a_source_starts_its_loop_with_the_limits_it_was_given() {
+    let capture = capture();
+    let record = capture.record.clone();
+    let mut source =
+        source(capture, Ok(files_that_do_not_load()), plain_transport()).with_limits(Limits {
+            capture_timeout: Duration::from_millis(200),
+            output_limit: Duration::from_millis(200),
+        });
+    assert_eq!(start(&mut source).err(), Some(OUTPUT_FATAL));
+    assert_eq!((record.opens(), record.closes()), (1, 1));
 }
 
 /// The bundled model, a file that exists, by a path relative to the
