@@ -73,10 +73,10 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 /// ADR-0021): while this process's transport has not started, a scan that
 /// finds a record answers an unknown count when another holder has the
 /// frames' name, and when the filter is not registered or its
-/// registration cannot be read (each from the first scan that sees it,
-/// about a second at most after it happened), so a record that outlived an
-/// unregistered filter is not counted before Garim feeds. Linux: no; it
-/// has no reader watch.
+/// registration cannot be read (how soon a change of either reaches the
+/// count is in the doc of `garim_vcam::ReaderWatch::readers`), so a record
+/// that outlived an unregistered filter is not counted before Garim feeds.
+/// Linux: no; it has no reader watch.
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos)
 }
