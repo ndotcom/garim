@@ -228,9 +228,9 @@ const USAGE_EXIT: u8 = 2;
 /// kept from waiting by the check inside it.
 ///
 /// The self-check opens no camera and no window and handles no frame. A
-/// failed load logs the runtime library's path (`RuntimeError`'s text), on
-/// this machine only; a usage error logs the argument's position, never
-/// its text.
+/// failed load logs which kind of failure it was, never the runtime
+/// library's path or an error's text; a usage error logs the argument's
+/// position, never its text.
 pub fn run(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,

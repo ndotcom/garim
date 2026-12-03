@@ -12,9 +12,10 @@
 //! (`calculator_graph.h` L216-217); `docs/roadmap.md`, section 9, P2.2a.
 //!
 //! ONNX Runtime is initialised only through
-//! [`garim_vision::runtime::onnx_runtime`] (ADR-0007). An error's text may
-//! hold the installation's path, which under a home directory contains the
-//! user's name; it is logged on this machine only and never leaves it.
+//! [`garim_vision::runtime::onnx_runtime`] (ADR-0007). A failure logs a
+//! kind chosen here, never an error's text: that text may hold the
+//! installation's path, which under a home directory contains the user's
+//! name, or another library's words.
 
 use std::path::{Path, PathBuf};
 
@@ -66,12 +67,18 @@ pub fn yunet_factory(
 ) -> impl FnMut() -> Result<YunetDetector, StageError> + Send + 'static {
     move || {
         let runtime = onnx_runtime(&source.runtime_library).map_err(|error| {
-            tracing::error!(%error, "ONNX Runtime could not be loaded");
+            let variable = match &error {
+                RuntimeError::TelemetrySwitch { variable } => Some(*variable),
+                _ => None,
+            };
+            let kind = runtime_failure_kind(&error);
+            tracing::error!(kind, variable, "ONNX Runtime could not be loaded");
             load_failed(&error)
         })?;
         let model = verified_model(&source.model, &source.model_sha256)?;
         YunetDetector::new(runtime, &model, source.rule).map_err(|error| {
-            tracing::error!(%error, "the face detector could not be built");
+            let kind = detector_failure_kind(&error);
+            tracing::error!(kind, "the face detector could not be built");
             detector_failed(&error)
         })
     }
@@ -116,6 +123,20 @@ fn load_failed(error: &RuntimeError) -> StageError {
     }
 }
 
+/// The kind a failed load logs, chosen here: `RuntimeError`'s text holds
+/// the library's path (under a home directory, the user's name) and `ort`'s
+/// own errors. The path needs no printing: ADR-0019 fixes it. Exhaustive,
+/// without a wildcard, as [`load_failed`].
+fn runtime_failure_kind(error: &RuntimeError) -> &'static str {
+    match error {
+        RuntimeError::RelativePath(_) => "relative-path",
+        RuntimeError::Missing(_) => "missing",
+        RuntimeError::Load { .. } => "load",
+        RuntimeError::Environment(_) => "environment",
+        RuntimeError::TelemetrySwitch { .. } => "telemetry-switch",
+    }
+}
+
 /// Exhaustive, without a wildcard: a new variant must be given a recovery
 /// on purpose. `garim-vision` calls each of these permanent for the given
 /// model file and rule.
@@ -124,6 +145,16 @@ fn detector_failed(error: &DetectorLoadError) -> StageError {
         DetectorLoadError::InvalidRule
         | DetectorLoadError::Session(_)
         | DetectorLoadError::UnexpectedModel { .. } => DETECT_FATAL,
+    }
+}
+
+/// The kind a failed build logs, chosen here: `Session` wraps `ort`'s
+/// text. Exhaustive, without a wildcard, as [`detector_failed`].
+fn detector_failure_kind(error: &DetectorLoadError) -> &'static str {
+    match error {
+        DetectorLoadError::InvalidRule => "invalid-rule",
+        DetectorLoadError::Session(_) => "session",
+        DetectorLoadError::UnexpectedModel { .. } => "unexpected-model",
     }
 }
 
@@ -162,6 +193,50 @@ mod tests {
         ];
         for error in errors {
             assert_eq!(detector_failed(&error), EXPECTED, "{error:?}");
+        }
+    }
+
+    /// `Load`, `Environment` and `Session` hold `ort`'s errors, which this
+    /// crate cannot build (it does not depend on `ort`); their arms are
+    /// string constants in the same exhaustive match.
+    #[test]
+    fn each_failure_logs_its_own_kind_and_no_path() {
+        let runtime = [
+            (
+                RuntimeError::RelativePath(PathBuf::from("libonnxruntime.dylib")),
+                "relative-path",
+            ),
+            (
+                RuntimeError::Missing(PathBuf::from("/Users/someone/libonnxruntime.dylib")),
+                "missing",
+            ),
+            (
+                RuntimeError::TelemetrySwitch {
+                    variable: "ORT_DISABLE_TELEMETRY",
+                },
+                "telemetry-switch",
+            ),
+        ];
+        let detector = [
+            (DetectorLoadError::InvalidRule, "invalid-rule"),
+            (
+                DetectorLoadError::UnexpectedModel {
+                    detail: String::from("/Users/someone/model.onnx"),
+                },
+                "unexpected-model",
+            ),
+        ];
+        let kinds = runtime
+            .iter()
+            .map(|(error, kind)| (runtime_failure_kind(error), *kind))
+            .chain(
+                detector
+                    .iter()
+                    .map(|(error, kind)| (detector_failure_kind(error), *kind)),
+            );
+        for (logged, expected) in kinds {
+            assert_eq!(logged, expected);
+            assert!(!logged.contains(['/', '\\']), "{logged}");
         }
     }
 

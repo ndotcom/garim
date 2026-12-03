@@ -266,6 +266,21 @@ impl Failed {
             | eframe::Error::AppCreation(_) => false,
         }
     }
+
+    /// The kind the failure is logged as, chosen here: eframe's text is
+    /// another library's and may name a system library. Every variant is
+    /// named, with no `_` arm, as in
+    /// [`Failed::drawing_surface_could_not_be_made`].
+    pub fn error_kind(&self) -> &'static str {
+        match self.error {
+            eframe::Error::OpenGL(_) => "opengl",
+            eframe::Error::Glutin(_) => "glutin",
+            eframe::Error::NoGlutinConfigs(..) => "no-glutin-configs",
+            eframe::Error::Winit(_) => "winit",
+            eframe::Error::WinitEventLoop(_) => "winit-event-loop",
+            eframe::Error::AppCreation(_) => "app-creation",
+        }
+    }
 }
 
 /// The keeper spawned on `source` with `user`'s settings and the stored
