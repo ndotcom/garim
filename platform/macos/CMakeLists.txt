@@ -40,7 +40,8 @@ add_library(TestPicture STATIC
   CameraExtension/SleepCheck.swift
   CameraExtension/Counters.swift
   CameraExtension/SinkRules.swift
-  CameraExtension/CameraIdentity.swift)
+  CameraExtension/CameraIdentity.swift
+  CameraExtension/StateLock.swift)
 
 add_executable(CameraExtension
   CameraExtension/main.swift
@@ -81,6 +82,10 @@ set_target_properties(Garim PROPERTIES
 # built.
 set(GARIM_HOST_EXECUTABLE "" CACHE FILEPATH "the cargo-built host (garim-app) for GarimHostBundle")
 set(GARIM_ONNXRUNTIME_DIR "" CACHE PATH "a directory with libonnxruntime.dylib, LICENSE and ThirdPartyNotices.txt")
+# The host bundle holds the ONNX Runtime library, built for macOS 14.0;
+# Garim's own Swift code is compiled for the deployment target, which may be
+# lower.
+set(GARIM_HOST_MINIMUM_SYSTEM_VERSION 14.0)
 configure_file(HostApp/Info.plist.in HostApp/Info.plist @ONLY)
 add_custom_target(GarimHostBundle
   COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/scripts/bundle-host.sh
@@ -99,6 +104,7 @@ xctest_add_bundle(PictureTests TestPicture
   Tests/FramePolicyTests.swift
   Tests/SleepCheckTests.swift
   Tests/CountersTests.swift
-  Tests/SinkRulesTests.swift)
+  Tests/SinkRulesTests.swift
+  Tests/StateLockTests.swift)
 # Xcode's XCTest is built for macOS 14; the test bundle never ships.
 set_target_properties(PictureTests PROPERTIES XCODE_ATTRIBUTE_MACOSX_DEPLOYMENT_TARGET 14.0)

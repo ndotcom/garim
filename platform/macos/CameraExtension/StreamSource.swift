@@ -29,7 +29,7 @@ final class StreamSource: NSObject, CMIOExtensionStreamSource {
     /// Set by `DeviceSource` once the device exists; client-count changes
     /// are pushed on it.
     weak var device: CMIOExtensionDevice?
-    let published = OSAllocatedUnfairLock(initialState: PublishedState())
+    let published = StateLock(initialState: PublishedState())
     let streamFormat: CMIOExtensionStreamFormat
 
     private let streamID: UUID

@@ -26,9 +26,15 @@
 #                 no other file has that hash; no other *.onnx in any case
 #   plist         the host's plist parses; identifier me.netwalk.garim;
 #                 executable Garim; LSMinimumSystemVersion a version without
-#                 leading zeros; CFBundleVersion digits; no *UsageDescription
-#                 key; the host's and each extension's plist parse, hold no
-#                 unexpanded $( and have the same CFBundleVersion
+#                 leading zeros; CFBundleVersion digits; the host's and each
+#                 extension's plist parse, hold no unexpanded $( and have the
+#                 same CFBundleVersion
+#   usage         the host's plist's only *UsageDescription key is
+#                 NSCameraUsageDescription, not empty; Contents/Resources
+#                 holds exactly en.lproj and ko.lproj and no InfoPlist.*;
+#                 each .lproj holds only InfoPlist.strings, a regular file
+#                 that lints and is the one line bundle-host.sh writes, its
+#                 value not empty; the plist's value is the en one
 #   arch          every Mach-O file is arm64 only
 #   minimum       no slice of a Mach-O file needs a macOS above the plist's
 #                 (minimum-unreadable: a slice whose minimum cannot be read)
@@ -43,7 +49,7 @@
 # bundle. Lines "check-bundle: note: ..." inform and never fail.
 # Exit 0 when every rule holds, 1 when one does not, 64 for bad usage.
 # The script only reads: it runs nothing of the bundle and changes nothing.
-# Tools: plutil, lipo, otool, shasum, find, awk (macOS and its command-line
+# Tools: plutil, lipo, otool, shasum, find, awk, grep (macOS and its command-line
 # tools). Tests: scripts/tests/check-bundle-test.sh. Written for the bash
 # 3.2 that macOS ships.
 
@@ -88,8 +94,9 @@ while [[ $# -gt 0 ]]; do
         manifest=$2
         shift 2
         ;;
-    # Temporary: the bundled runtime needs macOS 14.0 while the plist says
-    # 13.0. The minimum macOS: issue #294; this mode goes when it closes.
+    # Reports, instead of failing on, a library built for a newer macOS
+    # than the plist declares; for the time between pinning such a library
+    # and raising the declared minimum.
     --minimum)
         [[ $# -ge 2 && $2 == report ]] || usage
         minimum_mode=report
@@ -289,12 +296,6 @@ rule_plist() {
     [[ $minimum =~ $VERSION ]] || fail plist "LSMinimumSystemVersion '$minimum' is not a version"
     version=$(plist_value "$host_plist" CFBundleVersion)
     [[ $version =~ ^[0-9]+$ ]] || fail plist "CFBundleVersion '$version' is not a number"
-    # Usage descriptions are user-visible text; none belongs in this step's
-    # bundle (they come with the strings that go through translation).
-    xml=$(plutil -convert xml1 -o - "$host_plist" 2>/dev/null || true)
-    if grep -q '<key>[^<]*UsageDescription</key>' <<<"$xml"; then
-        fail plist "the host's plist has a *UsageDescription key"
-    fi
     for plist in "$host_plist" ${EXTENSIONS[@]+"${EXTENSIONS[@]/%//Contents/Info.plist}"}; do
         if ! plist_parses "$plist"; then
             fail plist "$(rel "$plist") is missing or cannot be read"
@@ -309,6 +310,65 @@ rule_plist() {
         [[ $(plist_value "$plist" CFBundleVersion) == "$version" ]] ||
             fail plist "$(rel "$plist")'s CFBundleVersion differs from the host's ($version)"
     done
+}
+
+# The camera usage description macOS shows when Garim asks for the camera:
+# the plist's value, and one InfoPlist.strings per language bundle-host.sh
+# writes from i18n/<language>/macos.ftl. That the texts equal the fluent
+# files' is a test of the assembly (check-bundle-test.sh), not of this check,
+# which does not read the repository.
+rule_usage() {
+    local keys english entries=() entry language
+    keys=$(plutil -convert xml1 -o - "$host_plist" 2>/dev/null | grep -o '<key>[^<]*UsageDescription</key>' || true)
+    [[ $keys == '<key>NSCameraUsageDescription</key>' ]] ||
+        fail usage "the host's plist's *UsageDescription keys are not exactly NSCameraUsageDescription"
+    english=$(plist_value "$host_plist" NSCameraUsageDescription)
+    [[ -n $english ]] || fail usage "the host's plist has no NSCameraUsageDescription text"
+    while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find "$contents/Resources" \
+        -mindepth 1 -maxdepth 1 -iname '*.lproj' -print0 2>/dev/null)
+    if [[ ${#entries[@]} -ne 2 || " ${entries[*]} " != *" en.lproj "* || " ${entries[*]} " != *" ko.lproj "* ]]; then
+        fail usage "Contents/Resources must hold exactly en.lproj and ko.lproj; it holds ${#entries[@]} *.lproj"
+    fi
+    # Nothing else macOS could read the plist's localised text from.
+    while IFS= read -r -d '' entry; do
+        fail usage "$(rel "$entry"): Contents/Resources holds no InfoPlist.* beside the .lproj directories"
+    done < <(find "$contents/Resources" -mindepth 1 -maxdepth 1 -iname 'InfoPlist.*' -print0 2>/dev/null)
+    for language in en ko; do
+        entries=()
+        while IFS= read -r -d '' entry; do entries+=("$(basename "$entry")"); done < <(find \
+            "$contents/Resources/$language.lproj" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+        if [[ ${#entries[@]} -ne 1 || ${entries[0]} != InfoPlist.strings ]]; then
+            fail usage "$language.lproj must hold only InfoPlist.strings; it holds ${#entries[@]} entries"
+        fi
+        usage_strings "$language" "$english"
+    done
+}
+
+# usage_strings <language> <the plist's value>
+usage_strings() {
+    local strings=$contents/Resources/$1.lproj/InfoPlist.strings lines matching value
+    if [[ ! -f $strings || -L $strings ]]; then
+        fail usage "$(rel "$strings") is missing or not a regular file"
+        return
+    fi
+    if ! plist_parses "$strings"; then
+        fail usage "$(rel "$strings") does not pass plutil -lint"
+        return
+    fi
+    # The check accepts only the form bundle-host.sh writes: one line,
+    # "NSCameraUsageDescription" = "<text, \ and " escaped>"; in UTF-8. A
+    # second key, a repeated key (plutil keeps only the last), a comment, a
+    # value over two lines, a UTF-16 or a binary file fails here.
+    lines=$(wc -l <"$strings" | tr -d ' ')
+    matching=$(LC_ALL=C grep -cE '^"NSCameraUsageDescription" = "([^"\\]|\\.)*";$' "$strings" || true)
+    if [[ $lines != 1 || $matching != 1 ]]; then
+        fail usage "$(rel "$strings") is not the one line bundle-host.sh writes"
+    fi
+    value=$(plist_value "$strings" NSCameraUsageDescription)
+    [[ -n $value ]] || fail usage "$(rel "$strings") has no NSCameraUsageDescription text"
+    if [[ $1 == en && $value != "$2" ]]; then
+        fail usage "the host's plist's NSCameraUsageDescription differs from $(rel "$strings")"
+    fi
 }
 
 rule_arch() {
@@ -503,6 +563,7 @@ rule_layout
 rule_runtime_once
 rule_model_once
 rule_plist
+rule_usage
 rule_arch
 rule_minimum
 rule_dependencies

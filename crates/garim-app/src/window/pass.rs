@@ -397,7 +397,7 @@ impl std::fmt::Debug for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Status;
+    use crate::pipeline::{Status, Timing};
     use garim_capture::Access;
     use garim_core::{FaceLostSetting, Recovery};
     use garim_vcam::SessionState;
@@ -422,6 +422,7 @@ mod tests {
             composed: Some(PolicyOutput::Covered),
             composed_frames: 3,
             transport_start: None,
+            timing: Timing::ZERO,
         }
     }
 
@@ -437,6 +438,8 @@ mod tests {
             can_reopen: false,
             reopening: false,
             access: None,
+            camera_chosen: false,
+            cameras_listed: 0,
         }
     }
 

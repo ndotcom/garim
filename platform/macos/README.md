@@ -9,7 +9,10 @@ frame intervals; counted from the earlier of its presentation time and its
 arrival), else its placeholder: a synthetic test picture (dark grey, a
 moving bar and the frame index as eight blocks). Neither the extension nor
 the app opens a camera, and neither has a camera entitlement. Plan: issue
-#14. Apple Silicon only, macOS 13 or later (ADR-0009, ADR-0013).
+#14. Apple Silicon only (ADR-0009, ADR-0013). The host bundle needs macOS
+14 or later, because the ONNX Runtime library it holds is built for 14.0.
+The extension and the tool build for macOS 12.3 and have not been run
+below 14.
 
 ## Layout
 
@@ -20,7 +23,7 @@ the app opens a camera, and neither has a camera entitlement. Plan: issue
 | `ContainerApp/` | `Garim.app`, a command-line tool in an app bundle; `Feeder.swift` holds the measurement modes |
 | `Tests/` | XCTest for the `TestPicture` library |
 | `HostApp/` | `Info.plist.in`, the host bundle's plist (see "The host bundle"), and `HostApp.entitlements`, the template of its app's entitlements (see "Sign and notarise") |
-| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
+| `scripts/` | `build.sh`, `sign.sh`, `notarize.sh`; `bundle-host.sh`, `usage-string.sh` and `check-bundle.sh` for the host bundle, tested by `tests/check-bundle-test.sh` |
 
 The usage description macOS shows for the extension is set in one place,
 `GARIM_SYSEXT_USAGE_DESCRIPTION` in `CMakeLists.txt`.
@@ -67,18 +70,51 @@ cmake -S . -B build -DGARIM_HOST_EXECUTABLE=<path to garim-app> \
     -DGARIM_ONNXRUNTIME_DIR=<directory with libonnxruntime.dylib, LICENSE, ThirdPartyNotices.txt>
 xcodebuild -project build/GarimCamera.xcodeproj -target GarimHostBundle -configuration Release \
     CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
-scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml \
-    --minimum report
+scripts/check-bundle.sh build/HostBundle/Garim.app --manifest ../../models/MANIFEST.toml
 scripts/tests/check-bundle-test.sh       # the check's own tests, on synthetic bundles
 ```
 
-The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies
-only; it prints each input's path and SHA-256. `check-bundle.sh` prints one
-line per violation and exits 1; `--minimum report` reports a library
-built for a newer macOS than the plist's instead of failing on it, until
-that minimum is settled. Without `--minimum report` the check fails on the
-runtime library's macOS 14.0 until issue #294 is decided. The plist carries
-no usage description and no window keys yet.
+The bundle lands in `build/HostBundle/Garim.app`. `bundle-host.sh` copies,
+and writes only the camera usage description (below); it prints each
+input's path and SHA-256. `check-bundle.sh` prints one
+line per violation and exits 1. A fresh build directory is configured by
+`scripts/build.sh` first, which sets the deployment target; the `cmake`
+line above only adds the two paths. The plist carries no window keys yet.
+
+The bundle's plist declares macOS 14.0 (`GARIM_HOST_MINIMUM_SYSTEM_VERSION`
+in `CMakeLists.txt`), set apart from the deployment target the Swift code
+is compiled for (12.3, in `scripts/build.sh`). The requirement is the
+bundle's 14.0; the macOS version the host binary itself is built for is
+checked only to be no newer than the plist's. On a system older than 14 a
+start through Finder gets the system's message (Apple's documentation of
+[`LSMinimumSystemVersion`](https://developer.apple.com/documentation/bundleresources/information-property-list/lsminimumsystemversion)
+says the system shows an alert). A binary started directly from a
+shell is not gated by the system and is not supported there: loading the
+library may fail, or something may fail later.
+
+The bundle carries the camera usage description, the text macOS shows when
+Garim asks for the camera: `NSCameraUsageDescription` in the plist (the
+English text) and in `Contents/Resources/en.lproj/InfoPlist.strings` and
+`Contents/Resources/ko.lproj/InfoPlist.strings`. The text comes from
+`i18n/<language>/macos.ftl`; `bundle-host.sh` reads it with
+`scripts/usage-string.sh`, which accepts only comment lines, blank lines
+and the one message on one line, and fails the assembly on anything else.
+It also refuses a text holding `{`, `}`, a control character, a bidi
+control (U+202A-202E, U+2066-2069) or a zero-width space (U+200B): a guard
+against the known reordering trick and against accidents, not a filter for
+every invisible character; the wording itself is read by people before it
+is merged. `check-bundle.sh` requires exactly this key, these two
+languages and the plist's text equal to the English one. Two limits:
+
+- That the permission prompt shows the Korean text on a Korean system is
+  not proven without a real prompt. What is tested is that CoreFoundation
+  picks `ko.lproj` for `ko-KR` and `ko` on this bundle, and `en.lproj` for
+  `en-US` and `de-DE`.
+- The prompt, and the text macOS draws for the app (the application menu,
+  system dialogs), follow the language macOS chooses for the bundle (the
+  system's language order, or the app's language in System Settings), not
+  Garim's own language setting. With `ko.lproj` present, that text is
+  Korean on a Korean system whatever Garim's setting says.
 
 ## Sign and notarise (maintainer's Mac)
 
@@ -116,14 +152,15 @@ discarded and assembled again, not notarised: a failure once the profiles are be
 leaves a changed bundle (the profiles copied in, the extension's plist
 edited, the library re-signed), and from that point its messages end with
 "assemble the bundle again before signing". The order is proved only on a first
-signing, so sign a freshly assembled bundle. `--minimum report` is passed
-to the check while issue #294 is open; nothing in the bundle shows it was
+signing, so sign a freshly assembled bundle. `--minimum report` is not
+needed for the pinned runtime library, which the plist's 14.0 covers; the
+option remains for the time between pinning a library built for a newer
+macOS and raising the declared minimum. Nothing in the bundle shows it was
 used, so `sign.sh` says so at the start and at the end, and such a bundle
 is not notarised or given to anyone.
 
-The signed host bundle is still not installed for use: it carries no
-camera usage description yet, so it cannot ask for the camera. Where it
-may and may not be copied is in "The host bundle" above.
+The signed host bundle is still not installed for use. Where it may and
+may not be copied is in "The host bundle" above.
 
 ## Install and remove
 

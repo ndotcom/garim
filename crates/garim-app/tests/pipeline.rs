@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use garim_app::pipeline::Status;
 use garim_app::pipeline::{InferenceState, Limits, Pipeline, Preview};
+use garim_app::platform::{self, LoopThread, RaiseStep, Raised, ThreadClass};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
@@ -294,6 +295,87 @@ fn a_late_pair_is_not_sent() {
     let sent = harness.send(2, 62_100);
     assert!(covered(&sent, 2, face_a()), "{sent:?}");
     assert_eq!(harness.wait_status(|status| status.sent == 3).late, 1);
+}
+
+#[test]
+fn a_late_pair_is_counted_by_its_age_at_take() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    // Pair 1 is taken 700 ms after its capture: late against the 100 ms
+    // limit, in bucket 1. The clock moves by at most the limit until the
+    // detector holds pair 1, so no capture-timeout pair stamped earlier
+    // turns late; one that waits through the jump to 800 is as old as
+    // pair 1 give or take the limit, so every late pair lands in bucket 1.
+    harness.deliver(1, 100);
+    harness.detector.wait_held(1);
+    harness.set_clock(800);
+    harness.detector.release();
+    let status = harness.wait_status(|status| status.late >= 1);
+    assert_eq!(status.timing.late_ages, [0, status.late, 0]);
+}
+
+#[test]
+fn a_gap_between_two_sent_pairs_is_counted_in_its_bucket() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    // Pair 1 is captured at 0 and taken at 100, the oldest it may be: the
+    // gap to pair 2 is 550 from the capture (bucket 1) but 450 from the
+    // take (bucket 0).
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    harness.set_clock(100);
+    harness.detector.release();
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.deliver(2, 550);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    let status = harness.wait_status(|status| status.timing.gaps != [0; 3]);
+    assert_eq!(status.timing.gaps, [0, 1, 0]);
+}
+
+#[test]
+fn an_open_gap_is_counted_at_stop() {
+    let mut harness = Setup {
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.set_clock(1500);
+    let handle = harness.pipeline().status_handle();
+    harness.finish();
+    assert_eq!(handle.status().timing.gaps, [0, 0, 1]);
+}
+
+#[test]
+fn pairs_on_time_count_no_gap() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    for n in 1..=5 {
+        harness.send(n, 100 * u64::from(n));
+    }
+    let status = harness.wait_status(|status| status.sent == 6);
+    assert_eq!(status.timing.gaps, [0; 3]);
 }
 
 #[test]
@@ -1406,6 +1488,55 @@ fn a_panic_on_the_output_thread_outside_the_frame_stops_the_loop() {
     harness.deliver(2, 1100);
     harness.wait_status(|status| status.inference == InferenceState::Stopped);
     assert_eq!(harness.observer.sent(), 1);
+}
+
+/// The class and the answer of a fresh thread raised for `role`, or of a
+/// plain one for `None`.
+fn reference_thread(role: Option<LoopThread>) -> (Option<Raised>, ThreadClass) {
+    std::thread::spawn(move || {
+        let raised = role.map(platform::raise_loop_thread);
+        (raised, platform::current_thread_class())
+    })
+    .join()
+    .unwrap()
+}
+
+/// Takes the report from `thread` ("output" or "inference").
+fn report_from(reports: &mpsc::Receiver<(&'static str, ThreadClass)>, thread: &str) -> ThreadClass {
+    let (from, class) = reports
+        .recv_timeout(GUARD)
+        .unwrap_or_else(|error| panic!("no report from the {thread} thread: {error}"));
+    assert_eq!(from, thread, "the reports came in another order");
+    class
+}
+
+#[test]
+fn each_loop_thread_raises_itself_and_the_starter_does_not() {
+    let (output_raised, output_reference) = reference_thread(Some(LoopThread::Output));
+    let (inference_raised, inference_reference) = reference_thread(Some(LoopThread::Inference));
+    let (_, plain) = reference_thread(None);
+    let (sender, reports) = mpsc::channel();
+    let starter_before = platform::current_thread_class();
+    let mut harness = Setup {
+        thread_report: Some(sender),
+        ..Setup::default()
+    }
+    .start();
+    let starter_after = platform::current_thread_class();
+    let output = report_from(&reports, "output");
+    harness.deliver(1, 0);
+    let inference = report_from(&reports, "inference");
+    assert_eq!(output, output_reference, "the output thread");
+    assert_eq!(inference, inference_reference, "the inference thread");
+    assert_eq!(starter_before, starter_after, "the starting thread");
+    for (raised, reference) in [
+        (output_raised, output_reference),
+        (inference_raised, inference_reference),
+    ] {
+        if raised.map(|raised| raised.speed) == Some(RaiseStep::Done) {
+            assert_ne!(reference, plain, "{raised:?} left the default class");
+        }
+    }
 }
 
 #[test]

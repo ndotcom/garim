@@ -2,8 +2,10 @@
 //! The per-system code of the tray app and window. Here: settling, at
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
 //! the system's colour scheme, the tray ([`build_tray`]), handing an
-//! address to the system's own handler for it ([`open`]), and telling the
-//! user that the window could not be opened ([`tell_window_failed`]).
+//! address to the system's own handler for it ([`open`]), telling the
+//! user that the window could not be opened ([`tell_window_failed`]), and
+//! raising the loop's threads above the default class
+//! ([`raise_loop_thread`]).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -399,6 +401,81 @@ pub fn tell_window_failed(title: &str, text: &str) {
 )]
 fn log_failure(address: Address, code: Option<i64>) {
     tracing::warn!(kind = ?address, code, "could not open an address");
+}
+
+/// One of the loop's two threads (`pipeline`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoopThread {
+    /// The thread that runs detection and plans the cover.
+    Inference,
+    /// The thread that composes and sends each frame.
+    Output,
+}
+
+/// What one part of raising a thread did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RaiseStep {
+    /// The system took the request.
+    Done,
+    /// This system, or this role, has no such step.
+    NotAsked,
+    /// The system refused, with the code the call returned; nothing else
+    /// is kept.
+    Refused(i32),
+}
+
+/// What [`raise_loop_thread`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Raised {
+    /// The scheduler's class for the thread: the quality-of-service class
+    /// on macOS. (Windows: not asked yet.)
+    pub speed: RaiseStep,
+    /// A thread priority inside that class; no system asks for one yet.
+    pub priority: RaiseStep,
+}
+
+/// A thread's scheduler class as the system reports it; only for comparing
+/// two threads.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ThreadClass(isize);
+
+/// A thread's scheduler class as the system reports it; only for comparing
+/// two threads.
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ThreadClass;
+
+/// Asks the system to run the CALLING thread above the default for
+/// `role`. Called by each of the loop's threads on itself, first thing.
+/// Never fails the caller and logs nothing: the caller logs the value.
+/// Systems with nothing to ask return `NotAsked` twice.
+#[cfg(target_os = "macos")]
+pub fn raise_loop_thread(role: LoopThread) -> Raised {
+    macos::raise_loop_thread(role)
+}
+
+/// See the macOS arm.
+#[cfg(not(target_os = "macos"))]
+pub fn raise_loop_thread(_: LoopThread) -> Raised {
+    Raised {
+        speed: RaiseStep::NotAsked,
+        priority: RaiseStep::NotAsked,
+    }
+}
+
+/// The calling thread's scheduler class as the system reports it, for
+/// comparing two threads; it says nothing else. (Tests compare a loop
+/// thread with a thread raised for the same role and with a plain one.)
+#[cfg(target_os = "macos")]
+pub fn current_thread_class() -> ThreadClass {
+    macos::current_thread_class()
+}
+
+/// See the macOS arm.
+#[cfg(not(target_os = "macos"))]
+pub fn current_thread_class() -> ThreadClass {
+    ThreadClass
 }
 
 #[cfg(test)]
