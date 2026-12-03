@@ -74,14 +74,40 @@ impl ReaderWatch {
     /// so the camera is not opened on it.
     ///
     /// On Windows: the watch scans the readers table at once, whenever a
-    /// reader sets `Wake`, and about once a second; the count is `Unknown`
-    /// once no scan has completed for two seconds, and while another
-    /// program holds the table's names ([`ReaderWatch::held`]). The clock
-    /// counts time asleep while the watch's wait does not, so on resume
-    /// the count is `Unknown` until the first scan, at most a second later
-    /// (ADR-0021, amendment of 2026-12-02). The clock is `Instant`, which
-    /// Rust's standard library takes from `QueryPerformanceCounter` on
-    /// Windows (`std::time::Instant`, "Platform-specific behavior"; it
+    /// reader sets `Wake`, and about once a second. The count is `Unknown`
+    /// once no scan has completed for two seconds; after a step of the
+    /// watch failed or the table's header was found damaged, until the next
+    /// scan; and while another program holds the table's names
+    /// ([`ReaderWatch::held`]). A scan that counts a reader while this
+    /// process has no started transport under the watch's names (for the
+    /// system's watch: no started `SectionCamera` under the product's
+    /// names) withholds the count (`Unknown`) when the last answer on the
+    /// registration of Garim Camera's filter, read at most about a second
+    /// before, said not registered or could not be read, or when the name
+    /// of the frames' section exists or cannot be looked at: such a reader
+    /// may not be one this host can feed (ADR-0012; ADR-0021). A scan that
+    /// counts none gives `Known(0)` whatever the registration or the name
+    /// says, also while Garim Camera is absent, where `Unknown` is what a
+    /// count above zero reads unless such a transport is started: nobody
+    /// reads, and a zero opens no camera. While such a transport is started
+    /// a scan counts the table and asks neither. Apart from a withheld
+    /// count (below), a count from a scan stands until the next scan, so a
+    /// change of the frames' name reaches it up to about a second later,
+    /// and the transport's stop ends what it exempts up to about a second
+    /// later; a change of the registration while no such transport is
+    /// started reaches it up to about two seconds later, and one made while
+    /// such a transport is started is not seen until that transport stops,
+    /// then up to about two seconds after the stop. A withheld count reads
+    /// as `Known` while such a transport is started at the moment of the
+    /// read, so after a start a withheld count does not wait for the next
+    /// scan; a read that finds the list of started transports locked at
+    /// that instant reads `Unknown` for that read alone, and from the first
+    /// scan that begins after the start the count is read without the lock.
+    /// The clock counts time asleep while the watch's wait does not, so on
+    /// resume the count is `Unknown` until the first scan, at most a second
+    /// later (ADR-0021, amendment of 2026-12-02). The clock is `Instant`,
+    /// which Rust's standard library takes from `QueryPerformanceCounter`
+    /// on Windows (`std::time::Instant`, "Platform-specific behavior"; it
     /// says the call may change), and that counter includes "the time when
     /// the machine was in a sleep state such as standby, hibernate, or
     /// connected standby" (Microsoft, "Acquiring high-resolution time
