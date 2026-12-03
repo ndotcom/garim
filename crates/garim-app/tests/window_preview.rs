@@ -29,7 +29,7 @@ use egui::epaint::ImageData;
 use egui::epaint::textures::TexturesDelta;
 use egui::{Color32, TextureId};
 use garim_app::keeper::{Keeper, LoopSource, LoopView, PASS_LEASE, Phase, Started, TICK};
-use garim_app::pipeline::Settings;
+use garim_app::pipeline::{Limits, Settings};
 use garim_app::view_model::{Picture, Row, Tone};
 use garim_app::window::pass::{PassOutput, Preview};
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, StageError, WholeFrameFill};
@@ -932,4 +932,73 @@ fn a_running_loop_on_a_silent_camera_shows_its_strip_over_the_neutral_picture() 
     );
     assert!(shown.output.strip_shown);
     assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+}
+
+#[test]
+fn a_running_loop_whose_pictures_have_no_crop_shows_the_silent_strip() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.fail(StageError::capture(CaptureErrorKind::FormatNotOffered));
+    window.wait(|view| {
+        view.status.is_some_and(|status| {
+            status.capture_standing == Some(CaptureErrorKind::FormatNotOffered)
+        })
+    });
+    let shown = window.pass();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::CameraCannotOpen, "{:?}", shown.output);
+    assert!(matches!(view.picture, Picture::Preview { .. }));
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-camera-silent")
+    );
+    assert!(shown.output.strip_shown);
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+}
+
+/// A capture timeout short enough that the loop's pause after a capture
+/// error retrying cannot fix (`Restart`) ends well inside `GUARD` (5 s), so
+/// a frame delivered meanwhile is read within it; and long enough that
+/// `fail()`'s wait, which looks every 100 ms (`TICK`), sees the error in
+/// `status.capture` before a capture timeout replaces it there (the 50 ms
+/// of `WATCHDOG` would let a timeout overwrite it first). The output limit
+/// stays `PACED`'s, so no watchdog frame comes within the guard.
+const SHORT_PAUSE: Limits = Limits {
+    capture_timeout: Duration::from_secs(1),
+    output_limit: Duration::from_secs(60),
+};
+
+/// The good frame clears the standing kind through the status path. The
+/// error reset the policy, so that first frame may compose neutral and read
+/// 준비 중: only the camera row's leaving is asserted.
+#[test]
+fn a_good_frame_after_a_format_error_clears_the_camera_row() {
+    let mut window = window_of(
+        |_| Setup {
+            limits: SHORT_PAUSE,
+            ..Setup::default()
+        },
+        FaceLostSetting::StrongBlur,
+    );
+    window.start(1);
+    window.fail(StageError::capture(CaptureErrorKind::FormatNotOffered));
+    let shown = window.pass();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::CameraCannotOpen, "{:?}", shown.output);
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-camera-silent")
+    );
+    window.send(2, 100);
+    window.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_none())
+    });
+    let shown = window.pass();
+    assert_ne!(
+        shown.output.view.row,
+        Row::CameraCannotOpen,
+        "{:?}",
+        shown.output
+    );
 }
