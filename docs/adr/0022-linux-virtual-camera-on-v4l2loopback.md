@@ -777,7 +777,11 @@ accepted all as recommended.
    user's documentation. Not taken: a second device per consumer.
 2. **`timeout` is 333 ms.** Not taken: 1000 ms (up to a second of stale
    picture when the host stalls, against a placeholder shown for a
-   stall longer than a third of a second).
+   stall longer than a third of a second). Dated 2026-12-03: on macOS
+   and Windows a host that is alive and late is to re-send its last
+   frame itself for up to a second (ADR-0004's amendment of that day);
+   that is not built for Linux (issue #327), and the module's `timeout`
+   stays 333 ms.
 3. **The per-user helper** holds the device when the host is not
    running and starts the host on the usage event; "always listed"
    (ADR-0012) means "while the helper runs" on Linux. Not taken:

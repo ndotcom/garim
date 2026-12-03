@@ -19,6 +19,7 @@
 //! own environment or start it through the portal.
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::window::tray::TrayHandle;
 
@@ -75,6 +76,26 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos)
 }
+
+/// How long a shown window may go without a drawn pass before the keeper
+/// takes it for gone, while its interface thread makes no pass at all (or
+/// only passes that draw nothing, a second or more apart), where the
+/// system's own loops can stall the interface thread while the window
+/// stays in view: Windows (a menu's modal loop runs no pass). `None`: the
+/// keeper's pass lease alone decides, as on macOS and Linux. The window
+/// gives the answer to the keeper as a value (`Timing::stall_bound`).
+pub const fn stall_bound(system: System) -> Option<Duration> {
+    match system {
+        System::Windows => Some(STALL_BOUND),
+        System::Macos | System::Linux => None,
+    }
+}
+
+/// 60 seconds: a judgement, not a measured value (see ADR-0012): long enough
+/// that a menu being read does not trip it; it is how long the camera stays
+/// on behind an interface thread that hung and a window that was then
+/// hidden.
+const STALL_BOUND: Duration = Duration::from_secs(60);
 
 /// What start-up found about the display and buses the app may use.
 #[derive(Debug)]
@@ -505,6 +526,17 @@ mod tests {
             (System::Linux, false),
         ] {
             assert_eq!(reader_demand(system), on, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_stall_bound_is_for_windows_only() {
+        for (system, bound) in [
+            (System::Macos, None),
+            (System::Windows, Some(Duration::from_secs(60))),
+            (System::Linux, None),
+        ] {
+            assert_eq!(stall_bound(system), bound, "{system:?}");
         }
     }
 

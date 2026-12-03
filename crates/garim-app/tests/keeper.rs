@@ -158,6 +158,8 @@ struct Faults {
     /// The source's `readers` waits at this gate once the flag is set,
     /// before it reads: a turn held after its look.
     readers_hold: Option<(Gate, Arc<AtomicBool>)>,
+    /// The keeper's stall bound ([`Timing::stall_bound`]); `None` without.
+    stall_bound: Option<Duration>,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -512,6 +514,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     let timing = Timing {
         now: Arc::new(move || base + *offset.lock().unwrap()),
         reader_start_spacing: faults.spacing.unwrap_or(READER_START_SPACING),
+        stall_bound: faults.stall_bound,
         ..Timing::default()
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
@@ -4150,4 +4153,239 @@ fn a_panicking_listing_reads_as_no_list() {
     );
     rig.show();
     rig.running(1);
+}
+
+// The stall bound (`Timing::stall_bound`). These tests never call `show`
+// (its pass is dated an hour ahead and would hold the last pass there):
+// every pass is dated on the rig's clock, which stands still unless the
+// test advances it, so each sequence is exact whatever real time does.
+
+/// Windows' bound (`platform::stall_bound`).
+const STALL: Duration = Duration::from_secs(60);
+/// The longest stall measured behind a menu held open.
+const SIXTEEN: Duration = Duration::from_secs(16);
+/// About how often a hidden window's interface thread runs a pass.
+const LOGIC_GAP: Duration = Duration::from_millis(250);
+
+fn stalling_rig(stall_bound: Option<Duration>, attempts: Attempts) -> Rig {
+    rig_faulty(
+        attempts,
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            stall_bound,
+            ..Faults::default()
+        },
+    )
+}
+
+fn starting() -> Attempts {
+    Arc::new(|_| Attempt::Start)
+}
+
+impl Rig {
+    /// A pass of the interface thread began at `now`, drawn or not.
+    fn alive(&self, now: Instant) {
+        self.keeper().alive(now);
+    }
+
+    /// A pass that draws nothing, `gap` after the clock's last position.
+    fn logic_pass_after(&self, gap: Duration) {
+        self.advance(gap);
+        self.alive(self.now());
+    }
+
+    /// A drawn pass at the clock's time: alive, then shown, as the window
+    /// reports one.
+    fn full_pass(&self) {
+        self.alive(self.now());
+        self.keeper().shown(self.now());
+    }
+
+    /// Loop 1 runs after a drawn pass.
+    fn drawn_and_running(&mut self) {
+        self.full_pass();
+        self.running(1);
+        self.feed();
+    }
+
+    /// Two later turns find loop 1 still running, and no other was started.
+    fn keeps_loop_one(&self) {
+        self.turns(2);
+        let view = self.view();
+        assert_eq!(view.phase, Phase::Running, "{view:?}");
+        assert_eq!(view.generation, 1, "{view:?}");
+        assert_eq!(self.starts(), 1);
+    }
+
+    /// Two later turns find no loop, and no other was started.
+    fn stays_idle(&self) {
+        self.turns(2);
+        assert_eq!(self.view().phase, Phase::Idle);
+        assert_eq!(self.starts(), 1);
+    }
+}
+
+fn sixteen_seconds_without_a_pass(stall_bound: Option<Duration>) -> Rig {
+    let mut rig = stalling_rig(stall_bound, starting());
+    rig.drawn_and_running();
+    rig.advance(SIXTEEN);
+    rig
+}
+
+#[test]
+fn a_shown_window_with_no_pass_for_sixteen_seconds_keeps_its_loop_under_the_stall_bound() {
+    let rig = sixteen_seconds_without_a_pass(Some(STALL));
+    rig.keeps_loop_one();
+    // The stall ends with a logic pass, a turn, then the drawn pass.
+    rig.alive(rig.now());
+    rig.wait_turn();
+    rig.keeper().shown(rig.now());
+    rig.keeps_loop_one();
+    let control = sixteen_seconds_without_a_pass(None);
+    control.stopped();
+    assert_eq!(control.starts(), 1);
+}
+
+#[test]
+fn a_stall_right_after_a_logic_pass_keeps_the_loop() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    rig.logic_pass_after(Duration::from_millis(30));
+    rig.logic_pass_after(SIXTEEN);
+    // A turn between the pass that ends the stall and the drawn one.
+    rig.wait_turn();
+    rig.keeper().shown(rig.now());
+    rig.keeps_loop_one();
+}
+
+#[test]
+fn a_stall_after_less_than_a_lease_of_logic_passes_keeps_the_loop() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    for _ in 0..3 {
+        rig.logic_pass_after(LOGIC_GAP);
+    }
+    rig.logic_pass_after(SIXTEEN);
+    rig.wait_turn();
+    rig.keeper().shown(rig.now());
+    rig.keeps_loop_one();
+}
+
+#[test]
+fn a_stall_whose_first_pass_is_minimised_releases() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    rig.logic_pass_after(SIXTEEN);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(rig.view().phase, Phase::Idle);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn alive_passes_with_none_drawn_release_after_a_lease_of_them() {
+    for stall_bound in [Some(STALL), None] {
+        let mut rig = stalling_rig(stall_bound, starting());
+        rig.drawn_and_running();
+        for _ in 0..4 {
+            rig.logic_pass_after(LOGIC_GAP);
+        }
+        rig.turns(1);
+        assert_eq!(rig.view().phase, Phase::Running, "{stall_bound:?}");
+        rig.logic_pass_after(LOGIC_GAP);
+        rig.stopped();
+        assert_eq!(rig.starts(), 1, "{stall_bound:?}");
+    }
+}
+
+#[test]
+fn a_released_alive_window_stays_released_across_a_stall() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    for _ in 0..5 {
+        rig.logic_pass_after(LOGIC_GAP);
+    }
+    rig.stopped();
+    rig.logic_pass_after(SIXTEEN);
+    rig.logic_pass_after(LOGIC_GAP);
+    rig.stays_idle();
+    rig.keeper().shown(rig.now());
+    rig.running(2);
+}
+
+#[test]
+fn a_release_by_the_stall_bound_stays_released_until_a_drawn_pass() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    rig.advance(STALL + Duration::from_millis(1));
+    rig.stopped();
+    rig.alive(rig.now());
+    rig.stays_idle();
+    rig.logic_pass_after(LOGIC_GAP);
+    rig.stays_idle();
+    rig.keeper().shown(rig.now());
+    rig.running(2);
+}
+
+#[test]
+fn a_full_pass_logic_then_drawn_never_releases() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    for _ in 0..6 {
+        rig.logic_pass_after(LOGIC_GAP);
+        rig.wait_turn();
+        rig.keeper().shown(rig.now());
+    }
+    rig.keeps_loop_one();
+}
+
+/// A hidden window's passes show it to nothing: no loop is started while
+/// it is hidden, and the failed start stands until a drawn pass brings the
+/// demand back. That `alive` leaves the demand's epoch alone is pinned by
+/// `alive_leaves_the_demand_epoch_alone` in `keeper.rs`.
+#[test]
+fn alive_never_shows_a_hidden_window() {
+    let rig = stalling_rig(Some(STALL), failing_once());
+    rig.full_pass();
+    rig.wait(|view| view.start_error.is_some());
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    for _ in 0..6 {
+        rig.logic_pass_after(LOGIC_GAP);
+        rig.wait_turn();
+    }
+    assert_eq!(rig.starts(), 1, "a pass that drew nothing started a loop");
+    assert!(rig.view().start_error.is_some());
+    rig.full_pass();
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+#[test]
+fn with_no_stall_bound_alive_reports_change_nothing() {
+    let mut rig = stalling_rig(None, starting());
+    rig.drawn_and_running();
+    // Under a stall bound this pass would keep the window shown.
+    rig.logic_pass_after(PASS_LEASE + TICK);
+    let _ = rig.keeper().take_preview();
+    rig.stopped();
+    assert_eq!(rig.starts(), 1);
+}
+
+/// Released by passes that drew nothing exactly a lease after the drawn
+/// one, where the lease alone would still count the window as shown: the
+/// drawn pass that follows starts the loop again.
+#[test]
+fn shown_and_look_agree_on_the_predicate() {
+    let mut rig = stalling_rig(Some(STALL), starting());
+    rig.drawn_and_running();
+    rig.logic_pass_after(Duration::ZERO);
+    rig.logic_pass_after(PASS_LEASE / 2);
+    rig.logic_pass_after(PASS_LEASE / 2);
+    rig.stopped();
+    rig.keeper().shown(rig.now());
+    rig.wait_turn();
+    assert_eq!(rig.view().phase, Phase::Running);
+    assert_eq!(rig.view().generation, 2);
 }

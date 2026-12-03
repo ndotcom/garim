@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real loop source's test parts: a camera system that wraps the fake
-//! capture, scripts its device list, records each request, counts lists,
-//! opens and closes, forwards camera access to the fake, and shares the
-//! open camera with the test, so the test delivers frames to the loop the
-//! source started, and passes a camera's arrival through to the fake. The
-//! virtual camera is
+//! capture, scripts its device list and its default camera, records each
+//! request, counts lists, default lookups, opens and closes, forwards
+//! camera access to the fake, and shares the open camera with the test, so
+//! the test delivers frames to the loop the source started, and passes a
+//! camera's arrival through to the fake. The virtual camera is
 //! `garim-vcam`'s fake, made through `from_parts`.
 
 use std::path::{Path, PathBuf};
@@ -33,8 +33,11 @@ pub const GUARD: Duration = Duration::from_secs(5);
 #[derive(Clone, Default)]
 pub struct Record {
     pub opens: Arc<AtomicU64>,
-    /// Calls of `devices` (and so of `default_device`).
+    /// Calls of `devices`, the one `default_device` makes when no default
+    /// is scripted among them.
     pub lists: Arc<AtomicU64>,
+    /// Calls of `default_device`, scripted or not.
+    pub defaults: Arc<AtomicU64>,
     pub closes: Arc<AtomicU64>,
     pub requests: Arc<Mutex<Vec<(DeviceId, CaptureRequest)>>>,
     camera: Arc<Mutex<Option<CaptureCamera>>>,
@@ -52,6 +55,10 @@ impl Record {
 
     pub fn lists(&self) -> u64 {
         self.lists.load(Ordering::SeqCst)
+    }
+
+    pub fn defaults(&self) -> u64 {
+        self.defaults.load(Ordering::SeqCst)
     }
 
     pub fn closes(&self) -> u64 {
@@ -116,11 +123,26 @@ pub fn device(id: &str) -> Device {
     }
 }
 
+/// A device whose name is not its id, for the tests that tell the two
+/// apart.
+pub fn named(id: &str, name: &str) -> Device {
+    Device {
+        id: DeviceId(String::from(id)),
+        name: String::from(name),
+    }
+}
+
+/// What `default_device` answers; `None` answers as the trait's default
+/// does (the first listed device).
+pub type DefaultDevice = Arc<Mutex<Option<Result<Option<DeviceId>, StageError>>>>;
+
 /// A camera system over [`FakeCapture`] with a scripted device list. Every
 /// device listed opens the fake's one device; the id asked for is recorded.
 pub struct TestCapture {
     pub inner: FakeCapture,
     pub devices: Devices,
+    /// When set, `default_device` answers it and does not call `devices`.
+    pub default: DefaultDevice,
     /// `open` hands back the camera and no receiver.
     pub no_receiver: bool,
     pub record: Record,
@@ -143,6 +165,14 @@ impl Capture for TestCapture {
     fn devices(&self) -> Result<Vec<Device>, StageError> {
         self.record.lists.fetch_add(1, Ordering::SeqCst);
         lock(&self.devices).clone()
+    }
+
+    fn default_device(&self) -> Result<Option<DeviceId>, StageError> {
+        self.record.defaults.fetch_add(1, Ordering::SeqCst);
+        if let Some(scripted) = lock(&self.default).clone() {
+            return scripted;
+        }
+        Ok(self.devices()?.into_iter().next().map(|device| device.id))
     }
 
     fn formats(&self, device: &DeviceId) -> Result<Vec<DeviceFormat>, StageError> {
@@ -195,6 +225,7 @@ pub fn capture() -> TestCapture {
             id: FakeCapture::device(),
             name: String::from("Fake camera"),
         }])),
+        default: DefaultDevice::default(),
         no_receiver: false,
         record: Record::default(),
     }

@@ -5,8 +5,9 @@
 //! The camera runs while the window is shown, for its preview, and stops
 //! when the window is closed, hidden or minimised, unless a reader of Garim
 //! Camera keeps the loop (ADR-0012 rule 3, "release at once"). The window
-//! only reports: [`Keeper::shown`] on every full pass of its user interface,
-//! [`Keeper::not_shown`] when it knows it is not visible. The keeper thread
+//! only reports: [`Keeper::alive`] at the start of every pass of its user
+//! interface thread, drawn or not, [`Keeper::shown`] on every full (drawn)
+//! pass, [`Keeper::not_shown`] when it knows it is not visible. The keeper thread
 //! owns the [`Pipeline`]; the window reads a copy of what it needs with
 //! [`Keeper::view`] and takes the preview's reader with
 //! [`Keeper::take_preview`]. Where the source answers the reader count
@@ -33,17 +34,36 @@
 //! on Wayland (`platform_impl/linux/wayland/window/mod.rs`, `is_minimized`
 //! returns `None`: "clients don't know whether they are minimized or not").
 //! What every system does is stop running full passes of a window that is
-//! not visible. So a pass counts as the window being shown for
-//! [`PASS_LEASE`], and the demand lapses when no pass renews it. The lapse
-//! is detection latency of at most `PASS_LEASE + TICK`; no release debounce
-//! is added on top (ADR-0012 rule 3). A user interface that runs no pass for
-//! a second for its own reasons (a modal move or resize loop, a menu, a file
-//! dialog) also ends the demand; the loop starts again on the next pass. A
-//! hung user interface thread releases the camera as a side effect. The
-//! lease works only if the window runs a full pass at least once per
-//! `PASS_LEASE` while it is shown; the window asks for a repaint about every
-//! 33 ms while shown. A visible window that went idle without passes would
-//! stop the camera, and each pass after that would re-arm a failed start.
+//! not visible. So a drawn pass counts as the window being shown for
+//! [`PASS_LEASE`], and the demand lapses when no drawn pass renews it. With
+//! no stall bound the lapse is detection latency of at most
+//! `PASS_LEASE + TICK` (under one, see the next paragraph); no release
+//! debounce is added on top (ADR-0012 rule 3). The lease works only if the
+//! window runs a full pass at least once per `PASS_LEASE` while it is
+//! shown; the window asks for a repaint about every 33 ms while shown. A
+//! visible window that went idle without passes would stop the camera, and
+//! each pass after that would re-arm a failed start.
+//!
+//! Where the system's own loops can stall the interface thread while the
+//! window stays in view (on Windows a menu's modal loop runs no pass at
+//! all), the keeper is given a stall bound ([`Timing::stall_bound`]; the
+//! app takes it from `platform::stall_bound`) and tells two silences apart.
+//! Passes that keep coming, less than a lease apart, with none drawn for a
+//! lease mean the thread is alive and the window is not drawn: the window
+//! is released, as by the lease (a gap of a lease or more between passes is
+//! a stall and starts that span again). No pass of any kind means the
+//! thread is stalled: the window stays shown. Neither keeps it shown for
+//! longer than the bound without a drawn pass: no drawn pass for the bound
+//! ends it, whatever else arrived. After any of these releases only a
+//! drawn pass shows the window again. So a hung interface thread releases
+//! the camera after the stall bound on Windows, and after the lease
+//! elsewhere, and passes that draw nothing and come a lease or more apart
+//! are released after the bound; without a stall bound
+//! a user interface that runs no pass for a second for its own reasons (a
+//! modal move or resize loop, a menu, a file dialog) ends the demand, and
+//! the loop starts again on the next drawn pass. To the rest of the keeper
+//! a release by the stall rule is the lease's lapse: the same end of the
+//! window's demand and the same stop.
 //!
 //! Who closes the camera: the loop's owner holds the camera handle by value
 //! ([`Started::camera`]) and closing it is its drop. That is
@@ -113,7 +133,7 @@
 //! [`LoopSource::cameras`], nothing differs from a keeper without a choice.
 //!
 //! Invariants:
-//! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
+//! - the window's calls ([`Keeper::alive`], [`Keeper::shown`], [`Keeper::not_shown`],
 //!   [`Keeper::set_settings`], [`Keeper::retry`],
 //!   [`Keeper::allow_reader_starts`], [`Keeper::set_camera`],
 //!   [`Keeper::list_cameras`], [`Keeper::cameras`], [`Keeper::view`],
@@ -152,9 +172,11 @@ use crate::pipeline::{
     self, InferenceState, Pipeline, PreviewReader, PreviewStop, Status, StatusHandle,
 };
 
-/// How long one full user interface pass keeps the window counting as
-/// shown. Equal to `view_model::STALE_AFTER` (one second), the same
-/// "silence means gone" bound.
+/// How long one full (drawn) user interface pass keeps the window counting
+/// as shown, with no stall bound; under one, how long passes with none
+/// drawn may span before the window is released (see the module doc).
+/// Equal to `view_model::STALE_AFTER` (one second), the same "silence means
+/// gone" bound.
 pub const PASS_LEASE: Duration = Duration::from_secs(1);
 
 /// How often the keeper thread looks when nothing wakes it: eframe's own
@@ -195,8 +217,9 @@ const NOT_FED: StageError = StageError {
     recovery: Recovery::Restart,
 };
 
-/// The keeper's durations and its clock. For tests; [`Keeper::spawn`] uses
-/// the default.
+/// The keeper's durations and its clock. [`Keeper::spawn`] uses the
+/// default; the app sets only [`Timing::stall_bound`], and tests set the
+/// rest.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Timing {
@@ -209,6 +232,13 @@ pub struct Timing {
     /// time (a loaded machine) gives a long one; a test of the lapse itself
     /// keeps the default and dates its passes.
     pub pass_lease: Duration,
+    /// How long after its last drawn pass a window can count as shown at
+    /// most, while its interface thread is stalled (makes no pass of any
+    /// kind, [`Keeper::alive`]) or makes passes a lease or more apart that
+    /// draw nothing; `None` by default: the lease alone decides. A bound shorter than
+    /// `pass_lease` is taken as `pass_lease`. The app sets it from
+    /// `platform::stall_bound` (Windows only).
+    pub stall_bound: Option<Duration>,
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
@@ -231,6 +261,7 @@ impl Default for Timing {
             start_allowance: START_ALLOWANCE,
             reader_start_spacing: READER_START_SPACING,
             pass_lease: PASS_LEASE,
+            stall_bound: None,
             now: Arc::new(Instant::now),
         }
     }
@@ -242,6 +273,7 @@ impl std::fmt::Debug for Timing {
             .field("start_allowance", &self.start_allowance)
             .field("reader_start_spacing", &self.reader_start_spacing)
             .field("pass_lease", &self.pass_lease)
+            .field("stall_bound", &self.stall_bound)
             .finish_non_exhaustive()
     }
 }
@@ -659,6 +691,9 @@ struct Shared {
     /// How long after a pass the window counts as shown ([`Timing::pass_lease`]);
     /// fixed for the keeper's life.
     pass_lease: Duration,
+    /// [`Timing::stall_bound`], at least `pass_lease`; fixed for the
+    /// keeper's life.
+    stall_bound: Option<Duration>,
     /// Wakes the keeper thread, and whoever waits for its turns.
     changed: Condvar,
     /// Whether a panic of the current loop's signals was logged, so a
@@ -688,8 +723,8 @@ struct State {
     /// Of the running loop; both taken when it begins to stop.
     reopening: Option<Reopening>,
     can_reopen: bool,
-    /// Set by `shown`; cleared by `not_shown`.
-    last_pass: Option<Instant>,
+    /// The window's passes: written by `shown`, `alive` and `not_shown`.
+    passes: Passes,
     /// One more whenever the window stops counting as shown, and on every
     /// `not_shown` while `source_answers` is false; on a source that
     /// answers the count, also when the window starts to count as shown
@@ -751,6 +786,110 @@ struct State {
 /// counts as shown.
 pub fn window_shown(last_pass: Option<Instant>, now: Instant, lease: Duration) -> bool {
     last_pass.is_some_and(|pass| now.saturating_duration_since(pass) <= lease)
+}
+
+/// What the keeper remembers of the window's passes: the time of the last
+/// drawn pass and of the last pass of any kind, since when passes have come
+/// with none drawn, and whether the window was released by the stall rule
+/// (only a drawn pass ends that). Dates are kept as the window gave them,
+/// except that `last_any` only goes forward and a span never starts before
+/// the last drawn pass.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Passes {
+    /// Set by a drawn pass ([`Keeper::shown`]); cleared by
+    /// [`Keeper::not_shown`]. The stall bound is measured from it.
+    pub(crate) last_drawn: Option<Instant>,
+    /// The latest pass of any kind, drawn or not: the gap since it tells a
+    /// stall from passes that keep coming.
+    pub(crate) last_any: Option<Instant>,
+    /// The first of the passes since the last drawn one that came less than
+    /// a lease apart; `None` after a drawn pass and after `not_shown`.
+    pub(crate) alive_since: Option<Instant>,
+    /// The stall rule released the window: passes with none drawn spanned a
+    /// lease, or a pass came more than the stall bound after the last drawn
+    /// one.
+    pub(crate) released: bool,
+}
+
+impl Passes {
+    /// A pass of the interface thread, drawn or not, began at `t`. Passes
+    /// that come less than `lease` apart with none drawn release the window
+    /// once they span `lease` (a gap of `lease` or more since the last pass
+    /// of any kind starts the span again: the thread was stalled, not
+    /// idle); a pass more than `bound` after the last drawn one releases it
+    /// whatever came between. Never changes `last_drawn`.
+    pub(crate) fn alive(self, t: Instant, lease: Duration, bound: Duration) -> Passes {
+        let mut next = Passes {
+            last_any: Some(later(self.last_any, t)),
+            ..self
+        };
+        if self.released {
+            return next;
+        }
+        let undrawn = self
+            .last_drawn
+            .map(|drawn| t.saturating_duration_since(drawn));
+        if undrawn.is_some_and(|undrawn| undrawn > bound) {
+            next.released = true;
+            return next;
+        }
+        let gap = self.last_any.map(|last| t.saturating_duration_since(last));
+        let span_start = later(self.last_drawn, t);
+        let since = match self.alive_since {
+            Some(since) if gap.is_none_or(|gap| gap < lease) => since,
+            _ => span_start,
+        };
+        next.alive_since = Some(since);
+        next.released = t.saturating_duration_since(since) >= lease;
+        next
+    }
+
+    /// A drawn pass at `t`: the window is shown, whatever was released.
+    pub(crate) fn drawn(self, t: Instant) -> Passes {
+        Passes {
+            last_drawn: Some(t),
+            last_any: Some(later(self.last_any, t)),
+            alive_since: None,
+            released: false,
+        }
+    }
+
+    /// The window knows it is not visible. `last_any` stays: it is only the
+    /// time of the last pass.
+    pub(crate) fn not_shown(self) -> Passes {
+        Passes {
+            last_drawn: None,
+            alive_since: None,
+            released: false,
+            ..self
+        }
+    }
+}
+
+/// The later of `t` and `earlier`, `t` when there is none.
+fn later(earlier: Option<Instant>, t: Instant) -> Instant {
+    earlier.map_or(t, |earlier| earlier.max(t))
+}
+
+/// Whether the window counts as shown at `now` under a stall bound: a drawn
+/// pass since the window was last not shown, at most `bound` before `now`,
+/// and no release since it. Passes that draw nothing never extend it. A
+/// `now` earlier than the drawn pass counts as zero elapsed.
+pub(crate) fn window_shown_through_stalls(passes: Passes, now: Instant, bound: Duration) -> bool {
+    !passes.released
+        && passes
+            .last_drawn
+            .is_some_and(|drawn| now.saturating_duration_since(drawn) <= bound)
+}
+
+/// Whether the window counts as shown at `now`, by the keeper's rule: the
+/// lease alone with no stall bound, the stall rule with one. The one place
+/// that decides it, for [`Keeper::shown`] and for each turn's look.
+fn shown_now(state: &State, shared: &Shared, now: Instant) -> bool {
+    match shared.stall_bound {
+        None => window_shown(state.passes.last_drawn, now, shared.pass_lease),
+        Some(bound) => window_shown_through_stalls(state.passes, now, bound),
+    }
 }
 
 /// Whether a loop should run: the window is shown, or a reader keeps it.
@@ -1031,8 +1170,11 @@ impl Keeper {
         Keeper::spawn_with(source, settings, camera, Timing::default())
     }
 
-    /// [`Keeper::spawn_choosing`] with `timing` in place of the default. For
-    /// tests.
+    /// [`Keeper::spawn_choosing`] with `timing` in place of the default: the
+    /// app gives its system's stall bound this way, tests the rest. A stall
+    /// bound shorter than the pass lease has no meaning (the lease would
+    /// release first) and is taken as the lease. Fails as [`Keeper::spawn`]
+    /// does.
     #[doc(hidden)]
     pub fn spawn_with(
         source: Box<dyn LoopSource>,
@@ -1042,6 +1184,7 @@ impl Keeper {
     ) -> Result<Keeper, StageError> {
         let shared = Arc::new(Shared {
             pass_lease: timing.pass_lease,
+            stall_bound: timing.stall_bound.map(|bound| bound.max(timing.pass_lease)),
             ..Shared::new(settings)
         });
         shared.lock().camera = camera;
@@ -1055,14 +1198,35 @@ impl Keeper {
 
     /// A full pass of the window's user interface happened at `now`: the
     /// window is being painted, and counts as shown for the keeper's lease
-    /// ([`PASS_LEASE`] unless [`Timing::pass_lease`] says otherwise).
+    /// ([`PASS_LEASE`] unless [`Timing::pass_lease`] says otherwise), or,
+    /// under a stall bound, until the stall rule of the module doc releases
+    /// it. Ends a release by that rule.
     pub fn shown(&self, now: Instant) {
         let mut state = self.shared.lock();
-        let was_shown = window_shown(state.last_pass, now, self.shared.pass_lease);
-        state.last_pass = Some(now);
+        let was_shown = shown_now(&state, &self.shared, now);
+        state.passes = state.passes.drawn(now);
         if !was_shown {
             self.shared.poke(state);
         }
+    }
+
+    /// A pass of the window's user interface thread began at `now`, drawn
+    /// or not; the window calls it at the top of every pass, before
+    /// [`Keeper::shown`] or [`Keeper::not_shown`]. Under a stall bound
+    /// ([`Timing::stall_bound`]) it tells a stalled thread (no pass at
+    /// all: the window stays shown for up to the bound after its last drawn
+    /// pass) from a window that
+    /// is not drawn (passes with none drawn for a lease: released). It only
+    /// records the time: it never wakes the keeper, never makes or ends a
+    /// demand, and never shows a window by itself. With no stall bound it
+    /// returns at once and changes nothing. Never waits behind a start, a
+    /// stop or a join (a short lock, as [`Keeper::not_shown`]).
+    pub fn alive(&self, now: Instant) {
+        let Some(bound) = self.shared.stall_bound else {
+            return;
+        };
+        let mut state = self.shared.lock();
+        state.passes = state.passes.alive(now, self.shared.pass_lease, bound);
     }
 
     /// The window knows it is not visible: ends its demand at once, without
@@ -1080,9 +1244,10 @@ impl Keeper {
     /// start is still re-armed.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
-        if state.last_pass.take().is_some() || !state.source_answers {
+        if state.passes.last_drawn.is_some() || !state.source_answers {
             state.demand_epoch = state.demand_epoch.wrapping_add(1);
         }
+        state.passes = state.passes.not_shown();
         self.shared.poke(state);
     }
 
@@ -1293,7 +1458,7 @@ impl State {
             signals: None,
             reopening: None,
             can_reopen: false,
-            last_pass: None,
+            passes: Passes::default(),
             demand_epoch: 0,
             source_answers: false,
             reader_starts_allowed: false,
@@ -1325,6 +1490,7 @@ impl Shared {
         Shared {
             state: Mutex::new(State::new(settings)),
             pass_lease: PASS_LEASE,
+            stall_bound: None,
             changed: Condvar::new(),
             signals_panic_logged: AtomicBool::new(false),
             reopen_panic_logged: AtomicBool::new(false),
@@ -1500,7 +1666,7 @@ fn look(
 ) -> Look {
     let mut state = shared.lock();
     state.poked = false;
-    let shown = window_shown(state.last_pass, now, shared.pass_lease);
+    let shown = shown_now(&state, shared, now);
     if *was_shown && !shown {
         state.demand_epoch = state.demand_epoch.wrapping_add(1);
     }
@@ -2103,6 +2269,7 @@ fn died_because(status: &Status) -> StageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn base() -> Instant {
         Instant::now()
@@ -2124,6 +2291,314 @@ mod tests {
             window_shown(Some(later), pass, PASS_LEASE),
             "a now before the pass"
         );
+    }
+
+    /// One step of a sequence the stall rule is driven through; times are
+    /// milliseconds after one base instant.
+    #[derive(Clone, Copy, Debug)]
+    enum PassEvent {
+        Alive(u64),
+        Drawn(u64),
+        NotShown,
+        /// A look at this time, and whether the window must count as shown.
+        Look(u64, bool),
+    }
+
+    const LEASE_MS: u64 = 1_000;
+    const BOUND_MS: u64 = 60_000;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    /// `Alive` then `Drawn` at each time, as a full pass reports them.
+    fn full_passes(times: impl IntoIterator<Item = u64>) -> Vec<PassEvent> {
+        times
+            .into_iter()
+            .flat_map(|t| [PassEvent::Alive(t), PassEvent::Drawn(t)])
+            .collect()
+    }
+
+    fn logic_passes(times: impl IntoIterator<Item = u64>) -> Vec<PassEvent> {
+        times.into_iter().map(PassEvent::Alive).collect()
+    }
+
+    fn pass_rows() -> Vec<(&'static str, Vec<PassEvent>)> {
+        use PassEvent::{Alive, Drawn, Look, NotShown};
+        let steady: Vec<PassEvent> = (0..40)
+            .flat_map(|k| [Alive(k * 33), Drawn(k * 33 + 1), Look(k * 33 + 2, true)])
+            .collect();
+        let mut alive_only = vec![Drawn(0)];
+        for t in [250, 500, 750, 1_000, 1_249] {
+            alive_only.extend([Alive(t), Look(t, true)]);
+        }
+        alive_only.extend([Alive(1_250), Look(1_250, false)]);
+        let mut resumed = vec![Drawn(0)];
+        resumed.extend(logic_passes([16_000, 16_250, 16_500, 16_750]));
+        resumed.extend([Look(16_750, true), Alive(17_000), Look(17_000, false)]);
+        resumed.extend([Drawn(17_010), Look(17_010, true)]);
+        let mut released_then_stall = vec![Drawn(0)];
+        released_then_stall.extend(logic_passes([250, 500, 750, 1_000, 1_250]));
+        released_then_stall.extend([Look(1_250, false), Alive(20_000), Look(20_000, false)]);
+        released_then_stall.extend([Alive(20_250), Look(20_250, false)]);
+        let mut exact_gap = vec![Drawn(0), Alive(100), Alive(1_100), Look(1_100, true)];
+        exact_gap.extend([Alive(1_600), Alive(2_099), Look(2_099, true)]);
+        exact_gap.extend([Alive(2_100), Look(2_100, false)]);
+        let mut nine_tenths = vec![Drawn(0)];
+        nine_tenths.extend(logic_passes([100, 400, 700, 1_000]));
+        nine_tenths.extend([Look(10_000, true), Alive(10_000), Look(10_001, true)]);
+        let mut after_drawn_stall = full_passes([0]);
+        after_drawn_stall.extend([Look(16_000, true), Look(60_000, true)]);
+        after_drawn_stall.push(Look(60_001, false));
+        let mut past_bound = full_passes([0]);
+        past_bound.extend([Look(60_001, false), Alive(60_001), Look(60_001, false)]);
+        past_bound.extend([Alive(60_250), Look(60_250, false), Drawn(60_300)]);
+        past_bound.push(Look(60_300, true));
+        // Passes that draw nothing, a lease or more apart: each gap starts
+        // the span again, so only the bound since the drawn pass ends it.
+        let mut sparse = vec![Drawn(0)];
+        sparse.extend(logic_passes([500, 1_500, 2_000, 3_000]));
+        sparse.push(Look(3_000, true));
+        sparse.extend(logic_passes((4..=60).map(|s| s * 1_000)));
+        // A look past the bound before the next pass: not shown by the
+        // predicate alone, with no pass to latch it.
+        sparse.extend([Look(60_000, true), Look(60_999, false)]);
+        sparse.extend([Alive(61_000), Look(61_000, false)]);
+        let mut after_sparse = sparse.clone();
+        after_sparse.extend([Alive(61_500), Look(61_500, false)]);
+        after_sparse.extend([Alive(63_000), Look(63_000, false)]);
+        vec![
+            ("steady drawing", steady),
+            ("alive, not drawn, every 0.25 s", alive_only),
+            ("a stall after a drawn pass", after_drawn_stall),
+            (
+                "a stall after one logic pass",
+                vec![
+                    Drawn(0),
+                    Alive(30),
+                    Look(16_030, true),
+                    Alive(16_030),
+                    Look(16_031, true),
+                    Drawn(16_040),
+                    Look(16_041, true),
+                ],
+            ),
+            ("0.9 s alive, a stall, a logic pass", nine_tenths),
+            (
+                "resume with three logic passes 0.25 s apart",
+                vec![
+                    Drawn(0),
+                    Alive(16_000),
+                    Alive(16_250),
+                    Alive(16_500),
+                    Look(16_500, true),
+                    Drawn(16_510),
+                    Look(16_510, true),
+                ],
+            ),
+            ("logic passes for over a lease after a resume", resumed),
+            ("released, a stall, logic passes", released_then_stall),
+            ("nothing for longer than the bound", past_bound),
+            ("a gap of exactly the lease resets the span", exact_gap),
+            (
+                "not shown, then alive",
+                vec![
+                    Drawn(0),
+                    NotShown,
+                    Look(0, false),
+                    Alive(10),
+                    Look(10, false),
+                    Drawn(20),
+                    Look(20, true),
+                ],
+            ),
+            (
+                "a now before the drawn pass counts as zero elapsed",
+                vec![Drawn(5_000), Look(1_000, true)],
+            ),
+            (
+                "nothing recorded",
+                vec![Look(0, false), Alive(0), Look(0, false)],
+            ),
+            ("sparse passes that draw nothing, past the bound", sparse),
+            ("a pass after the sparse passes' release", after_sparse),
+            (
+                "a release by the bound holds for a look dated before its pass",
+                vec![Drawn(0), Alive(30_000), Alive(61_000), Look(30_000, false)],
+            ),
+        ]
+    }
+
+    fn apply(passes: Passes, event: PassEvent, base: Instant) -> Passes {
+        let (lease, bound) = (
+            Duration::from_millis(LEASE_MS),
+            Duration::from_millis(BOUND_MS),
+        );
+        match event {
+            PassEvent::Alive(t) => passes.alive(at(base, t), lease, bound),
+            PassEvent::Drawn(t) => passes.drawn(at(base, t)),
+            PassEvent::NotShown => passes.not_shown(),
+            PassEvent::Look(..) => passes,
+        }
+    }
+
+    #[test]
+    fn passes_table() {
+        let base = base();
+        let bound = Duration::from_millis(BOUND_MS);
+        for (row, events) in pass_rows() {
+            let mut passes = Passes::default();
+            for (index, event) in events.iter().enumerate() {
+                if let PassEvent::Look(t, expected) = *event {
+                    let shown = window_shown_through_stalls(passes, at(base, t), bound);
+                    assert_eq!(
+                        shown, expected,
+                        "{row}: event {index} {event:?}, {passes:?}"
+                    );
+                }
+                passes = apply(passes, *event, base);
+            }
+        }
+    }
+
+    /// `not_shown` forgets the drawn pass, the span and the release, and
+    /// keeps the time of the last pass. Not observable through the
+    /// predicate (only `drawn` shows the window again, and it clears both
+    /// too), so pinned on the value.
+    #[test]
+    fn not_shown_forgets_the_span_and_the_release() {
+        let base = base();
+        let released = Passes {
+            last_drawn: Some(base),
+            last_any: Some(at(base, 1_250)),
+            alive_since: Some(at(base, 250)),
+            released: true,
+        };
+        let expected = Passes {
+            last_any: Some(at(base, 1_250)),
+            ..Passes::default()
+        };
+        assert_eq!(released.not_shown(), expected);
+    }
+
+    /// The window's own reports in a random order, with gaps from none to
+    /// past the bound, and sometimes dated before the latest one.
+    #[derive(Clone, Copy, Debug)]
+    enum Report {
+        Alive,
+        Drawn,
+        NotShown,
+        Look,
+    }
+
+    fn report() -> impl Strategy<Value = Report> {
+        prop_oneof![
+            Just(Report::Alive),
+            Just(Report::Drawn),
+            Just(Report::NotShown),
+            Just(Report::Look),
+        ]
+    }
+
+    /// A gap in milliseconds for `choice`, with `raw` picking inside a range.
+    fn gap_ms(choice: u8, raw: u64, lease: u64, bound: u64) -> u64 {
+        match choice {
+            0 => 0,
+            1 => 1 + raw % lease,
+            2 => lease,
+            3 => lease + 1 + raw % (bound - lease + 1),
+            4 => bound,
+            5 => bound + 1,
+            _ => bound + 1 + raw % bound,
+        }
+    }
+
+    type Steps = Vec<(Report, u8, u64, bool)>;
+
+    fn steps() -> impl Strategy<Value = Steps> {
+        proptest::collection::vec(
+            (
+                report(),
+                0u8..7,
+                any::<u64>(),
+                proptest::bool::weighted(0.1),
+            ),
+            0..60,
+        )
+    }
+
+    proptest! {
+        /// Where the stall rule says not shown after a drawn pass, the lease
+        /// says so too: the drawn pass is at least a lease old. Dates only
+        /// go forward, as the keeper's clock does.
+        #[test]
+        fn the_stall_rule_never_releases_where_the_lease_keeps(
+            steps in steps(),
+            bound_ms in LEASE_MS..=4 * BOUND_MS,
+        ) {
+            let base = base();
+            let (lease, bound) = (Duration::from_millis(LEASE_MS), Duration::from_millis(bound_ms));
+            let (mut passes, mut clock) = (Passes::default(), 0u64);
+            for (report, choice, raw, _) in steps {
+                clock += gap_ms(choice, raw, LEASE_MS, bound_ms);
+                let now = at(base, clock);
+                passes = match report {
+                    Report::Alive => passes.alive(now, lease, bound),
+                    Report::Drawn => passes.drawn(now),
+                    Report::NotShown => passes.not_shown(),
+                    Report::Look => passes,
+                };
+                if let Some(drawn) = passes.last_drawn
+                    && !window_shown_through_stalls(passes, now, bound)
+                {
+                    prop_assert!(now.saturating_duration_since(drawn) >= lease, "{passes:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_stall_rules_invariants(
+            steps in steps(),
+            bound_ms in LEASE_MS..=4 * BOUND_MS,
+        ) {
+            let base = base();
+            let (lease, bound) = (Duration::from_millis(LEASE_MS), Duration::from_millis(bound_ms));
+            let (mut passes, mut clock) = (Passes::default(), 0u64);
+            // Whether a drawn pass came since the last `not_shown` and since
+            // the state was last released.
+            let (mut drawn_since_hidden, mut drawn_since_released) = (false, true);
+            for (report, choice, raw, backwards) in steps {
+                let gap = gap_ms(choice, raw, LEASE_MS, bound_ms);
+                let date = if backwards { clock.saturating_sub(gap) } else { clock + gap };
+                clock = clock.max(date);
+                let now = at(base, date);
+                let before = passes;
+                passes = match report {
+                    Report::Alive => passes.alive(now, lease, bound),
+                    Report::Drawn => passes.drawn(now),
+                    Report::NotShown => passes.not_shown(),
+                    Report::Look => passes,
+                };
+                match report {
+                    Report::Alive => prop_assert_eq!(passes.last_drawn, before.last_drawn),
+                    Report::Drawn => {
+                        (drawn_since_hidden, drawn_since_released) = (true, true);
+                        prop_assert!(window_shown_through_stalls(passes, now, bound));
+                    }
+                    Report::NotShown => drawn_since_hidden = false,
+                    Report::Look => {}
+                }
+                if passes.released {
+                    drawn_since_released = false;
+                }
+                let shown = window_shown_through_stalls(passes, now, bound);
+                if shown {
+                    prop_assert!(drawn_since_hidden && drawn_since_released, "{passes:?}");
+                    let undrawn = passes.last_drawn.map(|d| now.saturating_duration_since(d));
+                    prop_assert!(undrawn.is_some_and(|gap| gap <= bound), "{passes:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2550,6 +3025,48 @@ mod tests {
         }
     }
 
+    /// `alive` records times and nothing else: on a quiet keeper (no window
+    /// ever shown, a source that answers no reader count, so neither a look
+    /// nor a reader can step the epoch) the demand's epoch is the same
+    /// before and after reports of every kind of gap, a turn included.
+    struct NeverStarts;
+
+    impl LoopSource for NeverStarts {
+        fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+            Err(KEEPER_FATAL)
+        }
+    }
+
+    #[test]
+    fn alive_leaves_the_demand_epoch_alone() {
+        let timing = Timing {
+            stall_bound: Some(Duration::from_secs(60)),
+            ..Timing::default()
+        };
+        let settings = crate::settings::UserSettings::default().pipeline(false);
+        let keeper = Keeper::spawn_with(
+            Box::new(NeverStarts),
+            settings,
+            CameraChoice::Automatic,
+            timing,
+        )
+        .expect("the keeper starts");
+        assert!(keeper.wait_for_turn(Duration::from_secs(5)));
+        let before = keeper.shared.lock().demand_epoch;
+        let base = base();
+        for ms in [0, 250, 500, 1_500, 1_750, 2_000, 75_000] {
+            keeper.alive(at(base, ms));
+        }
+        assert!(keeper.wait_for_turn(Duration::from_secs(5)));
+        let state = keeper.shared.lock();
+        assert_eq!(
+            state.passes.last_any,
+            Some(at(base, 75_000)),
+            "no report was recorded"
+        );
+        assert_eq!(state.demand_epoch, before);
+    }
+
     /// A source that never answered `Some` stays a `None` source: a panic
     /// must not move it onto the reader's path.
     #[test]
@@ -2723,6 +3240,31 @@ mod tests {
                     "a log call names `{identifier}`: {call}"
                 );
             }
+        }
+    }
+
+    /// `look` and `Keeper::shown` decide "shown" by the same rule: both
+    /// predicates are called in `shown_now` and nowhere else.
+    #[test]
+    fn only_shown_now_decides_whether_the_window_is_shown() {
+        let compact: String = include_str!("keeper.rs")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let outside_tests = compact.split("#[cfg(test)]").next().unwrap_or("");
+        let start = outside_tests.find("fnshown_now(").unwrap();
+        let length = outside_tests[start..].find("}}").unwrap();
+        let body = &outside_tests[start..start + length];
+        for call in [
+            concat!("window_shown", "("),
+            concat!("window_shown_through", "_stalls("),
+        ] {
+            assert_eq!(body.matches(call).count(), 1, "{call} in {body}");
+            // The other occurrence is the function's own definition.
+            assert_eq!(outside_tests.matches(call).count(), 2, "{call}");
         }
     }
 

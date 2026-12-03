@@ -7,7 +7,8 @@ paths:
 # macOS: CMIO Camera Extension (Swift)
 
 - The virtual camera is a Core Media I/O **Camera Extension** (system
-  extension, macOS 13+). Never add DAL plug-in code: DAL is disabled since
+  extension; the Swift code builds for macOS 12.3, the host bundle needs
+  14: `platform/macos/README.md`). Never add DAL plug-in code: DAL is disabled since
   macOS 14.1.
 - The extension is a separate target with its own bundle id, entitlements and
   Developer ID provisioning profile; the host app embeds it and activates it
@@ -23,7 +24,9 @@ paths:
   extension, decides when to open the physical camera.
 - Host absence: if the host stops sending frames, the
   extension emits its own placeholder, never a stale frame older than the
-  configured timeout. The placeholder is the neutral frame while a start of
+  configured timeout. (The driver's rule is unchanged by ADR-0004's
+  amendment of 2026-12-03: a late host may send its last frame again
+  within its own bound.) The placeholder is the neutral frame while a start of
   the host is under way and its start-up allowance has not ended, and the
   "Garim is not running" picture otherwise (ADR-0012).
 - The agent may run `codesign`, `rcodesign`, `systemextensionsctl` and the
