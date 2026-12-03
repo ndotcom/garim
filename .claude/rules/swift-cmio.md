@@ -7,7 +7,8 @@ paths:
 # macOS: CMIO Camera Extension (Swift)
 
 - The virtual camera is a Core Media I/O **Camera Extension** (system
-  extension, macOS 13+). Never add DAL plug-in code: DAL is disabled since
+  extension; the Swift code builds for macOS 12.3, the host bundle needs
+  14: `platform/macos/README.md`). Never add DAL plug-in code: DAL is disabled since
   macOS 14.1.
 - The extension is a separate target with its own bundle id, entitlements and
   Developer ID provisioning profile; the host app embeds it and activates it
