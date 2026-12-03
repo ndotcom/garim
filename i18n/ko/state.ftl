@@ -41,6 +41,8 @@ state-strip-cannot-cover = 얼굴 가리기를 시작하지 못해서 빈 화면
 state-strip-other-feeder = 다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요
 state-strip-not-feeding = Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요
 state-strip-cannot-open-camera = 카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요
+# draft (camera silent): not yet confirmed by the maintainer
+state-strip-camera-silent = 카메라에서 가림이 쓸 수 있는 화면이 오지 않아요
 # draft (K2c): not yet confirmed by the maintainer
 state-strip-no-camera = 연결된 카메라가 없어요. 카메라를 연결한 뒤 다시 시도를 눌러 주세요
 # draft (A4-7): not yet confirmed by the maintainer

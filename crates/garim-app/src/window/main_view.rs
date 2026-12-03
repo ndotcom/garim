@@ -531,6 +531,7 @@ mod tests {
             normal_camera_app: None,
             start_failure: None,
             camera_unavailable: false,
+            camera_silent: false,
             can_reopen: false,
             reopening: false,
             access: None,

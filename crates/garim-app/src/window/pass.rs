@@ -58,6 +58,7 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// `normal_camera_in_use` is `false` and no name is set.
 pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>) -> Facts {
     let status = view.status.as_ref();
+    let standing = status.and_then(|status| status.capture_standing);
     Facts {
         liveness,
         picture,
@@ -81,13 +82,23 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         garim_camera_app: None,
         normal_camera_app: None,
         start_failure: start_failure_of(view.start_error),
-        // `NoCamera` is a failed start's kind (only `Source::start` makes
-        // it); it stands here beside `NotFound` as a guard: a running loop
-        // that ever got it had its camera go away, which the camera row says.
+        // The kinds the camera row names: busy, gone, or no usable picture
+        // (`Other`, which also picks the row's own strip through
+        // `camera_silent`). `NoCamera` is a failed start's kind (only
+        // `Source::start` makes it); it stands here beside `NotFound` as a
+        // guard: a running loop that ever got it had its camera go away,
+        // which the camera row says. `FormatNotOffered` is left to the
+        // neutral frame's row (rule 14 of `window_row`).
         camera_unavailable: matches!(
-            status.and_then(|status| status.capture_standing),
-            Some(CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera)
+            standing,
+            Some(
+                CaptureErrorKind::Busy
+                    | CaptureErrorKind::NotFound
+                    | CaptureErrorKind::NoCamera
+                    | CaptureErrorKind::Other
+            )
         ),
+        camera_silent: standing == Some(CaptureErrorKind::Other),
         can_reopen: view.can_reopen,
         reopening: view.reopening,
         access: view.access,
@@ -827,29 +838,54 @@ mod tests {
         }
     }
 
+    /// Per standing kind on a live loop: the row, whether the camera row's
+    /// fact is read, and the strip the window draws.
     #[test]
     fn running_standing_kinds_table() {
         for kind in KINDS {
             let view = standing(kind);
             let unavailable = matches!(
                 kind,
-                CaptureErrorKind::Busy | CaptureErrorKind::NotFound | CaptureErrorKind::NoCamera
+                CaptureErrorKind::Busy
+                    | CaptureErrorKind::NotFound
+                    | CaptureErrorKind::NoCamera
+                    | CaptureErrorKind::Other
             );
-            let expected = match kind {
+            let (expected, strip) = match kind {
                 CaptureErrorKind::Busy
                 | CaptureErrorKind::NotFound
-                | CaptureErrorKind::NoCamera => Row::CameraCannotOpen,
-                CaptureErrorKind::Permission => Row::CameraPermissionOff,
-                // The policy's row for the neutral frame.
-                CaptureErrorKind::FormatNotOffered
-                | CaptureErrorKind::Timeout
-                | CaptureErrorKind::Other => Row::Preparing,
+                | CaptureErrorKind::NoCamera => (
+                    Row::CameraCannotOpen,
+                    Some("state-strip-cannot-open-camera"),
+                ),
+                CaptureErrorKind::Other => {
+                    (Row::CameraCannotOpen, Some("state-strip-camera-silent"))
+                }
+                CaptureErrorKind::Permission => (Row::CameraPermissionOff, None),
+                // The policy's row for the neutral frame, which has no strip.
+                CaptureErrorKind::FormatNotOffered | CaptureErrorKind::Timeout => {
+                    (Row::Preparing, None)
+                }
             };
-            assert_eq!(row_of(&view), expected, "{kind:?}");
-            let read = facts(&view, Liveness::Live, None).camera_unavailable;
-            assert_eq!(read, unavailable, "{kind:?}");
+            let read = facts(&view, Liveness::Live, None);
+            let shown = view_model::window_view(&read, false);
+            assert_eq!(shown.row, expected, "{kind:?}");
+            assert_eq!(read.camera_unavailable, unavailable, "{kind:?}");
+            assert_eq!(shown.strip().map(|message| message.id()), strip, "{kind:?}");
         }
         assert!(!facts(&running(), Liveness::Live, None).camera_unavailable);
+    }
+
+    /// The fact is the standing kind only, set with `camera_unavailable`.
+    #[test]
+    fn only_a_standing_other_reads_as_camera_silent() {
+        for kind in KINDS {
+            let read = facts(&standing(kind), Liveness::Live, None);
+            let silent = kind == CaptureErrorKind::Other;
+            assert_eq!(read.camera_silent, silent, "{kind:?}");
+            assert!(!read.camera_silent || read.camera_unavailable, "{kind:?}");
+        }
+        assert!(!facts(&running(), Liveness::Live, None).camera_silent);
     }
 
     // The chosen camera.

@@ -912,3 +912,24 @@ fn a_running_loop_on_a_busy_camera_shows_the_camera_row_over_the_neutral_picture
     );
     assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
 }
+
+#[test]
+fn a_running_loop_on_a_silent_camera_shows_its_strip_over_the_neutral_picture() {
+    let mut window = window(script(|_| one(face_a())), FaceLostSetting::StrongBlur);
+    window.start(1);
+    window.fail(StageError::capture(CaptureErrorKind::Other));
+    window.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::Other))
+    });
+    let shown = window.pass();
+    let view = &shown.output.view;
+    assert_eq!(view.row, Row::CameraCannotOpen, "{:?}", shown.output);
+    assert!(matches!(view.picture, Picture::Preview { .. }));
+    assert_eq!(
+        view.strip().map(|message| message.id()),
+        Some("state-strip-camera-silent")
+    );
+    assert!(shown.output.strip_shown);
+    assert_eq!(shown.policy, Some(PolicyOutput::Neutral));
+}

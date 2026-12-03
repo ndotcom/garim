@@ -817,6 +817,7 @@ fn covered_facts() -> Facts {
         normal_camera_app: None,
         start_failure: None,
         camera_unavailable: false,
+        camera_silent: false,
         can_reopen: false,
         reopening: false,
         access: None,
@@ -6095,11 +6096,16 @@ struct Reopenable {
     millis: u64,
 }
 
-/// The loop runs and has sent frames; then its capture reports a busy
-/// camera, and this waits on the keeper's view until that error stands and
-/// the last composed frame is nothing or the neutral one, which is what the
-/// running camera row needs.
+/// [`standing_on`] a busy camera.
 fn standing_on_a_busy_camera() -> Reopenable {
+    standing_on(CaptureErrorKind::Busy)
+}
+
+/// The loop runs and has sent frames; then its capture reports `kind`, and
+/// this waits on the keeper's view until that error stands and the last
+/// composed frame is nothing or the neutral one, which is what the running
+/// camera row needs.
+fn standing_on(kind: CaptureErrorKind) -> Reopenable {
     let (sender, causes) = std::sync::mpsc::channel();
     let reopening = Arc::new(AtomicBool::new(false));
     let reopens = Reopens {
@@ -6113,10 +6119,10 @@ fn standing_on_a_busy_camera() -> Reopenable {
     let millis = deliver_until(&run, 300, |published| {
         published.is_some_and(|policy| policy != PolicyOutput::Neutral)
     });
-    run.fail_capture(CaptureErrorKind::Busy);
+    run.fail_capture(kind);
     await_view(&run, |view| {
         view.status.is_some_and(|status| {
-            status.capture_standing == Some(CaptureErrorKind::Busy)
+            status.capture_standing == Some(kind)
                 && matches!(status.composed, None | Some(PolicyOutput::Neutral))
         })
     });
@@ -6314,6 +6320,22 @@ fn unseen_facts_carry_the_two_reopen_facts() {
     let facts = rig.run.app.preview.unseen_facts(&rig.run.app.keeper, now);
     assert!(facts.can_reopen && facts.reopening, "{facts:?}");
     assert_eq!(window_view(&facts).row, Row::Starting);
+}
+
+/// The hidden-window path reads a camera that gives no usable picture as
+/// the tray's camera check, as it does a busy one.
+#[test]
+fn unseen_facts_carry_a_silent_camera() {
+    let mut rig = standing_on(CaptureErrorKind::Other);
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, Instant::now());
+    assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
+    let shown = crate::view_model::tray::tray_view(&facts, false);
+    assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
 
 // 준비 중 while the system's camera-access prompt is up.
