@@ -27,7 +27,9 @@ paths:
   `tshino/softcam` and `schellingb/UnityCapture` (MIT). Keep copyright
   headers on copied code; list in `THIRD_PARTY.md`.
 - Host absence: when no fresh frame arrives within the timeout, the filter
-  outputs a placeholder frame, never the last real frame indefinitely. The
+  outputs a placeholder frame, never the last real frame indefinitely.
+  (The filter's rule is unchanged by ADR-0004's amendment of 2026-12-03:
+  a late host may send its last frame again within its own bound.) The
   placeholder is the neutral frame while a start of the host is under way, or a resting
   host's beat proves one, and its start-up allowance has not ended; ADR-0021's Freshness rule says
   which starts a streaming run counts and from when, and that a reader the
