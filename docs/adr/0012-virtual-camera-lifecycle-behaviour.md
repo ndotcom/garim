@@ -553,7 +553,7 @@ reconnected over Remote Desktop as unlocked.
 
 The keeper's rule (pull request #354; inert until a platform watcher
 tells it "locked": the Windows watcher described at the end of this
-amendment does, once it is built; on macOS nothing does yet):
+amendment does; on macOS nothing does yet):
 
 - When the screen locks, the window's demand ends: a loop only the
   window keeps is stopped within a turn of the keeper; a loop an
@@ -596,14 +596,19 @@ amendment does, once it is built; on macOS nothing does yet):
   lock never cleared cannot stand on Windows: the state is read again
   every second, and three silent looks or the watch's end clear it.
 
-The Windows watcher (decided 2026-12-04; not built when this was
-written, it follows the reader patience): a thread of its own asks the
+The Windows watcher (decided 2026-12-04; built by pull request #367): a thread of its own asks the
 session service once a second whether the session is locked
 (`WTSQuerySessionInformationW`, class `WTSSessionInfoEx`; one
 `windows-sys` feature, `Win32_System_RemoteDesktop`; the `unsafe`
 exception in `rust.md`) and tells the keeper when the answer changes.
 There is no query before the first look and no wait at start, and Quit
-does not wait for the thread.
+does not wait for the thread. As built: the reply is freed only after
+a call that succeeded (Microsoft documents the free for the returned
+buffer and says nothing of a failed call's pointer). After a panic of a
+look or of a report the watch ends for the life of the process and
+reports "not locked" once; two cases can still leave a lock standing:
+a look that never returns while a lock is reported, and a last report
+that panics too.
 
 This departs from every project read: Chromium, Electron, Firefox,
 KeePassXC and .NET's SystemEvents all take the session notices, and
@@ -627,7 +632,8 @@ running screen saver are not a lock by this signal (with "on resume,
 display log-on screen" the session locks when the saver ends). For
 about 9 s after an automatic log-on the flags read unlocked while the
 log-on screen was still up. A Garim started behind a lock with its
-window shown may open its camera until the first look lands. Not
+window shown may open its camera until the first look that answers
+lands. Not
 measured: an unlock typed by a user (every unlock in the run was a
 reconnect to the console), sleep and wake, fast user switching, a
 Remote Desktop connection to the same session, real hardware, a second

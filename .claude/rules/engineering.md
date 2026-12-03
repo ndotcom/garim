@@ -156,6 +156,14 @@ as with a synthetic clip, without asking:
 - It may use published benchmark images and clips for measurement,
   kept outside the repository; what may be downloaded follows each
   set's licence (`licensing.md`), and nothing of it is bundled.
+- It may download a model file, a data set or a user-level tool that a
+  measurement needs, on its own judgement and without asking, into a
+  scratch directory outside the repository (maintainer, 2026-12-04:
+  "이런 류의 측정 판단은 나의 허락 필요없음"). Each is recorded where
+  the measurement is reported, with its source, revision, size, hash
+  and licence. This is for measuring: a model is bundled only when an
+  accepted ADR names it (`licensing.md`), and nothing is installed
+  system-wide.
 - On the development Mac an agent may change system settings and click
   system permission and approval prompts (Garim's camera prompt, the
   camera extension's approval) where the work needs it. An agent types
