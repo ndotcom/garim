@@ -466,3 +466,27 @@ the system's default mode, so with the usual umask other local users
 can read it (on macOS and Windows it lies where only the user's account
 reads it); Linux is paused, and whether its file should be created
 private is decided when it resumes.
+
+## Note, 2026-12-03: a loop on an outdated choice is replaced once no reader is known
+
+A healthy loop that runs on another choice than the stored one is
+replaced by a loop on the stored choice once, on every turn of the
+keeper for five seconds (`OUTDATED_REPLACE_AFTER`; accepted for now by
+the coordinator under the maintainer's delegation, 2026-12-03, for them
+to confirm), the window was shown, no capture error stood, no reader
+kept the loop and the reader count was a known zero (the source's own
+count where it answers one, else the running loop's signals). An unknown
+count, or a read that fails, never replaces. The replacement opens the
+STORED choice, so "only a user's request opens another camera" holds:
+it is the user's pick taking effect late. A pick while an application
+reads Garim Camera leaves the loop as it is.
+
+Why five seconds and why a bound at all: a known zero can be a blip (a
+browser that stops and restarts its stream reads zero for under a second
+on macOS; on Windows a reconnecting consumer reads zero for about a
+scan), and acting on the first zero would swap the camera under a
+meeting. Waiting costs no light kept on: only the user's own preview
+shows the old camera that much longer. WirePlumber and PulseAudio act
+on an idle node after 5 s, USB autosuspend after 2 s; WirePlumber treats
+a node in error as idle, where Garim does not replace on an unknown
+count. Native meeting applications are not measured. Not tried by hand.
