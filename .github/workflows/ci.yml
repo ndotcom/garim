@@ -424,11 +424,9 @@ jobs:
       # on a real assembled bundle, not only on the check's synthetic ones.
       # The bundled host here is a debug build with the workspace's test
       # features, so this is not the release check ADR-0019 asks for,
-      # which comes with the release workflow.
-      # `--minimum report` is temporary: it stays until issue #294 settles
-      # the minimum macOS, and the check's default (failing) mode replaces
-      # it then. The bundle is unsigned and holds a debug host built with
-      # test features: it is never uploaded as an artifact.
+      # which comes with the release workflow. The bundle is unsigned and
+      # holds a debug host built with test features: it is never uploaded
+      # as an artifact.
       - name: check-bundle tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: platform/macos/scripts/tests/check-bundle-test.sh
@@ -454,11 +452,28 @@ jobs:
           xcodebuild -project platform/macos/build/GarimCamera.xcodeproj -target GarimHostBundle
           -configuration Release CODE_SIGNING_ALLOWED=NO
           SWIFT_TREAT_WARNINGS_AS_ERRORS=YES GCC_TREAT_WARNINGS_AS_ERRORS=YES build
+      # #333's two numbers, which no local test can pin (the bundle check's
+      # tests never run CMake): the host plist's minimum and the shipped
+      # extension's build target. The values are printed so a run's log
+      # shows the step ran. Two `minos` lines would mean two slices
+      # (ADR-0009: arm64 only) and fail the comparison.
+      - name: host bundle minimums
+        if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
+        run: |
+          app=platform/macos/build/HostBundle/Garim.app
+          declared="$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")"
+          echo "host plist LSMinimumSystemVersion: $declared"
+          test "$declared" = 14.0
+          ext="$app/Contents/Library/SystemExtensions/me.netwalk.garim.camera-extension.systemextension/Contents/MacOS/me.netwalk.garim.camera-extension"
+          built="$(xcrun vtool -show-build "$ext")"
+          minos="$(printf '%s\n' "$built" | awk '$1 == "minos" { print $2 }')"
+          echo "extension minos: $minos"
+          test "$minos" = 12.3
       - name: check host bundle
         if: ${{ !cancelled() && runner.os == 'macOS' && steps.host-build.outcome == 'success' }}
         run: >-
           platform/macos/scripts/check-bundle.sh platform/macos/build/HostBundle/Garim.app
-          --manifest models/MANIFEST.toml --minimum report
+          --manifest models/MANIFEST.toml
       # Loads ONNX Runtime and the model from the bundle's own places and
       # builds one detector; no camera, no window, no lock. The telemetry
       # switches are in the workflow's env (and main sets them itself).
@@ -508,7 +523,8 @@ jobs:
         with:
           args: -color
 
-  # The host bundle's scripts (issue #301). The image is shellcheck's own,
+  # The macOS scripts: the host bundle's (issue #301), and the build,
+  # signing and notarising ones. The image is shellcheck's own,
   # pinned by version and by the digest of that tag's image index; its
   # entry point is shellcheck, so the arguments are the files. A finding
   # fails the job.
@@ -519,7 +535,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: docker://koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb
         with:
-          args: platform/macos/scripts/bundle-host.sh platform/macos/scripts/check-bundle.sh platform/macos/scripts/tests/check-bundle-test.sh
+          args: platform/macos/scripts/bundle-host.sh platform/macos/scripts/check-bundle.sh platform/macos/scripts/tests/check-bundle-test.sh platform/macos/scripts/usage-string.sh platform/macos/scripts/sign.sh platform/macos/scripts/build.sh platform/macos/scripts/notarize.sh
 
   model-licenses:
     name: model asset licenses
