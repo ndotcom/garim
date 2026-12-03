@@ -298,6 +298,87 @@ fn a_late_pair_is_not_sent() {
 }
 
 #[test]
+fn a_late_pair_is_counted_by_its_age_at_take() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    // Pair 1 is taken 700 ms after its capture: late against the 100 ms
+    // limit, in bucket 1. The clock moves by at most the limit until the
+    // detector holds pair 1, so no capture-timeout pair stamped earlier
+    // turns late; one that waits through the jump to 800 is as old as
+    // pair 1 give or take the limit, so every late pair lands in bucket 1.
+    harness.deliver(1, 100);
+    harness.detector.wait_held(1);
+    harness.set_clock(800);
+    harness.detector.release();
+    let status = harness.wait_status(|status| status.late >= 1);
+    assert_eq!(status.timing.late_ages, [0, status.late, 0]);
+}
+
+#[test]
+fn a_gap_between_two_sent_pairs_is_counted_in_its_bucket() {
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    // Pair 1 is captured at 0 and taken at 100, the oldest it may be: the
+    // gap to pair 2 is 550 from the capture (bucket 1) but 450 from the
+    // take (bucket 0).
+    harness.deliver(1, 0);
+    harness.detector.wait_held(1);
+    harness.set_clock(100);
+    harness.detector.release();
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.deliver(2, 550);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    let status = harness.wait_status(|status| status.timing.gaps != [0; 3]);
+    assert_eq!(status.timing.gaps, [0, 1, 0]);
+}
+
+#[test]
+fn an_open_gap_is_counted_at_stop() {
+    let mut harness = Setup {
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    harness.deliver(1, 0);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(1));
+    harness.set_clock(1500);
+    let handle = harness.pipeline().status_handle();
+    harness.finish();
+    assert_eq!(handle.status().timing.gaps, [0, 0, 1]);
+}
+
+#[test]
+fn pairs_on_time_count_no_gap() {
+    let mut harness = Setup::default().start();
+    harness.next();
+    for n in 1..=5 {
+        harness.send(n, 100 * u64::from(n));
+    }
+    let status = harness.wait_status(|status| status.sent == 6);
+    assert_eq!(status.timing.gaps, [0; 3]);
+}
+
+#[test]
 fn a_frame_taken_before_sleep_is_not_sent_after_wake() {
     let mut harness = Setup {
         cover: script(|n| {

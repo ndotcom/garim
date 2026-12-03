@@ -2,6 +2,8 @@
 //! What the loop reports to the app: what was last sent and why, and how
 //! each stage is doing. Holds no pixel, rect, landmark or device id.
 
+use std::time::Duration;
+
 use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, StageError};
 
 /// How the inference side is doing.
@@ -94,6 +96,39 @@ pub struct Status {
     /// (`NotFeeding`, `Some`): ADR-0023, decision 3. Unlike `output`, no
     /// send's or cover's error is written here.
     pub transport_start: Option<StageError>,
+    /// How late the output thread runs, for the log.
+    pub timing: Timing,
+}
+
+/// Counts for the log of how late the loop runs; kept by the output thread.
+/// Buckets are by length: [up to 0.5 s, up to 1 s, longer or not computable].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    /// Gaps longer than `Limits::output_limit` in which no pair was sent as a
+    /// processed frame, from the last such pair's capture to the clock as the
+    /// output thread began sending the next one, or to the stop for a gap
+    /// still open then.
+    pub gaps: [u64; 3],
+    /// Ages at take of the pairs older than `output_limit` when taken.
+    pub late_ages: [u64; 3],
+}
+
+impl Timing {
+    /// No count yet: what a loop starts with.
+    pub const ZERO: Timing = Timing {
+        gaps: [0; 3],
+        late_ages: [0; 3],
+    };
+
+    /// 0 for <= 500 ms, 1 for <= 1 s, 2 for longer or `None` (an age that
+    /// cannot be computed counts as too old, as `is_late` does).
+    pub(super) fn bucket(age: Option<Duration>) -> usize {
+        match age {
+            Some(age) if age <= Duration::from_millis(500) => 0,
+            Some(age) if age <= Duration::from_secs(1) => 1,
+            _ => 2,
+        }
+    }
 }
 
 impl Status {
@@ -113,6 +148,7 @@ impl Status {
         composed: None,
         composed_frames: 0,
         transport_start: None,
+        timing: Timing::ZERO,
     };
 }
 
@@ -165,6 +201,8 @@ fn log_output_change(after: &Status, capture_timeouts: u64) {
         late = after.late,
         dropped_pairs = after.dropped_pairs,
         capture_timeouts,
+        gaps = ?after.timing.gaps,
+        late_ages = ?after.timing.late_ages,
         "output changed"
     );
 }
@@ -181,6 +219,8 @@ fn log_stop(after: &Status, capture_timeouts: u64) {
         late = after.late,
         dropped_pairs = after.dropped_pairs,
         capture_timeouts,
+        gaps = ?after.timing.gaps,
+        late_ages = ?after.timing.late_ages,
         "loop stopped"
     );
 }
@@ -189,7 +229,9 @@ fn log_stop(after: &Status, capture_timeouts: u64) {
 mod tests {
     use garim_core::{CaptureErrorKind, Fallback, PolicyOutput, Recovery, Stage, StageError};
 
-    use super::{InferenceState, Status, log_change};
+    use std::time::Duration;
+
+    use super::{InferenceState, Status, Timing, log_change};
 
     const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
     const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
@@ -217,9 +259,19 @@ mod tests {
             late: 1,
             composed: Some(PolicyOutput::Covered),
             composed_frames: 14,
+            timing: Timing {
+                gaps: [1, 0, 0],
+                late_ages: [0, 1, 0],
+            },
             ..Status::STARTING
         }
     }
+
+    /// Timing that differs from `running()`'s in every bucket.
+    const COUNTED: Timing = Timing {
+        gaps: [2, 3, 4],
+        late_ages: [5, 6, 7],
+    };
 
     /// The lines `log_change` writes, each from its message on (the time,
     /// the level and the target cut off).
@@ -244,6 +296,7 @@ mod tests {
             output: Some(SEND_FAILED),
             late: 5,
             dropped_pairs: 6,
+            timing: COUNTED,
             ..before
         };
         assert_eq!(
@@ -252,7 +305,8 @@ mod tests {
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
-                 late=5 dropped_pairs=6 capture_timeouts=7"
+                 late=5 dropped_pairs=6 capture_timeouts=7 \
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7]"
             ]
         );
     }
@@ -325,6 +379,29 @@ mod tests {
         assert!(logged(&before, &before, 8).is_empty());
     }
 
+    /// The timing counts change on frames; they ride on the existing lines.
+    #[test]
+    fn a_timing_count_alone_logs_nothing() {
+        let before = running();
+        let after = Status {
+            timing: COUNTED,
+            ..before
+        };
+        assert!(logged(&before, &after, 7).is_empty());
+    }
+
+    #[test]
+    fn a_duration_falls_in_its_bucket() {
+        let half = Duration::from_millis(500);
+        let second = Duration::from_secs(1);
+        let nano = Duration::from_nanos(1);
+        assert_eq!(Timing::bucket(Some(half)), 0);
+        assert_eq!(Timing::bucket(Some(half + nano)), 1);
+        assert_eq!(Timing::bucket(Some(second)), 1);
+        assert_eq!(Timing::bucket(Some(second + nano)), 2);
+        assert_eq!(Timing::bucket(None), 2);
+    }
+
     /// What every frame changes logs nothing.
     #[test]
     fn frames_sent_or_not_alone_log_nothing() {
@@ -358,12 +435,14 @@ mod tests {
             not_sent: 6,
             late: 7,
             dropped_pairs: 8,
+            timing: COUNTED,
             ..before
         };
         assert_eq!(
             logged(&before, &after, 9),
             [
-                "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9"
+                "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7]"
             ]
         );
     }
