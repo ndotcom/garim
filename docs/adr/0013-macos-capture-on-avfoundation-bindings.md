@@ -438,3 +438,29 @@ with `node.dont-fallback` to nothing ("defined target not found",
 GNOME Snapshot, Apple's preferred-camera API and WirePlumber's default
 substitute another device. Garim's two behaviours are those two, and
 which one applies follows whether the user chose the camera.
+
+## Amendment, 2026-12-03: the chosen camera is kept in the settings file as its id and its listed name
+
+Decided by the maintainer on 2026-12-03, asked directly with the
+alternatives (id only; name only; nothing kept, the choice lasting until
+Garim quits): the camera the user chose is kept in the settings file as
+its id AND its listed name, and a start opens it only when the listing
+made at that start holds an entry with both. Choosing the default camera
+removes the key. It is the one exception to the settings module's own
+rule that no key holds a device id; the privacy invariants are about
+frames, crops, masks and landmarks and are not amended. The value is
+never logged.
+
+What it costs, as told to the maintainer: the id is in clear in the
+file (on Windows it can hold a USB serial number; a camera's name can
+hold its owner's); a build that does not know the key carries it
+forward on every save, so after a downgrade the value stays until a
+build that knows the key chooses the default camera or the file is
+deleted; an id can contain the port, and a listed name can change with
+the system's language, so a camera moved to another port or listed
+under another name is chosen again. One cost found after the decision,
+for the maintainer's read: on Linux the settings file is created with
+the system's default mode, so with the usual umask other local users
+can read it (on macOS and Windows it lies where only the user's account
+reads it); Linux is paused, and whether its file should be created
+private is decided when it resumes.
