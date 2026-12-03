@@ -1,5 +1,5 @@
 # Rust CI: fmt, clippy -D warnings, nextest, cargo-deny, actionlint,
-# shellcheck on the host bundle's scripts, and the model licence checker
+# shellcheck on the macOS scripts, and the model licence checker
 # with its own tests. The nextest jobs first fetch ONNX Runtime with
 # scripts/fetch_onnxruntime.py (ADR-0007) and run its tests, and
 # afterwards check that ONNX Runtime produces no telemetry.
@@ -524,18 +524,38 @@ jobs:
           args: -color
 
   # The macOS scripts: the host bundle's (issue #301), and the build,
-  # signing and notarising ones. The image is shellcheck's own,
-  # pinned by version and by the digest of that tag's image index; its
-  # entry point is shellcheck, so the arguments are the files. A finding
-  # fails the job.
+  # signing and notarising ones: every tracked file under platform/macos
+  # that is named *.sh or starts with a sh or bash shebang, so a new
+  # script is linted without anyone adding it to a list. The image is
+  # shellcheck's own, pinned by version and by the digest of that tag's
+  # image index. A finding fails the job; so does finding no script.
   shellcheck:
     name: shellcheck
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: docker://koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb
-        with:
-          args: platform/macos/scripts/bundle-host.sh platform/macos/scripts/check-bundle.sh platform/macos/scripts/tests/check-bundle-test.sh platform/macos/scripts/usage-string.sh platform/macos/scripts/sign.sh platform/macos/scripts/build.sh platform/macos/scripts/notarize.sh
+      - name: shellcheck the macOS scripts
+        run: |
+          files=()
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              *.sh) files+=("$file") ;;
+              *) if head -n 1 "$file" | grep -Eq '^#! */[^ ]*/(env +)?(ba)?sh([[:space:]]|$)'; then files+=("$file"); fi ;;
+            esac
+          done < <(git ls-files -z platform/macos)
+          [ "${#files[@]}" -gt 0 ] || { echo "no shell script found under platform/macos"; exit 1; }
+          printf '%s\n' "${files[@]}"
+          docker run --rm --network none -v "$PWD:/mnt:ro" -w /mnt \
+            koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb \
+            "${files[@]}"
+      # The usage description's reader on the two real files, on every
+      # run: the macOS job reads them only when it assembles a bundle.
+      - name: the usage descriptions are readable
+        run: |
+          for language in en ko; do
+            platform/macos/scripts/usage-string.sh "i18n/$language/macos.ftl" > /dev/null
+            echo "i18n/$language/macos.ftl: accepted"
+          done
 
   model-licenses:
     name: model asset licenses
