@@ -37,8 +37,10 @@ Check, in this order, and cite file:line for each finding:
    weakened refusal, a missing `with_telemetry(false)` or a removed CI
    telemetry check or control is a blocker.
 4. Tests: new vision/render code must have a "model returns nothing" test
-   (expects the cover policy) and a "model errors/times out" test (expects
-   the neutral frame).
+   (expects the cover policy) and a "model errors or reports a timeout"
+   test (expects the neutral frame at once). The output loop's sending
+   again of an already sent frame while the model does not answer is
+   tested in `garim-app`'s pipeline tests, not per feature.
 
 Report: Blockers, then Warnings, then Notes, each with evidence and the
 smallest fix. If nothing is wrong, say so in one line and list what you
