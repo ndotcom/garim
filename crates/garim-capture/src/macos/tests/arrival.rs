@@ -5,16 +5,20 @@
 //! device), so the global counters' `passed` never moves under any test
 //! and the tests may share them across threads.
 
-use std::sync::Arc;
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
-use objc2_av_foundation::AVCaptureDeviceWasConnectedNotification;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, Sel};
+use objc2::{ClassType, ffi, msg_send, sel};
+use objc2_av_foundation::{AVCaptureDevice, AVCaptureDeviceWasConnectedNotification};
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 
 use super::super::AvFoundation;
-use super::super::arrival::{self, Slot, arrival_of, counts, dispatch, on_note};
+use super::super::arrival::{
+    self, Slot, arrival_of, counts, dispatch, is_capture_device, is_kind_of, on_note,
+};
 use super::log_count::count_warnings;
 use crate::capture::Capture;
 
@@ -27,6 +31,99 @@ fn connected(object: Option<&AnyObject>) -> Retained<NSNotification> {
     let name = unsafe { AVCaptureDeviceWasConnectedNotification };
     // SAFETY: a class method with a live name and an object or nil.
     unsafe { NSNotification::notificationWithName_object(name, object) }
+}
+
+/// The prototype of an `isKindOfClass:` implementation.
+type IsKindOfClass = extern "C-unwind" fn(&AnyObject, Sel, &AnyClass) -> Bool;
+
+/// Answers YES only when asked about `AVCaptureDevice`, as macOS 26's
+/// `AVCaptureDevice_Tundra` does.
+extern "C-unwind" fn says_capture_device(_: &AnyObject, _: Sel, class: &AnyClass) -> Bool {
+    Bool::new(std::ptr::eq(class, AVCaptureDevice::class()))
+}
+
+extern "C-unwind" fn says_no(_: &AnyObject, _: Sel, _: &AnyClass) -> Bool {
+    Bool::NO
+}
+
+/// A class under `NSObject` named `name` whose `isKindOfClass:` is
+/// `answer`, registered with the type string `b@:#` that macOS 26 gives
+/// a capture device's method and that objc2's checked send cannot parse.
+fn faking_class(name: &CStr, answer: IsKindOfClass) -> &'static AnyClass {
+    // SAFETY: a new class under a live superclass; the runtime returns
+    // NULL for a name that exists, which is checked.
+    let class = unsafe { ffi::objc_allocateClassPair(NSObject::class(), name.as_ptr(), 0) };
+    assert!(!class.is_null(), "the class name is taken");
+    // SAFETY: a function pointer of one prototype to the runtime's untyped
+    // `Imp`; callers send `isKindOfClass:` as `BOOL (id, SEL, Class)`,
+    // which is `answer`'s prototype. The type string is only what the
+    // runtime reports for the method.
+    let imp = unsafe { std::mem::transmute::<IsKindOfClass, Imp>(answer) };
+    // SAFETY: a class allocated above and not yet registered, a live
+    // selector and a NUL-terminated type string.
+    let added = unsafe { ffi::class_addMethod(class, sel!(isKindOfClass:), imp, c"b@:#".as_ptr()) };
+    assert!(added.as_bool(), "the method was not added");
+    // SAFETY: the class was allocated above and is registered once.
+    unsafe { ffi::objc_registerClassPair(class) };
+    // SAFETY: a registered class lives as long as the process.
+    unsafe { &*class }
+}
+
+/// A new instance of `class`, by `NSObject`'s `new`, whose type string is
+/// well formed.
+fn instance_of(class: &AnyClass) -> Retained<AnyObject> {
+    // SAFETY: `new` is `NSObject`'s class method, inherited by `class`.
+    unsafe { msg_send![class, new] }
+}
+
+/// An object whose class answers YES to `isKindOfClass:` for
+/// `AVCaptureDevice`. It is not a device: it is never given to
+/// `arrival_of` (the getters would be sent to it) nor posted.
+fn object_saying_capture_device() -> Retained<AnyObject> {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    instance_of(
+        CLASS.get_or_init(|| faking_class(c"GarimTestSaysCaptureDevice", says_capture_device)),
+    )
+}
+
+/// An object of the same shape whose class answers NO. Never posted: a
+/// process-wide observer would read it.
+fn object_saying_no() -> Retained<AnyObject> {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    instance_of(CLASS.get_or_init(|| faking_class(c"GarimTestSaysNo", says_no)))
+}
+
+#[test]
+fn an_object_whose_class_fakes_membership_with_an_unparsable_type_string_counts_as_a_device() {
+    assert!(is_capture_device(&object_saying_capture_device()));
+}
+
+#[test]
+fn the_faking_object_asked_about_another_class_says_no() {
+    assert!(!is_kind_of(
+        &object_saying_capture_device(),
+        NSObject::class()
+    ));
+}
+
+#[test]
+fn the_same_shape_answering_no_is_not_a_device() {
+    assert!(!is_capture_device(&object_saying_no()));
+}
+
+#[test]
+fn a_plain_object_is_not_a_device() {
+    assert!(!is_capture_device(&NSObject::new()));
+}
+
+#[test]
+fn a_note_whose_object_fakes_membership_but_answers_no_is_not_an_arrival_and_does_not_panic() {
+    let object = object_saying_no();
+    let note = connected(Some(&object));
+    assert!(!arrival_of(&note));
+    let (answer, warnings) = count_warnings(|| on_note(&note, &Slot::new(), arrival_of));
+    assert_eq!(answer, Some(false));
+    assert_eq!(warnings, 0);
 }
 
 #[test]
@@ -66,7 +163,7 @@ fn the_observer_sees_the_notification_by_its_name() {
     // SAFETY: AVFoundation's constant string.
     let name = unsafe { AVCaptureDeviceWasConnectedNotification };
     // SAFETY: a live name and object; observers of this name read the
-    // object only through a checked downcast.
+    // object only after asking its class.
     unsafe {
         NSNotificationCenter::defaultCenter().postNotificationName_object(name, Some(&object))
     };

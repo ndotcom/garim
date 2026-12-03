@@ -23,6 +23,7 @@ use objc2_av_foundation::{
 };
 use objc2_foundation::{
     NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSString,
+    NSUnderlyingErrorKey,
 };
 
 use super::choose::{is_garim_camera, kind_for_code};
@@ -213,13 +214,25 @@ impl Drop for SessionParts {
     }
 }
 
-/// The `AVFoundationErrorDomain` code inside a runtime-error notification.
-fn error_code(notification: &NSNotification) -> Option<isize> {
+/// A runtime error's code and its underlying error's code, if any.
+pub(super) type Codes = (isize, Option<isize>);
+
+/// The error's code inside a runtime-error notification and, when its user
+/// info holds an underlying `NSError`, that error's code. `None` when the
+/// notification carries no error.
+pub(super) fn error_codes(notification: &NSNotification) -> Option<Codes> {
     let info = notification.userInfo()?;
     // SAFETY: the key is AVFoundation's constant string.
     let key: &AnyObject = unsafe { AVCaptureSessionErrorKey };
     let error = info.objectForKey(key)?.downcast::<NSError>().ok()?;
-    Some(error.code())
+    // SAFETY: Foundation's constant string.
+    let underlying_key = unsafe { NSUnderlyingErrorKey };
+    let underlying = error
+        .userInfo()
+        .objectForKey(underlying_key)
+        .and_then(|value| value.downcast::<NSError>().ok())
+        .map(|underlying| underlying.code());
+    Some((error.code(), underlying))
 }
 
 /// Registers `on_note` for `name` posted by `object`, for the session
@@ -250,8 +263,15 @@ fn add_observer(
     }
 }
 
+/// Logs the codes as one warning, numbers only (a domain or a description
+/// could name the device), then fails the receivers with the code's kind.
+/// One line per notification: AVFoundation posts one when a running
+/// session fails, and the failed receivers end that session's use.
 fn on_runtime_error(shared: &Shared, _: u64, note: &NSNotification) {
-    let kind = error_code(note).map_or(CaptureErrorKind::Other, kind_for_code);
+    let codes = error_codes(note);
+    let (code, underlying) = (codes.map(|c| c.0), codes.and_then(|c| c.1));
+    tracing::warn!(?code, ?underlying, "camera session runtime error");
+    let kind = codes.map_or(CaptureErrorKind::Other, |c| kind_for_code(c.0));
     shared.fail(StageError::capture(kind));
 }
 

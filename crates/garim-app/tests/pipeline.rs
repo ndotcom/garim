@@ -2097,6 +2097,83 @@ fn a_closed_camera_keeps_the_capture_error_standing() {
     );
 }
 
+/// Stops `pipeline` on a helper thread and fails unless the stop returns
+/// within [`GUARD`].
+fn stop_within_guard(pipeline: Pipeline) {
+    let (done, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        pipeline.stop();
+        let _ = done.send(());
+    });
+    stopped
+        .recv_timeout(GUARD)
+        .expect("the stop waited out the capture timeout");
+}
+
+#[test]
+fn asking_a_loop_to_stop_ends_its_output_thread_without_a_join() {
+    let mut harness = Setup::default().start();
+    harness.send(1, 0);
+    harness.pipeline().request_stop();
+    // PACED limits: no watchdog frame or capture timeout comes within the
+    // guard, so only the request can end the output thread.
+    harness.wait_status(|status| !status.running);
+    harness.pipeline().request_stop();
+    // The feed closes, which ends the inference thread's read; the join
+    // would otherwise wait out the capture timeout.
+    drop(harness.capture.take());
+    stop_within_guard(harness.pipeline.take().unwrap());
+}
+
+#[test]
+fn asking_a_loop_to_stop_before_its_output_starts_sends_at_most_the_start_neutral_frame() {
+    let gate = Gate::default();
+    let waits = gate.clone();
+    // `start_loop` scripts the virtual camera inside `make_camera`, on the
+    // output thread: the gate holds that thread before its loop.
+    let (pipeline, mut feed) = Setup {
+        camera: Box::new(move |_| waits.wait()),
+        ..Setup::default()
+    }
+    .start_loop()
+    .unwrap();
+    gate.wait_entered();
+    pipeline.request_stop();
+    gate.open();
+    let status = pipeline
+        .wait_for_status(|status| !status.running, GUARD, 400)
+        .expect("the output thread did not end");
+    assert!(status.sent <= 1, "{status:?}");
+    let observer = feed.observer();
+    for n in 0..observer.sent() {
+        assert!(is_neutral(&observer.record(n).unwrap()), "frame {n}");
+    }
+    feed.close();
+    stop_within_guard(pipeline);
+}
+
+#[test]
+fn a_loop_inside_its_capture_read_leaves_at_the_feeds_close_once_asked_to_stop() {
+    let mut harness = Setup::default().start();
+    harness.send(1, 0);
+    let handle = harness.pipeline().status_handle();
+    harness.pipeline().request_stop();
+    // The inference thread is normally inside its read of the capture,
+    // which the request does not wake; the feed's close does. It may also
+    // not be back at its check yet when the flag lands. Either way it
+    // hands nothing over: what it reads then is the stop, not a capture
+    // error. Waited for before `stop`, whose own flag would otherwise race
+    // the read.
+    drop(harness.capture.take());
+    let status = harness.wait_status(|status| {
+        status.inference == InferenceState::Stopped || status.capture_standing.is_some()
+    });
+    assert_eq!(status.capture, None, "the stop read as a capture error");
+    assert_eq!(status.capture_standing, None);
+    stop_within_guard(harness.pipeline.take().unwrap());
+    assert_eq!(handle.status().capture, None);
+}
+
 #[test]
 fn a_panic_in_planning_leaves_the_standing_capture_error() {
     let mut harness = Setup {

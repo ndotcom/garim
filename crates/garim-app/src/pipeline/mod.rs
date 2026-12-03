@@ -302,6 +302,21 @@ impl Pipeline {
         None
     }
 
+    /// Asks the loop to stop without waiting for it: sets the stop flag
+    /// and wakes the waits the loop's own code owns. It does not join, and
+    /// it does not wake a read of the capture (`next_frame`), which ends
+    /// when the feed closes or its timeout passes. Calling it again
+    /// changes nothing. [`Pipeline::stop`] or the drop still joins.
+    /// After it, at most one attempt to send completes: one whose check of
+    /// the flag came before the flag was set (a pair's frame under its own
+    /// plan, the neutral frame, or one resend of the last sent frame), or,
+    /// if the output thread has not reached its loop yet, the start's
+    /// neutral frame. What the loop reads from the capture afterwards is
+    /// handed to nobody.
+    pub fn request_stop(&self) {
+        self.shared.request_stop();
+    }
+
     /// Stops the loop. Joins the output thread, which owns the camera, so
     /// nothing is sent after this returns. Then waits up to twice the
     /// capture timeout for the inference thread; one still inside a hung
