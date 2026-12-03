@@ -246,7 +246,7 @@ mod tests {
     fn the_window_opens_with_the_stored_camera() {
         // Both line endings, so a CRLF checkout (Windows) reads the same.
         for ending in ["\n", "\r\n"] {
-            let main = include_str!("main.rs").replace('\n', ending);
+            let main = with_ending(include_str!("main.rs"), ending);
             let file = compact_outside_tests(&main);
             let start = file.find("fnopen_window(").unwrap();
             let body = &file[start..];
@@ -257,12 +257,22 @@ mod tests {
             );
             assert!(body.contains(expected), "open_window is: {body}");
             assert!(body.contains("camera,save_path,"), "open_window is: {body}");
-            let window = include_str!("window/app.rs").replace('\n', ending);
+            let window = with_ending(include_str!("window/app.rs"), ending);
             let run = run_of(&window);
             let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
             assert!(whole, "{ending:?}: not run's whole body: {run}");
+            // A slice that missed run's closing line runs on to the end of
+            // the file: `run` is about 50 lines long.
+            let count = run.lines().count();
+            assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
             assert!(!run.contains("load_camera"), "run reads the file: {run}");
         }
+    }
+
+    /// `text` with every line ending made `ending`, whatever the checkout
+    /// gave it (LF, or CRLF on a Windows checkout).
+    fn with_ending(text: &str, ending: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', ending)
     }
 
     /// The lines of `window` from the one that starts `pub fn run(` to the

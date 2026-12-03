@@ -7134,9 +7134,9 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
     ];
     // Both line endings, so a CRLF checkout (Windows) reads the same.
     let endings = ["\n", "\r\n"];
-    let texts = sources
-        .iter()
-        .flat_map(|source| endings.map(|ending| source.replace('\n', ending)));
+    let texts = sources.iter().flat_map(|source| {
+        endings.map(|ending| source.replace("\r\n", "\n").replace('\n', ending))
+    });
     for source in texts {
         let code = code_above_the_test_module(&source);
         assert!(code.contains("fn "), "nothing above the test module");
@@ -7154,8 +7154,11 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
         assert!(!code.contains("dbg!("));
     }
     // The group's items hold labels made from names: no `Debug` to print.
-    // The lines just above the struct (its doc and attributes), by lines.
-    let lines: Vec<&str> = include_str!("../../view_model.rs").lines().collect();
+    // Every line between the end of the item before the struct and the
+    // struct (its doc, attributes, blank lines and comments, a derive split
+    // over several lines included), by lines; and no hand-written impl.
+    let view_model = include_str!("../../view_model.rs");
+    let lines: Vec<&str> = view_model.lines().collect();
     let at = lines
         .iter()
         .position(|line| line.starts_with("pub struct CameraItems"))
@@ -7163,10 +7166,11 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
     let above = lines[..at]
         .iter()
         .rev()
-        .take_while(|line| line.starts_with("///") || line.starts_with("#["));
+        .take_while(|line| line.trim_end() != "}");
     for line in above {
         assert!(!line.contains("derive"), "{line}");
     }
+    assert!(!view_model.contains("Debug for CameraItems"));
 }
 
 /// Tab visits the bar first (on macOS its one stop is Settings; the close
