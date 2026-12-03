@@ -154,6 +154,42 @@ fn the_loop_allocates_nothing_per_frame_on_the_error_paths() {
     assert_no_allocation_between_readings(&harness);
 }
 
+/// The detector holds frames 3 and `HELD` until the output thread has sent
+/// the frame before each again several times; the first hold warms the
+/// path up, the second falls inside the counted window. The limits make the
+/// output send again every 45 ms, and the held detector keeps capture
+/// timeouts out, so nothing but a pair ends a hold.
+#[test]
+fn the_loop_allocates_nothing_while_holding() {
+    const HELD: u32 = WARM + 3;
+    let mut harness = Setup {
+        detect: script(|n| {
+            if n == 3 || n == HELD {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        counter: Some(thread_allocations),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    for n in 1..=LAST {
+        harness.deliver(n, 100 * u64::from(n));
+        if n == 3 || n == HELD {
+            let holds = if n == 3 { 1 } else { 2 };
+            harness.detector.wait_held(holds);
+            let resent = harness.status_now().timing.resent;
+            harness.wait_status(|status| status.timing.resent >= resent + 5);
+            harness.detector.release();
+        }
+        harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n));
+    }
+    assert!(harness.status_now().timing.resent >= 10);
+    assert_no_allocation_between_readings(&harness);
+}
+
 #[test]
 fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
     let mut harness = Setup {

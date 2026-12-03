@@ -16,15 +16,22 @@ use std::time::Duration;
 use garim_capture::PooledFrame;
 use garim_core::{CaptureTime, CoverPlan, StageError};
 
-use super::lock;
+use super::{Settings, lock};
 
 /// A frame, or the capture error that came instead, with the plan made for
-/// it.
+/// it and what the plan was made under.
 pub(super) struct Pair {
     pub(super) frame: Result<PooledFrame, StageError>,
     pub(super) plan: CoverPlan,
     /// The frame's capture time; for an error, the clock when it arrived.
     pub(super) captured: CaptureTime,
+    /// The settings the inference thread read once for this frame: a pair
+    /// drawn under others is sent only inside the output limit and is not
+    /// sent again.
+    pub(super) settings: Settings,
+    /// `Shared::epoch` when the pair was handed over: a frame from an older
+    /// epoch is not sent again.
+    pub(super) epoch: u64,
 }
 
 /// What [`Slot::put`] gives back.
@@ -65,9 +72,9 @@ impl Slot {
     /// Puts `pair` in the slot, replacing a waiting one, and returns a plan
     /// for the inference thread: the displaced pair's, else a spare. With
     /// neither (which the count of plans rules out) the pair is not put and
-    /// its own plan comes back, so the output stays neutral by its watchdog
-    /// rather than the loop allocating or stopping. Frames are released
-    /// after the lock.
+    /// its own plan comes back, so the output holds its last frame to the
+    /// bound and then goes neutral by its limit, rather than the loop
+    /// allocating or stopping. Frames are released after the lock.
     pub(super) fn put(&self, pair: Pair) -> Returned {
         let mut state = lock(&self.state);
         if let Some(old) = state.pair.take() {
@@ -175,6 +182,8 @@ mod tests {
                         frame: Err(StageError::capture(CaptureErrorKind::Timeout)),
                         plan: inference,
                         captured: CaptureTime::from_duration(Duration::ZERO),
+                        settings: crate::settings::UserSettings::default().pipeline(false),
+                        epoch: 0,
                     };
                     inference = slot.put(pair).plan;
                 }

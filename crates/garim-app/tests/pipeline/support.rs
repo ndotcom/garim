@@ -15,7 +15,7 @@
 //! every wait only fails a test that would otherwise hang.
 
 use std::num::NonZeroU8;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -511,6 +511,10 @@ pub struct Setup {
     pub counter: Option<fn() -> u64>,
     /// The clock panics when it reads this time or later.
     pub clock_panics_at: Option<u64>,
+    /// While `true`, the clock panics when the inference thread reads it,
+    /// which it does only for a capture error: outside that thread's panic
+    /// boundary, so the thread ends.
+    pub inference_clock_panics: Arc<AtomicBool>,
     /// With `On`, the harness holds the reader and wants pictures from the
     /// start.
     pub preview: Preview,
@@ -537,6 +541,7 @@ impl Default for Setup {
             capture_size: size(),
             counter: None,
             clock_panics_at: None,
+            inference_clock_panics: Arc::new(AtomicBool::new(false)),
             preview: Preview::Off,
             thread_report: None,
         }
@@ -633,7 +638,7 @@ impl Setup {
         let mut virtual_camera = VirtualCamera::new(self.size).unwrap().with_ring(self.ring);
         (self.camera)(&mut virtual_camera);
         let observer = virtual_camera.observer();
-        let (clock, read_clock) = scripted_clock(self.clock_panics_at);
+        let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
         let output_report = self.thread_report.clone();
         let mut inference_report = self.thread_report;
         let mut make_detector = make_detector;
@@ -682,14 +687,23 @@ impl Setup {
 }
 
 /// The test's clock and the pipeline's reading of it, which panics at
-/// `panics_at` or later.
-fn scripted_clock(panics_at: Option<u64>) -> (Arc<AtomicU64>, Clock) {
+/// `panics_at` or later, and on the inference thread while
+/// `inference_panics` is set.
+fn scripted_clock(
+    panics_at: Option<u64>,
+    inference_panics: Arc<AtomicBool>,
+) -> (Arc<AtomicU64>, Clock) {
     let clock = Arc::new(AtomicU64::new(0));
     let reading = Arc::clone(&clock);
     let poison = panics_at.unwrap_or(u64::MAX);
     let read_clock: Clock = Arc::new(move || {
         let now = reading.load(Ordering::SeqCst);
         assert!(now < poison, "scripted clock panic");
+        let inference = std::thread::current().name() == Some("garim-inference");
+        assert!(
+            !(inference && inference_panics.load(Ordering::SeqCst)),
+            "scripted clock panic on the inference thread"
+        );
         at(now)
     });
     (clock, read_clock)
@@ -887,7 +901,7 @@ impl Setup {
             let _ = slot.set((virtual_camera.signals(), virtual_camera.observer()));
             Ok(virtual_camera)
         };
-        let (clock, read_clock) = scripted_clock(self.clock_panics_at);
+        let (clock, read_clock) = scripted_clock(self.clock_panics_at, self.inference_clock_panics);
         let pipeline = Pipeline::start(
             receivers.remove(0),
             self.size,
@@ -1101,6 +1115,26 @@ impl Harness {
             }
         }
         panic!("no sent frame matched");
+    }
+
+    /// The next sent frame, waiting for it, and whether the transport sent
+    /// it again rather than a frame composed for it.
+    pub fn next_resent(&mut self) -> (Sent, bool) {
+        let sent = self.next();
+        let resent = self.observer.was_resent(self.cursor - 1).unwrap();
+        (sent, resent)
+    }
+
+    /// The first sent frame from here on that was composed for its send,
+    /// skipping at most 40 that were sent again.
+    pub fn next_composed(&mut self) -> Sent {
+        for _ in 0..40 {
+            let (sent, resent) = self.next_resent();
+            if !resent {
+                return sent;
+            }
+        }
+        panic!("only frames sent again");
     }
 
     /// Skips every frame sent so far.

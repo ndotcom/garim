@@ -1,31 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The output thread: makes the camera, then composes one frame per pair,
-//! or the neutral frame when no pair comes in time, when the pair is late,
-//! or when the cover cannot be built, and hands each to the transport.
+//! or the neutral frame when the pair is a capture error, its plan is
+//! neutral, it is older than its limit, or the cover cannot be built, and
+//! hands each to the transport. While no pair comes it sends the last frame
+//! it sent again, unchanged, until that frame is older than the bound by
+//! its capture, and then, or at once when that frame may not be held, the
+//! neutral frame at the limit.
 //!
 //! It composes, previews and updates the status from the first frame
 //! whether or not the transport feeds a driver (ADR-0023); a frame counts
 //! as published only when the transport took it (`SendOutcome::Sent`).
 //! The transport is not waited for: each pass of the loop calls its
-//! `start` once, before the frame, which costs one atomic load while a
-//! present driver is fed and is a real try while not. A try per pass
-//! allocates (the device lookup) on this thread while the driver is
-//! absent; `garim-app` and `garim-vcam` are outside the hot-path rule, and
-//! the cost is measured in ADR-0023. After a start that succeeded, the
-//! first frame handed to the driver is the neutral one (ADR-0004).
+//! `start` once, before the frame or the try to send one again, which
+//! costs one atomic load while a present driver is fed and is a real try
+//! while not. A try per pass allocates (the device lookup) on this thread
+//! while the driver is absent; `garim-app` and `garim-vcam` are outside the
+//! hot-path rule, and the cost is measured in ADR-0023. After a start that
+//! succeeded, the first frame handed to the driver is the neutral one
+//! (ADR-0004).
 //!
 //! The pair is taken out of the slot before the panic boundary and lent
 //! into it, so a panic in the cover cannot lose its plan. A panicking
 //! cover is dropped and built again for the next pair; the frame it was
 //! drawing is not sent, because a staging buffer whose closure panicked
-//! yields no proof and `garim-vcam` sends nothing without one.
+//! yields no proof and `garim-vcam` sends nothing without one, and nothing
+//! is left to send again: the transport sends again only a frame whose own
+//! send ended `Sent`, and this thread forgets what it held.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use garim_capture::output_for;
 use garim_core::{
-    CaptureTime, Cover, CoverInput, Fallback, FrameMut, OutputFrame, PolicyOutput, Recovery, Stage,
-    StageError,
+    CaptureTime, Cover, CoverInput, FaceLostSetting, Fallback, FrameMut, OutputFrame, PolicyOutput,
+    Recovery, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
@@ -33,7 +41,7 @@ use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 use super::handoff::Pair;
 use super::preview::PreviewTap;
 use super::status::{InferenceState, Timing};
-use super::{Context, catch};
+use super::{Context, Limits, Settings, catch};
 
 /// What a sent frame was published as.
 type Seen = Option<(PolicyOutput, Option<Fallback>)>;
@@ -45,8 +53,8 @@ const COVER_FATAL: StageError = StageError {
     recovery: Recovery::Fatal,
 };
 
-/// What [`Fresh`] returns when its pair turned late while it was drawn:
-/// `compose` then refills the frame neutral and reports it as
+/// What [`Fresh`] returns when its pair turned older than its limit while
+/// it was drawn: `compose` then refills the frame neutral and reports it as
 /// `Fallback::CoverFailed` with this error. That is a timing drop, not a
 /// cover failure; `Status::late` counts it so the two can be told apart.
 const LATE: StageError = StageError {
@@ -54,26 +62,105 @@ const LATE: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
-/// Whether a pair captured at `captured` is too old to send. An age that
-/// cannot be computed (the clock reads earlier than the capture) counts as
-/// late, as `compose` refuses a plan from the future.
-fn is_late(context: &Context, captured: CaptureTime) -> bool {
-    too_old(
-        (context.clock)().checked_duration_since(captured),
-        context.limits.output_limit,
-    )
+/// The policy of the freeze setting, whose kept frame is never held and
+/// whose pairs are never sent past the output limit: its own bound of 60 s
+/// is not stretched.
+const FROZEN: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+
+/// What is remembered of the last frame sent from a pair while it may be
+/// sent again; no pixel. The frame's bytes stay in the transport, which
+/// alone decides that they may go out again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    /// The frame's capture time: the bound counts from it, never from a
+    /// send.
+    captured: CaptureTime,
+    /// The policy it was sealed with (`Published::policy`).
+    policy: PolicyOutput,
+    /// The settings its plan was made under.
+    settings: Settings,
+    /// The epoch its pair was handed over under.
+    epoch: u64,
 }
 
-/// The rule of [`is_late`] for an age already measured.
-fn too_old(age: Option<Duration>, limit: Duration) -> bool {
-    age.is_none_or(|age| age > limit)
+/// Whether a frame captured at `captured` is older than `limit` at `now`.
+/// An age that cannot be computed (the clock reads earlier than the
+/// capture) counts as too old, as `compose` refuses a plan from the future.
+fn too_old(now: CaptureTime, captured: CaptureTime, limit: Duration) -> bool {
+    now.checked_duration_since(captured)
+        .is_none_or(|age| age > limit)
 }
 
 /// The bucket of a gap from `prev` to `at` longer than `limit`, or one that
 /// cannot be computed; `None` for a gap within `limit`.
 fn gap(prev: CaptureTime, at: CaptureTime, limit: Duration) -> Option<usize> {
-    let since = at.checked_duration_since(prev);
-    too_old(since, limit).then(|| Timing::bucket(since))
+    too_old(at, prev, limit).then(|| Timing::bucket(at.checked_duration_since(prev)))
+}
+
+/// The shorter of `refresh` and what remains of `limit` after `waited`.
+fn next_wait(refresh: Duration, limit: Duration, waited: Duration) -> Duration {
+    refresh.min(limit.saturating_sub(waited))
+}
+
+/// What a wait for a pair that ended with none leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Timeout {
+    /// The limit since the last attempt has passed: the neutral frame.
+    Limit,
+    /// Not yet; this much has been waited since the last attempt.
+    Below(Duration),
+}
+
+/// `waited` before a wait of `wait` that ended with no pair, against
+/// `limit`.
+fn on_timeout(waited: Duration, wait: Duration, limit: Duration) -> Timeout {
+    let waited = waited.saturating_add(wait);
+    if waited >= limit {
+        Timeout::Limit
+    } else {
+        Timeout::Below(waited)
+    }
+}
+
+/// Whether `held` may be sent again, as far as this thread can tell: not a
+/// neutral frame, not the kept frame of the freeze (by the sealed policy:
+/// a freeze drawn solid may be held), made under the settings and in the
+/// epoch current now, and no neutral frame owed. Whether the frame is
+/// still inside the bound, and whether the transport still has it, are
+/// judged after this.
+fn may_hold(
+    held: &Held,
+    current: Settings,
+    epoch: u64,
+    force_neutral: bool,
+    neutral_after_start: bool,
+) -> bool {
+    held.policy != PolicyOutput::Neutral
+        && held.policy != FROZEN
+        && held.settings == current
+        && held.epoch == epoch
+        && !force_neutral
+        && !neutral_after_start
+}
+
+/// The oldest `pair` may be, by capture time, to be sent: the output limit
+/// for a plan of the freeze or one made under other settings than
+/// `current`; the bound otherwise.
+fn age_limit(limits: &Limits, pair: &Pair, current: Settings) -> Duration {
+    if pair.plan.policy() == FROZEN || pair.settings != current {
+        limits.output_limit
+    } else {
+        limits.hold_bound()
+    }
+}
+
+/// Records an attempt to send that began at `now`; whether it began more
+/// than `limit` after the attempt before it began (an age that cannot be
+/// computed counts as more; the first attempt is not late).
+fn note_attempt(last: &mut Option<CaptureTime>, now: CaptureTime, limit: Duration) -> bool {
+    let late = last.is_some_and(|prev| too_old(now, prev, limit));
+    *last = Some(now);
+    late
 }
 
 /// The cover and how to make it.
@@ -170,23 +257,50 @@ where
     }
 }
 
-/// Draws with the real cover, then checks the pair's age once more: a pair
-/// that turned late while it waited behind a slow send (a sleep, a stall)
-/// must not put its picture out after all.
+/// Draws with the real cover, then checks the pair's age once more against
+/// its limit: a pair that turned too old while it waited behind a slow send
+/// (a sleep, a stall) must not put its picture out after all.
 struct Fresh<'a, C> {
     cover: &'a mut C,
     context: &'a Context,
     captured: CaptureTime,
+    limit: Duration,
 }
 
 impl<C: Cover> Cover for Fresh<'_, C> {
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
         self.cover.cover(input, out)?;
-        if is_late(self.context, self.captured) {
+        if too_old((self.context.clock)(), self.captured, self.limit) {
             return Err(LATE);
         }
         Ok(())
     }
+}
+
+/// What `send_pair` learned of a pair before it was composed, for the
+/// counts and the hold after its send.
+#[derive(Clone, Copy)]
+struct Taken {
+    /// The clock when the pair was taken.
+    now: CaptureTime,
+    /// Older than the output limit when taken, and neither a capture error
+    /// nor a neutral plan.
+    late: bool,
+    /// The pair's plan was made under the settings current when taken.
+    current: bool,
+}
+
+/// The counts one send adds to the status besides the outcome's own.
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    /// The bucket of a gap that this sent pair closes, if one counts.
+    closed: Option<usize>,
+    /// The pair was late when taken or turned late while drawn.
+    late: bool,
+    /// The bucket of the pair's age when taken, if it was late then.
+    late_age: Option<usize>,
+    /// The pair was late when taken, was sent, and did not turn late.
+    sent_late: bool,
 }
 
 struct Output<V, C, F> {
@@ -206,11 +320,19 @@ struct Output<V, C, F> {
     /// The error of the last failed start, until a start succeeds.
     start_error: Option<StageError>,
     /// Copies each composed frame for the window, sent or not, before it
-    /// is published.
+    /// is published. A frame sent again is not offered.
     preview: Option<PreviewTap>,
     /// The capture time of the last pair the driver took as a processed
     /// frame (not neutral): where the gap `Timing::gaps` counts starts.
     last_pair: Option<CaptureTime>,
+    /// The last frame sent from a pair, while it may be sent again. Set
+    /// only by a pair the driver took whose plan was made under the
+    /// settings current when it was drawn; every other attempt, every
+    /// neutral frame and every panic of the cover clears it.
+    held: Option<Held>,
+    /// The clock when the last attempt to send began (a pair, the neutral
+    /// frame, or a frame sent again), for `Timing::late_sends`.
+    last_attempt: Option<CaptureTime>,
 }
 
 pub(super) fn run<V, C, F>(
@@ -227,36 +349,34 @@ pub(super) fn run<V, C, F>(
     let Some(camera) = make_camera_or_give_up(context, make_camera) else {
         return;
     };
-    let mut output = Output {
-        signals: camera.signals(),
-        camera,
-        covers: Covers {
-            make_cover,
-            cover: None,
-            fatal: None,
-            backoff: None,
-        },
-        force_neutral: false,
-        neutral_after_start: false,
-        start_error: None,
-        preview,
-        last_pair: None,
-    };
+    let mut output = Output::new(camera, make_cover, preview);
     output.start(context);
     output.send_neutral(context);
+    let limit = context.limits.output_limit;
+    let refresh = context.limits.refresh();
+    // Real time waited since the last attempt, counted from the waits
+    // themselves: no `Instant` is read. A wake-up delay per wait is not
+    // counted in it.
+    let mut waited = Duration::ZERO;
     while !shared.stopping() {
-        let Some(pair) = shared.slot.take(context.limits.output_limit, &shared.stop) else {
+        let interval = if output.held.is_some() {
+            refresh
+        } else {
+            limit
+        };
+        let wait = next_wait(interval, limit, waited);
+        let Some(pair) = shared.slot.take(wait, &shared.stop) else {
             if shared.stopping() {
                 break;
             }
-            output.start(context);
-            output.send_neutral(context);
-            shared.update_status(|status| status.inference = InferenceState::Unavailable);
+            // `take` returns `None` only after the whole wait.
+            waited = output.after_wait(context, on_timeout(waited, wait, limit));
             continue;
         };
         if !shared.stopping() {
             output.start(context);
             output.send_pair(context, &pair);
+            waited = Duration::ZERO;
         }
         // Shelved before the next `take`, so this thread never holds two.
         shared.slot.shelve(pair.plan);
@@ -291,6 +411,51 @@ where
     C: Cover,
     F: FnMut(RenderSettings) -> Result<C, StageError>,
 {
+    fn new(camera: V, make_cover: F, preview: Option<PreviewTap>) -> Output<V, C, F> {
+        Output {
+            signals: camera.signals(),
+            camera,
+            covers: Covers {
+                make_cover,
+                cover: None,
+                fatal: None,
+                backoff: None,
+            },
+            force_neutral: false,
+            neutral_after_start: false,
+            start_error: None,
+            preview,
+            last_pair: None,
+            held: None,
+            last_attempt: None,
+        }
+    }
+
+    /// What a wait that ended with no pair does: at the limit, exactly what
+    /// the loop did before a frame could be held (a start, the neutral
+    /// frame, inference `Unavailable`); below it, the refresh's try to send
+    /// the held frame again. Returns what has been waited since the last
+    /// attempt.
+    fn after_wait(&mut self, context: &Context, timeout: Timeout) -> Duration {
+        match timeout {
+            Timeout::Limit => {
+                self.start(context);
+                self.send_neutral(context);
+                context
+                    .shared
+                    .update_status(|status| status.inference = InferenceState::Unavailable);
+                Duration::ZERO
+            }
+            Timeout::Below(waited) => {
+                if self.refresh_tick(context) {
+                    Duration::ZERO
+                } else {
+                    waited
+                }
+            }
+        }
+    }
+
     /// The pass's one start. `Ok` while the session still reads
     /// `NotFeeding`, the value a try writes first and a send's judgement
     /// never does, means this start just succeeded: the next frame handed
@@ -341,12 +506,85 @@ where
         });
     }
 
-    fn send_pair(&mut self, context: &Context, pair: &Pair) {
-        // The one reading of the clock for the late test, the pair's age,
-        // the gap and the cover's back-off.
+    /// While a frame is held, the refresh's try to send it again. Returns
+    /// whether it attempted to send anything (the frame again, or the
+    /// neutral frame because the frame grew older than the bound).
+    ///
+    /// Nothing is sent when the frame may no longer be held: the neutral
+    /// frame then comes at the limit, counted from the last attempt.
+    fn refresh_tick(&mut self, context: &Context) -> bool {
+        let Some(held) = self.held else {
+            return false;
+        };
+        // May open a new feed, which owes the neutral frame and leaves the
+        // transport nothing to send again.
+        self.start(context);
+        let shared = &context.shared;
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        let (force, after_start) = (self.force_neutral, self.neutral_after_start);
+        if !may_hold(&held, shared.settings(), epoch, force, after_start) {
+            self.held = None;
+            return false;
+        }
         let now = (context.clock)();
-        let age = now.checked_duration_since(pair.captured);
-        if too_old(age, context.limits.output_limit) {
+        if too_old(now, held.captured, context.limits.hold_bound()) {
+            self.send_neutral(context);
+            shared.update_status(|status| status.inference = InferenceState::Unavailable);
+            return true;
+        }
+        let before = self.last_attempt;
+        let late = note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
+        let result = self.camera.resend();
+        if result == Ok(SendOutcome::NothingToSend) {
+            // Not an attempt: nothing reached the transport's driver.
+            self.held = None;
+            self.last_attempt = before;
+            return false;
+        }
+        self.note_resent(context, result, late);
+        true
+    }
+
+    /// Records a send again that reached the transport. Only `Sent` keeps
+    /// the frame held; it adds to `sent` but changes nothing of what was
+    /// published, composed or previewed: the frame is the same.
+    fn note_resent(
+        &mut self,
+        context: &Context,
+        result: Result<SendOutcome, StageError>,
+        late: bool,
+    ) {
+        let sent = result == Ok(SendOutcome::Sent);
+        if !sent {
+            self.held = None;
+        }
+        self.force_neutral = result.is_err();
+        context.shared.update_status(|status| {
+            status.composed_frames += 1;
+            status.timing.late_sends += u64::from(late);
+            if sent {
+                status.sent += 1;
+                status.timing.resent += 1;
+            }
+            if let Err(error) = result {
+                status.output = Some(error);
+            }
+        });
+    }
+
+    fn send_pair(&mut self, context: &Context, pair: &Pair) {
+        self.held = None;
+        // The one reading of the settings and of the clock for the pair's
+        // age, the gap and the cover's back-off.
+        let current = context.shared.settings();
+        let now = (context.clock)();
+        // A capture error or a neutral plan goes out neutral at once,
+        // whatever its age.
+        let immediate = pair.frame.is_err() || pair.plan.policy() == PolicyOutput::Neutral;
+        let limit = age_limit(&context.limits, pair, current);
+        let late_at_take = too_old(now, pair.captured, context.limits.output_limit);
+        if !immediate && too_old(now, pair.captured, limit) {
+            let age = now.checked_duration_since(pair.captured);
             context.shared.update_status(|status| {
                 status.late += 1;
                 status.timing.late_ages[Timing::bucket(age)] += 1;
@@ -358,31 +596,13 @@ where
             self.send_neutral(context);
             return;
         }
-        let render = context.shared.settings().render;
-        let wait = context.limits.capture_timeout;
-        let sent = catch(|| {
-            let cover = self.covers.cover_for(render, now, wait)?;
-            let mut fresh = Fresh {
-                cover,
-                context,
-                captured: pair.captured,
-            };
-            let mut seen = None;
-            let preview = &mut self.preview;
-            let result = self.camera.send_with(|loan| {
-                let id = loan.id();
-                let frame = output_for(&pair.frame, &pair.plan, &context.policy, &mut fresh, loan);
-                if let Some(tap) = preview {
-                    tap.offer(&frame);
-                }
-                let proof = frame.publish(id).ok()?;
-                seen = Some((proof.policy(), proof.fallback()));
-                Some(proof)
-            });
-            Ok((result, seen))
-        });
-        match sent {
-            Some(Ok((result, seen))) => self.note_sent(context, pair, now, result, seen),
+        let taken = Taken {
+            now,
+            late: late_at_take && !immediate,
+            current: pair.settings == current,
+        };
+        match self.compose_and_send(context, pair, current.render, now, limit) {
+            Some(Ok((result, seen))) => self.note_sent(context, pair, taken, result, seen),
             Some(Err(error)) => {
                 context
                     .shared
@@ -396,30 +616,88 @@ where
         }
     }
 
-    /// Records a pair's send that ended without a panic or a cover error.
-    /// `now` is the clock reading taken at the top of `send_pair`.
+    /// Composes `pair` with its own plan under `render` and hands it to the
+    /// transport, inside the panic boundary: `None` after a panic, an
+    /// `Err` when the cover cannot be built.
+    #[expect(
+        clippy::type_complexity,
+        reason = "the outcome of one boundary, read once by the caller"
+    )]
+    fn compose_and_send(
+        &mut self,
+        context: &Context,
+        pair: &Pair,
+        render: RenderSettings,
+        now: CaptureTime,
+        limit: Duration,
+    ) -> Option<Result<(Result<SendOutcome, StageError>, Seen), StageError>> {
+        let wait = context.limits.capture_timeout;
+        catch(|| {
+            let cover = self.covers.cover_for(render, now, wait)?;
+            let mut fresh = Fresh {
+                cover,
+                context,
+                captured: pair.captured,
+                limit,
+            };
+            let mut seen = None;
+            let preview = &mut self.preview;
+            note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
+            let result = self.camera.send_with(|loan| {
+                let id = loan.id();
+                let frame = output_for(&pair.frame, &pair.plan, &context.policy, &mut fresh, loan);
+                if let Some(tap) = preview {
+                    tap.offer(&frame);
+                }
+                let proof = frame.publish(id).ok()?;
+                seen = Some((proof.policy(), proof.fallback()));
+                Some(proof)
+            });
+            Ok((result, seen))
+        })
+    }
+
+    /// Records a pair's send that ended without a panic or a cover error,
+    /// and holds the frame when the driver took it and its plan was made
+    /// under the settings it was drawn under.
     fn note_sent(
         &mut self,
         context: &Context,
         pair: &Pair,
-        now: CaptureTime,
+        taken: Taken,
         result: Result<SendOutcome, StageError>,
         seen: Seen,
     ) {
-        if seen.is_some_and(|(_, fallback)| fallback == Some(Fallback::CoverFailed(LATE))) {
-            context.shared.update_status(|status| status.late += 1);
-        }
-        let sent_pair = result == Ok(SendOutcome::Sent)
-            && seen.is_some_and(|(policy, _)| policy != PolicyOutput::Neutral);
-        // Measured before `last_pair` moves on, and written in `record`'s
-        // one status update.
-        let closed = self
-            .last_pair
-            .filter(|_| sent_pair)
-            .and_then(|prev| gap(prev, now, context.limits.output_limit));
-        self.record(context, result, seen, true, closed);
+        let turned_late =
+            seen.is_some_and(|(_, fallback)| fallback == Some(Fallback::CoverFailed(LATE)));
+        let sent = result == Ok(SendOutcome::Sent);
+        let sent_pair = sent && seen.is_some_and(|(policy, _)| policy != PolicyOutput::Neutral);
+        let limit = context.limits.output_limit;
+        let counts = Counts {
+            // Measured before `last_pair` moves on.
+            closed: self
+                .last_pair
+                .filter(|_| sent_pair)
+                .and_then(|prev| gap(prev, taken.now, limit)),
+            late: taken.late || turned_late,
+            late_age: taken
+                .late
+                .then(|| Timing::bucket(taken.now.checked_duration_since(pair.captured))),
+            sent_late: taken.late && sent && !turned_late,
+        };
+        self.record(context, result, seen, true, counts);
         if sent_pair {
             self.last_pair = Some(pair.captured);
+        }
+        // A pair composed neutral is never held; `may_hold` refuses a
+        // neutral frame too.
+        if let Some((policy, _)) = seen.filter(|_| sent_pair && taken.current) {
+            self.held = Some(Held {
+                captured: pair.captured,
+                policy,
+                settings: pair.settings,
+                epoch: pair.epoch,
+            });
         }
     }
 
@@ -438,6 +716,9 @@ where
     }
 
     fn send_neutral(&mut self, context: &Context) {
+        self.held = None;
+        let now = (context.clock)();
+        note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
         let mut seen = None;
         let preview = &mut self.preview;
         let result = self.camera.send_with(|loan| {
@@ -450,21 +731,20 @@ where
             seen = Some((proof.policy(), proof.fallback()));
             Some(proof)
         });
-        self.record(context, result, seen, false, None);
+        self.record(context, result, seen, false, Counts::default());
     }
 
     /// Counts the outcome, and what was composed whatever the outcome. An
     /// output error is cleared only by a sent frame that was composed from a
     /// pair, not by the neutral frame sent because of it, so the report
-    /// outlives its own fallback. `closed` is the bucket of a gap that this
-    /// sent pair closes, if one counts.
+    /// outlives its own fallback.
     fn record(
         &mut self,
         context: &Context,
         result: Result<SendOutcome, StageError>,
         seen: Seen,
         composed: bool,
-        closed: Option<usize>,
+        counts: Counts,
     ) {
         self.force_neutral = result.is_err();
         if result == Ok(SendOutcome::Sent) {
@@ -472,8 +752,13 @@ where
         }
         context.shared.update_status(|status| {
             status.composed_frames += 1;
-            if let Some(bucket) = closed {
+            status.late += u64::from(counts.late);
+            status.timing.sent_late += u64::from(counts.sent_late);
+            if let Some(bucket) = counts.closed {
                 status.timing.gaps[bucket] += 1;
+            }
+            if let Some(bucket) = counts.late_age {
+                status.timing.late_ages[bucket] += 1;
             }
             if let Some((policy, _)) = seen {
                 status.composed = Some(policy);
@@ -501,11 +786,48 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
-    use garim_core::CaptureTime;
+    use garim_core::{
+        CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, FaceLostSetting,
+        FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
+        WholeFrameFill,
+    };
+    use garim_render::FrameCover;
+    use garim_vcam::fake::FakeCamera;
 
-    use super::gap;
+    use super::{
+        Held, Output, Timeout, gap, may_hold, next_wait, note_attempt, on_timeout, too_old,
+    };
+    use crate::pipeline::handoff::{Pair, Slot};
+    use crate::pipeline::{Context, Limits, Settings, Shared, lock};
+
+    const SEND_FAILED: StageError = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::Retry,
+    };
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn at(millis: u64) -> CaptureTime {
+        CaptureTime::from_duration(ms(millis))
+    }
+
+    fn settings() -> Settings {
+        crate::settings::UserSettings::default().pipeline(false)
+    }
+
+    fn held() -> Held {
+        Held {
+            captured: at(0),
+            policy: PolicyOutput::Covered,
+            settings: settings(),
+            epoch: 3,
+        }
+    }
 
     #[test]
     fn a_gap_counts_only_when_longer_than_the_limit() {
@@ -518,5 +840,172 @@ mod tests {
             Some(0)
         );
         assert_eq!(gap(prev, at(Duration::from_millis(700)), limit), Some(1));
+    }
+
+    #[test]
+    fn next_wait_is_the_shorter_of_the_refresh_and_what_remains_of_the_limit() {
+        let (refresh, limit) = (ms(45), ms(100));
+        assert_eq!(next_wait(refresh, limit, Duration::ZERO), refresh);
+        assert_eq!(next_wait(refresh, limit, ms(45)), ms(45));
+        assert_eq!(next_wait(refresh, limit, ms(90)), ms(10));
+        assert_eq!(next_wait(limit, limit, ms(30)), ms(70));
+        assert_eq!(next_wait(refresh, limit, limit), Duration::ZERO);
+        assert_eq!(next_wait(refresh, limit, ms(150)), Duration::ZERO);
+    }
+
+    #[test]
+    fn too_old_at_the_limit_is_false_one_nanosecond_later_true_and_an_uncomputable_age_is_too_old()
+    {
+        let limit = Duration::from_secs(1);
+        let captured = at(1000);
+        assert!(!too_old(captured, captured, limit));
+        assert!(!too_old(at(2000), captured, limit));
+        let later = CaptureTime::from_duration(ms(2000) + Duration::from_nanos(1));
+        assert!(too_old(later, captured, limit));
+        assert!(
+            too_old(at(999), captured, limit),
+            "a clock before the capture"
+        );
+    }
+
+    /// Each condition fails alone; with all of them met the frame may be
+    /// held, and a freeze drawn solid is sealed as the solid cover and may
+    /// be held too.
+    #[test]
+    fn may_hold_refuses_each_condition_alone() {
+        let (held, current) = (held(), settings());
+        assert!(may_hold(&held, current, 3, false, false));
+        let solid =
+            PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+        let solid = Held {
+            policy: solid,
+            ..held
+        };
+        assert!(may_hold(&solid, current, 3, false, false));
+        for policy in [
+            PolicyOutput::Neutral,
+            PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
+        ] {
+            let refused = Held { policy, ..held };
+            assert!(!may_hold(&refused, current, 3, false, false), "{policy:?}");
+        }
+        let margin = if current.margin == CoverMargin::Snug {
+            CoverMargin::Generous
+        } else {
+            CoverMargin::Snug
+        };
+        let other = Settings { margin, ..current };
+        assert!(!may_hold(&held, other, 3, false, false), "the margin");
+        assert!(!may_hold(&held, current, 4, false, false), "the epoch");
+        assert!(!may_hold(&held, current, 3, true, false), "a send error");
+        assert!(!may_hold(&held, current, 3, false, true), "a start");
+    }
+
+    #[test]
+    fn on_timeout_reaches_the_limit_only_at_the_limit() {
+        let limit = ms(100);
+        assert_eq!(
+            on_timeout(Duration::ZERO, ms(45), limit),
+            Timeout::Below(ms(45))
+        );
+        assert_eq!(on_timeout(ms(45), ms(45), limit), Timeout::Below(ms(90)));
+        assert_eq!(on_timeout(ms(90), ms(10), limit), Timeout::Limit);
+        assert_eq!(on_timeout(Duration::ZERO, limit, limit), Timeout::Limit);
+        // A refused refresh before the limit sends nothing: the wait after
+        // it is what remains of the limit.
+        let Timeout::Below(waited) = on_timeout(Duration::ZERO, ms(45), limit) else {
+            panic!("the limit at 45 ms");
+        };
+        assert_eq!(next_wait(limit, limit, waited), ms(55));
+    }
+
+    #[test]
+    fn an_attempt_later_than_the_limit_after_the_last_is_late() {
+        let limit = ms(100);
+        let mut last = None;
+        assert!(!note_attempt(&mut last, at(0), limit), "the first attempt");
+        assert!(!note_attempt(&mut last, at(100), limit));
+        assert!(note_attempt(&mut last, at(201), limit));
+        assert_eq!(last, Some(at(201)));
+        assert!(note_attempt(&mut last, at(100), limit), "a clock behind");
+    }
+
+    fn context(size: FrameSize) -> Context {
+        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        Context {
+            shared: Arc::new(Shared::new(settings(), slot)),
+            size,
+            limits: Limits {
+                capture_timeout: ms(50),
+                output_limit: ms(100),
+            },
+            policy: PolicyConfig::default(),
+            clock: Arc::new(|| at(0)),
+        }
+    }
+
+    /// The fake transport cannot be told to fail once it runs on the
+    /// output thread, so the refresh is driven here: a resend that fails
+    /// ends the hold, reports the error, and owes the neutral frame.
+    #[test]
+    fn a_resend_error_makes_the_next_frame_neutral() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None);
+        output.start(&context);
+        output.send_neutral(&context);
+        assert!(!output.force_neutral && !output.neutral_after_start);
+        // The neutral frame left the transport something to send again; a
+        // held record that may be sent again points at it.
+        output.held = Some(Held { epoch: 0, ..held() });
+        output.camera.fail_next_send(SEND_FAILED);
+        assert!(
+            output.refresh_tick(&context),
+            "a failed resend is an attempt"
+        );
+        assert!(output.force_neutral);
+        assert_eq!(output.held, None);
+        let status = lock(&context.shared.status).0;
+        assert_eq!(status.output, Some(SEND_FAILED));
+        assert_eq!((status.composed_frames, status.sent), (2, 1));
+        assert!(!output.refresh_tick(&context), "nothing is held");
+    }
+
+    /// Draws nothing; a capture error's pair never reaches it.
+    struct NoDraw;
+
+    impl Cover for NoDraw {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            Ok(())
+        }
+    }
+
+    /// A pair composed neutral (here a capture error's) that the driver
+    /// took leaves nothing held, so the loop waits for the limit, not for a
+    /// refresh. The rig cannot see this: a neutral `held` sends nothing and
+    /// changes no status, it only wakes the loop at the refresh.
+    #[test]
+    fn nothing_is_held_after_a_neutral_pair() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let cover = |_| -> Result<NoDraw, StageError> { Ok(NoDraw) };
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None);
+        output.start(&context);
+        output.send_neutral(&context);
+        let pair = Pair {
+            frame: Err(StageError::capture(CaptureErrorKind::Timeout)),
+            plan: CoverPlan::new(),
+            captured: at(0),
+            settings: settings(),
+            epoch: 0,
+        };
+        output.send_pair(&context, &pair);
+        let status = lock(&context.shared.status).0;
+        assert_eq!(
+            (status.sent, status.published),
+            (2, Some(PolicyOutput::Neutral))
+        );
+        assert_eq!(output.held, None);
     }
 }

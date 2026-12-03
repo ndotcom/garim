@@ -12,7 +12,10 @@ pub enum InferenceState {
     /// Detections are arriving.
     Running,
     /// No plan has arrived yet, a panic is being recovered from, or the
-    /// output waited longer than [`super::Limits::output_limit`] for one.
+    /// output waited longer than [`super::Limits::output_limit`] for one
+    /// with no frame it could send again, or held its last frame until it
+    /// was older than [`super::Limits::hold_bound`]. Never set while a
+    /// frame is being sent again.
     Unavailable,
     /// The detector failed (to build, or with `Fatal`); frames are neutral.
     Failed(StageError),
@@ -26,7 +29,7 @@ pub enum InferenceState {
 /// The fields are written by two threads (`capture`, `capture_standing`,
 /// `inference` and `dropped_pairs` by the inference thread, the rest by the
 /// output thread, which also sets `inference` to `Unavailable` when it
-/// waited too long for a plan), and a copy may be one
+/// waited too long for a plan or its hold ended by age), and a copy may be one
 /// update apart between them; a reader that shows the status reads it again
 /// on every repaint tick rather than reacting to one field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,21 +64,27 @@ pub struct Status {
     /// Whether the output thread runs; `false` once it ended: stopped, gave
     /// up because the camera could not be made, or ended by a panic.
     pub running: bool,
-    /// Frames the driver took.
+    /// Frames the driver took, frames sent again included.
     pub sent: u64,
     /// Of those, neutral frames.
     pub neutral_sent: u64,
     /// Frames composed but not taken (`Dropped`, `NotFeeding`,
-    /// `NothingToSend`).
+    /// `NothingToSend`); a frame sent again that was not taken is not
+    /// counted.
     pub not_sent: u64,
     /// Frame-and-plan pairs replaced in the mailbox before the output took
     /// them.
     pub dropped_pairs: u64,
-    /// Pairs sent as the neutral frame because they were older than
-    /// `Limits::output_limit` when taken, or turned so while drawn (a
-    /// sleep, a stall). The second kind also shows as `fallback`
-    /// `CoverFailed` with stage `Output`; this count is what tells such a
-    /// timing drop from a cover failure.
+    /// Pairs older than `Limits::output_limit` when taken (sent inside
+    /// `Limits::hold_bound`, or sent as the neutral frame beyond their
+    /// limit), and pairs sent as the neutral frame because they turned
+    /// older than their limit while drawn (a sleep, a stall); each pair
+    /// once. A capture error and a neutral plan are not counted, nor is a
+    /// pair late at the take that goes out neutral because a neutral frame
+    /// was owed, its cover could not be built, or its cover panicked. The
+    /// second kind also shows as `fallback` `CoverFailed` with stage
+    /// `Output`; this count is what tells such a timing drop from a cover
+    /// failure.
     pub late: u64,
     /// The policy of the last frame the output thread composed, whether or
     /// not the driver then took it: what the preview shows, so a window
@@ -83,9 +92,11 @@ pub struct Status {
     /// frame that fell back reads as `Neutral`.
     pub composed: Option<PolicyOutput>,
     /// Frames the output thread handed to the transport, whatever the
-    /// outcome (sent, not taken, or a send error); a frame whose cover
-    /// panicked is not counted. Written by that thread only, so a count
-    /// that stands still means the output thread gets no frame out
+    /// outcome (sent, not taken, or a send error), and each attempt to
+    /// send its last frame again that reached the transport, so a hold does
+    /// not read as a stopped loop; a frame whose cover panicked is not
+    /// counted. Written by that thread only, so a count that stands still
+    /// means the output thread gets no frame out
     /// (`crate::view_model::liveness`).
     pub composed_frames: u64,
     /// The error of the transport's last failed start (the virtual
@@ -109,8 +120,21 @@ pub struct Timing {
     /// output thread began sending the next one, or to the stop for a gap
     /// still open then.
     pub gaps: [u64; 3],
-    /// Ages at take of the pairs older than `output_limit` when taken.
+    /// Ages at take of the pairs older than `output_limit` when taken,
+    /// whether they were then sent (inside [`super::Limits::hold_bound`]) or
+    /// not; a capture error and a policy-neutral pair are not counted, nor
+    /// is a pair inside its limit that goes out neutral because a neutral
+    /// frame was owed, its cover could not be built, or its cover panicked.
     pub late_ages: [u64; 3],
+    /// Attempts to send the last frame again that began more than
+    /// `output_limit` after the previous attempt of any kind began, by the
+    /// loop's clock: the output thread woke late while it held a frame.
+    pub late_sends: u64,
+    /// Frames sent again that the driver took.
+    pub resent: u64,
+    /// Pairs the driver took that were older than `output_limit` when
+    /// taken and did not turn older than their limit while drawn.
+    pub sent_late: u64,
 }
 
 impl Timing {
@@ -118,10 +142,14 @@ impl Timing {
     pub const ZERO: Timing = Timing {
         gaps: [0; 3],
         late_ages: [0; 3],
+        late_sends: 0,
+        resent: 0,
+        sent_late: 0,
     };
 
     /// 0 for <= 500 ms, 1 for <= 1 s, 2 for longer or `None` (an age that
-    /// cannot be computed counts as too old, as `is_late` does).
+    /// cannot be computed counts as too old, as the output thread's age
+    /// check does).
     pub(super) fn bucket(age: Option<Duration>) -> usize {
         match age {
             Some(age) if age <= Duration::from_millis(500) => 0,
@@ -203,6 +231,9 @@ fn log_output_change(after: &Status, capture_timeouts: u64) {
         capture_timeouts,
         gaps = ?after.timing.gaps,
         late_ages = ?after.timing.late_ages,
+        late_sends = after.timing.late_sends,
+        resent = after.timing.resent,
+        sent_late = after.timing.sent_late,
         "output changed"
     );
 }
@@ -221,6 +252,9 @@ fn log_stop(after: &Status, capture_timeouts: u64) {
         capture_timeouts,
         gaps = ?after.timing.gaps,
         late_ages = ?after.timing.late_ages,
+        late_sends = after.timing.late_sends,
+        resent = after.timing.resent,
+        sent_late = after.timing.sent_late,
         "loop stopped"
     );
 }
@@ -262,15 +296,21 @@ mod tests {
             timing: Timing {
                 gaps: [1, 0, 0],
                 late_ages: [0, 1, 0],
+                late_sends: 1,
+                resent: 1,
+                sent_late: 1,
             },
             ..Status::STARTING
         }
     }
 
-    /// Timing that differs from `running()`'s in every bucket.
+    /// Timing that differs from `running()`'s in every count.
     const COUNTED: Timing = Timing {
         gaps: [2, 3, 4],
         late_ages: [5, 6, 7],
+        late_sends: 8,
+        resent: 9,
+        sent_late: 10,
     };
 
     /// The lines `log_change` writes, each from its message on (the time,
@@ -306,7 +346,7 @@ mod tests {
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
-                 gaps=[2, 3, 4] late_ages=[5, 6, 7]"
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"
             ]
         );
     }
@@ -442,7 +482,7 @@ mod tests {
             logged(&before, &after, 9),
             [
                 "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
-                 gaps=[2, 3, 4] late_ages=[5, 6, 7]"
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"
             ]
         );
     }
