@@ -38,7 +38,10 @@ use objc2_core_video::{
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_SMPTE_240M_1995,
     kCVImageBufferYCbCrMatrixKey, kCVReturnSuccess,
 };
-use objc2_foundation::{NSDictionary, NSError, NSNotificationCenter, NSNotificationName, NSString};
+use objc2_foundation::{
+    NSDictionary, NSError, NSNotification, NSNotificationCenter, NSNotificationName, NSString,
+    NSUnderlyingErrorKey,
+};
 
 use super::AvFoundation;
 use super::choose::kind_for_code;
@@ -46,12 +49,15 @@ use super::delegate::{
     LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
 };
 use super::reopen::Found;
-use super::session::{SessionParts, check_silence, new_hand_off, observe, set_delegate};
+use super::session::{
+    SessionParts, check_silence, error_codes, new_hand_off, observe, set_delegate,
+};
 use crate::capture::{Capture, CaptureRequest, DeviceId, ReopenCause};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
 use crate::handoff::{FrameReceiver, PooledFrame, hand_off, output_for};
 use crate::open_guard::OpenGuard;
+use log_count::count_warnings;
 
 // --- the counting allocator: `rust.md`'s `unsafe` rule allows test code a
 // counting `GlobalAlloc` (approved by the maintainer on 2026-11-30) ------
@@ -566,6 +572,104 @@ fn post_runtime_error(session: &AVCaptureSession, code: isize) {
     let center = NSNotificationCenter::defaultCenter();
     // SAFETY: a live name, object and dictionary.
     unsafe { center.postNotificationName_object_userInfo(name, Some(session), Some(&info)) };
+}
+
+/// A runtime error's user info: an error in AVFoundation's domain with
+/// `code` and, when given, `underlying` under `NSUnderlyingErrorKey`.
+fn runtime_error_info(code: isize, underlying: Option<&AnyObject>) -> Retained<NSDictionary> {
+    // SAFETY: AVFoundation's and Foundation's constant strings.
+    let (domain, key, underlying_key) = unsafe {
+        (
+            AVFoundationErrorDomain.unwrap(),
+            AVCaptureSessionErrorKey,
+            NSUnderlyingErrorKey,
+        )
+    };
+    let error_info = underlying
+        .map(|value| NSDictionary::<NSString, AnyObject>::from_slices(&[underlying_key], &[value]));
+    // SAFETY: a class method with a live domain and user info or none.
+    let error =
+        unsafe { NSError::errorWithDomain_code_userInfo(domain, code, error_info.as_deref()) };
+    let value: &AnyObject = &error;
+    let info = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[value]);
+    // SAFETY: an `NSDictionary`'s generic types are not checked at run
+    // time; the centre reads it as a plain dictionary.
+    unsafe { Retained::cast_unchecked(info) }
+}
+
+fn runtime_error_note(info: Option<&NSDictionary>) -> Retained<NSNotification> {
+    // SAFETY: AVFoundation's constant string.
+    let name = unsafe { AVCaptureSessionRuntimeErrorNotification };
+    // SAFETY: a class method with a live name and user info or none.
+    unsafe { NSNotification::notificationWithName_object_userInfo(name, None, info) }
+}
+
+fn plain_error(code: isize) -> Retained<NSError> {
+    // SAFETY: a class method with a live domain and no user info.
+    unsafe { NSError::errorWithDomain_code_userInfo(AVFoundationErrorDomain.unwrap(), code, None) }
+}
+
+#[test]
+fn the_error_codes_are_the_error_and_its_underlying_error() {
+    let underlying = plain_error(-12785);
+    let info = runtime_error_info(-11800, Some(&underlying));
+    assert_eq!(
+        error_codes(&runtime_error_note(Some(&info))),
+        Some((-11800, Some(-12785)))
+    );
+}
+
+#[test]
+fn an_error_without_an_underlying_error_gives_its_code_alone() {
+    let info = runtime_error_info(-11800, None);
+    assert_eq!(
+        error_codes(&runtime_error_note(Some(&info))),
+        Some((-11800, None))
+    );
+}
+
+#[test]
+fn a_note_without_user_info_gives_no_codes() {
+    assert_eq!(error_codes(&runtime_error_note(None)), None);
+}
+
+#[test]
+fn an_underlying_value_that_is_not_an_error_is_left_out() {
+    let not_an_error = NSString::from_str("not an error");
+    let info = runtime_error_info(-11800, Some(&not_an_error));
+    assert_eq!(
+        error_codes(&runtime_error_note(Some(&info))),
+        Some((-11800, None))
+    );
+}
+
+/// The line's fields (numbers only) are not read here: the counter sees
+/// the event, not what it holds.
+#[test]
+fn a_runtime_error_is_logged_once_with_its_code() {
+    let session = new_session();
+    let (shared, _receivers) = new_shared(size(64, 32), 1);
+    let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
+    parts.observers = observe(&session, None, &shared);
+    // SAFETY: AVFoundation's constant string.
+    let name = unsafe { AVCaptureSessionRuntimeErrorNotification };
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: a live name, object and dictionary.
+    let post = |info: &NSDictionary| unsafe {
+        center.postNotificationName_object_userInfo(name, Some(&session), Some(info));
+    };
+    // A pair no other test posts, so the process's last pair differs.
+    let (first, second) = (plain_error(-17001), plain_error(-17002));
+    let repeated = runtime_error_info(-11899, Some(&first));
+    let ((), warnings) = count_warnings(|| {
+        post(&repeated);
+        post(&repeated);
+    });
+    assert_eq!(warnings, 1, "the same pair again is not a second warning");
+    let changed = runtime_error_info(-11899, Some(&second));
+    let ((), warnings) = count_warnings(|| post(&changed));
+    assert_eq!(warnings, 1, "a different underlying code is a new warning");
+    parts.tear_down();
 }
 
 fn new_session() -> Retained<AVCaptureSession> {
