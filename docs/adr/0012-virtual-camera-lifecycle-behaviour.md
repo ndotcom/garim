@@ -484,10 +484,19 @@ wake, and whether the clock counts sleep; a disconnected session; fast
 user switching; a monitor unplugged with the window on it. Not fixed: a
 visible window that gets only passes without drawing is released as
 before when those passes come less than a second apart, and after sixty
-seconds when they come further apart (not seen in any row). Across a
-system sleep shorter than the bound the loop is kept (before this it
-restarted); the neutral frame after a wake comes from the pipeline's
-own error path, not from a keeper restart.
+seconds when they come further apart (not seen in any row).
+
+Across a system sleep shorter than the bound the loop is kept on Windows
+(before this, a sleep of more than about a second ended it, and the loop
+that replaced it began with a neutral frame). After the wake nothing
+from before the sleep is sent as fresh: a pair captured before it is too
+old and the neutral frame goes out in its place; but when the camera
+delivers a new frame before any timeout, that frame is processed and
+covered as usual with no neutral frame before it, as already happens on
+macOS and Linux, where the keeper's clock does not count sleep. No code
+observes sleep or wake (this ADR's "on sleep the host stops capture" is
+not built); the capture clock counting sleep on Windows is Microsoft's
+statement ("Acquiring high-resolution time stamps"), not measured here.
 
 Today's facts on Windows, unchanged by this: the loop keeps running
 behind a locked screen (measured, one run, in which a whole-process
