@@ -36,7 +36,7 @@ use super::layout::{
     FRAMES_OFFSET_PUBLISHED, FRAMES_SECTION_SIZE, HOST_BEAT_PERIOD_MS, HOST_RUNNING, HOST_STARTING,
     HOST_STOPPING, READERS_HEADER_SIZE, READERS_MAGIC, READERS_OFFSET_HOST_BEAT,
     RECORD_OFFSET_HEARTBEAT, RECORD_SIZE, ReaderMemory, SLOT_HEADER_SIZE, SLOT_OFFSET_SEQUENCE,
-    SLOT_OFFSET_STAMP, SLOT_SIZE, check_frames_header,
+    SLOT_OFFSET_STAMP, SLOT_SIZE, check_frames_header, slot_of,
 };
 use super::objects::{
     CreateError, Descriptors, FramesObject, Names, TableObjects, TransportMark, frames_sddl,
@@ -1140,6 +1140,187 @@ fn a_frame_sent_is_the_proofs_bytes() {
     assert!(reader.pixels(1) == sent);
     let stamp = reader.stamp(1);
     assert!(stamp > 0 && stamp <= sys::counter());
+}
+
+#[test]
+fn a_resend_after_a_sent_frame_sends_the_same_bytes_with_a_new_stamp() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    let (outcome, sent) = send_fill(&mut camera, 0x5A);
+    assert_eq!(outcome, Ok(SendOutcome::Sent));
+    assert!(sent.iter().all(|&b| b == 0x5A));
+    let first = reader.header(FRAMES_OFFSET_PUBLISHED);
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let second = reader.header(FRAMES_OFFSET_PUBLISHED);
+    assert_eq!(second, first + 2);
+    assert_ne!(slot_of(second), slot_of(first));
+    assert!(reader.pixels(slot_of(second)) == sent);
+    let (old, new) = (reader.stamp(slot_of(first)), reader.stamp(slot_of(second)));
+    // A whole plane is copied between the two stamps: they cannot be equal.
+    assert!(old < new && new <= sys::counter());
+}
+
+#[test]
+fn a_resend_sends_the_newest_sent_frame() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    let (first, older) = send_fill(&mut camera, 0x11);
+    let (second, newer) = send_fill(&mut camera, 0x22);
+    assert_eq!(
+        (first, second),
+        (Ok(SendOutcome::Sent), Ok(SendOutcome::Sent))
+    );
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let resent = reader.pixels(slot_of(reader.header(FRAMES_OFFSET_PUBLISHED)));
+    assert!(resent == newer);
+    assert!(resent != older);
+}
+
+#[test]
+fn a_frame_stays_resendable_after_a_resend() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    let sent = reader.header(FRAMES_OFFSET_PUBLISHED);
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), sent + 2);
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), sent + 4);
+}
+
+/// The closure writes the whole loan through `compose` and then publishes
+/// nothing: the staging buffer no longer holds the frame that was sent.
+#[test]
+fn a_resend_after_a_closure_that_wrote_and_gave_nothing_sends_nothing() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    let published = reader.header(FRAMES_OFFSET_PUBLISHED);
+    let input = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let time = CaptureTime::from_duration(Duration::ZERO);
+    let stamp = input.frame(fixed_generation(1), 0, time).stamp();
+    let plan = fake_plan(stamp, PolicyOutput::NoPerson, &[]);
+    let outcome = camera.send_with(|loan| {
+        let frame = input.frame(fixed_generation(1), 0, time);
+        let _drawn = compose(
+            frame,
+            &plan,
+            &PolicyConfig::default(),
+            &mut Fill(0x33),
+            loan,
+        );
+        None
+    });
+    assert_eq!(outcome, Ok(SendOutcome::NothingToSend));
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+}
+
+#[test]
+fn a_resend_after_nothing_to_send_sends_nothing() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.send_with(|_| None), Ok(SendOutcome::NothingToSend));
+    let published = reader.header(FRAMES_OFFSET_PUBLISHED);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+}
+
+#[test]
+fn a_resend_after_a_not_feeding_send_sends_nothing() {
+    let mut camera = camera();
+    let (outcome, sent) = send_fill(&mut camera, 0x5A);
+    assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
+    assert!(!sent.is_empty());
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+}
+
+#[test]
+fn a_resend_after_a_failed_send_sends_nothing() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    let published = reader.header(FRAMES_OFFSET_PUBLISHED);
+    camera.refuse_writes(true);
+    assert_eq!(send_neutral(&mut camera), Err(FATAL));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+    camera.refuse_writes(false);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+}
+
+#[test]
+fn a_failed_resend_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    let published = reader.header(FRAMES_OFFSET_PUBLISHED);
+    camera.refuse_writes(true);
+    assert_eq!(camera.resend(), Err(FATAL));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+    camera.refuse_writes(false);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), published);
+}
+
+#[test]
+fn a_stop_then_start_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    camera.stop();
+    assert_eq!(camera.start(), Ok(()));
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 0);
+    assert_eq!(reader.header(FRAMES_OFFSET_HOST_STATE), HOST_STARTING);
+}
+
+#[test]
+fn a_start_while_feeding_keeps_the_frame_resendable() {
+    let mut camera = camera();
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    assert_eq!(camera.start(), Ok(()));
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+}
+
+#[test]
+fn a_frame_composed_with_no_session_is_not_resent_after_a_start() {
+    let mut camera = camera();
+    let (outcome, _) = send_fill(&mut camera, 0x5A);
+    assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
+    assert_eq!(camera.start(), Ok(()));
+    let reader = FramesReader::open(camera.names());
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(reader.header(FRAMES_OFFSET_PUBLISHED), 0);
+    assert_eq!(reader.header(FRAMES_OFFSET_HOST_STATE), HOST_STARTING);
+}
+
+#[test]
+fn a_refused_or_untried_start_after_a_stop_leaves_nothing_to_resend() {
+    let mut camera = camera();
+    camera.set_now(at(0));
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    camera.stop();
+    let _held = frames_object(camera.names());
+    let creates = camera.creates();
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.creates(), creates + 1);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    camera.set_now(at(500));
+    assert_eq!(camera.start(), Err(WAIT_FOR_DEVICE));
+    assert_eq!(camera.creates(), creates + 1);
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
 }
 
 #[test]

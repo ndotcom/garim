@@ -904,8 +904,9 @@ pub const STALE_AFTER: Duration = Duration::from_secs(1);
 pub enum Liveness {
     /// No loop exists.
     NotStarted,
-    /// The loop ended, or its output thread has composed nothing for longer
-    /// than [`STALE_AFTER`] under a picture state: the window shows neither
+    /// The loop ended, or its output thread has handed nothing to the
+    /// transport (no frame, and no frame sent again) for longer than
+    /// [`STALE_AFTER`] under a picture state: the window shows neither
     /// the preview nor that state.
     Stopped,
     /// The loop runs; its status may be shown.

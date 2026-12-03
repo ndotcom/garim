@@ -1671,6 +1671,16 @@ fn nothing_to_send_writes_nothing() {
     assert_eq!(shared.writes(), 0);
 }
 
+/// The stub of issue #327: a frame sent is never sent again.
+#[test]
+fn the_linux_transport_never_resends() {
+    let (mut camera, shared) = started(device());
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    shared.clear();
+    assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+    assert_eq!(shared.writes(), 0);
+}
+
 #[test]
 fn a_foreign_proof_is_fatal() {
     let (mut camera, shared) = started(device());

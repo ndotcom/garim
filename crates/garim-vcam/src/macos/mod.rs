@@ -4,9 +4,10 @@
 //! exist from macOS 12.3; the host bundle needs macOS 14
 //! (`platform/macos/README.md`, issue #294).
 //!
-//! Each frame is composed into the private staging buffer, copied into a
-//! pool buffer with every padding byte zeroed, unlocked, wrapped in a
-//! sample stamped with host time and only then enqueued: the driver sees
+//! Each frame is composed into the private staging buffer (or sent again
+//! from it), copied into a pool buffer with every padding byte zeroed,
+//! unlocked, wrapped in a sample stamped with host time and only then
+//! enqueued: the driver sees
 //! nothing before the whole write. The reader count and presence come
 //! from a listener and a 5 s backstop on a private queue; whether the
 //! driver takes this host's frames is judged from the queue's count.
@@ -146,6 +147,51 @@ impl SinkCamera {
             }
         }
     }
+
+    /// The staging buffer and, borrowed beside it, everything a hand-off
+    /// needs, so a hand-off can run inside [`Staging::send`] and
+    /// [`Staging::resend`].
+    fn split(&mut self) -> (&mut Staging, Wire<'_>) {
+        let wire = Wire {
+            feed: self.feed.as_ref(),
+            output: &self.output,
+            clock: &self.clock,
+            now: self.now,
+            taken: &mut self.taken,
+            signals: &self.signals,
+        };
+        (&mut self.staging, wire)
+    }
+}
+
+/// What one hand-off of a picture to the feed reads and judges.
+struct Wire<'a> {
+    feed: Option<&'a Feed>,
+    output: &'a Output,
+    clock: &'a CMClock,
+    now: fn(&CMClock) -> u64,
+    taken: &'a mut Taken,
+    signals: &'a Signals,
+}
+
+impl Wire<'_> {
+    /// Hands `picture` (a proof's bytes, or the same bytes sent again) to
+    /// the feed stamped with a fresh host time, then judges the session.
+    fn deliver(self, picture: &[u8]) -> Result<SendOutcome, StageError> {
+        let Some(feed) = self.feed else {
+            return Ok(SendOutcome::NotFeeding);
+        };
+        let now = (self.now)(self.clock);
+        let count = sink::count(&feed.queue);
+        self.taken.observe(count, now);
+        let outcome = hand_off(self.output, feed, picture, count, now);
+        self.taken
+            .settle(count, outcome == Ok(SendOutcome::Sent), now);
+        let present = feed.watch.present();
+        let session = self.taken.judge(present, self.signals.readers(), now);
+        self.signals.set_session(session);
+        outcome
+    }
 }
 
 impl Sealed for SinkCamera {}
@@ -155,27 +201,25 @@ impl VirtualCamera for SinkCamera {
     /// that read the clock, whatever it returns. A full queue gives
     /// `Dropped` before presence is checked, so a send to a device that went
     /// returns `Dropped` while the queue is full, and the signals then show
-    /// `DriverAbsent`.
+    /// `DriverAbsent`. Only a hand-off that ends `Sent` leaves the frame
+    /// for [`VirtualCamera::resend`].
     fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
     {
-        let Some(proof) = self.staging.lend_and_check(make)? else {
-            return Ok(SendOutcome::NothingToSend);
-        };
-        let Some(feed) = &self.feed else {
-            return Ok(SendOutcome::NotFeeding);
-        };
-        let now = (self.now)(&self.clock);
-        let count = sink::count(&feed.queue);
-        self.taken.observe(count, now);
-        let outcome = hand_off(&self.output, feed, &proof, count, now);
-        self.taken
-            .settle(count, outcome == Ok(SendOutcome::Sent), now);
-        let present = feed.watch.present();
-        let session = self.taken.judge(present, self.signals.readers(), now);
-        self.signals.set_session(session);
-        outcome
+        let (staging, wire) = self.split();
+        staging.send(make, |proof| wire.deliver(proof.bytes()))
+    }
+
+    /// As the trait says, through the same hand-off as a send: one pool
+    /// buffer, one copy of the last sent frame with every padding byte
+    /// zeroed, a sample stamped with a fresh host time, the enqueue; a full
+    /// queue gives `Dropped`, a device that went `Err(WaitForDevice)`.
+    /// Allocates nothing of Garim's own. A resend is a real enqueue, so it
+    /// counts in the judgement of the session as a send does.
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        let (staging, wire) = self.split();
+        staging.resend(|picture| wire.deliver(picture))
     }
 
     /// Looks Garim Camera up by its UID, checks it is alive, takes its
@@ -200,11 +244,14 @@ impl VirtualCamera for SinkCamera {
     /// once, each freed when it fires. A device that goes while fed is
     /// noticed when the watch says so, by its listener or within the 5 s
     /// backstop; until then sends answer `Dropped` or `WaitForDevice`.
+    /// Every try leaves nothing to resend; the no-op keeps the frame.
     fn start(&mut self) -> Result<(), StageError> {
         if self.feed.as_ref().is_some_and(|feed| feed.watch.present()) {
             return Ok(());
         }
+        // A new feed, or none: the last sent frame went to the old one.
         self.feed = None;
+        self.staging.forget();
         self.signals.set_session(SessionState::NotFeeding);
         let opened = Feed::open(&self.uid, &self.signals);
         self.log_change(&opened);
@@ -233,9 +280,10 @@ impl VirtualCamera for SinkCamera {
     /// to its capacity of old samples, all frames of proofs, stay queued
     /// and are leaked, and only the extension's freshness gate on their
     /// presentation time keeps them from being shown late; one warning
-    /// with their count is logged.
+    /// with their count is logged. Leaves nothing to resend.
     fn stop(&mut self) {
         self.feed = None;
+        self.staging.forget();
         self.signals.set_session(SessionState::NotFeeding);
         self.signals.set_readers(ReaderCount::Unknown);
     }
@@ -251,13 +299,14 @@ impl Drop for SinkCamera {
     }
 }
 
-/// Steps 5 to 12 of a send: room, presence, a pool buffer, the copy, the
-/// unlock, the sample and the enqueue. Nothing is visible to the driver
-/// before the enqueue; every earlier failure returns the buffer unsent.
+/// Steps 5 to 12 of a send or a resend of `picture`: room, presence, a
+/// pool buffer, the copy, the unlock, the sample and the enqueue. Nothing
+/// is visible to the driver before the enqueue; every earlier failure
+/// returns the buffer unsent.
 fn hand_off(
     output: &Output,
     feed: &Feed,
-    proof: &Published<'_>,
+    picture: &[u8],
     count: usize,
     now: u64,
 ) -> Result<SendOutcome, StageError> {
@@ -269,7 +318,7 @@ fn hand_off(
     }
     let buffer = output.take_buffer()?;
     let mut locked = Locked::new(&buffer)?;
-    if !locked.fill(|region, stride| copy_picture(proof.bytes(), region, stride)) {
+    if !locked.fill(|region, stride| copy_picture(picture, region, stride)) {
         return Err(sink::RETRY);
     }
     let sample = output.sample(locked.unlock()?, now)?;

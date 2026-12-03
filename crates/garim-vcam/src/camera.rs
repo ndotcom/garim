@@ -3,10 +3,16 @@
 //! signals, and the private staging buffer every transport composes into.
 //!
 //! Invariant: the staging bytes leave [`Staging`] only as the bytes of a
-//! [`Published`] proof that was made from them; no other method reads them,
-//! so a transport in a sibling module cannot send them after a dropped proof,
-//! on [`SendOutcome::NothingToSend`], or after a panic left a cover's
-//! intermediate pixels in them.
+//! [`Published`] proof made from them, while that proof lives, or through
+//! [`Staging::resend`] as those same bytes unchanged. `resend` gives them out
+//! only after the proof's hand-off, or a resend of it, ended `Ok(Sent)`, and
+//! only while no closure has run on the buffer since, no hand-off has ended
+//! otherwise, and the transport has not stopped or opened a new feed. No
+//! other method reads them. A transport in a sibling module therefore cannot
+//! send them after a dropped proof, on `NothingToSend`, after a panic left a
+//! cover's intermediate pixels in them, or after a frame that was composed
+//! and not sent. A transport that does not support sending again always
+//! returns `Ok(NothingToSend)` from [`VirtualCamera::resend`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -52,7 +58,8 @@ pub trait VirtualCamera: Sealed {
     ///
     /// Whenever nothing is sent the driver keeps showing the last proof's
     /// frame (covered, neutral, a `NoPerson` frame, or one made under "show
-    /// as is") up to its own freshness limit, then its own placeholder.
+    /// as is") up to its own freshness limit, then its own placeholder,
+    /// unless the host sends it again with [`VirtualCamera::resend`].
     /// After an `Err` the host's next call composes the neutral frame.
     ///
     /// A panic in `make` is not caught here; it unwinds before anything is
@@ -94,6 +101,29 @@ pub trait VirtualCamera: Sealed {
     fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>;
+
+    /// Sends again, with a new stamp, exactly the bytes of the last frame
+    /// this transport sent with `Ok(Sent)` (through `send_with` or a
+    /// `resend` that ended `Ok(Sent)`). Composes nothing and offers nothing
+    /// to the host's preview. A transport that does not support sending
+    /// again always returns `Ok(NothingToSend)`.
+    ///
+    /// - `Ok(NothingToSend)`: nothing is sendable, and nothing reaches the
+    ///   driver. That is the case when the last `send_with` or `resend` did
+    ///   not end `Ok(Sent)` (`make` returned `None` or panicked, `Dropped`,
+    ///   `NotFeeding`, an `Err`), when nothing was sent yet, and after
+    ///   `stop` or a `start` that opened a new feed. A `start` that changed
+    ///   nothing while feeding keeps the frame sendable.
+    /// - `Ok(Dropped)`: the driver had no room; the frame is no longer
+    ///   sendable.
+    /// - `Err` with stage `Output`, recovery as for `send_with`; the frame
+    ///   is no longer sendable; the host's next call composes the neutral
+    ///   frame.
+    /// - `Ok(Sent)`: handed over in full, stamped now; it stays sendable.
+    ///
+    /// `Ok(NotFeeding)` is never returned: not feeding implies a stop or a
+    /// new feed, which leaves nothing sendable.
+    fn resend(&mut self) -> Result<SendOutcome, StageError>;
 
     /// Finds the driver and begins feeding it. Idempotent: while a present
     /// driver is fed it returns `Ok` at once and changes nothing. A
@@ -302,9 +332,15 @@ const WRONG_SLOT: StageError = StageError {
 
 /// A transport's staging buffer: BGRA, the output size, stride equal to the
 /// row, allocated once. Its bytes are readable only as a proof's bytes from
-/// [`Staging::lend_and_check`]; it has no other method and no `Deref`.
+/// [`Staging::lend_and_check`] or [`Staging::send`], or as those same bytes
+/// from [`Staging::resend`]; it has no other method that reads or writes
+/// them, and no `Deref`.
 pub(crate) struct Staging {
     buffer: FrameBuffer,
+    /// The buffer holds, unchanged, the bytes of the last proof whose
+    /// hand-off (or a resend of them) ended `Ok(Sent)`. The only thing
+    /// `resend` reads.
+    sendable: bool,
 }
 
 impl Staging {
@@ -313,6 +349,7 @@ impl Staging {
     pub(crate) fn new(size: FrameSize) -> Result<Staging, FrameError> {
         Ok(Staging {
             buffer: FrameBuffer::new(PixelFormat::Bgra8, size)?,
+            sendable: false,
         })
     }
 
@@ -320,10 +357,13 @@ impl Staging {
     /// transport: lends the whole buffer, runs `make` once, and returns its
     /// proof only if it was made from that buffer. The `for<'a>` bound keeps
     /// the proof inside `make`, as `std::thread::scope` keeps its scope.
+    /// Leaves nothing sendable, before `make` runs; only [`Staging::send`]
+    /// makes the buffer sendable again.
     pub(crate) fn lend_and_check<F>(&mut self, make: F) -> Result<Option<Published<'_>>, StageError>
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
     {
+        self.sendable = false;
         let loan = OutputLoan::new(self.buffer.frame_mut());
         let lent = loan.id();
         let Some(published) = make(loan) else {
@@ -336,6 +376,264 @@ impl Staging {
             return Err(WRONG_SLOT);
         }
         Ok(Some(published))
+    }
+
+    /// The one call that makes the buffer sendable: runs `make` through
+    /// [`Staging::lend_and_check`] (which clears the flag first), then
+    /// `hand_off` with the proof while it lives, and keeps the frame
+    /// sendable only when the hand-off returned `Ok(Sent)`. No proof is
+    /// `Ok(NothingToSend)` without calling `hand_off`. A panic in `make` or
+    /// in `hand_off` unwinds with nothing sendable.
+    #[cfg_attr(
+        not(any(test, feature = "fake", target_os = "macos", windows)),
+        expect(dead_code, reason = "the Linux resend is not built, issue #327")
+    )]
+    pub(crate) fn send<F, H>(&mut self, make: F, hand_off: H) -> Result<SendOutcome, StageError>
+    where
+        F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
+        H: FnOnce(&Published<'_>) -> Result<SendOutcome, StageError>,
+    {
+        // The proof borrows the whole `Staging`, so the flag is set only
+        // after it is gone.
+        let outcome = {
+            let Some(proof) = self.lend_and_check(make)? else {
+                return Ok(SendOutcome::NothingToSend);
+            };
+            hand_off(&proof)
+        };
+        self.sendable = outcome == Ok(SendOutcome::Sent);
+        outcome
+    }
+
+    /// Hands the bytes of the last frame sent `Ok(Sent)` to `hand_off`
+    /// again, the whole plane as its proof's bytes were, and keeps them
+    /// sendable only when it returned `Ok(Sent)`. While nothing is sendable
+    /// it is `Ok(NothingToSend)` and `hand_off` is not called. A panic in
+    /// `hand_off` unwinds with nothing sendable.
+    #[cfg_attr(
+        not(any(test, feature = "fake", target_os = "macos", windows)),
+        expect(dead_code, reason = "the Linux resend is not built, issue #327")
+    )]
+    pub(crate) fn resend<H>(&mut self, hand_off: H) -> Result<SendOutcome, StageError>
+    where
+        H: FnOnce(&[u8]) -> Result<SendOutcome, StageError>,
+    {
+        if !self.sendable {
+            return Ok(SendOutcome::NothingToSend);
+        }
+        self.sendable = false;
+        let outcome = hand_off(self.buffer.frame_mut().plane_mut().0);
+        self.sendable = outcome == Ok(SendOutcome::Sent);
+        outcome
+    }
+
+    /// Leaves nothing sendable: for a stop, and for a start that opens a
+    /// new feed.
+    #[cfg_attr(
+        not(any(test, feature = "fake", target_os = "macos", windows)),
+        expect(dead_code, reason = "the Linux resend is not built, issue #327")
+    )]
+    pub(crate) fn forget(&mut self) {
+        self.sendable = false;
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::time::Duration;
+
+    use garim_core::test_support::{fake_plan, fixed_generation};
+    use garim_core::{
+        CaptureTime, Cover, CoverInput, FrameMut, OutputFrame, PolicyConfig, PolicyOutput, compose,
+    };
+
+    use super::*;
+
+    const SIZE: (u32, u32) = (6, 4);
+
+    const ERROR: StageError = StageError {
+        stage: Stage::Output,
+        recovery: Recovery::Retry,
+    };
+
+    fn staging() -> Staging {
+        Staging::new(FrameSize::new(SIZE.0, SIZE.1).unwrap()).unwrap()
+    }
+
+    /// Fills the whole output with one byte, so each frame can be told apart.
+    struct Fill(u8);
+
+    impl Cover for Fill {
+        fn cover(&mut self, _: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+            out.plane_mut().0.fill(self.0);
+            Ok(())
+        }
+    }
+
+    /// Composes a `NoPerson` frame filled with `value` into the loan.
+    fn filled(value: u8) -> impl for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>> {
+        move |loan| {
+            let size = FrameSize::new(SIZE.0, SIZE.1).unwrap();
+            let input = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+            let zero = CaptureTime::from_duration(Duration::ZERO);
+            let frame = input.frame(fixed_generation(1), 0, zero);
+            let plan = fake_plan(frame.stamp(), PolicyOutput::NoPerson, &[]);
+            let id = loan.id();
+            compose(
+                frame,
+                &plan,
+                &PolicyConfig::default(),
+                &mut Fill(value),
+                loan,
+            )
+            .publish(id)
+            .ok()
+        }
+    }
+
+    fn bytes_of(value: u8) -> Vec<u8> {
+        vec![value; (SIZE.0 * SIZE.1 * 4) as usize]
+    }
+
+    /// A send of a frame filled with `value` that the driver takes.
+    fn sent(staging: &mut Staging, value: u8) {
+        let outcome = staging.send(filled(value), |_| Ok(SendOutcome::Sent));
+        assert_eq!(outcome, Ok(SendOutcome::Sent));
+    }
+
+    /// Resends, returning the bytes the hand-off saw, or `None` when it was
+    /// not called.
+    fn resent(staging: &mut Staging) -> (Result<SendOutcome, StageError>, Option<Vec<u8>>) {
+        let mut seen = None;
+        let outcome = staging.resend(|bytes| {
+            seen = Some(bytes.to_vec());
+            Ok(SendOutcome::Sent)
+        });
+        (outcome, seen)
+    }
+
+    fn nothing_sendable(staging: &mut Staging) {
+        assert_eq!(resent(staging), (Ok(SendOutcome::NothingToSend), None));
+    }
+
+    #[test]
+    fn nothing_is_sendable_before_a_send() {
+        nothing_sendable(&mut staging());
+    }
+
+    #[test]
+    fn a_sent_frame_is_resent_with_the_same_bytes() {
+        let mut staging = staging();
+        let mut handed = Vec::new();
+        let outcome = staging.send(filled(7), |proof| {
+            handed = proof.bytes().to_vec();
+            Ok(SendOutcome::Sent)
+        });
+        assert_eq!(outcome, Ok(SendOutcome::Sent));
+        assert_eq!(handed, bytes_of(7));
+        assert_eq!(resent(&mut staging), (Ok(SendOutcome::Sent), Some(handed)));
+    }
+
+    #[test]
+    fn every_ending_of_a_send_but_sent_leaves_nothing_sendable() {
+        for ending in [
+            Ok(SendOutcome::Dropped),
+            Ok(SendOutcome::NotFeeding),
+            Ok(SendOutcome::NothingToSend),
+            Err(ERROR),
+        ] {
+            let mut staging = staging();
+            sent(&mut staging, 1);
+            assert_eq!(staging.send(filled(2), |_| ending), ending);
+            nothing_sendable(&mut staging);
+        }
+        let mut staging = staging();
+        sent(&mut staging, 1);
+        assert_eq!(
+            staging.send(|_| None, |_| Ok(SendOutcome::Sent)),
+            Ok(SendOutcome::NothingToSend)
+        );
+        nothing_sendable(&mut staging);
+        sent(&mut staging, 1);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = staging.send(|_| panic!("make"), |_| Ok(SendOutcome::Sent));
+        }));
+        assert!(panicked.is_err());
+        nothing_sendable(&mut staging);
+    }
+
+    #[test]
+    fn a_closure_that_writes_then_panics_leaves_nothing_sendable() {
+        let mut staging = staging();
+        sent(&mut staging, 1);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = staging.send(
+                |loan| {
+                    let _written = OutputFrame::neutral(loan);
+                    panic!("cover")
+                },
+                |_| Ok(SendOutcome::Sent),
+            );
+        }));
+        assert!(panicked.is_err());
+        nothing_sendable(&mut staging);
+    }
+
+    #[test]
+    fn a_hand_off_that_panics_leaves_nothing_sendable() {
+        let mut staging = staging();
+        sent(&mut staging, 1);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = staging.send(filled(2), |_| panic!("hand-off"));
+        }));
+        assert!(panicked.is_err());
+        nothing_sendable(&mut staging);
+        sent(&mut staging, 3);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = staging.resend(|_| panic!("hand-off"));
+        }));
+        assert!(panicked.is_err());
+        nothing_sendable(&mut staging);
+    }
+
+    #[test]
+    fn a_resend_that_does_not_end_sent_leaves_nothing_sendable() {
+        for ending in [Ok(SendOutcome::Dropped), Err(ERROR)] {
+            let mut staging = staging();
+            sent(&mut staging, 1);
+            assert_eq!(staging.resend(|_| ending), ending);
+            nothing_sendable(&mut staging);
+        }
+    }
+
+    #[test]
+    fn a_resend_that_ends_sent_stays_sendable() {
+        let mut staging = staging();
+        sent(&mut staging, 5);
+        for _ in 0..3 {
+            assert_eq!(
+                resent(&mut staging),
+                (Ok(SendOutcome::Sent), Some(bytes_of(5)))
+            );
+        }
+    }
+
+    #[test]
+    fn forget_leaves_nothing_sendable() {
+        let mut staging = staging();
+        sent(&mut staging, 1);
+        staging.forget();
+        nothing_sendable(&mut staging);
+    }
+
+    #[test]
+    fn lend_and_check_leaves_nothing_sendable() {
+        let mut staging = staging();
+        sent(&mut staging, 1);
+        let proof = staging.lend_and_check(filled(2)).unwrap();
+        assert!(proof.is_some());
+        nothing_sendable(&mut staging);
     }
 }
 

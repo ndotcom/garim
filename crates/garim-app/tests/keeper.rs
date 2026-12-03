@@ -2302,7 +2302,11 @@ fn a_standing_error_after_frames_of_another_size_still_reopens() {
     let mut rig = rig_of(Arc::new(move |_| Setup {
         capture_size: small,
         // A short pause after the capture error, so the loop takes the
-        // frame of another size soon after it.
+        // frame of another size soon after it. The long output limit, here
+        // and in the harness's `PACED` that the other tests use, keeps any
+        // frame from being sent again inside a test; `wait_sent` reads
+        // `sent` growing as "a new frame was sent", and a resend raises that
+        // count too, so do not shorten it without revisiting those waits.
         limits: Limits {
             capture_timeout: Duration::from_millis(50),
             output_limit: Duration::from_secs(60),

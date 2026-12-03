@@ -224,6 +224,12 @@ impl VirtualCamera for LoopbackCamera {
         self.inner.send_with(make)
     }
 
+    /// Always `Ok(NothingToSend)`: sending again is not built for Linux
+    /// yet (issue #327), so this transport never holds a frame.
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        self.inner.resend()
+    }
+
     /// Takes the device: finds the one node with the label, sets the
     /// format, the module's controls and timeout image, subscribes to the
     /// usage event, maps the output buffers, writes the neutral frame into
@@ -463,6 +469,14 @@ impl<N: Nodes> Camera<N> {
             *next = (*next + 1) % buffers.get();
         }
         self.after_queue(queued)
+    }
+
+    /// A stub: nothing is ever sendable again here, so `send_with` keeps
+    /// [`Staging::lend_and_check`], which never arms the staging buffer.
+    /// The real resend is issue #327
+    /// (<https://github.com/ndotcom/garim/issues/327>).
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        Ok(SendOutcome::NothingToSend)
     }
 
     fn stop(&mut self) {

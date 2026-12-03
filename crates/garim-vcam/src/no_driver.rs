@@ -56,6 +56,11 @@ impl VirtualCamera for NoDriver {
         }
     }
 
+    /// Always `Ok(NothingToSend)`: no send ever ends `Sent`.
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        Ok(SendOutcome::NothingToSend)
+    }
+
     /// Always `Err(Output, WaitForDevice)`, at the cost of a constant: the
     /// caller's try on each pass costs nothing here.
     fn start(&mut self) -> Result<(), StageError> {
@@ -142,6 +147,18 @@ mod tests {
         }
         // Neither start nor stop writes anything.
         assert_eq!(signals.take_written(), []);
+    }
+
+    #[test]
+    fn no_driver_never_resends() {
+        let mut camera = camera();
+        let _ = camera.start();
+        let outcome = camera.send_with(|loan| {
+            let id = loan.id();
+            OutputFrame::neutral(loan).publish(id).ok()
+        });
+        assert_eq!(outcome, Ok(SendOutcome::NotFeeding));
+        assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
     }
 
     #[test]

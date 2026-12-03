@@ -59,9 +59,9 @@ const WAIT_FOR_DEVICE: StageError = StageError {
 /// that succeeds leaves `NotFeeding`, and the first frame sent makes it
 /// `Owner`. The registration is checked when a start is tried, not while
 /// feeding: a filter removed while the host feeds leaves `Owner` until the
-/// next stop. A send never
-/// gives `Dropped`: three overwriting slots always have room. A send
-/// allocates nothing. A host in an
+/// next stop. A send or a resend never
+/// gives `Dropped`: three overwriting slots always have room. A send or a
+/// resend allocates nothing. A host in an
 /// AppContainer or with a restricted token (not supported, ADR-0021)
 /// would read the namespace's access-denied as a held name. No frame
 /// byte, address, SID or table content is logged; events carry the stage,
@@ -320,26 +320,19 @@ impl VirtualCamera for SectionCamera {
     where
         F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
     {
-        let Some(proof) = self.staging.lend_and_check(make)? else {
-            return Ok(SendOutcome::NothingToSend);
-        };
-        let Some(feeding) = &mut self.feeding else {
-            return Ok(SendOutcome::NotFeeding);
-        };
-        if !feeding
-            .writer
-            .write(&mut feeding.view, proof.bytes(), sys::counter)
-        {
-            return Err(FATAL);
-        }
-        if !feeding.running {
-            FramesWriter::set_state(&feeding.view, HOST_RUNNING);
-            feeding.running = true;
-            // The start that led here found the filter registered (or this
-            // transport does not check), and a frame is handed on to it.
-            self.signals.set_session(SessionState::Owner);
-        }
-        Ok(SendOutcome::Sent)
+        let (feeding, signals) = (&mut self.feeding, &self.signals);
+        self.staging
+            .send(make, |proof| deliver(feeding, signals, proof.bytes()))
+    }
+
+    /// As the trait says; never `Dropped`. Allocates nothing. The bytes
+    /// are written into the slot after the newest with a new sequence and
+    /// stamp, as a send writes them: the slot `published` names is never
+    /// written, since a reader may be copying it.
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        let (feeding, signals) = (&mut self.feeding, &self.signals);
+        self.staging
+            .resend(|bytes| deliver(feeding, signals, bytes))
     }
 
     /// Checks the filter's registration, then creates `Frames` with the
@@ -372,6 +365,9 @@ impl VirtualCamera for SectionCamera {
         self.signals.set_session(SessionState::NotFeeding);
         let (waiting, error) = match self.open() {
             Ok(feeding) => {
+                // A frame sent to an earlier session is not this one's to
+                // send again.
+                self.staging.forget();
                 self.feeding = Some(feeding);
                 self.tries.succeeded();
                 self.waiting = Waiting::No;
@@ -392,6 +388,7 @@ impl VirtualCamera for SectionCamera {
     /// session reads `NotFeeding`. `Readers` and `Wake`, the reader
     /// watch's, are not touched. The next `start` tries at once.
     fn stop(&mut self) {
+        self.staging.forget();
         self.feeding = None;
         self.tries.forget();
         self.waiting = Waiting::No;
@@ -401,6 +398,36 @@ impl VirtualCamera for SectionCamera {
     fn signals(&self) -> Signals {
         self.signals.clone()
     }
+}
+
+/// Hands `bytes` to the feeding session, for a send and a resend alike:
+/// `NotFeeding` with none; otherwise the bytes written into the slot after
+/// the newest with a new stamp, `Err(FATAL)` when the view refuses the
+/// write. The first frame of a session writes `HOST_RUNNING` and makes the
+/// session `Owner`.
+fn deliver(
+    feeding: &mut Option<Feeding>,
+    signals: &Signals,
+    bytes: &[u8],
+) -> Result<SendOutcome, StageError> {
+    let Some(feeding) = feeding else {
+        return Ok(SendOutcome::NotFeeding);
+    };
+    #[cfg(test)]
+    if feeding.refuse_write {
+        return Err(FATAL);
+    }
+    if !feeding.writer.write(&mut feeding.view, bytes, sys::counter) {
+        return Err(FATAL);
+    }
+    if !feeding.running {
+        FramesWriter::set_state(&feeding.view, HOST_RUNNING);
+        feeding.running = true;
+        // The start that led here found the filter registered (or this
+        // transport does not check), and a frame is handed on to it.
+        signals.set_session(SessionState::Owner);
+    }
+    Ok(SendOutcome::Sent)
 }
 
 impl Drop for SectionCamera {
@@ -428,6 +455,10 @@ struct Feeding {
     /// that `Frames` is this session's. A transport that is not started has
     /// no mark, and the watch asks and looks.
     _mark: TransportMark,
+    /// Every write refused, as a view that refuses it would: the tests'
+    /// way to a failed send and a failed resend.
+    #[cfg(test)]
+    refuse_write: bool,
 }
 
 impl Feeding {
@@ -443,6 +474,8 @@ impl Feeding {
             _frames: frames,
             running: false,
             _mark: TransportMark::new(names),
+            #[cfg(test)]
+            refuse_write: false,
         })
     }
 }
@@ -485,5 +518,13 @@ impl SectionCamera {
 
     pub(super) fn names(&self) -> &Names {
         &self.names
+    }
+
+    /// Makes the current session's writes fail (or succeed again).
+    pub(super) fn refuse_writes(&mut self, refuse: bool) {
+        let Some(feeding) = &mut self.feeding else {
+            panic!("no session");
+        };
+        feeding.refuse_write = refuse;
     }
 }

@@ -301,6 +301,10 @@ impl ReadingSource {
             || Ok(NoFaces),
             |_| Ok(Grey),
             settings,
+            // Tests here read `composed_frames` growing as "a new frame was
+            // composed". That holds only because under this long limit no
+            // frame is sent again inside a test (a resend raises that count
+            // too); do not shorten it without revisiting those waits.
             Limits {
                 capture_timeout: Duration::from_secs(30),
                 output_limit: Duration::from_secs(60),
