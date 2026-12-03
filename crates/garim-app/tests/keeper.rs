@@ -217,6 +217,8 @@ struct FakeSource {
     choices: Arc<Mutex<Vec<CameraChoice>>>,
     /// How many times `cameras` was called.
     listed: Arc<AtomicU64>,
+    /// How many times `readers` was called: the keeper asks once per turn.
+    asked: Arc<AtomicU64>,
 }
 
 /// The offset of the keeper's clock from the rig's fixed start instant,
@@ -393,6 +395,7 @@ impl LoopSource for FakeSource {
     }
 
     fn readers(&self) -> Option<ReaderCount> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         if let Some((gate, armed)) = &self.faults.readers_hold
             && armed.load(Ordering::SeqCst)
         {
@@ -481,6 +484,7 @@ struct Rig {
     clock: Clock,
     choices: Arc<Mutex<Vec<CameraChoice>>>,
     listed: Arc<AtomicU64>,
+    asked: Arc<AtomicU64>,
 }
 
 fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
@@ -506,6 +510,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     let clock = Clock::default();
     let choices = Arc::new(Mutex::new(Vec::new()));
     let listed = Arc::new(AtomicU64::new(0));
+    let asked = Arc::new(AtomicU64::new(0));
     let source = FakeSource {
         attempts,
         setups,
@@ -519,6 +524,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         clock: Arc::clone(&clock),
         choices: Arc::clone(&choices),
         listed: Arc::clone(&listed),
+        asked: Arc::clone(&asked),
     };
     let offset = Arc::clone(&clock);
     let base = Instant::now();
@@ -551,6 +557,7 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         clock,
         choices,
         listed,
+        asked,
     }
 }
 
@@ -4839,4 +4846,529 @@ fn picking_the_running_choice_again_restarts_the_wait() {
     still_loop_one(&rig, "picking the running choice did not restart the wait");
     rig.advance(STEP);
     replaced(&rig);
+}
+
+// The screen's lock (`Keeper::set_locked`): while locked the window never
+// counts as shown, a reader starts nothing, and a loop a reader keeps runs
+// on; after the unlock the window counts again only from its next drawn
+// pass. The tests whose name says "both stall settings" run on a keeper
+// without a stall bound and on one with Windows' bound.
+
+impl Rig {
+    fn lock(&self) {
+        self.answers(|keeper| keeper.set_locked(true));
+    }
+
+    fn unlock(&self) {
+        self.answers(|keeper| keeper.set_locked(false));
+    }
+
+    /// Turns the keeper took so far: it asks the source's `readers` once
+    /// per turn.
+    fn turns_taken(&self) -> u64 {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+const STALL_SETTINGS: [Option<Duration>; 2] = [None, Some(STALL)];
+
+/// Loop 1 runs for the window alone, after a drawn pass on the rig's clock,
+/// and a lock stops it.
+fn locked_after_a_drawn_loop(stall_bound: Option<Duration>) -> Rig {
+    let mut rig = stalling_rig(stall_bound, starting());
+    rig.drawn_and_running();
+    rig.lock();
+    rig.stopped();
+    rig
+}
+
+#[test]
+fn a_lock_stops_a_loop_only_the_window_keeps_within_a_turn() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.lock();
+    rig.wait_turn();
+    assert_eq!(rig.view().phase, Phase::Idle, "the lock kept the loop");
+    assert_eq!(rig.closed(), 1);
+    rig.turns(5);
+    assert_eq!((rig.starts(), rig.view().phase), (1, Phase::Idle));
+}
+
+/// Both stall settings.
+#[test]
+fn drawn_passes_behind_a_lock_do_not_show_the_window() {
+    for stall_bound in STALL_SETTINGS {
+        let rig = locked_after_a_drawn_loop(stall_bound);
+        for _ in 0..6 {
+            rig.advance(LOGIC_GAP);
+            rig.full_pass();
+            rig.wait_turn();
+        }
+        rig.show();
+        rig.turns(2);
+        assert_eq!(rig.starts(), 1, "{stall_bound:?}");
+        assert_eq!(rig.view().phase, Phase::Idle, "{stall_bound:?}");
+    }
+}
+
+/// Both stall settings. Passes drawn behind the lock, one dated an hour
+/// ahead, are not the window's return.
+#[test]
+fn an_unlock_shows_the_window_only_from_its_next_drawn_pass() {
+    for stall_bound in STALL_SETTINGS {
+        let rig = locked_after_a_drawn_loop(stall_bound);
+        rig.full_pass();
+        rig.show();
+        rig.unlock();
+        rig.turns(3);
+        assert_eq!(
+            rig.starts(),
+            1,
+            "an old pass showed the window: {stall_bound:?}"
+        );
+        rig.full_pass();
+        rig.running(2);
+    }
+}
+
+/// Both stall settings: the lock and the unlock land while a turn that saw
+/// the window shown is held.
+#[test]
+fn a_lock_and_unlock_between_two_turns_needs_a_drawn_pass() {
+    for stall_bound in STALL_SETTINGS {
+        let gate = Gate::default();
+        let mut rig = rig_with_faults(Faults {
+            stall_bound,
+            keeps_gate: Some(gate.clone()),
+            ..Faults::default()
+        });
+        rig.full_pass();
+        rig.running(1);
+        rig.feed();
+        gate.wait_entered();
+        rig.lock();
+        rig.unlock();
+        gate.open();
+        rig.stopped();
+        rig.turns(2);
+        assert_eq!(rig.starts(), 1, "{stall_bound:?}");
+        rig.full_pass();
+        rig.running(2);
+    }
+}
+
+/// The counted path (macOS).
+#[test]
+fn a_lock_keeps_a_loop_a_reader_keeps() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.lock();
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.closed(), 0);
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.advance(PAST);
+    rig.turns(3);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "a returning reader started a loop behind the lock"
+    );
+}
+
+/// The path with no count (Windows, Linux): the loop's signals keep it.
+#[test]
+fn a_lock_keeps_a_loop_its_signals_keep() {
+    let readers = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::clone(&readers)),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.lock();
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.closed(), 0);
+    *readers.lock().unwrap() = ReaderCount::Known(0);
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+}
+
+/// A never-shown counted rig, locked, whose count then went from a known
+/// zero to one, past the spacing.
+fn a_reader_arrived_behind_a_lock() -> Rig {
+    let rig = reader_rig(ReaderCount::Known(0));
+    rig.turns(2);
+    rig.lock();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.advance(PAST);
+    rig
+}
+
+#[test]
+fn a_reader_arriving_behind_a_lock_starts_nothing() {
+    let rig = a_reader_arrived_behind_a_lock();
+    rig.turns(5);
+    assert_eq!(rig.starts(), 0, "a reader started a loop behind the lock");
+    assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+#[test]
+fn a_count_that_stands_at_the_unlock_starts_the_loop_for_the_reader() {
+    let mut rig = a_reader_arrived_behind_a_lock();
+    rig.turns(2);
+    rig.unlock();
+    rig.running(1);
+    rig.feed();
+    assert_eq!(rig.starts(), 1);
+    // The start was a reader's: the next new demand waits for the spacing.
+    rig.readers_now(ReaderCount::Known(0));
+    rig.stopped();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "the unlock's start was not spaced as a reader's"
+    );
+}
+
+#[test]
+fn a_lock_with_an_unknown_count_releases() {
+    let mut rig = reader_rig(ReaderCount::Unknown);
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.lock();
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+}
+
+#[test]
+fn an_unlock_rearms_a_failed_start_like_unminimising() {
+    let rig = rig_attempting(failing_once());
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.lock();
+    rig.turns(3);
+    rig.unlock();
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1, "started before a drawn pass");
+    rig.show();
+    rig.running(1);
+    assert_eq!(rig.starts(), 2);
+}
+
+/// A loop that died by itself while the window was not shown: neither the
+/// lock nor the unlock and the window's return re-arm it; the user does.
+#[test]
+fn an_unlock_does_not_rearm_a_loop_that_died_by_itself() {
+    let rig = reader_loop_died_with(OUTPUT_FATAL, false);
+    rig.advance(PAST);
+    rig.lock();
+    rig.turns(2);
+    rig.unlock();
+    rig.show();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the unlock restarted a dead loop");
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// A failed start that stands with a reader's count, the window shown at
+/// the lock: the lock ends the window's demand as hiding it does, so the
+/// unlock starts it for the reader, without a drawn pass.
+#[test]
+fn an_unlock_rearms_a_failed_start_for_a_standing_count() {
+    let rig = reader_rig_attempting(
+        Arc::new(|k| match k {
+            0 | 1 => Attempt::Fail(ABSENT),
+            _ => Attempt::Start,
+        }),
+        ReaderCount::Known(1),
+    );
+    rig.wait(|view| view.start_error.is_some());
+    // The window's return re-arms the reader's failed start: it fails again.
+    rig.show();
+    rig.wait(|_| rig.starts() == 2);
+    rig.lock();
+    rig.advance(PAST);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 2, "started behind the lock");
+    rig.unlock();
+    rig.running(1);
+    assert_eq!(rig.starts(), 3);
+}
+
+/// Both stall settings. Two locks are one (one stop, and the unlock and a
+/// drawn pass start again); a second unlock is nothing (the loop the
+/// window keeps runs on).
+#[test]
+fn set_locked_twice_is_once() {
+    for stall_bound in STALL_SETTINGS {
+        let mut rig = stalling_rig(stall_bound, starting());
+        rig.drawn_and_running();
+        rig.lock();
+        rig.lock();
+        rig.stopped();
+        rig.unlock();
+        rig.turns(2);
+        assert_eq!(rig.starts(), 1, "{stall_bound:?}");
+        rig.full_pass();
+        rig.running(2);
+        rig.unlock();
+        rig.turns(3);
+        let view = rig.view();
+        assert_eq!(
+            (view.phase, view.generation, rig.starts()),
+            (Phase::Running, 2, 2),
+            "a second unlock hid the window: {stall_bound:?}"
+        );
+    }
+}
+
+#[test]
+fn set_locked_false_without_a_lock_changes_nothing() {
+    for stall_bound in STALL_SETTINGS {
+        let mut rig = stalling_rig(stall_bound, starting());
+        rig.drawn_and_running();
+        rig.unlock();
+        rig.keeps_loop_one();
+    }
+}
+
+#[test]
+fn the_outdated_replacement_waits_for_the_unlock() {
+    let rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.lock();
+    rig.stopped();
+    assert_eq!(rig.closed(), 1);
+    no_further_start(&rig, 1);
+    rig.unlock();
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1);
+    rig.show();
+    let view = rig.running(2);
+    assert!(!view.camera_outdated);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn a_lock_during_a_start_stops_the_loop_when_the_start_returns() {
+    let mut rig = rig_attempting(Arc::new(|_| Attempt::HoldThenStart));
+    rig.show();
+    rig.gate.wait_entered();
+    rig.lock();
+    rig.gate.open();
+    rig.feed();
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.generation == 1);
+    assert_eq!(view.start_error, None, "the stop recorded a failure");
+    assert_eq!(rig.closed(), 1);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// macOS, the window hidden: a reader's start already running at the lock
+/// returns into it, and its reader keeps the loop.
+#[test]
+fn a_reader_start_in_progress_at_the_lock_is_kept_by_its_reader() {
+    let mut rig =
+        reader_rig_attempting(Arc::new(|_| Attempt::HoldThenStart), ReaderCount::Known(1));
+    rig.gate.wait_entered();
+    rig.lock();
+    rig.gate.open();
+    rig.running(1);
+    rig.feed();
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 1));
+    assert_eq!(rig.closed(), 0);
+}
+
+#[test]
+fn a_lock_with_the_window_hidden_and_nothing_running_steps_no_epoch() {
+    let rig = reader_rig_attempting(failing_once(), ReaderCount::Known(1));
+    rig.wait(|view| view.start_error.is_some());
+    rig.advance(PAST);
+    rig.lock();
+    rig.turns(2);
+    rig.unlock();
+    rig.turns(3);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "the lock re-armed the reader's failed start"
+    );
+}
+
+#[test]
+fn not_shown_during_a_lock_then_unlock_starts_only_at_a_drawn_pass() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.lock();
+    rig.stopped();
+    not_shown_on_every_turn(&rig, 3);
+    rig.unlock();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "started before a drawn pass");
+    rig.show();
+    rig.running(2);
+}
+
+/// Each drawn pass behind the lock is followed by a wait for the keeper's
+/// next turn: a pass that woke the keeper makes that turn at once, so the
+/// turns would outrun the ticks; a pass that does not leaves the keeper to
+/// its tick, at most one turn per [`TICK`].
+#[test]
+fn drawn_passes_behind_a_lock_do_not_wake_the_keeper() {
+    let rig = locked_after_a_drawn_loop(None);
+    rig.wait_turn();
+    let (turns, began) = (rig.turns_taken(), Instant::now());
+    for _ in 0..20 {
+        let before = rig.turns_taken();
+        rig.full_pass();
+        rig.keeper()
+            .wait_for_view(|_| rig.turns_taken() > before, LOOKS)
+            .expect("the keeper took no turn");
+    }
+    let taken = rig.turns_taken() - turns;
+    let ticks = (began.elapsed().as_nanos() / TICK.as_nanos()) as u64;
+    assert!(
+        taken <= ticks + 1,
+        "{taken} turns in {ticks} ticks: the passes woke the keeper"
+    );
+}
+
+/// A loop a reader keeps that dies behind the lock is a loop that died
+/// while the window was not shown: the unlock and the window's return
+/// leave it to the user's retry, on the counted path and on the path with
+/// no count.
+#[test]
+fn a_reader_kept_loop_that_dies_behind_a_lock_waits_for_the_users_retry() {
+    let counted = Faults {
+        demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        session: Some(Arc::new(Mutex::new(SessionState::Owner))),
+        ..Faults::default()
+    };
+    for faults in [counted, signals_reader()] {
+        let mut rig = dying_loops_rig(faults);
+        rig.show();
+        rig.running(1);
+        rig.feed();
+        rig.wait_sent(1);
+        rig.wait(|view| view.readers == ReaderCount::Known(1));
+        rig.lock();
+        rig.turns(2);
+        assert_eq!(
+            rig.view().phase,
+            Phase::Running,
+            "the reader did not keep it"
+        );
+        rig.last_feed().deliver(1, 1000);
+        rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+        rig.unlock();
+        rig.show();
+        rig.turns(3);
+        assert_eq!(rig.starts(), 1, "the unlock restarted a dead loop");
+        rig.retry(RetryCause::User);
+        rig.running(2);
+    }
+}
+
+/// Shows the window, lets a reader keep loop 1, locks, and lets the loop
+/// die behind the lock.
+fn died_behind_a_lock(faults: Faults) -> Rig {
+    let mut rig = dying_loops_rig(faults);
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.lock();
+    rig.turns(2);
+    rig.last_feed().deliver(1, 1000);
+    rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    rig
+}
+
+/// The counted path: passes drawn behind the lock, each followed by the
+/// window's `not_shown`, end no demand (the lock ended it), so the loop
+/// that died there still waits for the user after the unlock.
+#[test]
+fn not_shown_after_a_pass_drawn_behind_a_lock_rearms_nothing() {
+    let rig = died_behind_a_lock(Faults {
+        demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+        session: Some(Arc::new(Mutex::new(SessionState::Owner))),
+        ..Faults::default()
+    });
+    for _ in 0..3 {
+        rig.full_pass();
+        rig.keeper().not_shown();
+        rig.wait_turn();
+    }
+    rig.unlock();
+    rig.full_pass();
+    rig.turns(3);
+    assert_eq!(
+        rig.starts(),
+        1,
+        "a not_shown behind the lock re-armed a dead loop"
+    );
+    rig.retry(RetryCause::User);
+    rig.running(2);
+}
+
+/// The path with no count: every `not_shown` ends a demand there, behind a
+/// lock as anywhere, so a window that goes on calling it re-arms the loop
+/// that died behind the lock, as it re-arms one that died unseen today.
+#[test]
+fn not_shown_behind_a_lock_rearms_a_dead_loop_on_a_source_with_no_count() {
+    let rig = died_behind_a_lock(signals_reader());
+    not_shown_on_every_turn(&rig, 3);
+    rig.unlock();
+    rig.turns(2);
+    assert_eq!(rig.starts(), 1, "started before a drawn pass");
+    rig.full_pass();
+    rig.running(2);
+}
+
+/// The app's own switch is not the lock's: off before the lock, still off
+/// after the unlock.
+#[test]
+fn reader_starts_switched_off_before_a_lock_stay_off_after_the_unlock() {
+    let rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+        Faults {
+            reader_starts_off: true,
+            ..Faults::default()
+        },
+    );
+    rig.turns(2);
+    rig.lock();
+    rig.readers_now(ReaderCount::Known(1));
+    rig.advance(PAST);
+    rig.unlock();
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "the unlock turned reader starts on");
+    rig.keeper().allow_reader_starts(true);
+    rig.running(1);
 }
