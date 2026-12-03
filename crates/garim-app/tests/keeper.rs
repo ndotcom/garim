@@ -120,6 +120,10 @@ struct Faults {
     stray_reopening: bool,
     /// Every camera's drop waits at this gate before it closes the camera.
     camera_drop_hold: Option<Gate>,
+    /// Every camera's drop waits at this gate after it closed the camera:
+    /// the keeper is held inside its close while the loop sees the closed
+    /// feed.
+    camera_closed_hold: Option<Gate>,
     /// What `access` answers; the test may change it between starts.
     access: Arc<Mutex<Option<Access>>>,
     /// What start `k` stores in `access` before it does anything else, as
@@ -184,6 +188,7 @@ struct CameraGuard {
     closed: Closed,
     panics: bool,
     hold: Option<Gate>,
+    after_close: Option<Gate>,
 }
 
 impl Drop for CameraGuard {
@@ -192,6 +197,9 @@ impl Drop for CameraGuard {
             gate.wait();
         }
         self.capture.close();
+        if let Some(gate) = &self.after_close {
+            gate.wait();
+        }
         self.closed.count.fetch_add(1, Ordering::SeqCst);
         let _ = self.closed.each.send(());
         assert!(!self.panics, "scripted camera drop panic");
@@ -252,6 +260,7 @@ impl FakeSource {
             closed: self.closed.clone(),
             panics: self.faults.camera_drop_panics,
             hold: self.faults.camera_drop_hold.clone(),
+            after_close: self.faults.camera_closed_hold.clone(),
         }
     }
 
@@ -766,6 +775,9 @@ impl Drop for Rig {
         if let Some(gate) = &self.faults.camera_drop_hold {
             gate.open();
         }
+        if let Some(gate) = &self.faults.camera_closed_hold {
+            gate.open();
+        }
         if let Some((gate, _)) = &self.faults.reopening_hold {
             gate.open();
         }
@@ -860,6 +872,66 @@ fn stopping_closes_the_camera_before_the_loop_is_joined() {
     // has not returned.
     assert!(rig.capture_closed());
     assert_eq!(rig.answers(Keeper::view).phase, Phase::Stopping);
+}
+
+#[test]
+fn an_ordinary_stop_publishes_no_capture_error() {
+    let closed_hold = Gate::default();
+    let mut rig = rig_with_faults(Faults {
+        camera_closed_hold: Some(closed_hold.clone()),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().deliver(1, 0);
+    rig.wait_sent(2);
+    rig.last_feed().deliver(2, 33);
+    rig.wait_sent(3);
+    let baseline = rig.view().status.unwrap().neutral_sent;
+    rig.keeper().not_shown();
+    // The keeper is held inside its close, after the capture closed: the
+    // loop reads the closed feed while the stop is still under way. Fewer
+    // looks than the gate's own limit, so the gate cannot give up first.
+    let status = rig
+        .keeper()
+        .wait_for_view(
+            |view| {
+                view.status.is_some_and(|status| {
+                    status.capture_standing.is_some() || status.inference == InferenceState::Stopped
+                })
+            },
+            20,
+        )
+        .and_then(|view| view.status)
+        .expect("the loop neither handed the closed feed over nor stopped");
+    assert_eq!(status.capture, None, "the stop read as a capture error");
+    assert_eq!(status.capture_standing, None);
+    assert_eq!(
+        status.neutral_sent, baseline,
+        "a neutral frame for the stop"
+    );
+    closed_hold.open();
+    rig.stopped();
+}
+
+#[test]
+fn the_loop_has_ended_while_the_camera_is_still_closing() {
+    let gate = Gate::default();
+    let rig = rig_with_faults(Faults {
+        camera_drop_hold: Some(gate.clone()),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.keeper().not_shown();
+    // 20 looks of at most `TICK` each: well inside the gate's own limit.
+    rig.keeper()
+        .wait_for_view(|view| view.status.is_some_and(|status| !status.running), 20)
+        .expect("the loop runs on while the camera closes");
+    gate.open();
+    rig.stopped();
 }
 
 #[test]
@@ -1299,6 +1371,29 @@ fn a_dropped_pipeline_keeps_its_last_published_as_is_warning() {
     let view = rig.view();
     assert_eq!((view.phase, view.status), (Phase::Idle, None));
     assert_eq!(view.published, Some(AS_IS));
+}
+
+#[test]
+fn an_ordinary_stop_under_show_as_is_leaves_the_bare_frame_as_last_published() {
+    // No detection holds the inference thread here, so it reads the closed
+    // feed at the stop. Were the stop asked for only after the camera's
+    // close, that read could hand a capture error's neutral frame over in
+    // a race with the stop; asked for first, the read is dropped and the
+    // bare frame stays the last one published.
+    let mut rig = as_is_rig(&Gate::default());
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    let observer = rig.last_feed().observer();
+    rig.last_feed().deliver(1, 0);
+    observer.wait_for(2, GUARD).unwrap();
+    rig.last_feed().deliver(2, 600);
+    observer.wait_for(3, GUARD).unwrap();
+    assert_eq!(observer.record(2).unwrap().policy, AS_IS);
+    rig.keeper().not_shown();
+    rig.stopped();
+    assert_eq!(rig.view().published, Some(AS_IS));
 }
 
 #[test]
