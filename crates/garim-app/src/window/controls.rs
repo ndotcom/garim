@@ -190,9 +190,12 @@ impl EmojiPictures {
 fn upload(ctx: &egui::Context, png: &[u8], index: usize) -> Option<TextureHandle> {
     let icon = match eframe::icon_data::from_png_bytes(png) {
         Ok(icon) => icon,
-        Err(error) => {
-            // The decoder's error describes the format, never pixels.
-            tracing::warn!(picture = index, error = %error, "an emoji picture of the controls does not decode; its tile stays empty");
+        Err(_) => {
+            // The bundled index only: the decoder's text is another library's.
+            tracing::warn!(
+                picture = index,
+                "an emoji picture of the controls does not decode; its tile stays empty"
+            );
             return None;
         }
     };

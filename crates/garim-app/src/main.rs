@@ -117,10 +117,10 @@ fn open_window(
     match garim_app::window::run(settled, parts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failed) => {
-            // eframe's errors carry no user data, and may name a system
-            // library. Logged first: a box left open must not hold it back.
+            // The kind only, never eframe's text. Logged first: a box left
+            // open must not hold it back.
             tracing::error!(
-                error = %failed.error,
+                kind = failed.error_kind(),
                 opened = failed.opened,
                 "the window could not be opened"
             );
@@ -337,7 +337,7 @@ mod tests {
         let start = file.find("fnopen_window(").unwrap();
         let body = &file[start..];
         let positions: Vec<Option<usize>> = [
-            "tracing::error!(error=%failed.error,opened=failed.opened,",
+            "tracing::error!(kind=failed.error_kind(),opened=failed.opened,",
             "iffailed.drawing_surface_could_not_be_made(){",
             // Assembled, so this text is not one more call site for
             // `the_message_box_is_called_once_and_from_no_test`.
@@ -353,6 +353,31 @@ mod tests {
         assert!(positions.iter().all(Option::is_some), "{body}");
         assert!(positions.is_sorted(), "{body}");
         assert!(!body.contains("/*"), "{body}");
+    }
+
+    /// The kinds a test can build (as `only_a_drawing_surface_never_made_is_told`
+    /// in `window/app/tests.rs`: eframe re-exports neither glutin nor winit);
+    /// the other four rest on `error_kind` naming every variant with no `_`.
+    /// The text given to each error is not in its kind.
+    #[test]
+    fn the_windows_failure_is_logged_by_its_kind() {
+        let painter = eframe::egui_glow::PainterError::from(String::from("/Users/someone/gl"));
+        let kinds = [
+            (
+                eframe::Error::AppCreation("/Users/someone".into()),
+                "app-creation",
+            ),
+            (eframe::Error::OpenGL(painter), "opengl"),
+        ];
+        for (error, expected) in kinds {
+            let failed = garim_app::window::Failed {
+                error,
+                opened: false,
+            };
+            let kind = failed.error_kind();
+            assert_eq!(kind, expected);
+            assert!(!kind.contains(['/', '\\']), "{kind}");
+        }
     }
 
     /// Every `.rs` file of the crate (sources, tests, examples, benches),
@@ -380,6 +405,647 @@ mod tests {
             }
         }
         texts
+    }
+
+    /// One character of a source with its comments removed, and whether
+    /// it lies inside a string, raw-string or character literal.
+    type Code = Vec<(char, bool)>;
+
+    /// Every `.rs` file under `src` that is not a whole test file
+    /// (`tests.rs`, anything under a `tests` directory, `test_log.rs`), as
+    /// its path from `src` with `/` separators and its text. A walk of the
+    /// directory, so a new file is seen without being listed.
+    fn product_sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![src.clone()];
+        let mut files = Vec::new();
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let relative = path.strip_prefix(&src).unwrap();
+            let parts: Vec<String> = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let name = parts.last().unwrap().as_str();
+            let test_file = name == "tests.rs" || name == "test_log.rs";
+            if name.ends_with(".rs") && !test_file && !parts.iter().any(|p| p == "tests") {
+                files.push((parts.join("/"), std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        files
+    }
+
+    fn is_identifier(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// `text`, read by lines from its normalised form (so CRLF and LF give
+    /// the same), with `//` and `/* */` comments removed outside literals
+    /// and every literal's characters marked.
+    fn lex(text: &str) -> Code {
+        let normal = text.replace("\r\n", "\n");
+        let chars: Vec<char> = normal
+            .lines()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .collect();
+        let mut code = Code::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let at = |k: usize| chars.get(k).copied();
+            // `r` opens a raw string after no identifier, or after a lone
+            // `b` or `c` prefix (`br"…"`, `cr#"…"#`).
+            let previous = i.checked_sub(1).and_then(at);
+            let before_previous = i.checked_sub(2).and_then(at);
+            let raw_prefix =
+                matches!(previous, Some('b' | 'c')) && !before_previous.is_some_and(is_identifier);
+            let after_identifier = previous.is_some_and(is_identifier);
+            let raw = (chars[i] == 'r' && (!after_identifier || raw_prefix))
+                .then(|| raw_string_end(&chars, i))
+                .flatten();
+            let comment_end = match (chars[i], at(i + 1)) {
+                ('/', Some('/')) => Some(skip_line_comment(&chars, i)),
+                ('/', Some('*')) => Some(skip_block_comment(&chars, i)),
+                _ => None,
+            };
+            let literal_to = match (chars[i], at(i + 1)) {
+                ('"', _) => Some(literal_end(&chars, i)),
+                ('r', _) => raw,
+                ('\'', Some('\\')) => Some(literal_end(&chars, i)),
+                ('\'', Some(_)) if at(i + 2) == Some('\'') => Some(i + 3),
+                _ => None,
+            };
+            if let Some(end) = comment_end {
+                code.push((' ', false));
+                i = end;
+            } else if let Some(end) = literal_to {
+                code.extend(chars[i..end].iter().map(|&c| (c, true)));
+                i = end;
+            } else {
+                code.push((chars[i], false));
+                i += 1;
+            }
+        }
+        code
+    }
+
+    fn skip_line_comment(chars: &[char], start: usize) -> usize {
+        chars[start..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(chars.len(), |n| start + n)
+    }
+
+    /// Past the end of the block comment at `start`; block comments nest.
+    fn skip_block_comment(chars: &[char], start: usize) -> usize {
+        let (mut depth, mut i) = (0, start);
+        while i + 1 < chars.len() {
+            match (chars[i], chars[i + 1]) {
+                ('/', '*') => (depth, i) = (depth + 1, i + 2),
+                ('*', '/') if depth == 1 => return i + 2,
+                ('*', '/') => (depth, i) = (depth - 1, i + 2),
+                _ => i += 1,
+            }
+        }
+        chars.len()
+    }
+
+    /// Past the closing quote of the string or character literal whose
+    /// opening quote is at `start`, honouring backslash escapes.
+    fn literal_end(chars: &[char], start: usize) -> usize {
+        let quote = chars[start];
+        let mut i = start + 1;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 2,
+                c if c == quote => return i + 1,
+                _ => i += 1,
+            }
+        }
+        chars.len()
+    }
+
+    /// Past the end of the raw string `r#…"…"#…` at `start`, or `None` if
+    /// no quote follows the hashes (then `r` was an identifier).
+    fn raw_string_end(chars: &[char], start: usize) -> Option<usize> {
+        let hashes = chars[start + 1..].iter().take_while(|&&c| c == '#').count();
+        let open = start + 1 + hashes;
+        (chars.get(open) == Some(&'"')).then_some(())?;
+        let closing: Vec<char> = std::iter::once('"')
+            .chain(std::iter::repeat_n('#', hashes))
+            .collect();
+        let found = chars[open + 1..]
+            .windows(closing.len())
+            .position(|w| w == closing.as_slice());
+        Some(found.map_or(chars.len(), |n| open + 1 + n + closing.len()))
+    }
+
+    /// Past the bracket group (`(`, `[` or `{`) that opens at `open`,
+    /// counting brackets outside literals only.
+    fn past_group(code: &[(char, bool)], open: usize) -> usize {
+        let mut depth = 0isize;
+        for (i, &(c, literal)) in code.iter().enumerate().skip(open) {
+            match c {
+                _ if literal => {}
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// Past the item that starts at `at`: its `;` at depth 0, or, when
+    /// `block_ends`, the block of a `{` that opens at depth 0.
+    fn past_item(code: &[(char, bool)], at: usize, block_ends: bool) -> usize {
+        let mut depth = 0isize;
+        for (i, &(c, literal)) in code.iter().enumerate().skip(at) {
+            match c {
+                _ if literal => {}
+                '{' if block_ends && depth == 0 => return past_group(code, i),
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => return i + 1,
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// The first index at or after `at` that is not whitespace.
+    fn skip_whitespace(code: &[(char, bool)], at: usize) -> usize {
+        at + code
+            .get(at..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|(c, _)| c.is_whitespace())
+            .count()
+    }
+
+    /// Whether a word (an identifier or keyword) outside literals starts at
+    /// `i`, read on the original spacing.
+    fn is_word_start(code: &[(char, bool)], i: usize) -> bool {
+        let (c, literal) = code[i];
+        let joined = i > 0 && !code[i - 1].1 && is_identifier(code[i - 1].0);
+        !literal && is_identifier(c) && !joined
+    }
+
+    /// The next word at or after `at` (whitespace skipped), and the index
+    /// past it.
+    fn word_at(code: &[(char, bool)], at: usize) -> (String, usize) {
+        let start = skip_whitespace(code, at);
+        let word: String = code[start..]
+            .iter()
+            .take_while(|&&(c, literal)| !literal && is_identifier(c))
+            .map(|&(c, _)| c)
+            .collect();
+        let end = start + word.chars().count();
+        (word, end)
+    }
+
+    /// Past the item marked by the `#[cfg(test)]` that ends at `at`: its
+    /// further attributes, its visibility and qualifiers, then a `mod`,
+    /// `fn`, `impl` or `trait` to its `;` or block, or a `use`, `const`,
+    /// `static` or `type` to its `;`. Any other item fails the test, so an
+    /// item this scan cannot measure is never removed by guess.
+    fn past_marked_item(code: &[(char, bool)], mut at: usize) -> usize {
+        loop {
+            let start = skip_whitespace(code, at);
+            if code.get(start) == Some(&('#', false)) {
+                at = past_group(code, start + 1);
+                continue;
+            }
+            let (word, end) = word_at(code, at);
+            match word.as_str() {
+                "pub" if code.get(end) == Some(&('(', false)) => at = past_group(code, end),
+                "pub" | "unsafe" | "async" | "extern" => at = end,
+                "const" if word_at(code, end).0 == "fn" => at = end,
+                "mod" | "fn" | "impl" | "trait" => return past_item(code, end, true),
+                "use" | "const" | "static" | "type" => return past_item(code, end, false),
+                other => {
+                    panic!("an item marked #[cfg(test)] that this scan cannot measure: {other:?}")
+                }
+            }
+        }
+    }
+
+    /// `code` without the items marked exactly `#[cfg(test)]`; everything
+    /// after each such item is kept.
+    fn without_test_items(code: &[(char, bool)]) -> Code {
+        let marker: Vec<(char, bool)> = "#[cfg(test)]".chars().map(|c| (c, false)).collect();
+        let mut kept = Code::new();
+        let mut i = 0;
+        while i < code.len() {
+            if code[i..].starts_with(&marker) {
+                i = past_marked_item(code, i + marker.len());
+            } else {
+                kept.push(code[i]);
+                i += 1;
+            }
+        }
+        kept
+    }
+
+    /// The tracing macros whose calls are scanned: the events and the
+    /// spans (a span's fields are logged as an event's are).
+    const LOG_MACROS: [&str; 12] = [
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "event",
+        "span",
+        "trace_span",
+        "debug_span",
+        "info_span",
+        "warn_span",
+        "error_span",
+    ];
+
+    /// Every call of a `LOG_MACROS` name outside `#[cfg(test)]` items,
+    /// qualified or bare, with `(`, `[` or `{`, from its opening delimiter
+    /// to its balanced close, on the original spacing. The name must be a
+    /// whole word (`my_warn!` is not taken; `return error!(` is).
+    fn log_calls(source: &str) -> Vec<Code> {
+        let code = without_test_items(&lex(source));
+        let mut calls = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            if !is_word_start(&code, i) {
+                i += 1;
+                continue;
+            }
+            let (word, end) = word_at(&code, i);
+            let bang = skip_whitespace(&code, end);
+            let open = skip_whitespace(&code, bang + 1);
+            let called = code.get(bang) == Some(&('!', false))
+                && matches!(code.get(open), Some(('(' | '[' | '{', false)));
+            if called && LOG_MACROS.contains(&word.as_str()) {
+                let close = past_group(&code, open);
+                calls.push(code[open..close].to_vec());
+                i = close;
+            } else {
+                i = end;
+            }
+        }
+        calls
+    }
+
+    /// `code` without whitespace outside literals: the form the bans and
+    /// the allowlist are written in.
+    fn compact(code: &[(char, bool)]) -> Code {
+        code.iter()
+            .copied()
+            .filter(|&(c, literal)| literal || !c.is_whitespace())
+            .collect()
+    }
+
+    fn text(code: &[(char, bool)]) -> String {
+        code.iter().map(|&(c, _)| c).collect()
+    }
+
+    /// Whether `word` stands as a whole word outside literals in `code`.
+    fn has_word(code: &[(char, bool)], word: &str) -> bool {
+        (0..code.len()).any(|i| is_word_start(code, i) && word_at(code, i).0 == word)
+    }
+
+    /// The call's arguments that show a value through `?` (outside a
+    /// literal), whitespace-free.
+    fn debug_arguments(call: &[(char, bool)]) -> Vec<String> {
+        arguments(&compact(call))
+            .iter()
+            .filter(|argument| argument.iter().any(|&(c, literal)| c == '?' && !literal))
+            .map(|argument| text(argument))
+            .collect()
+    }
+
+    /// Lines that start, after indentation, with `tracing::` and a
+    /// `LOG_MACROS` name and `!`, before the file's `mod tests {` line; read
+    /// without the lexer, so a lexer thrown off anywhere finds fewer calls
+    /// than this.
+    fn plain_log_lines(source: &str) -> usize {
+        source
+            .replace("\r\n", "\n")
+            .lines()
+            .take_while(|line| !line.trim_end().ends_with("mod tests {"))
+            .filter(|line| {
+                let line = line.trim_start();
+                LOG_MACROS
+                    .iter()
+                    .any(|name| line.starts_with(&format!("tracing::{name}!")))
+            })
+            .count()
+    }
+
+    /// The call's arguments, split at its commas at depth 0 outside
+    /// literals.
+    fn arguments(call: &[(char, bool)]) -> Vec<Code> {
+        let inner = &call[1..call.len().saturating_sub(1).max(1)];
+        let mut parts = vec![Code::new()];
+        let mut depth = 0isize;
+        for &(c, literal) in inner {
+            match c {
+                _ if literal => {}
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(Code::new());
+                    continue;
+                }
+                _ => {}
+            }
+            parts.last_mut().unwrap().push((c, literal));
+        }
+        parts
+    }
+
+    /// Fields whose value may be shown in a log line through `?` (Debug),
+    /// in the walker's whitespace-free form, by file, with the number of
+    /// arguments that match exactly (a new use, or an entry no longer used,
+    /// fails). Each type was opened and holds only Garim's own fieldless or
+    /// numeric types, or an I/O error's `ErrorKind` (fieldless, no path). A
+    /// new entry is argued for in the same way: its type opened, its
+    /// contents named here.
+    const DEBUG_ALLOWED: &[(&str, &str, usize)] = &[
+        // `io::ErrorKind`: fieldless.
+        ("install.rs", "kind=?error.kind()", 1),
+        ("pipeline/yunet.rs", "kind=?error.kind()", 1),
+        ("window/app.rs", "?kind", 1),
+        // Three calls: `platform::Failure` (fieldless) once, and
+        // `Refusal::Unavailable`'s `io::ErrorKind` (fieldless) twice.
+        ("start.rs", "?kind", 3),
+        // `harden::Step` (fieldless) in both calls.
+        ("start.rs", "?step", 2),
+        // `harden::Outcome`: `Done`, `Skipped` or `Failed(i32)`.
+        ("start.rs", "?outcome", 1),
+        // `StartEnvironment`: `Settled` (three `bool`s), `NoLocalDisplay`,
+        // `Failed(Failure)` (fieldless).
+        ("platform/mod.rs", "kind=?outcome", 1),
+        // `platform::Failure`: fieldless.
+        ("platform/mod.rs", "?kind", 1),
+        // `Address`: fieldless; never the address's text.
+        ("platform/mod.rs", "kind=?address", 1),
+        // `Answer`: fieldless.
+        ("platform/linux.rs", "?answer", 1),
+        // `Option<bool>` twice.
+        ("platform/windows.rs", "took=?next.took", 1),
+        ("platform/windows.rs", "rect=?next.rect", 1),
+        // `Raised` in both calls (output and inference threads): two
+        // `RaiseStep`s (fieldless, or an `i32` code).
+        ("pipeline/mod.rs", "?raised", 2),
+        // `garim_core::StageError`: `Stage` (fieldless, or a fieldless
+        // `CaptureErrorKind`) and `Recovery` (fieldless).
+        ("keeper.rs", "?error", 1),
+        ("pipeline/output.rs", "?error", 1),
+        // `InferenceState`: fieldless, or a `StageError`.
+        ("pipeline/status.rs", "inference=?after.inference", 1),
+        // `Option<CaptureErrorKind>`: fieldless.
+        ("pipeline/status.rs", "standing=?after.capture_standing", 1),
+        // `Option<PolicyOutput>`: all `Copy`; `FaceLostSetting` and
+        // `WholeFrameFill` are fieldless but for each other (a chosen
+        // picture is a variant with no payload).
+        ("pipeline/status.rs", "published=?after.published", 1),
+        // `Option<Fallback>`: fieldless, or a `StageError`.
+        ("pipeline/status.rs", "fallback=?after.fallback", 1),
+        // `Option<StageError>` twice.
+        ("pipeline/status.rs", "capture=?after.capture", 1),
+        ("pipeline/status.rs", "output=?after.output", 1),
+        // `Timing`'s `[u64; 3]` twice, in the "output changed" and the
+        // "loop stopped" lines (the same fields both times).
+        ("pipeline/status.rs", "gaps=?after.timing.gaps", 2),
+        ("pipeline/status.rs", "late_ages=?after.timing.late_ages", 2),
+    ];
+
+    /// What is wrong with `call` (on its original spacing) in `file`, if
+    /// anything. Whether a `?` argument's count matches is the scan's.
+    fn violations(file: &str, call: &[(char, bool)]) -> Vec<String> {
+        let whole = text(&compact(call));
+        let mut found = Vec::new();
+        for banned in ["%", "{", "display(", "debug(", "to_string", "format!"] {
+            if whole.contains(banned) {
+                found.push(format!("{file}: `{banned}` in {whole}"));
+            }
+        }
+        if has_word(call, "dyn") {
+            found.push(format!("{file}: `dyn` in {whole}"));
+        }
+        for argument in arguments(&compact(call)) {
+            let argument_text = text(&argument);
+            for name in ["error", "err", "e", "source", "cause"] {
+                let rest = argument_text.strip_prefix(name);
+                let plain = rest.is_some_and(|r| {
+                    r.is_empty()
+                        || (r.starts_with('=') && !r.starts_with("=?") && !r.starts_with("=%"))
+                });
+                if plain {
+                    found.push(format!("{file}: a plain field `{name}` in {whole}"));
+                }
+            }
+        }
+        for argument in debug_arguments(call) {
+            let listed = DEBUG_ALLOWED
+                .iter()
+                .any(|&(f, allowed, _)| f == file && allowed == argument);
+            if !listed {
+                found.push(format!(
+                    "{file}: `{argument}` is not allowlisted in {whole}"
+                ));
+            }
+        }
+        found
+    }
+
+    /// No log line of the app formats an error's text (`%`, an inline
+    /// format argument, `display`, `dyn Error`) or a path: a line logs a
+    /// kind Garim chose. Every `?` field is in `DEBUG_ALLOWED`, as often as
+    /// it says; a plain field named like an error is refused (a `&dyn
+    /// Error` passed plainly prints its whole source chain).
+    ///
+    /// Not covered: other plain fields (left to review), `println!` and
+    /// `eprintln!`, `#[instrument(err)]` and `#[instrument]`'s fields,
+    /// `Span::record`, and a macro of the crate's own that wraps a log call
+    /// (none exists).
+    #[test]
+    fn no_log_line_in_the_app_formats_an_errors_text_or_a_path() {
+        let mut found = Vec::new();
+        let mut seen = std::collections::BTreeMap::new();
+        let mut debug_uses = std::collections::BTreeMap::new();
+        for (file, source) in product_sources() {
+            let calls = log_calls(&source);
+            // A lexer thrown off anywhere in the file finds fewer calls
+            // than a plain reading of its lines.
+            let plain = plain_log_lines(&source);
+            assert!(calls.len() >= plain, "{file}: {} < {plain}", calls.len());
+            seen.insert(file.clone(), calls.len());
+            for call in calls {
+                found.extend(violations(&file, &call));
+                for argument in debug_arguments(&call) {
+                    *debug_uses.entry((file.clone(), argument)).or_insert(0) += 1;
+                }
+            }
+        }
+        // These files mark a `#[cfg(test)]` item before real log calls.
+        for file in ["window/controls.rs", "platform/mod.rs", "i18n.rs"] {
+            assert!(seen.get(file).is_some_and(|&n| n >= 1), "{file}: {seen:?}");
+        }
+        for &(file, argument, count) in DEBUG_ALLOWED {
+            let used = debug_uses
+                .get(&(file.to_owned(), argument.to_owned()))
+                .copied()
+                .unwrap_or(0);
+            if used != count {
+                found.push(format!(
+                    "{file}: `{argument}` is used {used} times, listed {count}"
+                ));
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    const SYNTHETIC: &str = concat!(
+        "fn a() { tracing::info!(n = 1, \"a\"); }\n",
+        "#[cfg(test)]\n",
+        "#[path = \"x.rs\"]\n",
+        "mod tests {\n",
+        "    const S: &str = \"}\"; const R: &str = r#\"}\"#; const C: char = '}';\n",
+        "    // } a comment\n",
+        "    fn t() { tracing::info!(%hidden); }\n",
+        "}\n",
+        "fn b() { warn!(%seen, \"see https://example.org/)\"); }\n",
+    );
+
+    /// The calls `log_calls` finds in `source`, whitespace-free.
+    fn call_texts(source: &str) -> Vec<String> {
+        log_calls(source)
+            .iter()
+            .map(|call| text(&compact(call)))
+            .collect()
+    }
+
+    #[test]
+    fn a_test_module_in_the_middle_hides_only_itself() {
+        let calls = call_texts(SYNTHETIC);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].starts_with("(%seen,"), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.contains("hidden")),
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_brace_inside_a_literal_does_not_end_a_block() {
+        let calls = call_texts(SYNTHETIC);
+        // The `)` inside the message's address does not end the call.
+        assert_eq!(
+            calls[1], "(%seen,\"see https://example.org/)\")",
+            "{calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_crlf_source_reads_as_its_lf_form() {
+        let crlf = SYNTHETIC.replace('\n', "\r\n");
+        assert_eq!(log_calls(&crlf), log_calls(SYNTHETIC));
+        assert_eq!(log_calls(SYNTHETIC).len(), 2);
+    }
+
+    #[test]
+    fn each_banned_form_is_refused() {
+        for call in [
+            "tracing::error!(%error, \"m\");",
+            "tracing::error!(\"m {error}\");",
+            "tracing::error!(error = &error as &dyn std::error::Error, \"m\");",
+            "tracing::error!(error = error, \"m\");",
+            "tracing::error!(kind = ?error, \"m\");",
+            "tracing::error!(kind = &e as &(dyn std::error::Error + 'static), \"m\");",
+            "tracing::warn!(k = tracing::field::display(&x), \"m\");",
+            "tracing::warn!(k = tracing::field::debug(&x), \"m\");",
+            "tracing::warn!(k = x as &dyn Error, \"m\");",
+            "tracing::warn!(k = x.to_string(), \"m\");",
+            "tracing::warn!(k = format!(\"a\"), \"m\");",
+            "tracing::warn!(err, \"m\");",
+            "tracing::warn!(e = e, \"m\");",
+            "tracing::warn!(source, \"m\");",
+            "tracing::warn!(cause = c, \"m\");",
+            "tracing::event!(Level::WARN, %x);",
+        ] {
+            let calls = log_calls(call);
+            assert_eq!(calls.len(), 1, "{call}");
+            assert!(!violations("x.rs", &calls[0]).is_empty(), "{call}");
+        }
+        let fine = log_calls("tracing::error!(kind = \"load\", dynamic = 1, \"a dyn\");");
+        assert_eq!(violations("x.rs", &fine[0]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_name_that_only_ends_like_a_log_macro_is_not_a_call() {
+        assert_eq!(
+            call_texts("my_warn!(%x); tracing::my_error!(%y);"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn every_delimiter_span_and_a_call_after_a_keyword_are_found() {
+        let source = "fn f() { return error!(a); }\nwarn!{b}; info_span![c]; tracing::span!(d);";
+        assert_eq!(call_texts(source), ["(a)", "{b}", "[c]", "(d)"]);
+    }
+
+    #[test]
+    fn a_marked_module_declaration_is_removed_to_its_semicolon() {
+        let source = "#[cfg(test)]\nmod x;\nfn a() { tracing::info!(after); }";
+        assert_eq!(call_texts(source), ["(after)"]);
+    }
+
+    #[test]
+    fn a_marked_const_fn_and_impl_are_removed_whole() {
+        let source = concat!(
+            "#[cfg(test)]\npub(crate) const fn f() -> u8 { tracing::info!(one); 1 }\n",
+            "#[cfg(test)]\nimpl X { fn g() { tracing::info!(two); } }\n",
+            "fn b() { tracing::info!(kept); }",
+        );
+        assert_eq!(call_texts(source), ["(kept)"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an item marked #[cfg(test)] that this scan cannot measure")]
+    fn an_unknown_marked_item_fails_the_scan() {
+        log_calls("#[cfg(test)]\nstruct S;\nfn a() { tracing::info!(n); }");
+    }
+
+    /// A prefixed raw string read as a plain one would end at its inner
+    /// quote and open a string that runs to the end, past the call.
+    #[test]
+    fn c_and_byte_raw_strings_are_literals() {
+        for prefix in ["cr", "br", "r"] {
+            let source = format!("fn f() {{ let _ = {prefix}#\"a\"b\"#; tracing::info!(n = 1); }}");
+            assert_eq!(call_texts(&source), ["(n=1)"], "{prefix}");
+        }
+    }
+
+    /// Each of these, read wrongly, would swallow the call after it.
+    #[test]
+    fn literals_lifetimes_and_nested_comments_leave_the_call_found() {
+        let source = concat!(
+            "fn f<'a>(s: &'a str) -> char {\n",
+            "    let _ = r#\"a\"b(\"#; let _ = cr#\"a\"(\"#; let _ = c\"(\";\n",
+            "    /* outer /* inner ( */ still ( */\n",
+            "    '\"'\n",
+            "}\n",
+            "fn g() { tracing::info!(n = 1); }\n",
+        );
+        assert_eq!(call_texts(source), ["(n=1)"]);
     }
 
     /// The message box is reached from one place, `open_window`, and from

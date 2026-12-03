@@ -130,8 +130,9 @@ pub fn load() -> Result<BundledArtwork, StageError> {
     })
 }
 
-/// `jpeg` decoded to BGRA, or `None` after one warning that names the
-/// decoder's error kind (never the bytes).
+/// `jpeg` decoded to BGRA, or `None` after one warning that says so. The
+/// bytes are compiled in, so a failure is a build fault the tests catch;
+/// the decoder's text is not logged.
 fn decode_background(jpeg: &[u8]) -> Option<CoverPicture> {
     // Strict: a file cut short fails instead of decoding grey rows.
     let options = DecoderOptions::default()
@@ -140,9 +141,7 @@ fn decode_background(jpeg: &[u8]) -> Option<CoverPicture> {
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
     let bgra = decoder
         .decode()
-        .inspect_err(
-            |error| tracing::warn!(error = %error, "the background picture does not decode"),
-        )
+        .inspect_err(|_| tracing::warn!("the first default background picture does not decode"))
         .ok()?;
     let (width, height) = decoder.dimensions()?;
     let picture = CoverPicture::new(
@@ -173,9 +172,12 @@ fn load_from(mask: &Png, emoji: &[Png; 6]) -> Result<CoverArtwork, StageError> {
 }
 
 fn decode(png: &Png) -> Result<Arc<Artwork>, StageError> {
-    let icon = eframe::icon_data::from_png_bytes(png.bytes).map_err(|error| {
-        // The decoder's error describes the format, never pixels.
-        tracing::error!(picture = png.name, error = %error, "a bundled cover picture does not decode");
+    let icon = eframe::icon_data::from_png_bytes(png.bytes).map_err(|_| {
+        // The bundled name only: the decoder's text is another library's.
+        tracing::error!(
+            picture = png.name,
+            "a bundled cover picture does not decode"
+        );
         LOAD_FAILED
     })?;
     let artwork = (icon.width == icon.height)
