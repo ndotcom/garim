@@ -214,7 +214,7 @@ impl Drop for SessionParts {
     }
 }
 
-/// A runtime error's code and its underlying error's code, if any.
+/// An error's code and its underlying error's code, if any.
 pub(super) type Codes = (isize, Option<isize>);
 
 /// The error's code inside a runtime-error notification and, when its user
