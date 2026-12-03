@@ -532,11 +532,14 @@ tells it "locked", which nothing does yet):
   window keeps is stopped within a turn of the keeper; a loop an
   application reading Garim Camera keeps goes on. Passes drawn behind a
   lock (measured on Windows: they go on arriving) do not show the
-  window.
+  window, and a "not shown" reported behind a lock ends no demand on a
+  source that answers the count, so passes drawn there do not restart
+  a loop that died behind the lock.
 - No start is begun while locked, for the window or for a reader (the
   second is a question for the maintainer, built for "no", to be
   confirmed: a meeting that begins to read behind a lock sees the
-  not-running picture until the unlock; Chromium does not start a
+  not-running picture until the unlock (where reader starts exist;
+  elsewhere until Garim's window is shown, as today); Chromium does not start a
   camera while locked). A start already running finishes, and its loop
   is kept only if a reader keeps it. A count that still stands at the
   unlock starts the loop then, where reader starts exist.
@@ -544,8 +547,9 @@ tells it "locked", which nothing does yet):
   reports after the unlock. Chromium resumes its capture at the unlock
   event; Garim waits for the proof that the window is on screen, so a
   missed or early notice turns no camera on for a window nobody sees,
-  at the cost of up to about half a second. No second precedent was
-  searched for.
+  at the cost of the time to the next drawn pass (the app asks for one
+  at least every half second; not measured after a real unlock). No
+  second precedent was searched for.
 - A loop that died by itself while the window was not shown is not
   tried again at the unlock, as when a window that was shown opens
   again after its demand ended; on a source that does not answer the
