@@ -43,15 +43,15 @@ use objc2_foundation::{
     NSUnderlyingErrorKey,
 };
 
-use super::AvFoundation;
 use super::choose::kind_for_code;
 use super::delegate::{
     LockedPixelBuffer, Shared, guarded, matrix_of, on_pixel_buffer, on_sample, test_seams,
 };
 use super::reopen::Found;
 use super::session::{
-    SessionParts, check_silence, error_codes, new_hand_off, observe, set_delegate,
+    SessionParts, check_silence, codes_of, error_codes, new_hand_off, observe, set_delegate,
 };
+use super::{AvFoundation, open_error};
 use crate::capture::{Capture, CaptureRequest, DeviceId, ReopenCause};
 use crate::convert::{ColourRange, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::fake::{FakeCapture, FakePicture, Layout, open_fake};
@@ -574,6 +574,29 @@ fn post_runtime_error(session: &AVCaptureSession, code: isize) {
     unsafe { center.postNotificationName_object_userInfo(name, Some(session), Some(&info)) };
 }
 
+/// An error in `domain` with `code` and, when given, `underlying` under
+/// `underlying_key`.
+fn error_with(
+    domain: &NSString,
+    code: isize,
+    underlying_key: &NSString,
+    underlying: Option<&AnyObject>,
+) -> Retained<NSError> {
+    let error_info = underlying
+        .map(|value| NSDictionary::<NSString, AnyObject>::from_slices(&[underlying_key], &[value]));
+    // SAFETY: a class method with a live domain and user info or none.
+    unsafe { NSError::errorWithDomain_code_userInfo(domain, code, error_info.as_deref()) }
+}
+
+/// An error in AVFoundation's domain with `code` and, when given,
+/// `underlying` under `NSUnderlyingErrorKey`.
+fn open_failure(code: isize, underlying: Option<&AnyObject>) -> Retained<NSError> {
+    // SAFETY: AVFoundation's and Foundation's constant strings.
+    let (domain, underlying_key) =
+        unsafe { (AVFoundationErrorDomain.unwrap(), NSUnderlyingErrorKey) };
+    error_with(domain, code, underlying_key, underlying)
+}
+
 /// A runtime error's user info: an error in AVFoundation's domain with
 /// `code` and, when given, `underlying` under `NSUnderlyingErrorKey`.
 fn runtime_error_info(code: isize, underlying: Option<&AnyObject>) -> Retained<NSDictionary> {
@@ -585,11 +608,7 @@ fn runtime_error_info(code: isize, underlying: Option<&AnyObject>) -> Retained<N
             NSUnderlyingErrorKey,
         )
     };
-    let error_info = underlying
-        .map(|value| NSDictionary::<NSString, AnyObject>::from_slices(&[underlying_key], &[value]));
-    // SAFETY: a class method with a live domain and user info or none.
-    let error =
-        unsafe { NSError::errorWithDomain_code_userInfo(domain, code, error_info.as_deref()) };
+    let error = error_with(domain, code, underlying_key, underlying);
     let value: &AnyObject = &error;
     let info = NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[value]);
     // SAFETY: an `NSDictionary`'s generic types are not checked at run
@@ -641,6 +660,47 @@ fn an_underlying_value_that_is_not_an_error_is_left_out() {
         error_codes(&runtime_error_note(Some(&info))),
         Some((-11800, None))
     );
+}
+
+#[test]
+fn codes_of_an_error_with_an_underlying_error_gives_both() {
+    let underlying = plain_error(-12785);
+    let error = open_failure(-11800, Some(&underlying));
+    assert_eq!(codes_of(&error), (-11800, Some(-12785)));
+}
+
+#[test]
+fn codes_of_an_error_without_user_info_gives_the_code_alone() {
+    assert_eq!(codes_of(&plain_error(-11852)), (-11852, None));
+}
+
+#[test]
+fn codes_of_ignores_an_underlying_value_that_is_not_an_error() {
+    let not_an_error = NSString::from_str("not an error");
+    let error = open_failure(-11800, Some(&not_an_error));
+    assert_eq!(codes_of(&error), (-11800, None));
+}
+
+/// The line's fields (the step and two numbers) are not read here: the
+/// counter sees the event, not what it holds.
+#[test]
+fn an_open_error_with_a_listed_code_warns_once_and_keeps_its_kind() {
+    let underlying = plain_error(-12785);
+    let error = open_failure(-11852, Some(&underlying));
+    let (result, warnings) = count_warnings(|| open_error("input", &error));
+    assert_eq!(warnings, 1);
+    assert_eq!(result, StageError::capture(kind_for_code(-11852)));
+    assert_eq!(result, StageError::capture(CaptureErrorKind::Permission));
+}
+
+#[test]
+fn an_open_error_with_an_unlisted_code_warns_once_and_is_other() {
+    let underlying = plain_error(-12785);
+    let error = open_failure(-11800, Some(&underlying));
+    let (result, warnings) = count_warnings(|| open_error("lock", &error));
+    assert_eq!(warnings, 1);
+    assert_eq!(result, StageError::capture(kind_for_code(-11800)));
+    assert_eq!(result, StageError::capture(CaptureErrorKind::Other));
 }
 
 /// The line's fields (numbers only) are not read here: the counter sees

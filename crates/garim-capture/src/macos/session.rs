@@ -225,6 +225,12 @@ pub(super) fn error_codes(notification: &NSNotification) -> Option<Codes> {
     // SAFETY: the key is AVFoundation's constant string.
     let key: &AnyObject = unsafe { AVCaptureSessionErrorKey };
     let error = info.objectForKey(key)?.downcast::<NSError>().ok()?;
+    Some(codes_of(&error))
+}
+
+/// An error's code and, when its user info holds an underlying `NSError`,
+/// that error's code.
+pub(super) fn codes_of(error: &NSError) -> Codes {
     // SAFETY: Foundation's constant string.
     let underlying_key = unsafe { NSUnderlyingErrorKey };
     let underlying = error
@@ -232,7 +238,7 @@ pub(super) fn error_codes(notification: &NSNotification) -> Option<Codes> {
         .objectForKey(underlying_key)
         .and_then(|value| value.downcast::<NSError>().ok())
         .map(|underlying| underlying.code());
-    Some((error.code(), underlying))
+    (error.code(), underlying)
 }
 
 /// Registers `on_note` for `name` posted by `object`, for the session

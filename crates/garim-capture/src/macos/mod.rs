@@ -71,7 +71,7 @@ use objc2_av_foundation::{
 };
 use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
 use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 
 use self::access::{OnAnswer, Waiters};
 use self::choose::{
@@ -91,6 +91,15 @@ use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode
 
 fn capture(kind: CaptureErrorKind) -> StageError {
     StageError::capture(kind)
+}
+
+/// The error of a failed step of an open: logs its codes as one warning,
+/// numbers and the step's name only (a domain or a description could name
+/// the device), and maps the code to its kind.
+fn open_error(step: &'static str, error: &NSError) -> StageError {
+    let (code, underlying) = session::codes_of(error);
+    tracing::warn!(step, code, ?underlying, "camera open failed");
+    capture(choose::kind_for_code(code))
 }
 
 /// The macOS camera system, through AVFoundation.
@@ -548,8 +557,7 @@ fn configure(
     add_input(parts, &session, device)?;
     let output = add_output(parts, &session, shared)?;
     // SAFETY: a method on a live device, inside the configuration.
-    unsafe { device.lockForConfiguration() }
-        .map_err(|error| capture(choose::kind_for_code(error.code())))?;
+    unsafe { device.lockForConfiguration() }.map_err(|error| open_error("lock", &error))?;
     parts.locked_device = Some(device.clone());
     set_format(device, format, rate)?;
     let requested = requested_code(native, &available_codes(&output));
@@ -569,7 +577,7 @@ fn add_input(
 ) -> Result<(), StageError> {
     // SAFETY: a constructor taking a live device.
     let input = unsafe { AVCaptureDeviceInput::deviceInputWithDevice_error(device) }
-        .map_err(|error| capture(choose::kind_for_code(error.code())))?;
+        .map_err(|error| open_error("input", &error))?;
     // SAFETY: methods on a live session inside a configuration.
     unsafe {
         if !session.canAddInput(&input) {
