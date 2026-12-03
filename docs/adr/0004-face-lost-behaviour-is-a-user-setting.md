@@ -325,8 +325,9 @@ amendment ends with the timeout, as before.
 
 Given up by this: a remembered region is no longer forgotten by a
 silence; it lasts until a detection ends it or the generation ends.
-(Before, any capture timeout dropped it, which left that face uncovered
-beside a detected one.) Two consequences are stated: the run's latest
+(Before, a capture timeout dropped it; a face the tracker had already
+dropped, lost for over a second, was then left uncovered beside a
+detected one.) Two consequences are stated: the run's latest
 capture time is kept across a silence, so a frame with an earlier time
 stays neutral until capture time has caught up; and a timeout reported
 with the recovery `Restart` keeps the records as well, since a reopened
@@ -337,9 +338,12 @@ with no tracks gives `Holding` with the held region where a reset gave
 `Neutral`.
 
 Precedent: no project read forgets its processing state for a short
-stall of the same device (OBS's sources and libwebrtc keep the last
-frame; Chromium mutes a track and unmutes it on the next frame; SORT,
-ByteTrack and OC-SORT count frames, so a gap ages no track); Garim
-keeps its neutral frame during the silence, which none of them needs.
+stall of the same device (OBS never forgets a source on a stall, and
+obs-backgroundremoval and obs-detect keep their processing state across
+one; libwebrtc waits again after its timeout; Blink mutes a track and
+unmutes it on the next frame, resetting only its frame-rate estimate;
+SORT, ByteTrack and OC-SORT count frames, so a gap ages no track);
+Garim keeps its neutral frame during the silence, which none of them
+does.
 Not changed: how long a remembered region may live at all, which is a
 question for the cover policy as such.
