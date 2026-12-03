@@ -4,7 +4,8 @@
 //!
 //! The camera runs while the window is shown, for its preview, and stops
 //! when the window is closed, hidden or minimised, unless a reader of Garim
-//! Camera keeps the loop (ADR-0012 rule 3, "release at once"). The window
+//! Camera keeps the loop, or was keeping it until a moment ago (ADR-0012
+//! rule 3 and its amendment, the reader's wait below). The window
 //! only reports: [`Keeper::alive`] at the start of every pass of its user
 //! interface thread, drawn or not, [`Keeper::shown`] on every full (drawn)
 //! pass, [`Keeper::not_shown`] when it knows it is not visible. The keeper thread
@@ -18,6 +19,35 @@
 //! by [`READER_START_SPACING`], and a loop a reader keeps that feeds Garim
 //! Camera nothing is released after [`START_ALLOWANCE`]. Starting the host
 //! process itself is not this module's.
+//!
+//! The reader's wait (ADR-0012, rule 3's amendment): with the window not
+//! shown, a running loop no reader is known to keep on a turn is still kept
+//! when a reader was known for it less than a bound before, the bound for
+//! what the count reads: [`Timing::reader_gone_after`] for a known zero,
+//! [`Timing::reader_unknown_after`] for an unknown count (on a source that
+//! answers no count, the loop's signals' count, a panic read as unknown).
+//! The stamp is the keeper's clock at the last turn a reader was known to
+//! keep the loop, whether the window was shown or not, or the return of a
+//! start made for a reader; a loop no reader was ever known for has none
+//! and is not waited for. A reader that reconnects reads as a known zero
+//! for a moment, and a watch that fails one read answers unknown; without
+//! the wait one such turn would take a meeting's picture. The cost: the
+//! camera stays on, and the loop goes on sending under the cover policy,
+//! to a reader that may or may not be there, until the first turn at or
+//! after the bound (up to a turn later); for a loop started for a reader
+//! the bound runs from that start's return. Both bounds are zero by default and
+//! the app takes them from `platform` by system. Precedents: Chromium's
+//! capture manager, Apple's camera extension template, OBS's drivers and
+//! v4l2-relayd release at once on an exact count fed by events (Garim's
+//! zero can be the reader reconnecting); WirePlumber waits 5 s for an idle
+//! or errored node. A loop only the wait keeps is wanted as a reader's
+//! loop is (its preview's copies end), but gets no reopen and uses up no
+//! retry, and the outdated choice's wait reads only a known reader; the
+//! wait never starts a loop, and ends at once at Quit. Meanwhile
+//! [`LoopView::reader_lately`] lets the window and the tray say what is
+//! being sent rather than "resting", as GNOME Shell holds its "in use"
+//! indicator 500 ms after the camera stops and Firefox keeps it until the
+//! hardware is off (Chromium's hides at once, with the capture ended).
 //!
 //! The keeper starts no loop for a reader while the app has not allowed it
 //! ([`Keeper::allow_reader_starts`]), which the app does only while its
@@ -33,7 +63,9 @@
 //! while locked, whatever passes it reports (Windows goes on drawing it
 //! behind its lock screen), so a loop only the window keeps is stopped
 //! within a turn, and the demand's epoch steps once if the window counted
-//! as shown, as when the window is hidden. A loop a reader keeps runs on. A reader starts nothing while
+//! as shown, as when the window is hidden. A loop a reader keeps runs on,
+//! and so does one the reader's wait keeps, for the rest of its bound, as
+//! behind a hidden window. A reader starts nothing while
 //! locked; a standing count starts a loop at the unlock by the rule for a
 //! hidden window. This is its own condition in the turn, not
 //! [`Keeper::allow_reader_starts`], which stays the app's switch. The
@@ -196,7 +228,10 @@
 //!   above zero, or a retry that fits it was made (`may_start`); the keeper
 //!   never retries on a timer or for a count that stands;
 //! - no loop is started on an unknown reader count, and a loop that only a
-//!   reader wants stops on the turn the count reads unknown;
+//!   reader wants stops on the first turn the count has read unknown and no
+//!   reader was known for [`Timing::reader_unknown_after`], or a known zero
+//!   for [`Timing::reader_gone_after`] (with zero bounds, the first such
+//!   turn);
 //! - the policy of the last frame the transport accepted (handed to the
 //!   driver, which a reader may still hold) stays known after its loop is
 //!   gone, until a newer loop sends a frame ([`LoopView::published`]), so
@@ -285,8 +320,9 @@ const NOT_FED: StageError = StageError {
 pub(crate) const OUTDATED_REPLACE_AFTER: Duration = Duration::from_secs(5);
 
 /// The keeper's durations and its clock. [`Keeper::spawn`] uses the
-/// default; the app sets only [`Timing::stall_bound`], and tests set the
-/// rest.
+/// default; the app sets [`Timing::stall_bound`],
+/// [`Timing::reader_gone_after`] and [`Timing::reader_unknown_after`] from
+/// `platform`, and tests set the rest.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct Timing {
@@ -312,6 +348,17 @@ pub struct Timing {
     /// (see the module doc); `OUTDATED_REPLACE_AFTER` by default. Zero
     /// replaces it on the first turn that meets the conditions.
     pub outdated_replace_after: Duration,
+    /// How long a loop a reader was keeping runs on, with the window not
+    /// shown, while the count reads a known zero: it is stopped on the first
+    /// such turn at least this long after the last turn a reader was known
+    /// (see the module doc, the reader's wait). Zero by default: stopped on
+    /// the first such turn. The app sets it from
+    /// `platform::reader_gone_after`.
+    pub reader_gone_after: Duration,
+    /// The same for a count that reads unknown (the source's, or the loop's
+    /// signals' where the source answers none, a panic included). Zero by
+    /// default. The app sets it from `platform::reader_unknown_after`.
+    pub reader_unknown_after: Duration,
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
@@ -336,6 +383,8 @@ impl Default for Timing {
             pass_lease: PASS_LEASE,
             stall_bound: None,
             outdated_replace_after: OUTDATED_REPLACE_AFTER,
+            reader_gone_after: Duration::ZERO,
+            reader_unknown_after: Duration::ZERO,
             now: Arc::new(Instant::now),
         }
     }
@@ -349,6 +398,8 @@ impl std::fmt::Debug for Timing {
             .field("pass_lease", &self.pass_lease)
             .field("stall_bound", &self.stall_bound)
             .field("outdated_replace_after", &self.outdated_replace_after)
+            .field("reader_gone_after", &self.reader_gone_after)
+            .field("reader_unknown_after", &self.reader_unknown_after)
             .finish_non_exhaustive()
     }
 }
@@ -752,6 +803,29 @@ pub struct LoopView {
     /// One more for every list of cameras made ([`Keeper::list_cameras`]),
     /// whatever it held; 0 before the first.
     pub cameras_listed: u64,
+    /// A loop runs, the window does not count as shown, `readers` is not
+    /// known above zero, and a reader was known for this loop less than the
+    /// bound for what `readers` reads ([`Timing::reader_gone_after`] for a
+    /// known zero, [`Timing::reader_unknown_after`] for unknown) before
+    /// the keeper's clock now: the loop is kept for the reader's wait, and
+    /// still sends what it sent while the reader was there. Computed here
+    /// from the stamp the keeper's turns write, by the rule its turns use,
+    /// so it holds from the first view whose `readers` stopped saying a
+    /// reader; false with zero bounds. At the end it ends when the bound
+    /// passes, and the turn that stops the loop comes up to a [`TICK`]
+    /// later. A second, separate limit: on a source that answers the count,
+    /// `readers` is the window's copy where the turn reads the source's
+    /// own count, so the two can apply different bounds for the whole
+    /// wait. A raw unknown count with the driver absent reads as a known
+    /// zero in the copy: the view applies the zero's bound while the turn
+    /// waits the unknown's. A raw zero while the loop feeds nothing reads
+    /// as unknown: the view applies the unknown's bound while the turn
+    /// stops at the zero's. No row is wrong then: the rows for a missing
+    /// Garim Camera and for a loop that feeds nothing sit above every rule
+    /// that reads this fact except the bare-face rule, and that one errs to
+    /// the safe side (with the driver absent no frame reaches a reader; a
+    /// loop that feeds nothing keeps the warning for the longer bound).
+    pub reader_lately: bool,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -783,6 +857,12 @@ struct Shared {
     /// [`Timing::stall_bound`], at least `pass_lease`; fixed for the
     /// keeper's life.
     stall_bound: Option<Duration>,
+    /// [`Timing::now`], for [`Keeper::view`]'s reading of the reader's
+    /// wait: the view reads the keeper's clock, never the system's.
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    /// [`Timing::reader_gone_after`] and [`Timing::reader_unknown_after`];
+    /// fixed for the keeper's life.
+    reader_waits: ReaderWaits,
     /// Wakes the keeper thread, and whoever waits for its turns.
     changed: Condvar,
     /// Whether a panic of the current loop's signals was logged, so a
@@ -839,6 +919,14 @@ struct State {
     /// it (`copy_readers`); `None` on a source that answers `None`, whose
     /// view asks the loop's signals.
     readers_copy: Option<ReaderCount>,
+    /// The keeper's clock at the last turn on which a reader was known to
+    /// keep the running loop, or at the return of a start made for a
+    /// reader; `None` with no loop and for a loop no reader was known for.
+    /// Written by the keeper's thread only: on such a turn, in `publish`,
+    /// and cleared in `stop`'s first critical section, so it never outlives
+    /// its loop. The turn and [`Keeper::view`] read the reader's wait from
+    /// it (`waits_for_a_reader`).
+    reader_last_known: Option<Instant>,
     /// Written only inside `failed` and `publish`, in the critical section
     /// that publishes a start's outcome, so a view never pairs one start's
     /// outcome with another's access. Kept that way by this rule rather than
@@ -1107,6 +1195,59 @@ pub(crate) fn reader_wants(count: ReaderCount) -> bool {
     matches!(count, ReaderCount::Known(n) if n > 0)
 }
 
+/// What a count says of a reader, for the reader's wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReaderFact {
+    /// Known above zero.
+    Known,
+    /// Known to be zero.
+    Zero,
+    /// Not known (a panic of the read included).
+    Unknown,
+}
+
+impl ReaderFact {
+    fn of(count: ReaderCount) -> ReaderFact {
+        match count {
+            ReaderCount::Known(0) => ReaderFact::Zero,
+            ReaderCount::Known(_) => ReaderFact::Known,
+            ReaderCount::Unknown => ReaderFact::Unknown,
+        }
+    }
+}
+
+/// The reader's wait's two bounds ([`Timing::reader_gone_after`],
+/// [`Timing::reader_unknown_after`]); zero for both by default.
+#[derive(Clone, Copy, Default, Debug)]
+struct ReaderWaits {
+    gone: Duration,
+    unknown: Duration,
+}
+
+impl ReaderWaits {
+    fn of(timing: &Timing) -> ReaderWaits {
+        ReaderWaits {
+            gone: timing.reader_gone_after,
+            unknown: timing.reader_unknown_after,
+        }
+    }
+}
+
+/// Whether a loop no reader is known for is still kept for one: a reader
+/// was known `since` ago, and the bound for what the count reads now has
+/// not passed. Never for a loop no reader was known for (`since` is
+/// `None`), and never with a bound of zero. A count known above zero is
+/// never a wait: the count itself says a reader (the view's case; the
+/// turn's own reading of it is `waits_now`'s). The one rule for the
+/// keeper's turn and for [`Keeper::view`].
+fn waits_for_a_reader(fact: ReaderFact, since: Option<Duration>, waits: ReaderWaits) -> bool {
+    match (fact, since) {
+        (ReaderFact::Zero, Some(since)) => since < waits.gone,
+        (ReaderFact::Unknown, Some(since)) => since < waits.unknown,
+        _ => false,
+    }
+}
+
 /// Whether `count` is a new reader demand after `last_known`, the last
 /// count that was known: from a known zero to a known count above zero.
 /// Unknown turns between them are skipped, so `Unknown → Known(n)` is new
@@ -1266,7 +1407,8 @@ impl Keeper {
     }
 
     /// [`Keeper::spawn_choosing`] with `timing` in place of the default: the
-    /// app gives its system's stall bound this way, tests the rest. A stall
+    /// app gives its system's stall bound and reader-wait bounds this way,
+    /// tests the rest. A stall
     /// bound shorter than the pass lease has no meaning (the lease would
     /// release first) and is taken as the lease. Fails as [`Keeper::spawn`]
     /// does.
@@ -1280,6 +1422,8 @@ impl Keeper {
         let shared = Arc::new(Shared {
             pass_lease: timing.pass_lease,
             stall_bound: timing.stall_bound.map(|bound| bound.max(timing.pass_lease)),
+            now: Arc::clone(&timing.now),
+            reader_waits: ReaderWaits::of(&timing),
             ..Shared::new(settings)
         });
         shared.lock().camera = camera;
@@ -1356,7 +1500,9 @@ impl Keeper {
     /// repeats the state changes nothing. While locked the window never
     /// counts as shown, whatever passes it reports, so a loop only the
     /// window keeps is stopped by the keeper's next turn; a loop a reader
-    /// keeps runs on; no loop is started, for the window or for a reader (a
+    /// keeps runs on, and one the reader's wait keeps runs on for the rest
+    /// of its bound (the module doc); no loop is started, for the window or
+    /// for a reader (a
     /// start already running finishes, and its loop is kept only if a
     /// reader keeps it). An unlock after a lock forgets the window's passes:
     /// it counts as shown again from the next drawn pass the window reports
@@ -1463,7 +1609,11 @@ impl Keeper {
     /// stop or a join: the status, the signals and the loop's `reopening`
     /// are read after the lock is released.
     pub fn view(&self) -> LoopView {
+        let now = (self.shared.now)();
         let state = self.shared.lock();
+        let waiting = (state.phase == Phase::Running && !shown_now(&state, &self.shared, now))
+            .then_some(state.reader_last_known)
+            .flatten();
         let (phase, generation) = (state.phase, state.generation);
         let (handle, signals) = (state.status.clone(), state.signals.clone());
         let (last_published, start_error) = (state.last_published, state.start_error);
@@ -1509,6 +1659,14 @@ impl Keeper {
             camera_chosen,
             camera_outdated,
             cameras_listed,
+            reader_lately: waiting.is_some_and(|at| {
+                let since = now.saturating_duration_since(at);
+                waits_for_a_reader(
+                    ReaderFact::of(readers),
+                    Some(since),
+                    self.shared.reader_waits,
+                )
+            }),
         }
     }
 
@@ -1608,6 +1766,7 @@ impl State {
             last_published: None,
             start_error: None,
             readers_copy: None,
+            reader_last_known: None,
             access: None,
             camera: CameraChoice::Automatic,
             started_on: None,
@@ -1630,6 +1789,8 @@ impl Shared {
             state: Mutex::new(State::new(settings)),
             pass_lease: PASS_LEASE,
             stall_bound: None,
+            now: Arc::new(Instant::now),
+            reader_waits: ReaderWaits::default(),
             changed: Condvar::new(),
             signals_panic_logged: AtomicBool::new(false),
             reopen_panic_logged: AtomicBool::new(false),
@@ -1745,6 +1906,9 @@ struct Look {
     reader_starts_allowed: bool,
     locked: bool,
     quit: bool,
+    /// `State::reader_last_known` as the look found it: from the turns
+    /// before this one.
+    reader_last_known: Option<Instant>,
 }
 
 /// What the keeper's thread keeps of a reader's demand between turns.
@@ -1827,6 +1991,7 @@ fn look(
         reader_starts_allowed: state.reader_starts_allowed,
         locked: state.locked,
         quit: state.quit,
+        reader_last_known: state.reader_last_known,
     }
 }
 
@@ -1874,10 +2039,14 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     let next = step(wanted, look.shown, turn.current.is_some(), allowed);
     match next {
         Step::Start => {
-            if !look.shown {
+            // With the window not shown, only a reader's known count asks
+            // for a start.
+            let for_a_reader = !look.shown;
+            if for_a_reader {
                 turn.readers.last_reader_start = Some((turn.timing.now)());
             }
-            *turn.current = start(shared, source, look.demand_epoch, turn.timing.now.as_ref());
+            let now = turn.timing.now.as_ref();
+            *turn.current = start(shared, source, look.demand_epoch, now, for_a_reader);
         }
         Step::Stop => {
             if let Some(running) = turn.current.take() {
@@ -1963,15 +2132,18 @@ fn reader_demand(shared: &Shared, readers: &mut ReaderState, count: ReaderCount,
 /// count, by `reader_keeps`, which may release it; else by its signals),
 /// and gets a retry as a reopen if it is wanted on this turn. Writes the
 /// view's copy of a count the source answered. Returns whether a reader
-/// keeps it, and what failed as this turn knows it.
+/// keeps it, or the reader's wait does (`waits_now`), and what failed as
+/// this turn knows it. Only a known reader counts for the outdated
+/// choice's wait and for a reopen: a loop only the wait keeps gets no
+/// reopen, and its retries are kept for the next turn a reader is known.
 fn look_at_running(
     shared: &Shared,
     turn: &mut Turn<'_>,
     look: &Look,
     count: Option<ReaderCount>,
 ) -> (bool, Option<Failed>) {
-    let Some(mut running) = turn.current.take() else {
-        copy_readers(shared, count, None);
+    let Some(running) = turn.current.take() else {
+        copy_readers(shared, count, None, None);
         return (false, look.failed);
     };
     let status = running.handle.status();
@@ -1982,13 +2154,11 @@ fn look_at_running(
             Some(ended_by_itself(shared, running, &status, look, count)),
         );
     }
-    let kept = match count {
-        None => keeps_loop(shared, running.signals.as_ref()),
-        Some(count) => match reader_keeps(shared, &mut running, count, look, turn.timing) {
-            Some(kept) => kept,
-            None => return (false, Some(release(shared, running, look, count))),
-        },
+    let (mut running, kept) = match kept_by_a_reader(shared, running, look, count, turn.timing) {
+        Ok(kept) => kept,
+        Err(released) => return (false, Some(released)),
     };
+    let waits = !kept && waits_now(shared, running.signals.as_ref(), look, count);
     let waited = outdated_wait_over(
         shared,
         &mut running,
@@ -2004,11 +2174,71 @@ fn look_at_running(
     {
         // Not a failure: this turn's step starts the stored choice.
         stop(shared, running);
-        copy_readers(shared, count, None);
+        copy_readers(shared, count, None, None);
         return (false, look.failed);
     }
     *turn.current = Some(running);
-    (kept, look.failed)
+    (kept || waits, look.failed)
+}
+
+/// Whether a reader keeps the running loop on this turn: on a source that
+/// answers `count`, by `reader_keeps`; else by the loop's signals. `Err`
+/// with the record when `reader_keeps` has it released (stopped and
+/// recorded as fed nothing).
+fn kept_by_a_reader(
+    shared: &Shared,
+    mut running: Current,
+    look: &Look,
+    count: Option<ReaderCount>,
+    timing: &Timing,
+) -> Result<(Current, bool), Failed> {
+    let kept = match count {
+        None => signals_keep(shared, running.signals.as_ref(), look.now),
+        Some(count) => match reader_keeps(shared, &mut running, count, look, timing) {
+            Some(kept) => kept,
+            None => return Err(release(shared, running, look, count)),
+        },
+    };
+    Ok((running, kept))
+}
+
+/// Whether the reader's wait keeps a running loop no reader keeps on this
+/// turn: the window is not shown (hidden, or behind the lock) and
+/// `waits_for_a_reader` holds for the count the turn reads (the source's
+/// `count`, else the loop's signals', a panic read as unknown) since the
+/// last turn a reader was known. With the window shown the window keeps
+/// the loop, and the wait is not asked; with both bounds zero nothing is
+/// asked either. A count known above zero here is a reader the turn's
+/// first read missed (on the path with no count, one that reconnected
+/// between `keeps_loop` and this read): it keeps the loop, within the
+/// unknown count's bound from the stamp.
+fn waits_now(
+    shared: &Shared,
+    signals: &dyn LoopSignals,
+    look: &Look,
+    count: Option<ReaderCount>,
+) -> bool {
+    let waits = shared.reader_waits;
+    let no_wait = waits.gone.is_zero() && waits.unknown.is_zero();
+    if look.shown || no_wait || look.reader_last_known.is_none() {
+        return false;
+    }
+    let count = count
+        .or_else(|| shared.ask(|| signals.readers()))
+        .unwrap_or(ReaderCount::Unknown);
+    let since = look
+        .reader_last_known
+        .map(|at| look.now.saturating_duration_since(at));
+    match ReaderFact::of(count) {
+        // Bounded too: `LoopSignals` does not require `keeps_loop` to equal
+        // "readers known above zero", so signals whose two answers keep
+        // disagreeing would otherwise keep the loop for ever, and "the wait
+        // never outlives its bound" would rest on each implementation. A
+        // real reader is not cut by it: its next `keeps_loop` renews the
+        // stamp.
+        ReaderFact::Known => since.is_some_and(|since| since < waits.unknown),
+        fact => waits_for_a_reader(fact, since, waits),
+    }
 }
 
 /// Stops a loop that ended by itself and records it as failed with the
@@ -2034,7 +2264,7 @@ fn ended_by_itself(
         None,
         None,
     );
-    copy_readers(shared, count, None);
+    copy_readers(shared, count, None, None);
     failed
 }
 
@@ -2124,10 +2354,11 @@ fn on_standing_error(look: &Look, seen: Retries) -> OnError {
 /// Whether a reader keeps `running`, on a source that answers `count`:
 /// while it feeds or is within the start allowance, exactly when the count
 /// asks for a loop (an unknown one does not, so the turn stops it
-/// plainly). `None` when it is to be released: it fed nothing for longer
-/// than the allowance, the window is not shown and only the count asks for
-/// it. Moves its not-feeding timer by the session, and writes the view's
-/// copy with the session's overrides.
+/// plainly unless the reader's wait keeps it). `None` when it is to be
+/// released: it fed nothing for longer than the allowance, the window is
+/// not shown and only the count asks for it. Moves its not-feeding timer by
+/// the session, and writes the view's copy with the session's overrides,
+/// and, when the count keeps it, this turn as the last a reader was known.
 fn reader_keeps(
     shared: &Shared,
     running: &mut Current,
@@ -2153,7 +2384,12 @@ fn reader_keeps(
     if stalled && wants && !look.shown {
         return None;
     }
-    copy_readers(shared, Some(count), Some(session));
+    copy_readers(
+        shared,
+        Some(count),
+        Some(session),
+        wants.then_some(look.now),
+    );
     Some(wants)
 }
 
@@ -2173,7 +2409,7 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
         None,
         None,
     );
-    copy_readers(shared, Some(count), None);
+    copy_readers(shared, Some(count), None, None);
     failed
 }
 
@@ -2181,8 +2417,15 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
 /// source that answers `None`, whose view asks the loop's signals. With a
 /// running loop's `session`, the two values the loop's signals give the
 /// window: no driver reads as nobody reading, which keeps the "Garim Camera
-/// missing" row; a loop that feeds nothing reads as unknown.
-fn copy_readers(shared: &Shared, count: Option<ReaderCount>, session: Option<SessionState>) {
+/// missing" row; a loop that feeds nothing reads as unknown. With
+/// `reader_known_at` (a running loop a reader keeps on this turn), writes
+/// it as the last turn a reader was known, in the same critical section.
+fn copy_readers(
+    shared: &Shared,
+    count: Option<ReaderCount>,
+    session: Option<SessionState>,
+    reader_known_at: Option<Instant>,
+) {
     let Some(count) = count else {
         return;
     };
@@ -2191,7 +2434,11 @@ fn copy_readers(shared: &Shared, count: Option<ReaderCount>, session: Option<Ses
         Some(SessionState::NotFeeding | SessionState::NotStarted) => ReaderCount::Unknown,
         _ => count,
     };
-    shared.lock().readers_copy = Some(shown);
+    let mut state = shared.lock();
+    state.readers_copy = Some(shown);
+    if reader_known_at.is_some() {
+        state.reader_last_known = reader_known_at;
+    }
 }
 
 /// Calls the loop's `reopen` once, with the lock released, when a retry
@@ -2235,12 +2482,14 @@ fn apply_pending_settings(shared: &Shared, running: &Current) {
 /// section as the settings, before the source is called, so a retry or a
 /// choice made during the start re-arms it once it failed. The source is
 /// told the choice (`LoopSource::set_camera`) right before `start`; a panic
-/// of either is the start panicking.
+/// of either is the start panicking. `for_a_reader`: the start was made for
+/// a reader's known count, which `publish` stamps.
 fn start(
     shared: &Shared,
     source: &mut dyn LoopSource,
     epoch: u64,
     now: &dyn Fn() -> Instant,
+    for_a_reader: bool,
 ) -> Option<Current> {
     let (settings, retries, camera) = {
         let mut state = shared.lock();
@@ -2292,7 +2541,16 @@ fn start(
             return None;
         }
     };
-    Some(publish(shared, started, retries, access, returned, camera))
+    let reader_known_at = for_a_reader.then_some(returned);
+    Some(publish(
+        shared,
+        started,
+        retries,
+        access,
+        returned,
+        camera,
+        reader_known_at,
+    ))
 }
 
 /// What the source says of camera access, with no lock held. A read that
@@ -2310,7 +2568,10 @@ fn read_access(source: &dyn LoopSource) -> Option<Access> {
 /// Hands a started loop's reader, status and signals to the window in one
 /// critical section, with the access its start read, and keeps the rest on
 /// the keeper's thread, its not-feeding timer begun at `returned`, and
-/// `started_on`, the choice its start copied.
+/// `started_on`, the choice its start copied. `reader_known_at` is the last
+/// turn a reader was known for the new loop: the start's return for a
+/// start made for a reader (a start that waited on a prompt still gets its
+/// whole wait), `None` for one made for the window.
 fn publish(
     shared: &Shared,
     started: Started,
@@ -2318,6 +2579,7 @@ fn publish(
     access: Option<Access>,
     returned: Instant,
     started_on: CameraChoice,
+    reader_known_at: Option<Instant>,
 ) -> Current {
     let Started {
         mut pipeline,
@@ -2349,6 +2611,7 @@ fn publish(
     // later reader start skip the spacing.
     state.failed = None;
     state.started_on = Some(started_on.clone());
+    state.reader_last_known = reader_known_at;
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -2389,6 +2652,7 @@ fn stop(shared: &Shared, running: Current) {
         state.phase = Phase::Stopping;
         state.can_reopen = false;
         state.started_on = None;
+        state.reader_last_known = None;
         let taken = (
             state.reader.take(),
             state.stopper.take(),
@@ -2472,8 +2736,13 @@ fn remember_published(shared: &Shared, status: &Status) {
 
 /// Asks the signals whether a reader keeps the loop; a panic counts as no
 /// and is logged once. It is not a start error: the loop itself runs.
-fn keeps_loop(shared: &Shared, signals: &dyn LoopSignals) -> bool {
-    shared.ask(|| signals.keeps_loop()).unwrap_or(false)
+/// When a reader keeps it, `now` is the last turn a reader was known.
+fn signals_keep(shared: &Shared, signals: &dyn LoopSignals, now: Instant) -> bool {
+    let kept = shared.ask(|| signals.keeps_loop()).unwrap_or(false);
+    if kept {
+        shared.lock().reader_last_known = Some(now);
+    }
+    kept
 }
 
 /// Why a loop that ended by itself ended: its output error, else its
@@ -2492,6 +2761,132 @@ mod tests {
 
     fn base() -> Instant {
         Instant::now()
+    }
+
+    /// The keeper holds no number for the reader's wait: a keeper built with
+    /// the default timing stops a reader's loop on the first turn with no
+    /// known reader; the app gives the system's bounds.
+    #[test]
+    fn the_default_timing_waits_for_no_reader() {
+        let timing = Timing::default();
+        assert_eq!(timing.reader_gone_after, Duration::ZERO);
+        assert_eq!(timing.reader_unknown_after, Duration::ZERO);
+    }
+
+    /// Signals that say no reader keeps the loop, and then count one: a
+    /// reader that reconnected between the two reads of a turn on the path
+    /// with no count. Counts the `readers` calls.
+    #[derive(Default)]
+    struct Reconnected {
+        readers_asked: std::sync::atomic::AtomicU64,
+    }
+
+    impl LoopSignals for Reconnected {
+        fn readers(&self) -> ReaderCount {
+            self.readers_asked.fetch_add(1, Ordering::SeqCst);
+            ReaderCount::Known(1)
+        }
+        fn session(&self) -> SessionState {
+            SessionState::Owner
+        }
+        fn keeps_loop(&self) -> bool {
+            false
+        }
+    }
+
+    /// A turn's look with the window not shown, at `now`, with `stamp` as
+    /// the last turn a reader was known.
+    fn hidden_look(now: Instant, stamp: Option<Instant>) -> Look {
+        Look {
+            camera_outdated: false,
+            shown: false,
+            appeared: false,
+            now,
+            demand_epoch: 0,
+            failed: None,
+            retries: Retries::default(),
+            reader_starts_allowed: true,
+            locked: false,
+            quit: false,
+            reader_last_known: stamp,
+        }
+    }
+
+    fn shared_with(waits: ReaderWaits) -> Shared {
+        Shared {
+            reader_waits: waits,
+            ..Shared::new(crate::settings::UserSettings::default().pipeline(false))
+        }
+    }
+
+    const WAITS: ReaderWaits = ReaderWaits {
+        gone: Duration::from_secs(2),
+        unknown: Duration::from_secs(6),
+    };
+
+    /// `look_at_running` keeps the loop when `signals_keep || waits_now`:
+    /// here the first read says no reader and the second counts one, which
+    /// is a reader, so the turn keeps the loop; but only within the unknown
+    /// bound from the stamp, since signals whose two answers keep
+    /// disagreeing must not keep it for ever.
+    #[test]
+    fn a_reader_counted_between_the_two_reads_on_the_path_with_no_count_keeps_the_loop() {
+        let shared = shared_with(WAITS);
+        let signals = Reconnected::default();
+        let now = base();
+        assert!(!signals_keep(&shared, &signals, now));
+        let ago = |by: Duration| now.checked_sub(by).expect("a stamp in the past");
+        let recent = hidden_look(now, Some(ago(Duration::from_secs(1))));
+        assert!(waits_now(&shared, &signals, &recent, None), "recent");
+        let old = hidden_look(now, Some(ago(WAITS.unknown)));
+        assert!(!waits_now(&shared, &signals, &old, None), "past the bound");
+    }
+
+    /// With both bounds zero the wait asks the signals nothing: the turn's
+    /// calls are as with no wait at all.
+    #[test]
+    fn zero_bounds_ask_the_signals_nothing_for_the_wait() {
+        let shared = shared_with(ReaderWaits::default());
+        let signals = Reconnected::default();
+        let now = base();
+        assert!(!waits_now(
+            &shared,
+            &signals,
+            &hidden_look(now, Some(now)),
+            None
+        ));
+        assert_eq!(signals.readers_asked.load(Ordering::SeqCst), 0);
+    }
+
+    /// Each count has its own bound, the bound itself is past it, a known
+    /// reader or no reader ever known is never a wait, and zero bounds wait
+    /// for nothing.
+    #[test]
+    fn the_wait_holds_strictly_within_the_bound_for_what_the_count_reads() {
+        let waits = ReaderWaits {
+            gone: Duration::from_secs(2),
+            unknown: Duration::from_secs(6),
+        };
+        let at = |secs: u64| Some(Duration::from_secs(secs));
+        let nanos = Duration::from_nanos(1);
+        for (fact, bound) in [
+            (ReaderFact::Zero, waits.gone),
+            (ReaderFact::Unknown, waits.unknown),
+        ] {
+            assert!(
+                waits_for_a_reader(fact, Some(bound - nanos), waits),
+                "{fact:?}"
+            );
+            assert!(!waits_for_a_reader(fact, Some(bound), waits), "{fact:?}");
+            assert!(!waits_for_a_reader(fact, None, waits), "{fact:?}");
+            assert!(
+                !waits_for_a_reader(fact, at(0), ReaderWaits::default()),
+                "{fact:?}"
+            );
+        }
+        assert!(waits_for_a_reader(ReaderFact::Unknown, at(3), waits));
+        assert!(!waits_for_a_reader(ReaderFact::Zero, at(3), waits));
+        assert!(!waits_for_a_reader(ReaderFact::Known, at(0), waits));
     }
 
     #[test]

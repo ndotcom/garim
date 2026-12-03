@@ -69,6 +69,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
             ReaderCount::Known(_) => Readers::Reading,
             ReaderCount::Unknown => Readers::Unknown,
         },
+        reader_lately: view.reader_lately,
         session: view.session,
         capture_error: capture_error(
             status.and_then(|status| status.capture),
@@ -491,6 +492,7 @@ mod tests {
             camera_chosen: false,
             camera_outdated: false,
             cameras_listed: 0,
+            reader_lately: false,
         }
     }
 
@@ -976,6 +978,18 @@ mod tests {
         };
         let read = facts(&view, Liveness::Live, None);
         assert_eq!((read.cameras_listed, read.camera_outdated), (3, true));
+    }
+
+    #[test]
+    fn facts_carry_whether_the_loop_waits_for_a_reader() {
+        for lately in [false, true] {
+            let view = LoopView {
+                readers: ReaderCount::Known(0),
+                reader_lately: lately,
+                ..running()
+            };
+            assert_eq!(facts(&view, Liveness::Live, None).reader_lately, lately);
+        }
     }
 
     #[test]

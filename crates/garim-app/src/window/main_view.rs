@@ -521,6 +521,7 @@ mod tests {
             composed: Some(PolicyOutput::Covered),
             published: Some(PolicyOutput::Covered),
             readers: Readers::Reading,
+            reader_lately: false,
             session: SessionState::Owner,
             capture_error: None,
             inference_failed: false,

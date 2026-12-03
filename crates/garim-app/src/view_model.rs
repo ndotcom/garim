@@ -122,6 +122,11 @@ pub struct Facts {
     pub published: Option<PolicyOutput>,
     /// Who reads the Garim Camera.
     pub readers: Readers,
+    /// The loop runs for a reader that read the Garim Camera until a moment
+    /// ago, with the window not shown (`LoopView::reader_lately`):
+    /// the keeper waits for it to return, and the loop goes on sending. The
+    /// rows treat it as a reader that may hold what is sent.
+    pub reader_lately: bool,
     /// Whether the driver takes this host's frames.
     pub session: SessionState,
     /// Why capture fails now, from the running loop or from a start that
@@ -423,7 +428,8 @@ impl StateView {
 /// matching rule wins:
 ///
 /// 1. The last frame a reader took went "as is", and the Garim Camera may
-///    have a reader ([`Readers::Reading`] or [`Readers::Unknown`]):
+///    have a reader ([`Readers::Reading`] or [`Readers::Unknown`], or one
+///    the keeper still waits for, [`Facts::reader_lately`]):
 ///    [`Row::BareFaceSent`] while the loop is live, else
 ///    [`Row::BareFaceLastSent`]. It also holds for a frame an earlier loop
 ///    sent and under `SessionState::NotOwner`, where it may overstate for a
@@ -455,7 +461,8 @@ impl StateView {
 /// 11. The Garim Camera is missing.
 /// 12. The Garim Camera cannot be fed: `SessionState::NotFeeding` after the
 ///     transport's start failed, whatever the reader count.
-/// 13. Another program feeds the Garim Camera while it has a reader.
+/// 13. Another program feeds the Garim Camera while it has a reader, or one
+///     the keeper still waits for ([`Facts::reader_lately`]).
 /// 14. A live loop's picture on screen, or its last composed frame when
 ///     none is, is nothing or the neutral frame while its camera is busy,
 ///     gone, or gives no usable picture ([`Facts::camera_unavailable`]; the
@@ -465,7 +472,8 @@ impl StateView {
 ///     on the user's chosen camera ([`Facts::chosen_camera_not_found`]),
 ///     else [`Row::CameraCannotOpen`].
 /// 15. Face covering could not start.
-/// 16. No reader: resting.
+/// 16. No reader, and none the keeper still waits for
+///     ([`Facts::reader_lately`]): resting.
 /// 17. Otherwise by the policy of the picture on screen, or of the last
 ///     composed frame when none is. `Holding` reads as covered (ui-spec
 ///     sections 3 and 9); `Neutral` and nothing composed yet are
@@ -607,7 +615,8 @@ impl StateView {
 /// - Rule 17 reads the picture's own policy first, because the state shown
 ///   must be the state of the frame on screen.
 pub fn window_row(facts: &Facts) -> Row {
-    let reader_may_hold = facts.readers != Readers::NoReader;
+    // A reader the keeper waits for may come back to what is being sent.
+    let reader_may_hold = facts.readers != Readers::NoReader || facts.reader_lately;
     if facts.published == Some(SHOW_AS_IS) && reader_may_hold {
         if facts.liveness == Liveness::Live {
             Row::BareFaceSent
@@ -1177,6 +1186,7 @@ mod tests {
             composed: COVERED,
             published: COVERED,
             readers: Readers::Reading,
+            reader_lately: false,
             session: SessionState::Owner,
             capture_error: None,
             inference_failed: false,
@@ -2675,7 +2685,8 @@ mod tests {
     }
 
     /// The inputs of the exhaustive test: 3 liveness x 33 (picture,
-    /// composed) pairs x 3 published x 3 readers x 6 sessions x 3 capture
+    /// composed) pairs x 3 published x 3 readers x 2 waited-for reader
+    /// (`reader_lately`) x 6 sessions x 3 capture
     /// errors (none, permission, busy) x 2 inference x 2 start x 2 transport
     /// start x 2 normal camera x 2 name pairs. The transport's failed start
     /// doubles the count.
@@ -2690,7 +2701,7 @@ mod tests {
     /// Refused and granted read as unknown does; the named tests
     /// `a_refusal_reads_the_panel` and
     /// `a_windows_permission_error_with_granted_access_reads_the_panel` pin
-    /// them, which keeps this run near three seconds in a debug build.
+    /// them, which keeps this run near six seconds in a debug build.
     fn every_facts() -> impl Iterator<Item = Facts> {
         let pairs = picture_pairs();
         let liveness = [Liveness::NotStarted, Liveness::Stopped, Liveness::Live];
@@ -2710,7 +2721,7 @@ mod tests {
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
         let access = [None, Some(Access::Pending)];
-        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4 * 2;
+        let count = 3 * pairs.len() * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let (picture, composed) = pick(&pairs, &mut i);
@@ -2722,6 +2733,7 @@ mod tests {
                 composed,
                 published: pick(&published, &mut i),
                 readers: pick(&READERS, &mut i),
+                reader_lately: pick(&[false, true], &mut i),
                 session: pick(&sessions, &mut i),
                 capture_error: pick(&errors, &mut i),
                 inference_failed: pick(&[false, true], &mut i),
@@ -2754,7 +2766,7 @@ mod tests {
     /// The design's decision table, written out again so a wrong order in
     /// `window_row` disagrees with it.
     fn expected_row(f: &Facts) -> Row {
-        let reader = f.readers != Readers::NoReader;
+        let reader = f.readers != Readers::NoReader || f.reader_lately;
         let sent_as_is = f.published == Some(AS_IS) && reader;
         let permission_off = f.capture_error == Some(CaptureErrorKind::Permission);
         match (
@@ -2882,7 +2894,7 @@ mod tests {
 
     /// A bare face is on screen or may be held by a reader.
     fn bare_face(input: &Facts, row: Row) -> bool {
-        let reader = input.readers != Readers::NoReader;
+        let reader = input.readers != Readers::NoReader || input.reader_lately;
         let rule_17_reached = expected_policy_row(input.composed) == row;
         (input.published == Some(AS_IS) && reader)
             || (input.picture == Some(AS_IS) && input.liveness == Liveness::Live)
@@ -2975,7 +2987,10 @@ mod tests {
                 matches!(input.session, SessionState::Owner | SessionState::Unknown),
                 "{input:?}"
             );
-            assert_ne!(input.readers, Readers::NoReader, "{input:?}");
+            assert!(
+                input.readers != Readers::NoReader || input.reader_lately,
+                "{input:?}"
+            );
             assert!(!input.start_failed && !input.inference_failed, "{input:?}");
             assert!(!bare_face(input, row), "{input:?}");
         }
@@ -2993,7 +3008,7 @@ mod tests {
             returned.add_view(&shown);
             count += 1;
         }
-        assert_eq!(count, 2 * 2 * 4 * 287_712);
+        assert_eq!(count, 2 * 2 * 4 * 2 * 287_712);
         // The recovery rows' facts are swept on their own, below, with and
         // without the camera group shown.
         for input in recovery_facts(&facts()) {
@@ -3899,7 +3914,8 @@ mod tests {
     }
 
     /// The reduced domains of the sweep below: liveness, published,
-    /// picture, last composed frame, readers, session, capture error,
+    /// picture, last composed frame, readers, a waited-for reader
+    /// (`reader_lately`), session, capture error,
     /// normal camera, failed start, start failure, camera unavailable (and
     /// with it whether the camera gives no usable picture), and whether the
     /// loop can reopen and is reopening.
@@ -3927,7 +3943,7 @@ mod tests {
         // (`camera_unavailable`, `camera_silent`): the second only with the
         // first, as `window::pass::facts` sets them.
         let camera = [(false, false), (true, false), (true, true)];
-        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2;
+        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 3 * 4 * 2 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
@@ -3939,6 +3955,7 @@ mod tests {
                 composed: pick(&policies, &mut i),
                 published: pick(&policies, &mut i),
                 readers: pick(&READERS, &mut i),
+                reader_lately: pick(&[false, true], &mut i),
                 session,
                 capture_error: pick(&errors, &mut i),
                 inference_failed: false,
@@ -3967,7 +3984,7 @@ mod tests {
     /// and the one bare-face row a rule below them gives.
     fn row_above_recovery(f: &Facts) -> Option<Row> {
         let live = f.liveness == Liveness::Live;
-        if f.published == Some(AS_IS) && f.readers != Readers::NoReader {
+        if f.published == Some(AS_IS) && (f.readers != Readers::NoReader || f.reader_lately) {
             Some(if live {
                 Row::BareFaceSent
             } else {
@@ -3995,7 +4012,7 @@ mod tests {
         f.liveness == Liveness::Live
             && !f.start_failed
             && f.session == SessionState::Owner
-            && f.readers != Readers::NoReader
+            && (f.readers != Readers::NoReader || f.reader_lately)
     }
 
     /// The start row a failure names, with the chosen camera's fact.
@@ -4075,7 +4092,7 @@ mod tests {
             assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 3 * 4 * 276_480);
+        assert_eq!(count, 3 * 4 * 2 * 276_480);
     }
 
     /// The strip of a camera that gives no usable picture shows exactly on
@@ -4096,7 +4113,7 @@ mod tests {
     /// the Garim Camera missing, not fed after a failed transport start, or
     /// fed by another program while a reader may hold it.
     fn session_row_applies(f: &Facts) -> bool {
-        let reader_may_hold = f.readers != Readers::NoReader;
+        let reader_may_hold = f.readers != Readers::NoReader || f.reader_lately;
         f.session == SessionState::NotStarted
             || (f.session == SessionState::NotFeeding && !f.transport_start_failed)
             || f.session == SessionState::DriverAbsent

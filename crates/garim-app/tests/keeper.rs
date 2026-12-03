@@ -170,6 +170,11 @@ struct Faults {
     /// The signals' `readers` (and so `keeps_loop`) panics while the flag
     /// is set.
     signals_readers_panic: Option<Arc<AtomicBool>>,
+    /// The keeper's [`Timing::reader_gone_after`]; zero (no wait) unless a
+    /// test of the reader's wait sets it.
+    reader_gone_after: Duration,
+    /// The keeper's [`Timing::reader_unknown_after`]; zero unless set.
+    reader_unknown_after: Duration,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -544,6 +549,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         outdated_replace_after: faults
             .outdated_after
             .unwrap_or(Timing::default().outdated_replace_after),
+        reader_gone_after: faults.reader_gone_after,
+        reader_unknown_after: faults.reader_unknown_after,
         ..Timing::default()
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
@@ -5501,4 +5508,738 @@ fn reader_starts_switched_off_before_a_lock_stay_off_after_the_unlock() {
     assert_eq!(rig.starts(), 0, "the unlock turned reader starts on");
     rig.keeper().allow_reader_starts(true);
     rig.running(1);
+}
+
+// The reader's wait (ADR-0012, rule 3's amendment): with the window not
+// shown, a loop a reader was keeping is stopped on the first turn at least
+// `GONE` after the last turn a reader was known while the count reads a
+// known zero, or `UNKNOWN` while it reads unknown. The bounds are injected
+// here; the systems' values are pinned in `platform`. The clock stands
+// still unless a test advances it, so "the last turn a reader was known" is
+// the clock as it stood then.
+
+/// The wait's bound for a known zero, as these tests inject it.
+const GONE: Duration = Duration::from_secs(2);
+/// The wait's bound for an unknown count, as these tests inject it.
+const UNKNOWN: Duration = Duration::from_secs(6);
+const SECOND: Duration = Duration::from_secs(1);
+
+/// `faults` with the wait's two bounds.
+fn waiting(faults: Faults) -> Faults {
+    Faults {
+        reader_gone_after: GONE,
+        reader_unknown_after: UNKNOWN,
+        ..faults
+    }
+}
+
+/// A never-shown rig with the wait's bounds whose source answers `count`
+/// and whose loops' session reads `session`.
+fn waiting_rig_with(count: ReaderCount, session: SessionState, faults: Faults) -> Rig {
+    reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        count,
+        session,
+        waiting(faults),
+    )
+}
+
+/// Loop 1 started for a reader with the window not shown and fed; then the
+/// count turned to `count` and one turn read it.
+fn a_reader_left(count: ReaderCount) -> Rig {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    rig.readers_now(count);
+    rig
+}
+
+/// Loop 1 was stopped with no failure recorded, and its camera closed.
+fn stopped_plainly(rig: &Rig) {
+    let view = rig.wait(|view| view.phase == Phase::Idle);
+    assert_eq!(view.start_error, None, "a plain stop recorded a failure");
+    assert_eq!((rig.closed(), rig.starts()), (1, 1));
+}
+
+/// The row the window's table gives `view` with no picture drawn, as the
+/// tray reads it while the window is not shown.
+fn row_of(view: &LoopView) -> garim_app::view_model::Row {
+    use garim_app::window::pass::{facts, shown_liveness};
+    let facts = facts(view, shown_liveness(view, Duration::ZERO), None);
+    garim_app::view_model::window_view(&facts, false).row
+}
+
+#[test]
+fn a_known_zero_stops_a_readers_loop_on_the_first_turn_at_the_zero_bound() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    still_loop_one(&rig, "stopped on the zero turn");
+    rig.advance(GONE - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+#[test]
+fn an_unknown_count_stops_a_readers_loop_on_the_first_turn_at_the_unknown_bound() {
+    let rig = a_reader_left(ReaderCount::Unknown);
+    rig.advance(GONE);
+    still_loop_one(&rig, "an unknown count was given the zero's bound");
+    rig.advance(UNKNOWN - GONE - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+#[test]
+fn a_reader_returning_within_the_zero_bound_keeps_its_loop_and_its_wait_starts_again() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    rig.advance(GONE - STEP);
+    rig.readers_now(ReaderCount::Known(1));
+    still_loop_one(&rig, "a returning reader lost its loop");
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(GONE - STEP);
+    still_loop_one(&rig, "the wait was counted from the first departure");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// A zero for nearly the bound, one unknown turn past it, then a zero: the
+/// unknown turn knew no reader, so the zero turn after it is past the bound.
+#[test]
+fn an_unknown_turn_inside_a_zero_does_not_restart_the_wait() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    rig.advance(GONE - Duration::from_millis(100));
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(Duration::from_millis(200));
+    rig.readers_now(ReaderCount::Unknown);
+    still_loop_one(
+        &rig,
+        "an unknown turn within its own bound stopped the loop",
+    );
+    rig.readers_now(ReaderCount::Known(0));
+    stopped_plainly(&rig);
+}
+
+#[test]
+fn an_unknown_count_for_three_seconds_then_a_zero_stops_on_that_zero_turn() {
+    let rig = a_reader_left(ReaderCount::Unknown);
+    rig.advance(3 * SECOND);
+    still_loop_one(&rig, "stopped before the unknown bound");
+    rig.readers_now(ReaderCount::Known(0));
+    stopped_plainly(&rig);
+}
+
+/// A reader's start held at the gate while the count turns unknown and the
+/// clock moves `waited`: the wait counts from the start's return.
+fn a_readers_start_that_returned_to_an_unknown_count(waited: Duration) -> Rig {
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::HoldThenStart),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        waiting(Faults::default()),
+    );
+    rig.gate.wait_entered();
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Unknown;
+    rig.advance(waited);
+    rig.gate.open();
+    rig.running(1);
+    rig.feed();
+    rig
+}
+
+#[test]
+fn a_readers_start_whose_first_turn_reads_unknown_keeps_its_loop() {
+    let rig = a_readers_start_that_returned_to_an_unknown_count(Duration::ZERO);
+    still_loop_one(&rig, "the reader's own start was not waited for");
+    rig.advance(UNKNOWN);
+    stopped_plainly(&rig);
+}
+
+#[test]
+fn a_readers_start_that_took_longer_than_the_unknown_bound_still_gets_its_wait() {
+    let rig = a_readers_start_that_returned_to_an_unknown_count(UNKNOWN + SECOND);
+    still_loop_one(&rig, "the wait counted from before the start");
+    rig.advance(UNKNOWN - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// Both counts: no reader was ever known for the loop the window started.
+#[test]
+fn a_loop_the_window_started_stops_on_the_hiding_turn_when_no_reader_was_known() {
+    for count in [ReaderCount::Known(0), ReaderCount::Unknown] {
+        let mut rig = waiting_rig_with(count, SessionState::Owner, Faults::default());
+        rig.show();
+        rig.running(1);
+        rig.feed();
+        rig.turns(2);
+        rig.keeper().not_shown();
+        rig.wait_turn();
+        assert_eq!(rig.view().phase, Phase::Idle, "{count:?}");
+        assert_eq!(rig.closed(), 1, "{count:?}");
+    }
+}
+
+/// The reader leaves while the window is shown; the window hides a second
+/// later: the wait counts from the reader's last known turn.
+#[test]
+fn a_reader_that_left_before_the_window_hid_is_waited_for_from_its_last_known_turn() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(SECOND);
+    rig.keeper().not_shown();
+    still_loop_one(
+        &rig,
+        "the hiding stopped a loop its reader left a second before",
+    );
+    rig.advance(GONE - SECOND - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+#[test]
+fn a_count_known_for_ten_seconds_then_unknown_is_waited_for_from_the_last_known_turn() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.advance(10 * SECOND);
+    rig.turns(2);
+    rig.readers_now(ReaderCount::Unknown);
+    rig.advance(UNKNOWN - STEP);
+    still_loop_one(&rig, "the wait counted from the start");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// A loop standing on "not found" that only the wait keeps: a camera that
+/// arrives reaches it only once a reader is known again.
+#[test]
+fn a_loop_only_the_wait_keeps_gets_no_reopen_until_a_reader_is_known_again() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().fail(NOT_FOUND);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_some())
+    });
+    rig.readers_now(ReaderCount::Known(0));
+    rig.retry(RetryCause::Device);
+    still_loop_one(&rig, "the wait ended at the device event");
+    assert!(rig.reopens().is_empty(), "the wait reopened the camera");
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(2);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+}
+
+/// The loop stops feeding; its allowance runs out during a short zero,
+/// which the wait bridges; the reader's return then finds it stalled.
+#[test]
+fn a_stalled_loop_through_a_short_zero_is_released_and_not_restarted_by_that_reader() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults {
+            spacing: Some(Duration::ZERO),
+            ..Faults::default()
+        },
+    );
+    rig.running(1);
+    rig.feed();
+    rig.advance(30 * SECOND);
+    rig.turns(2);
+    rig.session_now(SessionState::NotFeeding);
+    rig.advance(START_ALLOWANCE - Duration::from_millis(100));
+    rig.turns(2);
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(Duration::from_millis(200));
+    still_loop_one(&rig, "the short zero stopped the loop");
+    rig.readers_now(ReaderCount::Known(1));
+    assert_eq!(rig.released().start_error, Some(ended_by_itself(NOT_FED)));
+    rig.turns(5);
+    assert_eq!(rig.starts(), 1, "the returning reader restarted the loop");
+}
+
+/// The path with no count (Windows, Linux): loop 1, started for the shown
+/// window, is kept by its signals' known reader after the window hid. The
+/// cell is the signals' count; the flag makes their `readers` panic.
+fn signals_kept() -> (Rig, Arc<Mutex<ReaderCount>>, Arc<AtomicBool>) {
+    let readers = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let panics = Arc::new(AtomicBool::new(false));
+    let mut rig = rig_with_faults(waiting(Faults {
+        readers: Some(Arc::clone(&readers)),
+        signals_readers_panic: Some(Arc::clone(&panics)),
+        ..Faults::default()
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    still_loop_one(&rig, "the signals' reader did not keep the loop");
+    (rig, readers, panics)
+}
+
+#[test]
+fn on_the_path_with_no_count_a_known_zero_is_waited_for_the_zero_bound() {
+    let (rig, readers, _) = signals_kept();
+    *readers.lock().unwrap() = ReaderCount::Known(0);
+    still_loop_one(&rig, "stopped on the zero turn");
+    rig.advance(GONE - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// An unknown count, and signals that panic.
+#[test]
+fn on_the_path_with_no_count_an_unknown_count_or_a_panic_is_waited_for_the_unknown_bound() {
+    for panic in [false, true] {
+        let (rig, readers, panics) = signals_kept();
+        if panic {
+            panics.store(true, Ordering::SeqCst);
+        } else {
+            *readers.lock().unwrap() = ReaderCount::Unknown;
+        }
+        rig.advance(GONE);
+        still_loop_one(&rig, &format!("given the zero's bound, panic: {panic}"));
+        rig.advance(UNKNOWN - GONE - STEP);
+        still_loop_one(&rig, &format!("stopped before the bound, panic: {panic}"));
+        rig.advance(STEP);
+        stopped_plainly(&rig);
+    }
+}
+
+/// Signals that never knew a reader (a session not feeding from the start).
+#[test]
+fn on_the_path_with_no_count_a_loop_no_reader_was_known_for_is_not_waited_for() {
+    let mut rig = rig_with_faults(waiting(Faults {
+        readers: Some(Arc::new(Mutex::new(ReaderCount::Unknown))),
+        ..Faults::default()
+    }));
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    assert_eq!(
+        rig.view().phase,
+        Phase::Idle,
+        "a loop no reader kept waited"
+    );
+    assert_eq!(rig.closed(), 1);
+}
+
+/// Both paths: once the bound stopped the loop, neither a zero nor an
+/// unknown count starts one.
+#[test]
+fn after_a_stop_by_the_bound_a_zero_or_an_unknown_count_starts_nothing() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    rig.advance(GONE);
+    stopped_plainly(&rig);
+    for count in [ReaderCount::Unknown, ReaderCount::Known(0)] {
+        rig.advance(PAST);
+        rig.readers_now(count);
+        rig.turns(2);
+        assert_eq!(rig.starts(), 1, "{count:?}");
+    }
+    let (rig, readers, _) = signals_kept();
+    *readers.lock().unwrap() = ReaderCount::Known(0);
+    rig.advance(GONE);
+    stopped_plainly(&rig);
+    for count in [ReaderCount::Unknown, ReaderCount::Known(0)] {
+        *readers.lock().unwrap() = count;
+        rig.advance(PAST);
+        rig.turns(3);
+        assert_eq!(rig.starts(), 1, "{count:?}");
+    }
+}
+
+/// `a_pick_under_a_reader_takes_effect_five_seconds_after_the_reader_left`
+/// with the wait's bounds: the shown window's replacement counts from the
+/// reader's departure, not from the end of a wait.
+#[test]
+fn the_reader_wait_does_not_delay_a_shown_windows_replacement() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        Faults {
+            outdated_after: Some(WAIT),
+            ..Faults::default()
+        },
+    );
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.show();
+    still_loop_one(&rig, "a pick replaced a reader's loop");
+    rig.readers_now(ReaderCount::Known(0));
+    rig.turns(2);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.advance(STEP);
+    replaced(&rig);
+}
+
+/// During the wait the loop runs, the window's copy of the count says what
+/// the count reads, and the preview's copies stay ended.
+#[test]
+fn the_view_during_the_wait_shows_the_count_as_it_is_and_no_copies() {
+    for count in [ReaderCount::Known(0), ReaderCount::Unknown] {
+        let mut rig = waiting_rig_with(
+            ReaderCount::Known(1),
+            SessionState::Owner,
+            Faults::default(),
+        );
+        rig.running(1);
+        let (_, mut reader) = rig.keeper().take_preview().unwrap();
+        reader.want(true);
+        rig.feed();
+        rig.wait_sent(1);
+        rig.readers_now(count);
+        rig.wait_turn();
+        let observer = rig.last_feed().observer();
+        rig.last_feed().deliver(1, 0);
+        observer.wait_for(2, GUARD).unwrap();
+        rig.wait_turn();
+        let view = rig.view();
+        assert_eq!((view.phase, view.readers), (Phase::Running, count));
+        assert!(view.reader_lately, "{count:?}");
+        assert!(reader.take().is_none(), "a picture was copied for nobody");
+    }
+}
+
+#[test]
+fn quit_during_the_wait_stops_the_loop_on_the_quit_turn() {
+    let mut rig = a_reader_left(ReaderCount::Known(0));
+    still_loop_one(&rig, "stopped on the zero turn");
+    drop(rig.keeper.take());
+    rig.wait_closed(GUARD);
+    rig.source_dropped.recv_timeout(GUARD).unwrap();
+    assert_eq!(rig.closed(), 1);
+}
+
+/// The window is shown while a reader reads; the reader leaves at the
+/// clock's start and the screen locks a second later.
+#[test]
+fn a_lock_just_after_a_reader_left_waits_the_patience_bound() {
+    for (count, bound) in [
+        (ReaderCount::Known(0), GONE),
+        (ReaderCount::Unknown, UNKNOWN),
+    ] {
+        let mut rig = waiting_rig_with(
+            ReaderCount::Known(1),
+            SessionState::Owner,
+            Faults::default(),
+        );
+        rig.show();
+        rig.running(1);
+        rig.feed();
+        rig.turns(2);
+        rig.readers_now(count);
+        rig.advance(SECOND);
+        rig.lock();
+        still_loop_one(&rig, &format!("the lock ended the wait: {count:?}"));
+        rig.advance(bound - SECOND - STEP);
+        still_loop_one(&rig, &format!("stopped before the bound: {count:?}"));
+        rig.advance(STEP);
+        stopped_plainly(&rig);
+    }
+}
+
+#[test]
+fn a_reader_returning_within_the_bound_behind_a_lock_keeps_its_loop() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    rig.lock();
+    rig.advance(GONE - STEP);
+    rig.readers_now(ReaderCount::Known(1));
+    rig.advance(PAST);
+    still_loop_one(&rig, "the returning reader lost its loop behind the lock");
+}
+
+/// An unlock with no drawn pass after it does not show the window: the
+/// wait goes on and ends at its bound.
+#[test]
+fn an_unlock_during_a_wait_ends_it_at_the_bound() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    rig.lock();
+    rig.advance(SECOND);
+    rig.unlock();
+    still_loop_one(&rig, "the unlock ended the wait");
+    rig.advance(GONE - SECOND - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+}
+
+/// Another host took the frames' name: the count stays known for a moment,
+/// then reads unknown, and the unknown's bound applies.
+#[test]
+fn a_loop_that_lost_the_frames_name_is_stopped_by_the_unknown_bound() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::NotOwner,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    rig.readers_now(ReaderCount::Unknown);
+    rig.advance(GONE);
+    still_loop_one(&rig, "stopped at the zero's bound");
+    rig.advance(UNKNOWN - GONE - STEP);
+    still_loop_one(&rig, "stopped before the bound");
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// The counted path: what the view says, turn by turn, from the reader's
+/// departure to the stop.
+#[test]
+fn reader_lately_holds_from_the_readers_departure_to_the_bound() {
+    for (count, bound) in [
+        (ReaderCount::Known(0), GONE),
+        (ReaderCount::Unknown, UNKNOWN),
+    ] {
+        let rig = a_reader_left(count);
+        let view = rig.view();
+        assert_eq!(view.readers, count);
+        assert!(view.reader_lately, "not from the first view: {count:?}");
+        rig.advance(bound - STEP);
+        assert!(
+            rig.view().reader_lately,
+            "ended before the bound: {count:?}"
+        );
+        rig.advance(STEP);
+        assert!(
+            !rig.view().reader_lately,
+            "lasted past the bound: {count:?}"
+        );
+        stopped_plainly(&rig);
+        assert!(!rig.view().reader_lately, "after the stop: {count:?}");
+    }
+}
+
+#[test]
+fn reader_lately_is_false_with_the_window_shown_and_with_zero_bounds() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    assert!(rig.view().reader_lately);
+    rig.show();
+    rig.wait_turn();
+    let view = rig.view();
+    assert_eq!(
+        (view.phase, view.readers),
+        (Phase::Running, ReaderCount::Known(0))
+    );
+    assert!(!view.reader_lately, "said with the window shown");
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Unknown;
+    for _ in 0..3 {
+        assert!(!rig.view().reader_lately, "said with zero bounds");
+        rig.wait_turn();
+    }
+    stopped_plainly(&rig);
+}
+
+/// The path with no count: the view reads the signals' count live, before
+/// the keeper's turn has seen it.
+#[test]
+fn reader_lately_on_the_path_with_no_count_holds_from_the_first_view_to_the_bound() {
+    let (rig, readers, _) = signals_kept();
+    *readers.lock().unwrap() = ReaderCount::Known(0);
+    let view = rig.view();
+    assert_eq!(view.readers, ReaderCount::Known(0));
+    assert!(view.reader_lately, "not from the first view");
+    rig.advance(GONE - STEP);
+    assert!(rig.view().reader_lately, "ended before the bound");
+    rig.advance(STEP);
+    assert!(!rig.view().reader_lately, "lasted past the bound");
+    stopped_plainly(&rig);
+    assert!(!rig.view().reader_lately, "after the stop");
+}
+
+/// Views from the moment the count stops saying a reader to one step
+/// before the bound: the loop runs and no row reads "resting".
+fn no_resting_view_until_the_bound(rig: &Rig, bound: Duration) {
+    for _ in 0..3 {
+        let view = rig.view();
+        assert_eq!(view.phase, Phase::Running, "{view:?}");
+        assert_ne!(
+            row_of(&view),
+            garim_app::view_model::Row::Resting,
+            "{view:?}"
+        );
+        rig.wait_turn();
+    }
+    rig.advance(bound - STEP);
+    for _ in 0..3 {
+        let view = rig.view();
+        assert_eq!(view.phase, Phase::Running, "{view:?}");
+        assert_ne!(
+            row_of(&view),
+            garim_app::view_model::Row::Resting,
+            "{view:?}"
+        );
+        rig.wait_turn();
+    }
+}
+
+/// Both paths, both counts; the counted path's count is changed with no
+/// turn after it, so the first view may still carry the reader.
+#[test]
+fn no_view_between_the_readers_last_turn_and_the_bound_reads_resting() {
+    for (count, bound) in [
+        (ReaderCount::Known(0), GONE),
+        (ReaderCount::Unknown, UNKNOWN),
+    ] {
+        let mut rig = waiting_rig_with(
+            ReaderCount::Known(1),
+            SessionState::Owner,
+            Faults::default(),
+        );
+        rig.running(1);
+        rig.feed();
+        rig.wait_sent(1);
+        rig.turns(2);
+        *rig.faults.demand.as_ref().unwrap().lock().unwrap() = count;
+        no_resting_view_until_the_bound(&rig, bound);
+        let (rig, readers, _) = signals_kept();
+        *readers.lock().unwrap() = count;
+        no_resting_view_until_the_bound(&rig, bound);
+    }
+}
+
+/// The window's copy of a raw zero from a loop that feeds nothing reads
+/// unknown, so the view waits for the unknown's bound where the turn waits
+/// for the zero's: the turn's stop comes first, and no row before it
+/// reads "resting".
+#[test]
+fn a_not_feeding_loop_through_a_short_zero_reads_no_resting_row_before_its_stop() {
+    let mut rig = waiting_rig_with(
+        ReaderCount::Known(1),
+        SessionState::NotFeeding,
+        Faults::default(),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.turns(2);
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(0);
+    no_resting_view_until_the_bound(&rig, GONE);
+    rig.advance(STEP);
+    stopped_plainly(&rig);
+}
+
+/// The loop dies (its output thread ends) while only the wait keeps it:
+/// it is recorded as ended by itself, the reader's return does not
+/// restart it, and the view no longer says a reader is waited for.
+#[test]
+fn a_loop_that_ends_by_itself_during_a_wait_is_not_restarted_and_reads_not_lately() {
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup {
+            clock_panics_at: Some(1000),
+            ..Setup::default()
+        }),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        waiting(Faults {
+            spacing: Some(Duration::ZERO),
+            ..Faults::default()
+        }),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.turns(2);
+    rig.readers_now(ReaderCount::Known(0));
+    assert!(rig.view().reader_lately, "the wait did not begin");
+    rig.last_feed().deliver(1, 1000);
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert!(view.start_error.is_some_and(|error| error.ended_by_itself));
+    assert!(!view.reader_lately, "a dead loop read as waited for");
+    rig.readers_now(ReaderCount::Known(1));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the reader's return restarted a dead loop");
+    assert!(!rig.view().reader_lately);
+}
+
+/// The reader is known again on the very turn the bound is reached: that
+/// turn reads a reader, so the loop is kept.
+#[test]
+fn a_reader_known_again_exactly_at_the_bound_keeps_its_loop() {
+    let rig = a_reader_left(ReaderCount::Known(0));
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.advance(GONE);
+    still_loop_one(&rig, "the reader's return at the bound lost its loop");
+}
+
+/// While a reader's start runs (phase `Starting`), the view says no wait:
+/// there is no running loop to wait for, and the stamp of a loop stopped
+/// before is gone.
+#[test]
+fn reader_lately_is_false_while_a_readers_start_is_under_way() {
+    let mut rig = reader_rig_with(
+        Arc::new(|k| {
+            if k == 0 {
+                Attempt::Start
+            } else {
+                Attempt::HoldThenStart
+            }
+        }),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::Owner,
+        waiting(Faults {
+            spacing: Some(Duration::ZERO),
+            ..Faults::default()
+        }),
+    );
+    rig.running(1);
+    rig.feed();
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(GONE);
+    rig.wait(|view| view.phase == Phase::Idle);
+    // Not `readers_now`: the turn that starts is held at the gate.
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.gate.wait_entered();
+    for count in [ReaderCount::Known(0), ReaderCount::Unknown] {
+        *rig.faults.demand.as_ref().unwrap().lock().unwrap() = count;
+        let view = rig.view();
+        assert_eq!(view.phase, Phase::Starting, "{count:?}");
+        assert!(!view.reader_lately, "{count:?}");
+    }
+    rig.gate.open();
+    rig.running(2);
 }
