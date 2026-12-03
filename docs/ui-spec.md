@@ -213,7 +213,7 @@ The window in each state (the controls stay usable in all of them):
 | Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
 | Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" · 다시 시도, only after a start that failed or a loop that ended by itself (not while a loop is stopping or silent) |
 | Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요" · 다시 시도, only after a start that failed; the running loop's row has none yet |
-| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요" action: 카메라 선택 when the camera group of Settings would be shown; none otherwise (a retry fails the same way) |
+| Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요"; action: 카메라 선택 when the camera group of Settings would be shown; none otherwise (a retry fails the same way) |
 | The chosen camera cannot be found (a start that failed not-found, or a running loop whose camera is gone, while the loop's camera is the chosen one) | yellow, "카메라 확인" | strip: "고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요"; action: 카메라 선택, which opens Settings with the camera group focused. A camera that comes back starts by itself. A reopen under way reads 준비 중 as before. A chosen camera that is busy keeps the "cannot be opened" row with 다시 시도. Drafts (English: "Check camera"; "The camera you chose can't be found. Connect it or choose another"; "Choose camera"). The tray's sentence is the badge, as for the format row: the tray says to check the camera; the window says which. |
 | Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" · 다시 시도, only after a start that failed |
 | Starting | dark grey, "준비 중" | no picture |
@@ -463,7 +463,9 @@ choice first among their video or device settings (OBS's capture
 source, Chromium's camera page, Signal's devices section), and all of
 Garim's settings concern the picture. Its list is made when Settings
 opens and when a camera arrives, never on a timer; with camera access
-not granted there is no list and no group. What is stored: the chosen
+not granted there is no list, and the group then shows only if a chosen
+camera is stored, with the default item and that camera as not
+connected. What is stored: the chosen
 camera's id and its listed name, in the settings file, opened only when
 a camera with both is listed; choosing the default camera removes them
 (ADR-0013, amendment of 2026-12-03), and the group shows whenever a
