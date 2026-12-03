@@ -461,8 +461,10 @@ for a second mean the interface is alive and the window is not being
 drawn: the camera is released as before, up to one pass interval later
 (about half a second) where nothing else tells the app. No pass of any
 kind means the interface thread is stalled: the window counts as shown
-for up to 60 seconds, a backstop for a thread that has hung; after
-either release only a drawn pass shows the window again.
+for up to 60 seconds after the last drawn pass, a backstop for a thread
+that has hung (the bound is counted from the last DRAWN pass, so nothing
+keeps the camera on for longer than it without one); after either
+release only a drawn pass shows the window again.
 
 Sixty seconds is a judgement (accepted by the coordinator under the
 maintainer's delegation on 2026-12-03, for them to confirm): no source
@@ -480,8 +482,12 @@ the app that a window was minimised.
 Not determined on Windows: a display that is really off; sleep and
 wake, and whether the clock counts sleep; a disconnected session; fast
 user switching; a monitor unplugged with the window on it. Not fixed: a
-visible window that gets only passes without drawing for over a second
-is released as before (not seen in any row).
+visible window that gets only passes without drawing is released as
+before when those passes come less than a second apart, and after sixty
+seconds when they come further apart (not seen in any row). Across a
+system sleep shorter than the bound the loop is kept (before this it
+restarted); the neutral frame after a wake comes from the pipeline's
+own error path, not from a keeper restart.
 
 Today's facts on Windows, unchanged by this: the loop keeps running
 behind a locked screen (measured, one run, in which a whole-process
