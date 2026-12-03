@@ -708,7 +708,7 @@ user.
 
 ## Note, 2026-12-03: counts the watch withholds
 
-Since pull requests #312 and #318 a scan that finds at least one record
+Since pull requests #312 and #318 a scan that counts at least one reader
 does not always give that number as the count (ADR-0012, "Where").
 While no transport of this process is started (none holds `Frames`),
 such a scan first asks two things:
@@ -732,13 +732,23 @@ such a scan first asks two things:
 
 When the filter is not registered, its registration cannot be read, or
 the name exists, the count is withheld: the watch answers unknown, not
-the number and not zero. A scan that finds no record answers a known
-zero whatever the registry or the name says. While a transport of this
+the number and not zero. A scan that counts no reader answers a known
+zero whatever the registry or the name says (a record whose heartbeat
+stood still exists and is not counted). While a transport of this
 process is started neither question is asked: its own start found the
 filter registered, and `Frames` is its own. A count withheld by the
 scan before a start is read as that number from the moment the
 transport is started, not a scan later, so a loop that only a reader
-keeps is not stopped in between.
+keeps is not stopped in between (a read that finds the list of started
+transports locked at that instant reads unknown, for that read alone;
+from the first scan that begins after the start no lock is involved).
+
+How soon a change reaches the count: a change of the frames' name,
+within about a second; a change of the registration while no transport
+of this process is started, within about two (an answer reused for up to
+875 ms, then a full interval to the next scan); one made while a
+transport is started is not seen until that transport stops, then
+within about two seconds of the stop.
 
 So a host whose start is refused because another holds `Frames` (its
 session reads `NotFeeding`, then `NotOwner`) reads unknown or zero from

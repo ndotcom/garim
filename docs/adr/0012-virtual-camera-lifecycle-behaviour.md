@@ -297,7 +297,7 @@ minimised, covered, or on Settings or About).
   known zero would run the no-reader rule and, later, the idle quit.
   First, a record that outlived a filter that was unregistered is not
   counted: while this process's transport has not started, a scan that
-  finds a record reads the registration, and answers unknown when the
+  counts a reader reads the registration, and answers unknown when the
   filter is not registered or cannot be read. Second, a feeder other
   than Garim is known before the camera is opened: the same scan looks
   at whether the frames' name exists and answers unknown while another holds it (from the first
