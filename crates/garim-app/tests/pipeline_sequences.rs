@@ -87,7 +87,7 @@ fn answers(sequence: &Sequence, lag: usize) -> Answers {
                     .filter_map(|face| face.detected)
                     .collect()),
             },
-            Step::NewGeneration(_) | Step::CaptureError => Ok(Vec::new()),
+            Step::NewGeneration(_) | Step::CaptureError | Step::CaptureSilence => Ok(Vec::new()),
         })
         .collect();
     (0..own.len())
@@ -197,7 +197,7 @@ fn through_the_loop(sequence: &Sequence, lag: usize) -> (Outcome, Vec<bool>) {
         .iter()
         .find_map(|step| match step {
             Step::Frame(frame) => Some((frame.face_lost, frame.margin)),
-            Step::NewGeneration(_) | Step::CaptureError => None,
+            Step::NewGeneration(_) | Step::CaptureError | Step::CaptureSilence => None,
         })
         .unwrap();
     let answers = Arc::new(answers(sequence, lag));
@@ -241,6 +241,9 @@ fn through_the_loop(sequence: &Sequence, lag: usize) -> (Outcome, Vec<bool>) {
                 let observed = Observed::from_parts(sent.policy, &sent.bytes, width * 4, size);
                 ledger.judge_capture_error(&observed)
             }
+            Step::CaptureSilence => panic!(
+                "no shared scenario holds a capture silence; the pipeline's silence is tested in tests/pipeline.rs"
+            ),
             Step::Frame(frame) => {
                 if (frame.face_lost, frame.margin) != in_force {
                     in_force = (frame.face_lost, frame.margin);

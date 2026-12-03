@@ -87,7 +87,7 @@ fn judge_by_hand(sequence: &Sequence, outputs: &[(PolicyOutput, Paint)]) -> Resu
     let mut ledger = Ledger::new();
     let frames = sequence.steps.iter().filter_map(|step| match step {
         Step::Frame(frame) => Some(frame),
-        Step::NewGeneration(_) | Step::CaptureError => None,
+        Step::NewGeneration(_) | Step::CaptureError | Step::CaptureSilence => None,
     });
     assert_eq!(
         frames.clone().count(),
@@ -635,6 +635,8 @@ under_each_setting_and_margin! {
     a_face_in_profile_is_held_then_follows_the_setting_then_is_covered_again => profile;
     a_face_missed_on_every_third_frame_in_low_light_is_never_shown => low_light;
     a_face_too_fast_for_its_boxes_to_overlap_stays_covered => fast_motion;
+    a_remembered_face_beside_a_detected_one_stays_covered_across_a_silence => remembered_across_a_silence;
+    a_person_who_arrives_during_a_silence_and_is_missed_at_first_is_not_sent => arrives_during_a_silence;
 }
 
 fn sitting_still(s: FaceLostSetting, m: CoverMargin) {
@@ -800,12 +802,95 @@ fn fast_motion(s: FaceLostSetting, m: CoverMargin) {
     assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
 }
 
+// Two sequences with a capture silence (a timeout from the same camera).
+// They live here only: the pipeline cannot make a silence on demand, so no
+// shared scenario holds one.
+
+/// Faces 1 and 2 detected for 1 s; face 1 then missed for 1.3 s, so the
+/// tracker has dropped it and it is remembered beside face 2; a silence;
+/// face 2 detected for another 0.5 s with face 1 still in the picture.
+fn a_remembered_face_beside_a_detected_one_across_a_silence(
+    s: FaceLostSetting,
+    m: CoverMargin,
+) -> Sequence {
+    let name = "a_remembered_face_beside_a_detected_one_across_a_silence";
+    let mut script = Script::new(name, s, m);
+    let (one, two) = (face(20, 57), face(160, 57));
+    for k in 0..30 {
+        script.frame(
+            ms(k),
+            &[Face::detected(1, 1, one), Face::detected(2, 2, two)],
+        );
+    }
+    for k in 30..70 {
+        script.frame(
+            ms(k),
+            &[Face::lost(1, 1, Some(one)), Face::detected(2, 2, two)],
+        );
+    }
+    script.silence();
+    for k in 75..90 {
+        script.frame(
+            ms(k),
+            &[Face::lost(1, 1, Some(one)), Face::detected(2, 2, two)],
+        );
+    }
+    script.build().unwrap()
+}
+
+/// Face 1 detected for 1 s, then gone from the picture for 1.3 s; a
+/// silence; face 2 comes in during it and is missed on the first frame
+/// after it, then detected.
+fn a_person_arrives_during_a_silence_and_is_missed_at_first(
+    s: FaceLostSetting,
+    m: CoverMargin,
+) -> Sequence {
+    let name = "a_person_arrives_during_a_silence_and_is_missed_at_first";
+    let mut script = Script::new(name, s, m);
+    let (one, two) = (face(20, 57), face(160, 57));
+    for k in 0..30 {
+        script.frame(ms(k), &[Face::detected(1, 1, one)]);
+    }
+    for k in 30..70 {
+        script.frame(ms(k), &[Face::lost(1, 1, None)]);
+    }
+    script.silence();
+    script.frame(ms(75), &[Face::lost(1, 1, None), Face::unreported(2, two)]);
+    for k in 76..90 {
+        script.frame(ms(k), &[Face::lost(1, 1, None), Face::detected(2, 2, two)]);
+    }
+    script.build().unwrap()
+}
+
+fn remembered_across_a_silence(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(
+        &a_remembered_face_beside_a_detected_one_across_a_silence,
+        s,
+        m,
+    );
+    let mut states = outcome.outputs.iter().map(|(_, state)| *state);
+    assert!(states.all(|state| matches!(state, PolicyOutput::Covered | PolicyOutput::Holding)));
+}
+
+fn arrives_during_a_silence(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(
+        &a_person_arrives_during_a_silence_and_is_missed_at_first,
+        s,
+        m,
+    );
+    let after = sequences::CLOCK_START_MS + ms(75);
+    assert!(outcome.outputs.contains(&(after, PolicyOutput::Neutral)));
+    assert!(outcome.reaches(PolicyOutput::FaceNotFound(s)));
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
+}
+
 /// `sequence` cut after its first grace period: enough to see whether a run
 /// reaches `Covered` within it.
 fn first_grace(mut sequence: Sequence) -> Sequence {
     let frame_times = sequence.steps.iter().filter_map(|step| match step {
         Step::Frame(frame) => Some(frame.at_ms),
-        Step::NewGeneration(_) | Step::CaptureError => None,
+        Step::NewGeneration(_) | Step::CaptureError | Step::CaptureSilence => None,
     });
     let first = frame_times.min().unwrap_or(0);
     let end = sequence.steps.iter().position(
@@ -1035,4 +1120,25 @@ fn the_suite_rejects_a_policy_hard_wired_to_strong_blur() {
     let sequence = scenarios::sitting_still(DEFAULT.0, DEFAULT.1);
     let why = rejection(&sequence, &mut wrong::HardWiredToStrongBlur);
     assert!(why.contains("state FaceNotFound(StrongBlur)"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_resets_on_a_capture_silence() {
+    let sequence = a_remembered_face_beside_a_detected_one_across_a_silence(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::ResetsOnACaptureSilence::default());
+    assert!(why.contains("face 1 (Remembered) is bare"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_keeps_the_start_up_window_closed_after_a_silence() {
+    let sequence = a_person_arrives_during_a_silence_and_is_missed_at_first(
+        FaceLostSetting::ShowAsIs,
+        DEFAULT.1,
+    );
+    let mut policy = wrong::KeepsTheStartUpWindowClosedAfterASilence::default();
+    let why = rejection(&sequence, &mut policy);
+    assert!(
+        why.contains("start-up with no face detected or held requires Neutral"),
+        "{why}"
+    );
 }
