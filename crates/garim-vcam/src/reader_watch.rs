@@ -11,15 +11,15 @@ use crate::camera::ReaderCount;
 #[cfg(any(test, feature = "fake"))]
 use crate::camera::Signals;
 
-/// The reader count of Garim Camera for a host with no loop (ADR-0012
-/// rule 2). Made by [`system_reader_watch`] where this system has a watch,
-/// or by `fake::reader_watch` in tests; it exists on every system so the
-/// host can name it without `cfg`. `Send` and `Sync`.
+/// The reader count of Garim Camera for a host with no loop (ADR-0012 rule 2).
+/// Made by [`system_reader_watch`](crate::system_reader_watch) where this
+/// system has a watch, or by `fake::reader_watch` in tests; it exists on every
+/// system so the host can name it without `cfg`. `Send` and `Sync`.
 ///
-/// A second call of [`system_reader_watch`] in one process answers, on
-/// macOS, another watch; on Windows `None`, since the process's one watch
-/// owns the names it watches (ADR-0021, amendment of 2026-12-02);
-/// elsewhere `None`, as every call does.
+/// A second call of [`system_reader_watch`](crate::system_reader_watch) in one
+/// process answers, on macOS, another watch; on Windows `None`, since the
+/// process's one watch owns the names it watches (ADR-0021, amendment of
+/// 2026-12-02); elsewhere `None`, as every call does.
 pub struct ReaderWatch {
     inner: Inner,
 }
@@ -63,9 +63,10 @@ impl ReaderWatch {
     }
 
     /// `Known(n)` as the driver last published it; `Unknown` while Garim
-    /// Camera is absent, not alive, or its count could not be read, and
-    /// until the watch's first look has run. A count is never older than
-    /// 10 s. Any thread; never blocks.
+    /// Camera is absent (on Windows only for a count above zero while no
+    /// transport is started; see below), not alive, or its count could not be
+    /// read, and until the watch's first look has run. A count is never older
+    /// than 10 s. Any thread; never blocks.
     ///
     /// On macOS: 5 s between looks, and unknown once two looks were
     /// missed. The 10 s count the time the computer is awake: the count
