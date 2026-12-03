@@ -102,6 +102,45 @@ pub const fn stall_bound(system: System) -> Option<Duration> {
 /// hidden.
 const STALL_BOUND: Duration = Duration::from_secs(60);
 
+/// How long, on `system`, a loop a reader was keeping runs on with the
+/// window not shown while the reader count reads a known zero (ADR-0012,
+/// rule 3's amendment; `Timing::reader_gone_after`): a reader that
+/// reconnects reads as a known zero for a moment. The window gives the
+/// answer to the keeper as a value. Decided by the maintainer on
+/// 2026-12-04 (macOS and Windows); Linux at zero by the coordinator the
+/// same day (Linux is paused; nothing was measured or decided for it).
+///
+/// - macOS, 500 ms: the count is pushed by a listener within milliseconds,
+///   and the only short zeros measured are Chrome's: 80 to 86 ms on an
+///   immediate stop and reopen; about 525 ms when the page itself pauses
+///   500 ms, which this does not cover. Photo Booth and QuickTime Player
+///   changed the count only at a step the user took.
+/// - Windows, 2 s: the count is read by a scan about once a second, so the
+///   bound spans a scan with margin; on a guest a count was known again 150
+///   to 214 ms after a consumer's next start.
+/// - Linux, zero: stopped on the first such turn. Nothing was measured or
+///   decided for Linux.
+pub const fn reader_gone_after(system: System) -> Duration {
+    match system {
+        System::Macos => Duration::from_millis(500),
+        System::Windows => Duration::from_secs(2),
+        System::Linux => Duration::ZERO,
+    }
+}
+
+/// The same as [`reader_gone_after`] for a count that reads unknown
+/// (`Timing::reader_unknown_after`): a watch that fails one read answers
+/// unknown. macOS and Windows, 6 s: it must exceed one look of the macOS
+/// reader watch (5 s) plus a turn of the keeper. Decided by the maintainer
+/// on 2026-12-04 (macOS and Windows); Linux at zero by the coordinator the
+/// same day (Linux is paused; nothing was measured or decided for it).
+pub const fn reader_unknown_after(system: System) -> Duration {
+    match system {
+        System::Macos | System::Windows => Duration::from_secs(6),
+        System::Linux => Duration::ZERO,
+    }
+}
+
 /// What start-up found about the display and buses the app may use.
 #[derive(Debug)]
 pub enum StartEnvironment {
@@ -542,6 +581,26 @@ mod tests {
             (System::Linux, None),
         ] {
             assert_eq!(stall_bound(system), bound, "{system:?}");
+        }
+    }
+
+    #[test]
+    fn the_reader_wait_bounds_by_system() {
+        for (system, gone, unknown) in [
+            (
+                System::Macos,
+                Duration::from_millis(500),
+                Duration::from_secs(6),
+            ),
+            (
+                System::Windows,
+                Duration::from_secs(2),
+                Duration::from_secs(6),
+            ),
+            (System::Linux, Duration::ZERO, Duration::ZERO),
+        ] {
+            assert_eq!(reader_gone_after(system), gone, "{system:?}");
+            assert_eq!(reader_unknown_after(system), unknown, "{system:?}");
         }
     }
 

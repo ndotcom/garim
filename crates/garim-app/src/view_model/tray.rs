@@ -53,8 +53,9 @@ pub struct TrayView {
 ///    strip as the sentence (ui-spec section 6: the tooltip carries the
 ///    same sentence), or its badge when no app name is known.
 /// 3. Resting by rule: nothing wants a loop, the loop is not live, no
-///    camera-permission error is kept and no app is known to read the Garim
-///    Camera: [`Glyph::HollowMask`] with the resting badge.
+///    camera-permission error is kept, no app is known to read the Garim
+///    Camera and the keeper waits for none ([`Facts::reader_lately`]):
+///    [`Glyph::HollowMask`] with the resting badge.
 /// 4. Otherwise the row's glyph, with the window's badge as the sentence.
 ///
 /// Why rule 3 exists: with no loop, the keeper reports an unknown reader
@@ -93,6 +94,7 @@ fn resting_by_rule(facts: &Facts, wanted: bool) -> bool {
         && facts.liveness != Liveness::Live
         && facts.capture_error != Some(CaptureErrorKind::Permission)
         && facts.readers != Readers::Reading
+        && !facts.reader_lately
 }
 
 /// The glyph of each row (ui-spec section 3). No wildcard, so a new row
@@ -215,6 +217,7 @@ mod tests {
             composed: COVERED,
             published: COVERED,
             readers: Readers::Reading,
+            reader_lately: false,
             session: SessionState::Owner,
             capture_error: None,
             inference_failed: false,
@@ -659,7 +662,7 @@ mod tests {
             Some(CaptureErrorKind::Busy),
         ];
         let names = [(None, None), (Some(app("Zoom")), Some(app("Teams")))];
-        let count = 3 * pictures.len() * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 2;
+        let count = 3 * pictures.len() * 2 * 3 * 3 * sessions.len() * 3 * 2 * 2 * 2 * 2 * 2 * 2 * 2;
         (0..count).map(move |mut i| {
             let (garim_camera_app, normal_camera_app) = pick(&names, &mut i);
             let facts = Facts {
@@ -668,6 +671,7 @@ mod tests {
                 composed: pick(&composed, &mut i),
                 published: pick(&published, &mut i),
                 readers: pick(&READERS, &mut i),
+                reader_lately: pick(&[false, true], &mut i),
                 session: pick(&sessions, &mut i),
                 capture_error: pick(&errors, &mut i),
                 inference_failed: pick(&[false, true], &mut i),
@@ -766,6 +770,7 @@ mod tests {
                 && input.liveness != Liveness::Live
                 && input.capture_error != Some(CaptureErrorKind::Permission)
                 && input.readers != Readers::Reading
+                && !input.reader_lately
                 && !BARE_ROWS.contains(&row)
                 && row != Row::NormalCameraInUse;
             if !applies {
@@ -782,7 +787,8 @@ mod tests {
     #[test]
     fn a_known_reader_while_hidden_never_reads_resting() {
         for (input, wanted) in every_input() {
-            if input.readers == Readers::Reading {
+            // A reader the keeper still waits for counts as one.
+            if input.readers == Readers::Reading || input.reader_lately {
                 let shown = tray_view(&input, wanted);
                 assert_ne!(shown.sentence.id(), RESTING, "{input:?} {wanted}");
             }
@@ -1100,5 +1106,55 @@ mod tests {
             strip_can_close(Row::FaceNotFoundFrozen),
             strip_can_close(Row::FaceNotFoundBlurred)
         );
+    }
+
+    /// While the keeper waits for a reader that left (a known zero) or
+    /// cannot be counted (unknown), with the window not shown (no picture),
+    /// the row and the tray say what they said while the reader was there,
+    /// never "resting"; "show as is" still warns of the bare frame, and a
+    /// loop another host feeds still reads as such.
+    #[test]
+    fn the_row_and_the_tray_during_the_wait_say_what_is_sent() {
+        // `Stopped`: a running loop whose last composed frame is stale.
+        let cases = [Liveness::Live, Liveness::Stopped]
+            .into_iter()
+            .flat_map(|liveness| {
+                [SessionState::Owner, SessionState::NotOwner].map(|s| (liveness, s))
+            });
+        for (liveness, session) in cases {
+            for policy in [PolicyOutput::Covered, BLUR, SOLID, FREEZE, AS_IS] {
+                let with_reader = Facts {
+                    liveness,
+                    picture: None,
+                    composed: Some(policy),
+                    published: Some(policy),
+                    session,
+                    ..facts()
+                };
+                for readers in [Readers::NoReader, Readers::Unknown] {
+                    let waiting = Facts {
+                        readers,
+                        reader_lately: true,
+                        ..with_reader.clone()
+                    };
+                    let case = format!("{waiting:?}");
+                    let row = window_view(&waiting, false).row;
+                    assert_eq!(row, window_view(&with_reader, false).row, "{case}");
+                    assert_ne!(row, Row::Resting, "{case}");
+                    assert_eq!(
+                        tray_view(&waiting, false),
+                        tray_view(&with_reader, false),
+                        "{case}"
+                    );
+                }
+                let gone = Facts {
+                    readers: Readers::NoReader,
+                    ..with_reader.clone()
+                };
+                if session == SessionState::Owner && liveness == Liveness::Live {
+                    assert_eq!(window_view(&gone, false).row, Row::Resting, "{policy:?}");
+                }
+            }
+        }
     }
 }

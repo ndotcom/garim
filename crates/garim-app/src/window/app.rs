@@ -197,6 +197,8 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             install_theme(&cc.egui_ctx, &parts);
             let timing = Timing {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
+                reader_gone_after: platform::reader_gone_after(platform::SYSTEM),
+                reader_unknown_after: platform::reader_unknown_after(platform::SYSTEM),
                 ..Timing::default()
             };
             let stored = (parts.source, parts.user, parts.camera, parts.save_path);

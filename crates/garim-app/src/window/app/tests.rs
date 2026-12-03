@@ -807,6 +807,7 @@ fn covered_facts() -> Facts {
         composed: Some(PolicyOutput::Covered),
         published: Some(PolicyOutput::Covered),
         readers: Readers::Reading,
+        reader_lately: false,
         session: SessionState::Owner,
         capture_error: None,
         inference_failed: false,
@@ -1098,27 +1099,49 @@ fn every_pass_reports_alive_and_only_a_drawn_one_renews() {
     assert_eq!(settle(&app, &starts, 2), 2, "the passes renewed the demand");
 }
 
-/// The keeper is spawned with this system's stall bound: the one call of
-/// `platform::stall_bound` outside tests is in [`run`]'s spawn, given
-/// [`platform::SYSTEM`]. The bound per system is pinned by
-/// `the_stall_bound_is_for_windows_only`.
+/// The keeper is spawned with this system's stall bound and reader-wait
+/// bounds: the one call each of `platform::stall_bound`,
+/// `platform::reader_gone_after` and `platform::reader_unknown_after`
+/// outside tests is in [`run`]'s spawn, given [`platform::SYSTEM`]. The
+/// values per system are pinned by `the_stall_bound_is_for_windows_only`
+/// and `the_reader_wait_bounds_by_system`. Read by lines, so it holds for
+/// a checkout with either line ending; both are checked.
 #[test]
 fn the_app_gives_the_keeper_the_systems_stall_bound() {
-    fn compact_outside_tests(text: &str) -> String {
-        let compact: String = text
-            .lines()
-            .map(|line| line.split("//").next().unwrap_or(""))
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        compact
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap_or("")
-            .to_owned()
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let calls = [
+            concat!("platform::stall", "_bound("),
+            concat!("platform::reader_gone", "_after("),
+            concat!("platform::reader_unknown", "_after("),
+        ];
+        for call in calls {
+            assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        }
+        the_timing_reaches_the_spawn(&compact_outside_tests(&with(include_str!("../app.rs"))));
     }
-    let call = concat!("platform::stall", "_bound(");
+}
+
+/// Every line with its comment cut, joined with no white space, up to the
+/// first `#[cfg(test)]`.
+fn compact_outside_tests(text: &str) -> String {
+    let compact: String = text
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(""))
+        .collect::<String>()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    compact
+        .split("#[cfg(test)]")
+        .next()
+        .unwrap_or("")
+        .to_owned()
+}
+
+/// How often `call` occurs outside tests in the crate's sources, each read
+/// through `with`.
+fn calls_outside_tests(call: &str, with: &dyn Fn(&str) -> String) -> usize {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut pending = vec![root];
     let mut count = 0;
@@ -1128,18 +1151,25 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
             pending.extend(entries.map(|entry| entry.expect("an entry").path()));
         } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs") {
             let text = fs::read_to_string(&path).expect("the source");
-            count += compact_outside_tests(&text).matches(call).count();
+            count += compact_outside_tests(&with(&text)).matches(call).count();
         }
     }
-    assert_eq!(count, 1, "{call} outside tests");
-    let file = compact_outside_tests(include_str!("../app.rs"));
+    count
+}
+
+/// In `file` (compacted): [`run`] builds the keeper's `Timing` from the
+/// three platform values and hands it to `keeper_and_saved`, which spawns
+/// the keeper with it.
+fn the_timing_reaches_the_spawn(file: &str) {
     let start = file.find("pubfnrun(").expect("run");
     let length = file[start..].find("Box::new(app)").expect("the app");
     // rustfmt adds a trailing comma when it wraps the arguments.
     let body = file[start..start + length].replace(",)", ")");
     let timing = concat!(
         "lettiming=Timing{stall_bound:platform::stall",
-        "_bound(platform::SYSTEM),..Timing::default()};"
+        "_bound(platform::SYSTEM),reader_gone_after:platform::reader_gone",
+        "_after(platform::SYSTEM),reader_unknown_after:platform::reader_unknown",
+        "_after(platform::SYSTEM),..Timing::default()};"
     );
     let timing_at = body.find(timing).expect(&body);
     let spawn_at = body.find("keeper_and_saved(stored,").expect(&body);
