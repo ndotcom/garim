@@ -6,7 +6,8 @@
 //! stand-in is built from real `CoverPolicy` values fed a tampered input:
 //! another track list, setting or person signal, a reset at the wrong time,
 //! or a fresh policy that has already waited out its start-up and so
-//! remembers nothing. Most wrap an inner policy whose `reset` they pass on.
+//! remembers nothing. Most wrap an inner policy whose `reset` and
+//! `capture_silence` they pass on.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -112,6 +113,10 @@ impl Policy for Memoryless {
     fn reset(&mut self, plan: &mut CoverPlan) {
         CoverPolicy::new().reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::new().capture_silence(plan);
+    }
 }
 
 /// Holds a face only while the tracker predicts it: a dropped track ends the
@@ -128,6 +133,10 @@ impl Policy for HoldsOnlyWhatTheTrackerPredicts {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         CoverPolicy::new().reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::new().capture_silence(plan);
     }
 }
 
@@ -149,6 +158,10 @@ impl Policy for FollowsTheSettingBesideADetectedFace {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Covers only the detected faces once a face is remembered beside them:
@@ -168,6 +181,10 @@ impl Policy for DropsRememberedRegions {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -191,6 +208,10 @@ impl Policy for KeepsTheFirstSetting {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -217,6 +238,10 @@ impl Policy for TakesNoDetectionForNobody {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Lets an `Absent` signal pass the scene through while a face is still
@@ -236,6 +261,10 @@ impl Policy for PassesThroughOnAbsentWhileHolding {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -276,6 +305,10 @@ impl Policy for DebouncesDetections {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Keeps the first `MAX_FACES` tracks of a crowd instead of going neutral.
@@ -300,10 +333,15 @@ impl Policy for TruncatesACrowd {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Starts each generation, and each run after a reset, as if its start-up
-/// window were already over.
+/// window were already over. A capture silence ends no run, so its note of
+/// the generation stays.
 #[derive(Default)]
 pub struct SkipsTheStartUpWait {
     inner: CoverPolicy,
@@ -321,6 +359,10 @@ impl Policy for SkipsTheStartUpWait {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
         self.generation = None;
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -365,6 +407,10 @@ impl Policy for KeepsFacesAcrossAGeneration {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Forgets every face on an inference error.
@@ -383,6 +429,10 @@ impl Policy for ForgetsFacesOnAnError {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -414,6 +464,10 @@ impl Policy for OpensNoWindowOnATrackError {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -447,6 +501,10 @@ impl Policy for StartsStartUpOnATrackError {
         self.generation = None;
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Sends the neutral frame for a capture time equal to the last one.
@@ -467,6 +525,10 @@ impl Policy for RefusesEqualCaptureTimes {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -495,6 +557,10 @@ impl Policy for ForgetsEveryFaceWhenADetectionMeetsALostRegion {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
     }
 }
 
@@ -578,6 +644,10 @@ impl Policy for DoesNotEnlargeHeldRegions {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Forgets a remembered face two seconds after its last detection, instead
@@ -606,6 +676,10 @@ impl Policy for ForgetsRememberedFacesAfterATimeout {
     fn reset(&mut self, plan: &mut CoverPlan) {
         self.inner.reset(plan);
     }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
 }
 
 /// Sends the neutral frame always.
@@ -618,6 +692,10 @@ impl Policy for AlwaysNeutral {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         CoverPolicy::new().reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::new().capture_silence(plan);
     }
 }
 
@@ -635,6 +713,52 @@ impl Policy for HardWiredToStrongBlur {
     }
 
     fn reset(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::new().reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::new().capture_silence(plan);
+    }
+}
+
+/// Forgets every face on a capture silence, as on any other capture error.
+#[derive(Default)]
+pub struct ResetsOnACaptureSilence {
+    inner: CoverPolicy,
+}
+
+impl Policy for ResetsOnACaptureSilence {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+}
+
+/// Only makes the plan neutral on a capture silence: the start-up window
+/// stays closed, so a face missed on the first frame after it can be sent
+/// under the face-lost setting.
+#[derive(Default)]
+pub struct KeepsTheStartUpWindowClosedAfterASilence {
+    inner: CoverPolicy,
+}
+
+impl Policy for KeepsTheStartUpWindowClosedAfterASilence {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
         CoverPolicy::new().reset(plan);
     }
 }

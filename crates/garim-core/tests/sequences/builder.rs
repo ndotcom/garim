@@ -116,6 +116,7 @@ enum Entry {
     Frame(RawFrame),
     NewGeneration(FrameSize),
     CaptureError,
+    CaptureSilence,
 }
 
 struct RawFrame {
@@ -200,6 +201,13 @@ impl Script {
         self.entries.push(Entry::CaptureError);
     }
 
+    /// A capture timeout: no frame came in time from the same camera. The
+    /// run goes on, and so does the tracker: its ids, the faces it knows and
+    /// what it last reported stand.
+    pub fn silence(&mut self) {
+        self.entries.push(Entry::CaptureSilence);
+    }
+
     /// The sequence, or the first rule the script breaks.
     pub fn build(self) -> Result<Sequence, Refusal> {
         let mut checker = Checker::new(self.size, &self.excused);
@@ -216,6 +224,7 @@ impl Script {
                     checker.forget();
                     Step::CaptureError
                 }
+                Entry::CaptureSilence => Step::CaptureSilence,
             });
         }
         Ok(Sequence {

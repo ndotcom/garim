@@ -99,7 +99,8 @@ struct Run {
     generation: CaptureGeneration,
     /// The first frame of the generation with tracks (not an error), which
     /// opens the start-up window; `None` while the run has seen only a
-    /// tracker error, which counts as inside the window.
+    /// tracker error, or since a capture silence, until the next frame with
+    /// tracks that row T1 accepts; `None` counts as inside the window.
     started: Option<CaptureTime>,
     /// The latest capture time accepted; never moved back.
     last: CaptureTime,
@@ -283,11 +284,12 @@ impl CoverPolicy {
     /// those frames that fit are recorded; a tracker error opens the same
     /// window (see [`PolicyInput::inference`]). A new generation forgets every
     /// face, ends that window and opens a start-up window of one grace
-    /// period from its first frame with tracks, during which a frame with no
-    /// face detected or held is
-    /// `Neutral`. A `Covered` or `Holding` plan whose regions all fall
-    /// outside the frame becomes `Neutral`. Never panics and, with a plan of
-    /// `MAX_REGIONS` capacity, never allocates.
+    /// period from its first frame with tracks, and again from the first
+    /// frame with tracks after a [`CoverPolicy::capture_silence`], during
+    /// which a frame with no face detected or held is `Neutral`. A `Covered`
+    /// or `Holding` plan whose regions all fall outside the frame becomes
+    /// `Neutral`. Never panics and, with a plan of `MAX_REGIONS` capacity,
+    /// never allocates.
     pub fn update(
         &mut self,
         input: &PolicyInput<'_>,
@@ -309,14 +311,52 @@ impl CoverPolicy {
         self.fill(tracks, input, grace, output, plan)
     }
 
-    /// Back to the start-up state, for a capture error that brings no frame.
-    /// It forgets every record, remembered faces included, by ending the
-    /// run, so the next frame starts as a new generation does. If `plan` was
-    /// begun, it is begun again as `Neutral` with its own stamp, so a frame
+    /// Back to the start-up state, wherever the pipeline must start again: a
+    /// capture error that brings no frame (for a timeout from the same
+    /// camera, [`CoverPolicy::capture_silence`] keeps what is remembered
+    /// instead). It forgets every record, remembered faces included, by
+    /// ending the run, so the next frame starts as a new generation does. If
+    /// `plan` was begun, it is begun again as `Neutral` with its own stamp, so a frame
     /// that arrives before the next update cannot be composed with the plan
     /// from before the error; a plan never begun is neutral already.
     pub fn reset(&mut self, plan: &mut CoverPlan) {
         *self = CoverPolicy::new();
+        if let Some(stamp) = plan.stamp() {
+            plan.begin(stamp, PolicyOutput::Neutral);
+        }
+    }
+
+    /// For a capture timeout: no frame came in time, and the camera is the
+    /// same one (a new camera, size or layout shows as a new generation at the
+    /// next frame, which forgets everything, whatever was kept here).
+    ///
+    /// Keeps the run, every record (held and remembered faces) and the neutral
+    /// window; they age by capture time as while frames keep coming. Opens the
+    /// start-up window again at the next frame with tracks, so a frame with no
+    /// face detected or held is `Neutral` for one grace period after a
+    /// silence, as after [`CoverPolicy::reset`]. If `plan` was begun, it is
+    /// begun again as `Neutral` with its own stamp, for the reason `reset`
+    /// gives; a plan never begun is neutral already.
+    ///
+    /// Never fails, allocates nothing; twice is the same as once; before any
+    /// frame it touches only the plan. The run's latest accepted time is kept:
+    /// a later frame of the same generation with an EARLIER capture time is
+    /// `Neutral` (row T1) until capture time has caught up.
+    ///
+    /// Nothing is shown earlier or less covered than after `reset`, on one
+    /// condition the tracker meets: it reports a lost track as predicted for
+    /// longer than the grace period (`garim-vision`'s lost-track buffer, 1 s),
+    /// so a record still held after the silence is also reported. A held
+    /// record the tracker does not report gives `Holding` here where `reset`
+    /// gives `Neutral`, as it does between any two frames; the tracker drops
+    /// tracks early only on its own error: that opens a neutral window, which
+    /// is kept, except when the error is a capture time earlier than the last
+    /// one, which row T1 makes `Neutral` with no window and which capture
+    /// clocks rule out within a generation (ADR-0017).
+    pub fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        if let Some(run) = &mut self.run {
+            run.started = None;
+        }
         if let Some(stamp) = plan.stamp() {
             plan.begin(stamp, PolicyOutput::Neutral);
         }
@@ -363,7 +403,8 @@ impl CoverPolicy {
             return None;
         };
         // The start-up window opens at the generation's first frame with
-        // tracks; an inference error is no processed frame.
+        // tracks, and again at the first after a capture silence; an
+        // inference error is no processed frame.
         run.started.get_or_insert(now);
         // C1: never truncate, so no face is dropped; a repeated id breaks the
         // tracker's contract and could merge two faces into one record.
@@ -572,8 +613,9 @@ impl CoverPolicy {
         }
     }
 
-    /// Whether `now` lies within one grace period of the generation's first
-    /// frame; one detection is enough to end the wait.
+    /// Whether `now` lies within one grace period of the run's first frame
+    /// with tracks (since the last capture silence); one detection is enough
+    /// to end the wait.
     fn in_start_up(&self, now: CaptureTime, grace: Duration) -> bool {
         let Some(started) = self.run.and_then(|run| run.started) else {
             return true;

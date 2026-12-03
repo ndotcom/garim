@@ -8,7 +8,9 @@
 //! policy. Per identity the ledger keeps when and where the face was last
 //! detected in the current run; per run, its first and latest accepted
 //! capture times and the end of the neutral window after a crowd or a
-//! tracker error.
+//! tracker error. A capture silence (a timeout from the same camera) keeps
+//! all of it and only opens the start-up window again at the next frame
+//! with tracks.
 //!
 //! A face is, on each frame: detected (reported `Detected` now), held (lost
 //! for at most the grace period), remembered (lost for longer; this ends only
@@ -21,8 +23,9 @@
 //! than the latest accepted, and for one grace period after the last such
 //! frame (the tracker has dropped every track; ADR-0004); and in the
 //! start-up window (one grace period from the run's first accepted frame
-//! with tracks: a frame whose inference failed is no processed frame) while
-//! no face is detected or held.
+//! with tracks, or the first after a capture silence: a frame whose
+//! inference failed is no processed frame) while no face is detected or
+//! held.
 //!
 //! On every other frame the state must be exactly `Holding` when a face is
 //! held, `Covered` or `Holding` when one is detected, and otherwise
@@ -126,7 +129,8 @@ impl<'a> Observed<'a> {
 
 #[derive(Clone, Copy)]
 struct Run {
-    /// The run's first frame with tracks, which opens the start-up window.
+    /// The run's first frame with tracks, which opens the start-up window;
+    /// `None` again after a capture silence until the next one.
     started: Option<u64>,
     last: u64,
     neutral_until: Option<u64>,
@@ -216,6 +220,16 @@ impl Ledger {
     pub fn judge_capture_error(&mut self, observed: &Observed<'_>) -> Result<(), String> {
         self.forget();
         must_be_neutral(observed, "a capture error")
+    }
+
+    /// Judges the frame sent for a capture timeout: the run and every face
+    /// stay, the start-up window opens again at the next frame with tracks,
+    /// and the frame is neutral.
+    pub fn judge_capture_silence(&mut self, observed: &Observed<'_>) -> Result<(), String> {
+        if let Some(run) = &mut self.run {
+            run.started = None;
+        }
+        must_be_neutral(observed, "a capture silence")
     }
 
     /// Identities whose "ended by a neighbour" excuse was applied, with the

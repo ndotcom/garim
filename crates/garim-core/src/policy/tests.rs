@@ -1739,3 +1739,286 @@ fn an_error_of_another_stage_opens_no_window() {
         assert_eq!(rig.step(133, &face), PolicyOutput::Covered, "{stage:?}");
     }
 }
+
+// A capture silence: no frame came in time from the same camera. The policy
+// keeps its run and records and opens the start-up window again at the
+// next frame with tracks.
+
+/// Face 1 at x = 50 remembered and no longer reported by the tracker (lost
+/// for over its 1 s buffer), face 2 at x = 450 detected at 1200 ms.
+fn rig_with_a_remembered_face_beside_a_detected_one() -> Rig {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50)), seen(2, face_at(450))]);
+    assert_eq!(
+        rig.step(1200, &[seen(2, face_at(450))]),
+        PolicyOutput::Covered
+    );
+    assert!(rig.covers(face_at(50)));
+    rig
+}
+
+#[test]
+fn a_silence_keeps_a_remembered_region_beside_a_detected_face() {
+    // Catches a silence that resets: the remembered region would be gone.
+    let mut rig = rig_with_a_remembered_face_beside_a_detected_one();
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_still_remembered(&mut rig, 1233);
+}
+
+#[test]
+fn a_long_silence_keeps_a_remembered_region_too() {
+    // Catches a silence that resets, and pins that the silence has no bound.
+    let mut rig = rig_with_a_remembered_face_beside_a_detected_one();
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_still_remembered(&mut rig, 6200);
+}
+
+#[test]
+fn a_silence_keeps_the_neutral_window() {
+    // Catches a silence that resets: the window would end and the face be
+    // covered at once.
+    let mut rig = Rig::new();
+    let face = [seen(100, face_at(500))];
+    rig.step(0, &face);
+    assert_eq!(rig.step(100, &crowd()), PolicyOutput::Neutral);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(200, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(100 + GRACE, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(101 + GRACE, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_silence_opens_the_start_up_window_again() {
+    // Catches a silence that leaves the start-up window closed, and one that
+    // opens it at another time than the next frame with tracks.
+    let mut rig = Rig::new();
+    rig.face_lost = FaceLostSetting::ShowAsIs;
+    rig.step(0, &[]);
+    assert_eq!(rig.step(GRACE + 1, &[]), BARE);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(1000, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1000 + GRACE, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1001 + GRACE, &[]), BARE);
+}
+
+#[test]
+fn a_silence_then_a_tracker_error_opens_the_window_at_the_next_frame_with_tracks() {
+    // Catches a start-up window left closed, or opened at the tracker error
+    // instead of the first frame with tracks after it.
+    let mut rig = Rig::new();
+    rig.face_lost = FaceLostSetting::ShowAsIs;
+    rig.step(0, &[]);
+    assert_eq!(rig.step(GRACE + 1, &[]), BARE);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.feed(1000, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    // Inside the tracker error's window, which ends at 1500.
+    assert_eq!(rig.step(1100, &[]), PolicyOutput::Neutral);
+    // Past it, inside the start-up window opened at 1100.
+    assert_eq!(rig.step(1100 + GRACE, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1101 + GRACE, &[]), BARE);
+}
+
+#[test]
+fn a_silence_makes_a_begun_plan_neutral_and_leaves_an_unbegun_one() {
+    // Catches a silence that leaves the plan as it was.
+    let mut rig = Rig::new();
+    assert_eq!(rig.step(0, &[seen(1, face_at(100))]), PolicyOutput::Covered);
+    let stamp = rig.plan.stamp();
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(
+        (rig.plan.stamp(), rig.plan.policy()),
+        (stamp, PolicyOutput::Neutral)
+    );
+    assert!(rig.rects().is_empty());
+    // No run, and a plan begun `Covered` by another policy.
+    assert_eq!(
+        rig.step(33, &[seen(1, face_at(100))]),
+        PolicyOutput::Covered
+    );
+    let stamp = rig.plan.stamp();
+    CoverPolicy::new().capture_silence(&mut rig.plan);
+    assert_eq!(
+        (rig.plan.stamp(), rig.plan.policy()),
+        (stamp, PolicyOutput::Neutral)
+    );
+    assert!(rig.rects().is_empty());
+    // A plan never begun stays never begun, with a run and without.
+    for mut policy in [rig.policy.clone(), CoverPolicy::new()] {
+        let mut plan = CoverPlan::new();
+        policy.capture_silence(&mut plan);
+        assert_eq!((plan.stamp(), plan.policy()), (None, PolicyOutput::Neutral));
+    }
+}
+
+#[test]
+fn a_silence_keeps_the_time_floor() {
+    // Catches a silence that resets: the earlier frame would be accepted.
+    let mut rig = Rig::new();
+    let face = [seen(1, face_at(100))];
+    assert_eq!(rig.step(10_000, &face), PolicyOutput::Covered);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(5000, &face), PolicyOutput::Neutral);
+    assert_eq!(rig.step(10_000, &face), PolicyOutput::Covered);
+}
+
+#[test]
+fn a_held_record_the_tracker_still_predicts_is_holding_after_a_silence_as_after_a_reset() {
+    // Pins the condition in `capture_silence`'s doc: with the tracker still
+    // reporting the lost face, a silence and a reset give the same frames.
+    let mut silenced = Rig::new();
+    let mut reset = Rig::new();
+    for rig in [&mut silenced, &mut reset] {
+        rig.step(0, &[seen(1, face_at(100))]);
+        let prediction = [predicted(1, face_at(100), 100)];
+        assert_eq!(rig.step(100, &prediction), PolicyOutput::Holding);
+    }
+    silenced.policy.capture_silence(&mut silenced.plan);
+    reset.policy.reset(&mut reset.plan);
+    for t in [200, 400, 600] {
+        let prediction = [predicted(1, face_at(100), t)];
+        let output = silenced.step(t, &prediction);
+        assert_eq!(output, reset.step(t, &prediction), "{t}");
+        assert_eq!(silenced.rects(), reset.rects(), "{t}");
+        if t <= GRACE {
+            assert_eq!(output, PolicyOutput::Holding, "{t}");
+        }
+    }
+}
+
+#[test]
+fn a_new_generation_after_a_silence_forgets_everything() {
+    // Catches records or a window that outlive their generation.
+    let mut rig = rig_with_a_remembered_face_beside_a_detected_one();
+    rig.policy.capture_silence(&mut rig.plan);
+    rig.new_generation();
+    assert_eq!(rig.step(1300, &[]), PolicyOutput::Neutral);
+    assert!(rig.records().is_empty());
+    let newcomer = [seen(3, face_at(300))];
+    assert_eq!(rig.step(1333, &newcomer), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 1);
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn a_silence_twice_is_the_same_as_once() {
+    // Catches a silence whose second call changes something more.
+    let mut once = rig_with_a_remembered_face_beside_a_detected_one();
+    let mut twice = rig_with_a_remembered_face_beside_a_detected_one();
+    once.policy.capture_silence(&mut once.plan);
+    twice.policy.capture_silence(&mut twice.plan);
+    twice.policy.capture_silence(&mut twice.plan);
+    let plan = |rig: &Rig| (rig.plan.stamp(), rig.plan.policy(), rig.rects());
+    assert_eq!(plan(&once), plan(&twice));
+    assert_eq!(once.records(), twice.records());
+    for (t, tracks) in [
+        (1233, vec![]),
+        (1800, vec![]),
+        (1833, vec![seen(2, face_at(450))]),
+    ] {
+        assert_eq!(once.step(t, &tracks), twice.step(t, &tracks), "{t}");
+        assert_eq!(once.rects(), twice.rects(), "{t}");
+    }
+}
+
+#[test]
+fn a_silence_before_any_frame_changes_only_the_plan() {
+    // Catches a silence that starts a run of its own.
+    let mut rig = Rig::new();
+    rig.policy.capture_silence(&mut rig.plan);
+    assert!(rig.policy.run.is_none());
+    assert!(rig.records().is_empty());
+    assert_eq!(
+        (rig.plan.stamp(), rig.plan.policy()),
+        (None, PolicyOutput::Neutral)
+    );
+    assert_eq!(rig.step(0, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(GRACE, &[]), PolicyOutput::Neutral);
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(GRACE + 1, &[]), lost);
+}
+
+#[test]
+fn a_silence_before_the_first_frame_with_tracks_keeps_the_run_in_start_up() {
+    // Catches a silence that ends the run, or that closes the start-up
+    // window of a run that has seen only a tracker error.
+    let mut rig = Rig::new();
+    assert_eq!(rig.feed(0, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert!(rig.policy.run.is_some_and(|run| run.started.is_none()));
+    assert_eq!(rig.step(600, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(600 + GRACE, &[]), PolicyOutput::Neutral);
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(601 + GRACE, &[]), lost);
+}
+
+#[test]
+fn after_a_silence_a_model_that_returns_nothing_is_neutral_and_the_remembered_region_is_kept() {
+    // Catches a silence that leaves the start-up window closed (the empty
+    // frame would follow the setting) or that resets (face 1's region would
+    // be gone beside face 2).
+    let mut rig = rig_with_a_remembered_face();
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(1000, &[]), PolicyOutput::Neutral);
+    assert!(rig.rects().is_empty());
+    assert_still_remembered(&mut rig, 1100);
+}
+
+#[test]
+fn after_a_silence_a_model_error_is_neutral_and_changes_nothing() {
+    // Catches an error that opens the start-up window or changes a record.
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let mut rig = rig_with_a_remembered_face();
+    rig.policy.capture_silence(&mut rig.plan);
+    let before = rig.records();
+    assert_eq!(rig.feed(1000, Err(detect_error)), PolicyOutput::Neutral);
+    assert!(rig.rects().is_empty());
+    assert_eq!(rig.records(), before);
+    // The start-up window opens at the next frame with tracks, not at the
+    // error: 1600 is in it, though more than a grace period after 1000.
+    assert_eq!(rig.step(1100, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1100 + GRACE, &[]), PolicyOutput::Neutral);
+    assert_still_remembered(&mut rig, 1700);
+}
+
+#[test]
+fn reset_still_forgets_everything() {
+    // Catches a `reset` weakened into a silence: the records, the neutral
+    // window and the time floor all go.
+    let mut rig = Rig::new();
+    rig.step(10_000, &[seen(1, face_at(50)), seen(2, face_at(450))]);
+    rig.step(11_200, &[seen(2, face_at(450))]);
+    assert_eq!(rig.step(11_233, &crowd()), PolicyOutput::Neutral);
+    rig.policy.reset(&mut rig.plan);
+    assert!(rig.policy.run.is_none());
+    assert!(rig.records().is_empty());
+    let face = [seen(2, face_at(450))];
+    assert_eq!(rig.step(5000, &face), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 1);
+}
+
+#[test]
+fn a_silence_then_a_refused_frame_opens_both_windows_at_that_frame() {
+    // Catches a refused frame after a silence that opens the start-up window
+    // elsewhere than at itself, or a neutral window that ends too early.
+    let mut rig = Rig::new();
+    rig.face_lost = FaceLostSetting::ShowAsIs;
+    rig.step(0, &[]);
+    assert_eq!(rig.step(GRACE + 1, &[]), BARE);
+    rig.policy.capture_silence(&mut rig.plan);
+    assert_eq!(rig.step(1000, &crowd()), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1000 + GRACE, &[]), PolicyOutput::Neutral);
+    assert_eq!(rig.step(1001 + GRACE, &[]), BARE);
+}
+
+#[test]
+fn reset_after_a_silence_forgets_everything() {
+    // Catches a silence that leaves something a later `reset` does not clear.
+    let mut rig = rig_with_a_remembered_face_beside_a_detected_one();
+    rig.policy.capture_silence(&mut rig.plan);
+    rig.policy.reset(&mut rig.plan);
+    assert!(rig.policy.run.is_none());
+    assert!(rig.records().is_empty());
+}

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `CoverPolicy::update` and `reset` allocate nothing once the policy and a
-//! plan of `CoverPolicy::MAX_REGIONS` capacity exist, from the first frame
-//! on, over a script that takes every branch of `update`'s rows: E1, a
-//! tracker error's window, T1, G1 with no run and with a run (once from a
-//! tracker error), C1 for too many tracks and for a repeated id,
-//! C2, a fitting frame inside the neutral window, each output of `decide`
-//! (`FaceNotFound` under each face-lost setting), `fill` with detected,
-//! held and remembered regions and its empty-plan fallback, and `reset` of
-//! a begun and of a never-begun plan. `compose` allocates nothing for a
-//! `Covered` plan it applies or a `Neutral` plan it refuses.
+//! `CoverPolicy::update`, `capture_silence` and `reset` allocate nothing
+//! once the policy and a plan of `CoverPolicy::MAX_REGIONS` capacity exist,
+//! from the first frame on, over a script that takes every branch of
+//! `update`'s rows: E1, a tracker error's window, T1, G1 with no run and
+//! with a run (once from a tracker error), C1 for too many tracks and for a
+//! repeated id, C2, a fitting frame inside the neutral window, each output
+//! of `decide` (`FaceNotFound` under each face-lost setting), `fill` with
+//! detected, held and remembered regions and its empty-plan fallback, and
+//! `capture_silence` and `reset` each of a begun and of a never-begun plan.
+//! `compose` allocates nothing for a `Covered` plan it applies or a
+//! `Neutral` plan it refuses.
 //!
 //! A small counting allocator local to this test binary (the test-only
 //! exception in `rust.md`) counts the allocations and reallocations made on
@@ -182,7 +183,7 @@ fn the_counter_sees_an_allocation() {
 }
 
 #[test]
-fn policy_update_and_reset_allocate_nothing_after_construction() {
+fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
     use FaceLostSetting::{ShowAsIs, StrongBlur, WholeFrameCover};
     use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral, NoPerson};
     const SOLID: FaceLostSetting = WholeFrameCover(WholeFrameFill::Solid);
@@ -264,12 +265,16 @@ fn policy_update_and_reset_allocate_nothing_after_construction() {
         // opened), and its first frame with tracks lies in that window.
         step(stamp(4, 4000), Err(TRACK_ERROR), (Neutral, 0)),
         step(stamp(4, 4033), Ok(&one), (Neutral, 0)),
+        // Past the window: covered, so the silence below has a begun
+        // `Covered` plan to make neutral.
+        step(stamp(4, 4600), Ok(&one), (Covered, 1)),
     ];
     let config = PolicyConfig::default();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let mut never_begun = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
-    let mut results = [(Neutral, 0); 21];
+    let mut results = [(Neutral, 0); 22];
+    let mut after_silence = (Covered, None, None);
 
     let counted = allocations_in(|| {
         for (step, result) in steps.iter().zip(results.iter_mut()) {
@@ -284,14 +289,19 @@ fn policy_update_and_reset_allocate_nothing_after_construction() {
             *result = (output, plan.regions().len());
         }
         // A begun plan is begun again as `Neutral`; one never begun stays.
+        policy.capture_silence(&mut plan);
+        policy.capture_silence(&mut never_begun);
+        after_silence = (plan.policy(), plan.stamp(), never_begun.stamp());
         policy.reset(&mut plan);
         policy.reset(&mut never_begun);
     });
 
     let expected: Vec<_> = steps.iter().map(|step| step.expect).collect();
     assert_eq!(results.as_slice(), expected.as_slice());
+    let begun = Some(stamp(4, 4600));
+    assert_eq!(after_silence, (Neutral, begun, None), "after the silence");
     assert_eq!(plan.policy(), Neutral, "after reset");
-    assert_eq!(plan.stamp(), Some(stamp(4, 4033)), "after reset");
+    assert_eq!(plan.stamp(), begun, "after reset");
     assert_eq!(never_begun.stamp(), None, "after reset");
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }

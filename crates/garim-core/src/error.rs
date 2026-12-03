@@ -34,8 +34,9 @@ pub enum CaptureErrorKind {
 impl CaptureErrorKind {
     /// What the pipeline does next: retry a timeout, wait for the user or
     /// for a device, and reopen otherwise. Whatever the kind, no input frame
-    /// exists, so the output is the neutral frame until a frame of a new
-    /// generation is processed.
+    /// exists, so the output is the neutral frame until the next frame is
+    /// processed: a frame of a new generation, or after a timeout the same
+    /// generation's next frame.
     pub const fn recovery(self) -> Recovery {
         match self {
             CaptureErrorKind::Permission => Recovery::WaitForUser,

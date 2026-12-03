@@ -73,6 +73,10 @@ pub enum Step {
     /// A capture error that brings no frame: the caller resets the policy
     /// and sends the neutral frame.
     CaptureError,
+    /// A capture timeout: no frame came in time from the same camera. The
+    /// caller tells the policy of the silence and sends the neutral frame;
+    /// the run goes on.
+    CaptureSilence,
 }
 
 /// One frame of a sequence.
@@ -129,6 +133,8 @@ pub trait Policy {
     fn update(&mut self, frame: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan);
     /// Back to start-up after a capture error.
     fn reset(&mut self, plan: &mut CoverPlan);
+    /// A capture timeout: no frame came in time from the same camera.
+    fn capture_silence(&mut self, plan: &mut CoverPlan);
 }
 
 impl Policy for CoverPolicy {
@@ -138,6 +144,10 @@ impl Policy for CoverPolicy {
 
     fn reset(&mut self, plan: &mut CoverPlan) {
         CoverPolicy::reset(self, plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        CoverPolicy::capture_silence(self, plan);
     }
 }
 
@@ -221,6 +231,17 @@ pub fn run(sequence: &Sequence, policy: &mut dyn Policy, cover: &mut dyn Cover) 
                 policy.reset(&mut plan);
                 let output = OutputFrame::neutral(OutputLoan::new(pictures.out.frame_mut()));
                 ledger.judge_capture_error(&Observed::of(&output))
+            }
+            Step::CaptureSilence => {
+                let stamp = plan.stamp();
+                policy.capture_silence(&mut plan);
+                let output = OutputFrame::neutral(OutputLoan::new(pictures.out.frame_mut()));
+                let state = plan.policy();
+                if state != PolicyOutput::Neutral || plan.stamp() != stamp {
+                    Err(format!("a capture silence left the plan {state:?}"))
+                } else {
+                    ledger.judge_capture_silence(&Observed::of(&output))
+                }
             }
             Step::Frame(frame_step) => {
                 number += 1;
