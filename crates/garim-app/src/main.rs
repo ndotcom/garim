@@ -244,20 +244,37 @@ mod tests {
     /// keeper's spawn: the window reads no settings file itself.
     #[test]
     fn the_window_opens_with_the_stored_camera() {
-        let file = compact_outside_tests(include_str!("main.rs"));
-        let start = file.find("fnopen_window(").unwrap();
-        let body = &file[start..];
-        let expected = concat!(
-            "letcamera=save_path",
-            ".as_deref()",
-            ".map_or(CameraChoice::Automatic,settings::load_camera);"
-        );
-        assert!(body.contains(expected), "open_window is: {body}");
-        assert!(body.contains("camera,save_path,"), "open_window is: {body}");
-        let window = include_str!("window/app.rs");
-        let run = &window[window.find("pub fn run(").unwrap()..];
-        let run = &run[..run.find("\n}\n").unwrap()];
-        assert!(!run.contains("load_camera"), "run reads the file: {run}");
+        // Both line endings, so a CRLF checkout (Windows) reads the same.
+        for ending in ["\n", "\r\n"] {
+            let main = include_str!("main.rs").replace('\n', ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            let expected = concat!(
+                "letcamera=save_path",
+                ".as_deref()",
+                ".map_or(CameraChoice::Automatic,settings::load_camera);"
+            );
+            assert!(body.contains(expected), "open_window is: {body}");
+            assert!(body.contains("camera,save_path,"), "open_window is: {body}");
+            let window = include_str!("window/app.rs").replace('\n', ending);
+            let run = run_of(&window);
+            let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
+            assert!(whole, "{ending:?}: not run's whole body: {run}");
+            assert!(!run.contains("load_camera"), "run reads the file: {run}");
+        }
+    }
+
+    /// The lines of `window` from the one that starts `pub fn run(` to the
+    /// first line that is exactly `}`, the end of that function; read by
+    /// lines, so it does not depend on the file's line endings.
+    fn run_of(window: &str) -> String {
+        window
+            .lines()
+            .skip_while(|line| !line.starts_with("pub fn run("))
+            .take_while(|line| *line != "}")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// ADR-0021, "Who may feed": a process that may not feed is refused

@@ -7128,8 +7128,14 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
         "camera", "cameras", "choice", "entry", "label", "labels", "name", "items", "list",
         "stored", "id",
     ];
-    for source in sources {
-        let code = code_above_the_test_module(source);
+    // Both line endings, so a CRLF checkout (Windows) reads the same.
+    let endings = ["\n", "\r\n"];
+    let texts = sources
+        .iter()
+        .flat_map(|source| endings.map(|ending| source.replace('\n', ending)));
+    for source in texts {
+        let code = code_above_the_test_module(&source);
+        assert!(code.contains("fn "), "nothing above the test module");
         for call in log_calls(&code) {
             let positional = ["{}", "{:?}", "{:#?}"].iter().any(|p| call.contains(p));
             for word in forbidden {
@@ -7144,16 +7150,19 @@ fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
         assert!(!code.contains("dbg!("));
     }
     // The group's items hold labels made from names: no `Debug` to print.
-    let view_model = include_str!("../../view_model.rs");
-    let at = view_model
-        .find("pub struct CameraItems")
+    // The lines just above the struct (its doc and attributes), by lines.
+    let lines: Vec<&str> = include_str!("../../view_model.rs").lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("pub struct CameraItems"))
         .expect("the items");
-    let before = &view_model[..at];
-    let doc_and_attributes = &before[before.len().saturating_sub(300)..];
-    assert!(
-        !doc_and_attributes.contains("derive"),
-        "{doc_and_attributes}"
-    );
+    let above = lines[..at]
+        .iter()
+        .rev()
+        .take_while(|line| line.starts_with("///") || line.starts_with("#["));
+    for line in above {
+        assert!(!line.contains("derive"), "{line}");
+    }
 }
 
 /// Tab visits the bar first (on macOS its one stop is Settings; the close
