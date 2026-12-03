@@ -298,7 +298,10 @@ minimised, covered, or on Settings or About).
   First, a record that outlived a filter that was unregistered is not
   counted: while this process's transport has not started, a scan that
   counts a reader reads the registration, and answers unknown when the
-  filter is not registered or cannot be read. Second, a feeder other
+  filter is not registered or cannot be read. A change of
+  the registration reaches the count from a later scan, about two
+  seconds at most after it happened while no transport of this process
+  is started (ADR-0021, note of 2026-12-03). Second, a feeder other
   than Garim is known before the camera is opened: the same scan looks
   at whether the frames' name exists and answers unknown while another holds it (from the first
   scan that sees the name, about a second at most after it was taken),
