@@ -641,7 +641,7 @@ ADR's "on sleep the host stops capture" is still not built either.
 
 ## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
 
-Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Not built when this was written; the pull request that builds it follows.
+Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Built by pull request #365.
 
 Rule 3 is amended (2026-12-04). With Garim's window not shown, a loop a
 reader was keeping is no longer released on the first turn without a
@@ -710,6 +710,14 @@ everywhere), 1 s (covers a Windows scan only just), 0.5 s (does not
 cover a Windows reconnect of about a scan). WirePlumber's 5 s for an
 idle or errored node (the line this ADR cited for "no grace" is reread:
 it waits).
+
+As built (pull request #365), three limits. The stamp the bound runs
+from is the time of a keeper turn, not of the reading, so on macOS
+(0.5 s is five turns) a short zero seen right after a slow turn can
+already be past the bound. For a loop started for a reader the bound
+runs from that start's return. On Windows the keeper reads the loop's
+signals twice in a turn, and a reader counted between the two reads
+keeps the loop, bounded by the unknown's bound.
 
 Not measured. A native meeting application that stops and reopens the
 same camera by itself (starting a recording, an effect); FaceTime in a
