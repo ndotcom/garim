@@ -2483,6 +2483,9 @@ struct Scripted {
     panic: bool,
     /// `ReadSample` calls made of this session's reader.
     requests: Arc<AtomicUsize>,
+    /// The layout the reader reports for its current type after a type
+    /// change; `None` reads as a type that cannot be read.
+    current: Option<SampleLayout>,
 }
 
 fn scripted() -> Scripted {
@@ -2494,6 +2497,7 @@ fn scripted() -> Scripted {
         stall: None,
         panic: false,
         requests: Arc::new(AtomicUsize::new(0)),
+        current: None,
     }
 }
 
@@ -2534,7 +2538,7 @@ fn scripted_reader(script: &Scripted, session: Arc<Session>) -> Requester {
             Flush::Never => Ok(()),
             Flush::Refused => Err(Error::from_hresult(E_FAIL)),
         }),
-        current: None,
+        current: script.current,
     })
 }
 
