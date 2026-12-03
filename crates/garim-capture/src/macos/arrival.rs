@@ -35,7 +35,10 @@
 //! Invariants: no device id or name is logged or kept; a panic anywhere in
 //! the block's body (the reading, the log line, the callback) stops at
 //! [`on_note`] with one warning; the block takes no lock while the
-//! callback runs.
+//! callback runs; a class question is never put to a device through
+//! objc2's checked sends (`downcast`, `isKindOfClass`, `isMemberOfClass`,
+//! `conformsToProtocol`) nor answered by walking `class()` and
+//! `superclass()`: [`is_kind_of`] is the one place that asks.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
@@ -43,8 +46,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use block2::RcBlock;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::NSObjectProtocol;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, Sel};
+use objc2::{ClassType, sel};
 use objc2_av_foundation::{
     AVCaptureDevice, AVCaptureDeviceWasConnectedNotification, AVMediaTypeVideo,
 };
@@ -164,12 +168,14 @@ pub(super) fn dispatch(slot: &Slot, arrival: bool) {
 /// its object is an `AVCaptureDevice` whose type is listed, with video,
 /// that is not Garim Camera. Anything else is not an arrival.
 pub(super) fn arrival_of(note: &NSNotification) -> bool {
-    let Some(device) = note
-        .object()
-        .and_then(|object| object.downcast::<AVCaptureDevice>().ok())
-    else {
+    let Some(object) = note.object() else {
         return false;
     };
+    if !is_capture_device(&object) {
+        return false;
+    }
+    // SAFETY: the object answered that it is an `AVCaptureDevice`.
+    let device = unsafe { Retained::cast_unchecked::<AVCaptureDevice>(object) };
     // SAFETY: a getter on a live device.
     let device_type = unsafe { device.deviceType() };
     let listed = listed_types()
@@ -182,6 +188,36 @@ pub(super) fn arrival_of(note: &NSNotification) -> bool {
     // SAFETY: a getter on a live device.
     let id = unsafe { device.uniqueID() };
     counts(listed, has_video, &id.to_string())
+}
+
+/// Whether `object` says it is an `AVCaptureDevice`.
+pub(super) fn is_capture_device(object: &AnyObject) -> bool {
+    is_kind_of(object, AVCaptureDevice::class())
+}
+
+/// The object's own answer to `isKindOfClass:` for `class`, sent without
+/// objc2's check of the method's type string. On macOS 26 a capture
+/// device's class is not a subclass of `AVCaptureDevice`: it answers this
+/// message itself, with the type string `b@:#`, which objc2 0.6.5 cannot
+/// parse, so `downcast` panics in a build with debug assertions, and a
+/// walk of the superclasses says no. When objc2's verifier parses such a
+/// string, this can go back to `downcast`.
+pub(super) fn is_kind_of(object: &AnyObject, class: &AnyClass) -> bool {
+    type IsKindOfClass =
+        unsafe extern "C-unwind" fn(*const AnyObject, Sel, *const AnyClass) -> Bool;
+    // SAFETY: `objc_msgSend`, declared untyped, is called through the
+    // prototype of the method it reaches, `BOOL (id, SEL, Class)`: every
+    // object answers `isKindOfClass:` with it (objc2's own `downcast` sends
+    // the same message with the same types), and `Bool` is the platform's
+    // BOOL, returned in a register by plain `objc_msgSend`. The receiver
+    // and the class are live for the call.
+    let answer = unsafe {
+        let send = std::mem::transmute::<unsafe extern "C-unwind" fn(), IsKindOfClass>(
+            objc2::ffi::objc_msgSend,
+        );
+        send(object, sel!(isKindOfClass:), class)
+    };
+    answer.as_bool()
 }
 
 /// The rule, apart from reading the device: a listed type, with video,
