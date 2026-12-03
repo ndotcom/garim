@@ -289,9 +289,14 @@ Also at exit, `privacy-reviewer` has passed the hand-over, and two limits
 hold. They are this project's choice; no comparable project publishes
 numbers (section 7).
 
-- From the last consumer stopping to the system's camera indicator going
-  off: within one second, measured on each system. Where a guest shows no
-  indicator, the moment the capture device is closed is measured instead.
+- From the last consumer stopping to the camera's close beginning:
+  within one second on macOS (the reader patience there is 0.5 s);
+  within about three seconds on Windows (the count reads zero 0.4 s
+  after a consumer's own exit on the guest and the patience is 2 s;
+  after a kill of the consumer the count itself takes 1.6 s, so about
+  four). The system's indicator after the close is measured on each
+  system (ADR-0012's amendment of 2026-12-04; the limit was "indicator
+  off within one second" on every system before it).
 - The other participant in these checks is the maintainer's own second
   device, or a guest of task 0.1 that joins with no camera attached
   (agreed on 2026-11-30), so nobody else appears in a picture an agent

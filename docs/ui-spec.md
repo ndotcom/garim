@@ -53,6 +53,13 @@ highest first: Normal camera in use > Setup needed > Face covered > Resting.
 | Solid mask | 얼굴 가리는 중 / Face covered | An app reads Garim Camera |
 | Hollow mask | 쉬는 중 / Resting | No app reads Garim Camera; camera off |
 
+The running glyphs mean "frames are being sent for an application that
+reads Garim Camera, or that read it until a few seconds ago": with the
+window not shown the camera stops a moment after the last application
+stopped reading (half a second on macOS, two seconds on Windows; up to
+six when Garim cannot tell), and until then the glyph and the row say
+what is being sent, not "resting" (ADR-0012's amendment of 2026-12-04).
+
 While a bare face is being sent (the setting "show as is" with the face
 lost and an application reading, or the last frame sent that way), the
 tray shows the Camera glyph, never a mask: it already means "your face is

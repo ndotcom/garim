@@ -552,7 +552,12 @@ tells it "locked", which nothing does yet):
 
 - When the screen locks, the window's demand ends: a loop only the
   window keeps is stopped within a turn of the keeper; a loop an
-  application reading Garim Camera keeps goes on. Passes drawn behind a
+  application reading Garim Camera keeps goes on. A loop a reader was
+  keeping until less than the reader patience's bound before the lock
+  (rule 3's amendment of 2026-12-04) runs on behind the lock for the
+  rest of that bound, as it does behind a hidden window: a reader that
+  reconnects just before or during a lock keeps its loop (decided by
+  the coordinator on 2026-12-04 under the maintainer's word). Passes drawn behind a
   lock (measured on Windows: they go on arriving) do not show the
   window, and a "not shown" reported behind a lock ends no demand on a
   source that answers the count, so passes drawn there do not restart
@@ -592,3 +597,79 @@ what is needed follows the hands-on row (whether the window goes on
 being drawn behind a lock, and whether the undocumented lock notices
 may be relied on). This ADR's "on sleep the host stops capture" is
 still not built either.
+
+## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
+
+Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Not built when this was written; the pull request that builds it follows.
+
+Rule 3 is amended (2026-12-04). With Garim's window not shown, a loop a
+reader was keeping is no longer released on the first turn without a
+known reader. It is released when the count has read a known zero and no
+reader was known for the system's bound (macOS: 0.5 s; Windows: 2 s), or
+has read unknown and no reader was known for 6 s (macOS and Windows). On
+Linux both bounds are zero: rule 3 as it was (Linux is paused; nothing
+was measured or decided for it).
+
+Why. A reader that reconnects reads as a known zero for a moment, and a
+watch that fails one read answers unknown; one such turn took a
+meeting's picture: for good on Windows, where nothing starts the loop
+again until the window is shown, and for up to the 10 s spacing of
+reader starts on macOS. Seen: Chrome on macOS, one scripted run: a zero
+of 80 to 86 ms on an immediate stop and reopen (about 525 ms when the
+page itself pauses 500 ms, which the macOS bound does not cover); Photo
+Booth and QuickTime Player on macOS changed the count only at a step the
+user took (no short zero); on a Windows guest a count was known again
+150 to 214 ms after a consumer's next start, and two streaming hours
+showed no read other than a known count. Why two numbers for a known
+zero: macOS's count is pushed by a listener within milliseconds, so a
+short bound covers what was seen; Windows's is read by a scan about once
+a second, so the bound must span a scan with margin. Why a longer bound
+for unknown: it must exceed one look of the macOS reader watch (5 s)
+plus a turn.
+
+Given up. The camera is no longer closed at the instant the last reader
+leaves. With the window not shown its close begins 0.5 to 0.6 s after
+the count reads zero on macOS and 2.0 to 2.1 s after on Windows (the
+bound plus up to one turn of the keeper), and up to 6.1 s after the last
+known reader while the count is unknown; with a stale count before it,
+about 16 s at worst on macOS. On the Windows guest the count itself read
+zero 0.4 s after a consumer's own exit and 1.6 s after a kill. How long
+the system's light takes after the close is not measured. A loop that
+has just lost the frames' name to another feeder keeps a known count for
+about a second and then reads unknown: it runs about 1 s plus 6 s while
+the driver shows the other feeder's frames. A stalled (not feeding) loop
+that lives through a short zero is released as not fed on the turn the
+count is known again, and that reader then gets no further start until
+something re-arms it (before: the zero turn stopped it plainly and the
+reader's return started a fresh loop).
+
+What does not change. The wait never starts a camera; it is not given to
+a loop no reader was known for (a loop the window started stops on the
+turn the window's demand ends, as before); it ends at once at Quit; with
+the window shown nothing changes. A loop only the wait keeps gets no
+reopen and consumes no retry.
+
+What the user sees meanwhile (design B). While a loop is kept only by
+the wait, the row and the tray say what is being sent, as they did while
+the reader was there; they do not say "resting" with the camera open.
+Precedent for an indicator that lags off and never reads "off" while
+what it watches still runs: GNOME Shell holds "in use" 500 ms after the
+camera node stops; Firefox keeps "in use" until the hardware is really
+off (3 s by default after a track is turned off); Chromium's indicator
+hides at once but with the capture itself ended. Not documented: the
+macOS dot and the Windows indicator.
+
+Considered. Releasing at once on a known zero, as Chromium's capture
+manager, Apple's extension template, OBS's drivers and v4l2-relayd do
+(each is fed an exact count by events; Garim's zero can be the reader
+reconnecting). One bound for both (a real departure reads as a known
+zero and would pay the unknown's longer bound every time). One number
+for a known zero on every system: 2 s (the limit below restated
+everywhere), 1 s (covers a Windows scan only just), 0.5 s (does not
+cover a Windows reconnect of about a scan). WirePlumber's 5 s for an
+idle or errored node (the line this ADR cited for "no grace" is reread:
+it waits).
+
+Not measured. A native meeting application that stops and reopens the
+same camera by itself (starting a recording, an effect); FaceTime in a
+call; Zoom and Teams; standby and wake; real Windows hardware.
