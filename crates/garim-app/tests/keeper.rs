@@ -2970,7 +2970,7 @@ fn a_start_held_by_the_spacing_reads_as_starting_in_the_tray() {
     assert_eq!((view.phase, view.start_error), (Phase::Idle, None));
     let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
     assert_eq!(
-        garim_app::view_model::window_view(&facts).row,
+        garim_app::view_model::window_view(&facts, false).row,
         Row::Starting
     );
     assert_eq!(tray_view(&facts, false).glyph, Glyph::HollowMask);
@@ -3522,7 +3522,7 @@ fn a_readers_start_that_found_no_camera_reads_its_row_in_the_tray() {
     assert_eq!(view.start_error, Some(start_failed(NO_CAMERA)));
     let facts = facts(&view, shown_liveness(&view, Duration::ZERO), None);
     assert_eq!(
-        garim_app::view_model::window_view(&facts).row,
+        garim_app::view_model::window_view(&facts, false).row,
         Row::NoCamera
     );
     let shown = tray_view(&facts, false);
@@ -4003,6 +4003,87 @@ fn camera_chosen_is_true_only_for_a_chosen_start_that_is_still_the_choice() {
     );
     rig.choose(chosen("a"));
     assert!(rig.view().camera_chosen);
+}
+
+/// `camera_outdated` says that the loop that runs, or the failed start that
+/// stands, was started on a choice that is no longer the stored one, in
+/// every direction (default to chosen, chosen to default, chosen to
+/// another), on a silent loop too; false with no loop, once a loop ended by
+/// itself and once one was released.
+#[test]
+fn camera_outdated_reads_true_only_while_a_loop_stands_on_another_choice() {
+    let rig = rig();
+    rig.show();
+    // A silent running loop: no frame is ever fed.
+    assert!(!rig.running(1).camera_outdated, "nothing changed");
+    rig.choose(chosen("a"));
+    assert!(rig.view().camera_outdated, "default to chosen");
+    rig.choose(CameraChoice::Automatic);
+    assert!(!rig.view().camera_outdated, "back to the loop's choice");
+    let rig = choosing(chosen("a"), Faults::default());
+    rig.turns(2);
+    rig.choose(chosen("b"));
+    assert!(!rig.view().camera_outdated, "no loop and no failure");
+    rig.choose(chosen("a"));
+    rig.show();
+    assert!(!rig.running(1).camera_outdated);
+    rig.choose(CameraChoice::Automatic);
+    assert!(rig.view().camera_outdated, "chosen to default");
+    rig.choose(chosen("b"));
+    assert!(rig.view().camera_outdated, "chosen to another");
+    // A failed start that stands.
+    let rig = rig_faulty(
+        Arc::new(|_| Attempt::Fail(BUSY)),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            camera: Some(chosen("a")),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    assert!(!rig.wait(|view| view.start_error.is_some()).camera_outdated);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.choose(CameraChoice::Automatic);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    assert!(rig.view().camera_outdated, "the failed start's choice");
+}
+
+/// After the loop is gone (ended by itself, or released) nothing stands on
+/// a choice, so nothing is outdated.
+#[test]
+fn camera_outdated_reads_false_once_the_loop_ended_or_was_released() {
+    let mut rig = dying_loops_rig(Faults {
+        camera: Some(chosen("a")),
+        ..Faults::default()
+    });
+    rig.show();
+    rig.running(1);
+    rig.choose(chosen("b"));
+    assert!(rig.view().camera_outdated);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().deliver(1, 1000);
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert!(!view.camera_outdated, "a loop that ended by itself");
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::NotFeeding,
+        Faults {
+            camera: Some(chosen("a")),
+            ..Faults::default()
+        },
+    );
+    rig.running(1);
+    rig.choose(chosen("b"));
+    assert!(rig.view().camera_outdated);
+    rig.feed();
+    rig.advance(PAST);
+    assert!(!rig.released().camera_outdated, "a released loop");
 }
 
 /// A rig whose source lists cameras `a` and `b`, with `faults` besides.

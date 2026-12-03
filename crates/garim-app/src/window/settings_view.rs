@@ -39,9 +39,11 @@ use egui::{
 use garim_core::CoverMargin;
 
 use crate::i18n::{LanguageChoice, Locale, Strings, resolve};
+use crate::keeper::{CameraChoice, CameraList};
 use crate::settings::{FaceLost, UserSettings};
 use crate::theme::fonts;
 use crate::theme::tokens::{self, Palette, TextToken, radius, size, space};
+use crate::view_model::{self, CameraItems};
 use crate::window::group::{self, Item, ItemLook, focus_ring, group_asking};
 
 const WRAP: TextWrapMode = TextWrapMode::Wrap;
@@ -50,11 +52,21 @@ const CUT: TextWrapMode = TextWrapMode::Truncate;
 /// The screen's title in the top bar.
 pub(crate) const TITLE_ID: &str = "settings-title";
 
-/// The identifiers of `settings.ftl`, for the tests that hold the files
-/// and the code to the same list.
+/// The identifiers of `settings.ftl` that take a camera's name as `$name`
+/// ([`Strings::with_camera_name`]); with [`SETTINGS_IDS`], every
+/// identifier of the file.
+#[cfg(test)]
+pub(crate) const SETTINGS_NAME_IDS: &[&str] = &[CAMERA_DEFAULT_NAMED_ID, CAMERA_ABSENT_ID];
+
+/// The identifiers of `settings.ftl` that take no argument, for the tests
+/// that hold the files and the code to the same list; those that take a
+/// camera's name are [`SETTINGS_NAME_IDS`].
 #[cfg(test)]
 pub(crate) const SETTINGS_IDS: &[&str] = &[
     TITLE_ID,
+    CAMERA_ID,
+    CAMERA_DEFAULT_ID,
+    CAMERA_NOTE_ID,
     FACE_LOST_ID,
     FACE_LOST[0].label_id,
     FACE_LOST[1].label_id,
@@ -79,6 +91,13 @@ pub(crate) const SETTINGS_IDS: &[&str] = &[
     ABOUT_ID,
 ];
 
+const CAMERA_ID: &str = "settings-camera";
+const CAMERA_DEFAULT_ID: &str = "settings-camera-default";
+/// Takes the resolved camera's label as `$name`.
+const CAMERA_DEFAULT_NAMED_ID: &str = "settings-camera-default-named";
+/// Takes the absent camera's stored name as `$name`.
+const CAMERA_ABSENT_ID: &str = "settings-camera-absent";
+const CAMERA_NOTE_ID: &str = "settings-camera-note-in-use";
 const FACE_LOST_ID: &str = "settings-face-lost";
 const FACE_LOST_NOTE_ID: &str = "settings-face-lost-note";
 const AS_IS_DETAIL_ID: &str = "settings-as-is-detail";
@@ -207,9 +226,26 @@ pub(crate) fn face_lost_group() -> Id {
     Id::unique("garim-settings-face-lost")
 }
 
+/// The 카메라 group's id, so the caller can give it the keyboard focus
+/// when 카메라 선택 opens Settings.
+pub(crate) fn camera_group() -> Id {
+    Id::unique("garim-settings-camera")
+}
+
+/// What the 카메라 group shows in one pass: the items the caller built
+/// (and maps a pick over), and whether the note that the camera in use
+/// changes later is shown under it.
+pub(crate) struct CameraSection<'a> {
+    pub(crate) items: &'a CameraItems,
+    pub(crate) note: bool,
+}
+
 /// What the user did on the Settings screen in one pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct SettingsOutput {
+    /// The index, in the camera group's items, of the item picked in this
+    /// pass, when it differs from the stored one.
+    pub(crate) camera: Option<usize>,
     /// The settings with this pass's choice applied, when one was made.
     pub(crate) chosen: Option<UserSettings>,
     /// 그대로 보여주기 was picked: the caller asks before storing it.
@@ -220,11 +256,12 @@ pub(crate) struct SettingsOutput {
 
 /// Draws the Settings body into `ui`: `warning`, when given, as a strip at
 /// the top, then the list showing `user`, with the 언어 note decided
-/// against `language`. Never fails.
+/// against `language`, and the 카메라 group first when `camera` is given.
+/// Never fails.
 pub(crate) fn settings_view(
     ui: &mut Ui,
     strings: &Strings,
-    user: &UserSettings,
+    (user, camera): (&UserSettings, Option<CameraSection<'_>>),
     language: &StartLanguage,
     warning: Option<&str>,
 ) -> SettingsOutput {
@@ -238,21 +275,32 @@ pub(crate) fn settings_view(
         // a focused control's scroll one pass later, so the ring would be
         // drawn off-screen for a frame.
         .animated(false)
-        .show(ui, |ui| list(ui, strings, user, language))
+        .show(ui, |ui| list(ui, strings, (user, camera), language))
         .inner
 }
 
-/// The rows, top to bottom: 영상에서 얼굴을 못 찾을 때 and its note,
-/// 가리는 범위, 언어 and its note while it applies, 가림 정보.
+/// The rows, top to bottom: 카메라 and its note while it applies (when
+/// the group is shown), 영상에서 얼굴을 못 찾을 때 and its note,
+/// 가리는 범위, 언어 and its note while it applies, 가림 정보. The camera
+/// comes first because every other setting acts on its picture, as OBS's
+/// capture source lists its device first, Chromium's camera page its
+/// device list above the rest, and Signal's devices section its camera
+/// first.
 fn list(
     ui: &mut Ui,
     strings: &Strings,
-    user: &UserSettings,
+    (user, camera): (&UserSettings, Option<CameraSection<'_>>),
     language: &StartLanguage,
 ) -> SettingsOutput {
     // The rows carry their own padding, as the CSS's do.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut out = SettingsOutput::default();
+    if let Some(section) = camera {
+        out.camera = camera_rows(ui, strings, camera_group(), section.items);
+        if section.note {
+            note(ui, &strings.label(CAMERA_NOTE_ID));
+        }
+    }
     let mut next = *user;
     let id = face_lost_group();
     match choice_rows(ui, strings, id, FACE_LOST_ID, FACE_LOST, user.face_lost) {
@@ -325,6 +373,60 @@ pub(crate) fn choice_rows<'a, T: Copy + PartialEq>(
     picked.map(|index| &options[index])
 }
 
+/// The 카메라 group: its header and one row per item of `items`, labelled
+/// at run time (a camera's name comes from the system), painted and driven
+/// as [`choice_rows`]' rows are, as the group `id`, showing `items.chosen`.
+/// No item asks first. Returns the index of the item picked in this pass
+/// when it differs from `items.chosen`; the caller maps it over the same
+/// `items` ([`crate::view_model::choice_at`]).
+fn camera_rows(ui: &mut Ui, strings: &Strings, id: Id, items: &CameraItems) -> Option<usize> {
+    if items.labels.is_empty() {
+        return None;
+    }
+    let label = strings.label(CAMERA_ID);
+    let width = ui.available_width();
+    let header_width = width - 2.0 * space::X4;
+    let header = text(ui, &label, &tokens::T4_BOLD, header_width, WRAP, false);
+    let rows: Vec<RowText> = items
+        .labels
+        .iter()
+        .map(|name| row_text_of(ui, name.clone(), None, width))
+        .collect();
+    let header_height = space::X4 + header.size().y + space::X2;
+    let total = header_height + rows.iter().map(RowText::height).sum::<f32>();
+    let (whole, _) = ui.allocate_exact_size(vec2(width, total), Sense::hover());
+    let header_at = whole.min + vec2(space::X4, space::X4);
+    ui.painter().galley(header_at, header, Color32::PLACEHOLDER);
+    let area = Rect::from_min_max(pos2(whole.left(), whole.top() + header_height), whole.max);
+    let stack = stacked(area, &rows);
+    let chosen = items.chosen.min(rows.len() - 1);
+    let palette = tokens::palette(ui.ctx().theme());
+    let paint = |painter: &Painter, index: usize, item: &Item<'_>, look: ItemLook| {
+        paint_row(painter, item.rect, &rows[index], look, palette);
+    };
+    group::group(ui, id, area, &label, &stack, chosen, paint)
+}
+
+/// The camera group's items for `list` and the `stored` choice, labelled
+/// in `strings`: the default item names the camera it resolves to through
+/// `$name`, an absent chosen camera's item its stored name
+/// ([`crate::view_model::camera_items`]).
+pub(crate) fn camera_items(
+    strings: &Strings,
+    list: Option<&CameraList>,
+    stored: &CameraChoice,
+) -> CameraItems {
+    view_model::camera_items(
+        list,
+        stored,
+        |resolved| match resolved {
+            Some(name) => strings.with_camera_name(CAMERA_DEFAULT_NAMED_ID, name),
+            None => strings.label(CAMERA_DEFAULT_ID),
+        },
+        |name| strings.with_camera_name(CAMERA_ABSENT_ID, name),
+    )
+}
+
 /// What one row shows: its name (`t5-regular`), and its line under the
 /// name (`.detail`, `t3-regular`, muted), each wrapped to the row's text
 /// width, so a longer language makes the row taller, never wider.
@@ -361,9 +463,15 @@ pub(crate) const BODY_END: f32 = 10.0;
 pub(crate) const RING_INSET: f32 = 4.0;
 
 fn row_text<T>(ui: &Ui, strings: &Strings, option: &Choice<T>, width: f32) -> RowText {
-    let room = width - 2.0 * space::X4 - RADIOMARK - BODY_END;
     let label = strings.label(option.label_id);
     let detail = option.detail_id.map(|id| strings.label(id));
+    row_text_of(ui, label, detail, width)
+}
+
+/// A row showing `label`, and `detail` under it when given, laid out for a
+/// list `width` wide.
+fn row_text_of(ui: &Ui, label: String, detail: Option<String>, width: f32) -> RowText {
+    let room = width - 2.0 * space::X4 - RADIOMARK - BODY_END;
     RowText {
         name: text(ui, &label, &tokens::T5_REGULAR, room, WRAP, false),
         detail: detail.map(|line| text(ui, &line, &tokens::T3_REGULAR, room, WRAP, true)),

@@ -23,7 +23,9 @@ use garim_capture::Access;
 use garim_core::{CaptureErrorKind, FaceLostSetting, PolicyOutput, WholeFrameFill};
 use garim_vcam::SessionState;
 
+use crate::keeper::{CameraChoice, CameraEntry, CameraList, LABEL_CHARS};
 use crate::pipeline::Status;
+use crate::settings::MAX_CAMERA_BYTES;
 
 pub mod tray;
 
@@ -50,6 +52,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-badge-not-connected",
     "state-badge-check-camera",
     "state-badge-no-camera",
+    "state-badge-chosen-camera-absent",
     "state-strip-normal-camera",
     "state-strip-face-lost-blurred",
     "state-strip-face-lost-solid",
@@ -67,12 +70,14 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-camera-format",
     "state-strip-cover-not-started",
     "state-strip-camera-access-asking",
+    "state-strip-chosen-camera-absent",
     STRIP_CLOSE_ID,
     "state-panel-permission-title",
     "state-panel-permission-body",
     "state-action-open-camera-settings",
     "state-action-how-to-switch",
     "state-action-try-again",
+    "state-action-choose-camera",
 ];
 
 /// The Fluent identifier of the strip's close button's label, for a strip
@@ -166,6 +171,20 @@ pub struct Facts {
     /// one turn with a phase of another. No row reads it; only the tray's
     /// Quit does (`tray::quit_allowed`).
     pub loop_exists_or_starting: bool,
+    /// How many lists of cameras the keeper has made
+    /// (`LoopView::cameras_listed`), whatever they held; 0 before the first.
+    pub cameras_listed: u64,
+    /// The camera was not found, and it is a chosen camera that is still
+    /// the stored choice (`LoopView::camera_chosen`): a failed start that
+    /// did not end by itself, at the capture stage, with "not found", or a
+    /// running loop whose standing capture error is "not found". Read by
+    /// rules 5 and 14 of [`window_row`] only where the row would otherwise
+    /// be [`Row::CameraCannotOpen`].
+    pub chosen_camera_not_found: bool,
+    /// The loop that runs, or the failed start that stands, was started on
+    /// a choice that is no longer the stored one (`LoopView::camera_outdated`).
+    /// No row reads it; Settings' note under the camera group does.
+    pub camera_outdated: bool,
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -218,6 +237,14 @@ pub enum Row {
     /// it, or the running loop stands on that error and sends the neutral
     /// frame.
     CameraCannotOpen,
+    /// The camera the user chose is not found: a start failed on it, or the
+    /// running loop stands on that error. In place of
+    /// [`Row::CameraCannotOpen`] when [`Facts::chosen_camera_not_found`]
+    /// holds; a camera that is only busy keeps that row. Every way a chosen
+    /// camera stops matching leads here: unplugged, moved to another port
+    /// (where its id can change), renamed, or listed under another name
+    /// after the system's language changed; choosing again is the way back.
+    ChosenCameraAbsent,
     /// A start found no camera listed.
     NoCamera,
     /// A start failed because the camera offers no picture format Garim
@@ -328,6 +355,8 @@ pub enum Action {
     /// by itself, or ask a running loop to reopen its camera
     /// (`Keeper::retry` with the user's cause).
     TryAgain,
+    /// Open Settings at the camera group, with that group focused.
+    ChooseCamera,
 }
 
 impl Action {
@@ -337,6 +366,7 @@ impl Action {
             Action::OpenCameraSettings => "state-action-open-camera-settings",
             Action::HowToSwitch => "state-action-how-to-switch",
             Action::TryAgain => "state-action-try-again",
+            Action::ChooseCamera => "state-action-choose-camera",
         }
     }
 }
@@ -399,7 +429,9 @@ impl StateView {
 ///    [`Row::CameraAccessAsking`]; with any other access (refused, granted,
 ///    or unknown) it is [`Row::CameraPermissionOff`].
 /// 5. A start failed on a camera that is busy or was not found, and no
-///    loop is live: [`Row::CameraCannotOpen`].
+///    loop is live: [`Row::CameraCannotOpen`], or
+///    [`Row::ChosenCameraAbsent`] when it was not found and it is the
+///    user's chosen camera ([`Facts::chosen_camera_not_found`]).
 /// 6. A start found no camera listed, and no loop is live:
 ///    [`Row::NoCamera`].
 /// 7. A start failed on a camera with no usable picture format and no loop
@@ -419,7 +451,9 @@ impl StateView {
 ///     none is, is nothing or the neutral frame while its camera is busy or
 ///     missing ([`Facts::camera_unavailable`]): [`Row::Starting`] while a
 ///     reopen of that camera is unanswered ([`Facts::reopening`]), else
-///     [`Row::CameraCannotOpen`].
+///     [`Row::ChosenCameraAbsent`] when the standing error is "not found"
+///     on the user's chosen camera ([`Facts::chosen_camera_not_found`]),
+///     else [`Row::CameraCannotOpen`].
 /// 15. Face covering could not start.
 /// 16. No reader: resting.
 /// 17. Otherwise by the policy of the picture on screen, or of the last
@@ -566,6 +600,8 @@ pub fn window_row(facts: &Facts) -> Row {
     } else if running_on_unavailable_camera(facts) {
         if facts.reopening {
             Row::Starting
+        } else if facts.chosen_camera_not_found {
+            Row::ChosenCameraAbsent
         } else {
             Row::CameraCannotOpen
         }
@@ -587,6 +623,7 @@ fn failed_start_row(facts: &Facts) -> Option<Row> {
     }
     facts.start_failure.map(|failure| match failure {
         StartFailure::NoCamera => Row::NoCamera,
+        StartFailure::CameraUnavailable if facts.chosen_camera_not_found => Row::ChosenCameraAbsent,
         StartFailure::CameraUnavailable => Row::CameraCannotOpen,
         StartFailure::CameraFormat => Row::CameraFormatUnusable,
         StartFailure::Detector => Row::CoverNotStarted,
@@ -629,14 +666,18 @@ fn row_for_policy(policy: Option<PolicyOutput>) -> Row {
 /// Total: every row has a view. A preview is asked for only while the loop
 /// is live (`Liveness::Live` and no failed start); otherwise the row's strip
 /// goes on [`Picture::Nothing`].
-pub fn window_view(facts: &Facts) -> StateView {
+///
+/// `camera_group` says whether Settings would show its camera group
+/// ([`camera_group`]); it decides only whether the camera-format row offers
+/// [`Action::ChooseCamera`]. A caller that reads no action may pass `false`.
+pub fn window_view(facts: &Facts, camera_group: bool) -> StateView {
     let row = window_row(facts);
     StateView {
         row,
         badge: badge_for(row, facts),
         tone: tone_for(row),
         picture: picture_for(row, facts),
-        action: action_for(row, facts),
+        action: action_for(row, facts, camera_group),
     }
 }
 
@@ -692,6 +733,7 @@ fn badge_for(row: Row, facts: &Facts) -> Message {
             Message::plain("state-badge-check-camera")
         }
         Row::NoCamera => Message::plain("state-badge-no-camera"),
+        Row::ChosenCameraAbsent => Message::plain("state-badge-chosen-camera-absent"),
         Row::InferenceUnavailable | Row::CoverNotStarted => {
             Message::plain("state-badge-cannot-cover")
         }
@@ -715,6 +757,7 @@ fn tone_for(row: Row) -> Tone {
         | Row::NotFeeding
         | Row::OtherFeeder
         | Row::CameraCannotOpen
+        | Row::ChosenCameraAbsent
         | Row::NoCamera
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
@@ -784,6 +827,7 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::NotFeeding => plain("state-strip-not-feeding"),
         Row::InferenceUnavailable => plain("state-strip-cannot-cover"),
         Row::CameraCannotOpen => plain("state-strip-cannot-open-camera"),
+        Row::ChosenCameraAbsent => plain("state-strip-chosen-camera-absent"),
         Row::NoCamera => plain("state-strip-no-camera"),
         Row::CameraFormatUnusable => plain("state-strip-camera-format"),
         Row::CoverNotStarted => plain("state-strip-cover-not-started"),
@@ -808,10 +852,13 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
 /// camera row when that loop can reopen its camera ([`Facts::can_reopen`]);
 /// a loop that cannot has no button there, since a press would do nothing.
 /// While a reopen is unanswered the row is [`Row::Starting`], which offers
-/// nothing. The camera-format row has none: a retry fails the same way.
+/// nothing. The camera-format row has no 다시 시도 (a retry fails the same
+/// way); it offers [`Action::ChooseCamera`] when `camera_group` says
+/// Settings would show the camera group, else nothing.
+/// [`Row::ChosenCameraAbsent`] offers [`Action::ChooseCamera`] only.
 /// [`Row::CameraAccessAsking`] has none: the system's prompt is the one
 /// thing to answer.
-fn action_for(row: Row, facts: &Facts) -> Option<Action> {
+fn action_for(row: Row, facts: &Facts, camera_group: bool) -> Option<Action> {
     let failed_with_no_loop = facts.start_failed && facts.liveness != Liveness::Live;
     let live = facts.liveness == Liveness::Live && !facts.start_failed;
     match row {
@@ -827,6 +874,8 @@ fn action_for(row: Row, facts: &Facts) -> Option<Action> {
             Some(Action::TryAgain)
         }
         Row::CameraCannotOpen if live && facts.can_reopen => Some(Action::TryAgain),
+        Row::ChosenCameraAbsent => Some(Action::ChooseCamera),
+        Row::CameraFormatUnusable if camera_group => Some(Action::ChooseCamera),
         _ => None,
     }
 }
@@ -836,6 +885,93 @@ fn action_for(row: Row, facts: &Facts) -> Option<Action> {
 /// bare face is shown or sent, or that describes the picture, has no close.
 pub fn strip_can_close(row: Row) -> bool {
     matches!(row, Row::NormalCameraInUse | Row::OtherFeeder)
+}
+
+/// Whether Settings shows its camera group: the `list` holds more than one
+/// camera, or a chosen camera is `stored` and a listing was made (`listed`,
+/// [`Facts::cameras_listed`] above zero), whatever the list holds, so a user
+/// whose one camera is the chosen one, or whose chosen camera is gone, can
+/// always go back to the default camera. Hidden before any listing.
+pub fn camera_group(list: Option<&CameraList>, listed: bool, stored: &CameraChoice) -> bool {
+    list.is_some_and(|list| list.entries.len() > 1)
+        || (listed && matches!(stored, CameraChoice::Chosen { .. }))
+}
+
+/// The items of Settings' camera group, in the order drawn; `labels` and
+/// `choices` have the same length, and `choices[i]` is what choosing item
+/// `i` stores. No `Debug`: the labels are made from cameras' names.
+pub struct CameraItems {
+    /// What each item says.
+    pub labels: Vec<String>,
+    /// The index of the item whose choice is the stored one.
+    pub chosen: usize,
+    /// What choosing each item stores.
+    pub choices: Vec<CameraChoice>,
+}
+
+/// The camera group's items for `list` (none when no list was made or the
+/// source listed none) and the `stored` choice. First the default camera
+/// ([`CameraChoice::Automatic`]), labelled by `default_label` with the
+/// label of the camera the default resolves to, when the list says;
+/// then one item per listed camera, labelled by its label and choosing
+/// its id and its name as LISTED ([`CameraEntry::name`](crate::keeper::CameraEntry::name),
+/// never the label, which is cut and numbered: the source compares the
+/// name exactly); then, when `stored` is a chosen camera that no entry
+/// matches by both id and name, that choice itself, labelled by
+/// `absent_label` with its stored name cut as labels are. The stored
+/// choice's item is the chosen one. A listed camera whose id or name is
+/// longer than [`MAX_CAMERA_BYTES`] is not offered, nor named in the
+/// default item: the settings file could not keep it. The two closures are where the
+/// window's strings format their one argument; nothing here formats text.
+pub fn camera_items(
+    list: Option<&CameraList>,
+    stored: &CameraChoice,
+    default_label: impl FnOnce(Option<&str>) -> String,
+    absent_label: impl FnOnce(&str) -> String,
+) -> CameraItems {
+    let entries = list.map_or(&[][..], |list| &list.entries[..]);
+    // A camera whose id or name the settings file would refuse to read back
+    // is not offered: chosen, it would open for this run only and silently
+    // fall back to the default at the next start. The default is looked up
+    // by the list's own index, before anything is left out.
+    let keepable = |entry: &&CameraEntry| {
+        entry.id.0.len() <= MAX_CAMERA_BYTES && entry.name.len() <= MAX_CAMERA_BYTES
+    };
+    let resolved = list
+        .and_then(|list| list.default)
+        .and_then(|index| entries.get(index))
+        .filter(keepable);
+    let mut labels = vec![default_label(resolved.map(|entry| entry.label.as_str()))];
+    let mut choices = vec![CameraChoice::Automatic];
+    for entry in entries.iter().filter(keepable) {
+        labels.push(entry.label.clone());
+        choices.push(CameraChoice::Chosen {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+        });
+    }
+    if let CameraChoice::Chosen { name, .. } = stored
+        && !choices.contains(stored)
+    {
+        let cut: String = name.chars().take(LABEL_CHARS).collect();
+        labels.push(absent_label(&cut));
+        choices.push(stored.clone());
+    }
+    let chosen = choices
+        .iter()
+        .position(|choice| choice == stored)
+        .unwrap_or(0);
+    CameraItems {
+        labels,
+        chosen,
+        choices,
+    }
+}
+
+/// What choosing item `index` of `items` stores; `None` for an index the
+/// items do not hold.
+pub fn choice_at(index: usize, items: &CameraItems) -> Option<CameraChoice> {
+    items.choices.get(index).cloned()
 }
 
 /// What the user closed: the row and the app its strip names.
@@ -1006,6 +1142,9 @@ mod tests {
             reopening: false,
             access: None,
             loop_exists_or_starting: true,
+            cameras_listed: 0,
+            chosen_camera_not_found: false,
+            camera_outdated: false,
         }
     }
 
@@ -1020,7 +1159,7 @@ mod tests {
     }
 
     fn view(facts: &Facts) -> StateView {
-        window_view(facts)
+        window_view(facts, false)
     }
 
     fn preview(strip: Option<&'static str>) -> Picture {
@@ -1137,9 +1276,22 @@ mod tests {
                 ..base.clone()
             });
             all.extend(recovery_facts(&base));
-            views.extend(all.iter().map(window_view));
+            views.extend(all.iter().map(|facts| window_view(facts, false)));
+            // The camera-format row with the camera group shown offers
+            // 카메라 선택.
+            let format = names_of(&base, failed_start(StartFailure::CameraFormat));
+            views.push(window_view(&format, true));
         }
         views
+    }
+
+    /// `facts` with `base`'s application names.
+    fn names_of(base: &Facts, facts: Facts) -> Facts {
+        Facts {
+            garim_camera_app: base.garim_camera_app.clone(),
+            normal_camera_app: base.normal_camera_app.clone(),
+            ..facts
+        }
     }
 
     /// `base` with no loop and so no picture.
@@ -1177,16 +1329,33 @@ mod tests {
         StartFailure::Detector,
     ];
 
-    /// Facts that reach each recovery row, on `base`'s names.
+    /// Facts that reach each recovery row, on `base`'s names: the four
+    /// failed starts, a live loop on an unavailable camera, and the chosen
+    /// camera not found, after a failed start and under a live loop.
     fn recovery_facts(base: &Facts) -> Vec<Facts> {
-        let names = |facts: Facts| Facts {
-            garim_camera_app: base.garim_camera_app.clone(),
-            normal_camera_app: base.normal_camera_app.clone(),
-            ..facts
-        };
+        let names = |facts: Facts| names_of(base, facts);
         let mut all: Vec<Facts> = FAILURES.map(failed_start).into_iter().map(names).collect();
         all.push(names(camera_unavailable()));
+        all.push(names(chosen_absent_start()));
+        all.push(names(chosen_absent_live()));
         all
+    }
+
+    /// No loop after a start on the chosen camera that was not found.
+    fn chosen_absent_start() -> Facts {
+        Facts {
+            chosen_camera_not_found: true,
+            ..failed_start(StartFailure::CameraUnavailable)
+        }
+    }
+
+    /// A live loop sending the neutral frame while its chosen camera stands
+    /// not found.
+    fn chosen_absent_live() -> Facts {
+        Facts {
+            chosen_camera_not_found: true,
+            ..camera_unavailable()
+        }
     }
 
     // One view per row.
@@ -2233,7 +2402,7 @@ mod tests {
                 access: None,
                 ..input.clone()
             };
-            assert_eq!(window_view(&input), window_view(&unknown), "{input:?}");
+            assert_eq!(view(&input), view(&unknown), "{input:?}");
             seen += 1;
         }
         assert!(seen > 0);
@@ -2507,6 +2676,10 @@ mod tests {
                 access,
                 // No row reads it: fixed, so the sweep does not double.
                 loop_exists_or_starting: false,
+                cameras_listed: 0,
+                // Swept with the camera rows in `recovery_sweep`.
+                chosen_camera_not_found: false,
+                camera_outdated: false,
             }
         })
     }
@@ -2595,6 +2768,7 @@ mod tests {
             Row::NotFeeding => ("state-badge-not-connected", None),
             Row::InferenceUnavailable | Row::CoverNotStarted => ("state-badge-cannot-cover", None),
             Row::CameraCannotOpen | Row::CameraFormatUnusable => ("state-badge-check-camera", None),
+            Row::ChosenCameraAbsent => ("state-badge-chosen-camera-absent", None),
             Row::NoCamera => ("state-badge-no-camera", None),
         };
         (base, app)
@@ -2672,6 +2846,7 @@ mod tests {
                 Some(Action::TryAgain)
             }
             Row::CameraCannotOpen if live && input.can_reopen => Some(Action::TryAgain),
+            Row::ChosenCameraAbsent => Some(Action::ChooseCamera),
             _ => None,
         }
     }
@@ -2750,15 +2925,18 @@ mod tests {
         for input in every_facts() {
             let row = window_row(&input);
             assert_eq!(row, expected_row(&input), "{input:?}");
-            let shown = window_view(&input);
+            let shown = view(&input);
             assert_view(&shown, row, &input);
             returned.add_view(&shown);
             count += 1;
         }
         assert_eq!(count, 2 * 2 * 4 * 287_712);
-        // The recovery rows' facts are swept on their own, below.
+        // The recovery rows' facts are swept on their own, below, with and
+        // without the camera group shown.
         for input in recovery_facts(&facts()) {
-            returned.add_view(&window_view(&input));
+            for camera_group in [false, true] {
+                returned.add_view(&window_view(&input, camera_group));
+            }
         }
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
@@ -2876,25 +3054,345 @@ mod tests {
         }
     }
 
-    /// The recovery facts are four failed starts with no loop and one live
-    /// loop on an unavailable camera: 다시 시도 is offered on the failed
-    /// starts except the format's, and on nothing else.
+    /// The recovery facts are four failed starts with no loop, one live
+    /// loop on an unavailable camera, and the chosen camera not found with
+    /// and without a loop: 다시 시도 is offered on the failed starts except
+    /// the format's and the chosen camera's, 카메라 선택 on the chosen
+    /// camera's rows, and nothing else.
     #[test]
     fn the_recovery_rows_cannot_be_closed_and_warn_of_no_bare_face() {
         for input in recovery_facts(&facts()) {
             let shown = view(&input);
             assert!(!strip_can_close(shown.row), "{:?}", shown.row);
             assert_eq!(shown.bare_output_warning(), None, "{:?}", shown.row);
-            let offered = input.start_failed
-                && input.liveness != Liveness::Live
-                && shown.row != Row::CameraFormatUnusable;
-            let expected = offered.then_some(Action::TryAgain);
+            let expected = if shown.row == Row::ChosenCameraAbsent {
+                Some(Action::ChooseCamera)
+            } else {
+                let offered = input.start_failed
+                    && input.liveness != Liveness::Live
+                    && shown.row != Row::CameraFormatUnusable;
+                offered.then_some(Action::TryAgain)
+            };
             assert_eq!(shown.action, expected, "{:?}", shown.row);
+        }
+        let rows: Vec<Row> = recovery_facts(&facts()).iter().map(window_row).collect();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Row::ChosenCameraAbsent)
+                .count(),
+            2
+        );
+    }
+
+    // The chosen camera.
+
+    const CHOSEN_ABSENT: &str = "state-strip-chosen-camera-absent";
+
+    #[test]
+    fn chosen_camera_absent_row_offers_only_choose_camera() {
+        let expected = |picture| StateView {
+            action: Some(Action::ChooseCamera),
+            ..plain_view(
+                Row::ChosenCameraAbsent,
+                "state-badge-chosen-camera-absent",
+                Tone::Warning,
+                picture,
+            )
+        };
+        for camera_group in [false, true] {
+            let failed = window_view(&chosen_absent_start(), camera_group);
+            assert_eq!(failed, expected(nothing(Some(CHOSEN_ABSENT))));
+            let live = window_view(&chosen_absent_live(), camera_group);
+            assert_eq!(live, expected(preview(Some(CHOSEN_ABSENT))));
+            let reopenable = Facts {
+                can_reopen: true,
+                ..chosen_absent_live()
+            };
+            let shown = window_view(&reopenable, camera_group);
+            assert_eq!(shown.action, Some(Action::ChooseCamera));
+        }
+        assert_eq!(
+            Action::ChooseCamera.label_id(),
+            "state-action-choose-camera"
+        );
+    }
+
+    /// The fact is false for the default camera, so a start that found no
+    /// camera to open there keeps the general row and its 다시 시도.
+    #[test]
+    fn a_not_found_start_on_the_default_camera_keeps_the_cannot_open_row() {
+        let shown = view(&failed_start(StartFailure::CameraUnavailable));
+        assert_eq!(shown.row, Row::CameraCannotOpen);
+        assert_eq!(shown.action, Some(Action::TryAgain));
+    }
+
+    #[test]
+    fn the_format_row_offers_choose_camera_only_when_the_group_would_show() {
+        let format = failed_start(StartFailure::CameraFormat);
+        assert_eq!(window_view(&format, false).action, None);
+        let shown = window_view(&format, true);
+        assert_eq!(shown.row, Row::CameraFormatUnusable);
+        assert_eq!(shown.action, Some(Action::ChooseCamera));
+    }
+
+    /// Rule 14's new row never sits over a covered picture: the policy's
+    /// row stands, as without the fact.
+    #[test]
+    fn a_live_chosen_camera_not_found_under_a_covered_picture_keeps_the_policy_row() {
+        for picture in [COVERED, Some(BLUR), Some(PolicyOutput::NoPerson)] {
+            let input = Facts {
+                picture,
+                composed: Some(PolicyOutput::Neutral),
+                ..chosen_absent_live()
+            };
+            let without = Facts {
+                chosen_camera_not_found: false,
+                camera_unavailable: false,
+                ..input.clone()
+            };
+            assert_eq!(window_row(&input), window_row(&without), "{input:?}");
+            assert_ne!(window_row(&input), Row::ChosenCameraAbsent);
         }
     }
 
+    #[test]
+    fn a_chosen_camera_not_found_while_reopening_reads_starting() {
+        let input = Facts {
+            can_reopen: true,
+            reopening: true,
+            ..chosen_absent_live()
+        };
+        assert_eq!(window_row(&input), Row::Starting);
+        assert_eq!(view(&input).action, None);
+    }
+
+    #[test]
+    fn a_chosen_camera_not_found_with_the_driver_absent_reads_garim_camera_missing() {
+        let input = Facts {
+            session: SessionState::DriverAbsent,
+            ..chosen_absent_live()
+        };
+        assert_eq!(window_row(&input), Row::GarimCameraMissing);
+    }
+
+    /// The rules above the failed-start rows still win: a bare face sent,
+    /// the normal camera, the permission panel.
+    #[test]
+    fn a_chosen_camera_not_found_never_outranks_a_rule_above_it() {
+        let sent = Facts {
+            published: Some(AS_IS),
+            ..chosen_absent_start()
+        };
+        assert_eq!(window_row(&sent), Row::BareFaceLastSent);
+        let normal = Facts {
+            normal_camera_in_use: true,
+            ..chosen_absent_start()
+        };
+        assert_eq!(window_row(&normal), Row::NormalCameraInUse);
+    }
+
+    // The camera group.
+
+    use crate::keeper::{CameraEntry, LABEL_CHARS, Listing, camera_list};
+    use garim_capture::{Device, DeviceId};
+
+    fn device(id: &str, name: &str) -> Device {
+        Device {
+            id: DeviceId(id.to_owned()),
+            name: name.to_owned(),
+        }
+    }
+
+    fn list_of(devices: &[(&str, &str)], default: Option<&str>) -> CameraList {
+        camera_list(Listing {
+            entries: devices.iter().map(|(id, name)| device(id, name)).collect(),
+            default: default.map(|id| DeviceId(id.to_owned())),
+        })
+    }
+
+    fn chosen(id: &str, name: &str) -> CameraChoice {
+        CameraChoice::Chosen {
+            id: DeviceId(id.to_owned()),
+            name: name.to_owned(),
+        }
+    }
+
+    /// The window's two strings as `Strings` would give them, in English.
+    fn items(list: Option<&CameraList>, stored: &CameraChoice) -> CameraItems {
+        camera_items(
+            list,
+            stored,
+            |resolved| match resolved {
+                Some(name) => format!("Default camera ({name})"),
+                None => "Default camera".to_owned(),
+            },
+            |name| format!("{name} · not connected"),
+        )
+    }
+
+    #[test]
+    fn the_camera_group_shows_for_two_cameras_or_any_stored_choice() {
+        let one = list_of(&[("a", "Desk")], None);
+        let two = list_of(&[("a", "Desk"), ("b", "Room")], Some("a"));
+        let auto = CameraChoice::Automatic;
+        assert!(!camera_group(None, false, &auto), "no list");
+        assert!(
+            !camera_group(None, false, &chosen("a", "Desk")),
+            "no listing yet"
+        );
+        assert!(
+            !camera_group(Some(&one), true, &auto),
+            "one camera, default"
+        );
+        assert!(camera_group(Some(&two), true, &auto), "two cameras");
+        assert!(
+            camera_group(Some(&one), true, &chosen("z", "Gone")),
+            "absent"
+        );
+        // The id matches, the name does not: absent too.
+        assert!(camera_group(Some(&one), true, &chosen("a", "Other")));
+    }
+
+    #[test]
+    fn a_stored_chosen_camera_that_is_the_only_one_listed_still_shows_the_group() {
+        let one = list_of(&[("a", "Desk")], None);
+        assert!(camera_group(Some(&one), true, &chosen("a", "Desk")));
+        let shown = items(Some(&one), &chosen("a", "Desk"));
+        assert_eq!(shown.labels, ["Default camera", "Desk"]);
+        assert_eq!(shown.chosen, 1);
+    }
+
+    /// A listing was made and gave no list (none connected, or no access):
+    /// the user can still go back to the default camera.
+    #[test]
+    fn a_stored_chosen_camera_with_no_camera_listed_still_shows_the_group() {
+        let stored = chosen("a", "Desk");
+        assert!(camera_group(None, true, &stored));
+        let shown = items(None, &stored);
+        assert_eq!(shown.labels, ["Default camera", "Desk · not connected"]);
+        assert_eq!(shown.chosen, 1);
+        assert_eq!(shown.choices, [CameraChoice::Automatic, stored]);
+    }
+
+    #[test]
+    fn the_default_item_names_the_resolved_camera() {
+        let two = list_of(&[("a", "Desk"), ("b", "Room")], Some("b"));
+        let shown = items(Some(&two), &CameraChoice::Automatic);
+        assert_eq!(shown.labels, ["Default camera (Room)", "Desk", "Room"]);
+        assert_eq!(shown.chosen, 0);
+        let unresolved = list_of(&[("a", "Desk"), ("b", "Room")], None);
+        let shown = items(Some(&unresolved), &CameraChoice::Automatic);
+        assert_eq!(shown.labels[0], "Default camera");
+    }
+
+    #[test]
+    fn repeated_names_get_counters_in_the_group() {
+        let twins = list_of(&[("a", "Cam"), ("b", "Cam")], None);
+        let shown = items(Some(&twins), &CameraChoice::Automatic);
+        assert_eq!(shown.labels, ["Default camera", "Cam", "Cam (2)"]);
+    }
+
+    /// The B2 round trip, by value: the source opens a chosen camera only
+    /// when an entry of its listing has both that id and that name
+    /// (`tests/source.rs`, `chosen_opens_only_when_id_and_name_both_match_the_listing`),
+    /// so every choice the group makes must carry the device's name as
+    /// listed, never the cut or numbered label.
+    #[test]
+    fn a_choice_made_from_a_long_or_repeated_name_carries_the_listed_name() {
+        let long = "L".repeat(LABEL_CHARS + 10);
+        let devices = [("a", long.as_str()), ("b", "Cam"), ("c", "Cam")];
+        let listing: Vec<Device> = devices.iter().map(|(id, name)| device(id, name)).collect();
+        let list = list_of(&devices, None);
+        assert_ne!(list.entries[0].label, long, "the label is cut");
+        assert_eq!(list.entries[2].label, "Cam (2)");
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        for (index, listed) in listing.iter().enumerate() {
+            let choice = choice_at(index + 1, &shown).expect("an item per camera");
+            let accepted = matches!(
+                &choice,
+                CameraChoice::Chosen { id, name } if *id == listed.id && *name == listed.name
+            );
+            assert!(accepted, "item {index} does not match its listed device");
+            // Stored again, it is that camera's item, not an absent one.
+            let again = items(Some(&list), &choice);
+            assert_eq!(again.chosen, index + 1);
+            assert_eq!(again.labels.len(), 4);
+        }
+    }
+
+    #[test]
+    fn an_absent_chosen_camera_is_listed_last_and_selected() {
+        let two = list_of(&[("a", "Desk"), ("b", "Room")], Some("a"));
+        let long = "G".repeat(LABEL_CHARS + 5);
+        let stored = chosen("z", &long);
+        let shown = items(Some(&two), &stored);
+        let cut: String = long.chars().take(LABEL_CHARS).collect();
+        assert_eq!(
+            shown.labels,
+            [
+                "Default camera (Desk)".to_owned(),
+                "Desk".to_owned(),
+                "Room".to_owned(),
+                format!("{cut} · not connected"),
+            ]
+        );
+        assert_eq!(shown.chosen, 3);
+        assert_eq!(choice_at(3, &shown), Some(stored));
+        assert_eq!(choice_at(4, &shown), None);
+        assert_eq!(choice_at(0, &shown), Some(CameraChoice::Automatic));
+    }
+
+    /// A camera whose id or name the settings file could not keep is not
+    /// offered: chosen, it would work for this run only. The default still
+    /// names the camera it resolves to when an entry before it was left out.
+    #[test]
+    fn a_camera_over_the_stored_bound_is_not_offered() {
+        let bound = crate::settings::MAX_CAMERA_BYTES;
+        let long_name = "N".repeat(bound + 1);
+        let long_id = "i".repeat(bound + 1);
+        let devices = [
+            ("a", long_name.as_str()),
+            (long_id.as_str(), "Long id"),
+            ("b", "Desk"),
+            ("c", "Room"),
+        ];
+        let list = list_of(&devices, Some("c"));
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        assert_eq!(shown.labels, ["Default camera (Room)", "Desk", "Room"]);
+        assert_eq!(
+            shown.choices[1..],
+            [chosen("b", "Desk"), chosen("c", "Room")]
+        );
+        // The default itself over the bound: not named, as not offered.
+        let list = list_of(&devices, Some("a"));
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        assert_eq!(shown.labels, ["Default camera", "Desk", "Room"]);
+        // At the bound exactly: offered.
+        let at = "M".repeat(bound);
+        let list = list_of(&[("a", at.as_str()), ("b", "Desk")], None);
+        assert_eq!(items(Some(&list), &CameraChoice::Automatic).labels.len(), 3);
+    }
+
+    /// An entry built by hand, so the item's choice is read from the
+    /// entry's name and not from its label.
+    #[test]
+    fn an_items_choice_reads_the_entry_name_not_its_label() {
+        let list = CameraList {
+            entries: vec![CameraEntry {
+                id: DeviceId("a".to_owned()),
+                name: "Listed name".to_owned(),
+                label: "Shown label".to_owned(),
+            }]
+            .into_boxed_slice(),
+            default: None,
+        };
+        let shown = items(Some(&list), &CameraChoice::Automatic);
+        assert_eq!(shown.labels[1], "Shown label");
+        assert_eq!(choice_at(1, &shown), Some(chosen("a", "Listed name")));
+    }
+
     /// Every row, in the order of [`Row`]'s declaration.
-    const ROWS: [Row; 23] = [
+    const ROWS: [Row; 24] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -2907,6 +3405,7 @@ mod tests {
         Row::NotFeeding,
         Row::OtherFeeder,
         Row::CameraCannotOpen,
+        Row::ChosenCameraAbsent,
         Row::NoCamera,
         Row::CameraFormatUnusable,
         Row::CoverNotStarted,
@@ -2943,7 +3442,7 @@ mod tests {
                         start_failed,
                         ..facts()
                     };
-                    let offered = action_for(row, &input) == Some(Action::TryAgain);
+                    let offered = action_for(row, &input, true) == Some(Action::TryAgain);
                     let expected =
                         TRY_AGAIN_ROWS.contains(&row) && start_failed && liveness != Liveness::Live;
                     assert_eq!(offered, expected, "{row:?} {start_failed} {liveness:?}");
@@ -3206,7 +3705,11 @@ mod tests {
                 ..reopen(true)
             };
             assert_eq!(view(&input).action, None, "{can_reopen}");
-            assert_eq!(action_for(Row::Starting, &input), None, "{can_reopen}");
+            assert_eq!(
+                action_for(Row::Starting, &input, true),
+                None,
+                "{can_reopen}"
+            );
         }
     }
 
@@ -3356,10 +3859,11 @@ mod tests {
             Some(FAILURES[2]),
             Some(FAILURES[3]),
         ];
-        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 2 * 4;
+        let count = 3 * 4 * 4 * 4 * 3 * 4 * 3 * 2 * 2 * 5 * 2 * 4 * 2;
         (0..count).map(move |mut i| {
             let session = pick(&sessions, &mut i);
             let (can_reopen, reopening) = pick(&REOPEN_FACTS, &mut i);
+            let chosen_camera_not_found = pick(&[false, true], &mut i);
             Facts {
                 liveness: pick(&liveness, &mut i),
                 picture: pick(&policies, &mut i),
@@ -3381,6 +3885,9 @@ mod tests {
                 access: None,
                 // No row reads it: fixed, so the sweep does not double.
                 loop_exists_or_starting: false,
+                cameras_listed: 0,
+                chosen_camera_not_found,
+                camera_outdated: false,
             }
         })
     }
@@ -3421,10 +3928,11 @@ mod tests {
             && f.readers != Readers::NoReader
     }
 
-    /// The start row a failure names.
-    fn start_row(failure: StartFailure) -> Row {
+    /// The start row a failure names, with the chosen camera's fact.
+    fn start_row(failure: StartFailure, chosen_camera_not_found: bool) -> Row {
         match failure {
             StartFailure::NoCamera => Row::NoCamera,
+            StartFailure::CameraUnavailable if chosen_camera_not_found => Row::ChosenCameraAbsent,
             StartFailure::CameraUnavailable => Row::CameraCannotOpen,
             StartFailure::CameraFormat => Row::CameraFormatUnusable,
             StartFailure::Detector => Row::CoverNotStarted,
@@ -3445,18 +3953,25 @@ mod tests {
         match row {
             Row::NoCamera | Row::CameraFormatUnusable | Row::CoverNotStarted => {
                 assert!(!live && f.start_failed, "{f:?}");
-                assert_eq!(Some(row), f.start_failure.map(start_row), "{f:?}");
+                let named = f
+                    .start_failure
+                    .map(|failure| start_row(failure, f.chosen_camera_not_found));
+                assert_eq!(Some(row), named, "{f:?}");
             }
-            Row::CameraCannotOpen if live => {
+            Row::CameraCannotOpen | Row::ChosenCameraAbsent if live => {
                 assert!(running_camera_row_facts(f) && !f.reopening, "{f:?}");
+                let chosen = row == Row::ChosenCameraAbsent;
+                assert_eq!(f.chosen_camera_not_found, chosen, "{f:?}");
             }
             // The sweep has no other way to a live loop's 준비 중.
             Row::Starting if live => {
                 assert!(running_camera_row_facts(f) && f.reopening, "{f:?}");
             }
-            Row::CameraCannotOpen => {
+            Row::CameraCannotOpen | Row::ChosenCameraAbsent => {
                 assert!(f.start_failed, "{f:?}");
                 assert_eq!(f.start_failure, Some(StartFailure::CameraUnavailable));
+                let chosen = row == Row::ChosenCameraAbsent;
+                assert_eq!(f.chosen_camera_not_found, chosen, "{f:?}");
             }
             _ => {}
         }
@@ -3483,12 +3998,12 @@ mod tests {
             let no_loop = f.liveness != Liveness::Live && f.start_failed;
             if let (None, true, Some(failure)) = (row_above_recovery(&f), no_loop, f.start_failure)
             {
-                assert_eq!(row, start_row(failure), "{f:?}");
+                assert_eq!(row, start_row(failure, f.chosen_camera_not_found), "{f:?}");
             }
             assert_running_camera_row_is_reached(&f, row);
             count += 1;
         }
-        assert_eq!(count, 4 * 276_480);
+        assert_eq!(count, 2 * 4 * 276_480);
     }
 
     /// Whether the rows between the recovery rows and the running camera
@@ -3513,6 +4028,8 @@ mod tests {
         {
             let expected = if f.reopening {
                 Row::Starting
+            } else if f.chosen_camera_not_found {
+                Row::ChosenCameraAbsent
             } else {
                 Row::CameraCannotOpen
             };

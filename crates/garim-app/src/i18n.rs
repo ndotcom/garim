@@ -213,6 +213,16 @@ impl Strings {
         }
     }
 
+    /// The text of the message `id` that takes a camera's name as `$name`:
+    /// Settings' camera group's default item with the camera it resolves
+    /// to, and its item for a chosen camera that is not connected. The name
+    /// enters only as that argument, never by concatenation, and as an
+    /// argument it is shown as given (the pseudo locale does not transform
+    /// it). Falls back as [`Strings::text`] does.
+    pub fn with_camera_name(&self, id: &str, name: &str) -> String {
+        self.format_with(id, Some(("name", name)))
+    }
+
     fn from_sources(locale: Locale, system: System, chosen: &[&str], english: &[&str]) -> Strings {
         let (tag, pseudo) = match locale {
             Locale::En => ("en", false),
@@ -230,9 +240,14 @@ impl Strings {
     }
 
     fn format(&self, id: &str, app: Option<&str>) -> String {
+        self.format_with(id, app.map(|app| ("app", app)))
+    }
+
+    /// `id` formatted with `argument` (its Fluent name and value), if any.
+    fn format_with(&self, id: &str, argument: Option<(&str, &str)>) -> String {
         let system = system_value(self.system);
-        let text = format_in(&self.chosen, id, app, system)
-            .or_else(|| format_in(&self.english, id, app, system))
+        let text = format_in(&self.chosen, id, argument, system)
+            .or_else(|| format_in(&self.english, id, argument, system))
             .unwrap_or_else(|| {
                 // Once per id: the window formats every frame it repaints.
                 if self.missed.borrow_mut().insert(id.to_owned()) {
@@ -260,18 +275,19 @@ fn system_value(system: System) -> &'static str {
     }
 }
 
-/// `id` formatted in `bundle`, or `None` when it is missing or any error
-/// occurred (a missing argument would otherwise show as `{$app}`).
+/// `id` formatted in `bundle` with `argument` (`$app` or `$name`), or
+/// `None` when it is missing or any error occurred (a missing argument
+/// would otherwise show as `{$app}`).
 fn format_in(
     bundle: &FluentBundle<FluentResource>,
     id: &str,
-    app: Option<&str>,
+    argument: Option<(&str, &str)>,
     system: &str,
 ) -> Option<String> {
     let pattern = bundle.get_message(id)?.value()?;
     let mut args = FluentArgs::new();
-    if let Some(app) = app {
-        args.set("app", app);
+    if let Some((name, value)) = argument {
+        args.set(name, value);
     }
     // Per-system wording lives inside one message, selected on this
     // variable; a message that does not use it ignores it. Firefox selects
@@ -368,7 +384,7 @@ mod tests {
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
-    use crate::window::settings_view::SETTINGS_IDS;
+    use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -397,6 +413,24 @@ mod tests {
             || ["state-strip-normal-camera", "tray-quit-refused"].contains(&id)
     }
 
+    /// The camera's name the tests format into the messages that take one.
+    const CAMERA_NAME: &str = "Desk Cam";
+
+    fn takes_name(id: &str) -> bool {
+        SETTINGS_NAME_IDS.contains(&id)
+    }
+
+    /// The argument `id` takes, with the tests' value for it.
+    fn argument(id: &str) -> Option<(&'static str, &'static str)> {
+        if takes_app(id) {
+            Some(("app", "Zoom"))
+        } else if takes_name(id) {
+            Some(("name", CAMERA_NAME))
+        } else {
+            None
+        }
+    }
+
     /// A file's message identifiers: lines `id = ...` (Fluent also allows
     /// `id=...`); the files use no terms and no attributes.
     fn ids_in(source: &str) -> BTreeSet<&str> {
@@ -419,7 +453,8 @@ mod tests {
     }
 
     /// Formats `id` straight from `source`'s bundle, with errors; `$app`
-    /// and `$system` are set only when given.
+    /// (and with it `$name`, set to [`CAMERA_NAME`]) and `$system` are set
+    /// only when given.
     fn format_raw(
         source: &str,
         id: &str,
@@ -432,6 +467,7 @@ mod tests {
         let mut args = FluentArgs::new();
         if let Some(app) = app {
             args.set("app", app);
+            args.set("name", CAMERA_NAME);
         }
         if let Some(system) = system {
             args.set("system", system);
@@ -508,6 +544,10 @@ mod tests {
     #[test]
     fn every_settings_and_about_id_exists_in_en_and_ko() {
         assert_every_id_exists(SETTINGS_IDS);
+        for source in [EN_SETTINGS, KO_SETTINGS] {
+            let ids = ids_in(source);
+            assert!(SETTINGS_NAME_IDS.iter().all(|id| ids.contains(id)));
+        }
         assert_every_id_exists(ABOUT_IDS);
     }
 
@@ -525,7 +565,11 @@ mod tests {
     #[test]
     fn no_file_has_an_id_the_lists_do_not_name() {
         for (name, source, list) in FILES {
-            let named: BTreeSet<&str> = list.iter().copied().collect();
+            let mut named: BTreeSet<&str> = list.iter().copied().collect();
+            // The settings files also hold the two messages with `$name`.
+            if list == SETTINGS_IDS {
+                named.extend(SETTINGS_NAME_IDS);
+            }
             assert!(ids_in(source).is_subset(&named), "{name}");
             // The line scan above would miss terms and attributes.
             for line in source.lines() {
@@ -548,6 +592,9 @@ mod tests {
         }
     }
 
+    /// The fixed argument list: `$app` for the messages that name an
+    /// application, `$name` for the two that name a camera, and nothing
+    /// for any other.
     #[test]
     fn messages_with_app_use_the_app_argument_and_others_do_not() {
         for (name, source, _) in FILES {
@@ -555,10 +602,102 @@ mod tests {
                 let (with, errors) = format_raw(source, id, Some("Zoom"), Some("linux"));
                 assert_eq!(errors, 0, "{name} {id}");
                 assert_eq!(with.contains("Zoom"), takes_app(id), "{name} {id}");
+                assert_eq!(with.contains(CAMERA_NAME), takes_name(id), "{name} {id}");
                 let (_, errors) = format_raw(source, id, None, Some("linux"));
-                assert_eq!(errors > 0, takes_app(id), "{name} {id}");
+                assert_eq!(errors > 0, takes_app(id) || takes_name(id), "{name} {id}");
             }
         }
+    }
+
+    /// The camera's name enters both messages through `$name`, unchanged,
+    /// in both languages and in the pseudo locale, which brackets and
+    /// accents the message's own text only.
+    #[test]
+    fn the_camera_name_is_formatted_into_its_two_messages() {
+        let korean = Strings::new(Locale::Ko);
+        assert_eq!(
+            korean.with_camera_name("settings-camera-default-named", CAMERA_NAME),
+            "기본 카메라 (Desk Cam)"
+        );
+        assert_eq!(
+            korean.with_camera_name("settings-camera-absent", CAMERA_NAME),
+            "Desk Cam · 연결되지 않음"
+        );
+        let english = Strings::new(Locale::En);
+        let pseudo = Strings::new(Locale::Pseudo);
+        for id in ["settings-camera-default-named", "settings-camera-absent"] {
+            let source = english.with_camera_name(id, CAMERA_NAME);
+            assert!(source.contains(CAMERA_NAME), "{id}: {source}");
+            let text = pseudo.with_camera_name(id, CAMERA_NAME);
+            assert!(text.contains(CAMERA_NAME), "{id}: {text}");
+            // The name is not the message's own text, which alone grows.
+            let (own, own_source) = (
+                text.replace(CAMERA_NAME, ""),
+                source.replace(CAMERA_NAME, ""),
+            );
+            assert_one_pseudo_unit(id, &own, &own_source);
+        }
+        // Without its argument the message shows its id, never a
+        // placeholder.
+        assert_eq!(
+            english.label("settings-camera-absent"),
+            "settings-camera-absent"
+        );
+    }
+
+    /// Every new string of the camera picker is a draft in both locales;
+    /// the Korean is the design's text, character for character.
+    #[test]
+    fn the_camera_picker_strings_are_drafts_and_exact_in_korean() {
+        let korean = Strings::new(Locale::Ko);
+        for (id, text) in [
+            ("settings-camera", "카메라"),
+            ("settings-camera-default", "기본 카메라"),
+            (
+                "settings-camera-note-in-use",
+                "지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요",
+            ),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+        }
+        for id in [
+            "settings-camera",
+            "settings-camera-default",
+            "settings-camera-default-named",
+            "settings-camera-absent",
+            "settings-camera-note-in-use",
+        ] {
+            assert!(marked_camera_draft(EN_SETTINGS, id), "en {id}");
+            assert!(marked_camera_draft(KO_SETTINGS, id), "ko {id}");
+        }
+        for (id, text) in [
+            ("state-badge-chosen-camera-absent", "카메라 확인"),
+            (
+                "state-strip-chosen-camera-absent",
+                "고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요",
+            ),
+            ("state-action-choose-camera", "카메라 선택"),
+        ] {
+            assert_eq!(korean.label(id), text, "{id}");
+            assert!(marked_camera_draft(EN_STATE, id), "en {id}");
+            assert!(marked_camera_draft(KO_STATE, id), "ko {id}");
+        }
+        assert_eq!(
+            Strings::new(Locale::En).label("state-strip-chosen-camera-absent"),
+            "The camera you chose can't be found. Connect it or choose another"
+        );
+    }
+
+    /// Whether the line before `id`'s entry in `source` is the camera
+    /// picker's draft mark.
+    fn marked_camera_draft(source: &str, id: &str) -> bool {
+        let mark = "# draft (camera picker): not yet confirmed by the maintainer";
+        let lines: Vec<&str> = source.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with(&format!("{id} =")))
+            .unwrap_or_else(|| panic!("{id} missing"));
+        at > 0 && lines[at - 1] == mark
     }
 
     /// The message box's two strings are fixed text (rust.md, the sixth
@@ -660,15 +799,17 @@ mod tests {
                 .collect();
             let ids = STATE_IDS.iter().chain(START_IDS).chain(WINDOW_IDS);
             let ids = ids.chain(TRAY_IDS).chain(CONTROLS_IDS);
-            for id in ids.chain(SETTINGS_IDS).chain(ABOUT_IDS) {
+            let ids = ids.chain(SETTINGS_IDS).chain(SETTINGS_NAME_IDS);
+            for id in ids.chain(ABOUT_IDS) {
                 if [PERMISSION_TITLE, PERMISSION_BODY].contains(id) {
                     continue;
                 }
-                // With `$app` where the message takes it, so no text is the
-                // bare id.
-                let app = takes_app(id).then_some("Zoom");
-                let texts: Vec<String> =
-                    all.iter().map(|strings| strings.format(id, app)).collect();
+                // With `$app` or `$name` where the message takes it, so no
+                // text is the bare id.
+                let texts: Vec<String> = all
+                    .iter()
+                    .map(|strings| strings.format_with(id, argument(id)))
+                    .collect();
                 assert_ne!(texts[0], *id, "{locale:?}");
                 assert!(
                     texts.iter().all(|text| *text == texts[0]),
@@ -680,7 +821,8 @@ mod tests {
 
     /// No Korean particle that depends on the name's final consonant
     /// (이/가, 은/는, 을/를, 과/와, 으로/로, 이랑/랑, 이나/나, 이야/야,
-    /// 이에요/예요, 아) follows `{ $app }` directly.
+    /// 이에요/예요, 아) follows `{ $app }` or a camera's `{ $name }`
+    /// directly.
     #[test]
     fn no_korean_particle_follows_the_app_name() {
         let particles = [
@@ -704,7 +846,8 @@ mod tests {
             "이에요",
             "아",
         ];
-        for line in KO_STATE.lines().chain(KO_TRAY.lines()) {
+        let lines = KO_STATE.lines().chain(KO_TRAY.lines());
+        for line in lines.chain(KO_SETTINGS.lines()) {
             let mut rest = line;
             while let Some(start) = rest.find('{') {
                 let Some(end) = rest[start..].find('}') else {
@@ -712,7 +855,7 @@ mod tests {
                 };
                 let inside = rest[start + 1..start + end].trim();
                 rest = &rest[start + end + 1..];
-                if inside == "$app" {
+                if inside == "$app" || inside == "$name" {
                     assert!(!particles.iter().any(|p| rest.starts_with(p)), "{line}");
                 }
             }
@@ -1200,7 +1343,7 @@ mod tests {
             .and_then(|t| t.strip_suffix(']'))
             .unwrap_or_else(|| panic!("{id}: not one bracketed unit: {text}"));
         assert!(!inner.contains(['[', ']']), "{id}: {text}");
-        let outside_app = inner.replace("Zoom", "");
+        let outside_app = inner.replace("Zoom", "").replace(CAMERA_NAME, "");
         assert!(
             !outside_app.contains(|c: char| c.is_ascii_alphabetic()),
             "{id}: unaccented text: {text}"

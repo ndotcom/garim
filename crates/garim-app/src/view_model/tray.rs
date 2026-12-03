@@ -70,7 +70,9 @@ pub struct TrayView {
 /// resting: with the window hidden, the tray is the status line that
 /// `privacy-invariants.md` asks for while a bare face goes out.
 pub fn tray_view(facts: &Facts, wanted: bool) -> TrayView {
-    let view = window_view(facts);
+    // The tray offers no action, so whether the camera group would show
+    // does not matter here.
+    let view = window_view(facts, false);
     let (glyph, sentence) = match view.row {
         Row::BareFaceSent | Row::BareFaceLastSent | Row::BareFaceShownHere => {
             // `window_view` always gives these rows their warning; the
@@ -107,6 +109,7 @@ fn glyph_for(row: Row) -> Glyph {
         | Row::Stopped
         | Row::OtherFeeder
         | Row::CameraCannotOpen
+        | Row::ChosenCameraAbsent
         | Row::NoCamera
         | Row::CameraFormatUnusable
         | Row::CoverNotStarted
@@ -226,6 +229,9 @@ mod tests {
             reopening: false,
             access: None,
             loop_exists_or_starting: true,
+            cameras_listed: 0,
+            chosen_camera_not_found: false,
+            camera_outdated: false,
         }
     }
 
@@ -253,7 +259,7 @@ mod tests {
         }
     }
 
-    const ALL_ROWS: [Row; 24] = [
+    const ALL_ROWS: [Row; 25] = [
         Row::BareFaceSent,
         Row::BareFaceLastSent,
         Row::BareFaceShownHere,
@@ -278,6 +284,7 @@ mod tests {
         Row::FaceNotFoundFrozen,
         Row::CameraAccessAsking,
         Row::NoCamera,
+        Row::ChosenCameraAbsent,
     ];
 
     /// No wildcard: a new row breaks the build here until it is listed.
@@ -307,6 +314,7 @@ mod tests {
             Row::FaceNotFoundFrozen => 21,
             Row::CameraAccessAsking => 22,
             Row::NoCamera => 23,
+            Row::ChosenCameraAbsent => 24,
         }
     }
 
@@ -380,6 +388,10 @@ mod tests {
             Row::CameraFormatUnusable => failed_start(StartFailure::CameraFormat),
             Row::CoverNotStarted => failed_start(StartFailure::Detector),
             Row::NoCamera => failed_start(StartFailure::NoCamera),
+            Row::ChosenCameraAbsent => Facts {
+                chosen_camera_not_found: true,
+                ..failed_start(StartFailure::CameraUnavailable)
+            },
         }
     }
 
@@ -396,6 +408,7 @@ mod tests {
             | Row::Stopped
             | Row::OtherFeeder
             | Row::CameraCannotOpen
+            | Row::ChosenCameraAbsent
             | Row::NoCamera
             | Row::CameraFormatUnusable
             | Row::CoverNotStarted
@@ -477,6 +490,7 @@ mod tests {
     fn the_recovery_rows_show_the_dotted_mask_and_their_badge() {
         let rows = [
             (Row::CameraCannotOpen, "state-badge-check-camera"),
+            (Row::ChosenCameraAbsent, "state-badge-chosen-camera-absent"),
             (Row::NoCamera, "state-badge-no-camera"),
             (Row::CameraFormatUnusable, "state-badge-check-camera"),
             (Row::CoverNotStarted, "state-badge-cannot-cover"),
@@ -649,6 +663,9 @@ mod tests {
                 access: None,
                 // No row reads it: fixed, so the sweep does not double.
                 loop_exists_or_starting: false,
+                cameras_listed: 0,
+                chosen_camera_not_found: false,
+                camera_outdated: false,
             };
             (facts, pick(&[false, true], &mut i))
         })
@@ -808,7 +825,7 @@ mod tests {
             let shown = tray_view(&input, false);
             assert_eq!(shown, tray_view(&input, true));
             assert_eq!(shown.glyph, Glyph::SolidMask, "{input:?}");
-            assert_eq!(shown.sentence, window_view(&input).badge);
+            assert_eq!(shown.sentence, window_view(&input, false).badge);
         }
     }
 
@@ -835,7 +852,7 @@ mod tests {
     #[test]
     fn the_normal_camera_tooltip_is_the_strip_sentence() {
         let input = normal_camera(Liveness::Live, Some(app("Teams")));
-        let strip = window_view(&input).strip().cloned();
+        let strip = window_view(&input, false).strip().cloned();
         assert_eq!(
             strip,
             Some(Message::with_app(
@@ -874,7 +891,7 @@ mod tests {
             let shown = tray_view(&input, true);
             assert_eq!(
                 Some(&shown.sentence),
-                window_view(&input).bare_output_warning()
+                window_view(&input, false).bare_output_warning()
             );
             assert_eq!(shown.sentence.id(), id, "{row:?}");
         }
@@ -884,7 +901,7 @@ mod tests {
     /// tray's.
     fn bare_face_inputs() -> impl Iterator<Item = (Facts, StateView, TrayView)> {
         every_input().filter_map(|(input, wanted)| {
-            let view = window_view(&input);
+            let view = window_view(&input, false);
             BARE_ROWS.contains(&view.row).then(|| {
                 let shown = tray_view(&input, wanted);
                 (input, view, shown)
@@ -1040,7 +1057,7 @@ mod tests {
                         ..facts()
                     };
                     let case = format!("{input:?}");
-                    let shown = window_view(&input);
+                    let shown = window_view(&input, false);
                     assert!(!BARE_ROWS.contains(&shown.row), "{case}");
                     assert_eq!(shown.bare_output_warning(), None, "{case}");
                     for wanted in [false, true] {

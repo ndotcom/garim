@@ -4,6 +4,16 @@
 
 # draft (A4-6): not yet confirmed by the maintainer
 settings-title = Settings
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera = Camera
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-default = Default camera
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-default-named = Default camera ({ $name })
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-absent = { $name } · not connected
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-note-in-use = The camera in use changes after the video app disconnects.
 # draft (A4-6): not yet confirmed by the maintainer
 settings-face-lost = When no face is found
 # draft (A4-6): not yet confirmed by the maintainer

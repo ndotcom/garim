@@ -3,6 +3,16 @@
 
 # draft (A4-6): not yet confirmed by the maintainer
 settings-title = 설정
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera = 카메라
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-default = 기본 카메라
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-default-named = 기본 카메라 ({ $name })
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-absent = { $name } · 연결되지 않음
+# draft (camera picker): not yet confirmed by the maintainer
+settings-camera-note-in-use = 지금 쓰는 카메라는 화상 앱이 연결을 끝낸 뒤에 바뀌어요
 settings-face-lost = 영상에서 얼굴을 못 찾을 때
 settings-face-lost-blur = 화면 전체를 강하게 흐리기
 settings-face-lost-cover = 화면 전체를 가리기

@@ -149,8 +149,125 @@ fn english_start() -> StartLanguage {
 fn settings_in(locale: Locale, user: &UserSettings, start: &StartLanguage) -> Tree {
     let strings = Strings::for_system(locale, System::Macos);
     frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
-        settings_view(ui, &strings, user, start, None);
+        settings_view(ui, &strings, (user, None), start, None);
     })
+}
+
+// The 카메라 group.
+
+fn chosen(id: &str, name: &str) -> CameraChoice {
+    CameraChoice::Chosen {
+        id: garim_capture::DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    }
+}
+
+/// A list of `devices` (id, name), with the default resolved to the first.
+fn listed(devices: &[(&str, &str)]) -> CameraList {
+    crate::keeper::camera_list(crate::keeper::Listing {
+        entries: devices
+            .iter()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: devices
+            .first()
+            .map(|(id, _)| garim_capture::DeviceId((*id).to_owned())),
+    })
+}
+
+/// One pass of the Settings body showing `items`, with or without the
+/// note; its tree.
+fn with_camera(locale: Locale, items: &CameraItems, note: bool) -> Tree {
+    let strings = Strings::for_system(locale, System::Macos);
+    frame_high(&themed(), (2000.0, true), Vec::new(), |ui| {
+        let section = CameraSection { items, note };
+        let user = UserSettings::default();
+        settings_view(ui, &strings, (&user, Some(section)), &english_start(), None);
+    })
+}
+
+#[test]
+fn the_camera_group_is_drawn_first_with_its_items_and_the_stored_one_chosen() {
+    for locale in [Locale::En, Locale::Ko] {
+        let strings = Strings::for_system(locale, System::Macos);
+        let list = listed(&[("a", "Desk"), ("b", "Room")]);
+        let items = camera_items(&strings, Some(&list), &chosen("b", "Room"));
+        let tree = with_camera(locale, &items, false);
+        // The topmost group on screen, not the first node in the tree.
+        let camera = strings.label("settings-camera");
+        let topmost = tree
+            .nodes
+            .iter()
+            .filter(|node| node.role() == Role::RadioGroup)
+            .min_by(|a, b| bounds(a).top().total_cmp(&bounds(b).top()))
+            .and_then(|node| node.label());
+        assert_eq!(topmost, Some(camera.as_str()), "{locale:?}");
+        let default = strings.with_camera_name("settings-camera-default-named", "Desk");
+        assert_eq!(
+            items_of(&tree, &camera),
+            [
+                (default, false),
+                ("Desk".to_owned(), false),
+                ("Room".to_owned(), true)
+            ],
+            "{locale:?}"
+        );
+        assert!(
+            !tree
+                .texts()
+                .contains(&strings.label("settings-camera-note-in-use"))
+        );
+    }
+}
+
+#[test]
+fn the_camera_note_is_drawn_only_when_asked() {
+    let strings = Strings::for_system(Locale::Ko, System::Macos);
+    let list = listed(&[("a", "Desk"), ("b", "Room")]);
+    let items = camera_items(&strings, Some(&list), &CameraChoice::Automatic);
+    let note = strings.label("settings-camera-note-in-use");
+    assert!(
+        with_camera(Locale::Ko, &items, true)
+            .texts()
+            .contains(&note)
+    );
+    assert!(
+        !with_camera(Locale::Ko, &items, false)
+            .texts()
+            .contains(&note)
+    );
+}
+
+/// Without a section there is no camera group at all.
+#[test]
+fn no_camera_section_draws_no_camera_group() {
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let tree = settings_in(Locale::En, &UserSettings::default(), &english_start());
+    let camera = strings.label("settings-camera");
+    let found = tree
+        .nodes
+        .iter()
+        .any(|node| node.role() == Role::RadioGroup && node.label() == Some(camera.as_str()));
+    assert!(!found);
+}
+
+/// An absent chosen camera is listed last, under its stored name, chosen.
+#[test]
+fn an_absent_camera_is_drawn_last_and_chosen() {
+    let strings = Strings::for_system(Locale::Ko, System::Macos);
+    let items = camera_items(&strings, None, &chosen("z", "Old cam"));
+    let tree = with_camera(Locale::Ko, &items, false);
+    let camera = strings.label("settings-camera");
+    assert_eq!(
+        items_of(&tree, &camera),
+        [
+            ("기본 카메라".to_owned(), false),
+            ("Old cam · 연결되지 않음".to_owned(), true)
+        ]
+    );
 }
 
 /// The items of the radio group named `group`, in order: each name and

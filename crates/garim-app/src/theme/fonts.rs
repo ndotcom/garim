@@ -92,7 +92,7 @@ mod tests {
     use crate::window::about_view::ABOUT_IDS;
     use crate::window::chrome::WINDOW_IDS;
     use crate::window::controls::CONTROLS_IDS;
-    use crate::window::settings_view::SETTINGS_IDS;
+    use crate::window::settings_view::{SETTINGS_IDS, SETTINGS_NAME_IDS};
     use std::collections::BTreeSet;
 
     const WEIGHTS: [Weight; 3] = [Weight::Regular, Weight::Medium, Weight::Bold];
@@ -207,7 +207,9 @@ mod tests {
     /// Every state message formatted as the window formats it, with its id,
     /// from views of every row with and without an app's name, every start
     /// line, every string of the window's frame, of its controls, of
-    /// Settings and of About, and every tray string (the refused Quit's as
+    /// Settings and of About, the two Settings messages that take a
+    /// camera's name (`Strings::with_camera_name`, with an ASCII name and a
+    /// Korean one), and every tray string (the refused Quit's as
     /// `Strings::quit_refused` formats it, with the name `Zoom` and without
     /// a name).
     fn every_text(strings: &Strings) -> Vec<(&'static str, String)> {
@@ -215,6 +217,11 @@ mod tests {
         let plain = [START_IDS, WINDOW_IDS, CONTROLS_IDS, SETTINGS_IDS, ABOUT_IDS];
         for ids in plain {
             texts.extend(ids.iter().map(|id| (*id, strings.label(id))));
+        }
+        for id in SETTINGS_NAME_IDS {
+            for name in ["Desk Cam", "내장 카메라"] {
+                texts.push((*id, strings.with_camera_name(id, name)));
+            }
         }
         let zoom = AppName("Zoom".to_owned());
         for id in TRAY_IDS {
@@ -268,6 +275,7 @@ mod tests {
             .chain(TRAY_IDS)
             .chain(CONTROLS_IDS)
             .chain(SETTINGS_IDS)
+            .chain(SETTINGS_NAME_IDS)
             .chain(ABOUT_IDS)
             .copied()
             .collect();

@@ -6,7 +6,29 @@
 //! (privacy invariants, "no persistence"). No key may ever hold a path, an
 //! application name or a device id either: an older build carries unknown
 //! keys forward unread, so such a value would outlive the build that wrote
-//! it. Every key is optional and its value is a name:
+//! it. Every key is optional and, but for `camera`, its value is a name.
+//!
+//! One exception, the maintainer's decision recorded in ADR-0013's
+//! "Amendment, 2026-12-03: the chosen camera is kept in the settings file as
+//! its id and its listed name": the key `camera` holds the camera the user
+//! chose in Settings, as a table of its `id` and its `name` as the system
+//! listed it, so that it is opened again only when both still match. It is
+//! written only when the user chooses a camera and removed when they choose
+//! the default camera, so a file of the default camera holds no id. On
+//! Linux the id is the device's path (`/dev/videoN`), so this key is the one
+//! exception to "no path" as well as to "no device id". What it costs,
+//! stated: the id is kept in clear and can carry the port the camera is
+//! plugged into, or a serial number; the listed name can carry its owner's
+//! name (a phone used as a camera is listed under the name its owner gave
+//! it); the file is created with the
+//! system's default mode, which on macOS and Windows leaves it in the user's
+//! own profile (readable by administrators, as everything there), while on
+//! Linux other local users may read it unless a directory above it is
+//! private (many systems create home directories private). And a build that
+//! does not know the key carries it forward on every save: after a downgrade
+//! the id stays in the file until a build that knows the key chooses the
+//! default camera, or the file is deleted. [`load`] does not read it;
+//! [`load_camera`] does, and [`save`] writes it.
 //!
 //! | Key | Values (default first) |
 //! | --- | --- |
@@ -18,6 +40,7 @@
 //! | `face-lost-fill` | `solid`, `image` |
 //! | `margin` | `generous`, `snug`, `very-generous` |
 //! | `language` | `system`, `en`, `ko` |
+//! | `camera` | absent (the default camera); written as a `[camera]` section holding `id = "…"` and `name = "…"`, both non-empty, each at most 512 bytes; read from that section or from an inline table `camera = { id = "…", name = "…" }` alike |
 //!
 //! `language` is read once, at start, to choose the window's locale; a
 //! change is used from the next start and is not part of
@@ -64,15 +87,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use garim_capture::DeviceId;
 use garim_core::{CoverMargin, CoverStyle, FaceLostSetting, WholeFrameFill};
 use garim_render::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
 use toml::{Table, Value};
 
 use crate::i18n::LanguageChoice;
+use crate::keeper::CameraChoice;
 use crate::pipeline;
 
 /// The longest file read; anything longer is not a settings file.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
+
+/// The key that holds the chosen camera.
+const CAMERA_KEY: &str = "camera";
+
+/// The most bytes the stored camera's `id`, and its `name`, may each hold.
+pub const MAX_CAMERA_BYTES: usize = 512;
 
 /// What the user chose, as the application uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,18 +256,60 @@ pub fn load(path: &Path) -> UserSettings {
     }
 }
 
-/// Writes `settings` to `path` atomically, creating its directory, and
-/// keeps the keys of the existing file this build does not know and the
-/// existing file's permissions. On any error the old file is left as it
+/// The camera chosen in the file at `path` (the key `camera`). Never fails:
+/// a missing or unreadable file, or no key, gives
+/// [`CameraChoice::Automatic`] silently ([`load`] has already said what is
+/// wrong with a file it could not read); a value that is not a table with a
+/// non-empty `id` and `name`, each at most [`MAX_CAMERA_BYTES`] bytes,
+/// gives it with one warning naming only the key. Removes no temp files:
+/// [`load`] does that once.
+pub fn load_camera(path: &Path) -> CameraChoice {
+    match read_table(path) {
+        Ok(Some(table)) => camera_from(&table),
+        Ok(None) | Err(()) => CameraChoice::Automatic,
+    }
+}
+
+/// The `camera` key of `table`, as [`load_camera`] reads it.
+fn camera_from(table: &Table) -> CameraChoice {
+    let Some(value) = table.get(CAMERA_KEY) else {
+        return CameraChoice::Automatic;
+    };
+    let read = value.as_table().and_then(|stored| {
+        let text = |key: &str| {
+            stored
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty() && text.len() <= MAX_CAMERA_BYTES)
+        };
+        Some(CameraChoice::Chosen {
+            id: DeviceId(text("id")?.to_owned()),
+            name: text("name")?.to_owned(),
+        })
+    });
+    read.unwrap_or_else(|| {
+        // The key only: the value holds a device's id and name.
+        tracing::warn!(
+            key = CAMERA_KEY,
+            "a settings value was not recognised; using the default"
+        );
+        CameraChoice::Automatic
+    })
+}
+
+/// Writes `settings` and `camera` to `path` atomically, creating its
+/// directory (`camera` as the key `camera`, removed for
+/// [`CameraChoice::Automatic`]), and keeps the keys of the existing file
+/// this build does not know and the existing file's permissions. On any error the old file is left as it
 /// was, no temp file is left, and the error is returned for the caller to
 /// report.
-pub fn save(path: &Path, settings: &UserSettings) -> io::Result<()> {
+pub fn save(path: &Path, settings: &UserSettings, camera: &CameraChoice) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     };
     fs::create_dir_all(dir)?;
     let mut table = read_table(path).ok().flatten().unwrap_or_default();
-    write_keys(&mut table, settings);
+    write_keys(&mut table, settings, camera);
     let permissions = fs::metadata(path).ok().map(|it| it.permissions());
     let temp = dir.join(format!(
         "{}.{}.tmp",
@@ -343,7 +416,19 @@ fn read_key<T: Copy>(
     }
 }
 
-fn write_keys(table: &mut Table, settings: &UserSettings) {
+fn write_keys(table: &mut Table, settings: &UserSettings, camera: &CameraChoice) {
+    match camera {
+        // The default holds no id: a file of the default camera has none.
+        CameraChoice::Automatic => {
+            table.remove(CAMERA_KEY);
+        }
+        CameraChoice::Chosen { id, name } => {
+            let mut stored = Table::new();
+            stored.insert("id".to_owned(), Value::String(id.0.clone()));
+            stored.insert("name".to_owned(), Value::String(name.clone()));
+            table.insert(CAMERA_KEY.to_owned(), Value::Table(stored));
+        }
+    }
     for (key, name) in [
         ("style", style_name(settings.style)),
         ("colour", swatch_name(settings.colour)),

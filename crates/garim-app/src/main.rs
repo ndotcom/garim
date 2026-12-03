@@ -81,11 +81,15 @@ fn open_window(
     paths: Option<garim_app::install::Paths>,
 ) -> ExitCode {
     use garim_app::i18n;
+    use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
         .map_or_else(UserSettings::default, settings::load);
+    let camera = save_path
+        .as_deref()
+        .map_or(CameraChoice::Automatic, settings::load_camera);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
     // The system's answer is passed in as a value; the source does not ask
@@ -99,6 +103,7 @@ fn open_window(
         whole_frame_picture: source.has_whole_frame_picture(),
         source: Box::new(source),
         user,
+        camera,
         save_path,
         // Asked here, once, before the window opens: on Linux the read may
         // wait for the portal up to its bound, and a read that ran out of
@@ -232,6 +237,54 @@ mod tests {
         ] {
             assert!(body.contains(expected), "open_window is: {body}");
         }
+    }
+
+    /// The chosen camera is read from the same file as the settings and
+    /// handed to the window in its parts, the one way it reaches the
+    /// keeper's spawn: the window reads no settings file itself.
+    #[test]
+    fn the_window_opens_with_the_stored_camera() {
+        // Both line endings, so a CRLF checkout (Windows) reads the same.
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            let start = file.find("fnopen_window(").unwrap();
+            let body = &file[start..];
+            let expected = concat!(
+                "letcamera=save_path",
+                ".as_deref()",
+                ".map_or(CameraChoice::Automatic,settings::load_camera);"
+            );
+            assert!(body.contains(expected), "open_window is: {body}");
+            assert!(body.contains("camera,save_path,"), "open_window is: {body}");
+            let window = with_ending(include_str!("window/app.rs"), ending);
+            let run = run_of(&window);
+            let whole = run.contains("keeper_and_saved(") && run.contains("Box::new(app)");
+            assert!(whole, "{ending:?}: not run's whole body: {run}");
+            // A slice that missed run's closing line runs on to the end of
+            // the file: `run` is about 50 lines long.
+            let count = run.lines().count();
+            assert!(count < 100, "{ending:?}: {count} lines, not run's alone");
+            assert!(!run.contains("load_camera"), "run reads the file: {run}");
+        }
+    }
+
+    /// `text` with every line ending made `ending`, whatever the checkout
+    /// gave it (LF, or CRLF on a Windows checkout).
+    fn with_ending(text: &str, ending: &str) -> String {
+        text.replace("\r\n", "\n").replace('\n', ending)
+    }
+
+    /// The lines of `window` from the one that starts `pub fn run(` to the
+    /// first line that is exactly `}`, the end of that function; read by
+    /// lines, so it does not depend on the file's line endings.
+    fn run_of(window: &str) -> String {
+        window
+            .lines()
+            .skip_while(|line| !line.starts_with("pub fn run("))
+            .take_while(|line| *line != "}")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// ADR-0021, "Who may feed": a process that may not feed is refused

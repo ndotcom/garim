@@ -92,7 +92,29 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         reopening: view.reopening,
         access: view.access,
         loop_exists_or_starting: matches!(view.phase, Phase::Starting | Phase::Running),
+        cameras_listed: view.cameras_listed,
+        chosen_camera_not_found: chosen_camera_not_found(view),
+        camera_outdated: view.camera_outdated,
     }
+}
+
+/// [`Facts::chosen_camera_not_found`]: the loop's choice is a chosen camera
+/// that is still the stored one, and either a failed start that did not end
+/// by itself says "not found" at the capture stage, or the running loop's
+/// STANDING capture error is "not found". The standing error, not the last
+/// one: a running loop's last error is replaced by the next timeout while
+/// the camera is still gone.
+fn chosen_camera_not_found(view: &LoopView) -> bool {
+    let not_found = Stage::Capture(CaptureErrorKind::NotFound);
+    let failed_start = view
+        .start_error
+        .is_some_and(|start| !start.ended_by_itself && start.error.stage == not_found);
+    let standing = view
+        .status
+        .as_ref()
+        .and_then(|status| status.capture_standing)
+        == Some(CaptureErrorKind::NotFound);
+    view.camera_chosen && (failed_start || standing)
 }
 
 /// What a failed start says about itself, for the rows of their own
@@ -160,7 +182,8 @@ pub fn shown_liveness(view: &LoopView, still_for: Duration) -> Liveness {
 /// with "no picture" and any other row would be wrong: the as-is row without
 /// a picture asks for none, yet with its picture it shows it.
 fn may_show_preview(view: &LoopView, liveness: Liveness) -> bool {
-    let without = view_model::window_view(&facts(view, liveness, None));
+    // Only the picture is read: the camera group changes no picture.
+    let without = view_model::window_view(&facts(view, liveness, None), false);
     liveness == Liveness::Live && !matches!(without.picture, Picture::Panel { .. })
 }
 
@@ -225,12 +248,27 @@ impl Preview {
     /// One full pass of the shown window at `now`: tells the keeper the
     /// window is shown, adopts a new loop's reader, applies liveness and the
     /// gap rule (clearing the picture and stopping the copies when it may
-    /// not be kept), takes the newest picture, and returns what to draw.
+    /// not be kept), takes the newest picture, and returns what to draw,
+    /// as with Settings' camera group hidden ([`Preview::pass_with`]).
     pub fn pass(
         &mut self,
         ctx: &egui::Context,
         keeper: &Keeper,
         now: (Instant, SystemTime),
+    ) -> PassOutput {
+        self.pass_with(ctx, keeper, now, |_| false)
+    }
+
+    /// [`Preview::pass`], where `camera_group` is asked once, with this
+    /// pass's view of the keeper, whether Settings would show its camera
+    /// group ([`view_model::camera_group`]), on which the view's action
+    /// depends.
+    pub fn pass_with(
+        &mut self,
+        ctx: &egui::Context,
+        keeper: &Keeper,
+        now: (Instant, SystemTime),
+        camera_group: impl FnOnce(&LoopView) -> bool,
     ) -> PassOutput {
         keeper.shown(now.0);
         let view = keeper.view();
@@ -247,7 +285,8 @@ impl Preview {
         } else {
             self.clear_picture();
         }
-        self.output(&view, liveness)
+        let group = camera_group(&view);
+        self.output(&view, liveness, group)
     }
 
     /// Asks the reader of loop `generation`, if held, for pictures and
@@ -360,13 +399,13 @@ impl Preview {
     /// The view for the picture held. A view that asks for no preview
     /// clears the picture, and is then chosen again without it, so the
     /// facts always describe what is drawn.
-    fn output(&mut self, view: &LoopView, liveness: Liveness) -> PassOutput {
+    fn output(&mut self, view: &LoopView, liveness: Liveness, camera_group: bool) -> PassOutput {
         let mut drawn = facts(view, liveness, self.texture.policy());
-        let mut shown = view_model::window_view(&drawn);
+        let mut shown = view_model::window_view(&drawn, camera_group);
         if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.policy().is_some() {
             self.clear_picture();
             drawn = facts(view, liveness, None);
-            shown = view_model::window_view(&drawn);
+            shown = view_model::window_view(&drawn, camera_group);
         }
         self.dismissed.update(&shown);
         let strip_shown = self.dismissed.strip_shown(&shown);
@@ -439,6 +478,7 @@ mod tests {
             reopening: false,
             access: None,
             camera_chosen: false,
+            camera_outdated: false,
             cameras_listed: 0,
         }
     }
@@ -645,7 +685,7 @@ mod tests {
         preview
             .texture
             .upload(&ctx, [2, 2], rows, PolicyOutput::Covered);
-        let shown = preview.output(&view, Liveness::Live);
+        let shown = preview.output(&view, Liveness::Live, false);
         assert_eq!(shown.view.row, view_model::Row::NotFeeding);
         let strip = shown.view.strip().map(view_model::Message::id);
         assert_eq!(strip, Some("state-strip-not-feeding"));
@@ -725,7 +765,7 @@ mod tests {
     /// liveness the pass would give it.
     fn row_of(view: &LoopView) -> Row {
         let liveness = shown_liveness(view, Duration::ZERO);
-        view_model::window_view(&facts(view, liveness, None)).row
+        view_model::window_view(&facts(view, liveness, None), false).row
     }
 
     /// No loop, after a start that returned `start_error`.
@@ -810,6 +850,96 @@ mod tests {
             assert_eq!(read, unavailable, "{kind:?}");
         }
         assert!(!facts(&running(), Liveness::Live, None).camera_unavailable);
+    }
+
+    // The chosen camera.
+
+    /// `view` started on a chosen camera that is still the stored choice.
+    fn chosen(view: LoopView) -> LoopView {
+        LoopView {
+            camera_chosen: true,
+            ..view
+        }
+    }
+
+    #[test]
+    fn a_not_found_start_on_the_default_camera_keeps_the_cannot_open_row() {
+        let view = after(failed_start(StageError::capture(
+            CaptureErrorKind::NotFound,
+        )));
+        assert!(!facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+        assert_eq!(row_of(&view), Row::CameraCannotOpen);
+    }
+
+    #[test]
+    fn a_not_found_start_on_the_chosen_camera_reads_the_chosen_camera_row() {
+        let view = chosen(after(failed_start(StageError::capture(
+            CaptureErrorKind::NotFound,
+        ))));
+        assert!(facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+        assert_eq!(row_of(&view), Row::ChosenCameraAbsent);
+    }
+
+    /// The camera is there, only held: the general row and its 다시 시도.
+    #[test]
+    fn a_busy_chosen_camera_keeps_the_cannot_open_row_with_try_again() {
+        let view = chosen(after(failed_start(StageError::capture(
+            CaptureErrorKind::Busy,
+        ))));
+        let read = facts(&view, Liveness::NotStarted, None);
+        assert!(!read.chosen_camera_not_found);
+        let shown = view_model::window_view(&read, true);
+        assert_eq!(shown.row, Row::CameraCannotOpen);
+        assert_eq!(shown.action, Some(view_model::Action::TryAgain));
+        let running = chosen(standing(CaptureErrorKind::Busy));
+        assert!(!facts(&running, Liveness::Live, None).chosen_camera_not_found);
+        assert_eq!(row_of(&running), Row::CameraCannotOpen);
+    }
+
+    /// A running loop's last error is replaced by the next timeout while
+    /// the camera is still gone; the standing kind is what says so.
+    #[test]
+    fn a_running_chosen_camera_not_found_keeps_its_row_when_the_last_error_is_a_timeout() {
+        let view = chosen(LoopView {
+            status: Some(Status {
+                capture: Some(StageError::capture(CaptureErrorKind::Timeout)),
+                capture_standing: Some(CaptureErrorKind::NotFound),
+                composed: Some(PolicyOutput::Neutral),
+                ..status()
+            }),
+            ..running()
+        });
+        assert!(facts(&view, Liveness::Live, None).chosen_camera_not_found);
+        assert_eq!(row_of(&view), Row::ChosenCameraAbsent);
+    }
+
+    /// A loop that ended by itself carries no start failure; neither does
+    /// a failed start at another stage.
+    #[test]
+    fn only_a_capture_not_found_reads_as_the_chosen_camera_not_found() {
+        let not_found = StageError::capture(CaptureErrorKind::NotFound);
+        let ended_by_itself = chosen(after(ended(not_found)));
+        assert!(!facts(&ended_by_itself, Liveness::NotStarted, None).chosen_camera_not_found);
+        for kind in KINDS {
+            let view = chosen(after(failed_start(StageError::capture(kind))));
+            let read = facts(&view, Liveness::NotStarted, None).chosen_camera_not_found;
+            assert_eq!(read, kind == CaptureErrorKind::NotFound, "{kind:?}");
+        }
+        for stage in OTHER_STAGES {
+            let view = chosen(after(failed_start(fatal(stage))));
+            assert!(!facts(&view, Liveness::NotStarted, None).chosen_camera_not_found);
+        }
+    }
+
+    #[test]
+    fn facts_carry_the_cameras_listed_and_whether_the_camera_is_outdated() {
+        let view = LoopView {
+            cameras_listed: 3,
+            camera_outdated: true,
+            ..running()
+        };
+        let read = facts(&view, Liveness::Live, None);
+        assert_eq!((read.cameras_listed, read.camera_outdated), (3, true));
     }
 
     #[test]

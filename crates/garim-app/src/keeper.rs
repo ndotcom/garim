@@ -289,7 +289,11 @@ pub enum CameraChoice {
     Chosen {
         /// How the source opens it.
         id: DeviceId,
-        /// The name it was listed with, for the window to show.
+        /// The name it was listed with: [`CameraEntry::name`], exactly as
+        /// listed, which the source compares exactly with the listing at
+        /// each start. Never the display label ([`CameraEntry::label`],
+        /// which is cut and numbered): a choice built from it would never
+        /// be found for a long name or the second of two equal names.
         name: String,
     },
 }
@@ -662,6 +666,13 @@ pub struct LoopView {
     /// start, for a loop that ended by itself or was released, and while a
     /// start runs.
     pub camera_chosen: bool,
+    /// The loop that runs, or the failed start that stands, was started on
+    /// a choice that is no longer the stored one (either way between
+    /// [`CameraChoice::Automatic`] and a chosen camera, or from one chosen
+    /// camera to another). False with no loop and no failed start, for a
+    /// loop that ended by itself or was released, and while a start runs.
+    /// Read under the same lock as `camera_chosen`.
+    pub camera_outdated: bool,
     /// One more for every list of cameras made ([`Keeper::list_cameras`]),
     /// whatever it held; 0 before the first.
     pub cameras_listed: u64,
@@ -1341,6 +1352,10 @@ impl Keeper {
         let camera_chosen = state.started_on.as_ref().is_some_and(|started_on| {
             matches!(started_on, CameraChoice::Chosen { .. }) && *started_on == state.camera
         });
+        let camera_outdated = state
+            .started_on
+            .as_ref()
+            .is_some_and(|started_on| *started_on != state.camera);
         let cameras_listed = state.cameras_listed;
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
@@ -1372,6 +1387,7 @@ impl Keeper {
             reopening,
             access,
             camera_chosen,
+            camera_outdated,
             cameras_listed,
         }
     }
