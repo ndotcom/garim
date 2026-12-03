@@ -452,8 +452,10 @@ frames, crops, masks and landmarks and are not amended. The value is
 never logged.
 
 What it costs, as told to the maintainer: the id is in clear in the
-file (on Windows it can hold a USB serial number; a camera's name can
-hold its owner's); a build that does not know the key carries it
+file (on Windows it can hold a USB serial number; on Linux it is the
+device's path, so the key is the exception to the module's "no path"
+as well as to "no device id"; a camera's listed name can hold its
+owner's, as a phone used as a camera does); a build that does not know the key carries it
 forward on every save, so after a downgrade the value stays until a
 build that knows the key chooses the default camera or the file is
 deleted; an id can contain the port, and a listed name can change with
