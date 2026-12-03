@@ -160,6 +160,12 @@ struct Faults {
     readers_hold: Option<(Gate, Arc<AtomicBool>)>,
     /// The keeper's stall bound ([`Timing::stall_bound`]); `None` without.
     stall_bound: Option<Duration>,
+    /// The keeper's [`Timing::outdated_replace_after`]; its default
+    /// without.
+    outdated_after: Option<Duration>,
+    /// The signals' `readers` (and so `keeps_loop`) panics while the flag
+    /// is set.
+    signals_readers_panic: Option<Arc<AtomicBool>>,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -347,6 +353,7 @@ impl LoopSource for FakeSource {
             session: self.faults.session.clone(),
             keeps_gate: self.faults.keeps_gate.clone(),
             keeps_hold: self.faults.keeps_hold.clone(),
+            readers_panic: self.faults.signals_readers_panic.clone(),
         });
         self.feeds.send(feed).unwrap();
         Ok(Started {
@@ -415,11 +422,15 @@ struct FakeSignals {
     session: Option<Arc<Mutex<SessionState>>>,
     keeps_gate: Option<Gate>,
     keeps_hold: Option<(Gate, Arc<AtomicBool>)>,
+    readers_panic: Option<Arc<AtomicBool>>,
 }
 
 impl LoopSignals for FakeSignals {
     fn readers(&self) -> ReaderCount {
         assert!(!self.panics, "scripted signals panic");
+        if let Some(armed) = &self.readers_panic {
+            assert!(!armed.load(Ordering::SeqCst), "scripted readers panic");
+        }
         let Some((signals, _)) = self.made.get() else {
             return ReaderCount::Unknown;
         };
@@ -515,6 +526,9 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         now: Arc::new(move || base + *offset.lock().unwrap()),
         reader_start_spacing: faults.spacing.unwrap_or(READER_START_SPACING),
         stall_bound: faults.stall_bound,
+        outdated_replace_after: faults
+            .outdated_after
+            .unwrap_or(Timing::default().outdated_replace_after),
         ..Timing::default()
     };
     let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
@@ -4469,4 +4483,360 @@ fn shown_and_look_agree_on_the_predicate() {
     rig.wait_turn();
     assert_eq!(rig.view().phase, Phase::Running);
     assert_eq!(rig.view().generation, 2);
+}
+
+// A healthy loop on an outdated camera choice that only the shown window
+// keeps is replaced by one on the stored choice once nobody has read Garim
+// Camera, by a known count, on every turn for
+// `Timing::outdated_replace_after` (here `WAIT`). The clock stands still,
+// so a wait begins at the clock as it stands on the first turn after the
+// pick. `Rig::show` dates its pass an hour ahead, so the clock's moves here
+// (well under an hour in all) never lapse the window's lease.
+
+/// The bound the rule's tests inject.
+const WAIT: Duration = Duration::from_secs(3);
+
+/// The least step of the clock: `WAIT - STEP` is one step short of it.
+const STEP: Duration = Duration::from_nanos(1);
+
+/// A rig on a source that answers the count `count`, whose loops' session
+/// reads `session`, starting as `attempts` says with the loops of `setups`,
+/// with `WAIT` as the bound; not yet shown.
+fn outdated_rig_with(
+    attempts: Attempts,
+    setups: Setups,
+    count: ReaderCount,
+    session: SessionState,
+) -> Rig {
+    reader_rig_with(
+        attempts,
+        setups,
+        count,
+        session,
+        Faults {
+            outdated_after: Some(WAIT),
+            ..Faults::default()
+        },
+    )
+}
+
+/// Shows the window, waits for loop 1 to send, then picks camera "b" and
+/// lets two turns see it: a wait whose conditions hold began at the clock
+/// as it stands.
+fn pick_under_the_shown_loop(rig: &mut Rig) {
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.turns(2);
+}
+
+/// A shown rig whose source answers `count`, with loop 1 on the default
+/// choice and "b" picked: outdated.
+fn outdated(count: ReaderCount, session: SessionState) -> Rig {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        count,
+        session,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig
+}
+
+/// Several turns, then: loop 1 still runs, and no camera was closed.
+fn still_loop_one(rig: &Rig, why: &str) {
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!(
+        (rig.starts(), rig.closed(), view.generation, view.phase),
+        (1, 0, 1, Phase::Running),
+        "{why}"
+    );
+}
+
+/// Waits for loop 2, then checks it is the replacement: one camera closed,
+/// no failure recorded, the stored choice opened, nothing outdated.
+fn replaced(rig: &Rig) {
+    let view = rig.running(2);
+    assert_eq!(rig.closed(), 1);
+    assert_eq!(view.start_error, None, "the replacement recorded a failure");
+    assert!(!view.camera_outdated);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+/// Moves the clock well past the bound several times: no further start.
+fn no_further_start(rig: &Rig, starts: usize) {
+    for _ in 0..3 {
+        rig.advance(PAST);
+        rig.turns(3);
+    }
+    assert_eq!(rig.starts(), starts, "a further start");
+}
+
+/// The counted path (macOS). The session reads `NotStarted`, which the
+/// window's copy of the count turns into unknown: the rule reads the
+/// source's own count, or it would never act here.
+#[test]
+fn a_healthy_outdated_loop_only_the_window_keeps_is_replaced_after_the_bound() {
+    let rig = outdated(ReaderCount::Known(0), SessionState::NotStarted);
+    assert_eq!(
+        rig.view().readers,
+        ReaderCount::Unknown,
+        "the window's copy"
+    );
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    still_loop_one(&rig, "replaced before the bound");
+    rig.advance(STEP);
+    replaced(&rig);
+    no_further_start(&rig, 2);
+}
+
+#[test]
+fn an_unknown_reader_count_never_replaces_an_outdated_loop() {
+    let rig = outdated(ReaderCount::Unknown, SessionState::Owner);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "an unknown count replaced the loop");
+    }
+}
+
+#[test]
+fn a_reader_keeps_an_outdated_loop() {
+    let rig = outdated(ReaderCount::Known(1), SessionState::Owner);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "a reader's loop was replaced");
+    }
+}
+
+#[test]
+fn a_short_zero_then_a_reader_does_not_replace() {
+    let rig = outdated(ReaderCount::Known(1), SessionState::Owner);
+    for _ in 0..2 {
+        rig.readers_now(ReaderCount::Known(0));
+        rig.advance(WAIT - STEP);
+        still_loop_one(&rig, "a short zero replaced the loop");
+        rig.readers_now(ReaderCount::Known(1));
+        still_loop_one(&rig, "a short zero replaced the loop");
+    }
+}
+
+#[test]
+fn an_unknown_turn_restarts_the_wait() {
+    let rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.readers_now(ReaderCount::Unknown);
+    rig.readers_now(ReaderCount::Known(0));
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "an unknown turn did not restart the wait");
+    rig.advance(STEP);
+    replaced(&rig);
+}
+
+/// A regression test only: hiding the window stops a loop nobody keeps, so
+/// the wait ends with that loop, and the window's return starts one on the
+/// stored choice. It cannot tell a wait that hiding restarts from one that
+/// nothing restarts (the wait belongs to the loop the hide stops), so it is
+/// not among the tests that reject a wrong rule.
+#[test]
+fn hiding_the_window_restarts_the_wait() {
+    let rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.keeper().not_shown();
+    rig.stopped();
+    rig.show();
+    let view = rig.running(2);
+    assert!(!view.camera_outdated);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+    no_further_start(&rig, 2);
+}
+
+/// Outdated, shown and nobody reading past the bound, but standing on a
+/// capture error with no user's retry since the pick: left as before, a
+/// camera that arrived is not forwarded, and nothing is replaced.
+#[test]
+fn a_standing_error_on_an_outdated_loop_is_left_as_before() {
+    let mut rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    break_with(&mut rig, NOT_FOUND);
+    rig.retry(RetryCause::Device);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "a loop on a standing error was replaced");
+    }
+    assert_eq!(rig.reopens(), [], "an event reached an outdated choice");
+}
+
+#[test]
+fn a_replacement_whose_start_fails_stands_as_a_failed_start() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|k| match k {
+            0 => Attempt::Start,
+            _ => Attempt::Fail(NOT_FOUND),
+        }),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig.advance(WAIT);
+    let view = rig.wait(|view| view.start_error.is_some());
+    assert_eq!(view.start_error, Some(start_failed(NOT_FOUND)));
+    assert!(!view.camera_outdated);
+    assert_eq!((rig.starts(), rig.closed()), (2, 1));
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+    no_further_start(&rig, 2);
+}
+
+/// On a source with no count (Windows, Linux) the loop's signals answer.
+/// A panicking count and an unknown one, each well past the bound, replace
+/// nothing; in the same rig a known zero then does, which shows the rule
+/// runs on this path.
+#[test]
+fn on_a_source_with_no_count_the_signals_known_zero_replaces_and_a_panic_does_not() {
+    let count = Arc::new(Mutex::new(ReaderCount::Unknown));
+    let panics = Arc::new(AtomicBool::new(true));
+    let mut rig = rig_with_faults(Faults {
+        readers: Some(Arc::clone(&count)),
+        signals_readers_panic: Some(Arc::clone(&panics)),
+        outdated_after: Some(WAIT),
+        ..Faults::default()
+    });
+    pick_under_the_shown_loop(&mut rig);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "a panicking count replaced the loop");
+    }
+    panics.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "an unknown count replaced the loop");
+    }
+    *count.lock().unwrap() = ReaderCount::Known(0);
+    rig.wait(|view| view.readers == ReaderCount::Known(0));
+    rig.turns(2);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.advance(STEP);
+    replaced(&rig);
+}
+
+/// A regression test only: a reader that arrives while the replacement's
+/// start runs keeps the new loop once the window hides.
+#[test]
+fn a_reader_that_arrives_during_the_replacements_start_keeps_the_new_loop() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|k| match k {
+            0 => Attempt::Start,
+            _ => Attempt::HoldThenStart,
+        }),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig.advance(WAIT);
+    rig.gate.wait_entered();
+    *rig.faults.demand.as_ref().unwrap().lock().unwrap() = ReaderCount::Known(1);
+    rig.gate.open();
+    replaced(&rig);
+    rig.keeper().not_shown();
+    rig.turns(3);
+    let view = rig.view();
+    assert_eq!((view.phase, view.generation), (Phase::Running, 2));
+    assert_eq!(rig.closed(), 1);
+}
+
+/// Hands-on row 7b, with the default bound: a reader keeps the loop with
+/// the window hidden, the user picks another camera, opens the main screen,
+/// and the reader leaves; five seconds later the loop is replaced.
+#[test]
+fn a_pick_under_a_reader_takes_effect_five_seconds_after_the_reader_left() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.show();
+    still_loop_one(&rig, "a pick replaced a reader's loop");
+    rig.readers_now(ReaderCount::Known(0));
+    rig.turns(2);
+    rig.advance(Duration::from_secs(5) - STEP);
+    still_loop_one(&rig, "replaced before five seconds");
+    rig.advance(STEP);
+    replaced(&rig);
+}
+
+#[test]
+fn a_loop_on_the_stored_choice_is_never_replaced() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+    );
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    for _ in 0..3 {
+        rig.advance(PAST);
+        still_loop_one(&rig, "a loop on the stored choice was replaced");
+    }
+}
+
+/// Healthy and alone for one step short of the bound; a capture error then
+/// stands for turns spanning past the bound; healthy again: the wait begins
+/// again when the error clears.
+#[test]
+fn a_standing_error_during_the_wait_restarts_it() {
+    let mut rig = outdated_rig_with(
+        Arc::new(|_| Attempt::Start),
+        // A short pause after the capture error, so the loop takes the next
+        // frame soon after it and the error clears.
+        Arc::new(|_| Setup {
+            limits: Limits {
+                capture_timeout: Duration::from_millis(50),
+                output_limit: Duration::from_secs(60),
+            },
+            ..Setup::default()
+        }),
+        ReaderCount::Known(0),
+        SessionState::Owner,
+    );
+    pick_under_the_shown_loop(&mut rig);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    break_with(&mut rig, NOT_FOUND);
+    rig.advance(WAIT);
+    still_loop_one(&rig, "a loop on a standing error was replaced");
+    rig.last_feed().deliver(1, 0);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing.is_none())
+    });
+    rig.turns(2);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "the error's end did not restart the wait");
+    rig.advance(STEP);
+    replaced(&rig);
+}
+
+#[test]
+fn picking_the_running_choice_again_restarts_the_wait() {
+    let rig = outdated(ReaderCount::Known(0), SessionState::Owner);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "replaced before the bound");
+    rig.choose(CameraChoice::Automatic);
+    rig.turns(2);
+    rig.choose(chosen("b"));
+    rig.turns(2);
+    rig.advance(WAIT - STEP);
+    still_loop_one(&rig, "picking the running choice did not restart the wait");
+    rig.advance(STEP);
+    replaced(&rig);
 }

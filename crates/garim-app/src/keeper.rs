@@ -127,10 +127,22 @@
 //! once the window is shown and the user's count grew since it last saw it,
 //! the turn stops it (recording no failure) and starts a fresh loop on the
 //! stored choice. So no event reopens the camera of an outdated choice, and
-//! only the user, with the window on screen, replaces it. A healthy loop and
-//! a loop on the stored choice are treated as before. Listing the cameras
-//! ([`Keeper::list_cameras`]) runs on the keeper's thread, never on a turn
-//! that starts a loop. With [`CameraChoice::Automatic`] and a source that
+//! only the user, with the window on screen, replaces it. A healthy loop on
+//! an outdated choice runs on while a reader may read it, so a pick never
+//! takes a meeting's picture; once only the shown window keeps it, and the
+//! reader count has been known to be zero on every turn for
+//! [`Timing::outdated_replace_after`] (`OUTDATED_REPLACE_AFTER`, longer
+//! than a reader's reconnect as far as it was measured), the turn stops
+//! it (recording no failure) and starts a fresh loop on the stored choice,
+//! so the preview shows the picked camera. The count is the source's own
+//! where it answers one, else the loop's signals'; an unknown count, a
+//! panic, a reader, a standing capture error, the window not shown, or the
+//! choice no longer outdated on any turn ends the wait, which begins again
+//! from the next turn that meets it all. It is the user's pick taking
+//! effect late, so it stays under ADR-0013's "only a user's request opens
+//! another camera". A loop on the stored choice is treated as before.
+//! Listing the cameras ([`Keeper::list_cameras`]) runs on the keeper's
+//! thread, never on a turn that starts a loop. With [`CameraChoice::Automatic`] and a source that
 //! implements neither [`LoopSource::set_camera`] nor
 //! [`LoopSource::cameras`], nothing differs from a keeper without a choice.
 //!
@@ -219,6 +231,27 @@ const NOT_FED: StageError = StageError {
     recovery: Recovery::Restart,
 };
 
+/// How long a healthy loop on an outdated camera choice that only the shown
+/// window keeps waits, with a known count of no reader on every turn,
+/// before the keeper replaces it by a loop on the stored choice (the module
+/// doc's paragraph on the camera choice).
+///
+/// Waiting costs only that the user's own preview shows the old camera that
+/// much longer: the window keeps the camera on anyway. Acting too early
+/// costs a meeting its picture: a reader that reconnects would meet a start
+/// in progress, or no picture at all if the stored camera is absent.
+/// (Chrome on macOS, one scripted run: the count reads zero for as long as
+/// the page keeps its camera off, plus under 0.1 s; 80 to 86 ms for an
+/// immediate reopen. On Windows, by the reader watch's code and not
+/// measured: about one scan, about a second. Native apps were not
+/// measured.) So the bound exceeds every zero seen or read from the code
+/// by a wide margin. Precedents for "a short absence is a blip; act
+/// once it lasted": WirePlumber's and PulseAudio's suspend-on-idle (5 s),
+/// USB autosuspend (2 s).
+///
+/// Accepted for now on 2026-12-03; the maintainer confirms.
+pub(crate) const OUTDATED_REPLACE_AFTER: Duration = Duration::from_secs(5);
+
 /// The keeper's durations and its clock. [`Keeper::spawn`] uses the
 /// default; the app sets only [`Timing::stall_bound`], and tests set the
 /// rest.
@@ -241,6 +274,12 @@ pub struct Timing {
     /// `pass_lease` is taken as `pass_lease`. The app sets it from
     /// `platform::stall_bound` (Windows only).
     pub stall_bound: Option<Duration>,
+    /// How long a healthy loop on an outdated camera choice that only the
+    /// shown window keeps must have had a known count of no reader, on
+    /// every turn, before it is replaced by a loop on the stored choice
+    /// (see the module doc); `OUTDATED_REPLACE_AFTER` by default. Zero
+    /// replaces it on the first turn that meets the conditions.
+    pub outdated_replace_after: Duration,
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
@@ -264,6 +303,7 @@ impl Default for Timing {
             reader_start_spacing: READER_START_SPACING,
             pass_lease: PASS_LEASE,
             stall_bound: None,
+            outdated_replace_after: OUTDATED_REPLACE_AFTER,
             now: Arc::new(Instant::now),
         }
     }
@@ -276,6 +316,7 @@ impl std::fmt::Debug for Timing {
             .field("reader_start_spacing", &self.reader_start_spacing)
             .field("pass_lease", &self.pass_lease)
             .field("stall_bound", &self.stall_bound)
+            .field("outdated_replace_after", &self.outdated_replace_after)
             .finish_non_exhaustive()
     }
 }
@@ -1602,6 +1643,10 @@ struct Current {
     not_feeding_since: Option<Instant>,
     /// The choice its start copied.
     started_on: CameraChoice,
+    /// Since when, on every turn, the loop has been healthy, on an
+    /// outdated choice, wanted by the shown window only, with a known count
+    /// of no reader (`outdated_wait_over`); `None` otherwise.
+    no_reader_since: Option<Instant>,
 }
 
 /// What one turn read under the lock.
@@ -1848,21 +1893,10 @@ fn look_at_running(
     let status = running.handle.status();
     remember_published(shared, &status);
     if !status.running {
-        tracing::warn!("the frame loop ended by itself");
-        stop(shared, running);
-        let error = died_because(&status);
-        // No start returned, so the access the last one read stands.
-        let failed = failed(
-            shared,
-            error,
-            look.demand_epoch,
-            Ended::ByItself,
-            look.retries,
-            None,
-            None,
+        return (
+            false,
+            Some(ended_by_itself(shared, running, &status, look, count)),
         );
-        copy_readers(shared, count, None);
-        return (false, Some(failed));
     }
     let kept = match count {
         None => keeps_loop(shared, running.signals.as_ref()),
@@ -1871,8 +1905,19 @@ fn look_at_running(
             None => return (false, Some(release(shared, running, look, count))),
         },
     };
+    let waited = outdated_wait_over(
+        shared,
+        &mut running,
+        &status,
+        look,
+        count,
+        kept,
+        turn.timing,
+    );
     // A loop that is not wanted is stopped by this same turn: no reopen.
-    if loop_wanted(look.shown, kept) && !meet_retries(shared, &mut running, &status, look) {
+    if waited
+        || (loop_wanted(look.shown, kept) && !meet_retries(shared, &mut running, &status, look))
+    {
         // Not a failure: this turn's step starts the stored choice.
         stop(shared, running);
         copy_readers(shared, count, None);
@@ -1880,6 +1925,73 @@ fn look_at_running(
     }
     *turn.current = Some(running);
     (kept, look.failed)
+}
+
+/// Stops a loop that ended by itself and records it as failed with the
+/// counts of this turn's look; writes the view's copy of a count the source
+/// answered. Returns the failure.
+fn ended_by_itself(
+    shared: &Shared,
+    running: Current,
+    status: &Status,
+    look: &Look,
+    count: Option<ReaderCount>,
+) -> Failed {
+    tracing::warn!("the frame loop ended by itself");
+    stop(shared, running);
+    let error = died_because(status);
+    // No start returned, so the access the last one read stands.
+    let failed = failed(
+        shared,
+        error,
+        look.demand_epoch,
+        Ended::ByItself,
+        look.retries,
+        None,
+        None,
+    );
+    copy_readers(shared, count, None);
+    failed
+}
+
+/// Moves the wait of a healthy loop on an outdated choice that only the
+/// shown window keeps, on every turn: it begins at the first turn on which
+/// all of that holds with a known count of no reader, and ends on any turn
+/// on which one of them does not (an unknown count, a reader, a standing
+/// capture error, the window not shown, the choice no longer outdated).
+/// True, logged once, when it has lasted `timing.outdated_replace_after`:
+/// the loop is to be replaced as `OnError::Replace` replaces one.
+fn outdated_wait_over(
+    shared: &Shared,
+    running: &mut Current,
+    status: &Status,
+    look: &Look,
+    count: Option<ReaderCount>,
+    kept: bool,
+    timing: &Timing,
+) -> bool {
+    let alone = look.camera_outdated
+        && look.shown
+        && status.capture_standing.is_none()
+        && !kept
+        && known_no_reader(shared, running, count);
+    running.no_reader_since = alone.then(|| running.no_reader_since.unwrap_or(look.now));
+    let over = running.no_reader_since.is_some_and(|since| {
+        look.now.saturating_duration_since(since) >= timing.outdated_replace_after
+    });
+    if over {
+        tracing::info!("the loop on an outdated camera choice is replaced");
+    }
+    over
+}
+
+/// Whether nobody reads Garim Camera, by a known count: the source's own
+/// `count` when it answers one (never the window's copy, which a loop that
+/// feeds nothing turns into unknown), else the loop's signals. An unknown
+/// count, or a panic, is not a zero.
+fn known_no_reader(shared: &Shared, running: &Current, count: Option<ReaderCount>) -> bool {
+    let count = count.or_else(|| shared.ask(|| running.signals.readers()));
+    count == Some(ReaderCount::Known(0))
 }
 
 /// Gives a wanted loop what this turn's retries mean for it: a healthy one
@@ -2165,6 +2277,7 @@ fn publish(
         reopen_seen: retries,
         not_feeding_since: Some(returned),
         started_on,
+        no_reader_since: None,
     }
 }
 
@@ -2183,6 +2296,7 @@ fn stop(shared: &Shared, running: Current) {
         reopen_seen: _,
         not_feeding_since: _,
         started_on: _,
+        no_reader_since: _,
     } = running;
     let (reader, kept_stopper, kept_signals, reopening) = {
         let mut state = shared.lock();
