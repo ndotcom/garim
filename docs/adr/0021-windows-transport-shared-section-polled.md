@@ -742,8 +742,12 @@ keeps is not stopped in between.
 
 So a host whose start is refused because another holds `Frames` (its
 session reads `NotFeeding`, then `NotOwner`) reads unknown or zero from
-the watch, never a count above zero for the other feeder's readers.
-One second is left: when the other holder lets go between two of this
+the watch once a scan has seen the name. A count stands until the next
+scan, about a second at most: for that long after another holder takes
+the name the watch can still give the count from before (nothing is fed
+on it: the transport's own start is refused by the name), and after a
+transport's stop the count it had stands as long. In the other
+direction: when the other holder lets go between two of this
 host's start tries, a scan can find the name absent and give the count
 while the session still reads `NotOwner`; the next try, at most a
 second later, creates `Frames`, and this host is then the feeder those

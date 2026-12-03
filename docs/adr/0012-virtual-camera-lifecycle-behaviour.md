@@ -300,8 +300,9 @@ minimised, covered, or on Settings or About).
   finds a record reads the registration, and answers unknown when the
   filter is not registered or cannot be read. Second, a feeder other
   than Garim is known before the camera is opened: the same scan looks
-  at whether the frames' name exists and answers unknown while another
-  holds it, so a reader of another program's feed does not start a
+  at whether the frames' name exists and answers unknown while another holds it (from the first
+  scan that sees the name, about a second at most after it was taken),
+  so a reader of another program's feed does not start a
   hidden Garim's loop, and a loop that reads `NotOwner` is not kept by
   the watch's count. For about a second the count can be above zero with
   the session still `NotOwner`: the other holder let go between two
