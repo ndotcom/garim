@@ -516,6 +516,28 @@ on 2026-12-03 that a locked screen is to release the camera unless an
 application is reading Garim Camera; that is a task of its own and not
 built by this amendment.
 
+## Note, 2026-12-04: what macOS does today, measured
+
+Measured on the maintainer's Mac on 2026-12-04 (one run, a build whose
+loop opens no camera, one log line a second): a locked screen, Garim's
+window covered completely by another window, and Cmd-H each stopped the
+drawn passes at once (passes went on arriving without a drawn one), the
+keeper went idle within a second, and a new start followed when the
+window was drawn again. So on macOS a loop only the window keeps is
+already released behind a lock, through the window not being drawn
+(the keeper's side is pinned by its tests: a pass that draws nothing
+never counts as a shown window, and the lease's lapse stops the camera;
+that macOS stops drawing a locked, covered or hidden window is the
+system's behaviour and rests on this run). What it does not give: with
+no watcher on macOS nothing tells the keeper "locked", so a reader that
+arrives behind a locked screen starts the camera there; if the
+maintainer decides that it must not (the question of the amendment
+below), macOS needs a lock watcher after all, and with it the question
+of the undocumented lock notices. The menu-bar menu
+held open for about twenty seconds did not stall the passes, which is
+why the stall bound stays a Windows matter. Not shown by this run: a
+real camera's light; a reader during the lock.
+
 ## Amendment, 2026-12-03: a locked screen ends the window's demand
 
 Decided by the maintainer on 2026-12-03: when the screen locks, Garim
@@ -523,14 +545,24 @@ releases the camera, unless an application is reading Garim Camera (a
 meeting left running goes on). Only a lock counts; a covered window,
 another virtual desktop, a switched-out or a disconnected session are
 not a lock (the last two accepted by the coordinator under the
-delegation, to be confirmed).
+delegation, to be confirmed). Changed on 2026-12-04 for Windows, by the
+coordinator under the maintainer's word of that day and told to them:
+the Windows watcher takes the session's lock flags as they read, so a
+disconnected session counts as locked (nobody is at it) and a session
+reconnected over Remote Desktop as unlocked.
 
 The keeper's rule (pull request #354; inert until a platform watcher
-tells it "locked", which nothing does yet):
+tells it "locked": the Windows watcher described at the end of this
+amendment does, once it is built; on macOS nothing does yet):
 
 - When the screen locks, the window's demand ends: a loop only the
   window keeps is stopped within a turn of the keeper; a loop an
-  application reading Garim Camera keeps goes on. Passes drawn behind a
+  application reading Garim Camera keeps goes on. A loop a reader was
+  keeping until less than the reader patience's bound before the lock
+  (rule 3's amendment of 2026-12-04) runs on behind the lock for the
+  rest of that bound, as it does behind a hidden window: a reader that
+  reconnects just before or during a lock keeps its loop (decided by
+  the coordinator on 2026-12-04 under the maintainer's word). Passes drawn behind a
   lock (measured on Windows: they go on arriving) do not show the
   window, and a "not shown" reported behind a lock ends no demand on a
   source that answers the count, so passes drawn there do not restart
@@ -557,16 +589,128 @@ tells it "locked", which nothing does yet):
   before. A loop that died while the window was shown is restarted
   after lock, unlock and a drawn pass, as hiding and showing restarts
   it.
-- The lock state is the platform watcher's word; unknown counts as not
-  locked; each watcher also queries the state without the notice. A
-  lock never cleared (a watcher that dies or misses the unlock) leaves
-  the preview without a loop until Garim restarts; whether a press
-  inside Garim's window should clear it is open.
+- The lock state is the platform watcher's word. A watcher that cannot
+  tell for three looks in a row reports "not locked"; fewer keep what
+  was last reported (one silent look would light the camera behind a
+  lock for a second, since the window goes on being drawn there). A
+  lock never cleared cannot stand on Windows: the state is read again
+  every second, and three silent looks or the watch's end clear it.
 
-Not built: the watchers. On Windows one needs a message-only window on
-a thread of its own with the session notices, an `unsafe` exception
-and two `windows-sys` features (the maintainer's to approve); on macOS
-what is needed follows the hands-on row (whether the window goes on
-being drawn behind a lock, and whether the undocumented lock notices
-may be relied on). This ADR's "on sleep the host stops capture" is
-still not built either.
+The Windows watcher (decided 2026-12-04; not built when this was
+written, it follows the reader patience): a thread of its own asks the
+session service once a second whether the session is locked
+(`WTSQuerySessionInformationW`, class `WTSSessionInfoEx`; one
+`windows-sys` feature, `Win32_System_RemoteDesktop`; the `unsafe`
+exception in `rust.md`) and tells the keeper when the answer changes.
+There is no query before the first look and no wait at start, and Quit
+does not wait for the thread.
+
+This departs from every project read: Chromium, Electron, Firefox,
+KeePassXC and .NET's SystemEvents all take the session notices, and
+none polls (Chromium queries once at start and calls the query
+expensive). Garim polls because its keeper needs a state, not an
+event: a state read again every second cannot get stuck, where a
+missed unlock notice would leave the preview without a loop until a
+restart, and the poll needs two `unsafe` calls where the notices need
+about ten, a window class and a message loop. Measured on one Windows
+11 ARM64 guest (build 26300.9974): a call costs 113 µs on average
+(worst 4.6 ms; 92 ms and 233 ms once each at a session transition, on
+a thread that does nothing else); about 4,100 calls, never unknown and
+never a failure; eight lock-and-return rounds side by side with the
+notices: no notice missing, the query never wrong where a notice was
+right, locked by the time the lock notice came (72 to 235 ms) and
+unlocked 74 to 430 ms before the unlock notice.
+
+Its limits: a lock is seen up to a second later than a notice would
+show it, plus a turn of the keeper. The UAC secure desktop and a
+running screen saver are not a lock by this signal (with "on resume,
+display log-on screen" the session locks when the saver ends). For
+about 9 s after an automatic log-on the flags read unlocked while the
+log-on screen was still up. A Garim started behind a lock with its
+window shown may open its camera until the first look lands. Not
+measured: an unlock typed by a user (every unlock in the run was a
+reconnect to the console), sleep and wake, fast user switching, a
+Remote Desktop connection to the same session, real hardware, a second
+build.
+
+Not built on macOS: its watcher (the two distributed lock notices as
+Chromium, Electron and Firefox take them, registered for immediate
+delivery, plus a query of the session's state at start, which is
+Garim's own addition; the hands-on row for the notices is open). This
+ADR's "on sleep the host stops capture" is still not built either.
+
+## Amendment, 2026-12-04 (maintainer): rule 3 waits for a reader that may be reconnecting
+
+Decided by the maintainer on 2026-12-04 ("전부 추천 혹은 알아서", answering the question put with its options; option D). Not built when this was written; the pull request that builds it follows.
+
+Rule 3 is amended (2026-12-04). With Garim's window not shown, a loop a
+reader was keeping is no longer released on the first turn without a
+known reader. It is released when the count has read a known zero and no
+reader was known for the system's bound (macOS: 0.5 s; Windows: 2 s), or
+has read unknown and no reader was known for 6 s (macOS and Windows). On
+Linux both bounds are zero: rule 3 as it was (Linux is paused; nothing
+was measured or decided for it).
+
+Why. A reader that reconnects reads as a known zero for a moment, and a
+watch that fails one read answers unknown; one such turn took a
+meeting's picture: for good on Windows, where nothing starts the loop
+again until the window is shown, and for up to the 10 s spacing of
+reader starts on macOS. Seen: Chrome on macOS, one scripted run: a zero
+of 80 to 86 ms on an immediate stop and reopen (about 525 ms when the
+page itself pauses 500 ms, which the macOS bound does not cover); Photo
+Booth and QuickTime Player on macOS changed the count only at a step the
+user took (no short zero); on a Windows guest a count was known again
+150 to 214 ms after a consumer's next start, and two streaming hours
+showed no read other than a known count. Why two numbers for a known
+zero: macOS's count is pushed by a listener within milliseconds, so a
+short bound covers what was seen; Windows's is read by a scan about once
+a second, so the bound must span a scan with margin. Why a longer bound
+for unknown: it must exceed one look of the macOS reader watch (5 s)
+plus a turn.
+
+Given up. The camera is no longer closed at the instant the last reader
+leaves. With the window not shown its close begins 0.5 to 0.6 s after
+the count reads zero on macOS and 2.0 to 2.1 s after on Windows (the
+bound plus up to one turn of the keeper), and up to 6.1 s after the last
+known reader while the count is unknown; with a stale count before it,
+about 16 s at worst on macOS. On the Windows guest the count itself read
+zero 0.4 s after a consumer's own exit and 1.6 s after a kill. How long
+the system's light takes after the close is not measured. A loop that
+has just lost the frames' name to another feeder keeps a known count for
+about a second and then reads unknown: it runs about 1 s plus 6 s while
+the driver shows the other feeder's frames. A stalled (not feeding) loop
+that lives through a short zero is released as not fed on the turn the
+count is known again, and that reader then gets no further start until
+something re-arms it (before: the zero turn stopped it plainly and the
+reader's return started a fresh loop).
+
+What does not change. The wait never starts a camera; it is not given to
+a loop no reader was known for (a loop the window started stops on the
+turn the window's demand ends, as before); it ends at once at Quit; with
+the window shown nothing changes. A loop only the wait keeps gets no
+reopen and consumes no retry.
+
+What the user sees meanwhile (design B). While a loop is kept only by
+the wait, the row and the tray say what is being sent, as they did while
+the reader was there; they do not say "resting" with the camera open.
+Precedent for an indicator that lags off and never reads "off" while
+what it watches still runs: GNOME Shell holds "in use" 500 ms after the
+camera node stops; Firefox keeps "in use" until the hardware is really
+off (3 s by default after a track is turned off); Chromium's indicator
+hides at once but with the capture itself ended. Not documented: the
+macOS dot and the Windows indicator.
+
+Considered. Releasing at once on a known zero, as Chromium's capture
+manager, Apple's extension template, OBS's drivers and v4l2-relayd do
+(each is fed an exact count by events; Garim's zero can be the reader
+reconnecting). One bound for both (a real departure reads as a known
+zero and would pay the unknown's longer bound every time). One number
+for a known zero on every system: 2 s (the limit below restated
+everywhere), 1 s (covers a Windows scan only just), 0.5 s (does not
+cover a Windows reconnect of about a scan). WirePlumber's 5 s for an
+idle or errored node (the line this ADR cited for "no grace" is reread:
+it waits).
+
+Not measured. A native meeting application that stops and reopens the
+same camera by itself (starting a recording, an effect); FaceTime in a
+call; Zoom and Teams; standby and wake; real Windows hardware.
