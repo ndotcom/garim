@@ -61,6 +61,8 @@ dylib() {
 
 exe "$bin/main" arm64 13.0
 exe "$bin/main-12" arm64 12.0
+exe "$bin/main-11" arm64 11.0
+exe "$bin/main-12.3" arm64 12.3
 exe "$bin/main-x86-10.13" x86_64 10.13
 exe "$bin/main-x86-15" x86_64 15.0
 lipo -create "$bin/main" "$bin/main-x86-10.13" -output "$bin/main-fat-old"
@@ -440,6 +442,21 @@ fresh a_lower_minimum_in_the_host_is_a_note_not_a_failure
 cp "$bin/main-12" "$app/Contents/MacOS/Garim"
 run_check
 verdict a_lower_minimum_in_the_host_is_a_note_not_a_failure 0 'check-bundle: note: minimum'
+
+# A pin of the layout the build produces, not a test of a rule (it passes
+# on the check as it stands): the plist declares 14.0 for the runtime
+# library, the host is built for rustc's default, the extension for the
+# Swift deployment target 12.3. The default mode passes, with a note for
+# each slice below the plist.
+fresh a_bundle_declaring_14_with_older_slices_passes
+plutil -replace LSMinimumSystemVersion -string 14.0 "$app/Contents/Info.plist"
+cp "$bin/runtime-14" "$app/Contents/Frameworks/libonnxruntime.dylib"
+cp "$bin/main-11" "$app/Contents/MacOS/Garim"
+cp "$bin/main-12.3" "$ext/Contents/MacOS/$extension_name"
+run_check
+verdict a_bundle_declaring_14_with_older_slices_passes 0 \
+    'is built for macOS 11.0, the plist says 14.0' 'is built for macOS 12.3, the plist says 14.0' \
+    '!check-bundle: minimum:' '!check-bundle: minimum (reported):'
 
 fresh a_non_system_dependency_fails
 cp "$bin/main-foreign" "$app/Contents/MacOS/Garim"
@@ -1128,7 +1145,7 @@ first_line_is "$host_line"
 verdict with_the_host_option_a_half_assembled_bundle_fails_the_check 1 \
     'check-bundle: layout:' 'nothing was signed'
 
-# The runtime library built for macOS 14.0, above the plist's 13.0.
+# The runtime library built for macOS 14.0, above the fixture plist's 13.0.
 copy_bundle a_host_bundle_that_fails_its_check_is_not_signed "$host_app"
 cp "$bin/runtime-14" "$app/Contents/Frameworks/libonnxruntime.dylib"
 run_sign none --host "$app" "${profiles[@]}"
@@ -1140,7 +1157,7 @@ run_sign none --host "$app" "$tmp/no-app-profile" "$tmp/no-extension-profile" --
 no_identity_was_read
 first_line_is "$host_line"
 verdict the_minimum_option_lets_it_reach_the_profiles 1 'check-bundle: minimum (reported):' \
-    'sign.sh: --minimum report: the bundle'"'"'s minimum macOS is reported, not enforced (issue #294); do not give this bundle to anyone' \
+    'sign.sh: --minimum report: the bundle'"'"'s minimum macOS is reported, not enforced; do not give this bundle to anyone' \
     'no such profile' '!check-bundle: minimum:' '!nothing was signed'
 
 # ---- cases: sign.sh --host, run to its end with the stand-ins -------------
