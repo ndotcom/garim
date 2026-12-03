@@ -1051,6 +1051,87 @@ fn a_longer_lease_keeps_the_demand_past_the_default() {
     );
 }
 
+/// Every pass reports the interface thread alive, and only a drawn one
+/// renews the window's demand: under a stall bound, a drawn pass and then
+/// passes of `logic` alone, 0.25 s apart for over a lease, end the demand
+/// (the next drawn pass tries the failed start again). A `logic` that did
+/// not report would leave the window shown until the bound. On a clock
+/// only the test moves, as
+/// `a_window_whose_passes_stop_ends_its_demand_after_the_lease`.
+#[test]
+fn every_pass_reports_alive_and_only_a_drawn_one_renews() {
+    let base = Instant::now();
+    let offset = Arc::new(Mutex::new(Duration::ZERO));
+    let clock = Arc::clone(&offset);
+    let at = move || base + *clock.lock().expect("the offset");
+    let timing = Timing {
+        now: Arc::new(at.clone()),
+        pass_lease: PASS_LEASE,
+        stall_bound: Some(Duration::from_secs(60)),
+        ..Timing::default()
+    };
+    let (mut app, starts) = counted_on(timing);
+    let ctx = themed();
+    drawn_at(&ctx, &mut app, at());
+    assert_eq!(settle(&app, &starts, 1), 1);
+    for _ in 0..5 {
+        *offset.lock().expect("the offset") += Duration::from_millis(250);
+        logic_at(&ctx, &mut app, None, at());
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    drawn_at(&ctx, &mut app, at());
+    assert_eq!(settle(&app, &starts, 2), 2, "the passes renewed the demand");
+}
+
+/// The keeper is spawned with this system's stall bound: the one call of
+/// `platform::stall_bound` outside tests is in [`run`]'s spawn, given
+/// [`platform::SYSTEM`]. The bound per system is pinned by
+/// `the_stall_bound_is_for_windows_only`.
+#[test]
+fn the_app_gives_the_keeper_the_systems_stall_bound() {
+    fn compact_outside_tests(text: &str) -> String {
+        let compact: String = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        compact
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("")
+            .to_owned()
+    }
+    let call = concat!("platform::stall", "_bound(");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut pending = vec![root];
+    let mut count = 0;
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            let entries = fs::read_dir(&path).expect("the directory");
+            pending.extend(entries.map(|entry| entry.expect("an entry").path()));
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs") {
+            let text = fs::read_to_string(&path).expect("the source");
+            count += compact_outside_tests(&text).matches(call).count();
+        }
+    }
+    assert_eq!(count, 1, "{call} outside tests");
+    let file = compact_outside_tests(include_str!("../app.rs"));
+    let start = file.find("pubfnrun(").expect("run");
+    let length = file[start..].find("Box::new(app)").expect("the app");
+    // rustfmt adds a trailing comma when it wraps the arguments.
+    let body = file[start..start + length].replace(",)", ")");
+    let timing = concat!(
+        "lettiming=Timing{stall_bound:platform::stall",
+        "_bound(platform::SYSTEM),..Timing::default()};"
+    );
+    let timing_at = body.find(timing).expect(&body);
+    let spawn_at = body.find("Keeper::spawn_with(").expect(&body);
+    assert!(timing_at < spawn_at, "{body}");
+    assert!(body[spawn_at..].contains(",timing)?;"), "{body}");
+}
+
 /// An app on a [`NoCamera`] source whose keeper runs with `timing`, and the
 /// source's start count.
 fn counted_on(timing: Timing) -> (App, Arc<AtomicU64>) {
