@@ -516,6 +516,21 @@ on 2026-12-03 that a locked screen is to release the camera unless an
 application is reading Garim Camera; that is a task of its own and not
 built by this amendment.
 
+## Note, 2026-12-04: what macOS does today, measured
+
+Measured on the maintainer's Mac on 2026-12-04 (one run, a build whose
+loop opens no camera, one log line a second): a locked screen, Garim's
+window covered completely by another window, and Cmd-H each stopped the
+drawn passes at once (passes went on arriving without a drawn one), the
+keeper went idle within a second, and a new start followed when the
+window was drawn again. So on macOS a loop only the window keeps is
+already released behind a lock, through the window not being drawn;
+what the lock amendment below needs there is a test that pins it, and
+the undocumented lock notices are not needed for it. The menu-bar menu
+held open for about twenty seconds did not stall the passes, which is
+why the stall bound stays a Windows matter. Not shown by this run: a
+real camera's light; a reader during the lock.
+
 ## Amendment, 2026-12-03: a locked screen ends the window's demand
 
 Decided by the maintainer on 2026-12-03: when the screen locks, Garim

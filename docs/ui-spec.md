@@ -212,7 +212,7 @@ The window in each state (the controls stay usable in all of them):
 | Face not found (as-is setting), nothing being sent | yellow, "얼굴을 찾는 중" | the picture (or none) with the strip: "얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요" |
 | Garim stopped while an application may still hold an as-is picture | yellow, "멈춤" | no picture; strip: "가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요" · 다시 시도, only after a start that failed (the strip still cannot be closed) |
 | Stopped (the frame loop ended, went silent, or could not start) | yellow, "멈춤" | no picture; strip: "화면을 보내지 못하고 있어요" · 다시 시도, only after a start that failed or a loop that ended by itself (not while a loop is stopping or silent) |
-| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요" · 다시 시도, only after a start that failed; the running loop's row has none yet |
+| Camera cannot be opened (a start failed because the camera is busy or not found; or the running loop's camera is busy or gone, or gives no usable picture (a fault it reported, or buffers that cannot be read), and it sends the neutral frame) | yellow, "카메라 확인" | after a failed start: no picture; while running: the neutral frame. Strip: "카메라를 열 수 없어요. 다른 앱이 쓰고 있거나 연결이 끊겼어요"; for a running loop whose camera gives no usable picture its own strip (draft): "카메라에서 가림이 쓸 수 있는 화면이 오지 않아요" ("The camera isn't giving a picture Garim can use"), with no advice in it: the button is the advice. 다시 시도 after a start that failed, and on a running loop's row when that loop can reopen its camera |
 | Camera format unusable (a start failed because the camera offers no picture format Garim can use) | yellow, "카메라 확인" | no picture; strip: "이 카메라의 화면 형식은 가림이 쓸 수 없어요"; action: 카메라 선택 when the camera group of Settings would be shown; none otherwise (a retry fails the same way) |
 | The chosen camera cannot be found (a start that failed not-found, or a running loop whose camera is gone, while the loop's camera is the chosen one) | yellow, "카메라 확인" | strip: "고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요"; action: 카메라 선택, which opens Settings with the camera group focused. A camera that comes back starts by itself. A reopen under way reads 준비 중 as before. A chosen camera that is busy keeps the "cannot be opened" row with 다시 시도. Drafts (English: "Check camera"; "The camera you chose can't be found. Connect it or choose another"; "Choose camera"). The tray's sentence is the badge, as for the format row: the tray says to check the camera; the window says which. |
 | Covering could not start (a start failed because face detection could not start; the camera was not opened) | yellow, "가리기 안 됨" | no picture; strip: "얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요" · 다시 시도, only after a start that failed |
@@ -221,15 +221,23 @@ The window in each state (the controls stay usable in all of them):
 | Garim Camera cannot be fed (it is listed, but the connection failed or stopped; ADR-0023) | yellow, "연결 안 됨" | live picture with the strip: "Garim Camera에 화면을 보내지 못하고 있어요. 회의 앱에는 나가지 않아요" |
 | Another program feeds Garim Camera (ADR-0011) | yellow, "다른 프로그램 화면" | live picture with the strip: "다른 프로그램이 Garim Camera에 화면을 보내고 있어요. 가림의 화면이 아니에요" · 닫기 |
 | Nobody in the picture | dark grey, "사람 없음 · Zoom" | live picture |
-| Neutral frame going out (start-up, device change, an error) | dark grey, "준비 중 · Zoom" | the neutral frame |
+| Neutral frame going out (start-up, device change, an error; a running loop standing on a capture error reads the camera row for busy, not found and no usable picture, the permission row for permission, and this row only for a picture with no centred crop to the output size) | dark grey, "준비 중 · Zoom" | the neutral frame |
 
 Reopening the camera of a running loop (entered on the maintainer's word
 of 2026-12-02 to proceed; wording to be reviewed by them):
 
 - The row for a camera that cannot be opened ("카메라 확인") has 다시 시도
   also while the loop runs, where the camera can be reopened inside a
-  running loop (macOS and Linux today; on Windows the running row has no
-  button yet).
+  running loop (macOS, Windows and Linux).
+- A running loop whose camera gives no usable picture shows its row at
+  once. Nothing reopens such a camera by itself: it recovers by 다시 시도,
+  by an unplug and a replug (the unplug turns the standing error into
+  "not found", and the arrival then reopens), or by leaving the main
+  screen and returning. On Windows a press does nothing inside the four
+  seconds of warm-up after a reopen that has had neither a frame nor an
+  error, and a reopen whose drain does not end within ten seconds is
+  final: only a new loop recovers. A picture with no centred crop to the
+  output size still reads 준비 중 with no strip.
 - After a press the row reads 준비 중 (neutral, no button) until the camera
   answers: the picture returns, or the row and its button return (after
   about four seconds with no answer, or at once when the system reports an
