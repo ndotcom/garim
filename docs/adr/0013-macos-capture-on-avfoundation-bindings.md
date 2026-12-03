@@ -40,8 +40,11 @@ output size). OBS and Cap both write their own AVFoundation capture
 `crates/camera-avfoundation`).
 
 - **Where it lives.** A module of `garim-capture` compiled only on macOS,
-  for macOS 13.0 and later (amended 2026-11-30; the deployment target in
-  `platform/macos/scripts/build.sh`). Accepting this ADR amends the rules
+  (amended 2026-12-03: the module's own floor is macOS 12.0 by a scan
+  of the symbols it uses, which no compiler has checked; Garim's Swift
+  code builds for 12.3 and the host bundle declares 14.0, because the
+  pinned ONNX Runtime library is built for 14.0: `platform/macos/README.md`,
+  issue #294). Accepting this ADR amends the rules
   that kept platform code out of that crate: `engineering.md` and
   `CLAUDE.md` (`cfg(target_os)` in `garim-vcam` and `garim-capture`'s
   backends), `rust.md` (`unsafe` FFI glue there too), ADR-0008 and the
