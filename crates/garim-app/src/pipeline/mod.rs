@@ -119,10 +119,12 @@ pub struct Limits {
 }
 
 /// The oldest, by capture time, a frame may be when it is sent late or sent
-/// again (ADR-0004). Not measured yet: step 0's count of the gaps between
-/// sent pairs, taken with a reader on Garim Camera, fixes it; until then it
-/// is one second. Unity Capture shows its last frame for 1000 ms, then its
-/// error pattern; OBS's Windows virtual camera, akvirtualcamera and
+/// again (ADR-0004). Unmeasured: step 0's counts, taken on 2026-12-03 on
+/// macOS with the loop's threads raised, one reader on Garim Camera and a
+/// load average up to 78, saw no late pair, so they gave no distribution
+/// to choose it from; it stands at one second. Unity Capture shows its
+/// last frame for 1000 ms, then its error pattern; OBS's Windows virtual
+/// camera, akvirtualcamera and
 /// v4l2loopback's `sustain_framerate` repeat a frame with no bound; OBS's
 /// macOS DAL plugin for 5 s.
 pub const HOLD_BOUND: Duration = Duration::from_secs(1);
@@ -139,9 +141,10 @@ impl Limits {
     /// How long, in real waiting time, after the last attempt to send the
     /// output thread sends the last frame again: 9/20 of `output_limit`
     /// (149.85 ms at 333 ms), about two sends inside the driver's
-    /// freshness window.
+    /// freshness window. Divided first, so it cannot overflow and stays
+    /// under `output_limit` for any value.
     pub fn refresh(&self) -> Duration {
-        self.output_limit * 9 / 20
+        self.output_limit / 20 * 9
     }
 }
 
@@ -174,10 +177,13 @@ impl Pipeline {
     /// reader wants them; a frame sent again offers nothing.
     ///
     /// Fails with stage `Output`, `Fatal`, unless `limits.capture_timeout <
-    /// limits.output_limit` (so a silent camera reaches the output as
-    /// capture errors, which end a hold, before the output limit passes),
-    /// when [`Limits::refresh`] is zero, when the preview's pictures cannot
-    /// be allocated, and when a thread cannot be spawned.
+    /// limits.output_limit` (so a silent camera becomes a capture error,
+    /// which ends a hold, within the output limit of the inference thread's
+    /// next read of the capture; while that thread is busy in a long run
+    /// nothing reads the capture, and a hold lasts until the run returns or
+    /// [`Limits::hold_bound`] passes), when [`Limits::refresh`] is zero,
+    /// when the preview's pictures cannot be allocated, and when a thread
+    /// cannot be spawned.
     #[expect(
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
@@ -570,6 +576,12 @@ mod tests {
         let limits = limits(Duration::from_millis(333));
         assert_eq!(limits.refresh(), Duration::from_micros(149_850));
         assert!(limits.refresh() < limits.output_limit / 2);
+    }
+
+    #[test]
+    fn the_refresh_of_an_enormous_output_limit_stays_under_it() {
+        let limits = limits(Duration::MAX);
+        assert!(limits.refresh() <= limits.output_limit);
     }
 
     #[test]

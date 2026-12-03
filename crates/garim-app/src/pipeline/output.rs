@@ -62,6 +62,14 @@ const LATE: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
+/// What a panic inside the transport's `resend` is reported as: an output
+/// error that retrying may fix. Like any send error it ends the hold and
+/// owes the neutral frame.
+const RESEND_PANICKED: StageError = StageError {
+    stage: Stage::Output,
+    recovery: Recovery::Retry,
+};
+
 /// The policy of the freeze setting, whose kept frame is never held and
 /// whose pairs are never sent past the output limit: its own bound of 60 s
 /// is not stretched.
@@ -127,7 +135,9 @@ fn on_timeout(waited: Duration, wait: Duration, limit: Duration) -> Timeout {
 /// a freeze drawn solid may be held), made under the settings and in the
 /// epoch current now, and no neutral frame owed. Whether the frame is
 /// still inside the bound, and whether the transport still has it, are
-/// judged after this.
+/// judged after this. A change of settings or epoch between this read and
+/// the `resend` lets one more already-sent frame out, which the rule
+/// allows: it is a frame the cover policy decided for itself.
 fn may_hold(
     held: &Held,
     current: Settings,
@@ -534,7 +544,9 @@ where
         }
         let before = self.last_attempt;
         let late = note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
-        let result = self.camera.resend();
+        // A panic in the transport is a send error retrying may fix, as a
+        // `Staging` whose hand-off panicked leaves nothing to send again.
+        let result = catch(|| self.camera.resend()).unwrap_or(Err(RESEND_PANICKED));
         if result == Ok(SendOutcome::NothingToSend) {
             // Not an attempt: nothing reached the transport's driver.
             self.held = None;
@@ -969,6 +981,40 @@ mod tests {
         let status = lock(&context.shared.status).0;
         assert_eq!(status.output, Some(SEND_FAILED));
         assert_eq!((status.composed_frames, status.sent), (2, 1));
+        assert!(!output.refresh_tick(&context), "nothing is held");
+    }
+
+    /// A resend that answers `NotFeeding` (no transport does today; the
+    /// trait rules it out) is an attempt that ends the hold and owes no
+    /// neutral frame beyond the limit's.
+    #[test]
+    fn a_resend_answering_not_feeding_ends_the_hold() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
+        let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None);
+        output.start(&context);
+        output.send_neutral(&context);
+        output.held = Some(Held { epoch: 0, ..held() });
+        output
+            .camera
+            .answer_next_resend(garim_vcam::SendOutcome::NotFeeding);
+        assert!(
+            output.refresh_tick(&context),
+            "an answered resend is an attempt"
+        );
+        assert_eq!(output.held, None);
+        assert!(!output.force_neutral && !output.neutral_after_start);
+        let status = lock(&context.shared.status).0;
+        assert_eq!(
+            (
+                status.composed_frames,
+                status.sent,
+                status.not_sent,
+                status.output
+            ),
+            (2, 1, 0, None)
+        );
         assert!(!output.refresh_tick(&context), "nothing is held");
     }
 

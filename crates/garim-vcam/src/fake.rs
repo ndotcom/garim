@@ -3,7 +3,9 @@
 //! tests, behind the `fake` feature, which only `[dev-dependencies]` enable.
 //!
 //! [`FakeCamera`] sends through the same [`Staging::send`] and
-//! [`Staging::resend`] as the real transports, so tests of the send
+//! [`Staging::resend`] as the macOS and Windows transports (the Linux
+//! transport sends through [`Staging::lend_and_check`] and its resend is a
+//! stub that always answers `NothingToSend`, issue #327), so tests of the send
 //! convention exercise the shared check and the shared flag, not a copy of
 //! them. The fakes allocate freely, except a send on a camera
 //! built [`FakeCamera::with_ring`], which allocation-counting tests of the
@@ -68,6 +70,9 @@ struct Wire {
     feeding: bool,
     driver: FakeDriver,
     fail_send: Option<StageError>,
+    /// What the next resend that has a frame to send answers instead of
+    /// handing it off ([`FakeCamera::answer_next_resend`]).
+    resend_answer: Option<SendOutcome>,
     /// What a send that reaches the driver judges the session to be.
     judged: SessionState,
     sent: Vec<Vec<u8>>,
@@ -137,9 +142,11 @@ impl FakeCamera {
                         start_tries: AtomicU64::new(0),
                         start_fails: Mutex::new(None),
                         resting: AtomicBool::new(false),
+                        resend_panics: AtomicBool::new(false),
                     }),
                 },
                 fail_send: None,
+                resend_answer: None,
                 judged: SessionState::Unknown,
                 sent: Vec::new(),
                 last: Arc::new(Mutex::new(Vec::new())),
@@ -211,6 +218,14 @@ impl FakeCamera {
         self.wire.fail_send = Some(error);
     }
 
+    /// Makes the next resend that has a frame to send answer `outcome`
+    /// without handing the frame off; like any answer but `Sent`, it
+    /// leaves nothing to resend. For outcomes the fake cannot reach by
+    /// itself (a resend answering `NotFeeding`).
+    pub fn answer_next_resend(&mut self, outcome: SendOutcome) {
+        self.wire.resend_answer = Some(outcome);
+    }
+
     /// Makes the next [`VirtualCamera::start`] fail with `error`.
     pub fn fail_next_start(&mut self, error: StageError) {
         self.fail_start = Some(error);
@@ -261,12 +276,22 @@ impl VirtualCamera for FakeCamera {
 
     /// As the trait says; recorded under the policy and fallback of the
     /// frame it repeats, and seen by [`SentObserver::was_resent`]. Room,
-    /// presence and [`FakeCamera::fail_next_send`] apply as to a send.
+    /// presence and [`FakeCamera::fail_next_send`] apply as to a send;
+    /// [`FakeCamera::answer_next_resend`] and
+    /// [`FakeDriver::set_resend_panics`] come before them.
     fn resend(&mut self) -> Result<SendOutcome, StageError> {
         let (policy, fallback) = self.last_sealed;
         let wire = &mut self.wire;
-        self.staging
-            .resend(|bytes| wire.deliver(bytes, policy, fallback, true))
+        self.staging.resend(|bytes| {
+            assert!(
+                !wire.driver.state.resend_panics.load(Ordering::Acquire),
+                "scripted resend panic"
+            );
+            if let Some(outcome) = wire.resend_answer.take() {
+                return Ok(outcome);
+            }
+            wire.deliver(bytes, policy, fallback, true)
+        })
     }
 
     /// As the trait says; counts every call, and every try (a call that
@@ -344,6 +369,7 @@ struct DriverState {
     start_tries: AtomicU64,
     start_fails: Mutex<Option<StageError>>,
     resting: AtomicBool,
+    resend_panics: AtomicBool,
 }
 
 impl FakeDriver {
@@ -394,6 +420,13 @@ impl FakeDriver {
     /// harmless for the app's tests, which script one or the other).
     pub fn set_resting(&self, resting: bool) {
         self.state.resting.store(resting, Ordering::Release);
+    }
+
+    /// While `true`, a resend that has a frame to send panics inside its
+    /// hand-off, before anything reaches the driver, and leaves nothing to
+    /// resend.
+    pub fn set_resend_panics(&self, panics: bool) {
+        self.state.resend_panics.store(panics, Ordering::Release);
     }
 
     fn start_fails(&self) -> Option<StageError> {

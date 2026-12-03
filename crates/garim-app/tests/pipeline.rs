@@ -2547,6 +2547,52 @@ fn the_hold_ends_exactly_at_the_bound() {
     harness.wait_status(|status| status.inference == InferenceState::Unavailable);
 }
 
+/// The camera says nothing while the detector is stuck in a run: no
+/// capture error reaches the output, because only the inference thread
+/// reads the capture, so the hold runs on and ends at the bound.
+#[test]
+fn a_silent_camera_behind_a_stuck_detector_holds_only_to_the_bound() {
+    let (mut harness, _) = holding(WATCHDOG);
+    harness.set_clock(500);
+    harness.skip_sent();
+    for _ in 0..2 {
+        assert!(harness.next_resent().1, "frame 1 was not sent again");
+    }
+    harness.set_clock(1001);
+    harness.skip_sent();
+    expect_hold_ended(&mut harness);
+    let status = harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    assert_eq!(status.capture, None, "a capture error reached the output");
+}
+
+/// A panic inside the transport's resend is an output error that retrying
+/// may fix: the hold ends, the next frame is neutral, and the output
+/// thread runs on and sends the next pair.
+#[test]
+fn a_resend_that_panics_ends_the_hold_and_the_loop_runs_on() {
+    let (mut harness, driver) = start_driven(
+        true,
+        Setup {
+            detect: script(held_frames),
+            limits: WATCHDOG,
+            ..Setup::default()
+        },
+    );
+    hold_frame_one(&mut harness);
+    driver.set_resend_panics(true);
+    let status = harness.wait_status(|status| status.output == Some(OUTPUT_RETRY));
+    assert!(status.running);
+    driver.set_resend_panics(false);
+    harness.skip_sent();
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent && is_neutral(&sent), "{sent:?}");
+    assert!(!harness.next_resent().1, "frame 1 was sent again");
+    harness.detector.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(2));
+    assert!(covered(&sent, 2, face_a()), "{sent:?}");
+    assert!(harness.status_now().running);
+}
+
 #[test]
 fn a_held_frame_keeps_its_capture_time_across_resends() {
     let (mut harness, _) = holding(WATCHDOG);
@@ -2604,9 +2650,13 @@ fn resends_continue_until_the_clock_passes_the_bound() {
 /// The one test that measures a wait in real time: a frame that may not be
 /// held (the kept frame of the freeze) is refused at the first refresh,
 /// 1.8 s after it was sent, and the neutral frame is due only at the limit,
-/// 4 s after it. Nothing is attempted in the 2.9 s the test waits (1.1 s
-/// past the refresh, 1.1 s before the limit), and the next pair is the next
-/// frame sent.
+/// 4 s after it. The next frame composed is that neutral frame, and it
+/// comes at least 2.9 s after the test saw frame 4 sent: the instant is
+/// taken when the send is seen, not when the test gets round to waiting,
+/// so a slow test thread only lengthens the time measured. The test fails
+/// wrongly only if seeing frame 4 lags its send by more than 1.1 s, and
+/// passes wrongly only if a neutral frame at the refresh were seen more
+/// than 1.1 s late.
 #[test]
 fn a_refused_hold_sends_no_neutral_before_the_limit() {
     let mut harness = Setup {
@@ -2625,21 +2675,23 @@ fn a_refused_hold_sends_no_neutral_before_the_limit() {
     harness.send(2, 33);
     harness.send(3, 66);
     assert_eq!(harness.send(4, 700).policy, FROZEN);
+    let seen_sent = Instant::now();
     harness.deliver(5, 733);
     harness.detector.wait_held(1);
     // The start-up frame and frames 1 to 4, each written to the status.
-    let before = harness
-        .wait_status(|status| status.sent == 5)
-        .composed_frames;
-    let attempted = harness.pipeline().wait_for_status(
-        |status| status.composed_frames != before,
-        Duration::from_millis(2900),
-        100,
+    let before = harness.wait_status(|status| status.sent == 5);
+    let next = harness.wait_status(|status| status.composed_frames != before.composed_frames);
+    let waited = seen_sent.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2900),
+        "something was composed {waited:?} after frame 4"
     );
-    assert_eq!(attempted, None, "something was sent before the limit");
-    harness.detector.release();
+    assert_eq!(next.composed_frames, before.composed_frames + 1);
+    assert_eq!(next.composed, Some(PolicyOutput::Neutral));
+    assert_eq!(next.timing.resent, before.timing.resent);
     let (sent, resent) = harness.next_resent();
-    assert!(!resent && !is_neutral(&sent), "{sent:?}");
+    assert!(!resent && is_neutral(&sent), "{sent:?}");
+    harness.detector.release();
 }
 
 #[test]
@@ -3043,7 +3095,14 @@ fn a_hold_does_not_survive_a_wake() {
 
 /// A start that rests clears the transport's frame without asking for the
 /// neutral frame after it; the fake records nothing while it rests, so the
-/// status says what was composed.
+/// order is read from the status. Every attempt raises `composed_frames`; a
+/// resend the driver took also raises `sent`, a neutral frame not taken
+/// raises `not_sent`, and a resend that found nothing raises neither. So
+/// after the resends that went out, the attempts are exactly the limit's
+/// neutral frames, one per limit: no resend that is not taken is attempted
+/// after the one that found nothing. A taken one is ruled out there by the
+/// transport, which has nothing to send again until a send is taken; from
+/// the first neutral frame on, `sent` and `resent` not moving pins it too.
 #[test]
 fn a_resend_that_finds_nothing_sends_neutral_at_the_old_limit() {
     let (harness, driver) = start_driven(
@@ -3059,11 +3118,24 @@ fn a_resend_that_finds_nothing_sends_neutral_at_the_old_limit() {
     let before = harness.status_now();
     driver.set_resting(true);
     driver.set_present(false);
-    let status = harness.wait_status(|status| {
-        status.composed == Some(PolicyOutput::Neutral) && status.not_sent > before.not_sent
-    });
-    assert!(status.composed_frames > before.composed_frames);
-    assert_eq!(status.published, Some(PolicyOutput::Covered));
+    let mut counts = Vec::new();
+    for neutral in 1..=2 {
+        let status = harness.wait_status(|status| status.not_sent == before.not_sent + neutral);
+        let taken = status.sent - before.sent;
+        assert_eq!(
+            status.composed_frames - before.composed_frames,
+            taken + neutral,
+            "{before:?} {status:?}"
+        );
+        assert_eq!(status.composed, Some(PolicyOutput::Neutral));
+        assert_eq!(status.timing.resent - before.timing.resent, taken);
+        assert_eq!(status.published, Some(PolicyOutput::Covered));
+        counts.push((status.sent, status.timing.resent));
+    }
+    assert_eq!(
+        counts[0], counts[1],
+        "a resend went out after the hold ended"
+    );
 }
 
 #[test]
