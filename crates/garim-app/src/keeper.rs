@@ -93,18 +93,29 @@
 //! (<https://github.com/Pedrojok01/linux-broadcast>,
 //! `crates/pipeline/src/lazy.rs`) does the same: its feeder thread owns its
 //! source, starts it itself when it engages (`start_source`) and takes it
-//! down itself (`stop_source`, `self.source.take()`). The keeper drops the
-//! camera before it joins the loop, so the camera goes off at once
-//! (ADR-0012 rule 3) while the loop's threads may take longer. Frames
-//! already inside the loop are still composed and sent under their own
-//! policy (never the raw picture outside the cover policy's two allowed
-//! cases). Between the camera closing and the loop's stop being requested
-//! ([`Pipeline::stop`]) the loop may send neutral frames (a capture
-//! error's pair, or the output's watchdog), and it may send its last sent
-//! frame again until a capture error reaches the output (which waits for
-//! the inference thread's next read of the capture) or that frame is older
-//! than the hold bound; nothing is sent after the stop
-//! returns, since it joins the output thread. The driver then replaces the
+//! down itself (`stop_source`, `self.source.take()`). The keeper first asks
+//! the loop to stop ([`Pipeline::request_stop`]), then drops the camera,
+//! and joins the loop ([`Pipeline::stop`]) only after that, so the camera
+//! goes off at once (ADR-0012 rule 3) while the loop's threads may take
+//! longer. The flag comes before the close so that what the loop reads
+//! from the closed feed is taken for the stop, not for a fault: it is
+//! dropped at the loop's check before the hand-over and reaches neither
+//! the output, the status nor the log. Between the flag and the join at
+//! most one attempt to send completes: one whose check of the flag came
+//! before the flag was set (a pair's frame under its own plan, the neutral
+//! frame, or one resend of the last sent frame), or, if the output thread
+//! has not reached its loop yet, the start's neutral frame; never the raw
+//! picture outside the cover policy's two allowed cases. The output thread
+//! ends at the flag, and its virtual camera with it, so that end may come
+//! before or while the camera closes; the inference thread ends when the
+//! feed's close wakes its read, or at the flag when it was not inside a
+//! read (a pause after a capture error, a detection). In the log, `loop
+//! stopped` normally comes before the camera's close has finished, and
+//! the inference thread's `Stopped` follows the feed's close only when it
+//! was inside its read; lines of different threads may reach the log out
+//! of order, so nothing more is to be read from their order. Nothing
+//! is sent after the stop returns, since it joins the output thread. The
+//! driver then replaces the
 //! last frame within its freshness limit; on Windows a host that stops in
 //! order says "stopping" first (ADR-0011, ADR-0021, ADR-0022). Settings set
 //! while a loop is being stopped, or in the turn that decides the stop, go
@@ -604,7 +615,10 @@ pub struct Started {
     /// it; the keeper cannot check that, so a source's own tests assert the
     /// close. Declared first because fields drop in declaration order and
     /// `Pipeline`'s drop joins its threads: a plain drop of a `Started`
-    /// closes the camera at once, as the keeper's own stop does.
+    /// closes the camera at once. Such a drop has no stop flag before the
+    /// close, so the loop may read the closed feed as a capture error; the
+    /// keeper's own stop asks the loop to stop first, and the keeper drops
+    /// a loop plainly only on an unwind.
     pub camera: Box<dyn Send>,
     /// The running loop, started with the preview on.
     pub pipeline: Pipeline,
@@ -2352,9 +2366,11 @@ fn publish(
 }
 
 /// Stops `running` on this thread. The window sees `Stopping` first; then
-/// the preview's copies end, the camera is closed, and only then is the loop
-/// joined, so the camera goes off without waiting for the loop's threads.
-/// The status stays readable while the join runs; then `Idle`.
+/// the preview's copies end, the loop is asked to stop, the camera is
+/// closed, and only then is the loop joined, so the camera goes off without
+/// waiting for the loop's threads, and the loop takes the closed feed for
+/// the stop rather than a capture error. The status stays readable while
+/// the join runs; then `Idle`.
 fn stop(shared: &Shared, running: Current) {
     let Current {
         camera,
@@ -2385,6 +2401,7 @@ fn stop(shared: &Shared, running: Current) {
     if let Some(stopper) = &stopper {
         stopper.stop();
     }
+    pipeline.request_stop();
     close_camera(camera);
     drop((reader, kept_stopper, kept_signals, stopper, signals));
     drop((reopening, reopen));
