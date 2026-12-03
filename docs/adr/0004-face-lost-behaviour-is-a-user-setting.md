@@ -310,3 +310,36 @@ covered; the hold ends exactly at the bound; nothing is held after a
 cover panic, a dropped send, a send error, a start, a settings change,
 an inference panic or a wake from sleep; a frozen frame is not held);
 no allocation while holding.
+
+## Note, 2026-12-03: a capture timeout does not end a generation's run
+
+A capture timeout does not end a generation's run: the policy keeps its
+records and its neutral window through it, and the start-up time opens
+again at the next frame with tracks, so that after a silence, as at the
+start, a frame with no face detected or held is neutral for one grace
+period. This amends the paragraph after the table: the start-up time
+counts from the generation's first frame with tracks and again from the
+first frame with tracks after a capture timeout. During the silence the
+output is the neutral frame, as before, and a hold of the late-hold
+amendment ends with the timeout, as before.
+
+Given up by this: a remembered region is no longer forgotten by a
+silence; it lasts until a detection ends it or the generation ends.
+(Before, any capture timeout dropped it, which left that face uncovered
+beside a detected one.) Two consequences are stated: the run's latest
+capture time is kept across a silence, so a frame with an earlier time
+stays neutral until capture time has caught up; and a timeout reported
+with the recovery `Restart` keeps the records as well, since a reopened
+camera shows as a new generation. One sequence is less covered than
+before and cannot occur with the clocks of ADR-0017: a held face, a
+silence, a tracker error on a capture time that goes back, then a frame
+with no tracks gives `Holding` with the held region where a reset gave
+`Neutral`.
+
+Precedent: no project read forgets its processing state for a short
+stall of the same device (OBS's sources and libwebrtc keep the last
+frame; Chromium mutes a track and unmutes it on the next frame; SORT,
+ByteTrack and OC-SORT count frames, so a gap ages no track); Garim
+keeps its neutral frame during the silence, which none of them needs.
+Not changed: how long a remembered region may live at all, which is a
+question for the cover policy as such.
