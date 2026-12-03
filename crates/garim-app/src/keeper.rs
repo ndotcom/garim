@@ -27,6 +27,27 @@
 //! reader is left open by ADR-0012's amendment on a reader's demand;
 //! removing this guard needs that decision.
 //!
+//! The lock: when the screen locks ([`Keeper::set_locked`], the word of
+//! the app's platform watcher; a state it cannot tell is "not locked"),
+//! the window's demand ends at once: the window does not count as shown
+//! while locked, whatever passes it reports (Windows goes on drawing it
+//! behind its lock screen), so a loop only the window keeps is stopped
+//! within a turn, and the demand's epoch steps once if the window counted
+//! as shown, as when the window is hidden. A loop a reader keeps runs on. A reader starts nothing while
+//! locked; a standing count starts a loop at the unlock by the rule for a
+//! hidden window. This is its own condition in the turn, not
+//! [`Keeper::allow_reader_starts`], which stays the app's switch. The
+//! unlock forgets the window's passes (`Passes::not_shown`, under both the
+//! lease and the stall rule), so the window counts as shown again only from
+//! its next drawn pass: a drawn pass is the keeper's only proof that the
+//! window is on screen, and an unlock notice may come before the lock
+//! screen is gone. A failed start from before the lock is then tried
+//! again, and a loop that died by itself while the window was not shown is
+//! not, as when a window that was shown opens again after its demand
+//! ended; on a source that does not answer the count, a window that goes
+//! on calling [`Keeper::not_shown`] re-arms it as it does today. Only a lock counts, not a session
+//! switched out or disconnected (ADR-0012's amendment on the lock).
+//!
 //! Why a lease: the toolkit cannot always say that the window was
 //! minimised. egui-winit 0.37 refreshes its `minimized` field on every
 //! system but macOS (`src/lib.rs`, the `viewport_info.minimized` refresh
@@ -149,7 +170,7 @@
 //! Invariants:
 //! - the window's calls ([`Keeper::alive`], [`Keeper::shown`], [`Keeper::not_shown`],
 //!   [`Keeper::set_settings`], [`Keeper::retry`],
-//!   [`Keeper::allow_reader_starts`], [`Keeper::set_camera`],
+//!   [`Keeper::allow_reader_starts`], [`Keeper::set_locked`], [`Keeper::set_camera`],
 //!   [`Keeper::list_cameras`], [`Keeper::cameras`], [`Keeper::view`],
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
@@ -792,6 +813,8 @@ struct State {
     source_answers: bool,
     /// [`Keeper::allow_reader_starts`]; false until the app allows it.
     reader_starts_allowed: bool,
+    /// [`Keeper::set_locked`]; false until a watcher says otherwise.
+    locked: bool,
     failed: Option<Failed>,
     retries: Retries,
     settings: pipeline::Settings,
@@ -940,6 +963,10 @@ pub(crate) fn window_shown_through_stalls(passes: Passes, now: Instant, bound: D
 /// lease alone with no stall bound, the stall rule with one. The one place
 /// that decides it, for [`Keeper::shown`] and for each turn's look.
 fn shown_now(state: &State, shared: &Shared, now: Instant) -> bool {
+    // Windows goes on drawing the window behind its lock screen.
+    if state.locked {
+        return false;
+    }
     match shared.stall_bound {
         None => window_shown(state.passes.last_drawn, now, shared.pass_lease),
         Some(bound) => window_shown_through_stalls(state.passes, now, bound),
@@ -1259,7 +1286,8 @@ impl Keeper {
         let mut state = self.shared.lock();
         let was_shown = shown_now(&state, &self.shared, now);
         state.passes = state.passes.drawn(now);
-        if !was_shown {
+        // Passes drawn behind a lock show nothing: they wake nobody.
+        if !was_shown && !state.locked {
             self.shared.poke(state);
         }
     }
@@ -1295,13 +1323,50 @@ impl Keeper {
     /// demand, "A source that does not answer the count"). A
     /// [`Keeper::shown`] before the keeper's next turn coalesces with it: a
     /// running loop keeps running and its camera stays open, while a failed
-    /// start is still re-armed.
+    /// start is still re-armed. Behind a lock ([`Keeper::set_locked`]) a
+    /// call on a source that has answered the count ends no demand, even
+    /// after a pass drawn there: the lock already ended it, and a window
+    /// that is drawn and hidden again behind the lock must not re-arm a
+    /// loop that died there.
     pub fn not_shown(&self) {
         let mut state = self.shared.lock();
-        if state.passes.last_drawn.is_some() || !state.source_answers {
+        if (state.passes.last_drawn.is_some() && !state.locked) || !state.source_answers {
             state.demand_epoch = state.demand_epoch.wrapping_add(1);
         }
         state.passes = state.passes.not_shown();
+        self.shared.poke(state);
+    }
+
+    /// The screen's lock state, as the app's platform watcher reads it;
+    /// `false` when the watcher cannot tell. Idempotent: a call that
+    /// repeats the state changes nothing. While locked the window never
+    /// counts as shown, whatever passes it reports, so a loop only the
+    /// window keeps is stopped by the keeper's next turn; a loop a reader
+    /// keeps runs on; no loop is started, for the window or for a reader (a
+    /// start already running finishes, and its loop is kept only if a
+    /// reader keeps it). An unlock after a lock forgets the window's passes:
+    /// it counts as shown again from the next drawn pass the window reports
+    /// after the unlock ([`Keeper::shown`]), never from one it reported
+    /// before or during the lock; a reader's count that stands at the unlock starts a loop by
+    /// the rule for a hidden window. A caller must also read the lock
+    /// state when it registers, and again on a path that does not depend
+    /// on the system's lock notice (a wake from sleep, a periodic check):
+    /// a lock whose unlock is missed leaves the window never shown, and its
+    /// preview dead. Nothing calls this yet; with no call the keeper is
+    /// never locked. Never waits behind a start, a stop or a join (a short
+    /// lock, as [`Keeper::not_shown`]).
+    pub fn set_locked(&self, locked: bool) {
+        let mut state = self.shared.lock();
+        if state.locked == locked {
+            return;
+        }
+        state.locked = locked;
+        if locked {
+            tracing::debug!("locked");
+        } else {
+            state.passes = state.passes.not_shown();
+            tracing::debug!("unlocked");
+        }
         self.shared.poke(state);
     }
 
@@ -1521,6 +1586,7 @@ impl State {
             demand_epoch: 0,
             source_answers: false,
             reader_starts_allowed: false,
+            locked: false,
             failed: None,
             retries: Retries::default(),
             settings,
@@ -1663,6 +1729,7 @@ struct Look {
     failed: Option<Failed>,
     retries: Retries,
     reader_starts_allowed: bool,
+    locked: bool,
     quit: bool,
 }
 
@@ -1744,6 +1811,7 @@ fn look(
         failed: state.failed,
         retries: state.retries,
         reader_starts_allowed: state.reader_starts_allowed,
+        locked: state.locked,
         quit: state.quit,
     }
 }
@@ -1781,10 +1849,12 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
         StartLeave::Demand => true,
     };
     // With no loop a reader keeps nothing: a known count asks for one, if
-    // the app allows reader starts (`Keeper::allow_reader_starts`).
+    // the app allows reader starts (`Keeper::allow_reader_starts`) and the
+    // screen is not locked.
     let by_a_reader = kept
         || (turn.current.is_none()
             && look.reader_starts_allowed
+            && !look.locked
             && count.is_some_and(reader_wants));
     let wanted = loop_wanted(look.shown, by_a_reader);
     let next = step(wanted, look.shown, turn.current.is_some(), allowed);
