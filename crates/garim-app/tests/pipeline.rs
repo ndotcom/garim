@@ -175,6 +175,76 @@ fn a_capture_timeout_sends_neutral() {
     assert_ne!(status.inference, InferenceState::Unavailable);
 }
 
+/// Finds face A once in every frame but frame `crowded`, where it finds
+/// one face more than the tracker takes, so the tracker refuses that frame,
+/// and says on `seen` that it got there.
+struct Crowd {
+    crowded: u32,
+    seen: mpsc::Sender<()>,
+    out: Vec<Detection>,
+}
+
+impl Detect for Crowd {
+    fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        let n = frame.row(0).and_then(frame_number).unwrap_or(0);
+        let faces = if n == self.crowded {
+            let _ = self.seen.send(());
+            garim_core::CoverPolicy::MAX_FACES + 1
+        } else {
+            1
+        };
+        self.out.clear();
+        self.out
+            .extend(std::iter::repeat_n(detection(face_a()), faces));
+        Ok(&self.out)
+    }
+}
+
+#[test]
+fn a_capture_timeout_keeps_the_neutral_window_of_a_refused_frame() {
+    // Catches a timeout that resets the policy: the window would end and
+    // frame 3's face be covered at once.
+    let (seen, refused) = mpsc::channel();
+    let make = move || {
+        Ok(Crowd {
+            crowded: 2,
+            seen: seen.clone(),
+            out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+        })
+    };
+    let mut harness = Setup {
+        // Long enough that a timeout's pair cannot replace frame 3's in the
+        // mailbox unless the output thread stalls a quarter of a second. The
+        // window itself is in scripted capture time, so this value moves it
+        // not at all.
+        limits: Limits {
+            capture_timeout: Duration::from_millis(250),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }
+    .start_with_detector(make);
+    // Refused: the policy's neutral window runs to 100 ms + the grace period.
+    harness.deliver(2, 100);
+    refused.recv_timeout(GUARD).unwrap();
+    // Frame 2 is planned before anything the inference thread takes after
+    // it. Its pair need not be sent: a later pair may replace it in the
+    // mailbox. Of the frames sent from here on, at most two are capture
+    // errors from before frame 2 (one the output thread had taken, one
+    // waiting in the mailbox; the start-up frame only in place of the
+    // first), so the third is a timeout of the camera's silence after it.
+    harness.skip_sent();
+    for _ in 0..3 {
+        harness.next_matching(|sent| sent.fallback.is_none() && is_neutral(sent));
+    }
+    // The same generation, inside the window.
+    harness.deliver(3, 300);
+    let sent = harness.next_matching(|sent| {
+        sent.fallback == Some(Fallback::NeutralPolicy) || frame_number(&sent.bytes) == Some(3)
+    });
+    assert!(is_neutral(&sent), "{sent:?}");
+}
+
 #[test]
 fn a_device_switch_forgets_faces_and_starts_up_again() {
     let other_device = FrameSize::new(WIDTH, HEIGHT + 4).unwrap();
