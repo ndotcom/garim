@@ -23,6 +23,8 @@ state-badge-not-connected = 연결 안 됨
 state-badge-check-camera = 카메라 확인
 # draft (K2c): not yet confirmed by the maintainer
 state-badge-no-camera = 카메라 없음
+# draft (camera picker): not yet confirmed by the maintainer
+state-badge-chosen-camera-absent = 카메라 확인
 
 ## Strips
 
@@ -45,6 +47,8 @@ state-strip-no-camera = 연결된 카메라가 없어요. 카메라를 연결한
 state-strip-camera-format = 이 카메라의 화면 형식은 가림이 쓸 수 없어요
 state-strip-cover-not-started = 얼굴 가리기를 시작하지 못했어요. 카메라는 켜지 않았어요
 state-strip-camera-access-asking = 카메라 사용을 허용하면 바로 시작해요
+# draft (camera picker): not yet confirmed by the maintainer
+state-strip-chosen-camera-absent = 고른 카메라를 찾을 수 없어요. 연결하거나 다른 카메라를 골라 주세요
 state-strip-close = 닫기
 
 ## Camera permission panel
@@ -72,3 +76,5 @@ state-panel-permission-body =
 state-action-open-camera-settings = 카메라 설정 열기
 state-action-how-to-switch = 바꾸는 방법
 state-action-try-again = 다시 시도
+# draft (camera picker): not yet confirmed by the maintainer
+state-action-choose-camera = 카메라 선택

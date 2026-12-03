@@ -11,6 +11,13 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::i18n::LanguageChoice;
+use garim_capture::DeviceId;
+
+/// [`super::save`] with the default camera, which writes no `camera` key:
+/// what the tests that are not about the camera save.
+fn save(path: &Path, settings: &UserSettings) -> io::Result<()> {
+    super::save(path, settings, &CameraChoice::Automatic)
+}
 
 /// A unique directory, removed with everything in it when dropped.
 struct Scratch(PathBuf);
@@ -367,7 +374,7 @@ fn every_value_round_trips() {
 /// through its text.
 fn text_form(settings: &UserSettings) -> toml::Table {
     let mut table = toml::Table::new();
-    write_keys(&mut table, settings);
+    write_keys(&mut table, settings, &CameraChoice::Automatic);
     table.to_string().parse().unwrap()
 }
 
@@ -500,6 +507,23 @@ fn file_names_match_the_module_doc() {
     .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
     .collect();
     assert_eq!(seen, expected);
+    // The doc's `camera` row: a table of `id` and `name` for a chosen
+    // camera, and no key for the default.
+    let mut table = toml::Table::new();
+    let camera = CameraChoice::Chosen {
+        id: DeviceId("a".to_owned()),
+        name: "Desk".to_owned(),
+    };
+    write_keys(&mut table, &UserSettings::default(), &camera);
+    let mut inner: Vec<&str> = table["camera"]
+        .as_table()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    inner.sort_unstable();
+    assert_eq!(inner, ["id", "name"]);
+    assert!(text_form(&UserSettings::default()).get("camera").is_none());
 }
 
 proptest! {
@@ -784,4 +808,166 @@ fn an_unknown_face_lost_value_reads_as_blur() {
         assert_eq!(settings.face_lost, FaceLost::Blur, "{text:?}");
         assert_eq!(warnings.len(), 1, "{text:?}: {warnings:?}");
     }
+}
+
+// The chosen camera (key `camera`).
+
+fn chosen(id: &str, name: &str) -> CameraChoice {
+    CameraChoice::Chosen {
+        id: DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    }
+}
+
+/// `load_camera` on a file holding `text`, with the warnings it logged.
+fn camera_from_text(text: &str) -> (CameraChoice, Vec<String>) {
+    let scratch = Scratch::new("camera-text");
+    fs::write(scratch.file(), text).unwrap();
+    warnings_during(|| load_camera(&scratch.file()))
+}
+
+#[test]
+fn a_chosen_camera_round_trips() {
+    let scratch = Scratch::new("camera-round-trip");
+    let camera = chosen("0x1400000046d0825", "FaceTime HD Camera \"Built-in\" ·");
+    super::save(&scratch.file(), &all_changed(), &camera).unwrap();
+    assert_eq!(load_camera(&scratch.file()), camera);
+    assert_eq!(load(&scratch.file()), all_changed());
+    let table = table_of(&scratch.file());
+    let stored = table["camera"].as_table().expect("a table");
+    assert_eq!(stored["id"].as_str(), Some("0x1400000046d0825"));
+    assert_eq!(stored.len(), 2);
+}
+
+/// `save` writes a `[camera]` section (the `toml` crate writes no inline
+/// tables); a hand-written inline table reads the same.
+#[test]
+fn a_hand_written_inline_table_reads_as_the_written_section() {
+    let scratch = Scratch::new("camera-forms");
+    let camera = chosen("a", "Desk");
+    super::save(&scratch.file(), &UserSettings::default(), &camera).unwrap();
+    let written = fs::read_to_string(scratch.file()).unwrap();
+    assert!(written.contains("[camera]"), "{written}");
+    assert_eq!(load_camera(&scratch.file()), camera);
+    let (inline, warnings) = camera_from_text("camera = { id = \"a\", name = \"Desk\" }\n");
+    assert_eq!(inline, camera);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The bound the camera group offers up to is the one the reader keeps:
+/// an id and a name of exactly that many bytes are written and read back.
+#[test]
+fn a_camera_at_the_stored_bound_round_trips() {
+    let scratch = Scratch::new("camera-bound");
+    let id = "i".repeat(MAX_CAMERA_BYTES);
+    let name = "ö".repeat(MAX_CAMERA_BYTES / 2);
+    assert_eq!(name.len(), MAX_CAMERA_BYTES);
+    let camera = chosen(&id, &name);
+    super::save(&scratch.file(), &UserSettings::default(), &camera).unwrap();
+    let (read, warnings) = warnings_during(|| load_camera(&scratch.file()));
+    assert_eq!(read, camera);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn the_default_camera_writes_no_key() {
+    let scratch = Scratch::new("camera-default");
+    super::save(&scratch.file(), &all_changed(), &CameraChoice::Automatic).unwrap();
+    assert!(!table_of(&scratch.file()).contains_key("camera"));
+    assert_eq!(load_camera(&scratch.file()), CameraChoice::Automatic);
+}
+
+/// Choosing the default camera removes a camera stored before, so a
+/// default file holds no id.
+#[test]
+fn choosing_the_default_removes_the_key() {
+    let scratch = Scratch::new("camera-removed");
+    super::save(&scratch.file(), &all_changed(), &chosen("a", "Desk")).unwrap();
+    super::save(&scratch.file(), &all_changed(), &CameraChoice::Automatic).unwrap();
+    assert!(!table_of(&scratch.file()).contains_key("camera"));
+    assert_eq!(load_camera(&scratch.file()), CameraChoice::Automatic);
+}
+
+#[test]
+fn a_missing_or_unreadable_file_reads_as_the_default_camera() {
+    let scratch = Scratch::new("camera-missing");
+    assert_eq!(load_camera(&scratch.file()), CameraChoice::Automatic);
+    let (camera, _) = camera_from_text("not toml [[");
+    assert_eq!(camera, CameraChoice::Automatic);
+}
+
+#[test]
+fn a_malformed_camera_value_reads_as_the_default_and_warns_by_key_only() {
+    let text = "camera = { id = \"secret-id-91c\", name = \"\" }\n";
+    let (camera, warnings) = camera_from_text(text);
+    assert_eq!(camera, CameraChoice::Automatic);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("camera"), "{warnings:?}");
+    assert!(!warnings[0].contains("secret-id-91c"), "{warnings:?}");
+    let text = "camera = { id = \"\", name = \"Secret Name 44\" }\n";
+    let (_, warnings) = camera_from_text(text);
+    assert!(!warnings[0].contains("Secret Name 44"), "{warnings:?}");
+}
+
+#[test]
+fn a_camera_value_with_an_empty_id_or_name_reads_as_the_default() {
+    for text in [
+        "camera = { id = \"\", name = \"Desk\" }\n",
+        "camera = { id = \"a\", name = \"\" }\n",
+        "camera = { id = \"a\" }\n",
+        "camera = { name = \"Desk\" }\n",
+        "camera = { id = 4, name = \"Desk\" }\n",
+    ] {
+        let (camera, warnings) = camera_from_text(text);
+        assert_eq!(camera, CameraChoice::Automatic, "{text}");
+        assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
+    }
+}
+
+#[test]
+fn a_camera_value_over_512_bytes_reads_as_the_default() {
+    let at_most = "é".repeat(256);
+    let over = format!("{at_most}x");
+    let read = |id: &str, name: &str| {
+        camera_from_text(&format!(
+            "camera = {{ id = \"{id}\", name = \"{name}\" }}\n"
+        ))
+        .0
+    };
+    assert_eq!(read(&at_most, &at_most), chosen(&at_most, &at_most));
+    assert_eq!(read(&over, "Desk"), CameraChoice::Automatic);
+    assert_eq!(read("a", &over), CameraChoice::Automatic);
+}
+
+#[test]
+fn a_camera_value_of_the_wrong_type_warns_once_by_key() {
+    for text in [
+        "camera = \"a\"\n",
+        "camera = 4\n",
+        "camera = [\"a\", \"b\"]\n",
+    ] {
+        let (camera, warnings) = camera_from_text(text);
+        assert_eq!(camera, CameraChoice::Automatic, "{text}");
+        assert_eq!(warnings.len(), 1, "{text}: {warnings:?}");
+        assert!(warnings[0].contains("camera"), "{text}: {warnings:?}");
+    }
+    // `load` itself does not read the key, so it warns about nothing.
+    let scratch = Scratch::new("camera-load-quiet");
+    fs::write(scratch.file(), "camera = 4\n").unwrap();
+    let (_, warnings) = warnings_during(|| load(&scratch.file()));
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn an_unknown_key_beside_camera_survives_a_save() {
+    let scratch = Scratch::new("camera-unknown-kept");
+    fs::write(
+        scratch.file(),
+        "from-a-newer-build = 4\ncamera = { id = \"a\", name = \"Desk\" }\n",
+    )
+    .unwrap();
+    super::save(&scratch.file(), &all_changed(), &chosen("b", "Room")).unwrap();
+    let table = table_of(&scratch.file());
+    assert_eq!(table["from-a-newer-build"].as_integer(), Some(4));
+    assert_eq!(load_camera(&scratch.file()), chosen("b", "Room"));
 }

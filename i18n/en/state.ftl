@@ -38,6 +38,8 @@ state-badge-not-connected = Not connected
 state-badge-check-camera = Check camera
 # draft (K2c): not yet confirmed by the maintainer
 state-badge-no-camera = No camera
+# draft (camera picker): not yet confirmed by the maintainer
+state-badge-chosen-camera-absent = Check camera
 
 ## Strips
 
@@ -75,6 +77,8 @@ state-strip-camera-format = Garim can't use this camera's picture format
 state-strip-cover-not-started = Couldn't start covering faces. The camera was not turned on
 # draft (K2b2b): not yet confirmed by the maintainer
 state-strip-camera-access-asking = Garim starts as soon as you allow camera access
+# draft (camera picker): not yet confirmed by the maintainer
+state-strip-chosen-camera-absent = The camera you chose can't be found. Connect it or choose another
 # draft (M6): not yet confirmed by the maintainer
 state-strip-close = Close
 
@@ -107,3 +111,5 @@ state-action-open-camera-settings = Open camera settings
 state-action-how-to-switch = How to switch
 # draft (A4-7): not yet confirmed by the maintainer
 state-action-try-again = Try again
+# draft (camera picker): not yet confirmed by the maintainer
+state-action-choose-camera = Choose camera

@@ -118,6 +118,8 @@ fn main() -> ExitCode {
         system_languages,
         source: Box::new(source),
         user,
+        // The example stores no camera: it starts on the default one.
+        camera: garim_app::keeper::CameraChoice::Automatic,
         // The example writes nothing: its choices last for the run.
         save_path: None,
         fallback_theme: egui::Theme::Light,

@@ -59,6 +59,8 @@ pub struct MainOutput {
     pub try_again: bool,
     /// The permission panel's 카메라 설정 열기 was pressed, as 다시 시도 is.
     pub open_camera_settings: bool,
+    /// The strip's 카메라 선택 was pressed, as 다시 시도 is.
+    pub choose_camera: bool,
 }
 
 /// Draws the preview block for one pass on `system`: the frame with the
@@ -218,14 +220,15 @@ fn badge(ui: &Ui, frame: Rect, text: &str, tone: Tone, palette: &Palette) -> Id 
     id
 }
 
-/// What the strip ends with. The two controls never share a strip: the rows
-/// that offer 다시 시도 cannot be closed.
+/// What the strip ends with. The close control never shares a strip with a
+/// button: the rows that offer 다시 시도 or 카메라 선택 cannot be closed.
 enum Trailing {
     Nothing,
     /// The close control, `.iconbtn`.
     Close,
-    /// 다시 시도: its accessible name and its laid-out label.
-    TryAgain(String, Arc<Galley>),
+    /// 다시 시도 or 카메라 선택: the action, its accessible name and its
+    /// laid-out label.
+    Button(Action, String, Arc<Galley>),
 }
 
 impl Trailing {
@@ -234,31 +237,31 @@ impl Trailing {
         match self {
             Trailing::Nothing => 0.0,
             Trailing::Close => size::BUTTON_SMALL + space::X2,
-            Trailing::TryAgain(_, label) => button_size(label).x + space::X2,
+            Trailing::Button(_, _, label) => button_size(label).x + space::X2,
         }
     }
 
     /// The least height of the strip's inner row.
     fn min_height(&self) -> f32 {
         match self {
-            Trailing::TryAgain(_, label) => button_size(label).y,
+            Trailing::Button(_, _, label) => button_size(label).y,
             Trailing::Nothing | Trailing::Close => 0.0,
         }
     }
 }
 
 /// What the strip of `view` ends with: the close control when it may be
-/// closed, 다시 시도 when the row offers it. The view model's other actions
-/// are not drawn: nothing they would open exists yet.
+/// closed, 다시 시도 or 카메라 선택 when the row offers it. The view model's
+/// other actions are not drawn on the strip (the panel draws its own).
 fn trailing_for(ui: &Ui, view: &StateView, strings: &Strings, palette: &Palette) -> Trailing {
-    if strip_can_close(view.row) {
-        Trailing::Close
-    } else if view.action == Some(Action::TryAgain) {
-        let name = strings.label(Action::TryAgain.label_id());
-        let label = button_label(ui, &name, palette);
-        Trailing::TryAgain(name, label)
-    } else {
-        Trailing::Nothing
+    match view.action {
+        _ if strip_can_close(view.row) => Trailing::Close,
+        Some(action @ (Action::TryAgain | Action::ChooseCamera)) => {
+            let name = strings.label(action.label_id());
+            let label = button_label(ui, &name, palette);
+            Trailing::Button(action, name, label)
+        }
+        _ => Trailing::Nothing,
     }
 }
 
@@ -316,8 +319,12 @@ fn strip(
     match trailing {
         Trailing::Nothing => {}
         Trailing::Close => output.strip_closed = close_button(ui, rect, strings, palette),
-        Trailing::TryAgain(name, label) => {
-            output.try_again = try_again_button(ui, rect, (&name, label), palette);
+        Trailing::Button(action, name, label) => {
+            let pressed = strip_button(ui, rect, (action, &name, label), palette);
+            match action {
+                Action::ChooseCamera => output.choose_camera = pressed,
+                _ => output.try_again = pressed,
+            }
         }
     }
     (id, output)
@@ -331,12 +338,13 @@ fn button_size(label: &Galley) -> Vec2 {
     vec2(outer.x, outer.y.max(size::BUTTON_SMALL))
 }
 
-/// 다시 시도 at the strip's trailing end, `space::X4` in (the text's inset
-/// on the other side), vertically centred. Whether it was pressed.
-fn try_again_button(
+/// 다시 시도 or 카메라 선택 at the strip's trailing end, `space::X4` in (the
+/// text's inset on the other side), vertically centred, each under its own
+/// key. Whether it was pressed.
+fn strip_button(
     ui: &Ui,
     strip: Rect,
-    (name, label): (&str, Arc<Galley>),
+    (action, name, label): (Action, &str, Arc<Galley>),
     palette: &Palette,
 ) -> bool {
     let size = button_size(&label);
@@ -345,7 +353,11 @@ fn try_again_button(
         strip.center().y - size.y / 2.0,
     );
     let rect = Rect::from_min_size(min, size);
-    let key = ui.scope_id().with("garim-strip-try-again");
+    let name_of_key = match action {
+        Action::ChooseCamera => "garim-strip-choose-camera",
+        _ => "garim-strip-try-again",
+    };
+    let key = ui.scope_id().with(name_of_key);
     solid_button(ui, (key, rect), (name, label), palette)
 }
 
@@ -488,7 +500,6 @@ mod tests {
     use crate::i18n::Locale;
     use crate::view_model::{
         Action, Facts, Liveness, Readers, Row, StartFailure, StateView, one_view_per_row,
-        window_view,
     };
     use crate::window::picture::PreviewTexture;
     use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
@@ -524,7 +535,16 @@ mod tests {
             reopening: false,
             access: None,
             loop_exists_or_starting: true,
+            cameras_listed: 0,
+            chosen_camera_not_found: false,
+            camera_outdated: false,
         }
+    }
+
+    /// The view of `facts` with the camera group hidden, as most tests
+    /// here need it.
+    fn window_view(facts: &Facts) -> StateView {
+        crate::view_model::window_view(facts, false)
     }
 
     fn covered() -> StateView {

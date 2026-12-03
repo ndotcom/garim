@@ -81,11 +81,15 @@ fn open_window(
     paths: Option<garim_app::install::Paths>,
 ) -> ExitCode {
     use garim_app::i18n;
+    use garim_app::keeper::CameraChoice;
     use garim_app::settings::{self, UserSettings};
     let save_path = settings::default_path();
     let user = save_path
         .as_deref()
         .map_or_else(UserSettings::default, settings::load);
+    let camera = save_path
+        .as_deref()
+        .map_or(CameraChoice::Automatic, settings::load_camera);
     let system_languages = i18n::system_languages();
     let locale = i18n::resolve(user.language, &system_languages);
     // The system's answer is passed in as a value; the source does not ask
@@ -99,6 +103,7 @@ fn open_window(
         whole_frame_picture: source.has_whole_frame_picture(),
         source: Box::new(source),
         user,
+        camera,
         save_path,
         // Asked here, once, before the window opens: on Linux the read may
         // wait for the portal up to its bound, and a read that ran out of
@@ -232,6 +237,27 @@ mod tests {
         ] {
             assert!(body.contains(expected), "open_window is: {body}");
         }
+    }
+
+    /// The chosen camera is read from the same file as the settings and
+    /// handed to the window in its parts, the one way it reaches the
+    /// keeper's spawn: the window reads no settings file itself.
+    #[test]
+    fn the_window_opens_with_the_stored_camera() {
+        let file = compact_outside_tests(include_str!("main.rs"));
+        let start = file.find("fnopen_window(").unwrap();
+        let body = &file[start..];
+        let expected = concat!(
+            "letcamera=save_path",
+            ".as_deref()",
+            ".map_or(CameraChoice::Automatic,settings::load_camera);"
+        );
+        assert!(body.contains(expected), "open_window is: {body}");
+        assert!(body.contains("camera,save_path,"), "open_window is: {body}");
+        let window = include_str!("window/app.rs");
+        let run = &window[window.find("pub fn run(").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        assert!(!run.contains("load_camera"), "run reads the file: {run}");
     }
 
     /// ADR-0021, "Who may feed": a process that may not feed is refused

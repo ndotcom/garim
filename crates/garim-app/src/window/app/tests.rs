@@ -12,7 +12,7 @@ use crate::keeper::{LoopSignals, PASS_LEASE, Started, TICK, Timing};
 use crate::pipeline::{self, Detect, Limits, Pipeline};
 use crate::settings::FaceLost;
 use crate::view_model::tray::Glyph;
-use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID, window_view};
+use crate::view_model::{AppName, Liveness, Row, STRIP_CLOSE_ID};
 use crate::window::test_support::{Tree, bounds, click, frame, frame_high, key, themed};
 use crate::window::tray::recording::{Record, Recording};
 use egui::accesskit::{Node, NodeId, Role};
@@ -87,7 +87,7 @@ fn spawn(source: Box<dyn LoopSource>, settings: pipeline::Settings) -> Keeper {
 
 /// The default settings, saved nowhere.
 fn unsaved() -> Saved {
-    Saved::new(UserSettings::default(), None)
+    Saved::new(UserSettings::default(), CameraChoice::Automatic, None)
 }
 
 /// A run that started in English with no system language reported, so
@@ -733,6 +733,7 @@ fn the_window_installs_the_theme_its_parts_carry() {
                 kind: CaptureErrorKind::Other,
             }),
             user: UserSettings::default(),
+            camera: CameraChoice::Automatic,
             save_path: None,
             fallback_theme: theme,
             whole_frame_picture: false,
@@ -816,7 +817,16 @@ fn covered_facts() -> Facts {
         reopening: false,
         access: None,
         loop_exists_or_starting: true,
+        cameras_listed: 0,
+        chosen_camera_not_found: false,
+        camera_outdated: false,
     }
+}
+
+/// The view of `facts` with the camera group hidden, as these tests need
+/// it unless they say otherwise.
+fn window_view(facts: &Facts) -> crate::view_model::StateView {
+    crate::view_model::window_view(facts, false)
 }
 
 #[test]
@@ -1127,9 +1137,15 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
         "_bound(platform::SYSTEM),..Timing::default()};"
     );
     let timing_at = body.find(timing).expect(&body);
-    let spawn_at = body.find("Keeper::spawn_with(").expect(&body);
+    let spawn_at = body.find("keeper_and_saved(stored,").expect(&body);
     assert!(timing_at < spawn_at, "{body}");
     assert!(body[spawn_at..].contains(",timing)?;"), "{body}");
+    // `keeper_and_saved` hands that timing to the keeper's spawn.
+    let start = file.find("fnkeeper_and_saved(").expect("keeper_and_saved");
+    let spawned = &file[start..];
+    let spawned = &spawned[..spawned.find("Ok((keeper").expect("its end")];
+    let spawn = "Keeper::spawn_with(source,settings,camera.clone(),timing)?;";
+    assert!(spawned.contains(spawn), "{spawned}");
 }
 
 /// An app on a [`NoCamera`] source whose keeper runs with `timing`, and the
@@ -1672,7 +1688,7 @@ fn written(path: &Path) -> Option<UserSettings> {
 /// An app with no camera whose settings are `user`, saved to `path`.
 fn saving(user: UserSettings, path: Option<std::path::PathBuf>) -> App {
     let mut app = app(System::Macos);
-    app.saved = Saved::new(user, path);
+    app.saved = Saved::new(user, CameraChoice::Automatic, path);
     app
 }
 
@@ -2328,7 +2344,7 @@ fn sub_tree(strings: &Strings, screen: Screen, facts: &Facts) -> Tree {
             (strings, &english_start()),
             screen,
             facts,
-            &UserSettings::default(),
+            (&UserSettings::default(), None),
         );
     })
 }
@@ -3012,7 +3028,7 @@ fn on_settings(user: UserSettings) -> (egui::Context, App, Starts) {
     let (mut app, seen) = remembering();
     // As `run` starts the keeper with the loaded settings.
     app.keeper.set_settings(user.pipeline(false));
-    app.saved = Saved::new(user, None);
+    app.saved = Saved::new(user, CameraChoice::Automatic, None);
     app.set_screen(&ctx, Screen::Settings);
     pass_of(&ctx, &mut app);
     (ctx, app, seen)
@@ -3120,7 +3136,11 @@ fn the_margin_group_shows_the_stored_choice() {
 fn choosing_a_margin_reaches_the_keeper_in_the_same_pass_and_the_file() {
     let scratch = Scratch::new("margin");
     let (ctx, mut app, seen) = on_settings(UserSettings::default());
-    app.saved = Saved::new(UserSettings::default(), Some(scratch.file()));
+    app.saved = Saved::new(
+        UserSettings::default(),
+        CameraChoice::Automatic,
+        Some(scratch.file()),
+    );
     choose_item(&ctx, &mut app, "settings-margin-snug");
     assert_eq!(app.saved.user, margin(CoverMargin::Snug));
     assert_eq!(
@@ -3582,7 +3602,7 @@ fn tab_to_the_about_row_scrolls_it_below_the_warning_strip() {
             (&strings, &start),
             Screen::Settings,
             &facts,
-            &user,
+            (&user, None),
         );
     };
     frame(&ctx, Vec::new(), &mut paint);
@@ -5435,7 +5455,14 @@ fn the_warning_strip_stays_above_the_scrolling_text() {
     let mut paint = |ui: &mut Ui| {
         let user = UserSettings::default();
         let strings = (&strings, &english_start());
-        paint_sub(ui, System::Macos, strings, Screen::About, &facts, &user);
+        paint_sub(
+            ui,
+            System::Macos,
+            strings,
+            Screen::About,
+            &facts,
+            (&user, None),
+        );
     };
     let before = frame(&ctx, Vec::new(), &mut paint);
     let strip = bounds(showing(&before, &warning).expect("no warning"));
@@ -6500,6 +6527,633 @@ fn under_the_refusal_dialog_the_settings_button_opens_nothing() {
     });
     frame(&run.ctx, vec![button(false)], |ui| run.app.both(ui));
     assert!(asked.borrow().is_empty(), "opened under the dialog");
+}
+
+// The camera picker.
+
+/// A source that lists `entries` (the first as the default when there are
+/// two or more), counts its listings, records the choice each start was
+/// handed ([`LoopSource::set_camera`]) and fails every start "not found".
+struct Cams {
+    entries: Vec<(&'static str, &'static str)>,
+    lists: Arc<AtomicU64>,
+    choices: Arc<Mutex<Vec<CameraChoice>>>,
+    current: CameraChoice,
+}
+
+impl LoopSource for Cams {
+    fn start(&mut self, _: pipeline::Settings) -> Result<Started, StageError> {
+        self.choices
+            .lock()
+            .expect("the choices")
+            .push(self.current.clone());
+        Err(StageError::capture(CaptureErrorKind::NotFound))
+    }
+
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.current = camera.clone();
+    }
+
+    fn cameras(&self) -> Option<crate::keeper::Listing> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        let entries: Vec<garim_capture::Device> = self
+            .entries
+            .iter()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect();
+        let default = (entries.len() > 1).then(|| entries[0].id.clone());
+        Some(crate::keeper::Listing { entries, default })
+    }
+}
+
+fn chosen_camera(id: &str, name: &str) -> CameraChoice {
+    CameraChoice::Chosen {
+        id: garim_capture::DeviceId(id.to_owned()),
+        name: name.to_owned(),
+    }
+}
+
+/// What a [`Cams`] app lets a test watch.
+struct CamsSeen {
+    lists: Arc<AtomicU64>,
+    choices: Arc<Mutex<Vec<CameraChoice>>>,
+}
+
+/// An app on a [`Cams`] source listing `entries`, its keeper spawned with
+/// `stored` as the stored choice (as `run` does with the file's), saving
+/// to `path`.
+fn cams_app(
+    entries: Vec<(&'static str, &'static str)>,
+    stored: CameraChoice,
+    path: Option<std::path::PathBuf>,
+) -> (App, CamsSeen) {
+    let seen = CamsSeen {
+        lists: Arc::new(AtomicU64::new(0)),
+        choices: Arc::default(),
+    };
+    let source = Box::new(Cams {
+        entries,
+        lists: Arc::clone(&seen.lists),
+        choices: Arc::clone(&seen.choices),
+        current: CameraChoice::Automatic,
+    });
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let keeper =
+        Keeper::spawn_with(source, settings(), stored.clone(), timing).expect("the keeper starts");
+    let app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        Saved::new(UserSettings::default(), stored, path),
+        false,
+    );
+    (app, seen)
+}
+
+/// Opens Settings and passes until a listing has been made and drawn.
+fn settings_listed(ctx: &egui::Context, app: &mut App) -> Tree {
+    app.set_screen(ctx, Screen::Settings);
+    pass_of(ctx, app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some(), "no listing was made");
+    pass_of(ctx, app)
+}
+
+const TWO: [(&str, &str); 2] = [("a", "Desk"), ("b", "Room")];
+
+#[test]
+fn choosing_a_camera_tells_the_keeper_and_saves() {
+    let scratch = Scratch::new("camera");
+    // Two cameras of one name: the second is labelled "Cam (2)", but its
+    // choice must carry the name as listed.
+    let twins = vec![("a", "Cam"), ("b", "Cam")];
+    let (mut app, seen) = cams_app(twins, CameraChoice::Automatic, Some(scratch.file()));
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let at = item_at(&ctx, &mut app, "Cam (2)");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.camera, chosen_camera("b", "Cam"));
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    assert_eq!(
+        crate::settings::load_camera(&scratch.file()),
+        chosen_camera("b", "Cam")
+    );
+    // Back on the main screen the next start is handed that choice.
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let choices = seen.choices.lock().expect("the choices").clone();
+    assert_eq!(choices, [chosen_camera("b", "Cam")]);
+}
+
+#[test]
+fn choosing_the_default_removes_the_key() {
+    let scratch = Scratch::new("camera-default");
+    let stored = chosen_camera("b", "Room");
+    crate::settings::save(&scratch.file(), &UserSettings::default(), &stored).expect("saved");
+    let (mut app, _) = cams_app(TWO.to_vec(), stored, Some(scratch.file()));
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let default = app
+        .strings
+        .with_camera_name("settings-camera-default-named", "Desk");
+    let at = item_at(&ctx, &mut app, &default);
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    let text = fs::read_to_string(scratch.file()).expect("the file");
+    assert!(!text.contains("camera"), "{text}");
+}
+
+/// A camera chosen in an earlier run comes in the window's parts: the
+/// keeper's first start is handed it, and a save of another setting writes
+/// it back rather than dropping it.
+#[test]
+fn a_stored_camera_survives_a_save_of_another_setting() {
+    let scratch = Scratch::new("camera-kept");
+    let stored = chosen_camera("b", "Room");
+    crate::settings::save(&scratch.file(), &UserSettings::default(), &stored).expect("saved");
+    let (choices, lists) = (Arc::default(), Arc::default());
+    let source: Box<dyn LoopSource> = Box::new(Cams {
+        entries: TWO.to_vec(),
+        lists,
+        choices: Arc::clone(&choices),
+        current: CameraChoice::Automatic,
+    });
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let user = UserSettings::default();
+    let parts = (source, user, stored.clone(), Some(scratch.file()));
+    let (keeper, saved) = keeper_and_saved(parts, false, timing).expect("the keeper starts");
+    let mut app = App::new(
+        keeper,
+        Strings::for_system(Locale::En, System::Macos),
+        english_start(),
+        recording(System::Macos).0,
+        None,
+        saved,
+        false,
+    );
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.start_error.is_some(), 100)
+            .is_some()
+    );
+    assert_eq!(
+        *choices.lock().expect("the choices"),
+        std::slice::from_ref(&stored)
+    );
+    app.choose(margin(CoverMargin::Snug), Instant::now());
+    logic_at(&ctx, &mut app, Some(true), Instant::now() + SAVE_AFTER);
+    assert_eq!(written(&scratch.file()), Some(margin(CoverMargin::Snug)));
+    assert_eq!(crate::settings::load_camera(&scratch.file()), stored);
+}
+
+/// A reader keeps a loop running on `started_on`, the window on Settings,
+/// the source listing [`TWO`].
+fn reading_on_settings(started_on: CameraChoice) -> Reading {
+    let count = Arc::new(Mutex::new(ReaderCount::Known(1)));
+    let (camera, driver) = (CameraSlot::default(), DriverSlot::default());
+    let clock = Arc::new(AtomicU64::new(0));
+    let source = Box::new(Listed(ReadingSource {
+        count: Arc::clone(&count),
+        camera: Arc::clone(&camera),
+        driver: Arc::clone(&driver),
+        clock: Arc::clone(&clock),
+        keep_unknown: false,
+        reopens: None,
+    }));
+    let timing = Timing {
+        pass_lease: RIG_LEASE,
+        ..Timing::default()
+    };
+    let keeper = Keeper::spawn_with(source, settings(), started_on.clone(), timing)
+        .expect("the keeper starts");
+    let saved = Saved::new(UserSettings::default(), started_on, None);
+    let strings = Strings::for_system(Locale::En, System::Macos);
+    let (desktop, _) = recording(System::Macos);
+    let mut app = App::new(
+        keeper,
+        strings,
+        english_start(),
+        desktop,
+        None,
+        saved,
+        false,
+    );
+    let record = tray_on(&mut app);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let running = app.keeper.wait_for_view(
+        |view| view.phase == crate::keeper::Phase::Running && view.readers == ReaderCount::Known(1),
+        100,
+    );
+    assert!(running.is_some(), "the loop never ran");
+    let mut run = Reading {
+        app,
+        count,
+        camera,
+        driver,
+        clock,
+        record,
+        ctx,
+    };
+    settings_listed(&run.ctx, &mut run.app);
+    run
+}
+
+/// A [`ReadingSource`] that also lists [`TWO`].
+struct Listed(ReadingSource);
+
+impl LoopSource for Listed {
+    fn start(&mut self, settings: pipeline::Settings) -> Result<Started, StageError> {
+        self.0.start_loop(settings, false, None)
+    }
+
+    fn cameras(&self) -> Option<crate::keeper::Listing> {
+        Cams {
+            entries: TWO.to_vec(),
+            lists: Arc::default(),
+            choices: Arc::default(),
+            current: CameraChoice::Automatic,
+        }
+        .cameras()
+    }
+}
+
+fn note_shown(run: &mut Reading) -> bool {
+    let note = run.app.strings.label("settings-camera-note-in-use");
+    pass_run(run).texts().contains(&note)
+}
+
+/// Default to a chosen camera: the reader keeps the loop on the default,
+/// so the note says the camera changes later.
+#[test]
+fn the_note_shows_only_while_a_running_loop_stands_on_another_choice() {
+    let mut run = reading_on_settings(CameraChoice::Automatic);
+    assert!(!note_shown(&mut run), "nothing was changed");
+    let at = item_at(&run.ctx, &mut run.app, "Room");
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert!(
+        run.app
+            .keeper
+            .wait_for_view(|view| view.camera_outdated, 100)
+            .is_some()
+    );
+    assert!(note_shown(&mut run));
+    // The reader still keeps the loop: it was not restarted.
+    assert_eq!(run.app.keeper.view().phase, crate::keeper::Phase::Running);
+}
+
+/// Chosen to the default, on a loop that started on the chosen camera.
+#[test]
+fn the_note_shows_after_a_chosen_camera_is_changed_back_to_the_default_while_a_reader_keeps_the_loop()
+ {
+    let mut run = reading_on_settings(chosen_camera("b", "Room"));
+    assert!(!note_shown(&mut run), "nothing was changed");
+    let default = run
+        .app
+        .strings
+        .with_camera_name("settings-camera-default-named", "Desk");
+    let at = item_at(&run.ctx, &mut run.app, &default);
+    click(&run.ctx, at, |ui| run.app.both(ui));
+    assert_eq!(run.app.saved.camera, CameraChoice::Automatic);
+    assert!(note_shown(&mut run));
+}
+
+/// The chosen camera's row on the main screen: its 카메라 선택 opens
+/// Settings with the camera group focused, by click and by Enter; not
+/// under a dialog.
+#[test]
+fn choose_camera_opens_settings_with_the_camera_group_focused() {
+    let label = |app: &App| app.strings.label("state-action-choose-camera");
+    let group = |app: &App| app.strings.label("settings-camera");
+    let stored = chosen_camera("z", "Gone");
+    let ctx = themed();
+    // A click.
+    let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
+    full(&ctx, &mut app, Some(true), false);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let tree = pass_of(&ctx, &mut app);
+    let (_, button) = node_of(&tree, Role::Button, &label(&app)).expect("no 카메라 선택");
+    click(&ctx, bounds(button).center(), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed > 0, 100);
+    assert!(listed.is_some());
+    pass_of(&ctx, &mut app);
+    let tree = pass_of(&ctx, &mut app);
+    let focus = tree.focus.as_ref().and_then(|node| node.label());
+    assert_eq!(focus, Some(group(&app).as_str()));
+    // Enter on the focused button.
+    let (mut app, _) = cams_app(TWO.to_vec(), stored.clone(), None);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.start_error.is_some(), 100)
+            .is_some()
+    );
+    let name = label(&app);
+    tab_to(&ctx, &mut app, &name);
+    frame(&ctx, key(Key::Enter), |ui| app.both(ui));
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// A click at `at` whose release comes in the first pass after `open`
+/// opened a dialog: the app's own guard is all that stands between the
+/// click and its action there, since egui blocks the layer under a modal
+/// only from the pass after the one that first shows it.
+fn click_as_a_dialog_opens(
+    ctx: &egui::Context,
+    app: &mut App,
+    at: Pos2,
+    open: impl FnOnce(&mut App),
+) {
+    let press = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(ctx, vec![Event::PointerMoved(at)], |ui| app.both(ui));
+    frame(ctx, vec![press(true)], |ui| app.both(ui));
+    open(app);
+    frame(ctx, vec![press(false)], |ui| app.both(ui));
+}
+
+#[test]
+fn choose_camera_on_the_strip_under_the_refusal_dialog_opens_nothing() {
+    let (mut app, _) = cams_app(TWO.to_vec(), chosen_camera("z", "Gone"), None);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let tree = pass_of(&ctx, &mut app);
+    let label = app.strings.label("state-action-choose-camera");
+    let (_, button) = node_of(&tree, Role::Button, &label).expect("no 카메라 선택");
+    // Opened just before the release: with no reader known, a pass's facts
+    // close the refused Quit's dialog after its drawing.
+    click_as_a_dialog_opens(&ctx, &mut app, bounds(button).center(), |app| {
+        app.refusal = Some(Refusal {
+            text: String::new(),
+            focus_pending: false,
+        });
+    });
+    assert_eq!(app.screen, Screen::Main);
+    assert!(!app.focus_camera_group, "a focus is pending");
+}
+
+#[test]
+fn a_camera_picked_under_the_confirm_dialog_is_not_applied() {
+    let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    let at = item_at(&ctx, &mut app, "Room");
+    click_as_a_dialog_opens(&ctx, &mut app, at, |app| {
+        app.confirm = Some(Confirm {
+            focus_pending: false,
+            shown_at: None,
+        });
+    });
+    assert_eq!(app.saved.camera, CameraChoice::Automatic);
+    // The keeper still holds the default: the next start is handed it.
+    app.confirm = None;
+    app.set_screen(&ctx, Screen::Main);
+    pass_of(&ctx, &mut app);
+    let failed = app
+        .keeper
+        .wait_for_view(|view| view.start_error.is_some(), 100);
+    assert!(failed.is_some(), "no start");
+    let choices = seen.choices.lock().expect("the choices").clone();
+    assert_eq!(choices, [CameraChoice::Automatic]);
+}
+
+#[test]
+fn a_list_is_asked_when_settings_opens_and_after_a_failed_start_and_never_on_a_timer() {
+    let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.start_error.is_some(), 100)
+            .is_some()
+    );
+    pass_of(&ctx, &mut app);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed == 1, 100);
+    assert!(listed.is_some(), "a failed start asked no list");
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(seen.lists.load(Ordering::SeqCst), 1, "listed on a timer");
+    app.set_screen(&ctx, Screen::Settings);
+    let listed = app
+        .keeper
+        .wait_for_view(|view| view.cameras_listed == 2, 100);
+    assert!(listed.is_some(), "opening Settings asked no list");
+    for _ in 0..5 {
+        pass_of(&ctx, &mut app);
+        assert!(app.keeper.wait_for_turn(GUARD));
+    }
+    assert_eq!(seen.lists.load(Ordering::SeqCst), 2, "listed on a timer");
+}
+
+/// Once a list was made, the keeper lists again by itself on an arrival:
+/// a failed start then asks none.
+#[test]
+fn a_failed_start_asks_a_list_only_while_none_was_made() {
+    let (mut app, seen) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    full(&ctx, &mut app, Some(true), false);
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.start_error.is_some(), 100)
+            .is_some()
+    );
+    pass_of(&ctx, &mut app);
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.cameras_listed == 1, 100)
+            .is_some()
+    );
+    // Another edge into a failed start, as after a retry that failed.
+    app.start_failed_seen = false;
+    pass_of(&ctx, &mut app);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(seen.lists.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_list_is_read_once_per_new_listing() {
+    let (app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    app.keeper.list_cameras();
+    assert!(
+        app.keeper
+            .wait_for_view(|view| view.cameras_listed == 1, 100)
+            .is_some()
+    );
+    let mut cameras = Cameras::default();
+    cameras.refresh(&app.keeper, 1);
+    assert!(cameras.list.is_some(), "a new listing was not read");
+    // Forgotten here: a read at the same count would bring it back.
+    cameras.list = None;
+    cameras.refresh(&app.keeper, 1);
+    assert!(cameras.list.is_none(), "read again at the same count");
+    cameras.refresh(&app.keeper, 2);
+    assert!(cameras.list.is_some(), "the next listing was not read");
+}
+
+/// The window drew this pass from its own snapshot of the list while the
+/// keeper already holds a newer one in another order: the click maps over
+/// the items drawn, never over a list read after them.
+#[test]
+fn a_click_maps_over_the_items_drawn_in_that_pass_when_a_new_list_lands() {
+    let (mut app, _) = cams_app(TWO.to_vec(), CameraChoice::Automatic, None);
+    let ctx = themed();
+    settings_listed(&ctx, &mut app);
+    // The snapshot the window draws: the two cameras the other way round.
+    let reversed = crate::keeper::camera_list(crate::keeper::Listing {
+        entries: TWO
+            .iter()
+            .rev()
+            .map(|(id, name)| garim_capture::Device {
+                id: garim_capture::DeviceId((*id).to_owned()),
+                name: (*name).to_owned(),
+            })
+            .collect(),
+        default: None,
+    });
+    app.cameras.list = Some(Arc::new(reversed));
+    let at = item_at(&ctx, &mut app, "Room");
+    click(&ctx, at, |ui| app.both(ui));
+    assert_eq!(app.saved.camera, chosen_camera("b", "Room"));
+}
+
+/// The text of `source` above its test module: the lines before the first
+/// `#[cfg(test)]` that a `mod tests` follows (a test-only item elsewhere,
+/// such as a `#[cfg(test)]` constant, does not end the scan). Read by
+/// lines, so a checkout with CRLF line ends reads the same.
+fn code_above_the_test_module(source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let module = (0..lines.len()).find(|&at| {
+        lines[at].trim() == "#[cfg(test)]"
+            && lines[at + 1..]
+                .iter()
+                .map(|line| line.trim())
+                .find(|line| !line.is_empty())
+                .is_some_and(|next| next.starts_with("mod tests"))
+    });
+    lines[..module.unwrap_or(lines.len())].join("\n")
+}
+
+/// Every log call in `code`, from its macro to its closing `);`: each
+/// `tracing::` macro, and, when the file imports from `tracing`, each of
+/// the level macros called without the prefix.
+fn log_calls(code: &str) -> Vec<&str> {
+    let macros = [
+        "trace!(", "debug!(", "info!(", "warn!(", "error!(", "event!(",
+    ];
+    let imports = code.contains("use tracing::");
+    let mut calls = Vec::new();
+    for name in macros {
+        for (at, _) in code.match_indices(name) {
+            let before = &code[..at];
+            let ident = |c: char| c.is_alphanumeric() || c == '_';
+            let qualified = before.ends_with("tracing::");
+            let bare = !before.ends_with("::") && !before.ends_with(ident);
+            if qualified || (bare && imports) {
+                let call = &code[at..];
+                calls.push(&call[..call.find(");").unwrap_or(call.len())]);
+            }
+        }
+    }
+    calls
+}
+
+/// Whether `word` appears in `text` as a whole identifier.
+fn names(text: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word)
+        .any(|(at, _)| !text[..at].ends_with(ident) && !text[at + word.len()..].starts_with(ident))
+}
+
+/// Read from the source text, so it catches what is written in a log call
+/// itself: a field or a placeholder named after a camera's id, name, label,
+/// list or choice (`?name`, `%label`, `{label}`, `name = ..`), and a
+/// positional `{}`, `{:?}` or `{:#?}` in a call that mentions one of those
+/// words, through `tracing::` or, where the file imports from `tracing`,
+/// a bare level macro; and `dbg!`. It cannot see a value renamed before it
+/// is logged, a string formatted elsewhere and logged under another name,
+/// a log call in another file, or `Debug` of a type that holds a name. Of
+/// those types, only the group's items are checked here for having no
+/// derived `Debug`.
+#[test]
+fn no_log_line_formats_a_camera_name_or_id_in_the_window() {
+    let sources = [
+        include_str!("../app.rs"),
+        include_str!("../pass.rs"),
+        include_str!("../main_view.rs"),
+        include_str!("../settings_view.rs"),
+        include_str!("../../settings.rs"),
+        include_str!("../../view_model.rs"),
+    ];
+    let forbidden = [
+        "camera", "cameras", "choice", "entry", "label", "labels", "name", "items", "list",
+        "stored", "id",
+    ];
+    for source in sources {
+        let code = code_above_the_test_module(source);
+        for call in log_calls(&code) {
+            let positional = ["{}", "{:?}", "{:#?}"].iter().any(|p| call.contains(p));
+            for word in forbidden {
+                let formatted = [format!("?{word}"), format!("%{word}"), format!("{{{word}")];
+                for pattern in formatted {
+                    assert!(!call.contains(&pattern), "{call}");
+                }
+                assert!(!call.contains(&format!("{word} =")), "{call}");
+                assert!(!(positional && names(call, word)), "{call}");
+            }
+        }
+        assert!(!code.contains("dbg!("));
+    }
+    // The group's items hold labels made from names: no `Debug` to print.
+    let view_model = include_str!("../../view_model.rs");
+    let at = view_model
+        .find("pub struct CameraItems")
+        .expect("the items");
+    let before = &view_model[..at];
+    let doc_and_attributes = &before[before.len().saturating_sub(300)..];
+    assert!(
+        !doc_and_attributes.contains("derive"),
+        "{doc_and_attributes}"
+    );
 }
 
 /// Tab visits the bar first (on macOS its one stop is Settings; the close

@@ -38,7 +38,14 @@
 //!   to the tray, and once in `on_exit`, which every orderly end reaches.
 //!   A failed write is not retried on a timer: it waits for the next
 //!   choice, hide or exit, and one warning (the error's kind, never the
-//!   path) is logged per run of failures.
+//!   path) is logged per run of failures. A camera chosen in Settings goes
+//!   the same way ([`Keeper::set_camera`], then the file's `camera` key).
+//! - The keeper's list of cameras is read once per listing it made, and
+//!   asked for only when Settings is entered and on a failed start while
+//!   no listing was made, never on a timer. In a Settings pass the list is
+//!   read and the camera group's items built once, at the top, and the
+//!   items drawn are the ones a click is mapped over. No camera's id, name
+//!   or label is logged.
 //! - Settings and About replace the main view in the same window
 //!   ([`Screen`]); only [`App::set_screen`] changes the screen. While one
 //!   of them is shown, the window asks the keeper for no loop, as a
@@ -63,24 +70,27 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
-use crate::keeper::{CameraChoice, Keeper, LoopSource, RetryCause, Timing};
+use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
 use crate::platform::{self, Address, NoTray, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
 use crate::view_model::tray::{CloseAction, TrayPresence, close_action, quit_allowed, tray_view};
-use crate::view_model::{Facts, Liveness, Readers, window_view};
+use crate::view_model::{self, CameraItems, Facts, Liveness, Readers, window_view};
 use crate::window::about_view::{self, about_view};
 use crate::window::chrome::{self, Bar, BarOutput};
 use crate::window::controls::{EmojiPictures, controls};
 use crate::window::main_view::{MainOutput, main_view};
 use crate::window::pass::{PassOutput, Preview};
-use crate::window::settings_view::{self, SettingsOutput, StartLanguage, settings_view};
+use crate::window::settings_view::{
+    self, CameraSection, SettingsOutput, StartLanguage, settings_view,
+};
 use crate::window::tray::{Shown, TRAY_POLL, TrayEvent, TrayHandle, TrayState};
 
 /// How often a shown window asks for a pass when nothing else wakes it:
@@ -133,6 +143,10 @@ pub struct Parts {
     /// The user's settings: the first loop starts with them, and the
     /// controls show and change them.
     pub user: UserSettings,
+    /// The camera chosen in an earlier run ([`crate::settings::load_camera`]):
+    /// the keeper is spawned with it, so the first start opens it, and the
+    /// window keeps it so a save of another choice writes it back.
+    pub camera: CameraChoice,
     /// Where a choice is saved; `None` saves nothing (no configuration
     /// directory, or a run that must not write).
     pub save_path: Option<PathBuf>,
@@ -185,12 +199,8 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 stall_bound: platform::stall_bound(platform::SYSTEM),
                 ..Timing::default()
             };
-            let keeper = Keeper::spawn_with(
-                parts.source,
-                parts.user.pipeline(parts.whole_frame_picture),
-                CameraChoice::Automatic,
-                timing,
-            )?;
+            let stored = (parts.source, parts.user, parts.camera, parts.save_path);
+            let (keeper, saved) = keeper_and_saved(stored, parts.whole_frame_picture, timing)?;
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
@@ -199,7 +209,6 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 system: platform::SYSTEM,
                 open: Box::new(platform::open),
             };
-            let saved = Saved::new(parts.user, parts.save_path);
             let language = StartLanguage {
                 running: parts.strings.locale(),
                 system: parts.system_languages,
@@ -257,6 +266,25 @@ impl Failed {
             | eframe::Error::AppCreation(_) => false,
         }
     }
+}
+
+/// The keeper spawned on `source` with `user`'s settings and the stored
+/// `camera`, so the first start opens it, and the settings' way to the
+/// file at `path` holding that same camera, so a save of another choice
+/// writes it back. Fails as [`Keeper::spawn_with`] does.
+fn keeper_and_saved(
+    (source, user, camera, path): (
+        Box<dyn LoopSource>,
+        UserSettings,
+        CameraChoice,
+        Option<PathBuf>,
+    ),
+    whole_frame_picture: bool,
+    timing: Timing,
+) -> Result<(Keeper, Saved), garim_core::StageError> {
+    let settings = user.pipeline(whole_frame_picture);
+    let keeper = Keeper::spawn_with(source, settings, camera.clone(), timing)?;
+    Ok((keeper, Saved::new(user, camera, path)))
 }
 
 /// The creator's first step: the window is open from here on.
@@ -354,6 +382,9 @@ impl Screen {
 /// The user's settings and their way to the settings file.
 struct Saved {
     user: UserSettings,
+    /// The chosen camera, kept beside `user` and written with it
+    /// ([`settings::save`]); the keeper has its own copy.
+    camera: CameraChoice,
     path: Option<PathBuf>,
     /// A choice is not yet in the file.
     unsaved: bool,
@@ -366,9 +397,10 @@ struct Saved {
 }
 
 impl Saved {
-    fn new(user: UserSettings, path: Option<PathBuf>) -> Saved {
+    fn new(user: UserSettings, camera: CameraChoice, path: Option<PathBuf>) -> Saved {
         Saved {
             user,
+            camera,
             path,
             unsaved: false,
             due: None,
@@ -384,13 +416,29 @@ impl Saved {
             return false;
         }
         self.user = next;
+        self.owe_write(now);
+        true
+    }
+
+    /// Takes `next` as the user's camera at `now`, as [`Saved::choose`]
+    /// takes settings; whether it differs from the camera held.
+    fn choose_camera(&mut self, next: &CameraChoice, now: Instant) -> bool {
+        if *next == self.camera {
+            return false;
+        }
+        self.camera = next.clone();
+        self.owe_write(now);
+        true
+    }
+
+    /// A choice changed at `now`: a write is owed once it has stood.
+    fn owe_write(&mut self, now: Instant) {
         self.unsaved = true;
         self.due = Some(now + SAVE_AFTER);
         if self.path.is_none() && !self.no_path_told {
             self.no_path_told = true;
             tracing::warn!("no configuration directory; choices are not saved");
         }
-        true
     }
 
     /// Writes when a choice has stood for [`SAVE_AFTER`] at `now`.
@@ -414,7 +462,7 @@ impl Saved {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        match settings::save(path, &self.user) {
+        match settings::save(path, &self.user, &self.camera) {
             Ok(()) => {
                 self.unsaved = false;
                 self.failing = false;
@@ -476,6 +524,41 @@ struct App {
     /// The widget that had the keyboard focus at the end of the last drawn
     /// pass; Escape goes back only when it is `None`.
     focused_at_end: Option<Id>,
+    /// The keeper's list of cameras as last read.
+    cameras: Cameras,
+    /// 카메라 선택 opened Settings: the camera group takes the keyboard
+    /// focus once a pass has drawn it. Cleared on leaving Settings and on
+    /// hiding.
+    focus_camera_group: bool,
+    /// The last facts said a start failed: a list is asked on the edge
+    /// into a failed start, while none was made.
+    start_failed_seen: bool,
+}
+
+/// The keeper's list of cameras as the window last read it, and the
+/// [`LoopView::cameras_listed`](crate::keeper::LoopView::cameras_listed)
+/// count it was read at. No `Debug`: the list holds ids and names.
+#[derive(Default)]
+struct Cameras {
+    list: Option<Arc<CameraList>>,
+    seen: u64,
+}
+
+impl Cameras {
+    /// Reads the keeper's list when `listed` says a new one was made since
+    /// the last read: once per listing, not once per pass (a short lock).
+    fn refresh(&mut self, keeper: &Keeper, listed: u64) {
+        if listed != self.seen {
+            self.list = keeper.cameras();
+            self.seen = listed;
+        }
+    }
+
+    /// Whether Settings shows its camera group for `stored`
+    /// ([`view_model::camera_group`]).
+    fn group_shown(&self, stored: &CameraChoice) -> bool {
+        view_model::camera_group(self.list.as_deref(), self.seen > 0, stored)
+    }
 }
 
 impl App {
@@ -510,6 +593,9 @@ impl App {
             screen: Screen::Main,
             left_main: false,
             focused_at_end: None,
+            cameras: Cameras::default(),
+            focus_camera_group: false,
+            start_failed_seen: false,
         }
     }
 
@@ -525,7 +611,13 @@ impl App {
         if next != Screen::Settings {
             self.confirm = None;
         }
+        // Settings shows the camera group from a list: one is asked for
+        // whenever Settings is entered, never on a timer.
+        if next == Screen::Settings && self.screen != Screen::Settings {
+            self.keeper.list_cameras();
+        }
         self.refocus_face_lost = false;
+        self.focus_camera_group = false;
         self.screen = next;
         ctx.memory_mut(|memory| {
             if let Some(id) = memory.focused() {
@@ -538,7 +630,13 @@ impl App {
     /// One full pass at `now`: the preview's pass, the window painted from
     /// its output, then what the user did. Returns the output painted.
     fn draw(&mut self, ui: &mut Ui, now: (Instant, SystemTime)) -> PassOutput {
-        let shown = self.preview.pass(ui.ctx(), &self.keeper, now);
+        let (keeper, cameras, stored) = (&self.keeper, &mut self.cameras, &self.saved.camera);
+        // The camera-format row offers 카메라 선택 only where Settings would
+        // show the group, read from this pass's view of the keeper.
+        let shown = self.preview.pass_with(ui.ctx(), keeper, now, |view| {
+            cameras.refresh(keeper, view.cameras_listed);
+            cameras.group_shown(stored)
+        });
         let choices = (&self.saved.user, &mut self.pictures);
         let (bar, main, chosen) = paint(ui, self.system, &self.strings, &shown, choices);
         if main.strip_closed {
@@ -565,6 +663,9 @@ impl App {
         if main.open_camera_settings && !self.dialog_open() {
             (self.open)(Address::CameraSettings);
         }
+        if main.choose_camera && !self.dialog_open() {
+            self.open_camera_group(ui.ctx());
+        }
         if bar.settings_clicked && self.refusal.is_none() {
             self.set_screen(ui.ctx(), Screen::Settings);
         }
@@ -578,6 +679,22 @@ impl App {
             self.keeper
                 .set_settings(next.pipeline(self.whole_frame_picture));
         }
+    }
+
+    /// The user chose the camera `next` at `now`, as [`App::choose`]: the
+    /// keeper has it in this pass ([`Keeper::set_camera`]), the file once
+    /// it has stood.
+    fn choose_camera(&mut self, next: CameraChoice, now: Instant) {
+        if self.saved.choose_camera(&next, now) {
+            self.keeper.set_camera(next);
+        }
+    }
+
+    /// 카메라 선택: Settings, with the camera group to take the keyboard
+    /// focus (which also brings it into view) once a pass has drawn it.
+    fn open_camera_group(&mut self, ctx: &egui::Context) {
+        self.set_screen(ctx, Screen::Settings);
+        self.focus_camera_group = true;
     }
 
     /// What `logic` does at `now`, with and without a window: the keeper is
@@ -697,9 +814,29 @@ impl App {
             self.preview.idle(&self.keeper, Some(false));
         }
         let facts = self.preview.unseen_facts(&self.keeper, now);
+        // The list is read, and the group's items built, once in this pass:
+        // the view draws them and a click is mapped over the very same
+        // items, so a list landing between the two cannot shift a pick.
+        self.cameras.refresh(&self.keeper, facts.cameras_listed);
+        let items = (self.screen == Screen::Settings
+            && self.cameras.group_shown(&self.saved.camera))
+        .then(|| {
+            let list = self.cameras.list.as_deref();
+            settings_view::camera_items(&self.strings, list, &self.saved.camera)
+        });
+        // The loop that runs was started on another choice than the stored
+        // one. `loop_exists_or_starting` stands for the keeper's
+        // `Phase::Running` here: while a start runs, nothing is outdated.
+        let note = facts.loop_exists_or_starting && facts.camera_outdated;
+        let camera = items.as_ref().map(|items| CameraSection { items, note });
         let user = self.saved.user;
         let strings = (&self.strings, &self.language);
-        let (bar, list, asked) = paint_sub(ui, self.system, strings, self.screen, &facts, &user);
+        let (screen, shown) = (self.screen, (&user, camera));
+        let (bar, list, asked) = paint_sub(ui, self.system, strings, screen, &facts, shown);
+        if items.is_some() && std::mem::take(&mut self.focus_camera_group) {
+            let group = settings_view::camera_group();
+            ui.ctx().memory_mut(|memory| memory.request_focus(group));
+        }
         let blocked = self.dialog_open();
         if bar.close_clicked {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -711,7 +848,7 @@ impl App {
         self.refusal_dialog(ui.ctx());
         self.confirm_dialog(ui.ctx(), now);
         if !blocked {
-            self.take_settings(ui.ctx(), list, now);
+            self.take_settings(ui.ctx(), list, items.as_ref(), now);
             if let Some(address) = asked {
                 (self.open)(address);
             }
@@ -729,8 +866,20 @@ impl App {
     /// Applies what the user did in the Settings list at `now`: a choice as
     /// the controls' choices are applied, 그대로 보여주기 as a question
     /// (shown from the next pass, which is asked for now), the 가림 정보 row
-    /// as a move to About.
-    fn take_settings(&mut self, ctx: &egui::Context, list: SettingsOutput, now: Instant) {
+    /// as a move to About, a camera picked in the group as the choice of
+    /// `items` (the items drawn in this pass) at its index.
+    fn take_settings(
+        &mut self,
+        ctx: &egui::Context,
+        list: SettingsOutput,
+        items: Option<&CameraItems>,
+        now: Instant,
+    ) {
+        let picked = list.camera.zip(items);
+        if let Some(choice) = picked.and_then(|(index, items)| view_model::choice_at(index, items))
+        {
+            self.choose_camera(choice, now);
+        }
         if let Some(next) = list.chosen {
             self.choose(next, now);
         }
@@ -788,6 +937,7 @@ impl App {
         self.refusal = None;
         self.confirm = None;
         self.refocus_face_lost = false;
+        self.focus_camera_group = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.preview.idle(&self.keeper, Some(false));
         self.saved.flush();
@@ -884,6 +1034,14 @@ impl App {
         if facts.readers != Readers::Reading {
             self.refusal = None;
         }
+        // A start that has just failed may be a chosen camera's, or a
+        // format the camera group could help with: a list is asked once,
+        // and only while none was made (the keeper lists again by itself
+        // on a camera's arrival after the first).
+        if facts.start_failed && !self.start_failed_seen && facts.cameras_listed == 0 {
+            self.keeper.list_cameras();
+        }
+        self.start_failed_seen = facts.start_failed;
         let Some(tray) = self.tray.as_mut() else {
             self.allow_reader_starts(false);
             return;
@@ -1164,6 +1322,7 @@ fn take_command_comma(ui: &Ui) -> bool {
 /// shows `user`, with the 언어 note decided against `language`. Returns
 /// what the user did in the bar, in the Settings list (nothing on About),
 /// and the address whose About row was activated (nothing on Settings).
+/// Settings shows the camera group first when `camera` is given.
 /// Paints nothing below the bar for [`Screen::Main`], which is
 /// never passed.
 fn paint_sub(
@@ -1172,7 +1331,7 @@ fn paint_sub(
     (strings, language): (&Strings, &StartLanguage),
     screen: Screen,
     facts: &Facts,
-    user: &UserSettings,
+    (user, camera): (&UserSettings, Option<CameraSection<'_>>),
 ) -> (BarOutput, SettingsOutput, Option<Address>) {
     chrome::frame(ui, system);
     let title_id = match screen {
@@ -1182,7 +1341,8 @@ fn paint_sub(
     let title = strings.label(title_id);
     let bar = chrome::top_bar(ui, system, strings, Bar::Sub { title: &title });
     chrome::resize_zones(ui, system);
-    let view = window_view(facts);
+    // Only the warning is read: the camera group changes no warning.
+    let view = window_view(facts, false);
     let warning = view
         .bare_output_warning()
         .map(|message| strings.text(message));
@@ -1195,7 +1355,7 @@ fn paint_sub(
             ui.set_min_size(ui.available_size());
             match screen {
                 Screen::Settings => (
-                    settings_view(ui, strings, user, language, warning.as_deref()),
+                    settings_view(ui, strings, (user, camera), language, warning.as_deref()),
                     None,
                 ),
                 Screen::About => (
