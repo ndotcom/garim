@@ -41,11 +41,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    Keeper, LoopSignals, LoopSource, LoopView, PASS_LEASE, Phase, READER_START_SPACING, RetryCause,
-    RetryHandle, START_ALLOWANCE, StartError, Started, TICK, Timing,
+    CameraChoice, Keeper, Listing, LoopSignals, LoopSource, LoopView, PASS_LEASE, Phase,
+    READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError, Started, TICK,
+    Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
-use garim_capture::Access;
+use garim_capture::{Access, Device, DeviceId};
 use garim_core::{
     CaptureErrorKind, FaceLostSetting, FrameSize, PolicyOutput, Recovery, Stage, StageError,
 };
@@ -145,6 +146,18 @@ struct Faults {
     /// The rig leaves the keeper's reader starts off, as a host with no
     /// tray does; otherwise it allows them (see [`rig_faulty`]).
     reader_starts_off: bool,
+    /// The camera choice the keeper is spawned with; `Automatic` without.
+    camera: Option<CameraChoice>,
+    /// What the source's `cameras` lists: these cameras, the first as the
+    /// default; `None` without, as a source that lists none.
+    listing: Option<Arc<Mutex<Vec<Device>>>>,
+    /// The source's `cameras` panics while the flag is set.
+    listing_panics: Option<Arc<AtomicBool>>,
+    /// The source's `cameras` waits at this gate first.
+    listing_hold: Option<Gate>,
+    /// The source's `readers` waits at this gate once the flag is set,
+    /// before it reads: a turn held after its look.
+    readers_hold: Option<(Gate, Arc<AtomicBool>)>,
 }
 
 type Asks = Arc<dyn Fn(u64) -> Option<Access> + Send + Sync>;
@@ -192,6 +205,10 @@ struct FakeSource {
     dropped: mpsc::Sender<()>,
     /// The offset of the keeper's clock from the rig's fixed start instant.
     clock: Clock,
+    /// The choice given before each start, in order.
+    choices: Arc<Mutex<Vec<CameraChoice>>>,
+    /// How many times `cameras` was called.
+    listed: Arc<AtomicU64>,
 }
 
 /// The offset of the keeper's clock from the rig's fixed start instant,
@@ -349,7 +366,29 @@ impl LoopSource for FakeSource {
         *self.faults.access.lock().unwrap()
     }
 
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.choices.lock().unwrap().push(camera.clone());
+    }
+
+    fn cameras(&self) -> Option<Listing> {
+        self.listed.fetch_add(1, Ordering::SeqCst);
+        if let Some(gate) = &self.faults.listing_hold {
+            gate.wait();
+        }
+        if let Some(armed) = &self.faults.listing_panics {
+            assert!(!armed.load(Ordering::SeqCst), "scripted listing panic");
+        }
+        let entries = self.faults.listing.as_ref()?.lock().unwrap().clone();
+        let default = entries.first().map(|device| device.id.clone());
+        Some(Listing { entries, default })
+    }
+
     fn readers(&self) -> Option<ReaderCount> {
+        if let Some((gate, armed)) = &self.faults.readers_hold
+            && armed.load(Ordering::SeqCst)
+        {
+            gate.wait();
+        }
         if let Some(armed) = &self.faults.demand_panics {
             assert!(!armed.load(Ordering::SeqCst), "scripted readers panic");
         }
@@ -427,6 +466,8 @@ struct Rig {
     /// The keeper's clock reads `base + clock`.
     base: Instant,
     clock: Clock,
+    choices: Arc<Mutex<Vec<CameraChoice>>>,
+    listed: Arc<AtomicU64>,
 }
 
 fn rig_with(attempts: Attempts, setups: Setups, initial: Settings) -> Rig {
@@ -450,6 +491,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
     let retry = Retry::default();
     let (dropped, source_dropped) = mpsc::channel();
     let clock = Clock::default();
+    let choices = Arc::new(Mutex::new(Vec::new()));
+    let listed = Arc::new(AtomicU64::new(0));
     let source = FakeSource {
         attempts,
         setups,
@@ -461,6 +504,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         retry: retry.clone(),
         dropped,
         clock: Arc::clone(&clock),
+        choices: Arc::clone(&choices),
+        listed: Arc::clone(&listed),
     };
     let offset = Arc::clone(&clock);
     let base = Instant::now();
@@ -469,7 +514,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         reader_start_spacing: faults.spacing.unwrap_or(READER_START_SPACING),
         ..Timing::default()
     };
-    let keeper = Keeper::spawn_with(Box::new(source), initial, timing).unwrap();
+    let camera = faults.camera.clone().unwrap_or(CameraChoice::Automatic);
+    let keeper = Keeper::spawn_with(Box::new(source), initial, camera, timing).unwrap();
     if !faults.reader_starts_off {
         keeper.allow_reader_starts(true);
     }
@@ -486,6 +532,8 @@ fn rig_faulty(attempts: Attempts, setups: Setups, initial: Settings, faults: Fau
         source_dropped,
         base,
         clock,
+        choices,
+        listed,
     }
 }
 
@@ -698,6 +746,12 @@ impl Drop for Rig {
             gate.open();
         }
         if let Some(gate) = &self.faults.access_hold {
+            gate.open();
+        }
+        if let Some((gate, _)) = &self.faults.readers_hold {
+            gate.open();
+        }
+        if let Some(gate) = &self.faults.listing_hold {
             gate.open();
         }
         for feed in &mut self.taken {
@@ -3596,4 +3650,500 @@ fn a_released_loop_is_not_restarted_for_a_reader_while_reader_starts_are_disallo
     rig.turns(3);
     assert_eq!(rig.starts(), 1, "restarted for a reader unallowed");
     assert_eq!(rig.view().phase, Phase::Idle);
+}
+
+// The camera choice: the source records the choice it was given before each
+// start (`set_camera`) and lists what the faults give (`cameras`).
+
+fn chosen(id: &str) -> CameraChoice {
+    CameraChoice::Chosen {
+        id: DeviceId(id.to_owned()),
+        name: format!("Camera {id}"),
+    }
+}
+
+fn device(id: &str) -> Device {
+    Device {
+        id: DeviceId(id.to_owned()),
+        name: format!("Camera {id}"),
+    }
+}
+
+impl Rig {
+    /// The choices the starts were given, in order.
+    fn choices(&self) -> Vec<CameraChoice> {
+        self.choices.lock().unwrap().clone()
+    }
+
+    /// How many times the source was asked for its cameras.
+    fn listed(&self) -> u64 {
+        self.listed.load(Ordering::SeqCst)
+    }
+
+    /// Stores `camera` as the choice, failing if the call waits.
+    fn choose(&self, camera: CameraChoice) {
+        self.answers(move |keeper| keeper.set_camera(camera));
+    }
+
+    /// Asks for a list, failing if the call waits.
+    fn list(&self) {
+        self.answers(Keeper::list_cameras);
+    }
+}
+
+/// A rig spawned with `camera`, with `faults` besides.
+fn choosing(camera: CameraChoice, faults: Faults) -> Rig {
+    rig_with_faults(Faults {
+        camera: Some(camera),
+        ..faults
+    })
+}
+
+/// Makes the last loop's capture report `error` and waits until its status
+/// says that error stands.
+fn break_with(rig: &mut Rig, error: StageError) {
+    let Stage::Capture(kind) = error.stage else {
+        panic!("not a capture error");
+    };
+    rig.last_feed().fail(error);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing == Some(kind))
+    });
+}
+
+#[test]
+fn a_start_is_given_the_choice_it_was_spawned_with() {
+    let mut rig = choosing(
+        chosen("a"),
+        Faults {
+            demand: Some(Arc::new(Mutex::new(ReaderCount::Known(1)))),
+            ..Faults::default()
+        },
+    );
+    rig.running(1);
+    rig.feed();
+    assert_eq!(rig.choices(), [chosen("a")]);
+}
+
+#[test]
+fn the_choice_reaches_the_next_start_not_a_running_loop() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a healthy loop was restarted");
+    assert_eq!(rig.view().phase, Phase::Running);
+    rig.keeper().not_shown();
+    rig.stopped();
+    rig.show();
+    rig.running(2);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn setting_the_same_choice_again_counts_no_retry() {
+    let rig = failed_with(ABSENT);
+    rig.choose(CameraChoice::Automatic);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "the same choice re-armed the start");
+    let rig = rig_faulty(
+        failing_once_with(ABSENT),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            camera: Some(chosen("a")),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    rig.wait(|view| view.start_error.is_some());
+    rig.choose(chosen("a"));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "an equal choice re-armed the start");
+}
+
+#[test]
+fn choosing_another_camera_rearms_a_start_that_failed() {
+    let rig = failed_with(BUSY);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    rig.choose(chosen("b"));
+    rig.running(1);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn a_choice_changed_while_no_loop_is_wanted_starts_when_one_is_wanted() {
+    let rig = rig();
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 0, "a choice opened a camera nobody wants");
+    rig.show();
+    rig.running(1);
+    rig.turns(2);
+    assert_eq!(rig.choices(), [chosen("b")]);
+}
+
+#[test]
+fn choosing_restarts_a_broken_loop_on_an_outdated_choice_when_shown() {
+    let mut rig = rig();
+    rig.standing_on(NOT_FOUND);
+    rig.choose(chosen("b"));
+    let view = rig.running(2);
+    assert_eq!(view.start_error, None, "the stop recorded a failure");
+    assert_eq!(rig.reopens(), [], "the choice was sent as a reopen");
+    assert_eq!(rig.closed(), 1);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+/// A loop a reader keeps while the window is hidden, standing on "not
+/// found", gets a new choice: no event reaches it as a reopen, and the
+/// window's return then stops it and starts one on the new choice.
+fn outdated_loop_left_alone_while_hidden(rig: &Rig) {
+    rig.choose(chosen("b"));
+    rig.retry(RetryCause::Device);
+    rig.retry(RetryCause::Permission);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "an event reopened an outdated choice");
+    assert_eq!((rig.starts(), rig.view().phase), (1, Phase::Running));
+    rig.show();
+    rig.running(2);
+    assert_eq!(rig.reopens(), []);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn a_broken_loop_on_an_outdated_choice_is_left_alone_while_not_shown() {
+    // A source that answers the reader count.
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    break_with(&mut rig, NOT_FOUND);
+    outdated_loop_left_alone_while_hidden(&rig);
+    // A source that does not: the loop's signals keep it.
+    let mut rig = rig_with_faults(signals_reader());
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.wait(|view| view.readers == ReaderCount::Known(1));
+    rig.keeper().not_shown();
+    rig.turns(2);
+    assert_eq!(rig.view().phase, Phase::Running);
+    break_with(&mut rig, NOT_FOUND);
+    outdated_loop_left_alone_while_hidden(&rig);
+}
+
+#[test]
+fn a_user_retry_merged_with_a_device_event_after_the_choice_changed_stops_and_starts_fresh() {
+    let (mut rig, gate, armed) = holdable();
+    rig.standing_on(NOT_FOUND);
+    armed.store(true, Ordering::SeqCst);
+    gate.wait_entered();
+    rig.choose(chosen("b"));
+    rig.retry(RetryCause::Device);
+    gate.open();
+    rig.running(2);
+    assert_eq!(rig.reopens(), [], "the merged retry was sent as a reopen");
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn choosing_a_camera_does_not_restart_a_healthy_loop_a_reader_keeps() {
+    let mut rig = reader_rig(ReaderCount::Known(1));
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    assert_eq!((rig.starts(), rig.closed()), (1, 0));
+    assert_eq!(rig.view().phase, Phase::Running);
+}
+
+#[test]
+fn a_loop_that_breaks_after_a_change_made_while_healthy_waits_for_the_user() {
+    let mut rig = rig();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    break_with(&mut rig, NOT_FOUND);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "an arrival reopened an outdated choice");
+    assert_eq!(rig.starts(), 1);
+    rig.retry(RetryCause::User);
+    rig.running(2);
+    assert_eq!(rig.reopens(), []);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+#[test]
+fn a_loop_on_the_stored_choice_reopens_as_before() {
+    let mut rig = choosing(chosen("a"), Faults::default());
+    rig.standing_on(NOT_FOUND);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+    rig.choose(chosen("a"));
+    rig.retry(RetryCause::User);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device, RetryCause::User]);
+    assert_eq!((rig.starts(), rig.view().generation), (1, 1));
+}
+
+#[test]
+fn a_choice_set_during_a_start_rearms_or_restarts() {
+    // The start fails: it is re-armed and starts on the new choice.
+    let rig = rig_attempting(holding_then_failing_with(BUSY));
+    rig.show();
+    rig.gate.wait_entered();
+    rig.choose(chosen("b"));
+    rig.gate.open();
+    rig.running(1);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+    // The start succeeds on the old choice and later stands on an error:
+    // an arrival reaches it as nothing, the user's retry starts fresh.
+    let mut rig = rig_attempting(Arc::new(|k| {
+        if k == 0 {
+            Attempt::HoldThenStart
+        } else {
+            Attempt::Start
+        }
+    }));
+    rig.show();
+    rig.gate.wait_entered();
+    rig.choose(chosen("b"));
+    rig.gate.open();
+    rig.running(1);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1, "a healthy loop was restarted");
+    break_with(&mut rig, NOT_FOUND);
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!((rig.reopens(), rig.starts()), (vec![], 1));
+    rig.retry(RetryCause::User);
+    rig.running(2);
+    assert_eq!(rig.choices(), [CameraChoice::Automatic, chosen("b")]);
+}
+
+/// A choice set after a turn's look and before its start reaches that
+/// start: the start copies the choice with the counts it is re-armed by.
+#[test]
+fn a_choice_set_after_a_turns_look_reaches_the_start_of_that_turn() {
+    let gate = Gate::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let demand = Arc::new(Mutex::new(ReaderCount::Known(0)));
+    let rig = rig_with_faults(Faults {
+        demand: Some(Arc::clone(&demand)),
+        readers_hold: Some((gate.clone(), Arc::clone(&armed))),
+        ..Faults::default()
+    });
+    // Reader starts are allowed in every look from here on.
+    rig.turns(2);
+    armed.store(true, Ordering::SeqCst);
+    gate.wait_entered();
+    *demand.lock().unwrap() = ReaderCount::Known(1);
+    rig.choose(chosen("b"));
+    gate.open();
+    rig.running(1);
+    assert_eq!(rig.choices(), [chosen("b")]);
+}
+
+#[test]
+fn camera_chosen_is_true_only_for_a_chosen_start_that_is_still_the_choice() {
+    let rig = rig();
+    rig.show();
+    assert!(!rig.running(1).camera_chosen, "automatic read as chosen");
+    let rig = choosing(chosen("a"), Faults::default());
+    rig.turns(2);
+    assert!(!rig.view().camera_chosen, "no loop and no failure");
+    rig.show();
+    assert!(rig.running(1).camera_chosen);
+    rig.choose(chosen("b"));
+    assert!(!rig.view().camera_chosen, "the loop's choice is outdated");
+    rig.choose(chosen("a"));
+    assert!(rig.view().camera_chosen);
+    // A failed start.
+    let rig = rig_faulty(
+        Arc::new(|_| Attempt::Fail(BUSY)),
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            camera: Some(chosen("a")),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    assert!(rig.wait(|view| view.start_error.is_some()).camera_chosen);
+    rig.keeper().not_shown();
+    rig.wait_turn();
+    rig.choose(chosen("b"));
+    rig.turns(3);
+    assert_eq!(rig.starts(), 1);
+    assert!(
+        !rig.view().camera_chosen,
+        "the failed start's choice is outdated"
+    );
+    rig.choose(chosen("a"));
+    assert!(rig.view().camera_chosen);
+}
+
+/// A rig whose source lists cameras `a` and `b`, with `faults` besides.
+fn listing_rig(attempts: Attempts, faults: Faults) -> Rig {
+    rig_faulty(
+        attempts,
+        Arc::new(|_| Setup::default()),
+        settings(FaceLostSetting::StrongBlur),
+        Faults {
+            listing: Some(Arc::new(Mutex::new(vec![device("a"), device("b")]))),
+            ..faults
+        },
+    )
+}
+
+#[test]
+fn a_listing_is_made_only_when_asked_and_never_on_a_turn_that_starts() {
+    let rig = listing_rig(Arc::new(|_| Attempt::Start), Faults::default());
+    rig.show();
+    rig.running(1);
+    rig.turns(3);
+    assert_eq!(rig.listed(), 0, "listed unasked");
+    assert!(rig.keeper().cameras().is_none());
+    rig.list();
+    rig.wait(|view| view.cameras_listed == 1);
+    let list = rig.keeper().cameras().expect("a list");
+    let ids: Vec<_> = list
+        .entries
+        .iter()
+        .map(|entry| entry.id.0.as_str())
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
+    assert_eq!(list.default, Some(0));
+    rig.turns(3);
+    assert_eq!(rig.listed(), 1, "listed again unasked");
+    // A list asked during a start is made on the turn after it.
+    let hold = Gate::default();
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = listing_rig(
+        Arc::new(|_| Attempt::HoldThenStart),
+        Faults {
+            readers_hold: Some((hold.clone(), Arc::clone(&armed))),
+            ..Faults::default()
+        },
+    );
+    rig.show();
+    rig.gate.wait_entered();
+    rig.list();
+    armed.store(true, Ordering::SeqCst);
+    rig.gate.open();
+    // The next turn is held before it could list.
+    hold.wait_entered();
+    assert_eq!(rig.listed(), 0, "listed on the turn that started");
+    hold.open();
+    rig.wait(|view| view.cameras_listed == 1);
+    assert_eq!(rig.listed(), 1);
+}
+
+#[test]
+fn an_arrival_lists_again_once_a_list_was_asked() {
+    let rig = listing_rig(Arc::new(|_| Attempt::Start), Faults::default());
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.listed(), 0, "an arrival listed before any ask");
+    rig.list();
+    rig.wait(|view| view.cameras_listed == 1);
+    rig.faults
+        .listing
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .push(device("c"));
+    rig.retry(RetryCause::Device);
+    rig.wait(|view| view.cameras_listed == 2);
+    assert_eq!(rig.keeper().cameras().expect("a list").entries.len(), 3);
+    rig.turns(3);
+    assert_eq!(rig.listed(), 2, "one arrival listed more than once");
+}
+
+#[test]
+fn a_list_asked_during_a_listing_is_made_again() {
+    let hold = Gate::default();
+    let rig = listing_rig(
+        Arc::new(|_| Attempt::Start),
+        Faults {
+            listing_hold: Some(hold.clone()),
+            ..Faults::default()
+        },
+    );
+    rig.list();
+    hold.wait_entered();
+    rig.list();
+    hold.open();
+    rig.wait(|view| view.cameras_listed == 2);
+    rig.turns(3);
+    assert_eq!(rig.listed(), 2);
+}
+
+#[test]
+fn camera_chosen_reads_false_after_a_chosen_loop_ended_by_itself_and_after_a_release() {
+    let mut rig = dying_loops_rig(Faults {
+        camera: Some(chosen("a")),
+        ..Faults::default()
+    });
+    rig.show();
+    assert!(rig.running(1).camera_chosen);
+    rig.feed();
+    rig.wait_sent(1);
+    rig.last_feed().deliver(1, 1000);
+    let view = rig.wait(|view| view.phase == Phase::Idle && view.start_error.is_some());
+    assert!(!view.camera_chosen, "a loop that ended by itself");
+    let mut rig = reader_rig_with(
+        Arc::new(|_| Attempt::Start),
+        Arc::new(|_| Setup::default()),
+        ReaderCount::Known(1),
+        SessionState::NotFeeding,
+        Faults {
+            camera: Some(chosen("a")),
+            ..Faults::default()
+        },
+    );
+    assert!(rig.running(1).camera_chosen);
+    rig.feed();
+    rig.advance(PAST);
+    assert!(!rig.released().camera_chosen, "a released loop");
+}
+
+#[test]
+fn a_panicking_listing_reads_as_no_list() {
+    let panics = Arc::new(AtomicBool::new(false));
+    let rig = listing_rig(
+        Arc::new(|_| Attempt::Start),
+        Faults {
+            listing_panics: Some(Arc::clone(&panics)),
+            ..Faults::default()
+        },
+    );
+    rig.list();
+    rig.wait(|view| view.cameras_listed == 1);
+    assert!(rig.keeper().cameras().is_some());
+    panics.store(true, Ordering::SeqCst);
+    rig.list();
+    rig.wait(|view| view.cameras_listed == 2);
+    assert!(
+        rig.keeper().cameras().is_none(),
+        "a panic kept the old list"
+    );
+    rig.show();
+    rig.running(1);
 }
