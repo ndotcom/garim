@@ -67,12 +67,16 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 /// on a reader's demand). The window passes the answer to the loop's
 /// source as a value, so the source never asks this module itself.
 ///
-/// macOS: yes. Windows: no, until its entry conditions are met: a feeder
-/// other than Garim is known there only after two seconds of refusals with
-/// the camera already open, a readers record can outlive a filter that
-/// was unregistered (`DriverAbsent` with a known count above zero), and
+/// macOS: yes. Windows: no, until its last entry condition is met:
 /// whether another process of the same user can write a readers record is
-/// not checked. Linux: no; it has no reader watch.
+/// not checked (not decided; ADR-0012). The other two are met (ADR-0012,
+/// ADR-0021): while this process's transport has not started, a scan that
+/// finds a record answers an unknown count when another holder has the
+/// frames' name, and when the filter is not registered or its
+/// registration cannot be read (each from the first scan that sees it,
+/// about a second at most after it happened), so a record that outlived an
+/// unregistered filter is not counted before Garim feeds. Linux: no; it
+/// has no reader watch.
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos)
 }
