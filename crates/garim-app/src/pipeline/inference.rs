@@ -172,8 +172,18 @@ where
         plan: &mut CoverPlan,
     ) -> Option<InferenceState> {
         match next {
-            // No new tracker: the next frame is a new generation, and the
-            // tracker and policy reset themselves on one.
+            // No frame in time from the same camera: the policy keeps what it
+            // remembers. The tracker is not touched either way.
+            Err(StageError {
+                stage: Stage::Capture(CaptureErrorKind::Timeout),
+                ..
+            }) => {
+                self.policy.capture_silence(plan);
+                None
+            }
+            // Any other error: the policy forgets now and starts up again. The
+            // tracker is left as it is; it forgets by itself if the next frame
+            // is a new generation.
             Err(_) => {
                 self.policy.reset(plan);
                 None
@@ -308,15 +318,18 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
+    use garim_capture::FrameReceiver;
+    use garim_capture::fake::{FakeCamera, FakeCapture, FakePicture, Layout, open_fake};
     use garim_core::{
-        CaptureErrorKind, CaptureTime, CoverPlan, FaceLostSetting, FrameSize, PolicyConfig,
-        Recovery, Stage, StageError,
+        CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverRegion, FaceLandmarks,
+        FaceLostSetting, Frame, FrameSize, LandmarkPoint, PixelPoint, PixelRect, PolicyConfig,
+        PolicyOutput, Recovery, Stage, StageError,
     };
+    use garim_vision::{Detection, FaceTracker};
 
-    use super::hand_over;
+    use super::{Stages, hand_over};
     use crate::pipeline::handoff::Slot;
-    use crate::pipeline::{Context, Limits, Settings, Shared};
+    use crate::pipeline::{Context, Detect, Limits, Settings, Shared};
 
     fn context(size: FrameSize) -> Context {
         let settings = crate::settings::UserSettings::default().pipeline(false);
@@ -390,5 +403,263 @@ mod tests {
         assert!(frame.is_ok());
         let _plan = hand_over(&context, frame, plan, None, settings());
         assert_eq!(counted(&context), 2);
+    }
+
+    // `Stages::plan` handed a capture error: a timeout keeps what the
+    // policy remembers (`CoverPolicy::capture_silence`), any other error
+    // forgets it (`CoverPolicy::reset`). The stage decides, not the
+    // recovery.
+
+    /// A detector that returns whatever faces the test last set.
+    struct Faces(Vec<Detection>);
+
+    impl Detect for Faces {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+            Ok(&self.0)
+        }
+    }
+
+    fn detection(face: PixelRect) -> Detection {
+        let centre = LandmarkPoint {
+            x: face.x + face.width as i32 / 2,
+            y: face.y + face.height as i32 / 2,
+        };
+        let landmarks = FaceLandmarks {
+            right_eye: centre,
+            left_eye: centre,
+            nose_tip: centre,
+            mouth_right: centre,
+            mouth_left: centre,
+        };
+        Detection::new(face, 0.9, landmarks).unwrap()
+    }
+
+    fn face(x: i32) -> PixelRect {
+        PixelRect {
+            x,
+            y: 20,
+            width: 12,
+            height: 12,
+        }
+    }
+
+    const FACE_1: i32 = 10;
+    const FACE_2: i32 = 90;
+
+    /// One inference thread's stages fed by hand: frames of one capture
+    /// generation from a fake camera, errors built directly, one plan.
+    struct Bench {
+        context: Context,
+        settings: Settings,
+        stages: Stages<Faces, fn() -> Result<Faces, StageError>>,
+        camera: FakeCamera,
+        receiver: FrameReceiver,
+        picture: FakePicture,
+        plan: CoverPlan,
+        _capture: FakeCapture,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let size = FrameSize::new(128, 72).unwrap();
+            let capture = FakeCapture::new();
+            let (camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+            let make: fn() -> Result<Faces, StageError> = || Ok(Faces(Vec::new()));
+            Bench {
+                context: context(size),
+                settings: settings(),
+                stages: Stages {
+                    make_detector: make,
+                    detector: None,
+                    fatal: None,
+                    backoff: None,
+                    tracker: FaceTracker::new(),
+                    policy: CoverPolicy::new(),
+                },
+                camera,
+                receiver: receivers.remove(0),
+                picture: FakePicture::marker(Layout::Bgra, size),
+                plan: CoverPlan::new(),
+                _capture: capture,
+            }
+        }
+
+        /// Plans a frame captured at `millis` in which the faces at `xs`
+        /// are detected, and returns the plan's policy.
+        fn frame(&mut self, millis: u64, xs: &[i32]) -> PolicyOutput {
+            let found = xs.iter().map(|&x| detection(face(x))).collect();
+            self.stages.detector = Some(Faces(found));
+            self.camera.deliver(
+                &self.picture.picture(),
+                CaptureTime::from_duration(Duration::from_millis(millis)),
+            );
+            let next = self.receiver.next_frame(Duration::from_secs(1));
+            assert!(next.is_ok());
+            self.plan_next(&next);
+            self.plan.policy()
+        }
+
+        fn error(&mut self, error: StageError) {
+            self.plan_next(&Err(error));
+        }
+
+        fn plan_next(&mut self, next: &Result<garim_capture::PooledFrame, StageError>) {
+            let (context, settings) = (&self.context, self.settings);
+            self.stages.plan(context, settings, next, &mut self.plan);
+        }
+
+        fn covers(&self, x: i32) -> bool {
+            self.region_at(x).is_some()
+        }
+
+        /// The plan's region over the centre of the face at `x`.
+        fn region_at(&self, x: i32) -> Option<&CoverRegion> {
+            let rect = face(x);
+            let centre = PixelPoint {
+                x: rect.x + rect.width as i32 / 2,
+                y: rect.y + rect.height as i32 / 2,
+            };
+            self.plan
+                .regions()
+                .iter()
+                .find(|region| region.rect().contains(centre))
+        }
+    }
+
+    /// Face 1 seen at 0 beside face 2, then gone for 1.2 s, longer than the
+    /// tracker's lost-track buffer: the tracker no longer reports it and the
+    /// policy covers its remembered region beside face 2.
+    fn bench_with_a_remembered_face() -> Bench {
+        let mut bench = Bench::new();
+        bench.frame(0, &[FACE_1, FACE_2]);
+        assert_eq!(bench.frame(1200, &[FACE_2]), PolicyOutput::Covered);
+        assert!(bench.covers(FACE_1), "face 1 is not remembered");
+        bench
+    }
+
+    /// After `error`, whether the next frame with face 2 still covers face
+    /// 1's remembered region.
+    fn remembered_after(error: StageError) -> bool {
+        let mut bench = bench_with_a_remembered_face();
+        bench.error(error);
+        assert_eq!(bench.frame(1233, &[FACE_2]), PolicyOutput::Covered);
+        bench.covers(FACE_1)
+    }
+
+    #[test]
+    fn a_capture_timeout_keeps_the_remembered_region() {
+        // Catches a timeout that resets the policy.
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        assert!(remembered_after(timeout));
+    }
+
+    #[test]
+    fn a_capture_not_found_forgets_the_remembered_region() {
+        let not_found = StageError::capture(CaptureErrorKind::NotFound);
+        assert!(!remembered_after(not_found));
+    }
+
+    #[test]
+    fn a_capture_timeout_with_recovery_restart_keeps_the_remembered_region() {
+        // Catches a match on the recovery rather than the stage.
+        let escalated = StageError {
+            stage: Stage::Capture(CaptureErrorKind::Timeout),
+            recovery: Recovery::Restart,
+        };
+        assert!(remembered_after(escalated));
+    }
+
+    /// Every capture error kind. The compiler checks only `forgets` below,
+    /// whose match has no wildcard, so a new kind fails to compile there;
+    /// that it is also added here, beside it, is left to whoever adds it.
+    const ALL: [CaptureErrorKind; 7] = [
+        CaptureErrorKind::Permission,
+        CaptureErrorKind::NoCamera,
+        CaptureErrorKind::NotFound,
+        CaptureErrorKind::Busy,
+        CaptureErrorKind::FormatNotOffered,
+        CaptureErrorKind::Timeout,
+        CaptureErrorKind::Other,
+    ];
+
+    fn forgets(kind: CaptureErrorKind) -> bool {
+        match kind {
+            CaptureErrorKind::Permission
+            | CaptureErrorKind::NoCamera
+            | CaptureErrorKind::NotFound
+            | CaptureErrorKind::Busy
+            | CaptureErrorKind::FormatNotOffered
+            | CaptureErrorKind::Other => true,
+            CaptureErrorKind::Timeout => false,
+        }
+    }
+
+    #[test]
+    fn every_capture_error_other_than_a_timeout_forgets_whatever_its_recovery() {
+        // Catches a match on the recovery (`Retry`) rather than the stage.
+        for kind in ALL.into_iter().filter(|kind| forgets(*kind)) {
+            for recovery in [kind.recovery(), Recovery::Retry] {
+                let error = StageError {
+                    stage: Stage::Capture(kind),
+                    recovery,
+                };
+                assert!(!remembered_after(error), "{kind:?} with {recovery:?}");
+            }
+        }
+    }
+
+    /// Pins the catch-all arm for a stage that is not capture, which cannot
+    /// arrive this way today (`next_frame` returns capture errors only).
+    #[test]
+    fn a_detect_stage_error_handed_as_next_forgets() {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Retry,
+        };
+        assert!(!remembered_after(error));
+    }
+
+    #[test]
+    fn after_a_capture_timeout_a_faceless_frame_is_neutral_for_one_grace_period() {
+        // Catches a timeout that makes no policy call: the start-up window
+        // stays closed and a bare frame goes out under "show as is".
+        let mut bench = Bench::new();
+        bench.settings.face_lost = FaceLostSetting::ShowAsIs;
+        assert_eq!(bench.frame(0, &[FACE_1]), PolicyOutput::Covered);
+        // The same plan object the detection frame began `Covered`.
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        assert_eq!(bench.plan.policy(), PolicyOutput::Neutral);
+        assert_eq!(bench.frame(1000, &[]), PolicyOutput::Neutral);
+        let grace = bench.context.policy.grace_period().as_millis() as u64;
+        assert_eq!(bench.frame(1000 + grace, &[]), PolicyOutput::Neutral);
+        let bare = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+        assert_eq!(bench.frame(1001 + grace, &[]), bare);
+    }
+
+    /// Guards against a panic only: a policy that did nothing on a timeout
+    /// before any frame passes it too.
+    #[test]
+    fn a_capture_timeout_as_the_very_first_event_changes_only_the_plan() {
+        let mut bench = Bench::new();
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        assert_eq!(bench.plan.policy(), PolicyOutput::Neutral);
+        assert_eq!(bench.plan.stamp(), None);
+        assert_eq!(bench.frame(0, &[]), PolicyOutput::Neutral);
+    }
+
+    #[test]
+    fn a_capture_timeout_leaves_the_trackers_tracks_as_they_were() {
+        // Catches a tracker remade on a timeout: it would start ids at 1
+        // again and give face 2 the id face 1 had.
+        let mut bench = Bench::new();
+        assert_eq!(bench.frame(0, &[FACE_1, FACE_2]), PolicyOutput::Covered);
+        let face_2 = bench.region_at(FACE_2).and_then(CoverRegion::track);
+        assert!(face_2.is_some());
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        // Face 1 lost for less than the grace period is held.
+        assert_eq!(bench.frame(300, &[FACE_2]), PolicyOutput::Holding);
+        let region = bench.region_at(FACE_2).unwrap();
+        assert!(region.landmarks().is_some(), "face 2 is not detected");
+        assert_eq!(region.track(), face_2);
     }
 }
