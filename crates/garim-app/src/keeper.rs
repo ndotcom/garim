@@ -1201,6 +1201,7 @@ impl Keeper {
     /// under a stall bound, until the stall rule of the module doc releases
     /// it. Ends a release by that rule.
     pub fn shown(&self, now: Instant) {
+        crate::spike_menu::SHOWN.fetch_add(1, Ordering::Relaxed);
         let mut state = self.shared.lock();
         let was_shown = shown_now(&state, &self.shared, now);
         state.passes = state.passes.drawn(now);
@@ -1248,6 +1249,15 @@ impl Keeper {
         }
         state.passes = state.passes.not_shown();
         self.shared.poke(state);
+    }
+
+    /// Spike only (branch `spike/menu-loop-passes-2`): a handle another
+    /// thread reads the phase and generation through, live even while the
+    /// window makes no pass.
+    pub fn spike_peek(&self) -> KeeperPeek {
+        KeeperPeek {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Something happened that may let a failed start, or a camera standing
@@ -1425,6 +1435,21 @@ impl Keeper {
             .unwrap_or_else(PoisonError::into_inner);
         drop(state);
         !wait.timed_out()
+    }
+}
+
+/// Spike only: reads the keeper's phase and generation from any thread.
+/// Holds the shared state, not the keeper, so dropping it quits nothing.
+#[derive(Clone)]
+pub struct KeeperPeek {
+    shared: Arc<Shared>,
+}
+
+impl KeeperPeek {
+    /// The keeper's phase and generation now, under the state's short lock.
+    pub fn phase_generation(&self) -> (Phase, u64) {
+        let state = self.shared.lock();
+        (state.phase, state.generation)
     }
 }
 

@@ -25,6 +25,7 @@ pub mod pipeline;
 pub mod platform;
 pub mod settings;
 pub mod source;
+pub mod spike_menu;
 pub mod start;
 #[cfg(test)]
 pub(crate) mod test_log;

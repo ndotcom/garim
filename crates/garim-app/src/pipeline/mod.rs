@@ -195,6 +195,21 @@ impl Pipeline {
         Ok(pipeline)
     }
 
+    /// Spike only (branch `spike/menu-loop-passes-2`): a loop with no
+    /// threads, no camera, no detector and no virtual camera, whose status
+    /// stays `Status::STARTING` (running, nothing composed yet). Dropping or
+    /// stopping it joins nothing.
+    pub fn spike_idle(settings: Settings) -> Pipeline {
+        let spare = [(); 2].map(|()| CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS));
+        Pipeline {
+            shared: Arc::new(Shared::new(settings, Slot::new(spare))),
+            output: None,
+            inference: None,
+            capture_timeout: Duration::ZERO,
+            preview: None,
+        }
+    }
+
     /// The preview's reader: `Some` once, for a loop started with
     /// [`Preview::On`]; `None` after that and for [`Preview::Off`].
     pub fn take_preview(&mut self) -> Option<PreviewReader> {
