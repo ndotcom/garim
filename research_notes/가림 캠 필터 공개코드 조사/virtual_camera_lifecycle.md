@@ -74,6 +74,18 @@ none: from those only behaviour and numbers are taken.
   `camera_in_use_auto_activation.md`).
 - No project was found that times the release to a browser renegotiating
   its stream, and none that releases with no grace at all.
+  **Correction, 2026-12-03:** the second clause is wrong. Several
+  programs release with no grace when their last consumer leaves, each
+  fed an exact count by events: Chromium stops the device when the last
+  client disconnects (tag 140.0.7339.80,
+  `services/video_capture/video_source_impl.cc` L102-115, L193-205;
+  `content/browser/renderer_host/media/video_capture_manager.cc`
+  L918-940), Apple's camera-extension template and OBS's extension
+  cancel their timer at the last `stopStreaming()`, and v4l2-relayd
+  (`d6ec36a`, `src/v4l2-relayd.c` L311-318) disables its input pipeline
+  on the usage event. Those that wait are idle managers that cancel on
+  resume: WirePlumber 5 s, PulseAudio 5 s, USB autosuspend 2 s, NVIDIA
+  Broadcast 30 s. The first clause stands.
 
 ## 4. Watching other cameras for use
 
