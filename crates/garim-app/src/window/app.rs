@@ -77,7 +77,7 @@ use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
-use crate::platform::{self, Address, NoTray, Settled, System, TrayLabels};
+use crate::platform::{self, Address, LockWatch, NoTray, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
@@ -203,6 +203,10 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             };
             let stored = (parts.source, parts.user, parts.camera, parts.save_path);
             let (keeper, saved) = keeper_and_saved(stored, parts.whole_frame_picture, timing)?;
+            // Started before the window's first pass; it does not wait for
+            // its first look (`platform::watch_lock`).
+            let lock = keeper.lock_handle();
+            let lock_watch = platform::watch_lock(Box::new(move |locked| lock.set_locked(locked)));
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
@@ -215,7 +219,7 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 running: parts.strings.locale(),
                 system: parts.system_languages,
             };
-            let app = App::new(
+            let mut app = App::new(
                 keeper,
                 parts.strings,
                 language,
@@ -224,6 +228,7 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 saved,
                 parts.whole_frame_picture,
             );
+            app.lock_watch = lock_watch;
             Ok(Box::new(app))
         }),
     )
@@ -550,6 +555,14 @@ struct App {
     /// The last facts said a start failed: a list is asked on the edge
     /// into a failed start, while none was made.
     start_failed_seen: bool,
+    /// The platform's lock watch ([`platform::watch_lock`]), held only so
+    /// that it runs for the app's life: dropping it at quit stops it
+    /// without waiting. `None` off Windows, in tests, and when its thread
+    /// could not be started. It must stay declared after `keeper`: fields
+    /// drop in declaration order, so the keeper's drop sets quit before the
+    /// watch's last "not locked" can arrive; reversed, that unlock could
+    /// reach a live keeper.
+    lock_watch: Option<LockWatch>,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -613,6 +626,7 @@ impl App {
             cameras: Cameras::default(),
             focus_camera_group: false,
             start_failed_seen: false,
+            lock_watch: None,
         }
     }
 

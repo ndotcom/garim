@@ -1122,6 +1122,49 @@ fn the_app_gives_the_keeper_the_systems_stall_bound() {
     }
 }
 
+/// The lock watch is started in [`run`]'s creator, once outside tests,
+/// after the keeper is spawned (it is given the keeper's lock handle), and
+/// the app keeps it for its life. This source-text test is the ONLY guard
+/// of that wiring: the watch itself is tested in `platform::lock_watch`,
+/// and it reaches the session service only on Windows. Read by lines, so
+/// it holds for a checkout with either line ending; both are checked.
+#[test]
+fn the_app_starts_the_lock_watch_where_it_spawns_the_keeper() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("platform::watch", "_lock(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let steps = [
+            "keeper_and_saved(stored,",
+            "letlock=keeper.lock_handle();",
+            concat!(
+                "letlock_watch=platform::watch",
+                "_lock(Box::new(move|locked|lock.set_locked(locked)));"
+            ),
+            "app.lock_watch=lock_watch;",
+        ];
+        let at: Vec<usize> = steps
+            .iter()
+            .map(|step| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{step} in {body}"))
+            })
+            .collect();
+        assert!(at.is_sorted(), "{at:?} in {body}");
+    }
+}
+
+/// Only Windows has a lock watch.
+#[cfg(not(windows))]
+#[test]
+fn there_is_no_lock_watch_off_windows() {
+    assert!(platform::watch_lock(Box::new(|_| {})).is_none());
+}
+
 /// Every line with its comment cut, joined with no white space, up to the
 /// first `#[cfg(test)]`.
 fn compact_outside_tests(text: &str) -> String {
