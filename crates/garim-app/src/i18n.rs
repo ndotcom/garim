@@ -958,6 +958,34 @@ mod tests {
         }
     }
 
+    /// The macOS usage description, read only by the host bundle's assembly
+    /// (`platform/macos/scripts/usage-string.sh`); the app never shows it, so
+    /// it is in no bundle the app loads and is held here alone.
+    const EN_MACOS: &str = include_str!("../../../i18n/en/macos.ftl");
+    const KO_MACOS: &str = include_str!("../../../i18n/ko/macos.ftl");
+    const MACOS_USAGE_ID: &str = "camera-usage-description";
+
+    #[test]
+    fn the_macos_usage_files_parse_and_define_the_same_one_id() {
+        for (tag, source) in [("en", EN_MACOS), ("ko", KO_MACOS)] {
+            if let Err((_, errors)) = FluentResource::try_new(source.to_owned()) {
+                panic!("{tag}: {errors:?}");
+            }
+            assert_eq!(ids_in(source), BTreeSet::from([MACOS_USAGE_ID]), "{tag}");
+        }
+    }
+
+    /// The description is a draft in both languages. When the maintainer
+    /// confirms the wording, the mark and this test change together. The
+    /// one-line contract the assembly reads is pinned by
+    /// `platform/macos/scripts/usage-string.sh` and its test, not here.
+    #[test]
+    fn the_macos_usage_description_carries_its_draft_mark() {
+        for (tag, source) in [("en", EN_MACOS), ("ko", KO_MACOS)] {
+            assert!(marked_draft(source, MACOS_USAGE_ID), "{tag}");
+        }
+    }
+
     #[test]
     fn the_limited_rights_line_carries_its_draft_marks() {
         assert!(marked_draft(EN_START, "start-limited-rights"), "en");
