@@ -20,6 +20,19 @@
 //! - every start asks the camera system for access after the detector
 //!   check and before any device is listed; only `Granted` goes on, so a
 //!   pending or refused answer lists no device and opens no camera;
+//! - a start opens the camera the keeper chose ([`LoopSource::set_camera`]):
+//!   with `CameraChoice::Automatic` the system's default, which a reopen
+//!   may replace with the default of the moment; with a chosen camera only
+//!   that camera, and only when the listing made at that start holds an
+//!   entry with both its id and its name (the name exactly as listed,
+//!   never a label shortened or numbered for the window). Otherwise the
+//!   start fails `NotFound` and opens nothing: no camera listed under
+//!   another id or name is opened in its place, at the start or by a
+//!   reopen (where a system reuses ids, as V4L2 does its node paths,
+//!   another device of the same name can come to stand under them);
+//! - the cameras are listed for the window ([`LoopSource::cameras`]) only
+//!   while camera access is granted, read and never asked, so no camera is
+//!   named that the user has not let Garim see;
 //! - the answer to a question a start left pending wakes the keeper with
 //!   one `retry(Permission)` ([`LoopSource::attach`]), so allowing access
 //!   starts the camera with no other event;
@@ -60,13 +73,17 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use garim_capture::{Access, Capture, CaptureRequest, ReopenCause, SystemCapture, WhenGone};
+use garim_capture::{
+    Access, Capture, CaptureRequest, DeviceId, ReopenCause, SystemCapture, WhenGone,
+};
 use garim_core::{CaptureErrorKind, FrameSize, PolicyConfig, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, ReaderWatch, SessionState, Signals, SystemCamera, VirtualCamera};
 
 use crate::artwork::{self, BundledArtwork, cover_factory};
 use crate::install::{self, DETECT_FATAL, Paths};
-use crate::keeper::{LoopSignals, LoopSource, RetryCause, RetryHandle, Started};
+use crate::keeper::{
+    CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
+};
 use crate::pipeline::{self, DetectorSource, Limits, Pipeline, Preview, yunet_factory};
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
@@ -153,6 +170,8 @@ pub struct Source<C: Capture, M> {
     edge: AtomicU8,
     /// `grants` as it stood just before the status read at the arrival.
     grants_at_edge: AtomicU64,
+    /// The camera the next start opens ([`LoopSource::set_camera`]).
+    camera: CameraChoice,
 }
 
 /// [`Source::edge`]: the last count read was zero, unknown, or none yet.
@@ -213,6 +232,7 @@ impl<C: Capture, M> Source<C, M> {
             grants: Arc::default(),
             edge: AtomicU8::new(EDGE_NONE),
             grants_at_edge: AtomicU64::new(0),
+            camera: CameraChoice::Automatic,
         }
     }
 
@@ -393,8 +413,12 @@ where
     M: Fn(FrameSize) -> Result<V, StageError> + Send + Clone + 'static,
 {
     /// Checks the detector's files, runs the source's detector check, asks
-    /// for camera access, opens the default camera with one consumer at
-    /// 1280x720 and 30 fps, and starts the loop with the preview on. The
+    /// for camera access, opens the camera of the stored choice with one
+    /// consumer at 1280x720 and 30 fps, and starts the loop with the
+    /// preview on. With `CameraChoice::Automatic` that is the default
+    /// camera, opened with `WhenGone::OpenDefault`; with a chosen camera it
+    /// is that camera, opened with `WhenGone::NotFound` and only when a
+    /// listing made now holds both its id and its name. The
     /// loop's `reopen` is the camera system's reopen handle for that
     /// camera (`Capture::reopener`), and its `reopening` the same
     /// handle's "a reopen is under way"; both `None` where it has none.
@@ -407,7 +431,9 @@ where
     /// error; capture `Permission` (`WaitForUser`) when camera access is
     /// pending or refused, before any device is listed
     /// ([`Source::access_state`]); the device list's error; capture
-    /// `NoCamera` when no camera is listed. After: the camera's `open`
+    /// `NoCamera` when no camera is listed under `Automatic`; capture
+    /// `NotFound` when a chosen camera's id and name are not both in the
+    /// listing, an empty listing included. After: the camera's `open`
     /// error, capture `NotFound` when the listed camera is gone at `open`;
     /// capture `Other`, `Fatal`, when the backend hands back no receiver;
     /// `Pipeline::start`'s error.
@@ -418,15 +444,12 @@ where
         (self.check_detector)(&detector)?;
         self.ask_access()?;
         let size = FrameSize::new(WIDTH, HEIGHT).map_err(|_| SIZE_REFUSED)?;
-        let device = self
-            .capture
-            .default_device()?
-            .ok_or(StageError::capture(CaptureErrorKind::NoCamera))?;
+        let (device, when_gone) = self.camera_to_open()?;
         let request = CaptureRequest {
             output_size: size,
             fps: FPS,
             consumers: NonZeroU8::MIN,
-            when_gone: WhenGone::OpenDefault,
+            when_gone,
         };
         // A local until it moves into `Started`: every return below drops,
         // and so closes, it.
@@ -515,9 +538,71 @@ where
             .filter(|_| self.reader_demand)
             .map(|watch| self.guarded(watch.readers()))
     }
+
+    /// Stores the choice for the next start; opens and lists nothing.
+    fn set_camera(&mut self, camera: &CameraChoice) {
+        self.camera = camera.clone();
+    }
+
+    /// The cameras, only while `Capture::access_status` says `Granted` (read
+    /// now, never asked; not the source's word from its last start), and
+    /// with the system's default only when two or more are listed: with one
+    /// or none there is nothing a default could differ from. Access granted
+    /// and no camera: an empty list. A failing default leaves the entries
+    /// with no default. A failing listing, a `Fatal` one included, is
+    /// `None` on purpose: the next start meets the same error and reports
+    /// it through the keeper's row.
+    ///
+    /// Runs on the keeper's thread, possibly while a loop runs. With two or
+    /// more cameras it lists up to twice (the backend's default may list
+    /// again); on Windows each listing is bounded at 10 s.
+    fn cameras(&self) -> Option<Listing> {
+        if self.capture.access_status() != Access::Granted {
+            return None;
+        }
+        let entries = self.capture.devices().ok()?;
+        let default = if entries.len() >= 2 {
+            self.capture.default_device().ok().flatten()
+        } else {
+            None
+        };
+        Some(Listing { entries, default })
+    }
 }
 
 impl<C: Capture, M> Source<C, M> {
+    /// The camera a start opens for the stored choice, and what a reopen
+    /// does when that camera is gone. A chosen camera is opened only when
+    /// the listing made now holds an entry with BOTH its id and its name;
+    /// otherwise this fails `NotFound` and nothing is opened: no default,
+    /// no first entry. The name is matched exactly as the system lists it,
+    /// so a choice must carry the listed name, never the window's label
+    /// (cut, or numbered for a repeated name), or it would never open. A
+    /// camera renamed, or named again in another system language, must be
+    /// chosen again.
+    fn camera_to_open(&self) -> Result<(DeviceId, WhenGone), StageError> {
+        match &self.camera {
+            CameraChoice::Automatic => {
+                let device = self
+                    .capture
+                    .default_device()?
+                    .ok_or(StageError::capture(CaptureErrorKind::NoCamera))?;
+                Ok((device, WhenGone::OpenDefault))
+            }
+            CameraChoice::Chosen { id, name } => {
+                let listed = self.capture.devices()?;
+                if listed
+                    .iter()
+                    .any(|device| device.id == *id && device.name == *name)
+                {
+                    Ok((id.clone(), WhenGone::NotFound))
+                } else {
+                    Err(StageError::capture(CaptureErrorKind::NotFound))
+                }
+            }
+        }
+    }
+
     /// `count` through the guard [`LoopSource::readers`] describes.
     ///
     /// The edge state is touched only by this function, which runs on the
@@ -704,5 +789,51 @@ mod tests {
             recovery: Recovery::Fatal,
         };
         assert_eq!(detector_builds(&source), Err(expected));
+    }
+
+    /// The keeper's test of the same name, over this file: no log call here
+    /// formats a device, a choice or a list. The marker is built with
+    /// `concat!` so this test's own text is not read as a call.
+    #[test]
+    fn source_no_log_line_formats_a_device_or_a_choice() {
+        let source = include_str!("source.rs");
+        let marker = concat!("tracing", "::");
+        assert!(
+            !source.lines().any(|line| {
+                let words = line.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+                words.into_iter().any(|word| word == "use") && line.contains(marker)
+            }),
+            "the tracing macros are imported: a call could lack the path"
+        );
+        for call in source.split(marker).skip(1) {
+            let call = call.split(';').next().unwrap_or_default();
+            assert!(!call.contains('{'), "a log call formats inline: {call}");
+            let code = call
+                .split('"')
+                .step_by(2)
+                .collect::<String>()
+                .to_lowercase();
+            for word in ["camera", "choice", "listing", "entries", "deviceid"] {
+                assert!(!code.contains(word), "a log call names `{word}`: {call}");
+            }
+            let identifiers = code.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            for identifier in identifiers {
+                let short = [
+                    "name",
+                    "label",
+                    "entry",
+                    "device",
+                    "devices",
+                    "listed",
+                    "default",
+                    "started_on",
+                    "id",
+                ];
+                assert!(
+                    !short.contains(&identifier),
+                    "a log call names `{identifier}`: {call}"
+                );
+            }
+        }
     }
 }

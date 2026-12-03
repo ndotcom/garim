@@ -26,7 +26,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use garim_app::keeper::{Keeper, LoopSource, LoopView, Phase, RetryCause, Started};
+use garim_app::keeper::{CameraChoice, Keeper, LoopSource, LoopView, Phase, RetryCause, Started};
 use garim_app::pipeline::InferenceState;
 use garim_app::settings::UserSettings;
 use garim_capture::fake::{FakeAccess, FakeCapture};
@@ -1351,4 +1351,317 @@ fn devices_present_at_registration_raise_no_retry() {
     });
     turn(&keeper);
     assert_eq!(record.opens(), 1);
+}
+
+/// A source over `capture` with the fake transport, and its record.
+fn source_over(capture: TestCapture) -> (AccessSource, Record) {
+    let record = capture.record.clone();
+    let make: fn(FrameSize) -> Result<garim_vcam::fake::FakeCamera, StageError> =
+        plain_transport_fn;
+    (source(capture, Ok(files_that_do_not_load()), make), record)
+}
+
+/// A camera system that lists `entries`.
+fn listing(entries: Vec<Device>) -> TestCapture {
+    TestCapture {
+        devices: devices(Ok(entries)),
+        ..capture()
+    }
+}
+
+/// [`listing`], with `default` as the system's preferred camera.
+fn listing_with_default(entries: Vec<Device>, default: &Device) -> TestCapture {
+    let capture = listing(entries);
+    *capture.default.lock().unwrap() = Some(Ok(Some(default.id.clone())));
+    capture
+}
+
+fn chosen(device: &Device) -> CameraChoice {
+    CameraChoice::Chosen {
+        id: device.id.clone(),
+        name: device.name.clone(),
+    }
+}
+
+/// Each camera opened so far and what its reopen does when it is gone.
+fn opened(record: &Record) -> Vec<(DeviceId, WhenGone)> {
+    record
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, request)| (id.clone(), request.when_gone))
+        .collect()
+}
+
+const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+
+/// A start with `choice` over a system that lists `entries`.
+fn start_chosen(
+    entries: Vec<Device>,
+    choice: &CameraChoice,
+) -> (Result<Started, StageError>, Record) {
+    let (mut source, record) = source_over(listing(entries));
+    source.set_camera(choice);
+    (start(&mut source), record)
+}
+
+/// The system's preferred camera is the second listed, so a source that
+/// took the first entry would fail here.
+#[test]
+fn automatic_opens_the_default_with_open_default() {
+    let (first, second) = (named("cam-a", "Desk camera"), named("cam-b", "Room camera"));
+    let capture = listing_with_default(vec![first, second.clone()], &second);
+    let (mut source, record) = source_over(capture);
+    source.set_camera(&CameraChoice::Automatic);
+    drop(start(&mut source).expect("the source started"));
+    assert_eq!(opened(&record), [(second.id, WhenGone::OpenDefault)]);
+    assert_eq!((record.defaults(), record.lists()), (1, 0));
+}
+
+#[test]
+fn chosen_opens_only_when_id_and_name_both_match_the_listing() {
+    let entries = || vec![named("cam-a", "Desk camera"), named("cam-b", "Room camera")];
+
+    let (started, record) = start_chosen(entries(), &chosen(&named("cam-b", "Room camera")));
+    drop(started.expect("both match"));
+    assert_eq!(
+        opened(&record),
+        [(named("cam-b", "").id, WhenGone::NotFound)]
+    );
+    assert_eq!((record.lists(), record.defaults()), (1, 0));
+
+    let renamed = chosen(&named("cam-b", "Old name"));
+    let (started, record) = start_chosen(entries(), &renamed);
+    assert_eq!(started.err(), Some(NOT_FOUND), "the name changed");
+    assert_eq!(record.opens(), 0);
+
+    let other_id = chosen(&named("cam-c", "Room camera"));
+    let (started, record) = start_chosen(entries(), &other_id);
+    assert_eq!(started.err(), Some(NOT_FOUND), "the id differs");
+    assert_eq!(record.opens(), 0);
+
+    let twins = vec![named("cam-a", "Camera"), named("cam-b", "Camera")];
+    let (started, record) = start_chosen(twins, &chosen(&named("cam-b", "Camera")));
+    drop(started.expect("one of two same-named cameras"));
+    assert_eq!(
+        opened(&record),
+        [(named("cam-b", "").id, WhenGone::NotFound)]
+    );
+}
+
+#[test]
+fn chosen_and_absent_opens_nothing_else() {
+    let entries = vec![named("cam-a", "Desk camera"), named("cam-b", "Room camera")];
+    let (started, record) = start_chosen(entries, &chosen(&named("gone", "Gone")));
+    assert_eq!(started.err(), Some(NOT_FOUND));
+    assert_eq!((record.opens(), record.defaults()), (0, 0));
+}
+
+#[test]
+fn chosen_with_an_empty_listing_is_not_found() {
+    let (started, record) = start_chosen(Vec::new(), &chosen(&named("gone", "Gone")));
+    assert_eq!(started.err(), Some(NOT_FOUND));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn chosen_with_a_failing_listing_returns_the_listing_error_and_opens_nothing() {
+    let busy = StageError::capture(CaptureErrorKind::Busy);
+    let (mut source, record) = source_over(TestCapture {
+        devices: devices(Err(busy)),
+        ..capture()
+    });
+    source.set_camera(&chosen(&named("cam-a", "Desk camera")));
+    assert_eq!(start(&mut source).err(), Some(busy));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn chosen_with_access_pending_or_refused_lists_and_opens_nothing() {
+    for access in [Access::Pending, Access::Refused] {
+        let (mut source, script, record) = source_with_access(access);
+        source.set_camera(&chosen(&named("cam-a", "Desk camera")));
+        assert_eq!(start(&mut source).err(), Some(PERMISSION), "{access:?}");
+        assert_eq!(script.requests(), 1);
+        assert_eq!((record.lists(), record.opens()), (0, 0), "{access:?}");
+    }
+}
+
+#[test]
+fn automatic_after_a_chosen_camera_opens_the_default_with_open_default() {
+    let (first, second) = (named("cam-a", "Desk camera"), named("cam-b", "Room camera"));
+    let capture = listing_with_default(vec![first.clone(), second.clone()], &second);
+    let (mut source, record) = source_over(capture);
+    source.set_camera(&chosen(&first));
+    drop(start(&mut source).expect("the chosen start"));
+    source.set_camera(&CameraChoice::Automatic);
+    drop(start(&mut source).expect("the automatic start"));
+    assert_eq!(
+        opened(&record),
+        [
+            (first.id, WhenGone::NotFound),
+            (second.id, WhenGone::OpenDefault)
+        ]
+    );
+    assert_eq!((record.defaults(), record.lists()), (1, 1));
+}
+
+#[test]
+fn set_camera_alone_opens_and_lists_nothing() {
+    let (mut source, script, record) = source_with_access(Access::Granted);
+    source.set_camera(&chosen(&named("cam-a", "Desk camera")));
+    assert_eq!(
+        (record.lists(), record.defaults(), record.opens()),
+        (0, 0, 0)
+    );
+    assert_eq!(script.requests(), 0);
+}
+
+#[test]
+fn no_access_gives_no_list() {
+    for access in [Access::Pending, Access::Refused] {
+        let (source, script, record) = source_with_access(access);
+        assert!(source.cameras().is_none(), "{access:?}");
+        assert_eq!((record.lists(), record.defaults()), (0, 0), "{access:?}");
+        assert_eq!(script.requests(), 0, "{access:?}");
+        assert!(script.status_reads() >= 1, "{access:?}");
+    }
+}
+
+#[test]
+fn granted_with_no_start_yet_gives_a_list() {
+    let camera = named("cam-a", "Desk camera");
+    let (source, script, record) = listed_source(listing(vec![camera.clone()]));
+    let listed = source.cameras().expect("a list");
+    assert_eq!(listed.entries, [camera]);
+    assert_eq!(listed.default, None);
+    assert_eq!(source.access_state(), None, "no start asked");
+    assert_eq!((record.opens(), script.requests()), (0, 0));
+}
+
+/// A source over `capture` with access `Granted`, the handle that scripts
+/// access, and the record.
+fn listed_source(capture: TestCapture) -> (AccessSource, FakeAccess, Record) {
+    let script = capture.inner.access();
+    script.set(Access::Granted);
+    let (source, record) = source_over(capture);
+    (source, script, record)
+}
+
+#[test]
+fn granted_and_an_empty_listing_gives_an_empty_list() {
+    let (source, _, record) = listed_source(listing(Vec::new()));
+    let listed = source.cameras().expect("a list");
+    assert!(listed.entries.is_empty());
+    assert_eq!(listed.default, None);
+    assert_eq!(record.defaults(), 0);
+}
+
+/// The scripted default is not the first entry, so a source that put the
+/// first entry as the default would fail here.
+#[test]
+fn the_default_is_resolved_only_with_two_or_more_cameras() {
+    let (first, second) = (named("cam-a", "Desk camera"), named("cam-b", "Room camera"));
+    let (alone, _, record) = listed_source(listing_with_default(vec![first.clone()], &second));
+    let listed = alone.cameras().expect("a list of one");
+    assert_eq!(listed.default, None);
+    assert_eq!(record.defaults(), 0);
+
+    let both = vec![first, second.clone()];
+    let (source, _, record) = listed_source(listing_with_default(both, &second));
+    let listed = source.cameras().expect("a list of two");
+    assert_eq!(listed.default, Some(second.id));
+    assert_eq!(record.defaults(), 1);
+}
+
+#[test]
+fn a_failing_default_still_gives_the_entries() {
+    let entries = vec![named("cam-a", "Desk camera"), named("cam-b", "Room camera")];
+    let capture = listing(entries.clone());
+    *capture.default.lock().unwrap() = Some(Err(StageError::capture(CaptureErrorKind::Busy)));
+    let (source, _, _) = listed_source(capture);
+    let listed = source.cameras().expect("a list");
+    assert_eq!(listed.entries, entries);
+    assert_eq!(listed.default, None);
+}
+
+#[test]
+fn a_failing_listing_gives_no_list() {
+    let (source, _, record) = listed_source(TestCapture {
+        devices: devices(Err(StageError::capture(CaptureErrorKind::Busy))),
+        ..capture()
+    });
+    assert!(source.cameras().is_none());
+    assert_eq!(record.lists(), 1);
+}
+
+/// The live status is read, not the source's own word from its last
+/// start: access withdrawn after a granted start gives no list.
+#[test]
+fn a_refusal_after_a_granted_start_gives_no_list() {
+    let (mut source, script, record) = source_with_access(Access::Granted);
+    drop(start(&mut source).expect("the source started"));
+    script.set(Access::Refused);
+    let (lists, requests) = (record.lists(), script.requests());
+    assert!(source.cameras().is_none());
+    assert_eq!((record.lists(), script.requests()), (lists, requests));
+}
+
+/// A match that looked for the id on any entry and the name on any entry
+/// would open `cam-a` here.
+#[test]
+fn chosen_with_the_id_of_one_entry_and_the_name_of_another_is_not_found() {
+    let entries = vec![named("cam-a", "Desk camera"), named("cam-b", "Room camera")];
+    let (started, record) = start_chosen(entries, &chosen(&named("cam-a", "Room camera")));
+    assert_eq!(started.err(), Some(NOT_FOUND));
+    assert_eq!(record.opens(), 0);
+}
+
+#[test]
+fn chosen_name_is_matched_exactly() {
+    for name in ["room camera", "Room camera ", "Room  camera"] {
+        let entries = vec![named("cam-b", "Room camera")];
+        let (started, record) = start_chosen(entries, &chosen(&named("cam-b", name)));
+        assert_eq!(started.err(), Some(NOT_FOUND), "{name:?}");
+        assert_eq!(record.opens(), 0, "{name:?}");
+    }
+}
+
+/// The choice reaches the source through the keeper: an arrival that does
+/// not bring the chosen camera opens nothing, and the one that does opens
+/// that camera alone.
+#[test]
+fn a_chosen_camera_that_arrives_is_opened_and_no_other() {
+    let desk = named("cam-a", "Desk camera");
+    let room = named("cam-b", "Room camera");
+    let (source, arrivals, list, record) = source_with_arrivals(listing(vec![desk.clone()]));
+    let keeper = Keeper::spawn_choosing(
+        Box::new(source),
+        UserSettings::default().pipeline(false),
+        chosen(&room),
+    )
+    .unwrap();
+    wait_until(&keeper, "a start that found the camera gone", |view| {
+        start_failed_with(view, CaptureErrorKind::NotFound)
+    });
+    assert_eq!(record.opens(), 0);
+
+    let lists = record.lists();
+    arrivals.arrive();
+    // The retry's start lists again; a turn with no start would prove nothing.
+    for _ in 0..20 {
+        if record.lists() > lists {
+            break;
+        }
+        turn(&keeper);
+    }
+    assert!(record.lists() > lists, "the arrival started nothing");
+    assert_eq!(record.opens(), 0);
+
+    *list.lock().unwrap() = Ok(vec![desk, room.clone()]);
+    arrivals.arrive();
+    wait_until(&keeper, "running", |view| view.phase == Phase::Running);
+    assert_eq!(opened(&record), [(room.id, WhenGone::NotFound)]);
+    assert_eq!(record.defaults(), 0);
 }
