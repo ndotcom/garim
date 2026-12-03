@@ -646,7 +646,7 @@ fn an_underlying_value_that_is_not_an_error_is_left_out() {
 /// The line's fields (numbers only) are not read here: the counter sees
 /// the event, not what it holds.
 #[test]
-fn a_runtime_error_is_logged_once_with_its_code() {
+fn a_runtime_error_is_logged_as_one_warning() {
     let session = new_session();
     let (shared, _receivers) = new_shared(size(64, 32), 1);
     let mut parts = SessionParts::new(session.clone(), Arc::clone(&shared), None);
@@ -654,21 +654,16 @@ fn a_runtime_error_is_logged_once_with_its_code() {
     // SAFETY: AVFoundation's constant string.
     let name = unsafe { AVCaptureSessionRuntimeErrorNotification };
     let center = NSNotificationCenter::defaultCenter();
-    // SAFETY: a live name, object and dictionary.
-    let post = |info: &NSDictionary| unsafe {
-        center.postNotificationName_object_userInfo(name, Some(&session), Some(info));
+    // SAFETY: a live name, object and dictionary or none.
+    let post = |info: Option<&NSDictionary>| unsafe {
+        center.postNotificationName_object_userInfo(name, Some(&session), info);
     };
-    // A pair no other test posts, so the process's last pair differs.
-    let (first, second) = (plain_error(-17001), plain_error(-17002));
-    let repeated = runtime_error_info(-11899, Some(&first));
-    let ((), warnings) = count_warnings(|| {
-        post(&repeated);
-        post(&repeated);
-    });
-    assert_eq!(warnings, 1, "the same pair again is not a second warning");
-    let changed = runtime_error_info(-11899, Some(&second));
-    let ((), warnings) = count_warnings(|| post(&changed));
-    assert_eq!(warnings, 1, "a different underlying code is a new warning");
+    let underlying = plain_error(-12785);
+    let info = runtime_error_info(-11800, Some(&underlying));
+    let ((), warnings) = count_warnings(|| post(Some(&info)));
+    assert_eq!(warnings, 1, "an error with codes");
+    let ((), warnings) = count_warnings(|| post(None));
+    assert_eq!(warnings, 1, "an error without user info");
     parts.tear_down();
 }
 

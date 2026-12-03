@@ -8,7 +8,7 @@ use std::num::NonZeroU8;
 use std::panic::AssertUnwindSafe;
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
@@ -215,12 +215,12 @@ impl Drop for SessionParts {
 }
 
 /// A runtime error's code and its underlying error's code, if any.
-pub(crate) type Codes = (isize, Option<isize>);
+pub(super) type Codes = (isize, Option<isize>);
 
 /// The error's code inside a runtime-error notification and, when its user
 /// info holds an underlying `NSError`, that error's code. `None` when the
 /// notification carries no error.
-pub(crate) fn error_codes(notification: &NSNotification) -> Option<Codes> {
+pub(super) fn error_codes(notification: &NSNotification) -> Option<Codes> {
     let info = notification.userInfo()?;
     // SAFETY: the key is AVFoundation's constant string.
     let key: &AnyObject = unsafe { AVCaptureSessionErrorKey };
@@ -263,26 +263,14 @@ fn add_observer(
     }
 }
 
-/// The last pair of codes logged as a warning in this process. One value
-/// for the process: a camera object lives for one start, so a value per
-/// camera would warn again at every retry of a failing open.
-static LAST_LOGGED: Mutex<Option<Option<Codes>>> = Mutex::new(None);
-
-/// Logs the codes (numbers only: a domain or a description could name the
-/// device) as a warning when they differ from the last pair logged, and at
-/// debug level otherwise, then fails the receivers with the code's kind.
+/// Logs the codes as one warning, numbers only (a domain or a description
+/// could name the device), then fails the receivers with the code's kind.
+/// One line per notification: AVFoundation posts one when a running
+/// session fails, and the failed receivers end that session's use.
 fn on_runtime_error(shared: &Shared, _: u64, note: &NSNotification) {
     let codes = error_codes(note);
     let (code, underlying) = (codes.map(|c| c.0), codes.and_then(|c| c.1));
-    let previous = LAST_LOGGED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .replace(codes);
-    if previous == Some(codes) {
-        tracing::debug!(?code, ?underlying, "camera session runtime error");
-    } else {
-        tracing::warn!(?code, ?underlying, "camera session runtime error");
-    }
+    tracing::warn!(?code, ?underlying, "camera session runtime error");
     let kind = codes.map_or(CaptureErrorKind::Other, |c| kind_for_code(c.0));
     shared.fail(StageError::capture(kind));
 }

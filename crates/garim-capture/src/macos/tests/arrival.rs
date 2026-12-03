@@ -55,8 +55,9 @@ fn faking_class(name: &CStr, answer: IsKindOfClass) -> &'static AnyClass {
     let class = unsafe { ffi::objc_allocateClassPair(NSObject::class(), name.as_ptr(), 0) };
     assert!(!class.is_null(), "the class name is taken");
     // SAFETY: a function pointer of one prototype to the runtime's untyped
-    // `Imp`; the runtime calls it through the prototype the type string
-    // names (`BOOL (id, SEL, Class)`), which is `answer`'s.
+    // `Imp`; callers send `isKindOfClass:` as `BOOL (id, SEL, Class)`,
+    // which is `answer`'s prototype. The type string is only what the
+    // runtime reports for the method.
     let imp = unsafe { std::mem::transmute::<IsKindOfClass, Imp>(answer) };
     // SAFETY: a class allocated above and not yet registered, a live
     // selector and a NUL-terminated type string.
