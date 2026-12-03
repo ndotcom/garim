@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The macOS transport (ADR-0011), for macOS 13.0 and later: the host feeds
-//! the Garim Camera extension through its Core Media I/O sink stream.
+//! The macOS transport (ADR-0011): the host feeds the Garim Camera
+//! extension through its Core Media I/O sink stream. Camera extensions
+//! exist from macOS 12.3; the host bundle needs macOS 14
+//! (`platform/macos/README.md`, issue #294).
 //!
 //! Each frame is composed into the private staging buffer, copied into a
 //! pool buffer with every padding byte zeroed, unlocked, wrapped in a

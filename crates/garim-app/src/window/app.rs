@@ -10,6 +10,12 @@
 //!   eframe also calls while the window is hidden: the keeper's lease
 //!   ([`crate::keeper::PASS_LEASE`]) must lapse when full passes stop, so a
 //!   hidden window releases the camera (ADR-0012 rule 3).
+//! - `logic` tells the keeper at its start that a pass of the interface
+//!   thread began ([`Keeper::alive`]), drawn or not. The keeper is spawned
+//!   with this system's stall bound (`platform::stall_bound`): on Windows a
+//!   thread stalled in the system's own loop (a menu held open) keeps a
+//!   shown window's camera for up to that bound, while passes that draw
+//!   nothing for a lease still release it.
 //! - The window is painted from that very pass's [`PassOutput`]: [`paint`]
 //!   gets the output and neither the keeper nor the preview, so it cannot
 //!   run a pass of its own, and the state shown is the state of the
@@ -62,7 +68,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
-use crate::keeper::{Keeper, LoopSource, RetryCause};
+use crate::keeper::{CameraChoice, Keeper, LoopSource, RetryCause, Timing};
 use crate::platform::{self, Address, NoTray, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
@@ -175,8 +181,16 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             // this is the first moment the window is known to be open.
             mark_opened(seen);
             install_theme(&cc.egui_ctx, &parts);
-            let keeper =
-                Keeper::spawn(parts.source, parts.user.pipeline(parts.whole_frame_picture))?;
+            let timing = Timing {
+                stall_bound: platform::stall_bound(platform::SYSTEM),
+                ..Timing::default()
+            };
+            let keeper = Keeper::spawn_with(
+                parts.source,
+                parts.user.pipeline(parts.whole_frame_picture),
+                CameraChoice::Automatic,
+                timing,
+            )?;
             // Here, on the main thread with the event loop running, as the
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
@@ -566,11 +580,14 @@ impl App {
         }
     }
 
-    /// What `logic` does at `now`, with and without a window: the tray is
+    /// What `logic` does at `now`, with and without a window: the keeper is
+    /// told a pass of the interface thread began ([`Keeper::alive`]), the tray is
     /// told when no `ui` ran since the last call, a close request hides or
     /// lets Garim quit, the tray's events are handled, a window that is not
     /// visible ends its demand, and the next pass is asked for.
     fn on_logic(&mut self, ctx: &egui::Context, now: Instant) {
+        // First, so "alive, then not shown" is the order within a pass.
+        self.keeper.alive(now);
         let (reported, close_requested, focused) = ctx.input(|input| {
             let viewport = input.viewport();
             (
