@@ -2,9 +2,12 @@
 //! Scriptable fakes of [`VirtualCamera`] and [`CameraUsageMonitor`] for
 //! tests, behind the `fake` feature, which only `[dev-dependencies]` enable.
 //!
-//! [`FakeCamera`] runs the same [`Staging::lend_and_check`] as the real
-//! transports, so tests of the send convention exercise the shared check,
-//! not a copy of it. The fakes allocate freely, except a send on a camera
+//! [`FakeCamera`] sends through the same [`Staging::send`] and
+//! [`Staging::resend`] as the macOS and Windows transports (the Linux
+//! transport sends through [`Staging::lend_and_check`] and its resend is a
+//! stub that always answers `NothingToSend`, issue #327), so tests of the send
+//! convention exercise the shared check and the shared flag, not a copy of
+//! them. The fakes allocate freely, except a send on a camera
 //! built [`FakeCamera::with_ring`], which allocation-counting tests of the
 //! frame path can stand on; they are never on the frame path of a shipped
 //! build.
@@ -51,15 +54,27 @@ const ABSENT: StageError = StageError {
 /// `NotFeeding` and readers `Unknown`.
 pub struct FakeCamera {
     staging: Staging,
-    feeding: bool,
-    driver: FakeDriver,
-    fail_send: Option<StageError>,
+    wire: Wire,
     fail_start: Option<StageError>,
     /// Whether the camera rests ([`FakeDriver::set_resting`]).
     resting: bool,
+    size: FrameSize,
+    /// The policy and fallback of the last frame sent `Sent`: a resend of
+    /// its bytes is recorded under them.
+    last_sealed: (PolicyOutput, Option<Fallback>),
+}
+
+/// Everything the hand-off reaches but the staging buffer, so the hand-off
+/// can run while [`Staging::send`] borrows the buffer.
+struct Wire {
+    feeding: bool,
+    driver: FakeDriver,
+    fail_send: Option<StageError>,
+    /// What the next resend that has a frame to send answers instead of
+    /// handing it off ([`FakeCamera::answer_next_resend`]).
+    resend_answer: Option<SendOutcome>,
     /// What a send that reaches the driver judges the session to be.
     judged: SessionState,
-    size: FrameSize,
     sent: Vec<Vec<u8>>,
     last: Arc<Mutex<Vec<u8>>>,
     /// Holds no slot until [`FakeCamera::with_ring`] gives it some.
@@ -67,133 +82,16 @@ pub struct FakeCamera {
     signals: Signals,
 }
 
-impl FakeCamera {
-    /// A stopped camera with room and a present driver, whose staging
-    /// buffer has `size`. Fails as [`garim_core::FrameBuffer::new`] does.
-    pub fn new(size: FrameSize) -> Result<FakeCamera, FrameError> {
-        Ok(FakeCamera {
-            staging: Staging::new(size)?,
-            feeding: false,
-            driver: FakeDriver {
-                state: Arc::new(DriverState {
-                    present: AtomicBool::new(true),
-                    room: AtomicBool::new(true),
-                    start_calls: AtomicU64::new(0),
-                    start_tries: AtomicU64::new(0),
-                    start_fails: Mutex::new(None),
-                    resting: AtomicBool::new(false),
-                }),
-            },
-            fail_send: None,
-            fail_start: None,
-            resting: false,
-            judged: SessionState::Unknown,
-            size,
-            sent: Vec::new(),
-            last: Arc::new(Mutex::new(Vec::new())),
-            observed: Arc::new(Observed::default()),
-            signals: Signals::new(),
-        })
-    }
-
-    /// A handle that scripts the driver's presence and room and counts the
-    /// starts, from any thread, also after the camera moved to the output
-    /// thread.
-    pub fn driver(&self) -> FakeDriver {
-        self.driver.clone()
-    }
-
-    /// This camera, recording the last `frames` frames it sends (0 counts
-    /// as 1) into a ring allocated here, so a send allocates nothing. Such
-    /// a camera no longer adds to [`FakeCamera::sent`]; its frames are read
-    /// through [`FakeCamera::observer`], also by observers taken before
-    /// this call, since the ring goes into the state they share.
-    pub fn with_ring(self, frames: usize) -> FakeCamera {
-        let pixels = u64::from(self.size.width()) * u64::from(self.size.height());
-        // A staging buffer of this size was allocated already, so the
-        // product fits; the fallback only keeps this free of a panic.
-        let bytes = usize::try_from(pixels * 4).unwrap_or(0);
-        let slots = (0..frames.max(1))
-            .map(|_| Slot {
-                policy: PolicyOutput::Neutral,
-                fallback: None,
-                bytes: Vec::with_capacity(bytes),
-            })
-            .collect();
-        self.observed.lock().slots = slots;
-        self
-    }
-
-    /// A handle that counts this camera's [`SendOutcome::Sent`] frames and
-    /// reads those its ring still holds, from any thread. Without a ring it
-    /// counts and holds no record.
-    pub fn observer(&self) -> SentObserver {
-        SentObserver {
-            observed: Arc::clone(&self.observed),
-        }
-    }
-
-    /// Every byte string handed to the driver, oldest first; always empty
-    /// for a camera built [`FakeCamera::with_ring`].
-    pub fn sent(&self) -> &[Vec<u8>] {
-        &self.sent
-    }
-
-    /// A handle on what the driver shows: a copy of the last bytes sent,
-    /// as the macOS extension keeps its last frame.
-    pub fn reader(&self) -> FakeReader {
-        FakeReader {
-            last: Arc::clone(&self.last),
-        }
-    }
-
-    /// Makes the next hand-off fail with `error`, after the proof was
-    /// checked; nothing is sent.
-    pub fn fail_next_send(&mut self, error: StageError) {
-        self.fail_send = Some(error);
-    }
-
-    /// Makes the next [`VirtualCamera::start`] fail with `error`.
-    pub fn fail_next_start(&mut self, error: StageError) {
-        self.fail_start = Some(error);
-    }
-
-    /// Scripts the reader count the signals report.
-    pub fn set_readers(&self, readers: ReaderCount) {
-        self.signals.set_readers(readers);
-    }
-
-    /// Scripts the session state the signals report now, and what each
-    /// later send that reaches a present driver judges it to be.
-    pub fn set_session(&mut self, state: SessionState) {
-        self.judged = state;
-        self.signals.set_session(state);
-    }
-
-    /// While `false`, every send that would hand off returns
-    /// [`SendOutcome::Dropped`], as a full driver queue does.
-    pub fn set_room(&mut self, room: bool) {
-        self.driver.set_room(room);
-    }
-
-    /// Whether the camera was started and not stopped since.
-    pub fn is_feeding(&self) -> bool {
-        self.feeding
-    }
-}
-
-impl Sealed for FakeCamera {}
-
-impl VirtualCamera for FakeCamera {
-    fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
-    where
-        F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
-    {
-        // Borrows only the `staging` field, so the hand-off below can use
-        // the others while the proof lives.
-        let Some(published) = self.staging.lend_and_check(make)? else {
-            return Ok(SendOutcome::NothingToSend);
-        };
+impl Wire {
+    /// The hand-off of a send and of a resend: `bytes` under `policy` and
+    /// `fallback`, recorded with `resent`.
+    fn deliver(
+        &mut self,
+        bytes: &[u8],
+        policy: PolicyOutput,
+        fallback: Option<Fallback>,
+        resent: bool,
+    ) -> Result<SendOutcome, StageError> {
         if !self.feeding {
             return Ok(SendOutcome::NotFeeding);
         }
@@ -216,65 +114,238 @@ impl VirtualCamera for FakeCamera {
         } else if let Some(error) = self.fail_send.take() {
             Err(error)
         } else {
-            let bytes = published.bytes();
             let mut shown = self.last.lock().unwrap_or_else(PoisonError::into_inner);
             shown.clear();
             shown.extend_from_slice(bytes);
             drop(shown);
-            if !self.observed.record(&published) {
+            if !self.observed.record(bytes, policy, fallback, resent) {
                 self.sent.push(bytes.to_vec());
             }
             Ok(SendOutcome::Sent)
         }
     }
+}
+
+impl FakeCamera {
+    /// A stopped camera with room and a present driver, whose staging
+    /// buffer has `size`. Fails as [`garim_core::FrameBuffer::new`] does.
+    pub fn new(size: FrameSize) -> Result<FakeCamera, FrameError> {
+        Ok(FakeCamera {
+            staging: Staging::new(size)?,
+            wire: Wire {
+                feeding: false,
+                driver: FakeDriver {
+                    state: Arc::new(DriverState {
+                        present: AtomicBool::new(true),
+                        room: AtomicBool::new(true),
+                        start_calls: AtomicU64::new(0),
+                        start_tries: AtomicU64::new(0),
+                        start_fails: Mutex::new(None),
+                        resting: AtomicBool::new(false),
+                        resend_panics: AtomicBool::new(false),
+                    }),
+                },
+                fail_send: None,
+                resend_answer: None,
+                judged: SessionState::Unknown,
+                sent: Vec::new(),
+                last: Arc::new(Mutex::new(Vec::new())),
+                observed: Arc::new(Observed::default()),
+                signals: Signals::new(),
+            },
+            fail_start: None,
+            resting: false,
+            size,
+            last_sealed: (PolicyOutput::Neutral, None),
+        })
+    }
+
+    /// A handle that scripts the driver's presence and room and counts the
+    /// starts, from any thread, also after the camera moved to the output
+    /// thread.
+    pub fn driver(&self) -> FakeDriver {
+        self.wire.driver.clone()
+    }
+
+    /// This camera, recording the last `frames` frames it sends (0 counts
+    /// as 1) into a ring allocated here, so a send allocates nothing. Such
+    /// a camera no longer adds to [`FakeCamera::sent`]; its frames are read
+    /// through [`FakeCamera::observer`], also by observers taken before
+    /// this call, since the ring goes into the state they share.
+    pub fn with_ring(self, frames: usize) -> FakeCamera {
+        let pixels = u64::from(self.size.width()) * u64::from(self.size.height());
+        // A staging buffer of this size was allocated already, so the
+        // product fits; the fallback only keeps this free of a panic.
+        let bytes = usize::try_from(pixels * 4).unwrap_or(0);
+        let slots = (0..frames.max(1))
+            .map(|_| Slot {
+                policy: PolicyOutput::Neutral,
+                fallback: None,
+                resent: false,
+                bytes: Vec::with_capacity(bytes),
+            })
+            .collect();
+        self.wire.observed.lock().slots = slots;
+        self
+    }
+
+    /// A handle that counts this camera's [`SendOutcome::Sent`] frames and
+    /// reads those its ring still holds, from any thread. Without a ring it
+    /// counts and holds no record.
+    pub fn observer(&self) -> SentObserver {
+        SentObserver {
+            observed: Arc::clone(&self.wire.observed),
+        }
+    }
+
+    /// Every byte string handed to the driver, oldest first; always empty
+    /// for a camera built [`FakeCamera::with_ring`].
+    pub fn sent(&self) -> &[Vec<u8>] {
+        &self.wire.sent
+    }
+
+    /// A handle on what the driver shows: a copy of the last bytes sent,
+    /// as the macOS extension keeps its last frame.
+    pub fn reader(&self) -> FakeReader {
+        FakeReader {
+            last: Arc::clone(&self.wire.last),
+        }
+    }
+
+    /// Makes the next hand-off fail with `error`, after the proof was
+    /// checked, or the next resend; nothing is sent.
+    pub fn fail_next_send(&mut self, error: StageError) {
+        self.wire.fail_send = Some(error);
+    }
+
+    /// Makes the next resend that has a frame to send answer `outcome`
+    /// without handing the frame off; like any answer but `Sent`, it
+    /// leaves nothing to resend. For outcomes the fake cannot reach by
+    /// itself (a resend answering `NotFeeding`).
+    pub fn answer_next_resend(&mut self, outcome: SendOutcome) {
+        self.wire.resend_answer = Some(outcome);
+    }
+
+    /// Makes the next [`VirtualCamera::start`] fail with `error`.
+    pub fn fail_next_start(&mut self, error: StageError) {
+        self.fail_start = Some(error);
+    }
+
+    /// Scripts the reader count the signals report.
+    pub fn set_readers(&self, readers: ReaderCount) {
+        self.wire.signals.set_readers(readers);
+    }
+
+    /// Scripts the session state the signals report now, and what each
+    /// later send that reaches a present driver judges it to be.
+    pub fn set_session(&mut self, state: SessionState) {
+        self.wire.judged = state;
+        self.wire.signals.set_session(state);
+    }
+
+    /// While `false`, every send that would hand off returns
+    /// [`SendOutcome::Dropped`], as a full driver queue does.
+    pub fn set_room(&mut self, room: bool) {
+        self.wire.driver.set_room(room);
+    }
+
+    /// Whether the camera was started and not stopped since.
+    pub fn is_feeding(&self) -> bool {
+        self.wire.feeding
+    }
+}
+
+impl Sealed for FakeCamera {}
+
+impl VirtualCamera for FakeCamera {
+    fn send_with<F>(&mut self, make: F) -> Result<SendOutcome, StageError>
+    where
+        F: for<'a> FnOnce(OutputLoan<'a>) -> Option<Published<'a>>,
+    {
+        let wire = &mut self.wire;
+        let last_sealed = &mut self.last_sealed;
+        self.staging.send(make, |proof| {
+            let sealed = (proof.policy(), proof.fallback());
+            let outcome = wire.deliver(proof.bytes(), sealed.0, sealed.1, false);
+            if outcome == Ok(SendOutcome::Sent) {
+                *last_sealed = sealed;
+            }
+            outcome
+        })
+    }
+
+    /// As the trait says; recorded under the policy and fallback of the
+    /// frame it repeats, and seen by [`SentObserver::was_resent`]. Room,
+    /// presence and [`FakeCamera::fail_next_send`] apply as to a send;
+    /// [`FakeCamera::answer_next_resend`] and
+    /// [`FakeDriver::set_resend_panics`] come before them.
+    fn resend(&mut self) -> Result<SendOutcome, StageError> {
+        let (policy, fallback) = self.last_sealed;
+        let wire = &mut self.wire;
+        self.staging.resend(|bytes| {
+            assert!(
+                !wire.driver.state.resend_panics.load(Ordering::Acquire),
+                "scripted resend panic"
+            );
+            if let Some(outcome) = wire.resend_answer.take() {
+                return Ok(outcome);
+            }
+            wire.deliver(bytes, policy, fallback, true)
+        })
+    }
 
     /// As the trait says; counts every call, and every try (a call that
-    /// was not a present driver already fed).
+    /// was not a present driver already fed). Every try, a rest and one
+    /// that drops a feed whose driver went included, leaves nothing to
+    /// resend.
     fn start(&mut self) -> Result<(), StageError> {
-        let state = &self.driver.state;
+        let wire = &mut self.wire;
+        let state = &wire.driver.state;
         state.start_calls.fetch_add(1, Ordering::AcqRel);
-        if self.feeding && self.driver.present() {
+        if wire.feeding && wire.driver.present() {
             return Ok(());
         }
-        self.feeding = false;
+        wire.feeding = false;
+        self.staging.forget();
         state.start_tries.fetch_add(1, Ordering::AcqRel);
         if state.resting.load(Ordering::Acquire) {
             if !self.resting {
                 self.resting = true;
-                self.signals.set_session(SessionState::NotFeeding);
-                self.signals.set_session(SessionState::Owner);
-                self.signals.set_readers(ReaderCount::Known(0));
+                wire.signals.set_session(SessionState::NotFeeding);
+                wire.signals.set_session(SessionState::Owner);
+                wire.signals.set_readers(ReaderCount::Known(0));
             }
             return Ok(());
         }
         self.resting = false;
-        self.signals.set_session(SessionState::NotFeeding);
-        let error = match self.fail_start.take().or_else(|| self.driver.start_fails()) {
+        wire.signals.set_session(SessionState::NotFeeding);
+        let error = match self.fail_start.take().or_else(|| wire.driver.start_fails()) {
             Some(error) => error,
-            None if self.driver.present() => {
-                self.feeding = true;
+            None if wire.driver.present() => {
+                wire.feeding = true;
                 return Ok(());
             }
             None => ABSENT,
         };
         if error.recovery == Recovery::WaitForDevice {
-            self.signals.set_session(SessionState::DriverAbsent);
-            self.signals.set_readers(ReaderCount::Known(0));
+            wire.signals.set_session(SessionState::DriverAbsent);
+            wire.signals.set_readers(ReaderCount::Known(0));
         } else {
-            self.signals.set_readers(ReaderCount::Unknown);
+            wire.signals.set_readers(ReaderCount::Unknown);
         }
         Err(error)
     }
 
     fn stop(&mut self) {
-        self.feeding = false;
+        self.wire.feeding = false;
+        self.staging.forget();
         self.resting = false;
-        self.signals.set_session(SessionState::NotFeeding);
-        self.signals.set_readers(ReaderCount::Unknown);
+        self.wire.signals.set_session(SessionState::NotFeeding);
+        self.wire.signals.set_readers(ReaderCount::Unknown);
     }
 
     fn signals(&self) -> Signals {
-        self.signals.clone()
+        self.wire.signals.clone()
     }
 }
 
@@ -298,6 +369,7 @@ struct DriverState {
     start_tries: AtomicU64,
     start_fails: Mutex<Option<StageError>>,
     resting: AtomicBool,
+    resend_panics: AtomicBool,
 }
 
 impl FakeDriver {
@@ -348,6 +420,13 @@ impl FakeDriver {
     /// harmless for the app's tests, which script one or the other).
     pub fn set_resting(&self, resting: bool) {
         self.state.resting.store(resting, Ordering::Release);
+    }
+
+    /// While `true`, a resend that has a frame to send panics inside its
+    /// hand-off, before anything reaches the driver, and leaves nothing to
+    /// resend.
+    pub fn set_resend_panics(&self, panics: bool) {
+        self.state.resend_panics.store(panics, Ordering::Release);
     }
 
     fn start_fails(&self) -> Option<StageError> {
@@ -472,6 +551,13 @@ impl SentObserver {
         })
     }
 
+    /// Whether frame `n` was sent by [`VirtualCamera::resend`] rather than
+    /// by [`VirtualCamera::send_with`]; `None` when [`SentObserver::record`]
+    /// would be.
+    pub fn was_resent(&self, n: u64) -> Option<bool> {
+        Some(self.observed.lock().slot_of(n)?.resent)
+    }
+
     /// How many frames were sent.
     pub fn sent(&self) -> u64 {
         self.observed.lock().sent
@@ -499,17 +585,24 @@ impl Observed {
     /// Counts a sent frame and copies it into its slot, under one lock and
     /// into capacity reserved at construction: allocates nothing. Returns
     /// whether a ring holds it.
-    fn record(&self, published: &Published<'_>) -> bool {
+    fn record(
+        &self,
+        bytes: &[u8],
+        policy: PolicyOutput,
+        fallback: Option<Fallback>,
+        resent: bool,
+    ) -> bool {
         let mut ring = self.lock();
         let n = ring.sent;
         ring.sent += 1;
         let held = match ring.slot_index(n) {
             Some(index) => {
                 let slot = &mut ring.slots[index];
-                slot.policy = published.policy();
-                slot.fallback = published.fallback();
+                slot.policy = policy;
+                slot.fallback = fallback;
+                slot.resent = resent;
                 slot.bytes.clear();
-                slot.bytes.extend_from_slice(published.bytes());
+                slot.bytes.extend_from_slice(bytes);
                 true
             }
             None => false,
@@ -553,6 +646,8 @@ impl Ring {
 struct Slot {
     policy: PolicyOutput,
     fallback: Option<Fallback>,
+    /// Sent by [`VirtualCamera::resend`].
+    resent: bool,
     bytes: Vec<u8>,
 }
 
@@ -1272,6 +1367,149 @@ mod tests {
         take(&mut camera, &mut shot(4, PolicyOutput::NoPerson));
         assert_eq!(observer.sent(), 1);
         assert_eq!(observer.record(0).unwrap().bytes, filled(4));
+    }
+
+    // --- sending again ---------------------------------------------------
+
+    fn nothing_to_resend(camera: &mut FakeCamera, observer: &SentObserver) {
+        let before = observer.sent();
+        assert_eq!(camera.resend(), Ok(SendOutcome::NothingToSend));
+        assert_eq!(observer.sent(), before);
+    }
+
+    #[test]
+    fn a_resend_after_a_sent_frame_sends_the_same_bytes_with_a_new_stamp() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        // The fake stamps nothing; a new record of the same bytes is its
+        // new send, marked as a resend.
+        assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+        assert_eq!(observer.sent(), 2);
+        assert_eq!(observer.record(1).unwrap().bytes, filled(3));
+        assert_eq!(observer.was_resent(0), Some(false));
+        assert_eq!(observer.was_resent(1), Some(true));
+        assert_eq!(camera.reader().snapshot(), filled(3));
+    }
+
+    #[test]
+    fn a_resend_after_nothing_to_send_sends_nothing() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        assert_eq!(camera.send_with(|_| None), Ok(SendOutcome::NothingToSend));
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_resend_after_a_not_feeding_send_sends_nothing() {
+        let mut camera = camera().with_ring(4);
+        let observer = camera.observer();
+        let outcome = take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        assert_eq!(outcome, SendOutcome::NotFeeding);
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_resend_after_a_failed_send_sends_nothing() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        camera.fail_next_send(ERROR);
+        assert_eq!(
+            try_take(&mut camera, &mut shot(4, PolicyOutput::NoPerson)),
+            Err(ERROR)
+        );
+        nothing_to_resend(&mut camera, &observer);
+        take(&mut camera, &mut shot(5, PolicyOutput::NoPerson));
+        camera.set_room(false);
+        let outcome = take(&mut camera, &mut shot(6, PolicyOutput::NoPerson));
+        assert_eq!(outcome, SendOutcome::Dropped);
+        camera.set_room(true);
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_failed_resend_leaves_nothing_to_resend() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        camera.fail_next_send(ERROR);
+        assert_eq!(camera.resend(), Err(ERROR));
+        nothing_to_resend(&mut camera, &observer);
+        take(&mut camera, &mut shot(4, PolicyOutput::NoPerson));
+        camera.set_room(false);
+        assert_eq!(camera.resend(), Ok(SendOutcome::Dropped));
+        camera.set_room(true);
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_stop_then_start_leaves_nothing_to_resend() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        camera.stop();
+        // Never `NotFeeding`: the stop itself left nothing to resend.
+        nothing_to_resend(&mut camera, &observer);
+        camera.start().unwrap();
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_start_while_feeding_keeps_the_frame_resendable() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        camera.start().unwrap();
+        assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+        assert_eq!(observer.record(1).unwrap().bytes, filled(3));
+    }
+
+    #[test]
+    fn a_device_that_went_then_a_new_feed_leaves_nothing_to_resend() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        let driver = camera.driver();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        // A start while the driver is gone drops the feed without `stop`.
+        driver.set_present(false);
+        assert_eq!(camera.start(), Err(ABSENT));
+        driver.set_present(true);
+        camera.start().unwrap();
+        assert!(camera.is_feeding());
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn a_start_that_rests_leaves_nothing_to_resend() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        let driver = camera.driver();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        driver.set_present(false);
+        driver.set_resting(true);
+        camera.start().unwrap();
+        driver.set_present(true);
+        driver.set_resting(false);
+        camera.start().unwrap();
+        assert!(camera.is_feeding());
+        nothing_to_resend(&mut camera, &observer);
+    }
+
+    #[test]
+    fn the_fake_records_a_resend_under_the_last_policy() {
+        let mut camera = ringed(4);
+        let observer = camera.observer();
+        take(&mut camera, &mut shot(3, PolicyOutput::NoPerson));
+        take(&mut camera, &mut shot(4, PolicyOutput::Neutral));
+        assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+        let resent = observer.record(2).unwrap();
+        assert_eq!(resent.policy, PolicyOutput::Neutral);
+        assert_eq!(resent.fallback, Some(Fallback::NeutralPolicy));
+        assert_eq!(resent.bytes, observer.record(1).unwrap().bytes);
+        assert_eq!(observer.was_resent(2), Some(true));
+        assert_eq!(observer.was_resent(3), None);
     }
 
     #[test]

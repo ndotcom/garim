@@ -329,9 +329,21 @@ fn preview_sends_neutral_frame_when_model_errors_or_times_out() {
     window.feed().deliver(1, 0);
     window.feed().deliver(2, 100);
     window.feed().detector.wait_held(1);
+    // Frame 1 is sent again until it is older than the bound by its
+    // capture. Frame 3 only moves the clock past it: it waits in the camera
+    // behind frame 2, which the detector holds.
+    window.feed().deliver(3, 1101);
+    let observer = window.feed().observer();
+    // Frames composed for their send, not sent again: the start-up frame,
+    // frame 1, and neutral frames after the hold.
+    let composed = move || {
+        (0..observer.sent())
+            .filter(|&n| observer.was_resent(n) == Some(false))
+            .count()
+    };
     window.wait(|view| {
         view.status
-            .is_some_and(|status| status.composed == Some(PolicyOutput::Neutral) && status.sent > 3)
+            .is_some_and(|status| status.composed == Some(PolicyOutput::Neutral) && composed() > 3)
     });
     let shown = window.pass();
     assert_eq!(shown.policy, Some(PolicyOutput::Neutral));

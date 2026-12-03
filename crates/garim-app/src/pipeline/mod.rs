@@ -15,11 +15,22 @@
 //! inference rate.
 //!
 //! Invariants:
-//! - every error, timeout and panic on either thread ends in the neutral
-//!   frame, never the camera picture (ADR-0004): a capture error travels
-//!   with its pair and becomes neutral on the next send; a pair older than
-//!   [`Limits::output_limit`] in capture time is not sent; when no pair
-//!   arrives within that limit the output thread sends neutral itself;
+//! - every error and panic on either thread ends in the neutral frame,
+//!   never the camera picture (ADR-0004): a capture error travels with its
+//!   pair and is sent neutral at once, before any age is judged; a pair
+//!   older than its limit in capture time ([`Limits::hold_bound`], or
+//!   [`Limits::output_limit`] for a pair of the freeze setting or one
+//!   planned under other settings) is not sent;
+//! - while no pair comes, the output thread sends the last frame it sent
+//!   again, unchanged, every [`Limits::refresh`], until that frame is older
+//!   than [`Limits::hold_bound`] by its capture; then the neutral frame.
+//!   It does not hold the kept frame of the freeze setting, a frame drawn
+//!   under other settings than those current, or anything across an error,
+//!   a panic, a restart, a start of the transport or a change of settings:
+//!   then the neutral frame comes at the latest [`Limits::output_limit`]
+//!   after the last attempt to send. What may be sent again is the
+//!   transport's to say (`VirtualCamera::resend`): only a frame whose own
+//!   send ended `Sent`;
 //! - no `Instant` is read: ages are measured with the injected [`Clock`],
 //!   the sleep-counting capture clock in production (ADR-0017);
 //! - after start the loop allocates nothing per frame in Garim's code: the
@@ -91,9 +102,12 @@ pub struct Limits {
     /// a capture error that retrying cannot fix, and the capture time
     /// between two attempts to build a detector that failed with `Restart`.
     pub capture_timeout: Duration,
-    /// How long the output thread waits for a frame-and-plan before it sends
-    /// the neutral frame itself, and the oldest a pair may be, in capture
-    /// time from its frame's capture to the moment it is taken, to be sent.
+    /// How long the output thread waits, after its last attempt to send,
+    /// for a frame-and-plan before it sends the neutral frame itself, when
+    /// it holds no frame it may send again. In capture time, the oldest a
+    /// pair of the freeze setting, or one planned under other settings than
+    /// those current, may be when taken; other pairs may be as old as
+    /// [`Limits::hold_bound`].
     ///
     /// The ceiling is the driver's freshness limit of 333 ms (ADR-0011),
     /// so the host's neutral frame arrives before the driver's placeholder.
@@ -102,6 +116,36 @@ pub struct Limits {
     /// detected) and one compose and send. Below the floor frames go
     /// neutral between camera frames; that is correct, not a fault.
     pub output_limit: Duration,
+}
+
+/// The oldest, by capture time, a frame may be when it is sent late or sent
+/// again (ADR-0004). Unmeasured: step 0's counts, taken on 2026-12-03 on
+/// macOS with the loop's threads raised, one reader on Garim Camera and a
+/// load average up to 78, saw no late pair, so they gave no distribution
+/// to choose it from; it stands at one second. Unity Capture shows its
+/// last frame for 1000 ms, then its error pattern; OBS's Windows virtual
+/// camera, akvirtualcamera and
+/// v4l2loopback's `sustain_framerate` repeat a frame with no bound; OBS's
+/// macOS DAL plugin for 5 s.
+pub const HOLD_BOUND: Duration = Duration::from_secs(1);
+
+impl Limits {
+    /// The age limit, in capture time from a frame's capture, for sending a
+    /// pair late and for sending a frame again: [`HOLD_BOUND`], or
+    /// `output_limit` when that is longer, so that no pair the limit allows
+    /// is refused.
+    pub fn hold_bound(&self) -> Duration {
+        HOLD_BOUND.max(self.output_limit)
+    }
+
+    /// How long, in real waiting time, after the last attempt to send the
+    /// output thread sends the last frame again: 9/20 of `output_limit`
+    /// (149.85 ms at 333 ms), about two sends inside the driver's
+    /// freshness window. Divided first, so it cannot overflow and stays
+    /// under `output_limit` for any value.
+    pub fn refresh(&self) -> Duration {
+        self.output_limit / 20 * 9
+    }
 }
 
 /// The running loop. Dropping it stops it as [`Pipeline::stop`] does.
@@ -130,13 +174,16 @@ impl Pipeline {
     /// when the render settings change). `clock` reads the capture clock.
     /// With [`Preview::On`] the output thread copies the frames it composes
     /// for the reader [`Pipeline::take_preview`] hands out, while that
-    /// reader wants them.
+    /// reader wants them; a frame sent again offers nothing.
     ///
     /// Fails with stage `Output`, `Fatal`, unless `limits.capture_timeout <
-    /// limits.output_limit` (so a silent camera reaches the output as
-    /// capture errors before the watchdog fires, and a watchdog firing
-    /// means inference is stuck), when the preview's pictures cannot be
-    /// allocated, and when a thread cannot be spawned.
+    /// limits.output_limit` (so a silent camera becomes a capture error,
+    /// which ends a hold, within the output limit of the inference thread's
+    /// next read of the capture; while that thread is busy in a long run
+    /// nothing reads the capture, and a hold lasts until the run returns or
+    /// [`Limits::hold_bound`] passes), when [`Limits::refresh`] is zero,
+    /// when the preview's pictures cannot be allocated, and when a thread
+    /// cannot be spawned.
     #[expect(
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
@@ -158,7 +205,7 @@ impl Pipeline {
         C: Cover + 'static,
         V: VirtualCamera + 'static,
     {
-        if limits.capture_timeout >= limits.output_limit {
+        if limits.capture_timeout >= limits.output_limit || limits.refresh().is_zero() {
             return Err(START_FAILED);
         }
         let (tap, reader) = preview_ends(preview, size)?;
@@ -385,6 +432,11 @@ struct Shared {
     /// mailbox (`garim-capture`'s `windows/callback.rs`, `advance`), which
     /// starts a new capture generation, and that one is counted too.
     capture_timeouts: AtomicU64,
+    /// Raised when the inference thread catches a panic and when it ends,
+    /// however it ends. Each pair carries the value it was handed over
+    /// under; a frame sent from a pair of an older epoch is not sent again,
+    /// so no frame made before a panic is held after it.
+    epoch: AtomicU64,
     slot: Slot,
 }
 
@@ -404,6 +456,7 @@ impl Shared {
             status: Mutex::new((Status::STARTING, 0)),
             status_changed: Condvar::new(),
             capture_timeouts: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             slot,
         };
         // On Apple systems std's `Mutex` and `Condvar` box their pthread
@@ -478,6 +531,10 @@ struct InferenceDone<'a>(&'a Shared);
 
 impl Drop for InferenceDone<'_> {
     fn drop(&mut self) {
+        // First, so a thread that ends by a panic outside its `catch` ends
+        // the output's hold as a caught panic does; on a normal stop the
+        // output thread is stopping too.
+        self.0.epoch.fetch_add(1, Ordering::Release);
         self.0
             .update_status(|status| status.inference = InferenceState::Stopped);
         lock(&self.0.halt).inference_done = true;
@@ -502,7 +559,38 @@ mod tests {
 
     use garim_core::CoverPlan;
 
-    use super::{InferenceState, Shared, Slot};
+    use std::time::Duration;
+
+    use super::{HOLD_BOUND, InferenceState, Limits, Shared, Slot};
+
+    fn limits(output_limit: Duration) -> Limits {
+        Limits {
+            capture_timeout: output_limit / 2,
+            output_limit,
+        }
+    }
+
+    /// About two sends again inside the driver's window of 333 ms.
+    #[test]
+    fn the_refresh_is_nine_twentieths_of_the_output_limit() {
+        let limits = limits(Duration::from_millis(333));
+        assert_eq!(limits.refresh(), Duration::from_micros(149_850));
+        assert!(limits.refresh() < limits.output_limit / 2);
+    }
+
+    #[test]
+    fn the_refresh_of_an_enormous_output_limit_stays_under_it() {
+        let limits = limits(Duration::MAX);
+        assert!(limits.refresh() <= limits.output_limit);
+    }
+
+    #[test]
+    fn the_hold_bound_is_never_shorter_than_the_output_limit() {
+        assert_eq!(limits(Duration::from_millis(333)).hold_bound(), HOLD_BOUND);
+        assert_eq!(limits(HOLD_BOUND).hold_bound(), HOLD_BOUND);
+        let long = Duration::from_secs(60);
+        assert_eq!(limits(long).hold_bound(), long);
+    }
 
     /// `update_status` hands the counter to the log, not a constant.
     #[test]

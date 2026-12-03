@@ -7,7 +7,9 @@
 //! destroys a calculator whose `Process()` failed; ONNX Runtime does not
 //! document a session as usable after a failed run; `docs/roadmap.md`,
 //! section 9, P2.1), and nothing
-//! is handed over for that frame: the output's watchdog covers the gap.
+//! is handed over for that frame. The panic raises `Shared::epoch`, so the
+//! output sends no frame made before it again, and sends the neutral frame
+//! at its limit unless a pair comes first.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -21,7 +23,7 @@ use garim_vision::FaceTracker;
 
 use super::handoff::Pair;
 use super::status::InferenceState;
-use super::{Context, Detect, catch};
+use super::{Context, Detect, Settings, catch};
 
 /// A frame of another size than the pipeline was started for: the capture
 /// was opened for another size, which only a restart of it fixes.
@@ -62,13 +64,17 @@ pub(super) fn run<D, F>(
     };
     while !shared.stopping() {
         let next = receiver.next_frame(context.limits.capture_timeout);
-        let planned = catch(|| stages.plan(context, &next, &mut plan));
+        // The one read of the settings for this frame: the plan is made
+        // under it and the pair carries it.
+        let settings = shared.settings();
+        let planned = catch(|| stages.plan(context, settings, &next, &mut plan));
         // A run that returns after `stop` hands nothing over: the output
         // thread may be gone.
         if shared.stopping() {
             break;
         }
         let Some(inference) = planned else {
+            shared.epoch.fetch_add(1, Ordering::Release);
             // The frame's pool slot is free before the status says so.
             drop(next);
             stages.restart(&mut plan);
@@ -78,7 +84,7 @@ pub(super) fn run<D, F>(
         let pause = next
             .as_ref()
             .is_err_and(|error| error.recovery != Recovery::Retry);
-        plan = hand_over(context, next, plan, inference);
+        plan = hand_over(context, next, plan, inference, settings);
         if pause {
             // No busy loop on a closed or failing camera; `stop` ends it.
             shared.pause(context.limits.capture_timeout);
@@ -86,13 +92,15 @@ pub(super) fn run<D, F>(
     }
 }
 
-/// Puts the frame (or its error) with its plan in the mailbox, reports it,
-/// and returns the plan the inference thread holds next.
+/// Puts the frame (or its error) with its plan, the settings it was made
+/// under and the current epoch in the mailbox, reports it, and returns the
+/// plan the inference thread holds next.
 fn hand_over(
     context: &Context,
     next: Result<PooledFrame, StageError>,
     plan: CoverPlan,
     inference: Option<InferenceState>,
+    settings: Settings,
 ) -> CoverPlan {
     let captured = match &next {
         Ok(frame) => frame.stamp().time(),
@@ -110,6 +118,8 @@ fn hand_over(
         frame: next,
         plan,
         captured,
+        settings,
+        epoch: context.shared.epoch.load(Ordering::Acquire),
     });
     context.shared.update_status(|status| {
         status.capture = capture;
@@ -157,6 +167,7 @@ where
     fn plan(
         &mut self,
         context: &Context,
+        settings: Settings,
         next: &Result<PooledFrame, StageError>,
         plan: &mut CoverPlan,
     ) -> Option<InferenceState> {
@@ -167,18 +178,18 @@ where
                 self.policy.reset(plan);
                 None
             }
-            Ok(frame) => Some(self.plan_frame(context, frame, plan)),
+            Ok(frame) => Some(self.plan_frame(context, settings, frame, plan)),
         }
     }
 
     fn plan_frame(
         &mut self,
         context: &Context,
+        settings: Settings,
         frame: &PooledFrame,
         plan: &mut CoverPlan,
     ) -> InferenceState {
         let stamp = frame.stamp();
-        let settings = context.shared.settings();
         let input = |inference| PolicyInput {
             stamp,
             inference,
@@ -294,18 +305,18 @@ where
 mod tests {
     use std::num::NonZeroU8;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use garim_capture::fake::{FakeCapture, FakePicture, Layout, open_fake};
     use garim_core::{
-        CaptureErrorKind, CaptureTime, CoverPlan, FrameSize, PolicyConfig, Recovery, Stage,
-        StageError,
+        CaptureErrorKind, CaptureTime, CoverPlan, FaceLostSetting, FrameSize, PolicyConfig,
+        Recovery, Stage, StageError,
     };
 
     use super::hand_over;
     use crate::pipeline::handoff::Slot;
-    use crate::pipeline::{Context, Limits, Shared};
+    use crate::pipeline::{Context, Limits, Settings, Shared};
 
     fn context(size: FrameSize) -> Context {
         let settings = crate::settings::UserSettings::default().pipeline(false);
@@ -326,6 +337,27 @@ mod tests {
         context.shared.capture_timeouts.load(Ordering::Relaxed)
     }
 
+    fn settings() -> Settings {
+        crate::settings::UserSettings::default().pipeline(false)
+    }
+
+    /// The pair carries the settings it is handed with, not those current
+    /// when it is put, and the epoch current then.
+    #[test]
+    fn a_pair_carries_its_settings_and_epoch() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let planned = Settings {
+            face_lost: FaceLostSetting::ShowAsIs,
+            ..settings()
+        };
+        context.shared.epoch.store(7, Ordering::Release);
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        let _plan = hand_over(&context, Err(timeout), CoverPlan::new(), None, planned);
+        let stop = AtomicBool::new(false);
+        let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
+        assert_eq!((pair.settings, pair.epoch), (planned, 7));
+    }
+
     /// A timeout is counted whatever recovery it carries; a silence named
     /// otherwise, and a frame, are not.
     #[test]
@@ -335,16 +367,16 @@ mod tests {
         let mut plan = CoverPlan::new();
         let timeout = StageError::capture(CaptureErrorKind::Timeout);
         assert_eq!(timeout.recovery, Recovery::Retry);
-        plan = hand_over(&context, Err(timeout), plan, None);
+        plan = hand_over(&context, Err(timeout), plan, None, settings());
         assert_eq!(counted(&context), 1);
         let escalated = StageError {
             stage: Stage::Capture(CaptureErrorKind::Timeout),
             recovery: Recovery::Restart,
         };
-        plan = hand_over(&context, Err(escalated), plan, None);
+        plan = hand_over(&context, Err(escalated), plan, None, settings());
         assert_eq!(counted(&context), 2);
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
-        plan = hand_over(&context, Err(not_found), plan, None);
+        plan = hand_over(&context, Err(not_found), plan, None, settings());
         assert_eq!(counted(&context), 2);
 
         let capture = FakeCapture::new();
@@ -356,7 +388,7 @@ mod tests {
         );
         let frame = receivers[0].next_frame(Duration::from_secs(1));
         assert!(frame.is_ok());
-        let _plan = hand_over(&context, frame, plan, None);
+        let _plan = hand_over(&context, frame, plan, None, settings());
         assert_eq!(counted(&context), 2);
     }
 }

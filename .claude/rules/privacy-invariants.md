@@ -46,8 +46,10 @@ that weakens one needs an ADR and explicit user approval.
   capture error or the first frame of the new capture; a frame is sent
   again for at most the capture timeout before that, plus the time the
   system takes to wake the loop (maintainer,
-  2026-12-03; ADR-0004's amendment of that day; for macOS and Windows,
-  not built for Linux, issue #327).
+  2026-12-03; ADR-0004's amendment of that day). A late frame is sent
+  on every system; sending the last frame again is built for macOS and
+  Windows and not for Linux (issue #327), where a loop with no new
+  frame goes neutral at the output limit as before.
   A process that dies (an abort inside a capture backend, ADR-0008) is an
   allowed outcome only because the driver then shows its "Garim is not
   running" frame and core dumps and error reports are switched off at

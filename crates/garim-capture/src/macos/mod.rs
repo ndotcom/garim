@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The macOS capture backend on AVFoundation (ADR-0013), for macOS 13.0
-//! and later.
+//! The macOS capture backend on AVFoundation (ADR-0013). The host bundle
+//! that carries it needs macOS 14 (`platform/macos/README.md`, issue #294);
+//! the backend itself uses nothing newer than macOS 12.0 unguarded, by a
+//! scan of the symbols it uses that no compiler has checked (ADR-0013).
 //!
 //! `open` chooses size, pixel format and rate from one device format, asks
 //! the system for the device's own YUV code (`420v` for Motion-JPEG, which
@@ -273,9 +275,13 @@ impl Capture for AvFoundation {
 /// have (`arrival`): built-in wide-angle and external cameras.
 fn listed_types() -> [&'static AVCaptureDeviceType; 2] {
     // `External` exists from macOS 14 only and would be linked strongly;
-    // its "deprecated synonym" `ExternalUnknown` (`AVCaptureDevice.h`)
-    // names the same cameras on 13 and later.
-    #[expect(deprecated, reason = "the one external-camera type macOS 13 has")]
+    // its "deprecated synonym" `ExternalUnknown` (`AVCaptureDevice.h`:
+    // available from 10.15, deprecated in 14.0) names the same cameras
+    // before macOS 14 and still works on it.
+    #[expect(
+        deprecated,
+        reason = "the external-camera type that exists before macOS 14"
+    )]
     // SAFETY: AVFoundation's constant strings.
     unsafe {
         [

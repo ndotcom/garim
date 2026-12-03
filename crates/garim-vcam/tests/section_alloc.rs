@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The Windows transport's send path allocates nothing: a send while
-//! feeding, and a `start` that is not due. A small counting allocator local
-//! to this test binary (the test-only exception in `rust.md`) counts the
-//! allocations made on this thread while it is armed. The transport has no
-//! thread of its own; the reader watch's worker is another thread.
+//! feeding, a resend while feeding, and a `start` that is not due. A small
+//! counting allocator local to this test binary (the test-only exception
+//! in `rust.md`) counts the allocations made on this thread while it is
+//! armed. The transport has no thread of its own; the reader watch's worker
+//! is another thread.
 
 #![cfg(windows)]
 #![expect(
@@ -104,6 +105,19 @@ fn send_with_allocates_nothing_while_feeding() {
         }
     });
     assert_eq!(outcomes, [Ok(SendOutcome::Sent); 4]);
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn a_resend_while_feeding_allocates_nothing() {
+    let mut camera = camera(&tag("resend"));
+    camera.start().unwrap();
+    assert_eq!(send_neutral(&mut camera), Ok(SendOutcome::Sent));
+    // Warm-up, as for a send.
+    assert_eq!(camera.resend(), Ok(SendOutcome::Sent));
+    let mut outcome = None;
+    let allocations = allocations_in(|| outcome = Some(camera.resend()));
+    assert_eq!(outcome, Some(Ok(SendOutcome::Sent)));
     assert_eq!(allocations, 0);
 }
 

@@ -79,7 +79,10 @@
 //! policy (never the raw picture outside the cover policy's two allowed
 //! cases). Between the camera closing and the loop's stop being requested
 //! ([`Pipeline::stop`]) the loop may send neutral frames (a capture
-//! error's pair, or the output's watchdog); nothing is sent after the stop
+//! error's pair, or the output's watchdog), and it may send its last sent
+//! frame again until a capture error reaches the output (which waits for
+//! the inference thread's next read of the capture) or that frame is older
+//! than the hold bound; nothing is sent after the stop
 //! returns, since it joins the output thread. The driver then replaces the
 //! last frame within its freshness limit; on Windows a host that stops in
 //! order says "stopping" first (ADR-0011, ADR-0021, ADR-0022). Settings set
