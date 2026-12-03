@@ -15,7 +15,7 @@ use std::time::Duration;
 use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::YUNET_SHA256;
 use garim_app::keeper::{LoopSource, Started};
-use garim_app::pipeline::{DetectorSource, Status};
+use garim_app::pipeline::{DetectorSource, Limits, Status};
 use garim_app::settings::UserSettings;
 use garim_app::source::Source;
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
@@ -29,6 +29,14 @@ use garim_vision::DetectionRule;
 
 pub const GUARD: Duration = Duration::from_secs(5);
 
+/// Limits for `Source::with_limits` under which no capture timeout and no
+/// late pair can come within a test's guard, so a test that hands frames
+/// one at a time never races the loop's own timers.
+pub const UNHURRIED: Limits = Limits {
+    capture_timeout: Duration::from_secs(30),
+    output_limit: Duration::from_secs(60),
+};
+
 /// What the test reads of the camera system after a start.
 #[derive(Clone, Default)]
 pub struct Record {
@@ -41,7 +49,6 @@ pub struct Record {
     pub closes: Arc<AtomicU64>,
     pub requests: Arc<Mutex<Vec<(DeviceId, CaptureRequest)>>>,
     camera: Arc<Mutex<Option<CaptureCamera>>>,
-    delivered: Arc<AtomicU64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -73,12 +80,15 @@ impl Record {
             return false;
         };
         camera.deliver(&picture.picture(), capture_now());
-        self.delivered.fetch_add(1, Ordering::SeqCst);
         true
     }
 
-    pub fn delivered(&self) -> u64 {
-        self.delivered.load(Ordering::SeqCst)
+    /// Deliveries the open camera dropped because every pool slot was
+    /// held; `None` when no camera is open. For a failing test's message.
+    pub fn dropped_deliveries(&self) -> Option<u64> {
+        lock(&self.camera)
+            .as_ref()
+            .map(CaptureCamera::dropped_frames)
     }
 
     /// Reports `error` to the loop as the open camera's device error;
@@ -307,11 +317,16 @@ pub fn camera_picture() -> FakePicture {
 }
 
 /// Waits for the first status that `until` holds for, at most `GUARD` per
-/// status change and `changes` changes. Every status update is a change,
-/// the inference side's capture timeout among them (one every 167 ms when
-/// no frame is delivered), so `changes` is in effect a bound in wall time:
-/// a test bounds what it expects in output passes (`composed_frames`) and
-/// keeps `changes` for a loop that hangs.
+/// status change and `changes` changes. Every status update is a change.
+/// With the product's limits the inference side's capture timeout is one
+/// (every 167 ms when no frame is delivered), so `changes` is in effect a
+/// bound in wall time: a test bounds what it expects in output passes
+/// (`composed_frames`) and keeps `changes` for a loop that hangs. A source
+/// with [`UNHURRIED`] gets no such tick: a status changes only when the
+/// test delivers, so a caller that waits for a later compose reads its
+/// baseline before it delivers, or the wait can run out its guard. A wait
+/// that runs out its guard (a loop thread starved past it) costs one guard
+/// and one more delivery; nothing is reset.
 pub fn wait(started: &Started, until: impl FnMut(&Status) -> bool, changes: u64) -> Option<Status> {
     started.pipeline.wait_for_status(until, GUARD, changes)
 }
