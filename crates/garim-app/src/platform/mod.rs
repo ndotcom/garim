@@ -70,13 +70,14 @@ pub const SYSTEM: System = if cfg!(target_os = "macos") {
 /// macOS: yes. Windows: no, until its last entry condition is met:
 /// whether another process of the same user can write a readers record is
 /// not checked (not decided; ADR-0012). The other two are met (ADR-0012,
-/// ADR-0021): while this process's transport has not started, a scan that
-/// finds a record answers an unknown count when another holder has the
+/// ADR-0021): while this process's transport is not started, a scan that
+/// counts a reader answers an unknown count when another holder has the
 /// frames' name, and when the filter is not registered or its
 /// registration cannot be read (how soon a change of either reaches the
-/// count is in the doc of `garim_vcam::ReaderWatch::readers`), so a record
-/// that outlived an unregistered filter is not counted before Garim feeds.
-/// Linux: no; it has no reader watch.
+/// count is in the doc of `garim_vcam::ReaderWatch::readers`), so a reader
+/// of another feeder, and a record that outlived an unregistered filter,
+/// are not counted while Garim's transport is not started. Linux: no; it
+/// has no reader watch.
 pub const fn reader_demand(system: System) -> bool {
     matches!(system, System::Macos)
 }
