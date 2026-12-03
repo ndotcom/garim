@@ -252,7 +252,9 @@ that has no error and is late:
    setting; it was planned and drawn under the settings that are
    current; the inference thread has neither panicked nor ended since
    (after the panic is caught); nothing has asked for a neutral frame
-   (a send error, a start that found no feed); and the frame is at most the hold bound old
+   (a send error, a start that opened a new feed; after a start that
+   found no feed the transport has nothing to send again, which ends
+   the hold the same); and the frame is at most the hold bound old
    by its capture, on the pipeline's clock, which counts sleep. A hold
    that may not go on sends nothing more by itself; the neutral frame
    then comes at the output limit after the last attempt to send, as
@@ -260,10 +262,18 @@ that has no error and is late:
    changes nothing while feeding does not end a hold; a stop, or a
    start that opens a new feed, does. A device that is switched or
    reopened gives capture errors within the capture timeout, and those
-   end it.
+   end it. Capture errors reach the output only through the inference
+   thread, so while inference is busy in a long run the last frame can
+   be sent again until the inference thread next reads the capture
+   after that run (up to the capture timeout after it returns), or the
+   one-second bound passes; the capture-timeout figure assumes
+   inference is not busy.
 
 **The bound is one second**, to be confirmed by the log's own counts of
-how long late stretches are (step 0 of the task). Precedents
+how long late stretches are (step 0 of the task). Measured on 2026-12-03
+on macOS with the loop's threads raised (#325), one reader, nine
+minutes at a load average up to 78: no late pair and no gap, so the
+counts gave no distribution and the bound stands unmeasured. Precedents
 (`research_notes/가림 캠 필터 공개코드 조사/slow_loop_precedents.md`,
 each source pinned there): virtual-camera drivers that
 re-send while their producer is alive mostly have no bound (OBS's
@@ -288,8 +298,10 @@ picture of a host that is absent, hung in its output or stopped within
 leave a reader on a stale picture") are amended by this one: with a
 host that sends again, a consumer sees a frame at most the bound plus
 the driver's 333 ms window old, plus scheduling and send time. ADR-0022's `timeout` stays 333 ms; the
-hold is for macOS and Windows and is not built for Linux (issue #327),
-where a late loop goes neutral as before.
+sending of a late frame under its own plan is the same on every
+system; sending the last frame again is for macOS and Windows and is
+not built for Linux (issue #327), where a loop with no new frame goes
+neutral at the output limit as before.
 
 **Confirmation.** `VirtualCamera::resend` with its contract and the
 staging mark's unit tests for every ending of a send; pipeline tests
