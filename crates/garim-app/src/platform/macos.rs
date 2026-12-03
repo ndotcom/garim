@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The macOS tray, and the address opener ([`open`]).
+//! The macOS tray, the address opener ([`open`]), and the loop threads'
+//! class ([`raise_loop_thread`]).
 //!
 //! The tray is a status item in the menu bar, made with tray-icon:
 //!
@@ -15,19 +16,22 @@
 //! - The status item has no accessibility label of its own (tray-icon
 //!   offers none): the tooltip is the state sentence and the menu's first
 //!   line repeats it as text, as tray-icon, Qt and Electron do there.
-//! - No `unsafe`: tray-icon's API is safe, and so are the two calls that
-//!   open an address.
+//!
+//! tray-icon's API is safe, and so are the two calls that open an address.
+//! One `unsafe` call: a loop thread raising its own class
+//! (`raise_loop_thread`).
 
 use std::sync::{Arc, mpsc};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSString, NSThread, NSURL};
 
 use super::tray_menu::{SIDE, actions, decoded, event_for, menu_text};
-use super::{Address, NoTray, TrayLabels, log_failure};
+use super::{Address, LoopThread, NoTray, RaiseStep, Raised, ThreadClass, TrayLabels, log_failure};
 use crate::view_model::tray::{Glyph, TrayPresence};
 use crate::window::tray::{Shown, TrayEvent, TrayHandle};
 
@@ -182,9 +186,104 @@ pub(super) fn open(address: Address) {
     }
 }
 
+/// The class for each role. Output presents a frame every tick and does
+/// little; inference is the continuous heavy work, and the header says of
+/// the top class that it "is not an energy-efficient QOS class to use for
+/// large tasks" (`sys/qos.h`).
+const fn class_of(role: LoopThread) -> libc::qos_class_t {
+    match role {
+        LoopThread::Output => libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+        LoopThread::Inference => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+    }
+}
+
+/// Sets the calling thread's quality-of-service class for `role`. The call
+/// returns its code ("Zero if successful, otherwise an errno value",
+/// `pthread/qos.h`) and does not set `errno`, so the returned value is the
+/// one kept. `NSThread`'s safe `setQualityOfService` is no route: it is
+/// read-only once the thread has started (`NSThread.h`).
+#[expect(
+    unsafe_code,
+    reason = "a loop thread raising its own class (rust.md, the seventh exception)"
+)]
+pub(super) fn raise_loop_thread(role: LoopThread) -> Raised {
+    // SAFETY: the call takes a class constant from `class_of`'s closed
+    // list and a relative priority of 0, and acts on the calling thread
+    // only; it has no pointer argument (`pthread/qos.h`).
+    let code = unsafe { libc::pthread_set_qos_class_self_np(class_of(role), 0) };
+    let speed = if code == 0 {
+        RaiseStep::Done
+    } else {
+        RaiseStep::Refused(code)
+    };
+    Raised {
+        speed,
+        priority: RaiseStep::NotAsked,
+    }
+}
+
+/// The calling thread's `NSQualityOfService` raw value, read inside an
+/// autorelease pool: the loop's threads have none of their own.
+pub(super) fn current_thread_class() -> ThreadClass {
+    autoreleasepool(|_| ThreadClass(NSThread::currentThread().qualityOfService().0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use objc2_foundation::NSQualityOfService;
+
+    #[test]
+    fn class_of_follows_its_table() {
+        assert_eq!(class_of(LoopThread::Output) as u32, 0x21);
+        assert_eq!(class_of(LoopThread::Inference) as u32, 0x19);
+    }
+
+    /// Raises a fresh thread for `role` and returns what the call said and
+    /// the class the thread reads back afterwards.
+    fn raised_on_a_thread(role: LoopThread) -> (Raised, isize) {
+        std::thread::spawn(move || {
+            let raised = raise_loop_thread(role);
+            (raised, current_thread_class().0)
+        })
+        .join()
+        .unwrap()
+    }
+
+    fn assert_raised_to(role: LoopThread, class: NSQualityOfService) {
+        let (raised, read) = raised_on_a_thread(role);
+        if let RaiseStep::Refused(code) = raised.speed {
+            panic!("{role:?}: the system refused the class, code {code}");
+        }
+        assert_eq!(
+            raised,
+            Raised {
+                speed: RaiseStep::Done,
+                priority: RaiseStep::NotAsked
+            },
+            "{role:?}: read {read}"
+        );
+        assert_eq!(read, class.0, "{role:?}: read {read}");
+    }
+
+    #[test]
+    fn raising_output_reads_back_user_interactive() {
+        assert_raised_to(LoopThread::Output, NSQualityOfService::UserInteractive);
+    }
+
+    #[test]
+    fn raising_inference_reads_back_user_initiated() {
+        assert_raised_to(LoopThread::Inference, NSQualityOfService::UserInitiated);
+    }
+
+    #[test]
+    fn a_plain_thread_reads_the_default_class() {
+        let read = std::thread::spawn(|| current_thread_class().0)
+            .join()
+            .unwrap();
+        assert_eq!(read, NSQualityOfService::Default.0, "read {read}");
+    }
 
     #[test]
     fn every_address_parses_as_a_url() {

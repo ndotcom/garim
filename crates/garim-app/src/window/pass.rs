@@ -437,6 +437,8 @@ mod tests {
             can_reopen: false,
             reopening: false,
             access: None,
+            camera_chosen: false,
+            cameras_listed: 0,
         }
     }
 

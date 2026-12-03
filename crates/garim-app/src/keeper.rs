@@ -89,15 +89,37 @@
 //! the status still reopens once when the error stands; a user's press that
 //! meets a healthy loop is used up, so a press made as the camera recovers
 //! cannot reopen it at some later error. A loop the turn stops gets no
-//! reopen, and the keeper never stops a loop for a capture error.
+//! reopen, and the keeper never stops a loop for a capture error, except
+//! for the camera choice below.
+//!
+//! The camera choice: [`Keeper::set_camera`] stores a [`CameraChoice`] and,
+//! when it differs from the stored one, counts a user's retry in the same
+//! critical section, so a failed start is re-armed as by the user's press.
+//! Each start copies the choice in the critical section that copies the
+//! settings and the retry counts, hands it to [`LoopSource::set_camera`],
+//! then calls [`LoopSource::start`]; the loop, or the failed start's record,
+//! remembers that copy. A running loop whose copy differs from the stored
+//! choice and that stands on a capture error gets no reopen at all: while
+//! the window is not shown nothing reaches it, and the counts it saw stay;
+//! once the window is shown and the user's count grew since it last saw it,
+//! the turn stops it (recording no failure) and starts a fresh loop on the
+//! stored choice. So no event reopens the camera of an outdated choice, and
+//! only the user, with the window on screen, replaces it. A healthy loop and
+//! a loop on the stored choice are treated as before. Listing the cameras
+//! ([`Keeper::list_cameras`]) runs on the keeper's thread, never on a turn
+//! that starts a loop. With [`CameraChoice::Automatic`] and a source that
+//! implements neither [`LoopSource::set_camera`] nor
+//! [`LoopSource::cameras`], nothing differs from a keeper without a choice.
 //!
 //! Invariants:
 //! - the window's calls ([`Keeper::shown`], [`Keeper::not_shown`],
 //!   [`Keeper::set_settings`], [`Keeper::retry`],
-//!   [`Keeper::allow_reader_starts`], [`Keeper::view`],
+//!   [`Keeper::allow_reader_starts`], [`Keeper::set_camera`],
+//!   [`Keeper::list_cameras`], [`Keeper::cameras`], [`Keeper::view`],
 //!   [`Keeper::take_preview`] and dropping the keeper) never wait behind a
 //!   start, a stop or a join: the state's one lock is held only to copy or
 //!   move small values, never across [`LoopSource::start`],
+//!   [`LoopSource::set_camera`], [`LoopSource::cameras`],
 //!   [`LoopSource::attach`], [`LoopSource::access`], [`Pipeline::stop`], [`Pipeline::set_settings`],
 //!   a status read, a [`LoopSignals`] call, the call of [`Started::reopen`],
 //!   the call of [`Started::reopening`], [`PreviewStop::stop`], or the drop
@@ -113,14 +135,15 @@
 //!   gone, until a newer loop sends a frame ([`LoopView::published`]), so
 //!   the window can keep saying that a bare "show as is" frame may be shown
 //!   (ADR-0004); it is not proof that a reader exists;
-//! - nothing here logs a pixel, a rect, a device id or a path.
+//! - nothing here logs a pixel, a rect, a device id, a camera's name, a
+//!   choice, a listing or a path.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use garim_capture::Access;
+use garim_capture::{Access, Device, DeviceId};
 use garim_core::{CaptureErrorKind, PolicyOutput, Recovery, Stage, StageError};
 use garim_vcam::{ReaderCount, SessionState};
 
@@ -188,10 +211,11 @@ pub struct Timing {
     /// The one place the keeper takes its time from; `Instant::now` outside
     /// tests. The pure rules (`feed`, `reader_start_due`, `may_start`,
     /// `new_reader_demand`) take time or durations as arguments and read no
-    /// clock. A test passes the real clock plus an offset it scripts, so it
-    /// can show which instant the keeper stores (a start's beginning for the
-    /// spacing; the return of `start` for the allowance; the first turn that
-    /// found a loop not feeding) without sleeping. A test that moves this
+    /// clock. A test passes a clock that only it moves (a fixed instant plus
+    /// an offset, or an instant it sets), so it can show which instant the
+    /// keeper stores (a start's beginning for the spacing; the return of
+    /// `start` for the allowance; the first turn that found a loop not
+    /// feeding) without sleeping. A test that moves this
     /// clock forward must not also rely on the real pass lease: a pass's
     /// time comes from the window ([`Keeper::shown`]), not from here, so an
     /// offset larger than the keeper's lease ([`Timing::pass_lease`],
@@ -218,6 +242,105 @@ impl std::fmt::Debug for Timing {
             .field("reader_start_spacing", &self.reader_start_spacing)
             .field("pass_lease", &self.pass_lease)
             .finish_non_exhaustive()
+    }
+}
+
+/// Which camera a start opens.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CameraChoice {
+    /// What the backend opens by default.
+    Automatic,
+    /// One camera: the id a listing gave and the name it had then.
+    Chosen {
+        /// How the source opens it.
+        id: DeviceId,
+        /// The name it was listed with, for the window to show.
+        name: String,
+    },
+}
+
+/// Prints `Chosen(..)` for a chosen camera: never its id or its name.
+impl std::fmt::Debug for CameraChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CameraChoice::Automatic => f.write_str("Automatic"),
+            CameraChoice::Chosen { .. } => f.write_str("Chosen(..)"),
+        }
+    }
+}
+
+/// What a source lists: the cameras, and which of them a default start
+/// would open when it could tell. No `Debug`: it holds ids and names.
+pub struct Listing {
+    /// The cameras, in the order the system gave them.
+    pub entries: Vec<Device>,
+    /// The id of the camera a start with [`CameraChoice::Automatic`] would
+    /// open; `None` when the source cannot tell.
+    pub default: Option<DeviceId>,
+}
+
+/// One camera as the window shows it. No `Debug`: it holds an id and a name.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CameraEntry {
+    /// How the source opens it.
+    pub id: DeviceId,
+    /// The name the system gave it.
+    pub name: String,
+    /// The name cut to [`LABEL_CHARS`] characters, with " (2)", " (3)" …
+    /// after the second and later of a name that repeats in the list; no
+    /// two labels of a list are equal ([`camera_list`]'s rule).
+    pub label: String,
+}
+
+/// The list as last made ([`Keeper::cameras`]). No `Debug`.
+pub struct CameraList {
+    /// The cameras, in the listing's order.
+    pub entries: Box<[CameraEntry]>,
+    /// The index of the entry a default start would open, if known and
+    /// listed.
+    pub default: Option<usize>,
+}
+
+/// The most characters of a camera's name a label keeps.
+pub const LABEL_CHARS: usize = 64;
+
+/// The window's list from a source's listing: each name cut to
+/// [`LABEL_CHARS`] characters on a character boundary, a name that occurs
+/// again (once cut) labelled " (2)", " (3)" … in list order (the first keeps
+/// the bare name), and the default's index where its id is listed. Labels
+/// are unique: where that label equals one already given (a camera really
+/// named "Cam (2)" beside two named "Cam"), the counter goes on up until it
+/// does not, so the third there is "Cam (3)".
+pub(crate) fn camera_list(listing: Listing) -> CameraList {
+    let default = listing
+        .default
+        .and_then(|id| listing.entries.iter().position(|device| device.id == id));
+    let mut cuts: Vec<String> = Vec::with_capacity(listing.entries.len());
+    let mut entries: Vec<CameraEntry> = Vec::with_capacity(listing.entries.len());
+    for device in listing.entries {
+        let cut: String = device.name.chars().take(LABEL_CHARS).collect();
+        // ponytail: quadratic in the number of cameras, which is a handful.
+        let mut counter = 1 + cuts.iter().filter(|earlier| **earlier == cut).count();
+        let label = loop {
+            let label = match counter {
+                1 => cut.clone(),
+                n => format!("{cut} ({n})"),
+            };
+            if entries.iter().all(|entry| entry.label != label) {
+                break label;
+            }
+            counter += 1;
+        };
+        cuts.push(cut);
+        entries.push(CameraEntry {
+            id: device.id,
+            name: device.name,
+            label,
+        });
+    }
+    CameraList {
+        entries: entries.into_boxed_slice(),
+        default,
     }
 }
 
@@ -318,6 +441,22 @@ pub trait LoopSource: Send {
     /// `readers`), and the app allows a reader's start only while its tray
     /// icon is present ([`Keeper::allow_reader_starts`]).
     fn readers(&self) -> Option<ReaderCount> {
+        None
+    }
+
+    /// The camera the next [`LoopSource::start`] is to open. Called on the
+    /// keeper's thread just before each `start`, with the choice the keeper
+    /// copied for that start; a panic is caught and read as `start`
+    /// panicking. The default does nothing (a source that opens what it
+    /// opens).
+    fn set_camera(&mut self, _camera: &CameraChoice) {}
+
+    /// The cameras a start could open, or `None` when this source lists
+    /// none (it cannot, access is not granted, or the listing failed).
+    /// Called on the keeper's thread, with no lock held, only when a list
+    /// was asked for ([`Keeper::list_cameras`]); it may take as long as a
+    /// start. A panic is caught and reads as `None`. The default is `None`.
+    fn cameras(&self) -> Option<Listing> {
         None
     }
 }
@@ -482,6 +621,15 @@ pub struct LoopView {
     /// whose start reads it again), and a stop or a loop that ended by
     /// itself keeps it.
     pub access: Option<Access>,
+    /// The loop that runs, or the failed start that stands, was started on
+    /// a [`CameraChoice::Chosen`] camera that is still the stored choice.
+    /// False for [`CameraChoice::Automatic`], with no loop and no failed
+    /// start, for a loop that ended by itself or was released, and while a
+    /// start runs.
+    pub camera_chosen: bool,
+    /// One more for every list of cameras made ([`Keeper::list_cameras`]),
+    /// whatever it held; 0 before the first.
+    pub cameras_listed: u64,
 }
 
 /// Why no loop runs after the last try: a start that failed, or a loop
@@ -570,6 +718,23 @@ struct State {
     /// by a test: no test can observe a split between two adjacent critical
     /// sections.
     access: Option<Access>,
+    /// The stored choice ([`Keeper::set_camera`]); copied by each start.
+    camera: CameraChoice,
+    /// The choice the running loop, or the failed start that stands, was
+    /// started on; `None` while a start runs, with no loop, and for a loop
+    /// that ended by itself or was released. Written with the outcome it
+    /// belongs to: kept here beside `failed`, which is `Copy`.
+    started_on: Option<CameraChoice>,
+    /// A list was asked for and no listing has begun since.
+    list_asked: bool,
+    /// A list was asked for at least once: an arrival then lists again.
+    list_ever_asked: bool,
+    /// The device-arrival count copied by the turn that made the last list.
+    listed_at_device: u64,
+    /// The last list made; `None` before, and when the source listed none.
+    cameras: Option<Arc<CameraList>>,
+    /// Lists made.
+    cameras_listed: u64,
     quit: bool,
     /// Something changed that the keeper thread should look at now.
     poked: bool,
@@ -846,26 +1011,39 @@ pub fn step(wanted: bool, shown: bool, running: bool, may_start: bool) -> Step {
 impl Keeper {
     /// Spawns the keeper thread, which starts a loop from `source` with
     /// `settings` once the window counts as shown, or a reader asks for one
-    /// ([`LoopSource::readers`]). Fails with stage `Output`, `Fatal`, when
-    /// the thread cannot be spawned.
+    /// ([`LoopSource::readers`]), on [`CameraChoice::Automatic`]. Fails with
+    /// stage `Output`, `Fatal`, when the thread cannot be spawned.
     pub fn spawn(
         source: Box<dyn LoopSource>,
         settings: pipeline::Settings,
     ) -> Result<Keeper, StageError> {
-        Keeper::spawn_with(source, settings, Timing::default())
+        Keeper::spawn_choosing(source, settings, CameraChoice::Automatic)
     }
 
-    /// [`Keeper::spawn`] with `timing` in place of the default. For tests.
+    /// [`Keeper::spawn`] with `camera` as the stored choice from the first
+    /// start on. Fails as [`Keeper::spawn`] does.
+    pub fn spawn_choosing(
+        source: Box<dyn LoopSource>,
+        settings: pipeline::Settings,
+        camera: CameraChoice,
+    ) -> Result<Keeper, StageError> {
+        Keeper::spawn_with(source, settings, camera, Timing::default())
+    }
+
+    /// [`Keeper::spawn_choosing`] with `timing` in place of the default. For
+    /// tests.
     #[doc(hidden)]
     pub fn spawn_with(
         source: Box<dyn LoopSource>,
         settings: pipeline::Settings,
+        camera: CameraChoice,
         timing: Timing,
     ) -> Result<Keeper, StageError> {
         let shared = Arc::new(Shared {
             pass_lease: timing.pass_lease,
             ..Shared::new(settings)
         });
+        shared.lock().camera = camera;
         let thread = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("garim-keeper".to_owned())
@@ -945,6 +1123,43 @@ impl Keeper {
         self.shared.poke(state);
     }
 
+    /// The camera later starts are to open. When it differs from the stored
+    /// choice, stores it and counts a user's retry in the same critical
+    /// section (as [`Keeper::retry`] with [`RetryCause::User`]), then wakes
+    /// the keeper: a failed start is re-armed, and a running loop on another
+    /// choice that stands on a capture error is replaced once the window is
+    /// shown (the module doc). A healthy loop keeps running on the camera it
+    /// has; the choice reaches the next start. An equal choice does nothing.
+    /// Opens nothing by itself and makes no demand; never waits behind a
+    /// start, a stop or a join (a short lock).
+    pub fn set_camera(&self, camera: CameraChoice) {
+        let mut state = self.shared.lock();
+        if state.camera != camera {
+            state.camera = camera;
+            state.retries.add(RetryCause::User);
+            self.shared.poke(state);
+        }
+    }
+
+    /// Asks the keeper's thread for a list of the cameras: the next turn
+    /// that starts no loop asks the source once ([`LoopSource::cameras`])
+    /// and stores it for [`Keeper::cameras`], counting it in
+    /// [`LoopView::cameras_listed`]. From the first call on, a camera that
+    /// arrived ([`RetryCause::Device`]) lists again by itself. Never waits
+    /// behind a start, a stop, a join or a listing (a short lock).
+    pub fn list_cameras(&self) {
+        let mut state = self.shared.lock();
+        state.list_asked = true;
+        state.list_ever_asked = true;
+        self.shared.poke(state);
+    }
+
+    /// The last list of cameras made; `None` before any, and when the
+    /// source listed none or its listing panicked. A short lock.
+    pub fn cameras(&self) -> Option<Arc<CameraList>> {
+        self.shared.lock().cameras.clone()
+    }
+
     /// What the window needs for one pass. Never waits behind a start, a
     /// stop or a join: the status, the signals and the loop's `reopening`
     /// are read after the lock is released.
@@ -955,6 +1170,10 @@ impl Keeper {
         let (last_published, start_error) = (state.last_published, state.start_error);
         let (can_reopen, reopening) = (state.can_reopen, state.reopening.clone());
         let (access, readers_copy) = (state.access, state.readers_copy);
+        let camera_chosen = state.started_on.as_ref().is_some_and(|started_on| {
+            matches!(started_on, CameraChoice::Chosen { .. }) && *started_on == state.camera
+        });
+        let cameras_listed = state.cameras_listed;
         drop(state);
         let reopening = reopening.is_some_and(|reopening| self.shared.ask_reopening(&reopening));
         let status = handle.as_ref().map(StatusHandle::status);
@@ -984,6 +1203,8 @@ impl Keeper {
             can_reopen,
             reopening,
             access,
+            camera_chosen,
+            cameras_listed,
         }
     }
 
@@ -1083,6 +1304,13 @@ impl State {
             start_error: None,
             readers_copy: None,
             access: None,
+            camera: CameraChoice::Automatic,
+            started_on: None,
+            list_asked: false,
+            list_ever_asked: false,
+            listed_at_device: 0,
+            cameras: None,
+            cameras_listed: 0,
             quit: false,
             poked: false,
             turns: 0,
@@ -1187,10 +1415,15 @@ struct Current {
     /// the first turn that found it not feeding after it fed. `None` while
     /// it feeds. An unknown session leaves it as it is.
     not_feeding_since: Option<Instant>,
+    /// The choice its start copied.
+    started_on: CameraChoice,
 }
 
 /// What one turn read under the lock.
 struct Look {
+    /// The running loop's start-time choice differs from the stored one;
+    /// false with no loop.
+    camera_outdated: bool,
     shown: bool,
     /// The window began to count as shown at this look.
     appeared: bool,
@@ -1228,7 +1461,8 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
     let mut was_shown = false;
     let mut readers = ReaderState::default();
     loop {
-        let mut look = look(shared, &mut was_shown, (timing.now)());
+        let running_on = current.as_ref().map(|running| &running.started_on);
+        let mut look = look(shared, &mut was_shown, (timing.now)(), running_on);
         if look.quit {
             if let Some(running) = current.take() {
                 stop(shared, running);
@@ -1254,8 +1488,15 @@ fn run(shared: &Arc<Shared>, mut source: Box<dyn LoopSource>, timing: &Timing) {
 
 /// Copies what the turn needs at `now`, and counts the end of the window's
 /// demand. Its return is counted by `reader_demand`, on a source that
-/// answers the count only.
-fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
+/// answers the count only. `running_on` is the running loop's start-time
+/// choice, compared with the stored one in the critical section that copies
+/// the retry counts.
+fn look(
+    shared: &Shared,
+    was_shown: &mut bool,
+    now: Instant,
+    running_on: Option<&CameraChoice>,
+) -> Look {
     let mut state = shared.lock();
     state.poked = false;
     let shown = window_shown(state.last_pass, now, shared.pass_lease);
@@ -1265,6 +1506,7 @@ fn look(shared: &Shared, was_shown: &mut bool, now: Instant) -> Look {
     let appeared = !*was_shown && shown;
     *was_shown = shown;
     Look {
+        camera_outdated: running_on.is_some_and(|camera| *camera != state.camera),
         shown,
         appeared,
         now,
@@ -1315,7 +1557,8 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
             && look.reader_starts_allowed
             && count.is_some_and(reader_wants));
     let wanted = loop_wanted(look.shown, by_a_reader);
-    match step(wanted, look.shown, turn.current.is_some(), allowed) {
+    let next = step(wanted, look.shown, turn.current.is_some(), allowed);
+    match next {
         Step::Start => {
             if !look.shown {
                 turn.readers.last_reader_start = Some((turn.timing.now)());
@@ -1337,6 +1580,39 @@ fn turn(shared: &Shared, source: &mut dyn LoopSource, turn: &mut Turn<'_>, look:
     if let Some(running) = turn.current.as_ref() {
         apply_pending_settings(shared, running);
     }
+    // A turn that started a loop already took as long as a start may.
+    if next != Step::Start {
+        list_if_due(shared, source, look.retries.device);
+    }
+}
+
+/// Makes a list of the cameras when one was asked for, or, once one ever
+/// was, when a camera arrived since the last list (`device` is this turn's
+/// copy of that count): asks the source with no lock held (a panic reads
+/// as `None`), then stores the list and counts it in one critical section.
+/// The request is cleared where it is found due, before the source is
+/// asked, so a request made during the listing is served by another one.
+fn list_if_due(shared: &Shared, source: &dyn LoopSource, device: u64) {
+    let due = {
+        let mut state = shared.lock();
+        let due = state.list_asked || (state.list_ever_asked && device > state.listed_at_device);
+        state.list_asked = false;
+        due
+    };
+    if !due {
+        return;
+    }
+    let listing = catch_unwind(AssertUnwindSafe(|| source.cameras())).unwrap_or_else(|_| {
+        tracing::error!("asking the source for its list panicked");
+        None
+    });
+    let list = listing.map(|listing| Arc::new(camera_list(listing)));
+    let mut state = shared.lock();
+    let old = std::mem::replace(&mut state.cameras, list);
+    state.cameras_listed = state.cameras_listed.wrapping_add(1);
+    state.listed_at_device = device;
+    shared.announce(state);
+    drop(old);
 }
 
 /// On a source that answers the count: the window's demand returning
@@ -1398,6 +1674,7 @@ fn look_at_running(
             Ended::ByItself,
             look.retries,
             None,
+            None,
         );
         copy_readers(shared, count, None);
         return (false, Some(failed));
@@ -1410,15 +1687,57 @@ fn look_at_running(
         },
     };
     // A loop that is not wanted is stopped by this same turn: no reopen.
-    if loop_wanted(look.shown, kept) {
-        match status.capture_standing {
-            Some(kind) => forward_retry(shared, &mut running, kind, look.retries),
-            // A healthy loop uses up the user's press; events are kept.
-            None => running.reopen_seen.user = look.retries.user,
-        }
+    if loop_wanted(look.shown, kept) && !meet_retries(shared, &mut running, &status, look) {
+        // Not a failure: this turn's step starts the stored choice.
+        stop(shared, running);
+        copy_readers(shared, count, None);
+        return (false, look.failed);
     }
     *turn.current = Some(running);
     (kept, look.failed)
+}
+
+/// Gives a wanted loop what this turn's retries mean for it: a healthy one
+/// uses up the user's press (events are kept); one standing on a capture
+/// error gets what `on_standing_error` says. False when it is to be
+/// replaced.
+fn meet_retries(shared: &Shared, running: &mut Current, status: &Status, look: &Look) -> bool {
+    match status.capture_standing {
+        Some(kind) => match on_standing_error(look, running.reopen_seen) {
+            OnError::Forward => forward_retry(shared, running, kind, look.retries),
+            OnError::Leave => {}
+            OnError::Replace => return false,
+        },
+        None => running.reopen_seen.user = look.retries.user,
+    }
+    true
+}
+
+/// What a wanted loop standing on a capture error gets on this turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnError {
+    /// A retry that fits the error, as a reopen (`forward_retry`).
+    Forward,
+    /// Nothing, and the counts it saw stay as they are.
+    Leave,
+    /// It is stopped, with no failure recorded, for a fresh start.
+    Replace,
+}
+
+/// The camera-choice rule for a loop standing on a capture error that last
+/// saw the counts `seen`: on the stored choice, retries are forwarded as
+/// before; on an outdated one, nothing reaches it, except that the user's
+/// retry made since it last saw one, with the window shown, replaces it.
+/// So no event reopens the camera of a choice the user left, and the
+/// replacement happens only with the window on screen.
+fn on_standing_error(look: &Look, seen: Retries) -> OnError {
+    if !look.camera_outdated {
+        OnError::Forward
+    } else if look.shown && look.retries.grew_since(seen, RetryCause::User) {
+        OnError::Replace
+    } else {
+        OnError::Leave
+    }
 }
 
 /// Whether a reader keeps `running`, on a source that answers `count`:
@@ -1470,6 +1789,7 @@ fn release(shared: &Shared, running: Current, look: &Look, count: ReaderCount) -
         look.demand_epoch,
         Ended::Released,
         look.retries,
+        None,
         None,
     );
     copy_readers(shared, Some(count), None);
@@ -1530,25 +1850,31 @@ fn apply_pending_settings(shared: &Shared, running: &Current) {
 
 /// Starts a loop with the current settings and publishes it to the window
 /// in one critical section; `None` after recording why it failed. The
-/// retry counts are copied in the same critical section as the settings,
-/// before the source is called, so a retry made during the start re-arms
-/// it once it failed.
+/// retry counts and the camera choice are copied in the same critical
+/// section as the settings, before the source is called, so a retry or a
+/// choice made during the start re-arms it once it failed. The source is
+/// told the choice (`LoopSource::set_camera`) right before `start`; a panic
+/// of either is the start panicking.
 fn start(
     shared: &Shared,
     source: &mut dyn LoopSource,
     epoch: u64,
     now: &dyn Fn() -> Instant,
 ) -> Option<Current> {
-    let (settings, retries) = {
+    let (settings, retries, camera) = {
         let mut state = shared.lock();
         state.phase = Phase::Starting;
         state.start_error = None;
+        state.started_on = None;
         state.settings_dirty = false;
-        let copied = (state.settings, state.retries);
+        let copied = (state.settings, state.retries, state.camera.clone());
         shared.announce(state);
         copied
     };
-    let outcome = catch_unwind(AssertUnwindSafe(|| source.start(settings)));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        source.set_camera(&camera);
+        source.start(settings)
+    }));
     // After the start: a start that waited on a prompt does not spend the
     // loop's allowance.
     let returned = now();
@@ -1560,7 +1886,15 @@ fn start(
         Ok(Ok(started)) => started,
         Ok(Err(error)) => {
             tracing::warn!(?error, "the frame loop could not be started");
-            failed(shared, error, epoch, Ended::Start, retries, Some(access));
+            failed(
+                shared,
+                error,
+                epoch,
+                Ended::Start,
+                retries,
+                Some(access),
+                Some(camera),
+            );
             return None;
         }
         Err(_) => {
@@ -1572,11 +1906,12 @@ fn start(
                 Ended::Start,
                 retries,
                 Some(access),
+                Some(camera),
             );
             return None;
         }
     };
-    Some(publish(shared, started, retries, access, returned))
+    Some(publish(shared, started, retries, access, returned, camera))
 }
 
 /// What the source says of camera access, with no lock held. A read that
@@ -1593,13 +1928,15 @@ fn read_access(source: &dyn LoopSource) -> Option<Access> {
 
 /// Hands a started loop's reader, status and signals to the window in one
 /// critical section, with the access its start read, and keeps the rest on
-/// the keeper's thread, its not-feeding timer begun at `returned`.
+/// the keeper's thread, its not-feeding timer begun at `returned`, and
+/// `started_on`, the choice its start copied.
 fn publish(
     shared: &Shared,
     started: Started,
     retries: Retries,
     access: Option<Access>,
     returned: Instant,
+    started_on: CameraChoice,
 ) -> Current {
     let Started {
         mut pipeline,
@@ -1630,6 +1967,7 @@ fn publish(
     // writes its own record, and an old one's retry counts must not let a
     // later reader start skip the spacing.
     state.failed = None;
+    state.started_on = Some(started_on.clone());
     state.phase = Phase::Running;
     shared.announce(state);
     Current {
@@ -1641,6 +1979,7 @@ fn publish(
         signals,
         reopen_seen: retries,
         not_feeding_since: Some(returned),
+        started_on,
     }
 }
 
@@ -1658,11 +1997,13 @@ fn stop(shared: &Shared, running: Current) {
         signals,
         reopen_seen: _,
         not_feeding_since: _,
+        started_on: _,
     } = running;
     let (reader, kept_stopper, kept_signals, reopening) = {
         let mut state = shared.lock();
         state.phase = Phase::Stopping;
         state.can_reopen = false;
+        state.started_on = None;
         let taken = (
             state.reader.take(),
             state.stopper.take(),
@@ -1704,7 +2045,8 @@ fn close_camera(camera: Box<dyn Send>) {
 /// Records a failed start, or a loop that ended by itself, in `epoch` with
 /// the retry counts a retry must exceed to re-arm it, and with `access` in
 /// the same critical section (`Some`: the access the failed start read;
-/// `None`: keep the state's); returns the record.
+/// `None`: keep the state's), and `started_on`, the choice a failed start
+/// copied (`None` for a loop that ended); returns the record.
 fn failed(
     shared: &Shared,
     error: StageError,
@@ -1712,6 +2054,7 @@ fn failed(
     ended: Ended,
     retries: Retries,
     access: Option<Option<Access>>,
+    started_on: Option<CameraChoice>,
 ) -> Failed {
     let failed = Failed {
         epoch,
@@ -1726,6 +2069,7 @@ fn failed(
         ended_by_itself: ended != Ended::Start,
     });
     state.failed = Some(failed);
+    state.started_on = started_on;
     if let Some(access) = access {
         state.access = access;
     }
@@ -2231,6 +2575,154 @@ mod tests {
             !lines.contains("scripted"),
             "the payload was logged: {lines}"
         );
+    }
+
+    #[test]
+    fn camera_choice_debug_prints_no_id_or_name() {
+        let chosen = CameraChoice::Chosen {
+            id: DeviceId("usb-0x1234".to_owned()),
+            name: "Front Camera".to_owned(),
+        };
+        assert_eq!(format!("{chosen:?}"), "Chosen(..)");
+        assert_eq!(format!("{chosen:#?}"), "Chosen(..)");
+        assert_eq!(format!("{:?}", CameraChoice::Automatic), "Automatic");
+    }
+
+    fn named(id: &str, name: &str) -> Device {
+        Device {
+            id: DeviceId(id.to_owned()),
+            name: name.to_owned(),
+        }
+    }
+
+    fn labels_and_default(names: &[&str], default: Option<&str>) -> (Vec<String>, Option<usize>) {
+        let entries = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| named(&index.to_string(), name))
+            .collect();
+        let default = default.map(|id| DeviceId(id.to_owned()));
+        let list = camera_list(Listing { entries, default });
+        let labels = list
+            .entries
+            .iter()
+            .map(|entry| entry.label.clone())
+            .collect();
+        (labels, list.default)
+    }
+
+    #[test]
+    fn the_list_labels_repeat_names_with_counters_and_cuts_long_ones() {
+        let long = "é".repeat(LABEL_CHARS + 6);
+        let cut = "é".repeat(LABEL_CHARS);
+        let long_other = format!("{cut}xyz");
+        // A short name, and one that is that name's " (2)" label once cut.
+        let short = "é".repeat(LABEL_CHARS - 4);
+        let short_second = format!("{short} (2)");
+        let cut_to_second = format!("{short_second}zzz");
+        // (names, default id, labels, default index)
+        type Row<'a> = (&'a [&'a str], Option<&'a str>, &'a [&'a str], Option<usize>);
+        let rows: [Row<'_>; 10] = [
+            (&[], None, &[], None),
+            (&["A", "B"], Some("1"), &["A", "B"], Some(1)),
+            (
+                &["A", "B", "A", "A"],
+                None,
+                &["A", "B", "A (2)", "A (3)"],
+                None,
+            ),
+            (&["A"], Some("9"), &["A"], None),
+            (&[&long], Some("0"), &[&cut], Some(0)),
+            // Names equal once cut count as repeats.
+            (
+                &[&long, &long_other],
+                None,
+                &[&cut, &format!("{cut} (2)")],
+                None,
+            ),
+            (&["A", "a"], None, &["A", "a"], None),
+            // A real "Cam (2)": the counter goes on until the label is new.
+            (
+                &["Cam (2)", "Cam", "Cam"],
+                None,
+                &["Cam (2)", "Cam", "Cam (3)"],
+                None,
+            ),
+            (
+                &["Cam", "Cam", "Cam (2)"],
+                None,
+                &["Cam", "Cam (2)", "Cam (2) (2)"],
+                None,
+            ),
+            // A name that equals a label already given only once it is cut.
+            (
+                &[&short, &short, &cut_to_second],
+                None,
+                &[&short, &short_second, &format!("{short_second} (2)")],
+                None,
+            ),
+        ];
+        for (names, default, labels, index) in rows {
+            let expected = (
+                labels.iter().map(|label| (*label).to_owned()).collect(),
+                index,
+            );
+            assert_eq!(labels_and_default(names, default), expected, "{names:?}");
+        }
+        // The entry keeps its whole name and its id.
+        let list = camera_list(Listing {
+            entries: vec![named("x", &long)],
+            default: None,
+        });
+        assert_eq!(
+            (list.entries[0].name.as_str(), list.entries[0].id.0.as_str()),
+            (long.as_str(), "x")
+        );
+    }
+
+    #[test]
+    fn loop_view_is_copy() {
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<LoopView>();
+    }
+
+    /// The simplest check that would catch a `tracing` call formatting a
+    /// device, a choice or a list. Every call carries the crate's path (no
+    /// import of the macros; this comment must not spell the path), its text holds no `{` (no inline format
+    /// argument, in a string literal or out of one), and its code outside
+    /// string literals (a fixed message may say "camera") contains none of
+    /// the words below, nor any of the short ones as a whole identifier.
+    #[test]
+    fn no_log_line_formats_a_device_or_a_choice() {
+        let source = include_str!("keeper.rs");
+        let import = concat!("use ", "tracing", "::");
+        assert!(
+            !source
+                .lines()
+                .any(|line| line.trim_start().starts_with(import)),
+            "the tracing macros are imported: a call could lack the path"
+        );
+        let marker = concat!("tracing", "::");
+        for call in source.split(marker).skip(1) {
+            let call = call.split(';').next().unwrap_or_default();
+            assert!(!call.contains('{'), "a log call formats inline: {call}");
+            let code = call
+                .split('"')
+                .step_by(2)
+                .collect::<String>()
+                .to_lowercase();
+            for word in ["camera", "choice", "listing", "entries", "deviceid"] {
+                assert!(!code.contains(word), "a log call names `{word}`: {call}");
+            }
+            let identifiers = code.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            for identifier in identifiers {
+                let short = ["name", "label", "entry", "device", "started_on", "id"];
+                assert!(
+                    !short.contains(&identifier),
+                    "a log call names `{identifier}`: {call}"
+                );
+            }
+        }
     }
 
     #[test]
