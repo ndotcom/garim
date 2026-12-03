@@ -512,7 +512,10 @@ names; LGMP raises its protocol version on every change,
   Garim Camera as a real reader, with the same effect, and nothing is
   shown to anyone; the residual is the same one, said in full.
 - **Crate features.** No change to the list above: the watch uses the same
-  calls the transport used.
+  calls the transport used. Its look at the `Frames` name (note of
+  2026-12-03 below) is an open of a section for query
+  (`OpenFileMappingW` with `SECTION_QUERY`), of `Win32_System_Memory`,
+  which the list already has.
 
 
 ## Amendment, 2026-12-02: the filter's record, its heartbeat and the host's beat
@@ -654,7 +657,8 @@ user.
   start fails and is tried again, logged when the code differs from the
   last one logged or a check has decided in between; a failed
   read is never taken for "not installed". The reader watch's `Readers`
-  and `Wake` exist either way.
+  and `Wake` exist either way; what the watch answers for a record found
+  while the filter is not registered is in the note of 2026-12-03 below.
 - **Why the keys and not the file.** The two projects read here differ. OBS
   decides that its virtual camera is installed by whether its class key
   opens, in one registry view, and looks at nothing else (`vcam_installed`
@@ -682,7 +686,9 @@ user.
   and the failure shows only in the application that tried. An
   uninstaller removes the keys, so this needs a file deleted by hand. A
   filter unregistered while the host feeds is noticed at the host's next
-  start, not before. A host running above medium integrity reads the
+  start, not before. Until that stop the watch counts the filter's
+  readers as before, since it does not ask while this host's transport is
+  started. A host running above medium integrity reads the
   user's registrations as well as the machine's through
   `HKEY_CLASSES_ROOT`, while COM in a process above medium integrity
   "ignores per-user COM configuration and accesses only per-machine COM
@@ -699,6 +705,53 @@ user.
   with nothing registered and 70 with a registration (medians of 1000;
   the largest 434 and 346; Windows 11 on ARM, in a virtual machine).
 - **Crate features.** `Win32_System_Registry` joins the list above.
+
+## Note, 2026-12-03: counts the watch withholds
+
+Since pull requests #312 and #318 a scan that finds at least one record
+does not always give that number as the count (ADR-0012, "Where").
+While no transport of this process is started (none holds `Frames`),
+such a scan first asks two things:
+
+- **Is the filter registered?** The check a start makes, in both
+  registry views. An answer is reused for about a second, so a stream
+  of `Wake`, which any process of the user can set, reads the registry
+  about once a second at most, also when it cannot be read. A filter
+  that was unregistered can stay loaded in a process that streams and
+  keep its record beating; that record is not a reader of Garim Camera.
+- **Does the `Frames` name exist?** One open of a section by that name
+  for query, closed at once; nothing is mapped or read. Only "not
+  found" counts as absent; every other answer (it opens, access is
+  refused, the name is another kind of object) counts as present. The
+  look is made on every such scan and never reused: it is one kernel
+  call beside a scan of the table. While the name exists another holder
+  has it (another program, an earlier Garim that is stuck, a consumer
+  still holding the section of a host that closed it; the host cannot
+  tell them apart), so a record in this host's table is not a reader
+  this host can feed.
+
+When the filter is not registered, its registration cannot be read, or
+the name exists, the count is withheld: the watch answers unknown, not
+the number and not zero. A scan that finds no record answers a known
+zero whatever the registry or the name says. While a transport of this
+process is started neither question is asked: its own start found the
+filter registered, and `Frames` is its own. A count withheld by the
+scan before a start is read as that number from the moment the
+transport is started, not a scan later, so a loop that only a reader
+keeps is not stopped in between.
+
+So a host whose start is refused because another holds `Frames` (its
+session reads `NotFeeding`, then `NotOwner`) reads unknown or zero from
+the watch, never a count above zero for the other feeder's readers.
+One second is left: when the other holder lets go between two of this
+host's start tries, a scan can find the name absent and give the count
+while the session still reads `NotOwner`; the next try, at most a
+second later, creates `Frames`, and this host is then the feeder those
+readers have. The watch creates and adopts nothing under the `Frames`
+name. It logs one warning per change of the name to present, and only
+when no transport of these names started while the scan asked; fixed
+text and Win32 codes only. Not measured: what the look at the name
+costs; Teams, Zoom and Firefox as readers.
 
 ## Amendment, 2026-12-02: the filter starts the host
 

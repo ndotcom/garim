@@ -236,7 +236,10 @@ Windows has one: made once per process, it owns the readers table and
 the wake event for the life of the process and is the one source of the
 count there too; it answers "unknown" while another program holds those
 names, before its first scan and when its last scan is over two seconds
-old. Its stated bound is ADR-0021's (about three seconds with no reader
+old. Since 2026-12-03 it also answers "unknown" for a record found
+while this process's transport is not started and the filter is not
+registered, its registration cannot be read, or another holder has the
+frames' name (ADR-0021, note of 2026-12-03). Its stated bound is ADR-0021's (about three seconds with no reader
 at worst). Linux still has none.
 
 ## Amendment, 2026-12-02 (maintainer): on Linux rule 2 needs the user's switch
@@ -286,24 +289,27 @@ minimised, covered, or on Settings or About).
   the life of the process.
 
 - **Where.** On macOS only. The loop's source passes the reader count to
-  the keeper only where `platform::reader_demand` says so. On Windows it
-  does not yet, until three entry conditions are met: there a feeder
-  other than Garim is known only after two seconds of refusals with the
-  camera already open; a readers record can outlive a filter that was
-  unregistered (`DriverAbsent` with a known count above zero); and
-  whether another process of the same user can write a readers record
-  is not checked. Until then the keeper behaves there as before. For the
-  second of these the watch is to answer an UNKNOWN count, not zero,
-  while Garim Camera's filter is not registered or its registration
-  cannot be read (decided 2026-12-03; what the watch's public doc
-  already promises "while Garim Camera is absent" and what macOS
-  answers): an unknown count never opens the camera, where a known zero
-  would run the no-reader rule and, later, the idle quit. The watch
-  reads the registration only while this process's transport has not
-  started (does not hold the frames' section), so the count of a host
-  whose transport started is what it was; a loop whose transport did
-  not start (another program holds the frames' name) has its count judged this way too, and stops sooner when the
-  filter is gone. Measured
+  the keeper only where `platform::reader_demand` says so. On Windows it does not yet. Of its three entry conditions two are met by
+  the watch since 2026-12-03 (pull requests #312 and #318; ADR-0021,
+  note of that day), both by answering an UNKNOWN count, not zero (what
+  the watch's public doc promises "while Garim Camera is absent" and
+  what macOS answers): an unknown count never opens the camera, where a
+  known zero would run the no-reader rule and, later, the idle quit.
+  First, a record that outlived a filter that was unregistered is not
+  counted: while this process's transport has not started, a scan that
+  finds a record reads the registration, and answers unknown when the
+  filter is not registered or cannot be read. Second, a feeder other
+  than Garim is known before the camera is opened: the same scan looks
+  at whether the frames' name exists and answers unknown while another
+  holds it, so a reader of another program's feed does not start a
+  hidden Garim's loop, and a loop that reads `NotOwner` is not kept by
+  the watch's count. For about a second the count can be above zero with
+  the session still `NotOwner`: the other holder let go between two
+  start tries, and the next try makes Garim the feeder. The count of a
+  host whose transport started is what it was. The third condition is
+  open: whether another process of the same user can write a readers
+  record is not checked. Until it is decided the keeper behaves there as
+  before. Measured
   in the Windows guest on 2026-12-03: Edge 158 and Chrome 158 load the
   filter in their video-capture utility process, at medium integrity
   with no AppContainer, and are counted; Teams, Zoom and Firefox are
