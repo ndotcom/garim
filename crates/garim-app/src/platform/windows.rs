@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Windows tray, the address opener and the message box that says the
-//! window could not be opened.
+//! The Windows tray, the address opener, the message box that says the
+//! window could not be opened, and the lock watch's look at the session.
 //!
 //! The tray is a notification-area icon made with tray-icon:
 //!
@@ -27,6 +27,14 @@
 //! gives that reason for running it off the UI thread); a call that never
 //! returns parks one thread, and later clicks still act. The thread is
 //! detached: at quit a call still in the shell ends with the process.
+//!
+//! The lock watch's look ([`session_reading`], the eighth `unsafe`
+//! exception): one `WTSQuerySessionInformationW` for the current session
+//! with the class `WTSSessionInfoEx`; of the reply it reads the level and
+//! the session's lock flags, each by an unaligned read after the length is
+//! checked, and frees it with `WTSFreeMemory` before anything else runs.
+//! The reply also holds the session's id and its user, domain and station
+//! names; they are never read.
 
 use std::iter;
 use std::ptr::null_mut;
@@ -39,6 +47,10 @@ use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSSessionInfoEx,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
 };
@@ -46,7 +58,9 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TASKMODAL, MessageBoxW, SW_SHOWNORMAL, WSF_VISIBLE,
 };
+use windows_sys::core::PWSTR;
 
+use super::lock_watch::{Reading, reading_of};
 use super::tray_menu::{
     SIDE, Theme, actions, click_event, decoded, event_for, next_theme, theme_of, tinted_white,
     tray_texts,
@@ -355,6 +369,86 @@ pub(super) fn tell_window_failed(title: &str, text: &str) {
     };
 }
 
+/// One look at the current session for the lock watch: locked, unlocked,
+/// or no answer (the call failed, or its reply was short, of another
+/// level, or neither locked nor unlocked).
+pub(super) fn session_reading() -> Reading {
+    match session_reply() {
+        Some(Reply {
+            fields: Some((level, flags)),
+            ..
+        }) => reading_of(level, flags),
+        _ => Reading::NoAnswer,
+    }
+}
+
+/// What one successful query returned: the reply's length, and its level
+/// and lock flags when the reply was long enough to hold them.
+struct Reply {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only the Windows-only test of the real call reads it"
+        )
+    )]
+    length: u32,
+    fields: Option<(u32, u32)>,
+}
+
+/// Asks the session service for the current session's `WTSINFOEXW`; `None`
+/// when the call fails or returns no buffer. The buffer is freed before
+/// this returns, whenever the call succeeded and returned one. A failed
+/// call's out-pointer is not touched: Microsoft documents the free only
+/// for a successful call's buffer, so at worst that leaks something the
+/// documentation does not say exists, never frees a value the call did
+/// not promise.
+fn session_reply() -> Option<Reply> {
+    let mut buffer: PWSTR = null_mut();
+    let mut length = 0u32;
+    // SAFETY: the two out-pointers are locals that outlive the call, which
+    // writes a buffer pointer and a byte count through them; the server
+    // handle and the session id are the documented constants for this
+    // machine and the calling process's session; the class is a constant.
+    let done = unsafe {
+        WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut buffer,
+            &raw mut length,
+        )
+    };
+    if done == 0 || buffer.is_null() {
+        return None;
+    }
+    let full = length as usize >= size_of::<WTSINFOEXW>();
+    let fields = full.then(|| {
+        let reply = buffer.cast::<WTSINFOEXW>().cast_const();
+        // SAFETY: `buffer` is the non-null reply of a successful call and
+        // holds at least `size_of::<WTSINFOEXW>()` bytes (checked above),
+        // so both fields lie inside it. They are read through raw places,
+        // never a reference, each by an unaligned read: the reply's
+        // alignment is not documented and its pointer type is `*mut u16`.
+        // Both are plain integers, so any bits are a valid value whatever
+        // level the reply is; only `reading_of` gives them a meaning.
+        unsafe {
+            (
+                (&raw const (*reply).Level).read_unaligned(),
+                (&raw const (*reply).Data.WTSInfoExLevel1.SessionFlags).read_unaligned(),
+            )
+        }
+    });
+    // SAFETY: the call succeeded, so `buffer` is the buffer it returned,
+    // which Microsoft documents is freed with `WTSFreeMemory`; it is freed
+    // once, here, and only copies (`fields`) are used afterwards.
+    unsafe { WTSFreeMemory(buffer.cast()) };
+    Some(Reply {
+        length,
+        fields: fields.map(|(level, flags)| (level, flags.cast_unsigned())),
+    })
+}
+
 /// `WSF_VISIBLE` in the type of the flags it is tested against: windows-sys
 /// declares the bit an `i32` and `USEROBJECTFLAGS::dwFlags` a `u32`.
 const VISIBLE: u32 = WSF_VISIBLE as u32;
@@ -424,6 +518,23 @@ mod tests {
         assert!(rect.contains("took=Some(true)"), "{rect}");
         assert!(rect.contains("rect=Some(false)"), "{rect}");
         assert_eq!(rect.lines().count(), 1, "{rect}");
+    }
+
+    /// The real call, twice (the first reply was freed and a second one is
+    /// made): it succeeds with a level-1 reply at least the struct's
+    /// length. The flags are not asserted: a runner's session state is
+    /// not the test's to assume.
+    #[test]
+    fn the_session_answers_with_a_full_level_one_buffer() {
+        for _ in 0..2 {
+            let reply = session_reply().expect("the session service answers");
+            assert!(
+                reply.length as usize >= size_of::<WTSINFOEXW>(),
+                "{}",
+                reply.length
+            );
+            assert_eq!(reply.fields.map(|(level, _)| level), Some(1));
+        }
     }
 
     #[test]

@@ -58,7 +58,8 @@
 //! removing this guard needs that decision.
 //!
 //! The lock: when the screen locks ([`Keeper::set_locked`], the word of
-//! the app's platform watcher; a state it cannot tell is "not locked"),
+//! the app's platform watcher; a watcher that cannot tell for three looks
+//! in a row reports "not locked", and fewer keep what was last reported),
 //! the window's demand ends at once: the window does not count as shown
 //! while locked, whatever passes it reports (Windows goes on drawing it
 //! behind its lock screen), so a loop only the window keeps is stopped
@@ -655,6 +656,31 @@ impl RetryHandle {
 impl std::fmt::Debug for RetryHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RetryHandle").finish_non_exhaustive()
+    }
+}
+
+/// Sets the keeper's lock state from another owner (the platform's lock
+/// watch) without keeping the keeper alive, as [`RetryHandle`] does for
+/// retries: it holds the keeper's shared state, not the keeper, so
+/// dropping the keeper still stops its thread, after which a call here
+/// changes nothing that anyone reads. A watch whose look has not returned
+/// at quit keeps that shared state in memory until the look returns; the
+/// camera is not in it.
+#[derive(Clone)]
+pub struct LockHandle {
+    shared: Arc<Shared>,
+}
+
+impl LockHandle {
+    /// As [`Keeper::set_locked`].
+    pub fn set_locked(&self, locked: bool) {
+        self.shared.set_locked(locked);
+    }
+}
+
+impl std::fmt::Debug for LockHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockHandle").finish_non_exhaustive()
     }
 }
 
@@ -1495,8 +1521,9 @@ impl Keeper {
         self.shared.poke(state);
     }
 
-    /// The screen's lock state, as the app's platform watcher reads it;
-    /// `false` when the watcher cannot tell. Idempotent: a call that
+    /// The screen's lock state, as the app's platform watcher reads it; a
+    /// watcher that cannot tell for three looks in a row reports "not
+    /// locked", and fewer keep what was last reported. Idempotent: a call that
     /// repeats the state changes nothing. While locked the window never
     /// counts as shown, whatever passes it reports, so a loop only the
     /// window keeps is stopped by the keeper's next turn; a loop a reader
@@ -1512,22 +1539,21 @@ impl Keeper {
     /// state when it registers, and again on a path that does not depend
     /// on the system's lock notice (a wake from sleep, a periodic check):
     /// a lock whose unlock is missed leaves the window never shown, and its
-    /// preview dead. Nothing calls this yet; with no call the keeper is
-    /// never locked. Never waits behind a start, a stop or a join (a short
-    /// lock, as [`Keeper::not_shown`]).
+    /// preview dead. The Windows lock watch looks at the session every
+    /// second and calls this when the answer changes
+    /// (`platform::watch_lock`, through a [`LockHandle`]); with no call
+    /// the keeper is never locked. Never waits behind a start, a stop or a
+    /// join (a short lock, as [`Keeper::not_shown`]).
     pub fn set_locked(&self, locked: bool) {
-        let mut state = self.shared.lock();
-        if state.locked == locked {
-            return;
+        self.shared.set_locked(locked);
+    }
+
+    /// A handle that sets the lock state ([`Keeper::set_locked`]) without
+    /// keeping the keeper; for the platform's lock watch.
+    pub fn lock_handle(&self) -> LockHandle {
+        LockHandle {
+            shared: Arc::clone(&self.shared),
         }
-        state.locked = locked;
-        if locked {
-            tracing::debug!("locked");
-        } else {
-            state.passes = state.passes.not_shown();
-            tracing::debug!("unlocked");
-        }
-        self.shared.poke(state);
     }
 
     /// Something happened that may let a failed start, or a camera standing
@@ -1822,6 +1848,22 @@ impl Shared {
     fn poke(&self, mut state: MutexGuard<'_, State>) {
         state.poked = true;
         self.announce(state);
+    }
+
+    /// [`Keeper::set_locked`]'s body, shared with [`LockHandle`].
+    fn set_locked(&self, locked: bool) {
+        let mut state = self.lock();
+        if state.locked == locked {
+            return;
+        }
+        state.locked = locked;
+        if locked {
+            tracing::debug!("locked");
+        } else {
+            state.passes = state.passes.not_shown();
+            tracing::debug!("unlocked");
+        }
+        self.poke(state);
     }
 
     /// Counts one `cause` and wakes the keeper thread.

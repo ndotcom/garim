@@ -3,9 +3,10 @@
 //! start-up, the display and buses Garim's libraries may see (ADR-0010),
 //! the system's colour scheme, the tray ([`build_tray`]), handing an
 //! address to the system's own handler for it ([`open`]), telling the
-//! user that the window could not be opened ([`tell_window_failed`]), and
+//! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
-//! ([`raise_loop_thread`]).
+//! ([`raise_loop_thread`]), and watching whether the session is locked
+//! ([`watch_lock`]; Windows only).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -25,6 +26,11 @@ use crate::window::tray::TrayHandle;
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg_attr(
+    all(not(windows), not(test)),
+    expect(dead_code, reason = "only Windows starts a lock watch")
+)]
+mod lock_watch;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", windows))]
@@ -32,9 +38,11 @@ mod tray_menu;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls (rust.md, the fourth, fifth and sixth exceptions)"
+    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, and the session's lock query (rust.md, the fourth, fifth, sixth and eighth exceptions)"
 )]
 mod windows;
+
+pub use lock_watch::LockWatch;
 
 /// The system this build runs on, for what differs by system in the
 /// window: its frame and some wording.
@@ -457,6 +465,40 @@ pub fn tell_window_failed(title: &str, text: &str) {
     let _ = (title, text);
 }
 
+/// Starts this system's lock watch: on Windows a thread that asks the
+/// session service about once a second whether the current session is
+/// locked and calls `report` with each change (`true` locked, `false` not;
+/// ADR-0012, the amendment on a locked screen); `None` elsewhere, and on
+/// Windows when the thread cannot be started (logged). Returns at once: no
+/// look is awaited. Dropping the watch stops it without waiting; a lock it
+/// reported is cleared once as its thread ends, and given up after three
+/// looks in a row with no answer. A panic in a look or in `report` ends
+/// the watch for the process's life: the lock is cleared and nothing
+/// watches again; an error line for each panic is the trace.
+///
+/// What "locked" means on Windows, by the session's lock flags: a lock by
+/// the user, and a disconnected session, read locked; the UAC secure
+/// desktop and a running screen saver do not (with "on resume, display
+/// log-on screen" the session locks when the saver ends). For about 9 s
+/// after an automatic log-on the flags read unlocked while the log-on
+/// screen still shows. A lock is seen up to a second after it happens,
+/// plus a turn of the keeper, and a Garim started behind a lock with its
+/// window shown may open its camera until the first look that answers
+/// lands. Not measured: an unlock typed by a user, sleep and wake, fast
+/// user switching, a Remote Desktop connection to the same session, real
+/// hardware, a second build.
+#[cfg(windows)]
+pub fn watch_lock(report: Box<dyn Fn(bool) + Send>) -> Option<LockWatch> {
+    LockWatch::start(Box::new(windows::session_reading), report)
+}
+
+/// See the Windows arm.
+#[cfg(not(windows))]
+pub fn watch_lock(report: Box<dyn Fn(bool) + Send>) -> Option<LockWatch> {
+    let _ = report;
+    None
+}
+
 /// The one line a failed open writes: the address's kind and the
 /// system's code, if any; never the address, which is the user's
 /// business with the program it opens in.
@@ -560,6 +602,14 @@ mod tests {
                 (x11, session_bus, accessibility)
             );
         }
+    }
+
+    /// The real start on Windows (the look reaches the session service;
+    /// what it reads is not asserted).
+    #[cfg(windows)]
+    #[test]
+    fn watch_lock_starts_a_watch_on_windows() {
+        assert!(watch_lock(Box::new(|_| {})).is_some());
     }
 
     #[test]

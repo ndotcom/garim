@@ -41,9 +41,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::keeper::{
-    CameraChoice, Keeper, Listing, LoopSignals, LoopSource, LoopView, PASS_LEASE, Phase,
-    READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError, Started, TICK,
-    Timing,
+    CameraChoice, Keeper, Listing, LockHandle, LoopSignals, LoopSource, LoopView, PASS_LEASE,
+    Phase, READER_START_SPACING, RetryCause, RetryHandle, START_ALLOWANCE, StartError, Started,
+    TICK, Timing,
 };
 use garim_app::pipeline::{InferenceState, Limits, Settings};
 use garim_capture::{Access, Device, DeviceId};
@@ -5276,6 +5276,41 @@ fn set_locked_twice_is_once() {
             "a second unlock hid the window: {stall_bound:?}"
         );
     }
+}
+
+/// The lock watch's way in: a handle's lock stops a loop only the window
+/// keeps within a turn, as [`Keeper::set_locked`] does, and its unlock
+/// lets the next drawn pass start one again.
+#[test]
+fn a_lock_handle_sets_the_lock_as_the_keeper_does() {
+    fn assert_shareable<T: Send + Sync + Clone>() {}
+    assert_shareable::<LockHandle>();
+    let mut rig = rig();
+    let handle = rig.keeper().lock_handle();
+    rig.show();
+    rig.running(1);
+    rig.feed();
+    handle.set_locked(true);
+    rig.wait_turn();
+    assert_eq!(rig.view().phase, Phase::Idle, "the lock kept the loop");
+    assert_eq!(rig.closed(), 1);
+    handle.set_locked(false);
+    rig.full_pass();
+    rig.running(2);
+}
+
+/// A lock watch left running at quit holds a handle: the keeper's drop
+/// still ends its thread, and a later report does not panic.
+#[test]
+fn dropping_the_keeper_with_a_lock_handle_alive_still_ends_its_loop() {
+    let mut rig = rig();
+    let handle = rig.keeper().lock_handle();
+    drop(rig.keeper.take());
+    rig.source_dropped
+        .recv_timeout(GUARD)
+        .expect("the keeper thread did not end");
+    handle.set_locked(true);
+    handle.set_locked(false);
 }
 
 #[test]
