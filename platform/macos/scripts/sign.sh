@@ -15,8 +15,9 @@
 # check-bundle.sh first and stops if the bundle fails it, signs the ONNX
 # Runtime library (no entitlements), the extension, then the app with
 # HostApp/HostApp.entitlements, and runs the check again on the signed
-# bundle. --minimum report is passed on to the check (issue #294); such a
-# bundle is not notarised and not given to anyone.
+# bundle. --minimum report is passed on to the check (for the time between
+# pinning a library built for a newer macOS and raising the declared
+# minimum); such a bundle is not notarised and not given to anyone.
 #
 # The two bundles share a name and an identifier, so the script is told
 # which one it signs, and what the bundle holds must agree: before any
@@ -81,7 +82,7 @@ extension_id=me.netwalk.garim.camera-extension
 extension="$app/Contents/Library/SystemExtensions/$extension_id.systemextension"
 library="$app/Contents/Frameworks/libonnxruntime.dylib"
 app_entitlements=$root/ContainerApp/ContainerApp.entitlements
-minimum_warning="sign.sh: --minimum report: the bundle's minimum macOS is reported, not enforced (issue #294); do not give this bundle to anyone"
+minimum_warning="sign.sh: --minimum report: the bundle's minimum macOS is reported, not enforced; do not give this bundle to anyone"
 
 # Ends every failure message once the host bundle has been changed (the
 # profiles copied in, the extension's plist edited, the library signed):
