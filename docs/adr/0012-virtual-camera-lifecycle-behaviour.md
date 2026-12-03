@@ -515,3 +515,54 @@ covering window and on another virtual desktop. The maintainer decided
 on 2026-12-03 that a locked screen is to release the camera unless an
 application is reading Garim Camera; that is a task of its own and not
 built by this amendment.
+
+## Amendment, 2026-12-03: a locked screen ends the window's demand
+
+Decided by the maintainer on 2026-12-03: when the screen locks, Garim
+releases the camera, unless an application is reading Garim Camera (a
+meeting left running goes on). Only a lock counts; a covered window,
+another virtual desktop, a switched-out or a disconnected session are
+not a lock (the last two accepted by the coordinator under the
+delegation, to be confirmed).
+
+The keeper's rule (pull request #354; inert until a platform watcher
+tells it "locked", which nothing does yet):
+
+- When the screen locks, the window's demand ends: a loop only the
+  window keeps is stopped within a turn of the keeper; a loop an
+  application reading Garim Camera keeps goes on. Passes drawn behind a
+  lock (measured on Windows: they go on arriving) do not show the
+  window.
+- No start is begun while locked, for the window or for a reader (the
+  second is a question for the maintainer, built for "no", to be
+  confirmed: a meeting that begins to read behind a lock sees the
+  not-running picture until the unlock; Chromium does not start a
+  camera while locked). A start already running finishes, and its loop
+  is kept only if a reader keeps it. A count that still stands at the
+  unlock starts the loop then, where reader starts exist.
+- After the unlock the window counts again from the next drawn pass it
+  reports after the unlock. Chromium resumes its capture at the unlock
+  event; Garim waits for the proof that the window is on screen, so a
+  missed or early notice turns no camera on for a window nobody sees,
+  at the cost of up to about half a second. No second precedent was
+  searched for.
+- A loop that died by itself while the window was not shown is not
+  tried again at the unlock, as when a window that was shown opens
+  again after its demand ended; on a source that does not answer the
+  count, a window that goes on reporting "not shown" re-arms it as
+  before. A loop that died while the window was shown is restarted
+  after lock, unlock and a drawn pass, as hiding and showing restarts
+  it.
+- The lock state is the platform watcher's word; unknown counts as not
+  locked; each watcher also queries the state without the notice. A
+  lock never cleared (a watcher that dies or misses the unlock) leaves
+  the preview without a loop until Garim restarts; whether a press
+  inside Garim's window should clear it is open.
+
+Not built: the watchers. On Windows one needs a message-only window on
+a thread of its own with the session notices, an `unsafe` exception
+and two `windows-sys` features (the maintainer's to approve); on macOS
+what is needed follows the hands-on row (whether the window goes on
+being drawn behind a lock, and whether the undocumented lock notices
+may be relied on). This ADR's "on sleep the host stops capture" is
+still not built either.
