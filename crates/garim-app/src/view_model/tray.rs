@@ -225,6 +225,7 @@ mod tests {
             normal_camera_app: None,
             start_failure: None,
             camera_unavailable: false,
+            camera_silent: false,
             can_reopen: false,
             reopening: false,
             access: None,
@@ -561,6 +562,25 @@ mod tests {
         assert_eq!(shown.sentence, Message::plain("state-badge-check-camera"));
     }
 
+    /// A camera that gives no usable picture reads as a busy one in the
+    /// tray, whether or not the window is shown: the tray shows the row's
+    /// badge and glyph, not its strip.
+    #[test]
+    fn a_silent_camera_reads_camera_check_in_the_tray() {
+        let input = Facts {
+            camera_unavailable: true,
+            camera_silent: true,
+            ..showing(PolicyOutput::Neutral)
+        };
+        assert_eq!(window_row(&input), Row::CameraCannotOpen);
+        for wanted in [true, false] {
+            let shown = tray_view(&input, wanted);
+            assert_eq!(shown.glyph, Glyph::MaskWithDot, "{wanted}");
+            let check = Message::plain("state-badge-check-camera");
+            assert_eq!(shown.sentence, check, "{wanted}");
+        }
+    }
+
     /// The tray maps the row: a reopen of a running loop's camera reads as
     /// any start does, whether or not the window is shown.
     #[test]
@@ -658,6 +678,7 @@ mod tests {
                 normal_camera_app,
                 start_failure: None,
                 camera_unavailable: false,
+                camera_silent: false,
                 can_reopen: false,
                 reopening: false,
                 access: None,

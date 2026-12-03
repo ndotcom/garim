@@ -1924,6 +1924,41 @@ fn a_device_event_does_not_reopen_a_busy_camera() {
     assert_eq!(rig.reopens(), [RetryCause::User]);
 }
 
+/// A camera that arrives reopens one that gives no usable picture only once
+/// its unplug has turned the standing kind into "not found": a device event
+/// fits a reopen to "not found" and "no camera" only. The event is kept
+/// meanwhile and reaches the "not found" once, as an event before its error
+/// does (`an_event_before_its_error_reopens_once_when_the_error_stands`).
+/// This pins the path the camera row's documentation names; it holds
+/// without the camera row reading that kind, and the keeper is not changed
+/// for it.
+#[test]
+fn a_device_arrival_reopens_a_silent_camera_only_once_it_stands_not_found() {
+    // A short pause after the first capture error, so the loop reads the
+    // second one soon after it; the long output limit as in
+    // `a_standing_error_after_frames_of_another_size_still_reopens`.
+    let mut rig = rig_of(Arc::new(|_| Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }));
+    rig.standing_on(StageError::capture(CaptureErrorKind::Other));
+    rig.retry(RetryCause::Device);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [], "a device event reopened a silent camera");
+    rig.last_feed().fail(NOT_FOUND);
+    rig.wait(|view| {
+        view.status
+            .is_some_and(|status| status.capture_standing == Some(CaptureErrorKind::NotFound))
+    });
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+    rig.turns(3);
+    assert_eq!(rig.reopens(), [RetryCause::Device]);
+}
+
 #[test]
 fn a_retry_never_reopens_a_healthy_loop() {
     let mut rig = rig();
