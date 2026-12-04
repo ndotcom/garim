@@ -6,6 +6,11 @@
 //! 39 px). The still face sits at (110, 57). Placements keep every other
 //! identity's detection out of a lost face's footprint, except where a
 //! scenario declares the neighbour on purpose; the builder checks it.
+//!
+//! Each track is marked confirmed from where the tracker confirms it: a
+//! continuous run of detections at 30 frames a second confirms ten frames
+//! (0.3 s) after its first detection. A track that continues one the
+//! tracker would keep under the same id is marked from its first frame.
 
 use garim_core::{
     CoverMargin, FaceLostSetting, FrameSize, PersonSignal, PixelRect, Recovery, Stage, StageError,
@@ -66,6 +71,7 @@ fn next_margin(margin: CoverMargin) -> CoverMargin {
 /// One face detected for 3 s.
 pub fn sitting_still(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("sitting_still", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..90 {
         script.frame(ms(k), &[Face::detected(1, 1, still())]);
     }
@@ -76,6 +82,7 @@ pub fn sitting_still(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// detected again.
 pub fn turning_away_within_the_grace(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("turning_away_within_the_grace", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..75 {
         let report = if (30..42).contains(&k) {
             Face::lost(1, 1, Some(still()))
@@ -92,6 +99,8 @@ pub fn turning_away_within_the_grace(s: FaceLostSetting, m: CoverMargin) -> Sequ
 /// detected again under a new track.
 pub fn turning_away_past_the_grace(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("turning_away_past_the_grace", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(85));
     for k in 0..90 {
         if k == 50 {
             script.set(next_setting(s), next_margin(m));
@@ -114,6 +123,8 @@ pub fn leaving_and_returning(
     while_gone: PersonSignal,
 ) -> Sequence {
     let mut script = Script::new("leaving_and_returning", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(107));
     for k in 0..37 {
         let x = 110 + 5 * (k.max(10) - 10) as i32;
         let report = if x <= 230 {
@@ -139,6 +150,8 @@ pub fn leaving_and_returning(
 /// gone.
 pub fn two_people_one_leaves(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("two_people_one_leaves", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(10));
     for k in 0..100 {
         let a = Face::detected(1, 1, face(20, 57));
         let x = 110 + 5 * (k.max(20) - 20) as i32;
@@ -159,6 +172,7 @@ pub fn two_people_one_leaves(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// 1.1 face sizes); then detected again where it stopped.
 pub fn drifting_while_held(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("drifting_while_held", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..75 {
         let report = match k {
             0..30 => Face::detected(1, 1, still()),
@@ -171,8 +185,12 @@ pub fn drifting_while_held(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 }
 
 /// A hand covers the face for about 800 ms: the tracker reports nothing.
+/// After the hand the script reports track 2; the tracker keeps id 1 across
+/// the 792 ms, so track 2 is marked confirmed from its first frame.
 pub fn hand_over_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("hand_over_face", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(54));
     for k in 0..80 {
         let report = match k {
             0..30 => Face::detected(1, 1, still()),
@@ -189,6 +207,7 @@ pub fn hand_over_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// comes back to a corner keeps that corner's identity.
 pub fn flickering_false_detection(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("flickering_false_detection", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..90u64 {
         let real = Face::detected(1, 1, still());
         if k % 10 == 5 {
@@ -214,9 +233,12 @@ fn crowd_box(i: usize) -> PixelRect {
     }
 }
 
-/// One face; then 32 more for 1 s (33 tracks); then one of them stays.
+/// One face; then 32 more for 1 s (33 tracks); then one of them stays. The
+/// tracker's track for the one that stays starts at frame 45.
 pub fn crowd_above_the_limit(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("crowd_above_the_limit", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(100, ms(55));
     for k in 0..75 {
         script.frame(ms(k), &crowd_frame(k));
     }
@@ -245,6 +267,8 @@ fn crowd_frame(k: u64) -> Vec<Face> {
 /// #112).
 pub fn crowd_as_track_error(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("crowd_as_track_error", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(100, ms(55));
     for k in 0..75 {
         let faces = crowd_frame(k);
         if (15..45).contains(&k) {
@@ -260,6 +284,8 @@ pub fn crowd_as_track_error(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// face; a capture error, nobody, then the face again.
 pub fn device_change(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("device_change", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(65));
     for k in 0..30 {
         script.frame(ms(k), &[Face::detected(1, 1, still())]);
     }
@@ -269,7 +295,7 @@ pub fn device_change(s: FaceLostSetting, m: CoverMargin) -> Sequence {
             script.capture_error();
         }
         if (55..70).contains(&k) || k >= 80 {
-            script.frame(ms(k), &[Face::detected(1, 1, face(70, 35))]);
+            script.frame(ms(k), &[Face::detected(1, 2, face(70, 35))]);
         } else {
             script.frame(ms(k), &[]);
         }
@@ -285,6 +311,8 @@ fn error(stage: Stage, recovery: Recovery) -> StageError {
 /// on several frames, a timeout among them, then detected again.
 pub fn inference_errors(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("inference_errors", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(50));
     // A timeout reaches the policy as a detect error it may retry.
     let errors = [
         (32, error(Stage::Detect, Recovery::Retry)),
@@ -315,6 +343,8 @@ pub fn inference_errors(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// and a gap of 2 s with the face hidden.
 pub fn time_stalls(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("time_stalls", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(30) + 2000 + ms(11));
     let mut times: Vec<u64> = (0..10).map(ms).collect();
     times.extend([ms(9), ms(9)]);
     times.extend((10..19).map(ms));
@@ -337,6 +367,7 @@ pub fn time_stalls(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// latest accepted time, and the window runs one grace period from frame 30.
 pub fn track_error_stepping_back(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("track_error_stepping_back", s, m);
+    script.confirmed_from(1, ms(10));
     let face = [Face::detected(1, 1, still())];
     let track_error = error(Stage::Track, Recovery::Retry);
     for k in 0..20 {
@@ -363,6 +394,8 @@ pub fn track_error_stepping_back(s: FaceLostSetting, m: CoverMargin) -> Sequence
 /// no processed frame); then the face is detected again.
 pub fn track_error_on_a_new_generation(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("track_error_on_a_new_generation", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(60));
     for k in 0..30 {
         script.frame(ms(k), &[Face::detected(1, 1, still())]);
     }
@@ -376,7 +409,7 @@ pub fn track_error_on_a_new_generation(s: FaceLostSetting, m: CoverMargin) -> Se
         script.frame(ms(k), &missed);
     }
     for k in 50..70 {
-        script.frame(ms(k), &[Face::detected(1, 1, still())]);
+        script.frame(ms(k), &[Face::detected(1, 2, still())]);
     }
     script.build().unwrap()
 }
@@ -400,6 +433,8 @@ pub fn a_neighbour_over_a_lost_face(
     arrival: Arrival,
 ) -> Sequence {
     let mut script = Script::new("a_neighbour_over_a_lost_face", s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(10));
     script.excuse(2);
     for k in 0..80u64 {
         let frame = k as i32;
@@ -428,6 +463,7 @@ pub fn a_neighbour_over_a_lost_face(
 /// again (k 81..100: `Covered`). The tracker predicts within its buffer.
 pub fn profile(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("profile", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..100 {
         let report = if (30..39).contains(&k) || (60..81).contains(&k) {
             Face::lost(1, 1, Some(still()))
@@ -446,6 +482,7 @@ pub fn profile(s: FaceLostSetting, m: CoverMargin) -> Sequence {
 /// period.
 pub fn low_light(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     let mut script = Script::new("low_light", s, m);
+    script.confirmed_from(1, ms(10));
     for k in 0..18 {
         let report = if k % 3 == 2 {
             Face::lost(1, 1, Some(still()))
@@ -468,6 +505,65 @@ pub fn fast_motion(s: FaceLostSetting, m: CoverMargin) -> Sequence {
     for k in 0..10u32 {
         let x = 4 + 24 * k as i32;
         script.frame(ms(u64::from(k)), &[Face::detected(1, k + 1, face(x, 57))]);
+    }
+    script.build().unwrap()
+}
+
+/// A steady face, and a false detection at a corner on frame 20 only: held
+/// for the grace period (frames 21 to 35), then forgotten, its box bare.
+pub fn a_phantom_seen_once_beside_a_steady_face(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("a_phantom_seen_once_beside_a_steady_face", s, m);
+    script.confirmed_from(1, ms(10));
+    for k in 0..60 {
+        let steady = Face::detected(1, 1, still());
+        if k == 20 {
+            script.frame(ms(k), &[steady, Face::detected(9, 9, face(4, 4))]);
+        } else {
+            script.frame(ms(k), &[steady]);
+        }
+    }
+    script.build().unwrap()
+}
+
+/// A steady face, and a second face detected for 198 ms (frames 20 to 26),
+/// too short for the tracker to confirm; then predicted while the tracker
+/// keeps it (to frame 53, 0.9 s after its last detection) and unreported to
+/// frame 60. It sits outside the steady face's footprint.
+pub fn a_second_face_seen_for_0_2_s(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("a_second_face_seen_for_0_2_s", s, m);
+    script.confirmed_from(1, ms(10));
+    let second = face(180, 57);
+    for k in 0..60 {
+        let steady = Face::detected(1, 1, still());
+        match k {
+            20..27 => script.frame(ms(k), &[steady, Face::detected(2, 2, second)]),
+            27..54 => script.frame(ms(k), &[steady, Face::lost(2, 2, Some(second))]),
+            54.. => script.frame(ms(k), &[steady, Face::unreported(2, second)]),
+            _ => script.frame(ms(k), &[steady]),
+        }
+    }
+    script.build().unwrap()
+}
+
+/// Two confirmed faces for 1 s; a tracker error on frame 30, which drops
+/// every track; then face 1 is no longer found and face 2 is tracked anew
+/// under track 3. Face 1 stays remembered beside face 2.
+pub fn a_confirmed_face_across_a_tracker_error(s: FaceLostSetting, m: CoverMargin) -> Sequence {
+    let mut script = Script::new("a_confirmed_face_across_a_tracker_error", s, m);
+    let (one, two) = (face(20, 57), face(160, 57));
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(10));
+    script.confirmed_from(3, ms(41));
+    let both = [Face::detected(1, 1, one), Face::detected(2, 2, two)];
+    for k in 0..30 {
+        script.frame(ms(k), &both);
+    }
+    script.error(ms(30), error(Stage::Track, Recovery::Retry), &both);
+    for k in 31..90 {
+        script.frame(
+            ms(k),
+            &[Face::unreported(1, one), Face::detected(2, 3, two)],
+        );
     }
     script.build().unwrap()
 }
@@ -496,5 +592,8 @@ pub fn all(s: FaceLostSetting, m: CoverMargin) -> Vec<Sequence> {
         profile(s, m),
         low_light(s, m),
         fast_motion(s, m),
+        a_phantom_seen_once_beside_a_steady_face(s, m),
+        a_second_face_seen_for_0_2_s(s, m),
+        a_confirmed_face_across_a_tracker_error(s, m),
     ]
 }

@@ -6,7 +6,9 @@
 //! face's true box moved by a fixed, cycling jitter (ByteTrack's measurement
 //! noise of h/20, made deterministic so no random numbers are involved). A
 //! lost face is predicted at its last reported box for the tracker's one
-//! second buffer, then dropped.
+//! second buffer, then dropped. A track is reported confirmed from the time
+//! the script marks with [`Script::confirmed_from`], and unconfirmed before
+//! it or with no mark, as a tracker starts every track.
 //!
 //! It refuses, at construction, a script that breaks a limit of the ledger:
 //! a face under 16 px; a detected face wholly outside the frame (a plan with
@@ -18,7 +20,11 @@
 //! the script declared that face "ended by a neighbour's detection". The
 //! footprint covers the largest region the policy may keep for the face, so
 //! outside the declared case the policy never ends a remembered region the
-//! ledger still requires.
+//! ledger still requires. It also refuses a face the ledger has taken in
+//! whose latest report was unconfirmed, while it is not detected, when its
+//! last true box meets another identity's footprint: the ledger requires
+//! such a face to show camera pixels once it is past the grace period, which
+//! holds only where no other face's region may reach it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -98,6 +104,9 @@ pub enum Refusal {
     TooManyTrackIds { at_ms: u64 },
     /// A detected box of `by` inside the footprint of the lost face `lost`.
     NeighbourInFootprint { lost: u32, by: u32, at_ms: u64 },
+    /// The last true box of `lost`, not detected and last reported
+    /// unconfirmed, meets the footprint of `by`.
+    UnconfirmedNotApart { lost: u32, by: u32, at_ms: u64 },
 }
 
 /// A scenario being written: frames in capture order, with the setting,
@@ -109,6 +118,7 @@ pub struct Script {
     margin: CoverMargin,
     person: PersonSignal,
     excused: Vec<u32>,
+    confirmed_from: BTreeMap<u32, u64>,
     entries: Vec<Entry>,
 }
 
@@ -149,6 +159,7 @@ impl Script {
             margin,
             person: PersonSignal::Unknown,
             excused: Vec::new(),
+            confirmed_from: BTreeMap::new(),
             entries: Vec::new(),
         }
     }
@@ -168,6 +179,14 @@ impl Script {
     /// while it is remembered the ledger no longer requires its last box.
     pub fn excuse(&mut self, who: u32) {
         self.excused.push(who);
+    }
+
+    /// The tracker reports `track` confirmed on every report at or after
+    /// `at_ms` after the sequence's start; with no mark it never does. A
+    /// track id names one track for the whole script, so a new generation's
+    /// tracks get ids of their own.
+    pub fn confirmed_from(&mut self, track: u32, at_ms: u64) {
+        self.confirmed_from.insert(track, at_ms);
     }
 
     /// A frame `at_ms` after the sequence's start, with `faces`.
@@ -210,7 +229,7 @@ impl Script {
 
     /// The sequence, or the first rule the script breaks.
     pub fn build(self) -> Result<Sequence, Refusal> {
-        let mut checker = Checker::new(self.size, &self.excused);
+        let mut checker = Checker::new(self.size, &self.excused, &self.confirmed_from);
         let mut steps = Vec::new();
         for entry in self.entries {
             steps.push(match entry {
@@ -262,12 +281,12 @@ pub fn jittered(truth: PixelRect, phase: usize) -> PixelRect {
 /// allows for the reported box being larger than the true one, `3j` for the
 /// neighbour's own jitter and the reported box's offset, and 3 px for
 /// outward rounding. 39 px for a 20 px face.
-fn reach(truth: PixelRect) -> u32 {
+pub(super) fn reach(truth: PixelRect) -> u32 {
     let (h, j) = (truth.width.max(truth.height), jitter(truth));
     (3 * (h + 2 * j)).div_ceil(2) + 3 * j + 3
 }
 
-fn grown(rect: PixelRect, by: u32) -> PixelRect {
+pub(super) fn grown(rect: PixelRect, by: u32) -> PixelRect {
     PixelRect {
         x: rect.x - by as i32,
         y: rect.y - by as i32,
@@ -314,23 +333,33 @@ struct Known {
 struct Checker<'a> {
     size: FrameSize,
     excused: &'a [u32],
+    confirmed_from: &'a BTreeMap<u32, u64>,
     frames: usize,
     latest_ms: Option<u64>,
     /// When and where the tracker last saw each identity detected.
     reported: BTreeMap<u32, (u64, PixelRect)>,
     known: BTreeMap<u32, Known>,
+    /// Whether each identity's latest report on an accepted frame of the run
+    /// was confirmed.
+    latest_confirmed: BTreeMap<u32, bool>,
     ids: BTreeSet<u32>,
 }
 
 impl<'a> Checker<'a> {
-    fn new(size: FrameSize, excused: &'a [u32]) -> Checker<'a> {
+    fn new(
+        size: FrameSize,
+        excused: &'a [u32],
+        confirmed_from: &'a BTreeMap<u32, u64>,
+    ) -> Checker<'a> {
         Checker {
             size,
             excused,
+            confirmed_from,
             frames: 0,
             latest_ms: None,
             reported: BTreeMap::new(),
             known: BTreeMap::new(),
+            latest_confirmed: BTreeMap::new(),
             ids: BTreeSet::new(),
         }
     }
@@ -340,6 +369,7 @@ impl<'a> Checker<'a> {
         self.latest_ms = None;
         self.reported.clear();
         self.known.clear();
+        self.latest_confirmed.clear();
         self.ids.clear();
     }
 
@@ -405,6 +435,8 @@ impl<'a> Checker<'a> {
             who,
             truth: face.truth,
             detected: None,
+            track: None,
+            confirmed: false,
         };
         let track = match face.report {
             Report::Detected(track) => {
@@ -435,7 +467,18 @@ impl<'a> Checker<'a> {
             }
             Report::Unreported => None,
         };
+        let track = track.map(|t| t.with_confirmed(self.confirmed(t.id().0, at_ms)));
+        if let Some(track) = track {
+            (at.track, at.confirmed) = (Some(track.id().0), track.confirmed());
+        }
         Ok((at, track))
+    }
+
+    /// Whether `track` is reported confirmed at capture time `at_ms`.
+    fn confirmed(&self, track: u32, at_ms: u64) -> bool {
+        self.confirmed_from
+            .get(&track)
+            .is_some_and(|from| at_ms >= CLOCK_START_MS + from)
     }
 
     /// Whether the policy records this frame's tracks: inference succeeded,
@@ -466,6 +509,9 @@ impl<'a> Checker<'a> {
                 known.area = union(known.area, *rect);
             }
         }
+        for face in faces.iter().filter(|f| f.track.is_some()) {
+            self.latest_confirmed.insert(face.who, face.confirmed);
+        }
         let mut hits = Vec::new();
         for (lost, known) in &self.known {
             if faces.iter().any(|f| f.who == *lost && f.detected.is_some()) {
@@ -488,11 +534,45 @@ impl<'a> Checker<'a> {
                 hits.push(*lost);
             }
         }
+        self.check_unconfirmed_apart(faces, at_ms)?;
         for face in faces {
             if let (Some(truth), Some(_)) = (face.truth, face.detected) {
                 self.known.insert(face.who, Known { truth, area: truth });
             }
         }
         Ok(hits)
+    }
+
+    /// Refuses the frame if a known identity whose latest report was
+    /// unconfirmed is not detected and its last true box meets another
+    /// identity's footprint: around the box it is detected at now, or around
+    /// its known area while it is lost.
+    fn check_unconfirmed_apart(&self, faces: &[FaceAt], at_ms: u64) -> Result<(), Refusal> {
+        let detected_now = |who: u32| faces.iter().any(|f| f.who == who && f.detected.is_some());
+        let footprints = faces
+            .iter()
+            .filter_map(|f| Some((f.who, grown(f.detected?, reach(f.truth?)))))
+            .chain(
+                self.known
+                    .iter()
+                    .filter(|(who, _)| !detected_now(**who))
+                    .map(|(who, k)| (*who, grown(k.area, reach(k.truth)))),
+            );
+        for (lost, known) in &self.known {
+            if detected_now(*lost) || self.latest_confirmed.get(lost) != Some(&false) {
+                continue;
+            }
+            let meets = |(by, footprint): &(u32, PixelRect)| {
+                by != lost && footprint.intersection(known.truth).is_some()
+            };
+            if let Some((by, _)) = footprints.clone().find(meets) {
+                return Err(Refusal::UnconfirmedNotApart {
+                    lost: *lost,
+                    by,
+                    at_ms,
+                });
+            }
+        }
+        Ok(())
     }
 }
