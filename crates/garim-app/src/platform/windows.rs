@@ -38,7 +38,10 @@
 //!
 //! Joining the console of the terminal Garim was started from
 //! ([`attach_parent_console`], the tenth `unsafe` exception): one
-//! `AttachConsole` with `ATTACH_PARENT_PROCESS`, its result ignored.
+//! `GetStdHandle` for standard error and, for a value that is neither
+//! null nor invalid, one `GetFileType`; then, unless that is a disk file
+//! or a pipe, one `AttachConsole` with `ATTACH_PARENT_PROCESS`, its
+//! result ignored.
 //!
 //! The show-window event ([`ShowWatch`], [`ask_running_instance_to_show`],
 //! the eleventh `unsafe` exception; ADR-0010): the running Garim makes one
@@ -62,12 +65,17 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_HANDLE, ERROR_SUCCESS, GetLastError,
-    SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    INVALID_HANDLE_VALUE, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN, GetFileType,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use windows_sys::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
@@ -396,14 +404,47 @@ pub(super) fn tell_window_failed(title: &str, text: &str) {
 }
 
 /// Joins the console of the process that started this one, if it has
-/// one (`super::attach_parent_console` holds the contract).
+/// one, unless standard error is a disk file or a pipe
+/// (`super::attach_parent_console` holds the contract).
 pub(super) fn attach_parent_console() {
-    // SAFETY: `AttachConsole` takes a process id constant and touches
-    // only this process's console attachment and, where they were
-    // null or console pseudo-handles, its standard handles; no pointer
-    // is passed. Its failure (no parent console, or already attached)
-    // is the ordinary case and is ignored.
+    // SAFETY: `GetStdHandle` takes a constant and returns a value this
+    // process already holds; nothing is opened, closed or changed.
+    let handle = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    let null_or_invalid = handle.is_null() || handle == INVALID_HANDLE_VALUE;
+    let file_type = if null_or_invalid {
+        FILE_TYPE_UNKNOWN
+    } else {
+        // SAFETY: `GetFileType` only asks the system what kind of object
+        // the value names, and changes nothing. A left-over value may name
+        // nothing (the type is then unknown) or, in principle, another
+        // object of this process, whose type the call then answers: that
+        // is a stated limit of this test, not something it rules out.
+        unsafe { GetFileType(handle) }
+    };
+    if !joins_console(null_or_invalid, file_type) {
+        return;
+    }
+    // SAFETY: `AttachConsole` takes a process id constant and no pointer.
+    // It attaches this process to its parent's console and replaces the
+    // process's standard handles with that console's, always, unless the
+    // parent passed handles with `STARTF_USESTDHANDLES`, in which case
+    // only null ones and console pseudo-handles are replaced (Microsoft,
+    // `GetStdHandle`, "Attach/detach behavior"); that is why it is not
+    // made when standard error is a file or a pipe. Its failure (no
+    // parent console, or already attached) is the ordinary case and is
+    // ignored.
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Whether Garim joins its parent's console, from what its standard
+/// error is at start. A disk file or a pipe means the parent redirected
+/// the log (cmd's `2>file` or `2>&1 | findstr`), and joining a console would
+/// take it away, since the attach replaces a handle passed without
+/// `STARTF_USESTDHANDLES`. A null or invalid value (a plain start from a
+/// terminal, a double click), a character device (a console handle,
+/// `NUL`) and any other type join the console.
+fn joins_console(handle_is_null_or_invalid: bool, file_type: u32) -> bool {
+    handle_is_null_or_invalid || !matches!(file_type, FILE_TYPE_DISK | FILE_TYPE_PIPE)
 }
 
 /// The show-window event's name: the session's namespace (`Local\`, so
@@ -847,6 +888,29 @@ mod tests {
             );
             assert_eq!(reply.fields.map(|(level, _)| level), Some(1));
         }
+    }
+
+    /// Pure: catches a version that treats every open handle as a
+    /// redirect (a console or `NUL` would lose the terminal's log), and
+    /// one that never or always attaches.
+    #[test]
+    fn the_console_is_joined_unless_standard_error_is_a_file_or_pipe() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, FILE_TYPE_REMOTE};
+        let types = [
+            FILE_TYPE_UNKNOWN,
+            FILE_TYPE_DISK,
+            FILE_TYPE_CHAR,
+            FILE_TYPE_PIPE,
+            FILE_TYPE_REMOTE,
+        ];
+        for file_type in types {
+            assert!(joins_console(true, file_type), "{file_type}");
+        }
+        assert!(joins_console(false, FILE_TYPE_UNKNOWN));
+        assert!(joins_console(false, FILE_TYPE_CHAR));
+        assert!(joins_console(false, FILE_TYPE_REMOTE));
+        assert!(!joins_console(false, FILE_TYPE_DISK));
+        assert!(!joins_console(false, FILE_TYPE_PIPE));
     }
 
     #[test]

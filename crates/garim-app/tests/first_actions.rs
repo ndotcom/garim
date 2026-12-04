@@ -15,10 +15,10 @@
 //! the window could not be opened, and the job would wait for a click
 //! until it timed out.
 //!
-//! These tests run the product binary with piped standard handles, which
-//! is also what shows that joining a parent's console leaves passed
-//! handles alone, when the test harness itself has a console (without
-//! one the join fails and they show nothing about it).
+//! These tests run the product binary with piped standard handles; with
+//! a pipe as standard error the program joins no console
+//! (`platform::attach_parent_console`). `a_redirect_from_cmd_gets_the_usage_line`
+//! covers a redirect passed without `STARTF_USESTDHANDLES`.
 //!
 //! The runs that load the runtime need the library at
 //! `GARIM_ONNXRUNTIME_TEST_LIBRARY` in the test's own environment; the
@@ -224,7 +224,11 @@ fn the_program_settles_before_its_mode_or_says_there_is_no_display() {
 /// passed standard error with the console's. So the program is started
 /// through cmd, which the harness gives pipes and which has a console of
 /// its own, and the usage error's lines must be in the file, not in that
-/// console. cmd waits for the child and exits with its code.
+/// console. cmd waits for the child and exits with its code. Standard
+/// output goes to `nul`, a character device, so that only standard error
+/// decides whether the console is joined. `/D` keeps cmd from running a
+/// machine's AutoRun commands first, as Rust's standard library does when
+/// it starts a batch file.
 ///
 /// cmd does not parse MSVC quoting: with `/S /C` it removes the first and
 /// the last quote of the rest of the line and runs what is between, so
@@ -239,9 +243,9 @@ fn a_redirect_from_cmd_gets_the_usage_line() {
         .join(format!("garim-{}-cmd-redirect.txt", std::process::id()));
     let _ = std::fs::remove_file(&file);
     let mut line = OsString::from(concat!(
-        "/S /C \"\"",
+        "/D /S /C \"\"",
         env!("CARGO_BIN_EXE_garim-app"),
-        "\" --garim-test-unknown 2>\""
+        "\" --garim-test-unknown >nul 2>\""
     ));
     line.push(&file);
     line.push("\"\"");

@@ -472,10 +472,12 @@ pub fn tell_window_failed(title: &str, text: &str) {
 /// Joins the console of the process that started Garim, if it has
 /// one, so what Garim writes to its standard error shows there
 /// (Windows, where Garim is a GUI-subsystem program and gets no
-/// console of its own; nothing on other systems). With no such
-/// console nothing happens, and the log goes only where standard handles
-/// the parent passed point (nowhere, on a double click). Standard handles
-/// the parent passed (a pipe, a file) are kept. Called once by `main`
+/// console of its own; nothing on other systems), unless Garim's
+/// standard error is a disk file or a pipe: then the parent redirected
+/// it and no console is joined, because the attach would replace it.
+/// With no such console nothing happens, and the log goes only where
+/// standard handles the parent passed point (nowhere, on a double
+/// click). Called once by `main`
 /// before anything is written, and not for a start by the camera
 /// (rust.md, the tenth exception). Tests must not call it.
 pub fn attach_parent_console() {
