@@ -365,9 +365,10 @@ Until the tray exists (track A4's tray task), closing the window quits
 Garim on every system, so the camera is certainly off and a new launch
 opens the window; the table above takes effect with the tray, and the
 Linux case without a tray host is decided with it (maintainer,
-2026-12-02). A hidden window cannot be brought back without a tray:
-winit 0.30 reports no Dock-reopen event on macOS and cannot hide a
-window on Wayland.
+2026-12-02). A hidden window cannot be brought back without a tray on
+Linux: winit 0.30 cannot hide a window on Wayland. On macOS opening
+Garim again (Finder, Spotlight, `open`) shows a hidden window on the
+main screen and brings a visible or minimised one forward.
 
 - macOS: the system draws its three buttons inside the top bar (transparent
   title bar, full-size content); Garim does not draw its own.

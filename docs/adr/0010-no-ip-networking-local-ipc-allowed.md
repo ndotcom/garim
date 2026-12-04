@@ -48,17 +48,28 @@ it. This is the old rule, unchanged in effect.
 | --- | --- | --- |
 | Display server (Wayland, X11, the macOS and Windows window servers, with their accessibility interfaces), and the clipboard for text | the window: UI, its accessibility tree, and the preview of the `OutputFrame` | an input frame, a crop, a mask, landmarks |
 | Desktop session bus (tray, accessibility, file chooser) | UI state, the app's own artwork, settings requests, paths the user chose | a pixel from the camera or from a user's image |
-| Operating-system services (the system bus: polkit, logind; XPC, launchd, LaunchServices and, for the request that starts the host, the notification centre (ADR-0012); COM and an elevated installer; the Windows session service (`wtsapi32`): the session service is asked whether the current session is locked; its reply also holds the session's id and its user, domain and station names; Garim reads only the reply's level and lock flags and frees it; nothing of Garim's is sent) and Garim's own helper or second instance | requests and their results | any pixel |
+| Operating-system services (the system bus: polkit, logind; XPC, launchd, LaunchServices (which also sends a running Garim the reopen event when the user opens it again: Garim handles that one event and reads nothing from it) and, for the request that starts the host, the notification centre (ADR-0012); COM and an elevated installer; the Windows session service (`wtsapi32`): the session service is asked whether the current session is locked; its reply also holds the session's id and its user, domain and station names; Garim reads only the reply's level and lock flags and frees it; nothing of Garim's is sent) and Garim's own helper or second instance | requests and their results | any pixel |
 | The operating system's camera service (AVFoundation, Media Foundation, V4L2, the PipeWire camera portal) | frames coming in, device control going out | any frame going out |
 | The virtual camera (the transports the transport ADRs choose; on Windows the three named objects of ADR-0021: the frames section, the table of readers, the wake event) | the `OutputFrame` and control signals (on Windows: the layout's header, a frame's sequence number and time, a reader's token and heartbeat) | an input frame; on Windows also anything that names a reader (no process id, no path) |
 
 A lock on an empty file in Garim's configuration directory, taken at
 start so that one instance runs per user (ADR-0012), is not a channel: the
 file carries nothing and nothing is read from it. A second launch that
-finds it held says so in one line and exits; bringing the first
-instance's window forward is a later task and needs its own row here
-(maintainer, 2026-12-02; LinuxBroadcast guards with a lock file and
-activates over a bus name, `crates/app/src/lock.rs`).
+finds it held says so in one line and exits (maintainer, 2026-12-02;
+LinuxBroadcast guards with a lock file and activates over a bus name,
+`crates/app/src/lock.rs`). A second start asking the first instance to
+show its window: on macOS this is the reopen event of the row above and
+no channel of Garim's own. It may cause only this: a window hidden to
+the tray is shown on the main screen, as the tray's "open" does (which
+starts the preview's camera); a visible or minimised window is brought
+forward where it is (un-minimising a window on the main screen starts
+the preview's camera as any un-minimising does); nothing while Garim is
+quitting. A reader start does not use it (ADR-0012). On Windows it is
+one named event, not built, and gets its sentence here when it is; on
+Linux it is not built (maintainer, 2026-12-04; the wording "sends a
+running Garim the reopen event" is the coordinator's, in place of
+"activates": activation was not observed for a hidden accessory
+application).
 
 Garim's two programs on Linux, the host and the camera helper
 (ADR-0022), read each other's presence from locks and from nothing
