@@ -4,6 +4,10 @@
 //! Invariants: the updater is the only networked module, off until the user
 //! enables it; no telemetry; user-visible text comes from `fluent`.
 
+// No console window on Windows (ignored on other systems). Not for the
+// bin target's own unit tests, which stay console programs.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use eframe as _;
 use fluent_bundle as _;
@@ -33,6 +37,15 @@ fn main() -> ExitCode {
     }
     // Core dumps and error-report memory off (ADR-0018); never panics.
     let hardened = garim_app::harden::harden();
+    // A start from a terminal joins that terminal, so the log shows there
+    // (Windows; nothing elsewhere). Not a start by the camera filter: its
+    // parent is the application reading Garim Camera, and the filter
+    // gives the host nothing of that application's on purpose.
+    if garim_app::start::parse(std::env::args_os().skip(1), false)
+        != Ok(garim_app::start::Mode::ByCamera)
+    {
+        garim_app::platform::attach_parent_console();
+    }
     garim_app::start::logging();
     garim_app::start::report(&hardened);
     // ADR-0010: on Linux the first process image ends inside this call and
@@ -189,6 +202,8 @@ mod tests {
         let main_only = body.split("#[cfg(test)]").next().unwrap_or("");
         let positions: Vec<Option<usize>> = [
             "harden::harden()",
+            "platform::attach_parent_console()",
+            "start::logging()",
             "start::report(",
             "platform::settle_start_environment()",
             "start::run(",
@@ -215,6 +230,38 @@ mod tests {
             main_only.contains(",&hardened,&environment,"),
             "main is: {main_only}"
         );
+    }
+
+    /// On Windows the product binary has no console of its own; a start
+    /// from a terminal joins that terminal's console, and a start by the
+    /// camera filter does not (its parent is the reading application). The
+    /// gate asks the start parser's own rule, once, outside tests.
+    #[test]
+    fn main_joins_a_terminal_only_when_not_started_by_the_camera() {
+        let gate = concat!(
+            "ifgarim_app::start::parse(std::env::args_os().skip(1),false)",
+            "!=Ok(garim_app::start::Mode::ByCamera)",
+            "{garim_app::platform::attach_parent_console();}"
+        );
+        // Both line endings, so a CRLF checkout (Windows) reads the same.
+        for ending in ["\n", "\r\n"] {
+            let main = with_ending(include_str!("main.rs"), ending);
+            let file = compact_outside_tests(&main);
+            assert_eq!(file.matches(gate).count(), 1, "{ending:?}: {file:.2000}");
+            assert!(!file.contains("/*"), "{ending:?}");
+            let root = "#![cfg_attr(not(test),windows_subsystem=\"windows\")]";
+            // At the crate root: before the first item.
+            let first_item = file.find("useeframeas_;");
+            assert!(file.find(root) < first_item, "{ending:?}: {file:.600}");
+            assert!(file.contains(root), "{ending:?}: {file:.600}");
+        }
+        // Right after the start-up protection and right before logging,
+        // with nothing in between: an attribute or a closure around the
+        // gate would break this sequence.
+        let body = mains_body();
+        let sequence =
+            format!("lethardened=garim_app::harden::harden();{gate}garim_app::start::logging();");
+        assert!(body.contains(&sequence), "main is: {body:.1000}");
     }
 
     /// The window's locale comes from the stored 언어, with the system's

@@ -15,6 +15,11 @@
 //! the window could not be opened, and the job would wait for a click
 //! until it timed out.
 //!
+//! These tests run the product binary with piped standard handles, which
+//! is also what shows that joining a parent's console leaves passed
+//! handles alone, when the test harness itself has a console (without
+//! one the join fails and they show nothing about it).
+//!
 //! The runs that load the runtime need the library at
 //! `GARIM_ONNXRUNTIME_TEST_LIBRARY` in the test's own environment; the
 //! child never sees that variable.
