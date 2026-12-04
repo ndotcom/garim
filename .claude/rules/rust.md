@@ -24,14 +24,15 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Nine exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Ten exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
   2026-12-03; the eighth on 2026-12-04, in a smaller form than the one
   they were asked about; the ninth on 2026-12-04, with the second start
-  that asks the first instance to show its window; the wording of the
-  last five to be reviewed by them):
+  that asks the first instance to show its window; the tenth on
+  2026-12-04, with the log's destination on Windows; the wording of the
+  last six to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -87,7 +88,15 @@ paths:
   instance is released; the method reads nothing from the event or its
   reply and only calls a closure fixed at registration, catching a panic
   of it; a macOS-only test sends that method to an instance directly
-  (ADR-0010).
+  (ADR-0010). And the same module may, on Windows, join the console of
+  the process that started Garim: one `AttachConsole` call with
+  `ATTACH_PARENT_PROCESS` through `windows-sys`, made once by `main`
+  after the start-up protection and before anything is written, and not
+  when Garim was started by the camera filter; its result is ignored; it
+  writes nothing and reads nothing back, and the only handles it gives
+  the process are the console's standard handles, which a console
+  program would have had (so that a start from a terminal shows the log
+  there while the program has no console window of its own).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
