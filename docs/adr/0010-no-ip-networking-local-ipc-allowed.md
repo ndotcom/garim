@@ -76,8 +76,10 @@ filter never sets it. It carries one bit and Garim reads nothing from
 it. Who can set it: the object lives in the session's namespace with
 the default security descriptor of the Garim that made it (Microsoft's
 text); that this admits the same user's other processes in that
-session, and refuses a lower integrity level, is inferred, not read at
-a primary source. Each signal causes what the macOS reopen causes, each
+session is inferred, not read at a primary source; measured in a guest
+on 2026-12-04: a start at medium integrity of the same administrator
+account set the event of a Garim running elevated (3 of 3); another
+user's process was not tried. Each signal causes what the macOS reopen causes, each
 time. A name already taken by another object is not trusted: no
 activation until it is free; on
 Linux it is not built (maintainer, 2026-12-04; the wording "sends a
