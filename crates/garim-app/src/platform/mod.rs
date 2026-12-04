@@ -5,8 +5,10 @@
 //! address to the system's own handler for it ([`open`]), telling the
 //! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
-//! ([`raise_loop_thread`]), and watching whether the session is locked
-//! ([`watch_lock`]; Windows only).
+//! ([`raise_loop_thread`]), watching whether the session is locked
+//! ([`watch_lock`]; Windows only), and joining the console of the
+//! terminal Garim was started from ([`attach_parent_console`]; Windows
+//! only).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -38,7 +40,7 @@ mod tray_menu;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, and the session's lock query (rust.md, the fourth, fifth, sixth and eighth exceptions)"
+    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, the session's lock query, and joining the parent's console (rust.md, the fourth, fifth, sixth, eighth and tenth exceptions)"
 )]
 mod windows;
 
@@ -463,6 +465,20 @@ pub fn tell_window_failed(title: &str, text: &str) {
     windows::tell_window_failed(title, text);
     #[cfg(not(windows))]
     let _ = (title, text);
+}
+
+/// Joins the console of the process that started Garim, if it has
+/// one, so what Garim writes to its standard error shows there
+/// (Windows, where Garim is a GUI-subsystem program and gets no
+/// console of its own; nothing on other systems). With no such
+/// console nothing happens, and the log goes only where standard handles
+/// the parent passed point (nowhere, on a double click). Standard handles
+/// the parent passed (a pipe, a file) are kept. Called once by `main`
+/// before anything is written, and not for a start by the camera
+/// (rust.md, the tenth exception). Tests must not call it.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    windows::attach_parent_console();
 }
 
 /// Starts this system's lock watch: on Windows a thread that asks the

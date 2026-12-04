@@ -35,6 +35,10 @@
 //! checked, and frees it with `WTSFreeMemory` before anything else runs.
 //! The reply also holds the session's id and its user, domain and station
 //! names; they are never read.
+//!
+//! Joining the console of the terminal Garim was started from
+//! ([`attach_parent_console`], the tenth `unsafe` exception): one
+//! `AttachConsole` with `ATTACH_PARENT_PROCESS`, its result ignored.
 
 use std::iter;
 use std::ptr::null_mut;
@@ -46,6 +50,7 @@ use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW,
@@ -367,6 +372,17 @@ pub(super) fn tell_window_failed(title: &str, text: &str) {
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TASKMODAL,
         )
     };
+}
+
+/// Joins the console of the process that started this one, if it has
+/// one (`super::attach_parent_console` holds the contract).
+pub(super) fn attach_parent_console() {
+    // SAFETY: `AttachConsole` takes a process id constant and touches
+    // only this process's console attachment and, where they were
+    // null or console pseudo-handles, its standard handles; no pointer
+    // is passed. Its failure (no parent console, or already attached)
+    // is the ordinary case and is ignored.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
 /// One look at the current session for the lock watch: locked, unlocked,
