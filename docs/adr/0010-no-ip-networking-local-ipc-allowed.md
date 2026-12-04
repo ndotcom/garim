@@ -63,8 +63,11 @@ no channel of Garim's own. It may cause only this: a window hidden to
 the tray is shown on the main screen, as the tray's "open" does (which
 starts the preview's camera); a visible or minimised window is brought
 forward where it is (un-minimising a window on the main screen starts
-the preview's camera as any un-minimising does); nothing while Garim is
-quitting. A reader start does not use it (ADR-0012). On Windows it is
+the preview's camera as any un-minimising does); nothing once the tray's Quit has gone
+ahead, and nothing in a pass that also had a close request (after
+Cmd-Q or the system's Quit a later reopen still sends its show commands
+to a window that is closing, which is expected to change nothing and is
+not tested). A hidden window is shown each time Garim is opened again. A reader start does not use it (ADR-0012). On Windows it is
 one named event, not built, and gets its sentence here when it is; on
 Linux it is not built (maintainer, 2026-12-04; the wording "sends a
 running Garim the reopen event" is the coordinator's, in place of
