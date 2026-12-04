@@ -6411,6 +6411,22 @@ fn unseen_facts_carry_a_silent_camera() {
     assert_eq!(shown.sentence.id(), "state-badge-check-camera");
 }
 
+/// The same for a camera whose pictures have no centred crop to the
+/// output size.
+#[test]
+fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
+    let mut rig = standing_on(CaptureErrorKind::FormatNotOffered);
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, Instant::now());
+    assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
+    let shown = crate::view_model::tray::tray_view(&facts, false);
+    assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-check-camera");
+}
+
 // 준비 중 while the system's camera-access prompt is up.
 
 /// A shown [`Scripted`] app on macOS whose first start was left pending by
