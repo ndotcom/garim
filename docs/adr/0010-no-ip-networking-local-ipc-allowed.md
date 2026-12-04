@@ -67,8 +67,19 @@ the preview's camera as any un-minimising does); nothing once the tray's Quit ha
 ahead, and nothing in a pass that also had a close request (after
 Cmd-Q or the system's Quit a later reopen still sends its show commands
 to a window that is closing, which is expected to change nothing and is
-not tested). A hidden window is shown each time Garim is opened again. A reader start does not use it (ADR-0012). On Windows it is
-one named event, not built, and gets its sentence here when it is; on
+not tested). A hidden window is shown each time Garim is opened again. A reader start does not use it (ADR-0012). On Windows it is one named auto-reset event in the
+session's namespace (`Local\me.netwalk.garim.show-window`), made by the
+running Garim after it holds the one-instance lock and has its window,
+and set by a window start, after that start is known to be allowed to
+feed the camera and before it tries the lock; a start by the camera
+filter never sets it. It carries one bit and Garim reads nothing from
+it. Who can set it: the object lives in the session's namespace with
+the default security descriptor of the Garim that made it (Microsoft's
+text); that this admits the same user's other processes in that
+session, and refuses a lower integrity level, is inferred, not read at
+a primary source. Each signal causes what the macOS reopen causes, each
+time. A name already taken by another object is not trusted: no
+activation until it is free; on
 Linux it is not built (maintainer, 2026-12-04; the wording "sends a
 running Garim the reopen event" is the coordinator's, in place of
 "activates": activation was not observed for a hidden accessory
