@@ -1042,9 +1042,15 @@ impl App {
     /// minimised one is brought forward on the screen it shows, which a
     /// reopen never changes. Several notices before a pass act once.
     ///
-    /// The notices are dropped, and nothing happens, in a pass that had a
-    /// close request (`closing`) and while quitting. A close in the same
-    /// pass wins, as in the two egui applications that take this route
+    /// A pass that had notices logs one INFO line, `opened again`, whose
+    /// `answer` says what this handler decided: `main-screen` (the window
+    /// was hidden), `in-place` (it was brought forward where it is) or
+    /// `ignored` (below).
+    ///
+    /// The notices are dropped, and nothing is done but the log line, in a
+    /// pass that had a close request (`closing`) and while quitting. A
+    /// close in the same pass wins, as in the two egui applications that
+    /// take this route
     /// (HasteClip, Mister Download Manager: the reopen's show and the
     /// close's hide meet in one frame and the hide is applied last); the
     /// tray's own Open keeps its place after the close. "Quitting" is
@@ -1052,18 +1058,23 @@ impl App {
     /// tray drops the notices as a close request; Cmd-Q and the system's
     /// Quit do not set `quitting`, so a reopen in such a pass sends the
     /// show commands to a window that is closing, which is expected to
-    /// change nothing (no `CancelClose` is sent); this is not tested (a
-    /// hands-on row).
+    /// change nothing (no `CancelClose` is sent), and logs `in-place`
+    /// while the window is closing; this is not tested (a hands-on row).
     fn drain_opened_again(&mut self, ctx: &egui::Context, closing: bool) {
         let asked = self.opened_again.try_iter().count() > 0;
-        if !asked || self.quitting || closing {
+        if !asked {
             return;
         }
-        if self.hidden {
+        let answer = if self.quitting || closing {
+            "ignored"
+        } else if self.hidden {
             self.show_on(ctx, Screen::Main);
+            "main-screen"
         } else {
             self.show_window(ctx);
-        }
+            "in-place"
+        };
+        tracing::info!(answer, "opened again");
     }
 
     /// Shows the window on `screen`. The focus is left alone when the

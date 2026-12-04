@@ -1519,6 +1519,92 @@ fn a_reopen_works_without_a_tray() {
     }
 }
 
+/// The lines about a reopen logged on this thread while one logic pass
+/// runs, after `notices` reopen notices were sent.
+fn reopen_lines(
+    ctx: &egui::Context,
+    app: &mut App,
+    notices: usize,
+    visible: Option<bool>,
+    close: bool,
+) -> Vec<String> {
+    let opened = opened_again_on(app);
+    for _ in 0..notices {
+        opened.send(()).expect("the receiver");
+    }
+    let text = crate::test_log::captured(|| {
+        logic(ctx, app, visible, close);
+    });
+    text.lines()
+        .filter(|line| line.contains("opened again"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_reopen_logs_its_answer() {
+    /// Brings a tray app into the case's state; the reopen pass's
+    /// visibility and close request.
+    type Setup = fn(&egui::Context, &mut App) -> (Option<bool>, bool);
+    let hidden: Setup = |ctx, app| {
+        tray_on(app);
+        logic(ctx, app, Some(true), true);
+        assert!(app.hidden);
+        (Some(false), false)
+    };
+    let on_settings: Setup = |ctx, app| {
+        tray_on(app);
+        app.set_screen(ctx, Screen::Settings);
+        (Some(true), false)
+    };
+    let quitting: Setup = |ctx, app| {
+        let record = tray_on(app);
+        logic(ctx, app, Some(true), true);
+        record.borrow_mut().queued.push(TrayEvent::Quit);
+        logic(ctx, app, Some(false), false);
+        assert!(app.quitting);
+        (Some(false), false)
+    };
+    let closing: Setup = |_, app| {
+        tray_on(app);
+        (Some(true), true)
+    };
+    let cases = [
+        (hidden, "main-screen"),
+        (on_settings, "in-place"),
+        (quitting, "ignored"),
+        (closing, "ignored"),
+    ];
+    for (setup, answer) in cases {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        let (visible, close) = setup(&ctx, &mut app);
+        let lines = reopen_lines(&ctx, &mut app, 1, visible, close);
+        assert_eq!(lines.len(), 1, "{answer}: {lines:?}");
+        assert!(lines[0].contains(" INFO "), "{answer}: {lines:?}");
+        let expected = format!("opened again answer=\"{answer}\"");
+        assert!(lines[0].contains(&expected), "{answer}: {lines:?}");
+    }
+}
+
+#[test]
+fn two_reopens_before_a_pass_log_one_line() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let lines = reopen_lines(&ctx, &mut app, 2, Some(true), false);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_pass_without_a_reopen_logs_nothing_about_one() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let lines = reopen_lines(&ctx, &mut app, 0, Some(true), false);
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
 /// The reopen hook is wired in [`run`]'s creator, once outside tests,
 /// after the tray is built (the macOS hook wants launching finished, which
 /// the tray's status item also needs), and the app keeps the hook and the
