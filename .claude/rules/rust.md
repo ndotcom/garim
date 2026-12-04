@@ -88,8 +88,9 @@ paths:
   instance is released; the method reads nothing from the event or its
   reply and only calls a closure fixed at registration, catching a panic
   of it; a macOS-only test sends that method to an instance directly,
-  and another dispatches one built 'aevt'/'rapp' event through the
-  manager before and after the removal, to prove that the removal took
+  and another, off the main thread, registers an instance and
+  dispatches one built 'aevt'/'rapp' event through the manager before
+  and after the removal, to prove that the removal took
   the handler out (for which it declares the encoding of the event
   descriptor's C structure) (ADR-0010). And the same module may, on Windows, join the console of
   the process that started Garim: one `AttachConsole` call with
