@@ -6,9 +6,10 @@
 //! user that the window could not be opened ([`tell_window_failed`]),
 //! raising the loop's threads above the default class
 //! ([`raise_loop_thread`]), watching whether the session is locked
-//! ([`watch_lock`]; Windows only), and joining the console of the
+//! ([`watch_lock`]; Windows only), joining the console of the
 //! terminal Garim was started from ([`attach_parent_console`]; Windows
-//! only).
+//! only), and hearing that the user opened Garim again while it runs
+//! ([`on_reopen`]; macOS only for now).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -515,6 +516,46 @@ pub fn watch_lock(report: Box<dyn Fn(bool) + Send>) -> Option<LockWatch> {
     None
 }
 
+/// Keeps the system's "open Garim again" notice wired to a callback;
+/// dropping it unwires it. macOS today; Windows when its half is built.
+///
+/// On macOS it holds a main-thread object and is neither `Send` nor
+/// `Sync`: make it, keep it and drop it on the main thread.
+pub struct ReopenHook {
+    #[cfg(target_os = "macos")]
+    _handler: macos::ReopenHandler,
+    #[cfg(not(target_os = "macos"))]
+    _not_built: (),
+}
+
+/// Calls `reopened` each time the user opens Garim while it runs (macOS:
+/// the "reopen application" Apple event that LaunchServices sends the
+/// running application); `None` when the hook could not be made (logged
+/// once). Other systems: `None`. The callback is `Send` because the
+/// Windows half, which is not built, will call it from a thread of its
+/// own; on macOS it is called on the main thread.
+///
+/// On macOS call it on the main thread once launching has finished
+/// (eframe's app creator is such a place): the handler then replaces
+/// AppKit's own, which un-minimised a window. The callback runs inside
+/// the system's event dispatch, so it should only hand the notice on (a
+/// send on a channel, a wake of the window); a panic of it is caught and
+/// logged as one fixed line. In tests, one macOS test in
+/// `platform/macos.rs` registers a handler, dispatches to it and removes
+/// it; nothing else in tests may wire the hook.
+#[cfg(target_os = "macos")]
+pub fn on_reopen(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHook> {
+    let handler = macos::ReopenHandler::install(reopened)?;
+    Some(ReopenHook { _handler: handler })
+}
+
+/// See the macOS arm: `None` here, for now.
+#[cfg(not(target_os = "macos"))]
+pub fn on_reopen(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHook> {
+    let _ = reopened;
+    None
+}
+
 /// The one line a failed open writes: the address's kind and the
 /// system's code, if any; never the address, which is the user's
 /// business with the program it opens in.
@@ -626,6 +667,20 @@ mod tests {
     #[test]
     fn watch_lock_starts_a_watch_on_windows() {
         assert!(watch_lock(Box::new(|_| {})).is_some());
+    }
+
+    /// Linux has no reopen notice; the macOS hook is tested in `macos`.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn there_is_no_reopen_hook_on_linux() {
+        assert!(on_reopen(Box::new(|| {})).is_none());
+    }
+
+    /// The Windows half is not built yet; when it is, it replaces this.
+    #[cfg(windows)]
+    #[test]
+    fn there_is_no_reopen_hook_on_windows_yet() {
+        assert!(on_reopen(Box::new(|| {})).is_none());
     }
 
     #[test]
