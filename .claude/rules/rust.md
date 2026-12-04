@@ -24,15 +24,16 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Ten exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Eleven exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
   2026-12-03; the eighth on 2026-12-04, in a smaller form than the one
   they were asked about; the ninth on 2026-12-04, with the second start
   that asks the first instance to show its window; the tenth on
-  2026-12-04, with the log's destination on Windows; the wording of the
-  last six to be reviewed by them):
+  2026-12-04, with the log's destination on Windows; the eleventh on
+  2026-12-04, the Windows half of that second start; the wording of the
+  last seven to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -100,7 +101,22 @@ paths:
   writes nothing and reads nothing back, and the only handles it gives
   the process are the console's standard handles, which a console
   program would have had (so that a start from a terminal shows the log
-  there while the program has no console window of its own).
+  there while the program has no console window of its own). And the
+  same module may, on Windows, let a second start ask the running Garim
+  to show its window through one named event: in the running Garim,
+  `SetLastError` then `CreateEventW` with a fixed name of Garim's in the
+  session's namespace and null security attributes, and `GetLastError`
+  right after it, to tell an event Garim made from one that already
+  existed; one more unnamed event that stops the wait; on a thread of
+  its own `WaitForSingleObject` on that stop event before each try to
+  make the named event and, while the name is taken, between tries, then
+  `WaitForMultipleObjects` on the two; `SetEvent` on the stop event when
+  the app lets go; and, in the second start, `OpenEventW` asking only
+  `EVENT_MODIFY_STATE` and `SetEvent`. Each handle is taken into the
+  standard library's owned handle once (`from_raw_handle`), which closes
+  it. Nothing is read from the event and nothing but the signal passes
+  through it. Windows-only tests make, set and wait on events, and make
+  one mutex, under names of their own (ADR-0010).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.
