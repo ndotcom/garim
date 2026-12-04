@@ -173,6 +173,17 @@ pub fn parse(
 /// Exit code 2 for a usage error, as GNU coreutils and `clap` use it.
 const USAGE_EXIT: u8 = 2;
 
+/// Which start asks for the one-instance lock. `main`'s lock step asks a
+/// Garim that already runs to show its window for a window start, and
+/// never for a start by a camera reader (ADR-0010).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Start {
+    /// A start that opens the window (`Mode::Idle`).
+    Window,
+    /// A start by a camera reader (`Mode::ByCamera`).
+    Camera,
+}
+
 /// Runs the mode the arguments choose and returns the process's exit code:
 /// 0 when it succeeded, 1 when the start or the self-check failed (the
 /// detector was not built, or a step of `hardened` failed), 2 for a usage
@@ -184,10 +195,11 @@ const USAGE_EXIT: u8 = 2;
 /// start again may have left it in a state the standard library does not
 /// promise (std resets `SIGPIPE` before `execve`).
 ///
-/// `Mode::Idle` with `Settled` first calls `lock` for the one-instance
-/// lock (`instance`, ADR-0012 rule 2) and holds what it gives while
-/// `open_window` runs with the mode's paths, returning what `open_window`
-/// returns. A lock held by another Garim writes one line and exits 0
+/// `Mode::Idle` with `Settled` first calls `lock(Start::Window)` for the
+/// one-instance lock (`instance`, ADR-0012 rule 2; `main`'s lock step
+/// first asks a running Garim to show its window, [`Start`]) and holds
+/// what it gives while `open_window` runs with the mode's paths, returning
+/// what `open_window` returns. A lock held by another Garim writes one line and exits 0
 /// without opening the window (qBittorrent and LinuxBroadcast end a second
 /// launch with success); a
 /// lock that could not be tried writes another line and exits 1, also
@@ -197,8 +209,8 @@ const USAGE_EXIT: u8 = 2;
 /// window can be shown.
 ///
 /// `Mode::ByCamera`, with `Settled` or `NoLocalDisplay` alike (it shows
-/// nothing, so it needs no display), calls `lock` and never `open_window`:
-/// whether the lock is taken (and dropped at once) or held by another
+/// nothing, so it needs no display), calls `lock(Start::Camera)` and never
+/// `open_window`: whether the lock is taken (and dropped at once) or held by another
 /// Garim it exits 0, and when the lock could not be tried, or the process
 /// may not feed the camera ([`Refusal::BelowMedium`]), it exits 1. In
 /// each case `run` logs one line about this start and writes nothing to
@@ -237,7 +249,7 @@ pub fn run(
     hardened: &Report,
     environment: &StartEnvironment,
     open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
-    lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+    lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
     if let StartEnvironment::Failed(kind) = environment {
@@ -279,8 +291,8 @@ pub fn run(
 /// feed the camera ([`Refusal::BelowMedium`]) also writes one log line and
 /// exits 1. Writes nothing for the user and opens nothing, so the lines
 /// name no path and no argument.
-fn by_camera(lock: impl FnOnce() -> Result<InstanceLock, Refusal>) -> ExitCode {
-    match lock() {
+fn by_camera(lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>) -> ExitCode {
+    match lock(Start::Camera) {
         Ok(instance) => {
             drop(instance);
             tracing::info!(
@@ -314,10 +326,10 @@ fn open_locked(
     settled: &Settled,
     paths: Option<Paths>,
     open_window: impl FnOnce(&Settled, Option<Paths>) -> ExitCode,
-    lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+    lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     messages: &mut dyn Write,
 ) -> ExitCode {
-    let instance = match lock() {
+    let instance = match lock(Start::Window) {
         Ok(instance) => instance,
         Err(Refusal::Held) => {
             tracing::info!("Garim is already running; this start ends");
@@ -541,8 +553,8 @@ mod tests {
     }
 
     /// The real lock, in a scratch directory of the test's own.
-    fn a_lock(scratch: &Scratch) -> impl FnOnce() -> Result<InstanceLock, Refusal> + '_ {
-        || instance::acquire(Some(&scratch.dir()), 1, &mut || {})
+    fn a_lock(scratch: &Scratch) -> impl FnOnce(Start) -> Result<InstanceLock, Refusal> + '_ {
+        |_| instance::acquire(Some(&scratch.dir()), 1, &mut || {})
     }
 
     fn ran_locked(
@@ -550,7 +562,7 @@ mod tests {
         accept_development: bool,
         hardened: &Report,
         environment: &StartEnvironment,
-        lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+        lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     ) -> Ran {
         let mut opened = None;
         let mut messages = Vec::new();
@@ -742,7 +754,7 @@ mod tests {
         let failed = StartEnvironment::Failed(Failure::Exec);
         for environment in [&NO_DISPLAY, &failed] {
             let opener = |_: &Settled, _| ExitCode::SUCCESS;
-            let lock = || Err(Refusal::Held);
+            let lock = |_| Err(Refusal::Held);
             let code = run(
                 args(&[]),
                 true,
@@ -870,7 +882,7 @@ mod tests {
         let (_, settled) = settled();
         let mut result = None;
         let text = logged(|| {
-            let held = || Err(Refusal::Held);
+            let held = |_| Err(Refusal::Held);
             result = Some(ran_locked(args(&[]), true, &done(), &settled, held));
         });
         let result = result.unwrap();
@@ -888,7 +900,7 @@ mod tests {
         let (_, settled) = settled();
         let mut result = None;
         let text = logged(|| {
-            let unavailable = || Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
+            let unavailable = |_| Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
             result = Some(ran_locked(args(&[]), true, &done(), &settled, unavailable));
         });
         let result = result.unwrap();
@@ -916,7 +928,7 @@ mod tests {
             (by_camera_args(), &NO_DISPLAY, true),
         ] {
             let mut taken = false;
-            let lock = || {
+            let lock = |_| {
                 taken = true;
                 Err(Refusal::Held)
             };
@@ -928,6 +940,36 @@ mod tests {
 
     fn by_camera_args() -> Vec<OsString> {
         vec![OsString::from(garim_vcam::STARTED_BY_CAMERA_ARGUMENT)]
+    }
+
+    /// `main`'s lock step asks a running Garim to show its window only for
+    /// a window start, so the start it is given must be the right one.
+    #[test]
+    fn a_window_start_asks_for_the_lock_as_a_window_start() {
+        let (_, settled) = settled();
+        let mut given = Vec::new();
+        let lock = |start| {
+            given.push(start);
+            Err(Refusal::Held)
+        };
+        ran_locked(args(&[]), true, &done(), &settled, lock);
+        assert_eq!(given, [Start::Window]);
+    }
+
+    /// A start by a camera reader never asks a running Garim to show its
+    /// window, with a display or without one.
+    #[test]
+    fn a_start_by_the_camera_asks_for_the_lock_as_a_camera_start() {
+        let (_, settled) = settled();
+        for environment in [&settled, &NO_DISPLAY] {
+            let mut given = Vec::new();
+            let lock = |start| {
+                given.push(start);
+                Err(Refusal::Held)
+            };
+            ran_locked(by_camera_args(), false, &done(), environment, lock);
+            assert_eq!(given, [Start::Camera], "{environment:?}");
+        }
     }
 
     #[test]
@@ -995,14 +1037,14 @@ mod tests {
     /// and how often `lock` was called.
     fn ran_by_camera(
         environment: &StartEnvironment,
-        lock: impl FnOnce() -> Result<InstanceLock, Refusal>,
+        lock: impl FnOnce(Start) -> Result<InstanceLock, Refusal>,
     ) -> (Ran, String, usize) {
         let mut calls = 0;
         let mut result = None;
         let text = logged(|| {
-            let counted = || {
+            let counted = |start| {
                 calls += 1;
-                lock()
+                lock(start)
             };
             result = Some(ran_locked(
                 by_camera_args(),
@@ -1070,7 +1112,7 @@ mod tests {
     fn a_reader_start_whose_lock_cannot_be_tried_exits_1_silently() {
         let (_, settled) = settled();
         for environment in [&settled, &NO_DISPLAY] {
-            let unavailable = || Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
+            let unavailable = |_| Err(Refusal::Unavailable(std::io::ErrorKind::PermissionDenied));
             let (result, text, calls) = ran_by_camera(environment, unavailable);
             assert_eq!(result.code, ExitCode::FAILURE, "{environment:?}");
             assert_eq!(result.opened, None, "{environment:?}");
@@ -1119,7 +1161,7 @@ mod tests {
             let mut calls = 0;
             let mut result = None;
             let text = logged(|| {
-                let lock = || {
+                let lock = |_| {
                     calls += 1;
                     Err(Refusal::BelowMedium)
                 };

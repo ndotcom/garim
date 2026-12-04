@@ -20,6 +20,8 @@ use tray_icon as _;
 
 use std::process::ExitCode;
 
+use garim_app::start::Start;
+
 fn main() -> ExitCode {
     // First, in every build profile: ONNX Runtime's telemetry switches,
     // overwriting whatever the environment held (ADR-0007). Nothing may
@@ -66,14 +68,22 @@ fn main() -> ExitCode {
 /// First refuses a process that may not feed the camera
 /// (`garim_vcam::may_feed`, ADR-0021, "Who may feed") with
 /// `Refusal::BelowMedium`, without trying the lock, so such a process
-/// never holds it against a proper start. Otherwise takes the one-instance
-/// lock beside the settings file, waiting about a second for a Garim that
-/// is quitting (`instance`). Called only by a window start or a start by a
-/// camera reader, after the Linux restart, so the first process image
-/// never holds it.
-fn take_instance_lock() -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
+/// never holds it against a proper start. Then, for a window start only,
+/// asks a Garim that already runs in this session to show its window
+/// (Windows; ADR-0010): a refused process never opens that event, and a
+/// start by the camera never sets it. Then takes the one-instance lock
+/// beside the settings file, waiting about a second for a Garim that is
+/// quitting (`instance`); when the running Garim keeps it, the start ends
+/// there. Called only by a window start or a start by a camera reader,
+/// after the Linux restart, so the first process image never holds it.
+fn take_instance_lock(
+    start: Start,
+) -> Result<garim_app::instance::InstanceLock, garim_app::instance::Refusal> {
     if !garim_vcam::may_feed() {
         return Err(garim_app::instance::Refusal::BelowMedium);
+    }
+    if start == Start::Window {
+        garim_app::platform::ask_running_instance_to_show();
     }
     use garim_app::instance;
     let settings = garim_app::settings::default_path();
@@ -343,7 +353,9 @@ mod tests {
     #[test]
     fn the_lock_is_not_tried_below_medium() {
         let file = compact_outside_tests(include_str!("main.rs"));
-        let start = file.find("fntake_instance_lock()").unwrap();
+        // No closing parenthesis: rustfmt wraps the signature and adds a
+        // trailing comma.
+        let start = file.find("fntake_instance_lock(start:Start").unwrap();
         let brace = start + file[start..].find('{').unwrap();
         let body = &file[brace + 1..];
         let expected = concat!(
@@ -356,6 +368,56 @@ mod tests {
             "take_instance_lock begins with: {body:.200}"
         );
         assert!(!body.contains("/*"), "{body:.400}");
+    }
+
+    /// The lock step, read by lines with either line ending: first the
+    /// refusal of a process that may not feed (ADR-0021, "Who may feed":
+    /// such a process never opens the show-window event), then, for a
+    /// window start only, the ask to a running Garim, then the acquire. A
+    /// start by a camera reader never asks (ADR-0010), and nothing else
+    /// outside tests asks.
+    #[test]
+    fn the_lock_step_checks_may_feed_then_asks_then_acquires() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("main.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let product: Vec<&str> = text
+                .lines()
+                .take_while(|line| line.trim() != "#[cfg(test)]")
+                .collect();
+            let Some(start) = product
+                .iter()
+                .position(|l| l.starts_with("fn take_instance_lock("))
+            else {
+                panic!("main.rs has no line starting with `fn take_instance_lock(`");
+            };
+            let Some(length) = product[start..].iter().position(|l| l.starts_with('}')) else {
+                panic!("`take_instance_lock` has no closing brace at column 0");
+            };
+            let body: Vec<&str> = product[start..start + length]
+                .iter()
+                .map(|line| line.trim())
+                .collect();
+            let at = |step: &str| {
+                let found = body.iter().position(|line| line.starts_with(step));
+                found.unwrap_or_else(|| panic!("no `{step}` in {body:#?}"))
+            };
+            let feed = at("if !garim_vcam::may_feed() {");
+            let window = at("if start == Start::Window {");
+            let ask = at("garim_app::platform::ask_running_instance_to_show();");
+            let acquire = at("instance::acquire(");
+            assert!(feed < window, "{body:#?}");
+            assert_eq!(ask, window + 1, "{body:#?}");
+            assert_eq!(body[ask + 1], "}", "{body:#?}");
+            assert!(ask + 1 < acquire, "{body:#?}");
+            let asks = product
+                .iter()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| line.contains("ask_running_instance_to_show"))
+                .count();
+            assert_eq!(asks, 1, "the ask outside `take_instance_lock`");
+        }
     }
 
     /// `text` without `//` comments and whitespace, cut at `#[cfg(test)]`
