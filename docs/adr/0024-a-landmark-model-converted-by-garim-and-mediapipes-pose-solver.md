@@ -80,6 +80,25 @@ Chosen option: 1.
   Garim's own one-sided Jacobi iteration with LAPACK's stopping rule
   (`sgesvj.f`), not a new dependency. An f32 port was measured at 1.2e-4
   degrees from MediaPipe's own matrices on 83 synthetic fixtures.
+  **Then the pose is refined on the picture:** three Gauss-Newton steps on
+  the reprojection of the same 33 weighted points through the same camera
+  (rotation and translation; the scale kept), Garim's own code. MediaPipe's
+  fit adds the model's depth along the camera's optical axis, while that
+  depth runs about along the line of sight to the face, so a face away from
+  the picture's centre gets a wrong turn: 6.8, 12.8, 18.3 and 21.1 degrees
+  of yaw at 10, 20, 30 and 35 degrees off the axis on drawings with a known
+  pose (MediaPipe's own matrix and the port alike; reported upstream as
+  google-ai-edge/mediapipe issue 4759 and closed without a fix). With the
+  refinement the mask sits better in the picture: on those drawings the
+  mouth is placed within 0.03 of the distance between the eyes instead of
+  0.13, the chin within 0.07 instead of 0.13. That is the claim; truer
+  angles in general are not claimed (the camera's field of view is not
+  known, and past 45 degrees of yaw both fits turn 4 to 8 degrees too
+  little). A face with less than 12 pixels between the eye corners gets no
+  pose and so no mask (about 3 m from a 720p camera). The step itself is
+  the usual one (OpenCV's `solvePnPRefineVVS`); the fixed count follows
+  PTAM's tracker. Measured in float32 as specified: no failure in 154,000
+  refinements; three steps within 0.68 degrees of ten.
 - **One dev-dependency:** `png = "0.18"` for `garim-vision`'s tests, to read
   twelve committed synthetic drawings (about 0.5 MB as PNG, about 33 MB as
   raw images) that the parity test compares with MediaPipe's landmarks. The
@@ -133,7 +152,10 @@ Chosen option: 1.
 The model's directory passes the licence check in CI; a test loads the model
 and pins its output on a zero input; the landmark function matches
 MediaPipe's landmarks on the synthetic drawings (0.5 px per point); the pose
-matches MediaPipe's matrices on the 83 fixtures (1e-3 degrees);
+before refinement matches MediaPipe's matrices on the 83 fixtures (1e-3
+degrees), and after it recovers the applied pose of drawings away from the
+centre (within 7 degrees on the worst axis, where the fit alone is 10 or
+more off);
 `privacy-reviewer` and `license-auditor` review each slice.
 
 ## More Information
