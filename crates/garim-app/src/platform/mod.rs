@@ -9,7 +9,8 @@
 //! ([`watch_lock`]; Windows only), joining the console of the
 //! terminal Garim was started from ([`attach_parent_console`]; Windows
 //! only), and hearing that the user opened Garim again while it runs
-//! ([`on_reopen`]; macOS only for now).
+//! ([`on_reopen`], with [`ask_running_instance_to_show`] the asking side
+//! on Windows; macOS and Windows).
 //!
 //! On Linux the decisions of [`crate::linux_env`] reach the libraries by
 //! starting the program again, once, with a corrected environment: edition
@@ -41,7 +42,7 @@ mod tray_menu;
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, the session's lock query, and joining the parent's console (rust.md, the fourth, fifth, sixth, eighth and tenth exceptions)"
+    reason = "the taskbar theme's registry read, the address opener's and the failed window's message box's system calls, the session's lock query, joining the parent's console, and the show-window event (rust.md, the fourth, fifth, sixth, eighth, tenth and eleventh exceptions)"
 )]
 mod windows;
 
@@ -517,43 +518,73 @@ pub fn watch_lock(report: Box<dyn Fn(bool) + Send>) -> Option<LockWatch> {
 }
 
 /// Keeps the system's "open Garim again" notice wired to a callback;
-/// dropping it unwires it. macOS today; Windows when its half is built.
+/// dropping it unwires it. macOS and Windows; Linux has none.
 ///
 /// On macOS it holds a main-thread object and is neither `Send` nor
-/// `Sync`: make it, keep it and drop it on the main thread.
+/// `Sync`: make it, keep it and drop it on the main thread. On Windows
+/// dropping it tells the watch's thread to stop and does not wait for it.
 pub struct ReopenHook {
     #[cfg(target_os = "macos")]
     _handler: macos::ReopenHandler,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    _watch: windows::ShowWatch,
+    #[cfg(not(any(target_os = "macos", windows)))]
     _not_built: (),
 }
 
-/// Calls `reopened` each time the user opens Garim while it runs (macOS:
-/// the "reopen application" Apple event that LaunchServices sends the
-/// running application); `None` when the hook could not be made (logged
-/// once). Other systems: `None`. The callback is `Send` because the
-/// Windows half, which is not built, will call it from a thread of its
-/// own; on macOS it is called on the main thread.
+/// Calls `reopened` each time the user opens Garim while it runs; `None`
+/// when the hook could not be made (logged once). macOS: the "reopen
+/// application" Apple event that LaunchServices sends the running
+/// application; the callback is called on the main thread. Windows: a
+/// window start sets a named event in the session's namespace
+/// ([`ask_running_instance_to_show`], ADR-0010), and a thread of the
+/// hook's own calls `reopened` for each signal it wakes to (signals set
+/// close together may be seen as one). While another object holds that
+/// name nothing is signalled and the thread tries again, every 50 ms at
+/// first, then about once a second; any other failure to make the event
+/// ends the watch, and there is then no activation until Garim is started
+/// again. Linux: `None`.
 ///
 /// On macOS call it on the main thread once launching has finished
 /// (eframe's app creator is such a place): the handler then replaces
-/// AppKit's own, which un-minimised a window. The callback runs inside
-/// the system's event dispatch, so it should only hand the notice on (a
-/// send on a channel, a wake of the window); a panic of it is caught and
-/// logged as one fixed line. In tests, one macOS test in
+/// AppKit's own, which un-minimised a window. The callback should only
+/// hand the notice on (a send on a channel, a wake of the window): on
+/// macOS it runs inside the system's event dispatch. A panic of it is
+/// caught and logged as one fixed line. In tests, one macOS test in
 /// `platform/macos.rs` registers a handler, dispatches to it and removes
-/// it; nothing else in tests may wire the hook.
+/// it, and the Windows tests in `platform/windows.rs` start watches under
+/// names of their own; nothing else in tests may wire the hook.
 #[cfg(target_os = "macos")]
 pub fn on_reopen(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHook> {
     let handler = macos::ReopenHandler::install(reopened)?;
     Some(ReopenHook { _handler: handler })
 }
 
-/// See the macOS arm: `None` here, for now.
-#[cfg(not(target_os = "macos"))]
+/// See the macOS arm.
+#[cfg(windows)]
+pub fn on_reopen(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHook> {
+    let watch = windows::ShowWatch::start(reopened)?;
+    Some(ReopenHook { _watch: watch })
+}
+
+/// See the macOS arm: `None` here.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn on_reopen(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHook> {
     let _ = reopened;
     None
+}
+
+/// Asks a Garim that already runs in this session to show its window
+/// (Windows: sets its named event if one exists; nothing on other
+/// systems, and nothing when no Garim made the event). Carries nothing,
+/// and any failure is silent: the start goes on to try the lock. Called
+/// by a window start after it is known that this process
+/// may feed the camera and before the one-instance lock is tried
+/// (ADR-0021, "Who may feed"); never by a start by the camera. Tests must
+/// not call it: it would reach a Garim running on the machine.
+pub fn ask_running_instance_to_show() {
+    #[cfg(windows)]
+    windows::ask_running_instance_to_show();
 }
 
 /// The one line a failed open writes: the address's kind and the
@@ -669,17 +700,35 @@ mod tests {
         assert!(watch_lock(Box::new(|_| {})).is_some());
     }
 
+    /// A window start only signals the running Garim's event: the ask
+    /// opens it for setting and never makes one, so a start with no Garim
+    /// running leaves no object under the name. Read from the source, so
+    /// it runs on every system; by lines, with either line ending.
+    #[test]
+    fn the_ask_opens_for_setting_and_never_creates() {
+        for ending in ["\n", "\r\n"] {
+            let text = include_str!("windows.rs")
+                .replace("\r\n", "\n")
+                .replace('\n', ending);
+            let lines: Vec<&str> = text.lines().collect();
+            let Some(start) = lines.iter().position(|l| l.starts_with("fn ask(")) else {
+                panic!("windows.rs has no line starting with `fn ask(`");
+            };
+            let Some(length) = lines[start..].iter().position(|l| *l == "}") else {
+                panic!("`ask` has no line that is exactly `}}`");
+            };
+            let body = lines[start..start + length].join("\n");
+            assert!(body.contains("OpenEventW(EVENT_MODIFY_STATE, 0,"), "{body}");
+            for name in ["CreateEventW", "make_event"] {
+                assert!(!body.contains(name), "{name} in {body}");
+            }
+        }
+    }
+
     /// Linux has no reopen notice; the macOS hook is tested in `macos`.
     #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn there_is_no_reopen_hook_on_linux() {
-        assert!(on_reopen(Box::new(|| {})).is_none());
-    }
-
-    /// The Windows half is not built yet; when it is, it replaces this.
-    #[cfg(windows)]
-    #[test]
-    fn there_is_no_reopen_hook_on_windows_yet() {
         assert!(on_reopen(Box::new(|| {})).is_none());
     }
 

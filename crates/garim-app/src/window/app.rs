@@ -533,8 +533,8 @@ struct App {
     /// [`Parts::whole_frame_picture`].
     whole_frame_picture: bool,
     /// The user closed the window to the tray. Only the tray's Open, a
-    /// refused Quit, or on macOS opening Garim again while it runs
-    /// ([`App::drain_opened_again`]) shows it again. winit 0.30 reports no
+    /// refused Quit, or on macOS and Windows opening Garim again while it
+    /// runs ([`App::drain_opened_again`]) shows it again. winit 0.30 reports no
     /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
     /// reopen event itself ([`platform::on_reopen`]).
     hidden: bool,
@@ -582,7 +582,7 @@ struct App {
     opened_again: mpsc::Receiver<()>,
     /// The platform's reopen hook ([`platform::on_reopen`]), held so that
     /// it stays wired for the app's life; dropping it unwires it. `None`
-    /// off macOS and in tests.
+    /// on Linux, in tests, and when the hook could not be made.
     reopen_hook: Option<ReopenHook>,
 }
 

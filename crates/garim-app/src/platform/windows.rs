@@ -39,14 +39,31 @@
 //! Joining the console of the terminal Garim was started from
 //! ([`attach_parent_console`], the tenth `unsafe` exception): one
 //! `AttachConsole` with `ATTACH_PARENT_PROCESS`, its result ignored.
+//!
+//! The show-window event ([`ShowWatch`], [`ask_running_instance_to_show`],
+//! the eleventh `unsafe` exception; ADR-0010): the running Garim makes one
+//! named auto-reset event in the session's namespace and waits on it on a
+//! thread of its own; a window start opens it for setting only and sets
+//! it. One bit: nothing is read from the event. A name that another object
+//! already holds is not trusted (it may be anyone's); the thread tries
+//! again until the name is free, every 50 ms at first, then about once a
+//! second. Any other failure to make the event ends the watch, and there
+//! is then no activation until Garim is started again. Nothing waits for
+//! the thread: dropping the watch sets its stop event and returns.
 
 use std::iter;
-use std::ptr::null_mut;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_INVALID_HANDLE, ERROR_SUCCESS, GetLastError,
+    SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -58,6 +75,10 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -385,6 +406,281 @@ pub(super) fn attach_parent_console() {
     unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
+/// The show-window event's name: the session's namespace (`Local\`, so
+/// another session's Garim is never reached), Garim's identifier, and what
+/// the signal means. Readable rather than a bare GUID: nothing depends on
+/// its being unguessable, since a taken name is refused.
+const SHOW_EVENT: &str = r"Local\me.netwalk.garim.show-window";
+
+/// Asks a Garim that already runs in this session to show its window
+/// (`super::ask_running_instance_to_show` holds the contract).
+pub(super) fn ask_running_instance_to_show() {
+    ask(SHOW_EVENT);
+}
+
+/// Opens the event `name` for setting only, sets it, closes it. Any
+/// failure (no such event, an object of another kind, access refused) is
+/// silent: the start goes on as it would without a running Garim.
+fn ask(name: &str) {
+    let wide = wide(name);
+    // SAFETY: `wide` is a local, NUL-terminated, that outlives the call,
+    // which only reads it; the access asked is `EVENT_MODIFY_STATE` alone,
+    // and the handle is not inherited.
+    let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is a non-null handle the call above just returned to
+    // this thread; nothing else holds it, so it is taken over once.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: `event` is open for `EVENT_MODIFY_STATE` and lives across
+    // the call, which only signals it. A failure leaves nothing to do.
+    unsafe { SetEvent(event.as_raw_handle()) };
+}
+
+/// What trying to make the named event answered.
+enum Made {
+    /// The event is new and this handle is its only one in this process.
+    Ours(OwnedHandle),
+    /// The name is held: an event that already existed (its handle is
+    /// closed again), or an object of another kind or one this process
+    /// may not open (`ERROR_INVALID_HANDLE`, `ERROR_ACCESS_DENIED`, the
+    /// codes `garim-vcam`'s `TAKEN` also reads as taken).
+    Taken,
+    /// Any other failure; the watch's thread ends on it.
+    Failed,
+}
+
+/// Makes the auto-reset event `name`, not signalled, with the default
+/// security of this process.
+fn make_event(name: &str) -> Made {
+    let wide = wide(name);
+    // SAFETY: `wide` is a local, NUL-terminated, that outlives the call,
+    // which only reads it; null security attributes ask for the default.
+    // The last error is cleared first and read right after the call,
+    // before anything else can change it: Microsoft documents that the
+    // call sets `ERROR_ALREADY_EXISTS` for an existing object, not that it
+    // clears an earlier one for a new one.
+    let (raw, last) = unsafe {
+        SetLastError(0);
+        let raw = CreateEventW(null(), 0, 0, wide.as_ptr());
+        (raw, GetLastError())
+    };
+    if raw.is_null() {
+        return match last {
+            ERROR_ACCESS_DENIED | ERROR_INVALID_HANDLE => Made::Taken,
+            _ => Made::Failed,
+        };
+    }
+    // SAFETY: `raw` is a non-null handle the call above just returned to
+    // this thread; nothing else holds it, so it is taken over once.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if last == ERROR_ALREADY_EXISTS {
+        // Dropped: the handle is closed and the name stays the other's.
+        Made::Taken
+    } else {
+        Made::Ours(event)
+    }
+}
+
+/// The unnamed manual-reset event that stops a watch's thread.
+fn stop_event() -> Option<OwnedHandle> {
+    // SAFETY: every pointer is null (default security, no name); the
+    // flags are plain integers (manual reset, not signalled).
+    let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+    // SAFETY: a non-null `raw` is a handle the call just returned to this
+    // thread; nothing else holds it, so it is taken over once.
+    (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// What a watch's thread reports at its steps; the product passes them to
+/// a closure that does nothing, and the tests wait on them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WatchEvent {
+    /// A try found the name held.
+    Taken,
+    /// The event was made; the thread waits on it.
+    Made,
+    /// The thread ends; the named event's handle, if any, is closed.
+    Ended,
+}
+
+/// The running Garim's side: a thread that makes the show-window event
+/// (trying again while the name is held, ending on any other failure), waits on it and on a stop
+/// event, and calls the callback at each signal. Dropping it sets the
+/// stop and does not wait: the thread closes the event as it ends.
+pub(super) struct ShowWatch {
+    /// The stop event; the thread holds a duplicate of it.
+    stop: OwnedHandle,
+}
+
+impl ShowWatch {
+    /// Starts the watch on [`SHOW_EVENT`]. `None` when the stop event, its
+    /// duplicate or the thread cannot be made (logged, a kind only).
+    pub(super) fn start(opened_again: Box<dyn Fn() + Send>) -> Option<ShowWatch> {
+        watch(SHOW_EVENT.to_owned(), opened_again, |_| {})
+    }
+
+    /// [`ShowWatch::start`] under a test's own name, with the thread's
+    /// steps sent to `events`.
+    #[cfg(test)]
+    fn start_named(
+        name: String,
+        opened_again: Box<dyn Fn() + Send>,
+        events: mpsc::Sender<WatchEvent>,
+    ) -> Option<ShowWatch> {
+        watch(name, opened_again, move |event| {
+            let _ = events.send(event);
+        })
+    }
+}
+
+impl Drop for ShowWatch {
+    fn drop(&mut self) {
+        // SAFETY: `self.stop` is the live stop event, owned here until the
+        // end of this call; setting it only signals it.
+        let set = unsafe { SetEvent(self.stop.as_raw_handle()) };
+        if set == 0 {
+            tracing::warn!("the show-window watch could not be told to stop");
+        }
+    }
+}
+
+/// Starts the thread on `name`; `report` hears its steps.
+fn watch(
+    name: String,
+    opened_again: Box<dyn Fn() + Send>,
+    report: impl Fn(WatchEvent) + Send + 'static,
+) -> Option<ShowWatch> {
+    let Some(stop) = stop_event() else {
+        tracing::warn!(
+            kind = "stop event",
+            "the show-window watch could not be started"
+        );
+        return None;
+    };
+    let Ok(thread_stop) = stop.try_clone() else {
+        tracing::warn!(
+            kind = "duplicate",
+            "the show-window watch could not be started"
+        );
+        return None;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("garim-show-window".to_owned())
+        .spawn(move || {
+            if let Some(event) = the_event(&name, &thread_stop, &report) {
+                wait_for_signals(event, &thread_stop, &*opened_again);
+            }
+            report(WatchEvent::Ended);
+        });
+    match spawned {
+        Ok(_) => Some(ShowWatch { stop }),
+        Err(_) => {
+            tracing::warn!(
+                kind = "thread",
+                "the show-window watch could not be started"
+            );
+            None
+        }
+    }
+}
+
+/// Makes the event `name`, trying again while the name is taken; `None`
+/// once the stop is set, a wait fails, or the event cannot be made for
+/// any other reason (logged once; the watch then ends). The stop is
+/// checked before each try and during each pause, so after a stop at
+/// most one more try runs (one already past its check), and an event it
+/// makes is closed at once by the wait that follows.
+fn the_event(name: &str, stop: &OwnedHandle, report: &dyn Fn(WatchEvent)) -> Option<OwnedHandle> {
+    let mut taken_said = false;
+    let mut tries: u32 = 0;
+    loop {
+        if signalled_within(stop, Duration::ZERO)? {
+            return None;
+        }
+        match make_event(name) {
+            Made::Ours(event) => {
+                report(WatchEvent::Made);
+                return Some(event);
+            }
+            Made::Taken => {
+                report(WatchEvent::Taken);
+                if !taken_said {
+                    tracing::warn!("the show-window event's name is taken; trying again");
+                    taken_said = true;
+                }
+            }
+            Made::Failed => {
+                tracing::warn!("the show-window event could not be made; the watch ends");
+                return None;
+            }
+        }
+        tries = tries.saturating_add(1);
+        if signalled_within(stop, pause_after(tries))? {
+            return None;
+        }
+    }
+}
+
+/// The pause after the `tries`-th failed try to make the event: 50 ms for
+/// the first 20 (a Garim that is quitting lets the name go within about
+/// the second the one-instance lock waits for it), then a second.
+fn pause_after(tries: u32) -> Duration {
+    if tries <= 20 {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
+/// Waits on `handle` for at most `within`: whether it was signalled;
+/// `None` when the wait failed (logged, a kind only).
+fn signalled_within(handle: &OwnedHandle, within: Duration) -> Option<bool> {
+    let milliseconds = u32::try_from(within.as_millis()).unwrap_or(INFINITE - 1);
+    // SAFETY: `handle` is a live handle borrowed for the whole call, which
+    // only waits on it.
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), milliseconds) } {
+        WAIT_OBJECT_0 => Some(true),
+        WAIT_TIMEOUT => Some(false),
+        _ => {
+            tracing::warn!(
+                kind = "stop",
+                "the show-window watch's wait failed; it ends"
+            );
+            None
+        }
+    }
+}
+
+/// Waits on the stop and on `event` until the stop is set or a wait
+/// fails, calling `opened_again` at each signal of `event`. The stop is
+/// index 0: with both set, the call answers the lower index, so the
+/// thread ends without a callback. A panic of the callback is caught and
+/// logged as one fixed line, and the wait goes on.
+fn wait_for_signals(event: OwnedHandle, stop: &OwnedHandle, opened_again: &dyn Fn()) {
+    let handles = [stop.as_raw_handle(), event.as_raw_handle()];
+    loop {
+        // SAFETY: both handles are live for the whole call (`event` is
+        // owned by this function, `stop` borrowed), the count is the
+        // array's length, and the call only waits on them.
+        let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if woke == WAIT_OBJECT_0 {
+            return;
+        }
+        if woke != WAIT_OBJECT_0 + 1 {
+            tracing::warn!(
+                kind = "signal",
+                "the show-window watch's wait failed; it ends"
+            );
+            return;
+        }
+        if catch_unwind(AssertUnwindSafe(opened_again)).is_err() {
+            tracing::error!("the show-window callback panicked");
+        }
+    }
+}
+
 /// One look at the current session for the lock watch: locked, unlocked,
 /// or no answer (the call failed, or its reply was short, of another
 /// level, or neither locked nor unlocked).
@@ -564,5 +860,218 @@ mod tests {
             assert_eq!(back.ok().as_deref(), Some(text));
         }
         assert_eq!(String::from_utf16(&OPEN[..4]).ok().as_deref(), Some("open"));
+    }
+
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    /// How long a test waits for something a watch's thread does. Far
+    /// above what it takes; reached only when the watch is wrong.
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// A name no other test and no running Garim uses: this process's id
+    /// and a counter, in the session's namespace.
+    fn unique() -> String {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!(r"Local\me.netwalk.garim.test-{}-{n}", std::process::id())
+    }
+
+    /// A watch on `name`, its steps, and one message per callback.
+    fn watched(name: &str) -> (ShowWatch, mpsc::Receiver<WatchEvent>, mpsc::Receiver<()>) {
+        let (events, steps) = mpsc::channel();
+        let (call, calls) = mpsc::channel();
+        let opened_again = Box::new(move || {
+            let _ = call.send(());
+        });
+        let watch = ShowWatch::start_named(name.to_owned(), opened_again, events);
+        (watch.expect("a watch"), steps, calls)
+    }
+
+    /// Waits, within [`BOUND`] in all, until the thread reports `wanted`;
+    /// other steps on the way are passed over.
+    fn wait_for(steps: &mpsc::Receiver<WatchEvent>, wanted: WatchEvent) {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match steps.recv_timeout(left) {
+                Ok(step) if step == wanted => return,
+                Ok(_) => {}
+                Err(error) => panic!("no {wanted:?}: {error:?}"),
+            }
+        }
+    }
+
+    /// An event the test makes itself under `name`.
+    fn an_event(name: &str) -> OwnedHandle {
+        match make_event(name) {
+            Made::Ours(event) => event,
+            Made::Taken => panic!("the test's name is taken"),
+            Made::Failed => panic!("the test's event could not be made"),
+        }
+    }
+
+    /// A mutex the test makes under `name`, not owned.
+    fn a_mutex(name: &str) -> OwnedHandle {
+        let wide = wide(name);
+        // SAFETY: `wide` is a local, NUL-terminated, that outlives the
+        // call; null security attributes ask for the default.
+        let raw = unsafe { CreateMutexW(null(), 0, wide.as_ptr()) };
+        assert!(!raw.is_null(), "the test's mutex could not be made");
+        // SAFETY: a non-null handle the call just returned; taken once.
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    }
+
+    #[test]
+    fn a_set_event_runs_the_callback_once() {
+        let name = unique();
+        let (watch, steps, calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Made);
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    /// An auto-reset event set again before the thread woke is one
+    /// signal, so `n` sets give at least one call and at most `n`.
+    #[test]
+    fn n_sets_run_the_callback_between_one_and_n_times() {
+        const N: usize = 5;
+        let name = unique();
+        let (watch, steps, calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Made);
+        for _ in 0..N {
+            ask(&name);
+        }
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        // One call was taken above.
+        let more = calls.try_iter().count();
+        assert!(more < N, "{more} more calls");
+    }
+
+    /// The test's own event holds the name: the watch does not take it
+    /// over, a set reaches the test's event and calls nothing.
+    #[test]
+    fn a_name_taken_by_another_event_is_not_trusted() {
+        let name = unique();
+        let held = an_event(&name);
+        let (watch, steps, calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Taken);
+        ask(&name);
+        assert_eq!(signalled_within(&held, Duration::ZERO), Some(true));
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    /// An object of another kind under the name: the create fails with
+    /// `ERROR_INVALID_HANDLE`, which is a taken name, not a failure.
+    #[test]
+    fn a_name_taken_by_a_mutex_is_not_trusted() {
+        let name = unique();
+        let _held = a_mutex(&name);
+        assert!(matches!(make_event(&name), Made::Taken));
+        let (watch, steps, calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Taken);
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        assert_eq!(calls.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn a_taken_name_is_made_once_it_is_free() {
+        let name = unique();
+        let held = an_event(&name);
+        let (watch, steps, calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Taken);
+        drop(held);
+        wait_for(&steps, WatchEvent::Made);
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        drop(watch);
+    }
+
+    #[test]
+    fn dropping_the_watch_frees_the_name() {
+        let name = unique();
+        let (watch, steps, _calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Made);
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        assert!(matches!(make_event(&name), Made::Ours(_)));
+    }
+
+    /// The thread ends while the name is still held (the stop is checked
+    /// in the first phase too), and it made nothing on its way out.
+    #[test]
+    fn a_drop_while_the_name_is_taken_ends_the_thread() {
+        let name = unique();
+        let held = an_event(&name);
+        let (watch, steps, _calls) = watched(&name);
+        wait_for(&steps, WatchEvent::Taken);
+        drop(watch);
+        wait_for(&steps, WatchEvent::Ended);
+        drop(held);
+        assert!(matches!(make_event(&name), Made::Ours(_)));
+    }
+
+    /// The ask makes nothing: the name is still free afterwards.
+    #[test]
+    fn asking_with_no_event_does_nothing() {
+        let name = unique();
+        ask(&name);
+        assert!(matches!(make_event(&name), Made::Ours(_)));
+    }
+
+    #[test]
+    fn asking_a_name_held_by_a_mutex_does_nothing() {
+        let name = unique();
+        let _held = a_mutex(&name);
+        // Returns without a panic and leaves the mutex holding the name.
+        ask(&name);
+        assert!(matches!(make_event(&name), Made::Taken));
+    }
+
+    #[test]
+    fn a_callback_that_panics_does_not_end_the_watch() {
+        let name = unique();
+        let (events, steps) = mpsc::channel();
+        let (call, calls) = mpsc::channel();
+        let made = AtomicU32::new(0);
+        let opened_again = Box::new(move || {
+            let _ = call.send(());
+            assert!(
+                made.fetch_add(1, Ordering::SeqCst) > 0,
+                "the first call panics"
+            );
+        });
+        let watch = ShowWatch::start_named(name.clone(), opened_again, events).expect("a watch");
+        wait_for(&steps, WatchEvent::Made);
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        ask(&name);
+        assert_eq!(calls.recv_timeout(BOUND), Ok(()));
+        drop(watch);
+    }
+
+    #[test]
+    fn the_real_name_is_in_the_sessions_namespace() {
+        assert!(SHOW_EVENT.starts_with(r"Local\"), "{SHOW_EVENT}");
+        assert_eq!(SHOW_EVENT, r"Local\me.netwalk.garim.show-window");
+    }
+
+    #[test]
+    fn the_pauses_are_short_at_first_then_a_second() {
+        for tries in [1, 2, 20] {
+            assert_eq!(pause_after(tries), Duration::from_millis(50), "{tries}");
+        }
+        for tries in [21, 22, 1000, u32::MAX] {
+            assert_eq!(pause_after(tries), Duration::from_secs(1), "{tries}");
+        }
     }
 }
