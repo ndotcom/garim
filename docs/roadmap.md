@@ -19,7 +19,7 @@ session installs the tools, the hypervisor and both guests itself.
 | Windows guest | Windows 11 on ARM | Builds for x86, x64 and ARM64; driver registration; native ARM64 meeting apps and browsers; x64 apps under emulation | GPU execution providers; timing; native x64 behaviour |
 | Linux guest | aarch64 Linux | Build; `v4l2loopback` as a kernel module; Firefox and Chromium | Zoom (its Linux client is x86-64 only); GPU; timing |
 | CI | GitHub Actions: Ubuntu, macOS, Windows x64, Windows 11 ARM | fmt, clippy, tests, `cargo deny`; driver registration, enumeration and a test graph that pulls frames; instruction counts for the hot path | Meeting apps; camera permission prompts; wall-clock budgets |
-| Reference laptop | The maintainer's x86 laptop from about 2018; low priority, used late | The target "720p at 30 frames per second on a 2018-class laptop CPU"; native x64 Windows or Linux with Zoom | — |
+| Reference laptop | The maintainer's x86 laptop from about 2018; low priority, used late | The target "720p at 30 frames per second on a 2018-class laptop CPU" for Windows and Linux (on macOS the reference machine is the development Mac, an Apple M1: maintainer, 2026-12-04); native x64 Windows or Linux with Zoom | — |
 
 Decisions; the hard calls among them cite precedents in section 7:
 
@@ -420,7 +420,7 @@ registered); they were fixed as it specified and not run again.
 | The person signal was untyped, so a missing segmenter could be read as "nobody there" and pass the raw frame | blocker | `PersonSignal` with `Unknown` in 0.5; required test in A1 |
 | The detection track needed weights and a runtime library nobody may fetch | blocker | The maintainer lifted the rule; task 0.6, owned by the session under `licensing.md`; provisioning in the dependency ADR |
 | Signing was scheduled after the phase that needs it | blocker | Task 0.2 and spike S1 in phase 0 |
-| Nothing could measure the 2018-laptop target | blocker | Reference laptop, used late; instruction counts in CI; no claim until measured |
+| Nothing could measure the 2018-laptop target | blocker | For macOS the target is measured on the Apple M1 (maintainer, 2026-12-04). For Windows and Linux: the reference laptop, used late; instruction counts in CI; no claim until measured |
 | A Windows guest on ARM cannot load x86 or x64 filters into native ARM64 apps | blocker | Arm64X binary for Windows on ARM; exit table names the binary per check |
 | An Arm64X binary alone would not load on Intel and AMD Windows | blocker | Three binaries; the installer registers by system architecture |
 | Hard calls without cited precedent | blocker | Section 7; calls not yet made (daily signing profile, the meaning of "covered", the fuzz toolchain) are left to the task that decides them, with precedent |
@@ -980,8 +980,9 @@ Added to later tasks by the work so far:
   budgets that have a source (the 33.3 ms frame period; 11.1 ms for the
   NV12 capture conversion). It says itself that this does not yet meet
   the rule of a budget per function. Waiting for the maintainer: a split
-  of the frame period per stage, and a measurement on a 2018-class
-  laptop, which nobody has made. Open finding against the 720p30 target:
+  of the frame period per stage, and, for Windows and Linux, a
+  measurement on a 2018-class laptop, which nobody has made (for macOS
+  the reference machine is the Apple M1: maintainer, 2026-12-04). Open finding against the 720p30 target:
   one whole detection has a median of 17.4 ms on an Apple M1 under load,
   more than half of one frame period for one stage. Still owed: a
   measurement on a quiet machine (under load the same code gave medians
