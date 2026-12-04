@@ -94,13 +94,21 @@ paths:
   and after the removal, to prove that the removal took
   the handler out (for which it declares the encoding of the event
   descriptor's C structure) (ADR-0010). And the same module may, on Windows, join the console of
-  the process that started Garim: one `AttachConsole` call with
-  `ATTACH_PARENT_PROCESS` through `windows-sys`, made once by `main`
-  after the start-up protection and before anything is written, and not
-  when Garim was started by the camera filter; its result is ignored; it
-  writes nothing and reads nothing back, and the only handles it gives
-  the process are the console's standard handles, which a console
-  program would have had (so that a start from a terminal shows the log
+  the process that started Garim: it reads the process's standard error
+  handle (`GetStdHandle`) and, when that value is neither null nor
+  `INVALID_HANDLE_VALUE`, asks what kind of object it names
+  (`GetFileType`), and makes one `AttachConsole` call with
+  `ATTACH_PARENT_PROCESS` unless that is a disk file or a pipe, all
+  through `windows-sys`, once, by `main` after the start-up protection
+  and before anything is written, and not when Garim was started by the
+  camera filter; the results are used for nothing else; the attach
+  writes nothing and reads nothing back; it replaces the process's
+  standard handles with the console's (Microsoft: always, unless the
+  parent passed handles with `STARTF_USESTDHANDLES`, and then only null
+  ones and console pseudo-handles), which is why it is not made when
+  standard error is a file or a pipe (approved by the maintainer on
+  2026-12-04: "승인"; the earlier clause, that the attach only gives
+  handles a console program would have had, was false) (so that a start from a terminal shows the log
   there while the program has no console window of its own). And the
   same module may, on Windows, let a second start ask the running Garim
   to show its window through one named event: in the running Garim,
