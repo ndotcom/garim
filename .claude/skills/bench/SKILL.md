@@ -7,7 +7,8 @@ allowed-tools: Read, Glob, Grep, Bash(cargo bench *), Bash(git stash *), Bash(gi
 
 # Benchmark a hot-path change
 
-Target: 720p30 on a 2018-class laptop CPU; every stage must stay under its
+Target: 720p30; the reference machine on macOS is an Apple M1 (maintainer,
+2026-12-04), on Windows and Linux a 2018-class laptop CPU; every stage must stay under its
 budget in `crates/garim-core/benches/BUDGETS.md`.
 
 1. Baseline first. If the working tree is dirty, `git stash push -m bench`,

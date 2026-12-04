@@ -114,8 +114,9 @@ Platform drivers are built separately and only on their OS:
   before and after. Two exceptions: the Motion-JPEG decoder's own
   allocation inside the Linux backend (ADR-0016), and the allocations
   `ort` and ONNX Runtime make inside a run (ADR-0007); Garim's own code
-  around the run stays allocation-free. Target: 720p30 on a 2018-class
-  laptop CPU.
+  around the run stays allocation-free. Target: 720p30; on macOS the
+  reference machine is an Apple M1 (maintainer, 2026-12-04), on Windows
+  and Linux a 2018-class laptop CPU.
 - Inference: `ort` with `load-dynamic` and EP fallback to CPU; there is no
   second runtime (ADR-0007). Never hard-require a GPU.
 - `unsafe` only in FFI/driver glue, with a `// SAFETY:` comment (eleven

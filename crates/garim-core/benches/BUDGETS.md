@@ -3,14 +3,16 @@
 `engineering.md` asks for a budget for every hot-path benchmark. This file
 does not meet that rule yet. Only the budgets in the first table have a source and are set
 below; every other row reads "not set". What is missing is a split of the
-frame period per stage. That split is for the maintainer to decide, and it
-needs a measurement on the target class of machine (a 2018-class laptop
-CPU), which nobody has made. Rows are not given invented numbers in the
-meantime. One open finding is recorded against the 720p30 target:
-`detect_720p` took 17.3 ms in track A2's run (criterion's `time:` figure)
-and had a median of 17.4 ms in the run below, both under load on an Apple
-M1. That is more than half of one
-33.3 ms frame period, for one stage alone.
+frame period per stage. That split is for the maintainer to decide. On
+macOS the reference machine is an Apple M1 (maintainer, 2026-12-04), the
+machine the "M1 median" column was measured on, so for macOS the figures
+here are measurements on the reference machine. On Windows and Linux the
+reference is a 2018-class laptop CPU, which nobody has measured. Rows are
+not given invented numbers in the meantime. One open finding is recorded
+against the 720p30 target: `detect_720p` took 17.3 ms in track A2's run
+(criterion's `time:` figure) and had a median of 17.4 ms in the run below,
+both under load on an Apple M1, the macOS reference machine. That is more
+than half of one 33.3 ms frame period, for one stage alone.
 
 ## Budgets that are set
 
@@ -53,11 +55,11 @@ a quiet machine, or repeat the run before calling a slowdown.
   `target/criterion/<group>/<bench>/new/estimates.json`, in nanoseconds
   there. It is not the middle figure of criterion's `time:` line, which is
   the slope estimate (or the mean when criterion fits no slope).
-- 2018-class laptop: not measured.
+- 2018-class laptop (the Windows and Linux reference): not measured.
 
 ## Rows
 
-| Bench id | Input | Budget | M1 median | Load before / after | 2018 laptop |
+| Bench id | Input | Budget | M1 median | Load before / after | 2018 laptop (Windows, Linux) |
 | --- | --- | --- | --- | --- | --- |
 | `capture/publish_nv12_1280x720` | Fake NV12 1280x720 into a pool slot, take, drop | 11.1 ms | 0.162 to 0.163 ms (runs A, B, C) | see the capture runs below | not measured |
 | `capture/publish_uyvy_1280x720` | Same, UYVY | not set | 0.304 to 0.331 ms (A 0.304, B 0.317, C 0.331) | same | not measured |
