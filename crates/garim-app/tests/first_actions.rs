@@ -37,6 +37,8 @@ use garim_app::platform::{SYSTEM, System};
 use garim_app::start::START_IDS;
 
 const READY: &str = "self-check: runtime loaded and detector ready";
+/// The usage error's log line (`start::run`), without its fields.
+const USAGE: &str = "does not accept the argument at this position";
 
 /// The absolute path of the ONNX Runtime library. Panics when the variable
 /// is unset, so a test that needs the runtime never passes on nothing.
@@ -197,7 +199,7 @@ fn the_program_settles_before_its_mode_or_says_there_is_no_display() {
     let no_display = start_line_count(&stderr, "start-no-local-display");
     if let Some(settled) = settled {
         assert_eq!(code, Some(2), "{stderr}");
-        let usage = stderr.find("does not accept the argument at this position");
+        let usage = stderr.find(USAGE);
         assert!(usage.is_some_and(|usage| usage > settled), "{stderr}");
         assert!(stderr.contains("position=1"), "{stderr}");
         assert_eq!(no_display, 0, "{stderr}");
@@ -214,6 +216,43 @@ fn the_program_settles_before_its_mode_or_says_there_is_no_display() {
         0,
         "{stderr}"
     );
+}
+
+/// A redirect made by cmd (`2>file`) reaches Garim by plain inheritance,
+/// without the start-up flag `STARTF_USESTDHANDLES` that `Command` always
+/// sets; that is the case in which joining a console would replace the
+/// passed standard error with the console's. So the program is started
+/// through cmd, which the harness gives pipes and which has a console of
+/// its own, and the usage error's lines must be in the file, not in that
+/// console. cmd waits for the child and exits with its code.
+///
+/// cmd does not parse MSVC quoting: with `/S /C` it removes the first and
+/// the last quote of the rest of the line and runs what is between, so
+/// both paths, which may hold spaces, keep their own quotes.
+#[cfg(windows)]
+#[test]
+fn a_redirect_from_cmd_gets_the_usage_line() {
+    use std::ffi::OsString;
+    use std::os::windows::process::CommandExt;
+
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("garim-{}-cmd-redirect.txt", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let mut line = OsString::from(concat!(
+        "/S /C \"\"",
+        env!("CARGO_BIN_EXE_garim-app"),
+        "\" --garim-test-unknown 2>\""
+    ));
+    line.push(&file);
+    line.push("\"\"");
+    let mut command = Command::new("cmd");
+    command.env_clear().raw_arg(line);
+    let (code, cmd_stderr) = outcome(&mut command);
+    let logged = std::fs::read_to_string(&file).unwrap_or_default();
+    let _ = std::fs::remove_file(&file);
+    assert_eq!(code, Some(2), "cmd: {cmd_stderr}; file: {logged}");
+    assert!(logged.contains(USAGE), "{logged}");
+    assert!(logged.contains("position=1"), "{logged}");
 }
 
 /// The self-check ignores whether a display was found (`NoLocalDisplay`
