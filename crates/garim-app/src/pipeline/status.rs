@@ -40,6 +40,10 @@ pub struct Status {
     pub published: Option<PolicyOutput>,
     /// Why that frame is neutral, if `compose` said.
     pub fallback: Option<Fallback>,
+    /// Whether that frame was a kept frame the cover sent again at the
+    /// policy's stand request (`Published::stood`), not its own capture.
+    /// `false` before the first and for a neutral frame.
+    pub published_stood: bool,
     /// The last capture error, cleared by the next frame.
     pub capture: Option<StageError>,
     /// The kind of the capture error that still stands: set by a capture
@@ -163,6 +167,7 @@ impl Status {
     pub(super) const STARTING: Status = Status {
         published: None,
         fallback: None,
+        published_stood: false,
         capture: None,
         capture_standing: None,
         inference: InferenceState::Unavailable,
@@ -181,7 +186,8 @@ impl Status {
 }
 
 /// One `tracing` event per state that changed between `before` and `after`
-/// (what was published or its fallback, the inference state, the standing
+/// (what was published, its fallback or whether it stood, the inference
+/// state, the standing
 /// capture error, the loop's end); state names and counts only. Events
 /// fire only when one of these states changes, so a state that flips on
 /// every frame logs on every frame; a count alone never logs. None of OBS,
@@ -197,7 +203,8 @@ impl Status {
 /// threads may reach the log out of order, so compare counts by their
 /// size, not by line order.
 pub(super) fn log_change(before: &Status, after: &Status, capture_timeouts: u64) {
-    if (before.published, before.fallback) != (after.published, after.fallback) {
+    let output = |status: &Status| (status.published, status.fallback, status.published_stood);
+    if output(before) != output(after) {
         log_output_change(after, capture_timeouts);
     }
     if before.inference != after.inference {
@@ -224,6 +231,7 @@ fn log_output_change(after: &Status, capture_timeouts: u64) {
     tracing::info!(
         published = ?after.published,
         fallback = ?after.fallback,
+        stood = after.published_stood,
         capture = ?after.capture,
         output = ?after.output,
         late = after.late,
@@ -332,6 +340,7 @@ mod tests {
         let after = Status {
             published: Some(PolicyOutput::Neutral),
             fallback: Some(Fallback::PlanTooOld),
+            published_stood: true,
             capture: Some(TIMEOUT),
             output: Some(SEND_FAILED),
             late: 5,
@@ -342,13 +351,38 @@ mod tests {
         assert_eq!(
             logged(&before, &after, 7),
             [
-                "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
+                "output changed published=Some(Neutral) fallback=Some(PlanTooOld) stood=true \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
                  gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"
             ]
         );
+    }
+
+    /// A stand starting or ending changes nothing else that is logged and
+    /// still writes the output line. Whether a region was blurred is not a
+    /// field of the status, so it can make no line: two statuses equal in
+    /// every logged field write none.
+    #[test]
+    fn log_change_writes_one_line_for_published_stood_alone_and_none_for_blurred() {
+        let before = running();
+        let stood = Status {
+            published_stood: true,
+            ..before
+        };
+        let line = |stood: bool| {
+            format!(
+                "output changed published=Some(Covered) fallback=None stood={stood} \
+                 capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
+                 output=Some(StageError {{ stage: Render, recovery: Restart }}) \
+                 late=1 dropped_pairs=2 capture_timeouts=7 \
+                 gaps=[1, 0, 0] late_ages=[0, 1, 0] late_sends=1 resent=1 sent_late=1"
+            )
+        };
+        assert_eq!(logged(&before, &stood, 7), [line(true)]);
+        assert_eq!(logged(&stood, &before, 7), [line(false)]);
+        assert!(logged(&stood, &stood, 7).is_empty());
     }
 
     #[test]

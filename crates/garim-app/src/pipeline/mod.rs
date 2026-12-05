@@ -133,7 +133,8 @@ pub struct Limits {
     /// How long the output thread waits, after its last attempt to send,
     /// for a frame-and-plan before it sends the neutral frame itself, when
     /// it holds no frame it may send again. In capture time, the oldest a
-    /// pair of the freeze setting, or one planned under other settings than
+    /// pair that may show a kept frame (one of the freeze setting, or one
+    /// whose plan asks to stand), or one planned under other settings than
     /// those current, may be when taken; other pairs may be as old as
     /// [`Limits::hold_bound`].
     ///

@@ -32,8 +32,8 @@ use std::time::Duration;
 
 use garim_capture::output_for;
 use garim_core::{
-    CaptureTime, Cover, CoverInput, FaceLostSetting, Fallback, FrameMut, OutputFrame, PolicyOutput,
-    Recovery, Stage, StageError,
+    CaptureTime, Cover, CoverInput, CoverPlan, CoverStyle, FaceLostSetting, Fallback, FrameMut,
+    OutputFrame, PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
@@ -43,8 +43,46 @@ use super::preview::PreviewTap;
 use super::status::{InferenceState, Timing};
 use super::{Context, Limits, Settings, catch};
 
-/// What a sent frame was published as.
-type Seen = Option<(PolicyOutput, Option<Fallback>)>;
+/// What a sent frame was published as, read from its proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    policy: PolicyOutput,
+    fallback: Option<Fallback>,
+    /// The picture is a kept frame the cover sent again at the plan's stand
+    /// request (`Published::stood`); false for the neutral frame.
+    stood: bool,
+}
+
+impl Seen {
+    fn of(proof: &Published<'_>) -> Seen {
+        Seen {
+            policy: proof.policy(),
+            fallback: proof.fallback(),
+            stood: proof.stood(),
+        }
+    }
+}
+
+/// Whether `frame` drew a face region as a blur under the health-mask
+/// style, for the window's hint (`PreviewImage::blurred`): a covering frame
+/// that did not stand, a cover built with the hold's effective switch on
+/// (`render`, the settings the cover was built for, never the pair's: a
+/// pair planned under the mask style and drawn after a change of style is
+/// drawn in the new style), and a region the plan draws `Blur`. Read from
+/// the plan, which render obeys with the switch on; scans the regions in
+/// place.
+fn drew_blur(frame: &OutputFrame<'_>, plan: &CoverPlan, render: RenderSettings) -> bool {
+    matches!(
+        frame.policy(),
+        PolicyOutput::Covered | PolicyOutput::Holding
+    ) && !frame.stood()
+        && render.mask_hold
+        && render.style == CoverStyle::Mask
+        && plan
+            .regions()
+            .iter()
+            .any(|region| region.draw() == RegionDraw::Blur)
+}
 
 /// Reported for a cover whose build failed with `Fatal` and is not tried
 /// again until the render settings change.
@@ -72,7 +110,10 @@ const RESEND_PANICKED: StageError = StageError {
 
 /// The policy of the freeze setting, whose kept frame is never held and
 /// whose pairs are never sent past the output limit: its own bound of 60 s
-/// is not stretched.
+/// is not stretched. A pair whose plan asks to stand gets the same two
+/// rules (`Held::stood`, [`age_limit`]): a frame that shows a kept frame,
+/// the freeze's or a stood one, is neither sent again nor sent late beyond
+/// the output limit (`privacy-invariants.md`, the Neutral paragraph).
 const FROZEN: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
 
 /// What is remembered of the last frame sent from a pair while it may be
@@ -89,6 +130,8 @@ struct Held {
     settings: Settings,
     /// The epoch its pair was handed over under.
     epoch: u64,
+    /// It showed a kept frame at the plan's stand request (`Seen::stood`).
+    stood: bool,
 }
 
 /// Whether a frame captured at `captured` is older than `limit` at `now`.
@@ -131,11 +174,12 @@ fn on_timeout(waited: Duration, wait: Duration, limit: Duration) -> Timeout {
 }
 
 /// Whether `held` may be sent again, as far as this thread can tell: not a
-/// neutral frame, not the kept frame of the freeze (by the sealed policy:
-/// a freeze drawn solid may be held), made under the settings and in the
-/// epoch current now, and no neutral frame owed. Whether the frame is
-/// still inside the bound, and whether the transport still has it, are
-/// judged after this. A change of settings or epoch between this read and
+/// neutral frame, not a kept frame (the freeze's, by the sealed policy: a
+/// freeze drawn solid may be held; or one that stood, by the sealed flag: a
+/// pair that asked to stand and was drawn live may be held), made under the
+/// settings and in the epoch current now, and no neutral frame owed.
+/// Whether the frame is still inside the bound, and whether the transport
+/// still has it, are judged after this. A change of settings or epoch between this read and
 /// the `resend` lets one more already-sent frame out, which the rule
 /// allows: it is a frame the cover policy decided for itself.
 fn may_hold(
@@ -147,6 +191,7 @@ fn may_hold(
 ) -> bool {
     held.policy != PolicyOutput::Neutral
         && held.policy != FROZEN
+        && !held.stood
         && held.settings == current
         && held.epoch == epoch
         && !force_neutral
@@ -154,10 +199,13 @@ fn may_hold(
 }
 
 /// The oldest `pair` may be, by capture time, to be sent: the output limit
-/// for a plan of the freeze or one made under other settings than
-/// `current`; the bound otherwise.
+/// for a plan that may show a kept frame (the freeze's, or one that asks to
+/// stand, whether or not the cover then stands) or one made under other
+/// settings than `current`; the bound otherwise. Keyed on the plan, before
+/// the draw, so a request the cover draws live is held to the output limit
+/// too, as a freeze drawn solid is.
 fn age_limit(limits: &Limits, pair: &Pair, current: Settings) -> Duration {
-    if pair.plan.policy() == FROZEN || pair.settings != current {
+    if pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current {
         limits.output_limit
     } else {
         limits.hold_bound()
@@ -642,7 +690,7 @@ where
         render: RenderSettings,
         now: CaptureTime,
         limit: Duration,
-    ) -> Option<Result<(Result<SendOutcome, StageError>, Seen), StageError>> {
+    ) -> Option<Result<(Result<SendOutcome, StageError>, Option<Seen>), StageError>> {
         let wait = context.limits.capture_timeout;
         catch(|| {
             let cover = self.covers.cover_for(render, now, wait)?;
@@ -659,10 +707,10 @@ where
                 let id = loan.id();
                 let frame = output_for(&pair.frame, &pair.plan, &context.policy, &mut fresh, loan);
                 if let Some(tap) = preview {
-                    tap.offer(&frame);
+                    tap.offer(&frame, drew_blur(&frame, &pair.plan, render));
                 }
                 let proof = frame.publish(id).ok()?;
-                seen = Some((proof.policy(), proof.fallback()));
+                seen = Some(Seen::of(&proof));
                 Some(proof)
             });
             Ok((result, seen))
@@ -678,12 +726,12 @@ where
         pair: &Pair,
         taken: Taken,
         result: Result<SendOutcome, StageError>,
-        seen: Seen,
+        seen: Option<Seen>,
     ) {
         let turned_late =
-            seen.is_some_and(|(_, fallback)| fallback == Some(Fallback::CoverFailed(LATE)));
+            seen.is_some_and(|seen| seen.fallback == Some(Fallback::CoverFailed(LATE)));
         let sent = result == Ok(SendOutcome::Sent);
-        let sent_pair = sent && seen.is_some_and(|(policy, _)| policy != PolicyOutput::Neutral);
+        let sent_pair = sent && seen.is_some_and(|seen| seen.policy != PolicyOutput::Neutral);
         let limit = context.limits.output_limit;
         let counts = Counts {
             // Measured before `last_pair` moves on.
@@ -703,12 +751,13 @@ where
         }
         // A pair composed neutral is never held; `may_hold` refuses a
         // neutral frame too.
-        if let Some((policy, _)) = seen.filter(|_| sent_pair && taken.current) {
+        if let Some(seen) = seen.filter(|_| sent_pair && taken.current) {
             self.held = Some(Held {
                 captured: pair.captured,
-                policy,
+                policy: seen.policy,
                 settings: pair.settings,
                 epoch: pair.epoch,
+                stood: seen.stood,
             });
         }
     }
@@ -737,10 +786,10 @@ where
             let id = loan.id();
             let frame = OutputFrame::neutral(loan);
             if let Some(tap) = preview {
-                tap.offer(&frame);
+                tap.offer(&frame, false);
             }
             let proof = frame.publish(id).ok()?;
-            seen = Some((proof.policy(), proof.fallback()));
+            seen = Some(Seen::of(&proof));
             Some(proof)
         });
         self.record(context, result, seen, false, Counts::default());
@@ -754,7 +803,7 @@ where
         &mut self,
         context: &Context,
         result: Result<SendOutcome, StageError>,
-        seen: Seen,
+        seen: Option<Seen>,
         composed: bool,
         counts: Counts,
     ) {
@@ -772,15 +821,16 @@ where
             if let Some(bucket) = counts.late_age {
                 status.timing.late_ages[bucket] += 1;
             }
-            if let Some((policy, _)) = seen {
-                status.composed = Some(policy);
+            if let Some(seen) = seen {
+                status.composed = Some(seen.policy);
             }
             match result {
                 Ok(SendOutcome::Sent) => {
-                    if let Some((policy, fallback)) = seen {
-                        status.published = Some(policy);
-                        status.fallback = fallback;
-                        status.neutral_sent += u64::from(policy == PolicyOutput::Neutral);
+                    if let Some(seen) = seen {
+                        status.published = Some(seen.policy);
+                        status.fallback = seen.fallback;
+                        status.published_stood = seen.stood;
+                        status.neutral_sent += u64::from(seen.policy == PolicyOutput::Neutral);
                     }
                     status.sent += 1;
                     if composed {
@@ -798,21 +848,28 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU8;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use garim_capture::fake::open_fake;
+    use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, FakePicture, Layout};
+    use garim_capture::{FrameReceiver, PooledFrame};
+    use garim_core::test_support::{fake_plan, fake_plan_standing, region_drawn};
     use garim_core::{
-        CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, FaceLostSetting,
-        FrameMut, FrameSize, PolicyConfig, PolicyOutput, Recovery, Stage, StageError,
-        WholeFrameFill,
+        CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverStyle,
+        FaceLostSetting, FrameMut, FrameSize, PixelRect, PolicyConfig, PolicyOutput, Recovery,
+        RegionDraw, Stage, StageError, WholeFrameFill,
     };
-    use garim_render::FrameCover;
+    use garim_render::{FrameCover, RenderSettings};
     use garim_vcam::fake::FakeCamera;
 
     use super::{
-        Held, Output, Timeout, gap, may_hold, next_wait, note_attempt, on_timeout, too_old,
+        Held, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt, on_timeout,
+        too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
+    use crate::pipeline::preview::{self, PreviewReader, PreviewTap};
     use crate::pipeline::{Context, Limits, Settings, Shared, lock};
 
     const SEND_FAILED: StageError = StageError {
@@ -838,6 +895,7 @@ mod tests {
             policy: PolicyOutput::Covered,
             settings: settings(),
             epoch: 3,
+            stood: false,
         }
     }
 
@@ -911,6 +969,11 @@ mod tests {
         assert!(!may_hold(&held, current, 4, false, false), "the epoch");
         assert!(!may_hold(&held, current, 3, true, false), "a send error");
         assert!(!may_hold(&held, current, 3, false, true), "a start");
+        let stood = Held {
+            stood: true,
+            ..held
+        };
+        assert!(!may_hold(&stood, current, 3, false, false), "a stood frame");
     }
 
     #[test]
@@ -1053,5 +1116,233 @@ mod tests {
             (2, Some(PolicyOutput::Neutral))
         );
         assert_eq!(output.held, None);
+    }
+
+    /// Sends the kept frame at the plan's stand request whenever the plan
+    /// carries one, as the health-mask cover does once it keeps a frame;
+    /// otherwise draws nothing over the neutral fill.
+    struct StandWhenAsked;
+
+    impl Cover for StandWhenAsked {
+        fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            if input.stand().is_some() {
+                input.stood();
+            }
+            Ok(())
+        }
+    }
+
+    /// Frames of one fake camera, captured at the time a test names.
+    struct Frames {
+        camera: CaptureCamera,
+        receiver: FrameReceiver,
+        picture: FakePicture,
+        _capture: FakeCapture,
+    }
+
+    impl Frames {
+        fn new(size: FrameSize) -> Frames {
+            let capture = FakeCapture::new();
+            let (camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+            Frames {
+                camera,
+                receiver: receivers.remove(0),
+                picture: FakePicture::marker(Layout::Bgra, size),
+                _capture: capture,
+            }
+        }
+
+        fn at(&mut self, millis: u64) -> PooledFrame {
+            self.camera.deliver(&self.picture.picture(), at(millis));
+            self.receiver.next_frame(Duration::from_secs(1)).unwrap()
+        }
+    }
+
+    fn face() -> PixelRect {
+        PixelRect {
+            x: 8,
+            y: 8,
+            width: 16,
+            height: 16,
+        }
+    }
+
+    /// A pair of the frame captured at 0 ms under `settings()`, with one
+    /// face region drawn `draw`, asking to stand when `stand` is true.
+    fn pair_of(frames: &mut Frames, draw: RegionDraw, stand: bool) -> Pair {
+        let frame = frames.at(0);
+        let region = region_drawn(face(), None, None, draw).unwrap();
+        let policy = PolicyOutput::Covered;
+        let plan = if stand {
+            fake_plan_standing(frame.stamp(), policy, &[region], at(0))
+        } else {
+            fake_plan(frame.stamp(), policy, &[region])
+        };
+        Pair {
+            frame: Ok(frame),
+            plan,
+            captured: at(0),
+            settings: settings(),
+            epoch: 0,
+        }
+    }
+
+    /// The output limit for a plan that asks to stand, whether or not the
+    /// cover then stands; the hold bound for the same plan without the
+    /// request; the output limit for the freeze.
+    #[test]
+    fn age_limit_is_the_output_limit_for_a_plan_with_a_stand_request() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let limits = &context.limits;
+        assert!(limits.output_limit < limits.hold_bound());
+        let mut frames = Frames::new(size);
+        let standing = pair_of(&mut frames, RegionDraw::AsStyle, true);
+        assert_eq!(
+            age_limit(limits, &standing, settings()),
+            limits.output_limit
+        );
+        let live = pair_of(&mut frames, RegionDraw::AsStyle, false);
+        assert_eq!(age_limit(limits, &live, settings()), limits.hold_bound());
+        let stamp = live.plan.stamp().unwrap();
+        let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+        let frozen = Pair {
+            plan: fake_plan(stamp, freeze, &[]),
+            ..live
+        };
+        assert_eq!(age_limit(limits, &frozen, settings()), limits.output_limit);
+    }
+
+    /// The output for `context`, with the neutral frame sent after its
+    /// start, so the next pair the driver takes may be held. `cover` makes
+    /// the cover for any render settings.
+    fn started<C: Cover>(
+        context: &Context,
+        cover: fn() -> C,
+        preview: Option<PreviewTap>,
+    ) -> Output<FakeCamera, C, impl FnMut(RenderSettings) -> Result<C, StageError>> {
+        let make = move |_| Ok(cover());
+        let camera = FakeCamera::new(context.size).unwrap();
+        let mut output = Output::new(camera, make, preview);
+        output.start(context);
+        output.send_neutral(context);
+        output
+    }
+
+    #[test]
+    fn a_stood_pair_sent_is_held_as_stood_and_not_sent_again() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || StandWhenAsked, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        assert_eq!(output.held.map(|held| held.stood), Some(true));
+        let status = lock(&context.shared.status).0;
+        assert_eq!(status.published, Some(PolicyOutput::Covered));
+        assert!(status.published_stood);
+        assert!(
+            !output.refresh_tick(&context),
+            "a stood frame was sent again"
+        );
+        assert_eq!(output.held, None);
+        assert_eq!(lock(&context.shared.status).0.timing.resent, 0);
+    }
+
+    /// A pair that asked to stand but that the cover drew live is a frame
+    /// of its own capture and may be sent again.
+    #[test]
+    fn a_stand_pair_drawn_live_is_held_as_not_stood() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        let held = output.held.unwrap();
+        assert!(!held.stood);
+        assert!(may_hold(&held, settings(), 0, false, false));
+        assert!(!lock(&context.shared.status).0.published_stood);
+        assert!(output.refresh_tick(&context));
+        assert_eq!(lock(&context.shared.status).0.timing.resent, 1);
+    }
+
+    /// What the window is handed: `(stood, blurred)` of the newest picture.
+    fn facts(reader: &mut PreviewReader) -> Option<(bool, bool)> {
+        reader.take().map(|image| (image.stood(), image.blurred()))
+    }
+
+    fn wanted(size: FrameSize) -> (PreviewTap, PreviewReader) {
+        let (tap, reader) = preview::pair(size).unwrap();
+        reader.want(true);
+        (tap, reader)
+    }
+
+    #[test]
+    fn preview_image_carries_stood_with_the_picture() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let (tap, mut reader) = wanted(size);
+        let mut output = started(&context, || StandWhenAsked, Some(tap));
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        assert_eq!(facts(&mut reader), Some((true, false)));
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, false));
+        assert_eq!(facts(&mut reader), Some((false, false)));
+    }
+
+    /// `settings()` with the cover's own render settings set to `style`
+    /// and the health-mask hold to `mask_hold`.
+    fn with_cover(style: CoverStyle, mask_hold: bool) -> Settings {
+        let current = settings();
+        let render = RenderSettings {
+            style,
+            mask_hold,
+            ..current.render
+        };
+        Settings { render, ..current }
+    }
+
+    /// Blurred only when the settings the cover is built for (those
+    /// current when drawn, not the pair's) have the mask style's hold on,
+    /// the frame did not stand, and a region was planned as a blur.
+    #[test]
+    fn preview_image_carries_blurred_only_under_the_covers_own_mask_switch() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let context = context(size);
+        let (tap, mut reader) = wanted(size);
+        let mut output = started(&context, || StandWhenAsked, Some(tap));
+        let mut frames = Frames::new(size);
+        let mask = with_cover(CoverStyle::Mask, true);
+        let blur_pair = |frames: &mut Frames, stand: bool| Pair {
+            settings: mask,
+            ..pair_of(frames, RegionDraw::Blur, stand)
+        };
+        let send = |output: &mut Output<_, _, _>, current: Settings, pair: &Pair| {
+            *lock(&context.shared.settings) = current;
+            output.send_pair(&context, pair);
+        };
+        send(&mut output, mask, &blur_pair(&mut frames, false));
+        assert_eq!(facts(&mut reader), Some((false, true)), "the switch on");
+        let emoji = with_cover(CoverStyle::Emoji, true);
+        send(&mut output, emoji, &blur_pair(&mut frames, false));
+        assert_eq!(facts(&mut reader), Some((false, false)), "another style");
+        let off = with_cover(CoverStyle::Mask, false);
+        send(&mut output, off, &blur_pair(&mut frames, false));
+        assert_eq!(facts(&mut reader), Some((false, false)), "the hold off");
+        let as_style = Pair {
+            settings: mask,
+            ..pair_of(&mut frames, RegionDraw::AsStyle, false)
+        };
+        send(&mut output, mask, &as_style);
+        assert_eq!(facts(&mut reader), Some((false, false)), "no blur region");
+        send(&mut output, mask, &blur_pair(&mut frames, true));
+        assert_eq!(facts(&mut reader), Some((true, false)), "a stood frame");
+        send(&mut output, mask, &blur_pair(&mut frames, false));
+        assert_eq!(facts(&mut reader), Some((false, true)));
+        output.send_neutral(&context);
+        assert_eq!(
+            facts(&mut reader),
+            Some((false, false)),
+            "the neutral frame"
+        );
     }
 }

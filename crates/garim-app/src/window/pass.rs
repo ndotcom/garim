@@ -464,6 +464,7 @@ mod tests {
         Status {
             published: None,
             fallback: None,
+            published_stood: false,
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,
