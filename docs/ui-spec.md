@@ -206,6 +206,7 @@ The window in each state (the controls stay usable in all of them):
 | State | Badge on the preview | Preview area |
 | --- | --- | --- |
 | Face covered | green, "얼굴 가리는 중 · Zoom" | live processed picture |
+| Face covered, the mask style holding (ADR-0004's amendment on the health mask; not shown before that style is switched on) | green, "얼굴 가리는 중 · Zoom" | the picture that is sent, with a neutral strip that cannot be closed. While the last picture stands still: "지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요" / "The mask can't be placed right now, so the last picture is being sent as a still". While a face is blurred instead of masked: "아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요" / "The face isn't masked yet, so it is blurred" (it gives no cause). Both strings are drafts for the maintainer's wording pass. The strip is shown once its condition has itself lasted one second, breaks shorter than one second counted as part of it, and is hidden one second after the condition was last true; a break of one second or more ends it, and the next one must last its own second. A still of a third of a second is ordinary and raises no strip |
 | Resting | dark grey, "쉬는 중" | live processed picture while the window is open |
 | Setup needed (camera permission) | yellow, "설정 필요" | panel, worded per system. macOS: "카메라 권한이 꺼져 있어요" · "시스템 설정에서 가림의 카메라 사용을 켜 주세요. 켠 뒤에는 가림을 종료했다가 다시 열어 주세요" · 카메라 설정 열기 (the second sentence is a draft for the maintainer's wording pass; its English: "Turn on camera access for Garim in System Settings. Then quit Garim and open it again"; macOS itself asks to quit and reopen the application after the switch is turned on, seen by the maintainer on 2026-12-03, and a reopen always works; the button is drawn on macOS and opens the Camera pane of System Settings; on Windows it is drawn with K2b2a-2). Windows: "카메라 권한이 꺼져 있어요" · "설정에서 데스크톱 앱의 카메라 사용을 켜 주세요" · 카메라 설정 열기 (Windows has no switch for one desktop application). Linux: "카메라를 열 권한이 없어요" · "이 계정이 카메라를 쓸 수 있는지 확인해 주세요" (there is no permission switch for an application that is not sandboxed) |
 | The system is asking for camera access (its prompt is up and not yet answered; macOS) | dark grey, "준비 중" | no picture; one sentence, which cannot be closed: "카메라 사용을 허용하면 바로 시작해요." (accepted by the maintainer on 2026-12-02; its English, "Garim starts as soon as you allow camera access", is a draft). No action. The "카메라 권한이 꺼져 있어요" panel of the row above is shown only after a refusal (macOS: the system says refused or restricted; Windows and Linux: opening the camera was refused) |
@@ -449,7 +450,8 @@ operating-system notification needs a permission and can be switched off.
   and the tray's glyph and tooltip stay while the strip is closed.
   Only this strip and the "another program feeds Garim Camera" strip
   can be closed; a strip that says a bare face is shown or sent
-  cannot. A per-app "do not notify" list is added to Settings only if
+  cannot, and neither can the mask style's strip of section 4 (the
+  last picture stands, or a face is blurred instead of masked). A per-app "do not notify" list is added to Settings only if
   users ask.
 - The monitor observes device state only; it never opens another device.
 - The monitor runs only while Garim runs (ADR-0012). By default Garim
