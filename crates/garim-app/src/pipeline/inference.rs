@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
-    CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FaceTrack, Frame,
+    CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FaceTrack, Frame, FrameSize,
     FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PolicyConfig,
     PolicyInput, Recovery, Stage, StageError, TrackId,
 };
@@ -35,7 +35,7 @@ use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
 use super::handoff::Pair;
 use super::status::InferenceState;
-use super::{Context, Detect, Landmarks, Settings, catch};
+use super::{Context, Detect, Landmarks, MaskGate, Settings, catch};
 
 /// A frame of another size than the pipeline was started for: the capture
 /// was opened for another size, which only a restart of it fixes.
@@ -146,7 +146,7 @@ fn at_work<T>(at_work: &mut bool, work: impl FnOnce() -> T) -> T {
 }
 
 /// The stages one inference thread owns.
-struct Stages<D, F, L, G> {
+struct Stages<D, F, L, G, M> {
     make_detector: F,
     detector: Option<D>,
     /// Set by a `Fatal` error; no detector is built again.
@@ -158,6 +158,9 @@ struct Stages<D, F, L, G> {
     tracker: FaceTracker,
     policy: CoverPolicy,
     landmarks: LandmarkStage<L, G>,
+    /// Beside the landmark stage, not in it, so it can be lent while the
+    /// stage is borrowed mutably; kept across `restart` (it holds nothing).
+    gate: M,
 }
 
 /// The landmark stage's state: the model with its build state, the
@@ -192,34 +195,37 @@ enum Ready {
     Unavailable,
 }
 
-pub(super) fn run<D, F, L, G>(
+pub(super) fn run<D, F, L, G, M>(
     context: &Context,
     receiver: FrameReceiver,
     make_detector: F,
     make_landmarker: G,
+    gate: M,
     plan: CoverPlan,
 ) where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
     L: Landmarks,
     G: FnMut() -> Result<L, StageError>,
+    M: MaskGate,
 {
-    let mut stages = Stages::new(make_detector, make_landmarker);
+    let mut stages = Stages::new(make_detector, make_landmarker, gate);
     run_stages(context, receiver, &mut stages, plan);
 }
 
 /// The loop of [`run`] over `stages`, which forgets the followed faces
 /// when it ends, however it ends short of a panic.
-fn run_stages<D, F, L, G>(
+fn run_stages<D, F, L, G, M>(
     context: &Context,
     mut receiver: FrameReceiver,
-    stages: &mut Stages<D, F, L, G>,
+    stages: &mut Stages<D, F, L, G, M>,
     plan: CoverPlan,
 ) where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
     L: Landmarks,
     G: FnMut() -> Result<L, StageError>,
+    M: MaskGate,
 {
     let shared = &*context.shared;
     let mut plan = plan;
@@ -322,16 +328,17 @@ fn standing_after(
     }
 }
 
-impl<D, F, L, G> Stages<D, F, L, G>
+impl<D, F, L, G, M> Stages<D, F, L, G, M>
 where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
     L: Landmarks,
     G: FnMut() -> Result<L, StageError>,
+    M: MaskGate,
 {
     /// Every stage before its first frame; builds nothing but the
     /// landmark follower's buffers and the points (once per loop).
-    fn new(make_detector: F, make_landmarker: G) -> Self {
+    fn new(make_detector: F, make_landmarker: G, gate: M) -> Self {
         Stages {
             make_detector,
             detector: None,
@@ -340,6 +347,7 @@ where
             tracker: FaceTracker::new(),
             policy: CoverPolicy::new(),
             landmarks: LandmarkStage::new(make_landmarker),
+            gate,
         }
     }
 
@@ -445,6 +453,7 @@ where
                     config: &context.policy,
                     view: &view,
                     timeout,
+                    gate: &self.gate,
                 };
                 plan_under_the_style(&mut self.policy, &mut self.landmarks, ready, &frame, plan)
             }
@@ -687,26 +696,29 @@ where
 
 /// What a frame under the style is planned from besides its policy and the
 /// landmark stage: the policy's input (with the tracks), its configuration,
-/// the frame itself and the capture timeout (the gap rule's bound).
-struct TrackedFrame<'f> {
+/// the frame itself, the capture timeout (the gap rule's bound) and the
+/// gate that answers for each face with landmarks.
+struct TrackedFrame<'f, M> {
     input: &'f PolicyInput<'f>,
     config: &'f PolicyConfig,
     view: &'f Frame<'f>,
     timeout: Duration,
+    gate: &'f M,
 }
 
 /// Plans a frame under the style whose detector ran: with the landmark
 /// stage when the landmarker is ready, else as [`unavailable`] decides.
-fn plan_under_the_style<L, G>(
+fn plan_under_the_style<L, G, M>(
     policy: &mut CoverPolicy,
     stage: &mut LandmarkStage<L, G>,
     ready: Ready,
-    frame: &TrackedFrame<'_>,
+    frame: &TrackedFrame<'_, M>,
     plan: &mut CoverPlan,
 ) -> InferenceState
 where
     L: Landmarks,
     G: FnMut() -> Result<L, StageError>,
+    M: MaskGate,
 {
     match ready {
         Ready::Yes => {}
@@ -768,24 +780,25 @@ fn unavailable(
 /// points are zero again on every way out; a panic inside leaves them to
 /// `Stages::restart`, and the follower's own guard and the policy's token
 /// leave the follower empty and the plan `Neutral`.
-fn landmark_frame<L: Landmarks>(
+fn landmark_frame<L: Landmarks, M: MaskGate>(
     policy: &mut CoverPolicy,
     follower: &mut LandmarkFollower,
     landmarker: &mut L,
     points: &mut [Points; 2],
     following: &mut Following,
-    frame: &TrackedFrame<'_>,
+    frame: &TrackedFrame<'_, M>,
     plan: &mut CoverPlan,
 ) -> Result<bool, StageError> {
     let token = policy.observe(frame.input, frame.config, plan);
     let ids = token.targets();
-    let (found, slot_of, count) = match tracks_for(ids, frame.input.inference.unwrap_or(&[])) {
-        Ok(found) => found,
+    let listed = match tracks_for(ids, frame.input.inference.unwrap_or(&[])) {
+        Ok(listed) => listed,
         Err(error) => {
             token.plan(Err(error));
             return Err(error);
         }
     };
+    let (found, _, count) = listed;
     let now = frame.input.stamp.time();
     if must_clear(following.last_followed, now, frame.timeout) {
         follower.clear();
@@ -803,16 +816,21 @@ fn landmark_frame<L: Landmarks>(
         }
         _ => &[],
     };
-    let view = frame.view;
-    let results = at_work(&mut following.at_work, || {
+    let (view, size) = (frame.view, frame.input.stamp.size());
+    // The gate's calls are the last of the stage's work on the frame: a
+    // gate that panics is one of the stage's counted failures too.
+    let answered = at_work(&mut following.at_work, || {
         let run = |crop, out: &mut Points| landmarker.landmarks(view, crop, out);
         let results = follower.follow(frame.input.stamp, targets, run, &mut *points);
         landmarker.frame_done();
-        results
+        results.map(|results| {
+            let answers = answers(frame.gate, &listed, ids, &results, points, size);
+            (answers, results)
+        })
     });
-    let outcome = match results {
-        Ok(results) => {
-            token.plan(Ok(answers(ids, slot_of, count, &results)));
+    let outcome = match answered {
+        Ok((answers, results)) => {
+            token.plan(Ok(answers));
             let mut listed = results.iter().take(count);
             Ok(listed.any(|result| matches!(result, Some(Followed::Landmarks(_)))))
         }
@@ -860,25 +878,34 @@ fn tracks_for(ids: [Option<TrackId>; 2], tracks: &[FaceTrack]) -> Result<Listed<
     Ok((found, slot_of, count))
 }
 
-/// The policy's answer: result `i` of `follow` belongs to the `i`-th listed
-/// track, whose slot is `slot_of[i]`. `Landmarks` gives an entry at that
-/// slot with `ready` and `ready_to_start` false, as no mask is placed from
-/// the points (nothing is masked); `NotPresent` or `None` gives no entry,
-/// which the policy draws blurred.
-fn answers(
+/// The policy's answer. Result `i` of `follow`, `listed.0[i]` (its track)
+/// and `points[i]` belong to the `i`-th listed target, whose slot is
+/// `slot_of[i]`. A face the model gave landmarks for is put to the gate and
+/// gets an entry at its slot with the gate's verdict; `NotPresent` or `None`
+/// gets no call and no entry, which the policy draws blurred.
+fn answers<M: MaskGate>(
+    gate: &M,
+    listed: &Listed<'_>,
     ids: [Option<TrackId>; 2],
-    slot_of: [usize; 2],
-    count: usize,
     results: &[Option<Followed>; 2],
+    points: &[Points; 2],
+    size: FrameSize,
 ) -> MaskReadiness {
+    let (found, slot_of, count) = listed;
     let mut targets = [None; 2];
-    for (result, &slot) in results.iter().zip(&slot_of).take(count) {
-        let landmarks = matches!(result, Some(Followed::Landmarks(_)));
-        if let (true, Some(Some(track))) = (landmarks, ids.get(slot)) {
-            targets[slot] = Some(LandmarkTarget {
-                track: *track,
-                ready: false,
-                ready_to_start: false,
+    // The points are read in the order `follow` wrote them, never at the
+    // slot index.
+    let each = results.iter().zip(found).zip(slot_of).zip(points);
+    for (((result, track), &slot), points) in each.take(*count) {
+        let (Some(Followed::Landmarks(_)), Some(track)) = (result, track) else {
+            continue;
+        };
+        if let (Some(Some(id)), Some(out)) = (ids.get(slot), targets.get_mut(slot)) {
+            let verdict = gate.readiness(track, points, size);
+            *out = Some(LandmarkTarget {
+                track: *id,
+                ready: verdict.ready,
+                ready_to_start: verdict.ready_to_start,
             });
         }
     }
@@ -887,6 +914,7 @@ fn answers(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::mem;
     use std::num::NonZeroU8;
     use std::sync::Arc;
@@ -905,11 +933,13 @@ mod tests {
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::{
-        Failures, GIVE_UP_AFTER, LandmarkStage, POSE_RETRY, Ready, STABLE_FRAMES, Stages,
+        Failures, GIVE_UP_AFTER, LandmarkStage, POSE_RETRY, Points, Ready, STABLE_FRAMES, Stages,
         ZERO_POINT, answers, hand_over, must_clear, run_stages, tracks_for,
     };
     use crate::pipeline::handoff::Slot;
-    use crate::pipeline::{Context, Detect, Landmarks, Limits, Settings, Shared, catch, lock};
+    use crate::pipeline::{
+        Context, Detect, Landmarks, Limits, MaskGate, Readiness, Settings, Shared, catch, lock,
+    };
 
     fn context(size: FrameSize) -> Context {
         let settings = crate::settings::UserSettings::default().pipeline(false);
@@ -1031,7 +1061,7 @@ mod tests {
     struct Bench {
         context: Context,
         settings: Settings,
-        stages: Stages<Faces, MakeFaces, Marks, MakeMarks>,
+        stages: Stages<Faces, MakeFaces, Marks, MakeMarks, Verdicts>,
         camera: FakeCamera,
         receiver: FrameReceiver,
         picture: FakePicture,
@@ -1052,7 +1082,7 @@ mod tests {
             Bench {
                 context: context(size),
                 settings: settings(),
-                stages: Stages::new(make, make_marks),
+                stages: Stages::new(make, make_marks, Verdicts::default()),
                 camera,
                 receiver: receivers.remove(0),
                 picture: FakePicture::marker(Layout::Bgra, size),
@@ -1301,6 +1331,22 @@ mod tests {
         }
     }
 
+    /// A gate that answers every face not ready, or panics when told to.
+    #[derive(Default)]
+    struct Verdicts {
+        panic: bool,
+    }
+
+    impl MaskGate for Verdicts {
+        fn readiness(&self, _: &FaceTrack, _: &Points, _: FrameSize) -> Readiness {
+            assert!(!self.panic, "scripted panic in the gate");
+            Readiness {
+                ready: false,
+                ready_to_start: false,
+            }
+        }
+    }
+
     impl Bench {
         /// A bench under the style, its capture timeout (the gap rule's
         /// bound) one second, longer than any step the tests take.
@@ -1381,34 +1427,80 @@ mod tests {
         FaceTrack::new(TrackId(id), face(x), 0.9, observation).unwrap()
     }
 
+    /// A gate that answers track 1 with both facts and any other with
+    /// `ready` alone, and records each call's track and first point's x.
+    #[derive(Default)]
+    struct ByTrack {
+        calls: RefCell<Vec<(TrackId, f32)>>,
+    }
+
+    impl MaskGate for ByTrack {
+        fn readiness(&self, track: &FaceTrack, points: &Points, _: FrameSize) -> Readiness {
+            self.calls.borrow_mut().push((track.id(), points[0].x));
+            Readiness {
+                ready: true,
+                ready_to_start: track.id() == TrackId(1),
+            }
+        }
+    }
+
+    /// Points whose every x is `x`.
+    fn points_at(x: f32) -> Points {
+        [MeshPoint { x, y: 0.0, z: 0.0 }; MESH_POINTS]
+    }
+
     #[test]
-    fn the_answer_maps_each_result_to_its_slot() {
+    fn the_answer_carries_each_verdict_to_its_slot() {
+        let (one, two) = (track(1, FACE_1), track(2, FACE_2));
         let (a, b) = (TrackId(1), TrackId(2));
+        let size = FrameSize::new(128, 72).unwrap();
         let present = Some(Followed::Landmarks(CropSource::Detection));
-        let entry = |track| {
+        let entry = |track, ready_to_start| {
             Some(LandmarkTarget {
                 track,
-                ready: false,
-                ready_to_start: false,
+                ready: true,
+                ready_to_start,
             })
         };
-        // Only the second slot listed: its one result lands at index 1.
-        let second = answers([None, Some(b)], [1, 0], 1, &[present, None]);
-        assert_eq!(
-            second,
-            MaskReadiness {
-                targets: [None, entry(b)]
-            }
+        // Both listed: each face's own track and points, each verdict at
+        // its slot.
+        let gate = ByTrack::default();
+        let points = [points_at(1.0), points_at(2.0)];
+        let listed = ([Some(&one), Some(&two)], [0, 1], 2);
+        let both = answers(
+            &gate,
+            &listed,
+            [Some(a), Some(b)],
+            &[present; 2],
+            &points,
+            size,
         );
-        // `NotPresent` gives no entry.
+        let want = [entry(a, true), entry(b, false)];
+        assert_eq!(both, MaskReadiness { targets: want });
+        assert_eq!(*gate.calls.borrow(), [(a, 1.0), (b, 2.0)]);
+        // Only the second slot listed: its points are the first `follow`
+        // wrote; its verdict lands at index 1.
+        let gate = ByTrack::default();
+        let points = [points_at(2.0), points_at(9.0)];
+        let listed = ([Some(&two), None], [1, 0], 1);
+        let second = answers(
+            &gate,
+            &listed,
+            [None, Some(b)],
+            &[present, None],
+            &points,
+            size,
+        );
+        assert_eq!(second.targets, [None, entry(b, false)]);
+        assert_eq!(*gate.calls.borrow(), [(b, 2.0)]);
+        // `NotPresent`: no call, no entry.
+        let gate = ByTrack::default();
+        let points = [points_at(1.0), points_at(2.0)];
+        let listed = ([Some(&one), Some(&two)], [0, 1], 2);
         let results = [Some(Followed::NotPresent), present];
-        let both = answers([Some(a), Some(b)], [0, 1], 2, &results);
-        assert_eq!(
-            both,
-            MaskReadiness {
-                targets: [None, entry(b)]
-            }
-        );
+        let one_absent = answers(&gate, &listed, [Some(a), Some(b)], &results, &points, size);
+        assert_eq!(one_absent.targets, [None, entry(b, false)]);
+        assert_eq!(*gate.calls.borrow(), [(b, 2.0)]);
     }
 
     #[test]
@@ -1462,6 +1554,15 @@ mod tests {
         assert_eq!(catch(|| bench.deliver(500)), None, "no panic");
         bench.stages.restart(&mut bench.plan, Some(at(500)));
         bench
+    }
+
+    #[test]
+    fn the_points_are_zero_after_a_panic_in_the_gate() {
+        let mut bench = bench_following_a_face();
+        bench.stages.gate.panic = true;
+        assert!(panicked_at(&mut bench, 500));
+        assert!(bench.points_are_zero());
+        assert_eq!(bench.stages.landmarks.failures.count, 1, "not counted");
     }
 
     #[test]
@@ -1800,6 +1901,7 @@ mod tests {
         let mut stages = Stages::new(
             (|| Ok(Panics)) as fn() -> Result<Panics, StageError>,
             (|| Ok(Marks::default())) as MakeMarks,
+            Verdicts::default(),
         );
         mem::swap(&mut stages.landmarks, &mut bench.stages.landmarks);
         stages.detector = Some(Panics);
@@ -1892,7 +1994,7 @@ mod tests {
                 inner: Marks::default(),
             })
         };
-        let mut stages = Stages::new(make_detector, make_landmarker);
+        let mut stages = Stages::new(make_detector, make_landmarker, Verdicts::default());
         let picture = FakePicture::marker(Layout::Bgra, size);
         let receiver = receivers.remove(0);
         std::thread::scope(|scope| {

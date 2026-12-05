@@ -54,8 +54,8 @@ use std::time::Duration;
 
 use garim_capture::FrameReceiver;
 use garim_core::{
-    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting, Frame, FrameSize,
-    MESH_POINTS, MeshPoint, PolicyConfig, Recovery, Stage, StageError,
+    CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting, FaceTrack, Frame,
+    FrameSize, MESH_POINTS, MeshPoint, PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::VirtualCamera;
@@ -103,6 +103,50 @@ pub trait Landmarks {
     /// Called once per frame in which landmarks were followed, after its
     /// runs. Never fails.
     fn frame_done(&mut self);
+}
+
+/// Whether a face's mask may be shown: a [`MaskGate`]'s answer for one face
+/// in one frame.
+// The app's own type; slice S5 (issue #406) replaces it by `garim-vision`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    /// The mask may stay on this face.
+    pub ready: bool,
+    /// The mask may be put on this face (stricter than `ready`).
+    pub ready_to_start: bool,
+}
+
+/// Decides, for one face that has landmarks in this frame, whether its mask
+/// may be shown. The inference thread calls it once per such face per
+/// frame, after the landmark run and before the policy's plan, with that
+/// frame's points; a face the model did not find is not put to it. A gate
+/// keeps nothing across frames and logs nothing of what it is given (the
+/// points are landmarks: `privacy-invariants.md`). A panic inside it is one
+/// of the landmark stage's counted failures.
+pub trait MaskGate {
+    /// The answer for `track`, whose landmarks in this frame are `points`,
+    /// in a frame of `size`.
+    fn readiness(
+        &self,
+        track: &FaceTrack,
+        points: &[MeshPoint; MESH_POINTS],
+        size: FrameSize,
+    ) -> Readiness;
+}
+
+/// The gate that masks nothing: every face is answered not ready, and so
+/// drawn blurred.
+// What the product passes; slice S5 (issue #406) builds the gate that
+// replaces it.
+pub(crate) struct NotReady;
+
+impl MaskGate for NotReady {
+    fn readiness(&self, _: &FaceTrack, _: &[MeshPoint; MESH_POINTS], _: FrameSize) -> Readiness {
+        Readiness {
+            ready: false,
+            ready_to_start: false,
+        }
+    }
 }
 
 /// The sleep-counting capture clock: what "now" is for the late-pair rule.
@@ -205,7 +249,9 @@ impl Pipeline {
     /// when it has no landmarker: the first such frame, and the first after
     /// a panic or after a `Restart`'s back-off; never again after a `Fatal`
     /// error or the landmark stage's closing while the style stays on, and
-    /// never while the hold is off. `clock` reads the capture clock.
+    /// never while the hold is off. The inference thread asks `gate` whether
+    /// each face with landmarks may be masked, on those frames only (see
+    /// [`MaskGate`]). `clock` reads the capture clock.
     /// With [`Preview::On`] the output thread copies the frames it composes
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.
@@ -222,12 +268,13 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
     )]
-    pub fn start<D, L, C, V>(
+    pub fn start<D, L, M, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
         make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
+        gate: M,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
         limits: Limits,
@@ -238,6 +285,7 @@ impl Pipeline {
     where
         D: Detect + 'static,
         L: Landmarks + 'static,
+        M: MaskGate + Send + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
     {
@@ -273,7 +321,14 @@ impl Pipeline {
             let _done = InferenceDone(&context.shared);
             let raised = platform::raise_loop_thread(LoopThread::Inference);
             tracing::debug!(?raised, "inference thread raised");
-            inference::run(&context, receiver, make_detector, make_landmarker, first);
+            inference::run(
+                &context,
+                receiver,
+                make_detector,
+                make_landmarker,
+                gate,
+                first,
+            );
         })?);
         Ok(pipeline)
     }
@@ -612,7 +667,44 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{HOLD_BOUND, InferenceState, Limits, Shared, Slot};
+    use garim_core::{
+        FaceLandmarks, FaceTrack, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation,
+        PixelRect, TrackId,
+    };
+
+    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, NotReady, Readiness, Shared, Slot};
+
+    #[test]
+    fn not_ready_answers_false_twice() {
+        let centre = LandmarkPoint { x: 16, y: 16 };
+        let landmarks = FaceLandmarks {
+            right_eye: centre,
+            left_eye: centre,
+            nose_tip: centre,
+            mouth_right: centre,
+            mouth_left: centre,
+        };
+        let rect = PixelRect {
+            x: 10,
+            y: 10,
+            width: 12,
+            height: 12,
+        };
+        let observation = Observation::Detected(landmarks);
+        let track = FaceTrack::new(TrackId(1), rect, 0.9, observation).unwrap();
+        let point = MeshPoint {
+            x: 16.0,
+            y: 16.0,
+            z: 0.0,
+        };
+        let size = FrameSize::new(64, 48).unwrap();
+        let answer = NotReady.readiness(&track, &[point; MESH_POINTS], size);
+        let neither = Readiness {
+            ready: false,
+            ready_to_start: false,
+        };
+        assert_eq!(answer, neither);
+    }
 
     fn limits(output_limit: Duration) -> Limits {
         Limits {
