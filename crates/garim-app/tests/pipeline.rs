@@ -3843,9 +3843,55 @@ fn a_landmarker_that_restarts_on_every_frame_is_rebuilt_at_most_once_per_capture
     for n in 5..=6 {
         assert!(is_neutral(&harness.send(n, time_of(n))), "frame {n}");
         assert_eq!(harness.landmarker.builds(), 1);
+        let status = harness.wait_status(|status| {
+            status.sent == u64::from(n) + 1 && matches!(status.inference, InferenceState::Failed(_))
+        });
+        assert_eq!(status.inference, InferenceState::Failed(POSE_RESTART));
     }
-    harness.send(7, time_of(FIRST_RUN) + 30_000);
+    // Frame 7 comes 30 s after the restart: the back-off is over and the
+    // build succeeds on it. Face A's new track inherits the confirmation
+    // of the face the policy remembers at that place, so it is listed at
+    // once and run; that run fails with `Restart`, as every run here does:
+    // the frame is neutral, the new landmarker is dropped with a new
+    // back-off, and the loop reports `Running`, as for the detector's
+    // `Restart`.
+    let sent = harness.send(7, time_of(FIRST_RUN) + 30_000);
     assert_eq!(harness.landmarker.builds(), 2);
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(harness.landmarker.calls(), 2, "frame 7 ran once");
+    assert_eq!(harness.landmarker.alive(), 0);
+    let status = harness
+        .wait_status(|status| status.sent == 8 && status.inference == InferenceState::Running);
+    assert_eq!(status.inference, InferenceState::Running);
+}
+
+#[test]
+fn an_unavailable_landmarker_is_neutral_on_a_tracker_error_too() {
+    // Frame 2 holds more faces than the tracker takes; the landmarker's
+    // build failed for good on frame 1.
+    let (seen, refused) = mpsc::channel();
+    let make = move || {
+        Ok(Crowd {
+            crowded: 2,
+            seen: seen.clone(),
+            out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+        })
+    };
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..Setup::default()
+    }
+    .start_with_detector(make);
+    harness.next();
+    assert!(is_neutral(&harness.send(1, time_of(1))));
+    let sent = harness.send(2, time_of(2));
+    refused.recv_timeout(GUARD).unwrap();
+    assert!(is_neutral(&sent), "{sent:?}");
+    let status = harness.wait_status(|status| {
+        status.sent == 3 && matches!(status.inference, InferenceState::Failed(_))
+    });
+    assert_eq!(status.inference, InferenceState::Failed(POSE_FATAL));
 }
 
 /// Frames 1 to 3 covered, then frame 4's run, which fails: neutral.
@@ -3860,10 +3906,21 @@ fn followed_through_failing(harness: &mut Harness) {
 
 #[test]
 fn a_panic_in_the_landmark_run_sends_neutral_and_the_landmarker_is_rebuilt() {
+    assert_a_panic_sends_neutral_and_the_landmarker_is_rebuilt(LandmarkStep::PanicInRun);
+}
+
+#[test]
+fn a_panic_in_frame_done_sends_neutral_and_the_loop_goes_on() {
+    assert_a_panic_sends_neutral_and_the_landmarker_is_rebuilt(LandmarkStep::PanicInFrameDone);
+}
+
+/// Frame 4's landmark step `panic` panics; the frames after go on covered,
+/// with a landmarker built again.
+fn assert_a_panic_sends_neutral_and_the_landmarker_is_rebuilt(panic: LandmarkStep) {
     let mut harness = mask_hold(Setup {
-        landmarks: script(|n| {
+        landmarks: script(move |n| {
             if n == FIRST_RUN {
-                LandmarkStep::PanicInRun
+                panic
             } else {
                 LandmarkStep::Present
             }

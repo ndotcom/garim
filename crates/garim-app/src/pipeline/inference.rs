@@ -28,8 +28,8 @@ use std::time::Duration;
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
     CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FaceTrack, Frame,
-    LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PolicyConfig, PolicyInput,
-    Recovery, Stage, StageError, TrackId,
+    FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PolicyConfig,
+    PolicyInput, Recovery, Stage, StageError, TrackId,
 };
 use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
@@ -320,31 +320,21 @@ where
             face_lost: settings.face_lost,
             margin: settings.margin,
         };
-        if stamp.size() != context.size {
-            self.policy
-                .update(&input(Err(OTHER_SIZE)), &context.policy, plan);
-            return InferenceState::Failed(OTHER_SIZE);
-        }
-        if let Err(error) = self.ensure_detector(stamp.time(), context.limits.capture_timeout) {
-            self.policy
-                .update(&input(Err(error)), &context.policy, plan);
-            return InferenceState::Failed(error);
-        }
+        let ready = match self.ready_to_detect(context, settings, stamp) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.policy
+                    .update(&input(Err(error)), &context.policy, plan);
+                return InferenceState::Failed(error);
+            }
+        };
         let Some(detector) = self.detector.as_mut() else {
             // `ensure_detector` rules this out; the plan must still be
             // written, or a recycled plan would ride with this frame.
             self.policy.reset(plan);
             return InferenceState::Unavailable;
         };
-        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
         let timeout = context.limits.capture_timeout;
-        let ready = styled.then(|| self.landmarks.ensure(stamp.time(), timeout));
-        if let Some(Ready::FailedNow(error)) = ready {
-            // The build ran inside this frame: an error on the hot path.
-            self.policy
-                .update(&input(Err(error)), &context.policy, plan);
-            return InferenceState::Failed(error);
-        }
         let view = frame.frame();
         match detector.detect(&view) {
             Ok(detections) => {
@@ -369,6 +359,30 @@ where
                     .update(&input(Err(error)), &context.policy, plan);
                 self.after_detect_error(error, stamp.time())
             }
+        }
+    }
+
+    /// The checks before the detector runs, in order: the frame's size,
+    /// the detector (built when there is none and building is allowed), and
+    /// under the style the landmarker (likewise). `Ok(None)` off the style.
+    /// `Err` is the frame's error: another size, the detector's, or the
+    /// landmarker's build that failed on this frame (an error on the hot
+    /// path, so the frame goes neutral).
+    fn ready_to_detect(
+        &mut self,
+        context: &Context,
+        settings: Settings,
+        stamp: FrameStamp,
+    ) -> Result<Option<Ready>, StageError> {
+        if stamp.size() != context.size {
+            return Err(OTHER_SIZE);
+        }
+        let (now, timeout) = (stamp.time(), context.limits.capture_timeout);
+        self.ensure_detector(now, timeout)?;
+        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
+        match styled.then(|| self.landmarks.ensure(now, timeout)) {
+            Some(Ready::FailedNow(error)) => Err(error),
+            ready => Ok(ready),
         }
     }
 
