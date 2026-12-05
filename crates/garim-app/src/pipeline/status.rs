@@ -17,7 +17,8 @@ pub enum InferenceState {
     /// was older than [`super::Limits::hold_bound`]. Never set while a
     /// frame is being sent again.
     Unavailable,
-    /// A stage failed (the detector or the landmarker); frames are neutral.
+    /// The detector failed (to build or to run) and is not available on
+    /// this frame, or the frame has another size; frames are neutral.
     Failed(StageError),
     /// The inference thread has ended: the loop was stopped, or gave up
     /// because the virtual camera could not be made.

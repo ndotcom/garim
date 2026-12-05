@@ -58,6 +58,93 @@ const ZERO_POINT: MeshPoint = MeshPoint {
 
 type Points = [MeshPoint; MESH_POINTS];
 
+/// The landmark stage is closed on this many counted failures (ADR-0004's
+/// amendment of 2026-12-05; Chromium falls back to software rendering after
+/// three GPU-process crashes on desktop).
+const GIVE_UP_AFTER: u8 = 3;
+
+/// A failure is forgiven when the stretch before it lasted at least this
+/// long by capture time ...
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// ... and had at least this many frames in which the model gave landmarks
+/// (Firefox's rule for its GPU process: stable after 30 s of life and ten
+/// frames; the loss of a stable process is not counted).
+const STABLE_FRAMES: u8 = 10;
+
+/// The failures of the landmark stage's run that count towards closing it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Failures {
+    /// Counted failures, saturating at `GIVE_UP_AFTER`.
+    count: u8,
+    /// When the current stretch began: the last build or the last failure.
+    since: Option<CaptureTime>,
+    /// Frames of the stretch in which the model gave landmarks, saturating
+    /// at `STABLE_FRAMES`.
+    good: u8,
+}
+
+impl Failures {
+    /// A landmarker was built at `now`: a new stretch. The count is kept.
+    fn built(&mut self, now: CaptureTime) {
+        (self.since, self.good) = (Some(now), 0);
+    }
+
+    /// A frame in which the model gave landmarks for at least one face.
+    fn good_frame(&mut self) {
+        self.good = self.good.saturating_add(1).min(STABLE_FRAMES);
+    }
+
+    /// A failure at `now`. After a stable stretch (`since` at least
+    /// `STABLE_AFTER` before `now` and `good` at `STABLE_FRAMES`; no `since`,
+    /// or a time that went back, is not stable) the count becomes 0 and this
+    /// failure is not counted; otherwise the count grows by one. A new
+    /// stretch begins at `now`. Returns whether the count has reached
+    /// `GIVE_UP_AFTER`.
+    fn failed(&mut self, now: CaptureTime) -> bool {
+        let lasted = self
+            .since
+            .and_then(|since| now.checked_duration_since(since))
+            .is_some_and(|stretch| stretch >= STABLE_AFTER);
+        self.count = if lasted && self.good >= STABLE_FRAMES {
+            0
+        } else {
+            self.count.saturating_add(1).min(GIVE_UP_AFTER)
+        };
+        self.built(now);
+        self.count >= GIVE_UP_AFTER
+    }
+}
+
+/// What a frame under the style changes in the landmark stage besides the
+/// model and the points, lent to `landmark_frame` as one borrow.
+#[derive(Debug, Default)]
+struct Following {
+    /// Capture time of the last frame that called `follow` (the gap rule).
+    /// Written only by such a frame.
+    last_followed: Option<CaptureTime>,
+    /// The frame being planned called `follow`; taken at the clear site.
+    followed: bool,
+    /// The follower may hold a face (a `follow` since the last clear), so
+    /// a loop not under the style writes nothing per frame: one `clear`
+    /// overwrites about 34 kB of filters.
+    holds: bool,
+    /// The landmarker's factory or a landmark run is in progress: a panic
+    /// that finds it set was the stage's own. Set and cleared only by
+    /// [`at_work`]; taken by `Stages::restart`.
+    at_work: bool,
+}
+
+/// Runs `work` with `at_work` set, and clears it after: a panic inside
+/// leaves it set, which is how `Stages::restart` tells the landmark stage's
+/// own panic from any other on the thread.
+fn at_work<T>(at_work: &mut bool, work: impl FnOnce() -> T) -> T {
+    *at_work = true;
+    let done = work();
+    *at_work = false;
+    done
+}
+
 /// The stages one inference thread owns.
 struct Stages<D, F, L, G> {
     make_detector: F,
@@ -78,9 +165,10 @@ struct Stages<D, F, L, G> {
 struct LandmarkStage<L, G> {
     make: G,
     landmarker: Option<L>,
-    /// A `Fatal` build or run: no landmarker is built again in this loop;
-    /// kept across `restart`, as the detector's is.
-    fatal: Option<StageError>,
+    /// A `Fatal` build or run, or the stage closed: no landmarker is built
+    /// again while the style stays on; kept across `restart`, as the
+    /// detector's is, and cleared by `forgive`.
+    fatal: bool,
     /// As the detector's: no build until a capture timeout of capture time
     /// after it began.
     backoff: Option<(CaptureTime, StageError)>,
@@ -88,15 +176,9 @@ struct LandmarkStage<L, G> {
     /// Two faces' points; made once; all zero whenever `landmark_frame` is
     /// not running.
     points: Box<[Points; 2]>,
-    /// Capture time of the last frame that called `follow` (the gap rule).
-    /// Written only by such a frame.
-    last_followed: Option<CaptureTime>,
-    /// The frame being planned called `follow`; taken at the clear site.
-    followed: bool,
-    /// The follower may hold a face (a `follow` since the last clear), so
-    /// a loop not under the style writes nothing per frame: one `clear`
-    /// overwrites about 34 kB of filters.
-    holds: bool,
+    following: Following,
+    /// Kept across `restart`; its count is cleared by `forgive`.
+    failures: Failures,
 }
 
 /// Whether the landmarker can run on this frame.
@@ -105,8 +187,9 @@ enum Ready {
     Yes,
     /// Its build failed on this frame.
     FailedNow(StageError),
-    /// Its build failed for good, or its back-off is running.
-    Unavailable(StageError),
+    /// Its build failed for good, its back-off is running, or the stage was
+    /// closed.
+    Unavailable,
 }
 
 pub(super) fn run<D, F, L, G>(
@@ -153,9 +236,12 @@ fn run_stages<D, F, L, G>(
         }
         let Some(inference) = planned else {
             shared.epoch.fetch_add(1, Ordering::Release);
+            // The landmark stage can only have been at work on a frame, so
+            // its time is the failure's and no clock is read.
+            let at = next.as_ref().ok().map(|frame| frame.stamp().time());
             // The frame's pool slot is free before the status says so.
             drop(next);
-            stages.restart(&mut plan);
+            stages.restart(&mut plan, at);
             shared.update_status(|status| status.inference = InferenceState::Unavailable);
             continue;
         };
@@ -271,7 +357,8 @@ where
         // that did not follow forgets the followed faces (`LandmarkFollower`'s
         // contract: `follow`, `clear`, or both, on every processed frame),
         // and only when the follower may hold one.
-        if !mem::take(&mut self.landmarks.followed) && mem::take(&mut self.landmarks.holds) {
+        let following = &mut self.landmarks.following;
+        if !mem::take(&mut following.followed) && mem::take(&mut following.holds) {
             self.landmarks.follower.clear();
         }
         state
@@ -325,7 +412,14 @@ where
             Err(error) => {
                 self.policy
                     .update(&input(Err(error)), &context.policy, plan);
-                return InferenceState::Failed(error);
+                // Only the landmarker's build gives `Pose` here (the size
+                // check gives `Capture`, the detector `Detect`); the landmark
+                // stage reports no failed state.
+                return if error.stage == Stage::Pose {
+                    InferenceState::Running
+                } else {
+                    InferenceState::Failed(error)
+                };
             }
         };
         let Some(detector) = self.detector.as_mut() else {
@@ -364,25 +458,32 @@ where
 
     /// The checks before the detector runs, in order: the frame's size,
     /// the detector (built when there is none and building is allowed), and
-    /// under the style the landmarker (likewise). `Ok(None)` off the style.
-    /// `Err` is the frame's error: another size, the detector's, or the
-    /// landmarker's build that failed on this frame (an error on the hot
-    /// path, so the frame goes neutral).
+    /// under the style the landmarker (likewise). Every frame off the style
+    /// forgives the landmark stage, whatever its checks give, and is
+    /// `Ok(None)` when they pass. `Err` is the frame's error: another size,
+    /// the detector's, or the landmarker's build that failed on this frame
+    /// (an error on the hot path, so the frame goes neutral).
     fn ready_to_detect(
         &mut self,
         context: &Context,
         settings: Settings,
         stamp: FrameStamp,
     ) -> Result<Option<Ready>, StageError> {
+        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
+        if !styled {
+            self.landmarks.forgive();
+        }
         if stamp.size() != context.size {
             return Err(OTHER_SIZE);
         }
         let (now, timeout) = (stamp.time(), context.limits.capture_timeout);
         self.ensure_detector(now, timeout)?;
-        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
-        match styled.then(|| self.landmarks.ensure(now, timeout)) {
-            Some(Ready::FailedNow(error)) => Err(error),
-            ready => Ok(ready),
+        if !styled {
+            return Ok(None);
+        }
+        match self.landmarks.ensure(now, timeout) {
+            Ready::FailedNow(error) => Err(error),
+            ready => Ok(Some(ready)),
         }
     }
 
@@ -448,13 +549,22 @@ where
         }
     }
 
-    /// After a panic: every stage made again (the detector on the next
-    /// frame) and the plan in hand reset to neutral.
-    fn restart(&mut self, plan: &mut CoverPlan) {
+    /// After a panic on a frame captured at `at` (`None` for a capture
+    /// error): every stage made again (the detector on the next frame) and
+    /// the plan in hand reset to neutral. A panic in the landmarker's
+    /// factory or in a landmark run is one of the stage's counted failures.
+    fn restart(&mut self, plan: &mut CoverPlan, at: Option<CaptureTime>) {
         self.detector = None;
-        // Its fatal error and back-off are kept, as the detector's are.
+        // Its fatal flag, back-off and failures are kept, as the
+        // detector's fatal error and back-off are.
         self.landmarks.landmarker = None;
         self.landmarks.forget();
+        let landmarks = &mut self.landmarks;
+        if mem::take(&mut landmarks.following.at_work)
+            && at.is_some_and(|at| landmarks.failures.failed(at))
+        {
+            landmarks.close();
+        }
         self.tracker = FaceTracker::new();
         self.policy = CoverPolicy::new();
         self.policy.reset(plan);
@@ -472,44 +582,46 @@ where
         LandmarkStage {
             make,
             landmarker: None,
-            fatal: None,
+            fatal: false,
             backoff: None,
             follower: LandmarkFollower::new(),
             points: Box::new([[ZERO_POINT; MESH_POINTS]; 2]),
-            last_followed: None,
-            followed: false,
-            holds: false,
+            following: Following::default(),
+            failures: Failures::default(),
         }
     }
 
     /// Whether a landmarker can run on a frame at `now`, building one when
-    /// there is none and building is allowed: never after a `Fatal` error,
-    /// and not until `wait` of capture time has passed since a back-off
-    /// began. A build's error is `FailedNow` on its own frame only, and is
-    /// kept: `Fatal` for the loop's life, any other as a back-off at `now`.
+    /// there is none and building is allowed: never after a `Fatal` error
+    /// or the stage's closing, and not until `wait` of capture time has
+    /// passed since a back-off began. A build's error is `FailedNow` on its
+    /// own frame only, is not a counted failure, and is kept: `Fatal` while
+    /// the style stays on, any other as a back-off at `now`.
     fn ensure(&mut self, now: CaptureTime, wait: Duration) -> Ready {
-        if let Some(error) = self.fatal {
-            return Ready::Unavailable(error);
+        if self.fatal {
+            return Ready::Unavailable;
         }
         if self.landmarker.is_some() {
             return Ready::Yes;
         }
-        if let Some((at, error)) = self.backoff
+        if let Some((at, _)) = self.backoff
             && now
                 .checked_duration_since(at)
                 .is_some_and(|since| since < wait)
         {
-            return Ready::Unavailable(error);
+            return Ready::Unavailable;
         }
-        match (self.make)() {
+        let make = &mut self.make;
+        match at_work(&mut self.following.at_work, make) {
             Ok(landmarker) => {
                 self.landmarker = Some(landmarker);
                 self.backoff = None;
+                self.failures.built(now);
                 Ready::Yes
             }
             Err(error) => {
                 if error.recovery == Recovery::Fatal {
-                    self.fatal = Some(error);
+                    self.fatal = true;
                 } else {
                     self.backoff = Some((now, error));
                 }
@@ -518,35 +630,58 @@ where
         }
     }
 
-    /// After a run's error, as the detector's `after_detect_error`: `Fatal`
-    /// drops the landmarker for the loop's life; `Restart` drops it and
-    /// starts a back-off at `now`; any other keeps it.
-    fn after_error(&mut self, error: StageError, now: CaptureTime) -> InferenceState {
+    /// After a run's error at `now`: the stage is closed when this failure
+    /// is the one that reaches `GIVE_UP_AFTER`; otherwise, as the
+    /// detector's `after_detect_error`, `Fatal` drops the landmarker while
+    /// the style stays on, `Restart` drops it and starts a back-off at
+    /// `now`, and any other keeps it.
+    fn after_error(&mut self, error: StageError, now: CaptureTime) {
+        if self.failures.failed(now) {
+            self.close();
+            return;
+        }
         match error.recovery {
             Recovery::Fatal => {
                 self.landmarker = None;
-                self.fatal = Some(error);
-                InferenceState::Failed(error)
+                self.fatal = true;
             }
             Recovery::Restart => {
                 self.landmarker = None;
                 self.backoff = Some((now, error));
-                InferenceState::Running
             }
-            Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {
-                InferenceState::Running
-            }
+            Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {}
         }
     }
 
+    /// Closes the stage: no landmarker is built again while the style stays
+    /// on, and every face is blurred (ADR-0004's amendment of 2026-12-05).
+    fn close(&mut self) {
+        self.landmarker = None;
+        self.fatal = true;
+        self.backoff = None;
+        // `warn`, not `error`: the loop keeps covering.
+        tracing::warn!("the face landmark stage keeps failing; faces are blurred");
+    }
+
+    /// Called on every frame off the style: a stored fatal error, a
+    /// back-off and the count are cleared, so the style switched off and on
+    /// builds afresh. The stretch is kept: a landmarker that ran well keeps
+    /// what it earned. Writes three small fields and reads no clock.
+    fn forgive(&mut self) {
+        self.fatal = false;
+        self.backoff = None;
+        self.failures.count = 0;
+    }
+
     /// Forgets every followed face and zeroes the points. Never fails.
+    /// Leaves `at_work` to `Stages::restart`.
     fn forget(&mut self) {
         self.follower.clear();
         self.points
             .iter_mut()
             .for_each(|points| points.fill(ZERO_POINT));
-        self.followed = false;
-        self.holds = false;
+        self.following.followed = false;
+        self.following.holds = false;
     }
 }
 
@@ -573,13 +708,18 @@ where
     L: Landmarks,
     G: FnMut() -> Result<L, StageError>,
 {
-    let error = match ready {
-        Ready::Yes => None,
-        // `FailedNow` returned before the detector ran.
-        Ready::Unavailable(error) | Ready::FailedNow(error) => Some(error),
-    };
-    if let Some(error) = error {
-        return unavailable(policy, frame.input, frame.config, plan, error);
+    match ready {
+        Ready::Yes => {}
+        Ready::Unavailable => {
+            unavailable(policy, frame.input, frame.config, plan);
+            return InferenceState::Running;
+        }
+        // `ready_to_detect` returns it as the frame's error before the
+        // detector runs; were it to arrive, its frame is still neutral.
+        Ready::FailedNow(_) => {
+            policy.reset(plan);
+            return InferenceState::Running;
+        }
     }
     let Some(landmarker) = stage.landmarker.as_mut() else {
         // `ensure` rules this out; the plan must still be written.
@@ -591,60 +731,52 @@ where
         &mut stage.follower,
         landmarker,
         &mut stage.points,
-        &mut stage.last_followed,
-        &mut stage.followed,
-        &mut stage.holds,
+        &mut stage.following,
         frame,
         plan,
     );
     match outcome {
-        Ok(()) => InferenceState::Running,
+        Ok(true) => stage.failures.good_frame(),
+        Ok(false) => {}
         Err(error) => stage.after_error(error, frame.input.stamp.time()),
     }
+    InferenceState::Running
 }
 
-/// The one place that decides what the policy is given and what is
-/// reported while the landmarker is not available (its build failed for
-/// good, or its back-off is running). The landmark model's failure is an
-/// error on the hot path, so ADR-0004's amendment of 2026-12-05 sends the
-/// neutral frame: the policy is given `error`, on every frame under the
-/// style, with a face in it or nobody.
+/// The one place that decides what is planned while the landmarker is not
+/// available (its build failed for good, its back-off is running, or the
+/// stage was closed): no face can have a trusted mask, so every face the
+/// policy finds is covered by a blur, with no mask and no stand (ADR-0004's
+/// amendment of 2026-12-05). The follower is not called; the clear site
+/// frees it.
 fn unavailable(
     policy: &mut CoverPolicy,
     input: &PolicyInput<'_>,
     config: &PolicyConfig,
     plan: &mut CoverPlan,
-    error: StageError,
-) -> InferenceState {
-    let failed = PolicyInput {
-        inference: Err(error),
-        ..*input
+) {
+    let no_answers = MaskReadiness {
+        targets: [None, None],
     };
-    policy.update(&failed, config, plan);
-    InferenceState::Failed(error)
+    policy.observe(input, config, plan).plan(Ok(no_answers));
 }
 
-/// The landmark stage of one frame under the style. `Err`: a run's error or
+/// The landmark stage of one frame under the style. `Ok(gave)`: whether
+/// the model gave landmarks for at least one face. `Err`: a run's error or
 /// a listed target without a track, already given to the policy (the plan
 /// is `Neutral`); the caller passes it to `LandmarkStage::after_error`. The
 /// points are zero again on every way out; a panic inside leaves them to
 /// `Stages::restart`, and the follower's own guard and the policy's token
 /// leave the follower empty and the plan `Neutral`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the stage's fields are lent apart so its landmarker can be borrowed beside them"
-)]
 fn landmark_frame<L: Landmarks>(
     policy: &mut CoverPolicy,
     follower: &mut LandmarkFollower,
     landmarker: &mut L,
     points: &mut [Points; 2],
-    last_followed: &mut Option<CaptureTime>,
-    followed: &mut bool,
-    holds: &mut bool,
+    following: &mut Following,
     frame: &TrackedFrame<'_>,
     plan: &mut CoverPlan,
-) -> Result<(), StageError> {
+) -> Result<bool, StageError> {
     let token = policy.observe(frame.input, frame.config, plan);
     let ids = token.targets();
     let (found, slot_of, count) = match tracks_for(ids, frame.input.inference.unwrap_or(&[])) {
@@ -655,10 +787,10 @@ fn landmark_frame<L: Landmarks>(
         }
     };
     let now = frame.input.stamp.time();
-    if must_clear(*last_followed, now, frame.timeout) {
+    if must_clear(following.last_followed, now, frame.timeout) {
         follower.clear();
     }
-    (*followed, *holds, *last_followed) = (true, true, Some(now));
+    (following.followed, following.holds, following.last_followed) = (true, true, Some(now));
     let pair;
     let targets: &[&FaceTrack] = match found {
         [Some(a), Some(b)] => {
@@ -672,13 +804,17 @@ fn landmark_frame<L: Landmarks>(
         _ => &[],
     };
     let view = frame.view;
-    let run = |crop, out: &mut Points| landmarker.landmarks(view, crop, out);
-    let results = follower.follow(frame.input.stamp, targets, run, points);
-    landmarker.frame_done();
+    let results = at_work(&mut following.at_work, || {
+        let run = |crop, out: &mut Points| landmarker.landmarks(view, crop, out);
+        let results = follower.follow(frame.input.stamp, targets, run, &mut *points);
+        landmarker.frame_done();
+        results
+    });
     let outcome = match results {
         Ok(results) => {
             token.plan(Ok(answers(ids, slot_of, count, &results)));
-            Ok(())
+            let mut listed = results.iter().take(count);
+            Ok(listed.any(|result| matches!(result, Some(Followed::Landmarks(_)))))
         }
         Err(error) => {
             token.plan(Err(error));
@@ -751,6 +887,7 @@ fn answers(
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
     use std::num::NonZeroU8;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -763,13 +900,13 @@ mod tests {
         CaptureErrorKind, CaptureTime, CoverPlan, CoverRegion, CoverStyle, FaceLandmarks,
         FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, LandmarkTarget, MESH_POINTS,
         MaskReadiness, MeshPoint, Observation, PixelPoint, PixelRect, PolicyConfig, PolicyOutput,
-        Recovery, Stage, StageError, TrackId,
+        Recovery, RegionDraw, Stage, StageError, TrackId,
     };
     use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
     use super::{
-        LandmarkStage, POSE_RETRY, Ready, Stages, ZERO_POINT, answers, hand_over, must_clear,
-        run_stages, tracks_for,
+        Failures, GIVE_UP_AFTER, LandmarkStage, POSE_RETRY, Ready, STABLE_FRAMES, Stages,
+        ZERO_POINT, answers, hand_over, must_clear, run_stages, tracks_for,
     };
     use crate::pipeline::handoff::Slot;
     use crate::pipeline::{Context, Detect, Landmarks, Limits, Settings, Shared, catch, lock};
@@ -1129,7 +1266,10 @@ mod tests {
     #[derive(Default)]
     struct Marks {
         fail: Option<StageError>,
+        panic_in_run: bool,
         panic_in_frame_done: bool,
+        /// A face whose crop is centred left of this x is not present.
+        absent_left_of: f32,
     }
 
     impl Landmarks for Marks {
@@ -1142,6 +1282,7 @@ mod tests {
             if let Some(error) = self.fail {
                 return Err(error);
             }
+            assert!(!self.panic_in_run, "scripted panic in the run");
             let ([x, y], _, _) = crop.parts();
             for (i, point) in out.iter_mut().enumerate() {
                 let dx = if i % 2 == 0 { -4.0 } else { 4.0 };
@@ -1152,7 +1293,7 @@ mod tests {
                     z: 0.0,
                 };
             }
-            Ok(5.0)
+            Ok(if x < self.absent_left_of { -5.0 } else { 5.0 })
         }
 
         fn frame_done(&mut self) {
@@ -1194,7 +1335,7 @@ mod tests {
             assert_eq!(bench.frame(millis, &[FACE_1]), PolicyOutput::Covered);
         }
         assert_eq!(bench.faces_held(), ONE_HELD);
-        assert!(bench.stages.landmarks.holds);
+        assert!(bench.stages.landmarks.following.holds);
         bench
     }
 
@@ -1213,15 +1354,12 @@ mod tests {
         let wait = Duration::from_millis(100);
         let at = |millis| CaptureTime::from_duration(Duration::from_millis(millis));
         assert_eq!(stage.ensure(at(0), wait), Ready::FailedNow(POSE_RESTART));
-        assert_eq!(stage.ensure(at(99), wait), Ready::Unavailable(POSE_RESTART));
+        assert_eq!(stage.ensure(at(99), wait), Ready::Unavailable);
         assert_eq!(stage.ensure(at(100), wait), Ready::Yes);
         assert_eq!(stage.ensure(at(101), wait), Ready::Yes);
         stage.landmarker = None;
         assert_eq!(stage.ensure(at(102), wait), Ready::FailedNow(POSE_FATAL));
-        assert_eq!(
-            stage.ensure(at(60_000), wait),
-            Ready::Unavailable(POSE_FATAL)
-        );
+        assert_eq!(stage.ensure(at(60_000), wait), Ready::Unavailable);
         drop(stage);
         assert_eq!(build, 3);
     }
@@ -1290,18 +1428,18 @@ mod tests {
     fn the_clear_site_clears_once_after_a_followed_frame_and_not_again() {
         let mut bench = bench_following_a_face();
         assert!(
-            !bench.stages.landmarks.followed,
+            !bench.stages.landmarks.following.followed,
             "not taken at the clear site"
         );
         // Off the style: the frame is not followed, so the site clears.
         bench.settings = settings();
         assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Covered);
         assert_eq!(bench.faces_held(), NONE_HELD);
-        assert!(!bench.stages.landmarks.holds);
+        assert!(!bench.stages.landmarks.following.holds);
         // Nothing is held, so the next unfollowed frame writes nothing.
         bench.frame(600, &[FACE_1]);
-        assert!(!bench.stages.landmarks.holds);
-        assert!(!bench.stages.landmarks.followed);
+        assert!(!bench.stages.landmarks.following.holds);
+        assert!(!bench.stages.landmarks.following.followed);
     }
 
     #[test]
@@ -1322,7 +1460,7 @@ mod tests {
         marks.panic_in_frame_done = true;
         bench.stages.detector = Some(Faces(vec![detection(face(FACE_1))]));
         assert_eq!(catch(|| bench.deliver(500)), None, "no panic");
-        bench.stages.restart(&mut bench.plan);
+        bench.stages.restart(&mut bench.plan, Some(at(500)));
         bench
     }
 
@@ -1338,9 +1476,9 @@ mod tests {
         // panic, so the follower still held face 1.
         let bench = bench_after_a_panic_in_frame_done();
         assert_eq!(bench.faces_held(), NONE_HELD);
-        let landmarks = &bench.stages.landmarks;
-        assert!(!landmarks.holds && !landmarks.followed);
-        assert!(landmarks.landmarker.is_none());
+        let following = &bench.stages.landmarks.following;
+        assert!(!following.holds && !following.followed);
+        assert!(bench.stages.landmarks.landmarker.is_none());
     }
 
     #[test]
@@ -1392,13 +1530,300 @@ mod tests {
 
     #[test]
     fn an_unavailable_landmarker_leaves_no_followed_face() {
-        // The landmarker failed for good after face 1 was followed. Fails
-        // without the clear: the unavailable frame does not follow.
+        // The landmarker failed for good after face 1 was followed: the
+        // frame is planned with no landmark answers, so face 1 is blurred.
+        // Fails without the clear: the unavailable frame does not follow.
         let mut bench = bench_following_a_face();
         bench.stages.landmarks.landmarker = None;
-        bench.stages.landmarks.fatal = Some(POSE_FATAL);
-        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Neutral);
+        bench.stages.landmarks.fatal = true;
+        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Covered);
+        let region = bench.region_at(FACE_1).map(CoverRegion::draw);
+        assert_eq!(region, Some(RegionDraw::Blur));
         assert_eq!(bench.faces_held(), NONE_HELD);
+    }
+
+    fn at(millis: u64) -> CaptureTime {
+        CaptureTime::from_duration(Duration::from_millis(millis))
+    }
+
+    /// `failures` after a failure at each of `times`, with whether the last
+    /// one closed.
+    fn failed_at(failures: &mut Failures, times: &[u64]) -> bool {
+        times
+            .iter()
+            .fold(false, |_, &millis| failures.failed(at(millis)))
+    }
+
+    /// A stretch built at `start` with `good` good frames.
+    fn stretch(start: u64, good: u8) -> Failures {
+        let mut failures = Failures::default();
+        failures.built(at(start));
+        (0..good).for_each(|_| failures.good_frame());
+        failures
+    }
+
+    #[test]
+    fn the_third_failure_without_a_stable_stretch_closes() {
+        let mut failures = stretch(0, 0);
+        assert!(!failed_at(&mut failures, &[100, 200]));
+        assert_eq!(failures.count, 2);
+        assert!(failures.failed(at(300)));
+        assert_eq!(failures.count, GIVE_UP_AFTER);
+    }
+
+    #[test]
+    fn a_failure_after_a_stable_stretch_is_forgiven_and_counts_nothing() {
+        let mut failures = stretch(0, 0);
+        assert!(!failed_at(&mut failures, &[100, 200]));
+        failures.built(at(300));
+        (0..STABLE_FRAMES).for_each(|_| failures.good_frame());
+        assert!(!failures.failed(at(30_300)));
+        assert_eq!(failures.count, 0);
+        // A new stretch began at the forgiven failure.
+        assert_eq!((failures.since, failures.good), (Some(at(30_300)), 0));
+        assert!(!failed_at(&mut failures, &[30_400, 30_500]));
+        assert!(failures.failed(at(30_600)));
+    }
+
+    #[test]
+    fn exactly_thirty_seconds_and_exactly_ten_good_frames_is_stable() {
+        let mut stable = stretch(1_000, STABLE_FRAMES);
+        stable.count = 2;
+        assert!(!stable.failed(at(31_000)));
+        assert_eq!(stable.count, 0);
+        let mut short = stretch(1_000, STABLE_FRAMES);
+        short.count = 2;
+        let just_short = CaptureTime::from_duration(Duration::from_micros(30_999_999));
+        assert!(short.failed(just_short), "29.999999 s is stable");
+        let mut few = stretch(1_000, STABLE_FRAMES - 1);
+        few.count = 2;
+        assert!(few.failed(at(31_000)), "nine good frames is stable");
+    }
+
+    #[test]
+    fn a_capture_time_that_went_back_is_not_stable() {
+        let mut failures = stretch(40_000, STABLE_FRAMES);
+        assert!(!failures.failed(at(1_000)));
+        assert_eq!(failures.count, 1);
+    }
+
+    #[test]
+    fn a_failure_with_no_stretch_start_counts() {
+        let mut failures = Failures::default();
+        (0..STABLE_FRAMES).for_each(|_| failures.good_frame());
+        assert!(!failures.failed(at(60_000)));
+        assert_eq!(failures.count, 1);
+    }
+
+    #[test]
+    fn built_starts_a_new_stretch_and_keeps_the_count() {
+        let mut failures = stretch(0, 4);
+        assert!(!failures.failed(at(100)));
+        failures.good_frame();
+        failures.built(at(500));
+        assert_eq!(
+            failures,
+            Failures {
+                count: 1,
+                since: Some(at(500)),
+                good: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn the_counters_saturate() {
+        let mut failures = stretch(0, u8::MAX);
+        assert_eq!(failures.good, STABLE_FRAMES);
+        failures.good_frame();
+        assert_eq!(failures.good, STABLE_FRAMES);
+        assert!(failed_at(&mut failures, &[1, 2, 3, 4, 5]));
+        assert_eq!(failures.count, GIVE_UP_AFTER);
+    }
+
+    #[test]
+    fn forgive_clears_the_fatal_flag_the_back_off_and_the_count_and_keeps_the_stretch() {
+        let mut stage = LandmarkStage::new(|| Ok(Marks::default()));
+        stage.fatal = true;
+        stage.backoff = Some((at(100), POSE_RESTART));
+        stage.failures = Failures {
+            count: 2,
+            since: Some(at(100)),
+            good: 7,
+        };
+        stage.forgive();
+        assert!(!stage.fatal);
+        assert_eq!(stage.backoff, None);
+        let kept = Failures {
+            count: 0,
+            since: Some(at(100)),
+            good: 7,
+        };
+        assert_eq!(stage.failures, kept);
+    }
+
+    /// The good frames counted after styled frames at 0 to `last` ms, 100 ms
+    /// apart, with the faces at `xs`, from a landmarker made by `make`.
+    /// `landmark_frame`'s `Ok(gave)` is read through its one consumer,
+    /// `Failures::good_frame`; the build on the first frame starts the
+    /// stretch at 0.
+    fn good_frames(make: MakeMarks, last: u64, xs: &[i32]) -> u8 {
+        let mut bench = Bench::styled();
+        bench.stages.landmarks.make = make;
+        for millis in (0..=last).step_by(100) {
+            assert_eq!(bench.frame(millis, xs), PolicyOutput::Covered);
+        }
+        bench.stages.landmarks.failures.good
+    }
+
+    #[test]
+    fn landmark_frame_gives_true_only_when_a_listed_face_gave_landmarks() {
+        let present: MakeMarks = || Ok(Marks::default());
+        // Frames 0 to 200 ms: the track is not confirmed, no target.
+        assert_eq!(good_frames(present, 200, &[FACE_1]), 0, "no target");
+        // Runs at 300 and 400 ms whose only face is not present.
+        let absent: MakeMarks = || {
+            Ok(Marks {
+                absent_left_of: f32::MAX,
+                ..Marks::default()
+            })
+        };
+        assert_eq!(good_frames(absent, 400, &[FACE_1]), 0, "not present");
+        // Face 1 not present, face 2 present, on the runs at 300 and 400 ms.
+        let one_of_two: MakeMarks = || {
+            Ok(Marks {
+                absent_left_of: 50.0,
+                ..Marks::default()
+            })
+        };
+        let good = good_frames(one_of_two, 400, &[FACE_1, FACE_2]);
+        assert_eq!(good, 2, "one of two faces gave landmarks");
+    }
+
+    /// Marks `bench`'s landmark stage as closed with a back-off and a count.
+    fn close_the_stage(bench: &mut Bench) {
+        let landmarks = &mut bench.stages.landmarks;
+        (landmarks.fatal, landmarks.backoff) = (true, Some((at(0), POSE_RESTART)));
+        landmarks.failures.count = GIVE_UP_AFTER;
+    }
+
+    fn forgiven(bench: &Bench) -> bool {
+        let landmarks = &bench.stages.landmarks;
+        !landmarks.fatal && landmarks.backoff.is_none() && landmarks.failures.count == 0
+    }
+
+    #[test]
+    fn a_frame_off_the_style_forgives_even_when_its_size_or_detector_fails() {
+        // Another size: the frame fails the size check.
+        let mut bench = Bench::new();
+        close_the_stage(&mut bench);
+        bench.context.size = FrameSize::new(64, 36).unwrap();
+        assert_eq!(bench.frame(0, &[FACE_1]), PolicyOutput::Neutral);
+        assert!(forgiven(&bench), "another size");
+        // No detector, and its build fails.
+        let mut bench = Bench::new();
+        close_the_stage(&mut bench);
+        bench.stages.make_detector = || {
+            Err(StageError {
+                stage: Stage::Detect,
+                recovery: Recovery::Restart,
+            })
+        };
+        let state = bench.deliver(0);
+        assert!(matches!(state, Some(super::InferenceState::Failed(_))));
+        assert!(forgiven(&bench), "no detector");
+    }
+
+    #[test]
+    fn closing_logs_one_line() {
+        let mut stage = LandmarkStage::new(|| Ok(Marks::default()));
+        stage.landmarker = Some(Marks::default());
+        stage.backoff = Some((at(100), POSE_RESTART));
+        let text = crate::test_log::captured(|| stage.close());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        assert!(lines[0].contains("WARN"), "{text}");
+        assert!(
+            lines[0].ends_with("the face landmark stage keeps failing; faces are blurred"),
+            "{text}"
+        );
+        assert!(stage.landmarker.is_none() && stage.fatal && stage.backoff.is_none());
+    }
+
+    /// Plans a frame at `millis` with face 1 on `bench` inside the loop's
+    /// `catch`, and on a panic runs the loop's `restart` with the frame's
+    /// time; returns whether it panicked.
+    fn panicked_at(bench: &mut Bench, millis: u64) -> bool {
+        bench.stages.detector = Some(Faces(vec![detection(face(FACE_1))]));
+        let panicked = catch(|| bench.deliver(millis)).is_none();
+        if panicked {
+            bench.stages.restart(&mut bench.plan, Some(at(millis)));
+        }
+        panicked
+    }
+
+    #[test]
+    fn a_panic_in_the_factory_in_a_run_or_in_frame_done_is_counted() {
+        let mut bench = bench_following_a_face();
+        let marks = bench.stages.landmarks.landmarker.as_mut().unwrap();
+        marks.panic_in_run = true;
+        assert!(panicked_at(&mut bench, 500));
+        assert_eq!(bench.stages.landmarks.failures.count, 1, "the run");
+        // The factory: the landmarker was dropped by `restart`.
+        bench.stages.landmarks.make = || panic!("scripted panic in the factory");
+        assert!(panicked_at(&mut bench, 600));
+        assert_eq!(bench.stages.landmarks.failures.count, 2, "the factory");
+        // `frame_done`: a fresh bench, so the count starts from nothing.
+        let mut bench = bench_following_a_face();
+        let marks = bench.stages.landmarks.landmarker.as_mut().unwrap();
+        marks.panic_in_frame_done = true;
+        assert!(panicked_at(&mut bench, 500));
+        let landmarks = &bench.stages.landmarks;
+        assert_eq!(landmarks.failures.count, 1, "frame_done");
+        assert!(!landmarks.following.at_work, "taken by restart");
+    }
+
+    /// A detector that panics on every frame.
+    struct Panics;
+
+    impl Detect for Panics {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+            panic!("scripted detector panic")
+        }
+    }
+
+    #[test]
+    fn a_detector_panic_is_not_counted() {
+        // After frames that ran landmarks: the mark is clear when the
+        // detector runs. A bench of its own type, as `Faces` cannot panic.
+        let mut bench = bench_following_a_face();
+        let mut stages = Stages::new(
+            (|| Ok(Panics)) as fn() -> Result<Panics, StageError>,
+            (|| Ok(Marks::default())) as MakeMarks,
+        );
+        mem::swap(&mut stages.landmarks, &mut bench.stages.landmarks);
+        stages.detector = Some(Panics);
+        bench.camera.deliver(&bench.picture.picture(), at(500));
+        let next = bench.receiver.next_frame(Duration::from_secs(1));
+        let (context, settings) = (&bench.context, bench.settings);
+        assert!(catch(|| stages.plan(context, settings, &next, &mut bench.plan)).is_none());
+        stages.restart(&mut bench.plan, Some(at(500)));
+        assert_eq!(stages.landmarks.failures.count, 0);
+        assert!(!stages.landmarks.fatal);
+    }
+
+    #[test]
+    fn three_panicking_builds_close_the_stage() {
+        let mut bench = Bench::styled();
+        bench.stages.landmarks.make = || panic!("scripted panic in the factory");
+        for millis in [0, 100] {
+            assert!(panicked_at(&mut bench, millis));
+            assert!(!bench.stages.landmarks.fatal, "closed at {millis}");
+        }
+        assert!(panicked_at(&mut bench, 200));
+        assert!(bench.stages.landmarks.fatal, "not closed");
+        // Closed: no build on the next frame, which plans face 1 blurred.
+        assert!(!panicked_at(&mut bench, 300));
     }
 
     /// A detector that finds face 1 and says so on `seen`.
@@ -1484,7 +1909,7 @@ mod tests {
         });
         let landmarks = &stages.landmarks;
         assert_eq!(format!("{:?}", landmarks.follower), NONE_HELD);
-        assert!(!landmarks.holds);
+        assert!(!landmarks.following.holds);
         let points = landmarks.points.iter().flatten();
         assert!(points.copied().all(|point| point == ZERO_POINT));
     }
