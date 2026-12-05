@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Where the host finds its ONNX Runtime library and the YuNet model: at
-//! one fixed place per file inside its own installation, resolved from the
+//! Where the host finds its ONNX Runtime library, the YuNet model and the
+//! face-landmark model: at one fixed place per file inside its own
+//! installation, resolved from the
 //! executable's canonical path, and nowhere else (ADR-0019). Nothing here
 //! reads an environment variable or searches a list of directories, so the
 //! absolute path the loader needs (ADR-0007) has one source.
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use garim_core::{Recovery, Stage, StageError};
 use garim_vision::DetectionRule;
 
-use crate::pipeline::DetectorSource;
+use crate::pipeline::{DetectorSource, LandmarkSource};
 
 /// The bundled YuNet model's file name (`models/MANIFEST.toml`).
 pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
@@ -24,6 +25,18 @@ pub const YUNET_FILE: &str = "face_detection_yunet_2023mar.onnx";
 pub const YUNET_SHA256: [u8; 32] = [
     0x8f, 0x23, 0x83, 0xe4, 0xdd, 0x3c, 0xfb, 0xb4, 0x55, 0x3e, 0xa8, 0x71, 0x81, 0x07, 0xfc, 0x04,
     0x23, 0x21, 0x0d, 0xc9, 0x64, 0xf9, 0xf4, 0x28, 0x06, 0x04, 0x80, 0x4e, 0xd2, 0x55, 0x2f, 0xa4,
+];
+
+/// The bundled face-landmark model's file name (`models/MANIFEST.toml`).
+pub const LANDMARKS_FILE: &str = "face_landmarks_detector.onnx";
+
+/// The bundled face-landmark model's SHA-256, as `models/MANIFEST.toml`
+/// records it. The landmark factory refuses a model file whose digest
+/// differs (ADR-0019, amendment of 2026-12-05); a test checks this value
+/// against the manifest and the file.
+pub const LANDMARKS_SHA256: [u8; 32] = [
+    0x03, 0x25, 0x07, 0x7d, 0xa1, 0x25, 0xfc, 0x52, 0x0c, 0xe0, 0x26, 0xc4, 0x17, 0x69, 0x07, 0x0e,
+    0xf9, 0x9b, 0x79, 0xa2, 0x61, 0xd5, 0x38, 0xa3, 0x4b, 0x4a, 0x6a, 0xb0, 0xe2, 0x5e, 0x91, 0xb2,
 ];
 
 /// Which system's installation layout to resolve.
@@ -59,17 +72,21 @@ impl Layout {
     }
 }
 
-/// The two files of ADR-0019. Absolute when the executable path they were
-/// resolved from is.
+/// The three files of ADR-0019 and its amendment. Absolute when the
+/// executable path they were resolved from is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     /// The ONNX Runtime library, for `garim_vision::runtime::onnx_runtime`.
     pub runtime_library: PathBuf,
     /// The YuNet model file, checked against [`YUNET_SHA256`] before use.
     pub model: PathBuf,
+    /// The face-landmark model file, checked against [`LANDMARKS_SHA256`]
+    /// before use. Always set for an installation; absent only for a
+    /// development start that did not pass `--landmark-model`.
+    pub landmark_model: Option<PathBuf>,
 }
 
-/// The two files for an executable at `exe` under `layout`. Pure: no file
+/// The three files for an executable at `exe` under `layout`. Pure: no file
 /// is read, and the result is built from `exe`'s ancestors (never a `..`
 /// component), so it is as normal as `exe`.
 ///
@@ -100,13 +117,15 @@ pub(crate) fn locate(exe: &Path, layout: Layout) -> Option<Paths> {
             )
         }
     };
+    let models = data.join("models");
     Some(Paths {
         runtime_library: library,
-        model: data.join("models").join("yunet").join(YUNET_FILE),
+        model: models.join("yunet").join(YUNET_FILE),
+        landmark_model: Some(models.join("face_landmarks_detector").join(LANDMARKS_FILE)),
     })
 }
 
-/// The two files of this installation: `std::env::current_exe()`,
+/// The three files of this installation: `std::env::current_exe()`,
 /// canonicalised (a symlinked launcher resolves to the real installation;
 /// on Windows the result is a verbatim `\\?\` path, which `std::fs` and the
 /// library loader accept), then [`locate`] under [`Layout::current`].
@@ -131,6 +150,18 @@ pub(crate) fn detector_source(paths: Paths) -> DetectorSource {
         model_sha256: YUNET_SHA256,
         rule: DetectionRule::default(),
     }
+}
+
+/// The landmark model to build from `paths`, with the bundled model's
+/// digest; `None` when `paths` names no landmark model (a development
+/// start without `--landmark-model`).
+pub(crate) fn landmark_source(paths: &Paths) -> Option<LandmarkSource> {
+    let model = paths.landmark_model.clone()?;
+    Some(LandmarkSource {
+        runtime_library: paths.runtime_library.clone(),
+        model,
+        model_sha256: LANDMARKS_SHA256,
+    })
 }
 
 /// [`installed`] for a given executable path and layout, so the
@@ -298,15 +329,17 @@ mod tests {
             .join(path)
     }
 
-    /// The `sha256` of the manifest's `yunet` entry, by a line scan: the
-    /// first `sha256` line after `name = "yunet"` and before the next
+    /// The `sha256` of the manifest's entry `name`, by a line scan: the
+    /// first `sha256` line after `name = "<name>"` and before the next
     /// `[[model]]`, so an entry without a digest fails here instead of
-    /// taking the next model's.
-    fn manifest_digest() -> [u8; 32] {
+    /// taking the next model's. `lines()` ends lines at "\n" or "\r\n", so
+    /// a Windows checkout with CRLF endings reads the same.
+    fn manifest_digest(name: &str) -> [u8; 32] {
         let manifest = std::fs::read_to_string(repository_file("models/MANIFEST.toml")).unwrap();
+        let quoted = format!("\"{name}\"");
         let hex = manifest
             .lines()
-            .skip_while(|line| line.split('=').map(str::trim).ne(["name", "\"yunet\""]))
+            .skip_while(|line| line.split('=').map(str::trim).ne(["name", quoted.as_str()]))
             .skip(1)
             .take_while(|line| line.trim() != "[[model]]")
             .find_map(|line| line.trim().strip_prefix("sha256"))
@@ -322,13 +355,87 @@ mod tests {
 
     #[test]
     fn the_compiled_hash_equals_the_manifests_and_the_files() {
-        assert_eq!(manifest_digest(), YUNET_SHA256, "the manifest");
+        assert_eq!(manifest_digest("yunet"), YUNET_SHA256, "the manifest");
         let file = std::fs::read(repository_file("models/yunet").join(YUNET_FILE)).unwrap();
         assert_eq!(
             <[u8; 32]>::from(Sha256::digest(&file)),
             YUNET_SHA256,
             "the file"
         );
+    }
+
+    #[test]
+    fn the_compiled_landmark_hash_equals_the_manifests_and_the_files() {
+        assert_eq!(
+            manifest_digest("face_landmarks_detector"),
+            LANDMARKS_SHA256,
+            "the manifest"
+        );
+        let file =
+            std::fs::read(repository_file("models/face_landmarks_detector").join(LANDMARKS_FILE))
+                .unwrap();
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&file)),
+            LANDMARKS_SHA256,
+            "the file"
+        );
+    }
+
+    fn located_landmarks(exe: &str, layout: Layout) -> Option<PathBuf> {
+        locate(Path::new(exe), layout).and_then(|paths| paths.landmark_model)
+    }
+
+    #[test]
+    fn a_mac_bundle_resolves_the_landmark_model() {
+        assert_eq!(
+            located_landmarks(
+                "/Applications/Garim.app/Contents/MacOS/Garim",
+                Layout::MacBundle
+            ),
+            Some(PathBuf::from(
+                "/Applications/Garim.app/Contents/Resources/models/face_landmarks_detector/\
+                 face_landmarks_detector.onnx"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_windows_folder_resolves_the_landmark_model() {
+        assert_eq!(
+            located_landmarks("/Program Files/Garim/garim.exe", Layout::Windows),
+            Some(PathBuf::from(
+                "/Program Files/Garim/models/face_landmarks_detector/face_landmarks_detector.onnx"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_linux_prefix_resolves_the_landmark_model() {
+        assert_eq!(
+            located_landmarks("/usr/bin/garim", Layout::Linux),
+            Some(PathBuf::from(
+                "/usr/share/garim/models/face_landmarks_detector/face_landmarks_detector.onnx"
+            ))
+        );
+    }
+
+    #[test]
+    fn the_installed_landmark_source_uses_the_compiled_digest() {
+        let paths = locate(Path::new("/usr/bin/garim"), Layout::Linux).unwrap();
+        let source = landmark_source(&paths).unwrap();
+        assert_eq!(source.model_sha256, LANDMARKS_SHA256);
+        assert_eq!(Some(source.model), paths.landmark_model);
+        assert_eq!(source.runtime_library, paths.runtime_library);
+    }
+
+    #[test]
+    fn a_development_start_without_the_flag_has_no_landmark_source() {
+        let paths = Paths {
+            runtime_library: PathBuf::from("/lib/ort"),
+            model: PathBuf::from("m.onnx"),
+            landmark_model: None,
+        };
+        assert!(landmark_source(&paths).is_none());
     }
 
     /// `std::fs` reads through the canonical path of the test executable,
@@ -363,6 +470,14 @@ mod tests {
                 }
                 prop_assert!(paths.runtime_library.ends_with(library));
                 prop_assert!(paths.model.ends_with(Path::new("models/yunet").join(YUNET_FILE)));
+                let Some(landmarks) = paths.landmark_model.as_deref() else {
+                    return Err(TestCaseError::fail("no landmark model"));
+                };
+                let normal = !landmarks.components().any(|c| c == Component::ParentDir);
+                let place = Path::new("models/face_landmarks_detector").join(LANDMARKS_FILE);
+                prop_assert!(landmarks.is_absolute(), "{}", landmarks.display());
+                prop_assert!(normal, "{}", landmarks.display());
+                prop_assert!(landmarks.ends_with(&place), "{}", landmarks.display());
             }
         }
     }

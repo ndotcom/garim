@@ -68,11 +68,6 @@ jobs:
           cp -r models dist/models
           # Local downloads; never released (the licence checker skips them).
           rm -rf dist/models/cache dist/models/optional
-          # The landmark model ships from the slice that first loads it;
-          # until then no package carries it (ADR-0019's amendment of
-          # 2026-12-05). The archive's MANIFEST.toml keeps the model's
-          # entry; nothing reads the packaged copy.
-          rm -rf dist/models/face_landmarks_detector
           # The bundled assets' licence texts travel with every copy
           # (Apache-2.0 4(a) for Noto Emoji, OFL-1.1 condition 2 for
           # Pretendard), at the paths THIRD_PARTY.md cites.

@@ -21,9 +21,11 @@
 #   runtime-once  no other file has the runtime library's SHA-256 or a name
 #                 starting with libonnxruntime in any case (the extension
 #                 included)
-#   model-once    the model named in models/MANIFEST.toml's yunet entry is at
-#                 Contents/Resources/models/yunet/<file> with that SHA-256;
-#                 no other file has that hash; no other *.onnx in any case
+#   model-once    for each model of MODELS (yunet, face_landmarks_detector):
+#                 its models/MANIFEST.toml entry names a file and a SHA-256
+#                 (a missing or unusable entry fails), the file is at
+#                 Contents/Resources/models/<model>/<file> with that SHA-256,
+#                 and no other file has that hash; no other *.onnx in any case
 #   plist         the host's plist parses; identifier me.netwalk.garim;
 #                 executable Garim; LSMinimumSystemVersion a version without
 #                 leading zeros; CFBundleVersion digits; the host's and each
@@ -65,12 +67,18 @@ LICENCES=(
     LICENSE
     THIRD_PARTY.md
     models/yunet/LICENSE
+    models/face_landmarks_detector/LICENSE
     assets/fonts/pretendard/OFL.txt
     assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     onnxruntime/LICENSE
     onnxruntime/ThirdPartyNotices.txt
 )
+# The models the bundle carries, by their manifest names, each at
+# Contents/Resources/models/<name>/. A fixed list rather than every entry of
+# the manifest: an entry can exist before the slice that first loads its
+# model packages it (ADR-0019's amendment of 2026-12-05).
+MODELS=(yunet face_landmarks_detector)
 APP_ID=me.netwalk.garim
 EXTENSION_ID=me.netwalk.garim.camera-extension
 EXECUTABLE=Garim
@@ -186,12 +194,12 @@ hash_of() {
         [[ ${FILES[i]} != "$1" ]] || { echo "${HASHES[i]}"; return; }
     done
 }
-# each_with_hash <hash> <function>: calls <function> <path> for every file
-# with that SHA-256.
+# each_with_hash <hash> <function> [arguments...]: calls <function> <path>
+# [arguments...] for every file with that SHA-256.
 each_with_hash() {
     local i
     for ((i = 0; i < ${#FILES[@]}; i++)); do
-        [[ -z $1 || ${HASHES[i]} != "$1" ]] || "$2" "${FILES[i]}"
+        [[ -z $1 || ${HASHES[i]} != "$1" ]] || "$2" "${FILES[i]}" "${@:3}"
     done
 }
 # each_named <find arguments...>: the bundle's paths find selects,
@@ -245,43 +253,49 @@ rule_runtime_once() {
 # shellcheck disable=SC2317 # called by name through each_with_hash
 runtime_copy() { [[ $1 == "$runtime" ]] || fail runtime-once "$(rel "$1") has the runtime library's SHA-256"; }
 
-# manifest_entry <key>: the value of <key> in the manifest's yunet entry,
-# read as crates/garim-app/src/install.rs reads it: lines without their
-# carriage return, the first line starting with <key> after `name = "yunet"`
-# and before the next [[model]] (a commented line starts with # and is never
-# it).
+# manifest_entry <name> <key>: the value of <key> in the manifest's entry
+# <name>, read as crates/garim-app/src/install.rs reads it: lines without
+# their carriage return, the first line starting with <key> after
+# `name = "<name>"` and before the next [[model]] (a commented line starts
+# with # and is never it).
 manifest_entry() {
-    awk -v key="$1" '
+    awk -v name="\"$1\"" -v key="$2" '
         function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
         { sub(/\r$/, "") }
         inside && trim($0) == "[[model]]" { exit }
         inside && index(trim($0), key) == 1 { split($0, part, "\""); print part[2]; exit }
-        !inside { n = split($0, kv, "="); if (n == 2 && trim(kv[1]) == "name" && trim(kv[2]) == "\"yunet\"") inside = 1 }
+        !inside { n = split($0, kv, "="); if (n == 2 && trim(kv[1]) == "name" && trim(kv[2]) == name) inside = 1 }
     ' "$manifest"
 }
 
-MODEL_PLACE=""
 rule_model_once() {
-    local name hash path
-    name=$(manifest_entry file)
-    hash=$(manifest_entry sha256)
-    if [[ ! $hash =~ ^[0-9a-f]{64}$ || ! $name =~ ^[A-Za-z0-9._-]+$ ]]; then
-        fail model-once "the manifest's yunet entry has no usable file and sha256"
-        return
-    fi
-    MODEL_PLACE=$contents/Resources/models/yunet/$name
-    if [[ ! -f $MODEL_PLACE ]]; then
-        fail model-once "no $(rel "$MODEL_PLACE")"
-    elif [[ $(hash_of "$MODEL_PLACE") != "$hash" ]]; then
-        fail model-once "$(rel "$MODEL_PLACE") does not have the manifest's SHA-256"
-    fi
-    each_with_hash "$hash" model_copy
+    local model file hash place places=() path
+    for model in "${MODELS[@]}"; do
+        file=$(manifest_entry "$model" file)
+        hash=$(manifest_entry "$model" sha256)
+        if [[ ! $hash =~ ^[0-9a-f]{64}$ || ! $file =~ ^[A-Za-z0-9._-]+$ ]]; then
+            fail model-once "the manifest's $model entry has no usable file and sha256"
+            continue
+        fi
+        place=$contents/Resources/models/$model/$file
+        places+=("$place")
+        if [[ ! -f $place ]]; then
+            fail model-once "no $(rel "$place")"
+        elif [[ $(hash_of "$place") != "$hash" ]]; then
+            fail model-once "$(rel "$place") does not have the manifest's SHA-256"
+        fi
+        each_with_hash "$hash" model_copy "$place" "$model"
+    done
+    # Once, after every model, so that one model's file is not taken for a
+    # stray .onnx beside another's.
     while IFS= read -r -d '' path; do
-        [[ $path == "$MODEL_PLACE" ]] || fail model-once "$(rel "$path"): an .onnx file outside the model's place"
+        for place in ${places[@]+"${places[@]}"}; do [[ $path != "$place" ]] || continue 2; done
+        fail model-once "$(rel "$path"): an .onnx file outside the models' places"
     done < <(each_named -iname '*.onnx')
 }
+# model_copy <path> <the model's place> <model>
 # shellcheck disable=SC2317 # called by name through each_with_hash
-model_copy() { [[ $1 == "$MODEL_PLACE" ]] || fail model-once "$(rel "$1") has the model's SHA-256"; }
+model_copy() { [[ $1 == "$2" ]] || fail model-once "$(rel "$1") has the $3 model's SHA-256"; }
 
 rule_plist() {
     local minimum version plist xml

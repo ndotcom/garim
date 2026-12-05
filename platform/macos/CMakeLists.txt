@@ -74,7 +74,8 @@ set_target_properties(Garim PROPERTIES
   XCODE_EMBED_PLUGINS_PATH ../Library/SystemExtensions)
 
 # The host bundle (ADR-0019): the cargo-built host, the ONNX Runtime library,
-# the model, the licences and this extension, assembled by
+# the two models (YuNet and the face landmarks), the licences and this
+# extension, assembled by
 # scripts/bundle-host.sh into build/HostBundle/Garim.app and checked by
 # scripts/check-bundle.sh. Unsigned; not part of the default build, so
 # scripts/build.sh and the tool bundle above are unchanged. Configuring with

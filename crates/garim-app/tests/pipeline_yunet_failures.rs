@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real detector's factory when ONNX Runtime cannot be loaded: every
 //! frame is neutral, the failure is `Fatal`, and the factory is not called
-//! again. Kept apart from `pipeline_yunet.rs` because these tests need the
-//! runtime never to have loaded in their process; they need no library.
+//! again; and the landmark factory's failure in the same case. Kept apart
+//! from `pipeline_yunet.rs` because these tests need the runtime never to
+//! have loaded in their process; they need no library.
 //! They run at a size the detector accepts, so a runtime loaded by mistake
 //! would show as `FaceNotFound`, not as a size refusal.
 //! With the two telemetry switches unset, every test here fails at the
@@ -23,8 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use garim_app::install::YUNET_SHA256;
-use garim_app::pipeline::{DetectorSource, InferenceState, yunet_factory};
+use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
+use garim_app::pipeline::{
+    DetectorSource, InferenceState, LandmarkSource, landmark_factory, yunet_factory,
+};
 use garim_core::{FaceLostSetting, FrameSize, Recovery, Stage, StageError};
 use garim_vision::{DetectionRule, YunetDetector};
 use support::*;
@@ -97,4 +100,21 @@ fn a_relative_runtime_path_ends_in_neutral() {
 #[test]
 fn a_file_that_is_not_a_library_ends_in_neutral() {
     assert_neutral_and_built_once(with_library(crate_file("Cargo.toml")));
+}
+
+/// The landmark factory shares the detector's runtime load and gives its
+/// own stage when that fails.
+#[test]
+fn a_missing_runtime_is_fatal_for_pose() {
+    let source = LandmarkSource {
+        runtime_library: crate_file("no-such-onnxruntime-library"),
+        model: crate_file("../../models/face_landmarks_detector/face_landmarks_detector.onnx"),
+        model_sha256: LANDMARKS_SHA256,
+    };
+    let built = landmark_factory(source)().map(drop);
+    let expected = StageError {
+        stage: Stage::Pose,
+        recovery: Recovery::Fatal,
+    };
+    assert_eq!(built, Err(expected));
 }

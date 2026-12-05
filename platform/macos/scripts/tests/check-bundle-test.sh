@@ -32,7 +32,9 @@ trap cleanup EXIT
 failures=0
 extension_name=me.netwalk.garim.camera-extension
 model_name=fixture_model.onnx
-licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE
+landmark_name=fixture_landmarks.onnx
+landmark_place=models/face_landmarks_detector
+licences=(LICENSE THIRD_PARTY.md models/yunet/LICENSE models/face_landmarks_detector/LICENSE
     assets/fonts/pretendard/OFL.txt assets/covers/emoji/LICENSE
     assets/covers/emoji/LICENSE-2.0.txt
     onnxruntime/LICENSE onnxruntime/ThirdPartyNotices.txt)
@@ -83,8 +85,17 @@ exe "$bin/main-rpath" arm64 13.0 "$bin/libextra.dylib" -Wl,-rpath,@executable_pa
 
 printf 'not a model: a fixture for check-bundle-test.sh\n' >"$bin/$model_name"
 model_hash=$(shasum -a 256 "$bin/$model_name" | cut -d' ' -f1)
+# The second model's bytes differ from the first's, so each hash names one file.
+printf 'not a landmark model: a fixture for check-bundle-test.sh\n' >"$bin/$landmark_name"
+landmark_hash=$(shasum -a 256 "$bin/$landmark_name" | cut -d' ' -f1)
 
-# The commented entry ahead of the real one must not be read.
+# The commented entry ahead of the real ones must not be read. The landmark
+# entry comes first, as in the real manifest.
+yunet_entry="[[model]]
+name    = \"yunet\"
+license = \"MIT\"
+file    = \"$model_name\"
+sha256  = \"$model_hash\""
 manifest=$tmp/MANIFEST.toml
 cat >"$manifest" <<EOF
 # [[model]]
@@ -93,11 +104,16 @@ cat >"$manifest" <<EOF
 # sha256   = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [[model]]
-name    = "yunet"
-license = "MIT"
-file    = "$model_name"
-sha256  = "$model_hash"
+name    = "face_landmarks_detector"
+license = "Apache-2.0"
+file    = "$landmark_name"
+sha256  = "$landmark_hash"
+
+$yunet_entry
 EOF
+# The same manifest without the landmark entry.
+no_landmark_manifest=$tmp/no-landmark-MANIFEST.toml
+printf '%s\n' "$yunet_entry" >"$no_landmark_manifest"
 
 # write_plist <file> <identifier> <executable> <build number>
 write_plist() {
@@ -127,11 +143,13 @@ echo 'fixture notices' >"$runtime_dir/ThirdPartyNotices.txt"
 
 good=$tmp/good/Garim.app
 mkdir -p "$good/Contents/MacOS" "$good/Contents/Frameworks" \
-    "$good/Contents/Resources/models/yunet" "$good/Contents/Library/SystemExtensions"
+    "$good/Contents/Resources/models/yunet" "$good/Contents/Resources/$landmark_place" \
+    "$good/Contents/Library/SystemExtensions"
 cp "$host_plist" "$good/Contents/Info.plist"
 cp "$bin/main" "$good/Contents/MacOS/Garim"
 cp "$bin/runtime" "$good/Contents/Frameworks/libonnxruntime.dylib"
 cp "$bin/$model_name" "$good/Contents/Resources/models/yunet/$model_name"
+cp "$bin/$landmark_name" "$good/Contents/Resources/$landmark_place/$landmark_name"
 for f in "${licences[@]}"; do
     mkdir -p "$(dirname "$good/Contents/Resources/licenses/$f")"
     echo "fixture stand-in for $f" >"$good/Contents/Resources/licenses/$f"
@@ -274,6 +292,61 @@ fresh a_model_named_otherwise_fails
 mv "$app/Contents/Resources/models/yunet/$model_name" "$app/Contents/Resources/models/yunet/other.onnx"
 run_check
 verdict a_model_named_otherwise_fails 1 'check-bundle: model-once:'
+
+# The second model, the face landmarks: each verdict names its own place
+# and never the first model's.
+fresh the_landmark_model_at_its_place_passes
+run_check
+verdict the_landmark_model_at_its_place_passes 0 '!check-bundle: model-once:'
+
+fresh a_missing_landmark_model_fails
+rm "$app/Contents/Resources/$landmark_place/$landmark_name"
+run_check
+verdict a_missing_landmark_model_fails 1 \
+    "check-bundle: model-once: no Contents/Resources/$landmark_place/$landmark_name" '!models/yunet'
+
+fresh a_landmark_model_with_a_wrong_hash_fails
+printf 'X' | dd of="$app/Contents/Resources/$landmark_place/$landmark_name" bs=1 seek=0 conv=notrunc 2>/dev/null
+run_check
+verdict a_landmark_model_with_a_wrong_hash_fails 1 \
+    "check-bundle: model-once: Contents/Resources/$landmark_place/$landmark_name does not have" '!models/yunet'
+
+fresh a_third_onnx_file_fails
+echo third >"$app/Contents/Resources/$landmark_place/third.onnx"
+run_check
+verdict a_third_onnx_file_fails 1 \
+    "check-bundle: model-once: Contents/Resources/$landmark_place/third.onnx: an .onnx file outside" '!models/yunet'
+
+fresh the_landmark_models_bytes_at_a_second_place_fail
+cp "$bin/$landmark_name" "$app/Contents/Resources/landmarks.bin"
+run_check
+verdict the_landmark_models_bytes_at_a_second_place_fail 1 \
+    "check-bundle: model-once: Contents/Resources/landmarks.bin has the face_landmarks_detector model's SHA-256" \
+    '!models/yunet' '!yunet model'
+
+fresh a_missing_landmark_licence_fails
+rm "$app/Contents/Resources/licenses/$landmark_place/LICENSE"
+run_check
+verdict a_missing_landmark_licence_fails 1 \
+    "check-bundle: licences: Contents/Resources/licenses/$landmark_place/LICENSE is missing" '!models/yunet'
+
+fresh a_manifest_without_the_landmark_entry_fails
+status=0
+out=$("$check" "$app" --manifest "$no_landmark_manifest" 2>&1) || status=$?
+verdict a_manifest_without_the_landmark_entry_fails 1 \
+    "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
+    '!yunet entry' '!models/yunet'
+
+# An unusable entry of one model does not stop the check of the next one.
+fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
+printf '[[model]]\nname    = "face_landmarks_detector"\nfile    = "%s"\nsha256  = "%s"\n' \
+    "$landmark_name" "$landmark_hash" >"$tmp/landmark-only-MANIFEST.toml"
+printf 'X' | dd of="$app/Contents/Resources/$landmark_place/$landmark_name" bs=1 seek=0 conv=notrunc 2>/dev/null
+status=0
+out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || status=$?
+verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
+    "the manifest's yunet entry has no usable file and sha256" \
+    "Contents/Resources/$landmark_place/$landmark_name does not have"
 
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
