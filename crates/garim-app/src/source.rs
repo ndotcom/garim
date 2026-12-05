@@ -84,7 +84,10 @@ use crate::install::{self, DETECT_FATAL, Paths};
 use crate::keeper::{
     CameraChoice, Listing, LoopSignals, LoopSource, RetryCause, RetryHandle, Started,
 };
-use crate::pipeline::{self, DetectorSource, Limits, Pipeline, Preview, yunet_factory};
+use crate::pipeline::{
+    self, DetectorSource, LandmarkSource, Limits, Pipeline, Preview, landmark_factory_or_none,
+    yunet_factory,
+};
 
 /// The size every frame is captured, composed and sent at: Garim Camera's
 /// one stream size (ADR-0011). Provisional with [`FPS`]: a camera's own
@@ -141,6 +144,10 @@ pub struct Source<C: Capture, M> {
     capture: C,
     /// From the paths given, or the installation's (`install::installed`).
     detector: Result<DetectorSource, StageError>,
+    /// The face-landmark model, from the same paths; `None` when they name
+    /// none or could not be found, and then every landmarker build of the
+    /// loop fails. Read only by `start`.
+    landmarks: Option<LandmarkSource>,
     /// Decoded once (`artwork::load`'s doc: once per process).
     artwork: Result<BundledArtwork, StageError>,
     make_camera: M,
@@ -224,6 +231,7 @@ impl<C: Capture, M> Source<C, M> {
         Source {
             capture,
             detector,
+            landmarks: None,
             artwork,
             make_camera,
             watch: None,
@@ -406,15 +414,16 @@ impl RealSource {
     /// process: each call makes, and keeps, another watch. Reader demand is
     /// off ([`Source::with_reader_demand`] turns it on).
     pub fn new(paths: Option<Paths>) -> RealSource {
-        let detector = paths
-            .map_or_else(install::installed, Ok)
-            .map(install::detector_source);
-        let source: RealSource = Source::from_parts(
+        let paths = paths.map_or_else(install::installed, Ok);
+        let landmarks = paths.as_ref().ok().and_then(install::landmark_source);
+        let detector = paths.map(install::detector_source);
+        let mut source: RealSource = Source::from_parts(
             SystemCapture,
             detector,
             artwork::load(),
             garim_vcam::system_camera,
         );
+        source.landmarks = landmarks;
         match garim_vcam::system_reader_watch() {
             // One per process, and kept until exit by the watch's own
             // contract, so leaking loses nothing; it also means the
@@ -487,6 +496,7 @@ where
             size,
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
+            landmark_factory_or_none(self.landmarks.clone()),
             cover_factory(self.artwork.clone(), size),
             settings,
             self.limits,

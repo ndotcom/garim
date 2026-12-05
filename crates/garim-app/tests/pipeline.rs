@@ -1441,6 +1441,7 @@ fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
         size(),
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
+        || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
         limits,
@@ -1467,6 +1468,7 @@ fn start_refuses_limits_whose_refresh_is_zero() {
         size(),
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
+        || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
         limits,
@@ -3432,4 +3434,648 @@ fn a_resent_show_as_is_frame_is_still_reported_as_show_as_is() {
         assert_eq!(sent.policy, as_is);
         assert_eq!(sent.bytes, shown.bytes);
     }
+}
+
+// The face-landmark stage under the health-mask style's hold. The switch is
+// off everywhere in the product; these tests turn it on through
+// `Settings.render` (`mask_hold_settings`). The scripted landmarker records
+// every crop it is handed, so a test sees whether the follower started a
+// face from its detection or followed it from its last points.
+
+/// A harness under the mask hold.
+fn mask_hold(setup: Setup) -> Harness {
+    Setup {
+        settings: mask_hold_settings(),
+        ..setup
+    }
+    .start()
+}
+
+/// The time of frame `n` in the landmark tests: 100 ms apart from 100 ms.
+fn time_of(n: u32) -> u64 {
+    100 * u64::from(n)
+}
+
+/// The first frame whose face A has a landmark run: the tracker confirms
+/// a track over 0.3 s of detections, and the cover policy lists only
+/// confirmed tracks as landmark targets.
+const FIRST_RUN: u32 = 4;
+
+/// Sends the start-up frame and frames 1 to `last` with face A, each
+/// covered, under a paced harness; face A has runs from [`FIRST_RUN`].
+fn followed_through(harness: &mut Harness, last: u32) {
+    harness.next();
+    for n in 1..=last {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    assert_eq!(
+        harness.landmarker.crops_of(last).len(),
+        1,
+        "no run on {last}"
+    );
+}
+
+/// The one crop of frame `n`.
+fn crop_of(harness: &Harness, n: u32) -> Crop {
+    let crops = harness.landmarker.crops_of(n);
+    assert_eq!(crops.len(), 1, "frame {n}: {crops:?}");
+    crops[0]
+}
+
+/// Delivers frames with face A from `first` on, 100 ms apart from
+/// `millis`, until one has a landmark run, and returns that run's crop.
+fn first_crop_from(harness: &mut Harness, first: u32, millis: u64) -> Crop {
+    for (k, n) in (first..first + 20).enumerate() {
+        harness.send(n, millis + 100 * k as u64);
+        if let Some(crop) = harness.landmarker.crops_of(n).first() {
+            return *crop;
+        }
+    }
+    panic!("no landmark run after frame {first}");
+}
+
+/// Delivers frame `n` and waits for its own pair to be sent, skipping
+/// capture-timeout frames.
+fn sent_frame(harness: &mut Harness, n: u32, millis: u64) -> Sent {
+    harness.deliver(n, millis);
+    harness.next_matching(|sent| frame_number(&sent.bytes) == Some(n))
+}
+
+/// The next frame the policy planned neutral, skipping capture-timeout
+/// frames.
+fn next_policy_neutral(harness: &mut Harness) -> Sent {
+    harness.next_matching(|sent| sent.fallback == Some(Fallback::NeutralPolicy))
+}
+
+#[test]
+fn mask_hold_follows_cover_policy_when_landmarks_return_nothing() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|_| LandmarkStep::Absent),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=8 {
+        let sent = harness.send(n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}");
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    assert_eq!(harness.landmarker.calls(), u64::from(8 - FIRST_RUN + 1));
+}
+
+#[test]
+fn mask_hold_sends_neutral_frame_when_landmarks_error_or_time_out() {
+    // Frame 4's run fails (`Retry`); frame 5's never returns. Frame 5 is
+    // delivered while the detector holds frame 4, so no capture timeout
+    // comes between them.
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == FIRST_RUN {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        landmarks: script(|n| match n {
+            FIRST_RUN => LandmarkStep::Fail(POSE_RETRY),
+            5 => LandmarkStep::Hold,
+            _ => LandmarkStep::Present,
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    });
+    for n in 1..FIRST_RUN {
+        assert!(covered(
+            &sent_frame(&mut harness, n, time_of(n)),
+            n,
+            face_a()
+        ));
+    }
+    harness.skip_sent();
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.detector.wait_held(1);
+    harness.deliver(5, time_of(5));
+    harness.detector.release();
+    // The error: neutral at once, the frame's own pair.
+    let sent = next_policy_neutral(&mut harness);
+    assert!(is_neutral(&sent), "{sent:?}");
+    // The hung run: no new plan; neutral at the output limit, as nothing
+    // sent since the error may be sent again.
+    harness.landmarker.wait_held(1);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{sent:?}");
+        assert_eq!(frame_number(&sent.bytes), None);
+    }
+    // The run after the error starts again from the detection.
+    assert!(crop_of(&harness, 5).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_held_frame_behind_a_hung_landmark_run_ends_at_the_bound() {
+    // The detector holds frame 3 until frame 4 waits in the capture's
+    // mailbox, so no capture timeout comes between frame 3's send and
+    // frame 4's hung run.
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == 3 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        landmarks: script(|_| LandmarkStep::Hold),
+        limits: WATCHDOG,
+        ..Setup::default()
+    });
+    for n in 1..=2 {
+        sent_frame(&mut harness, n, time_of(n));
+    }
+    harness.deliver(3, time_of(3));
+    harness.detector.wait_held(1);
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.detector.release();
+    let held = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(3));
+    assert!(covered(&held, 3, face_a()), "{held:?}");
+    harness.landmarker.wait_held(1);
+    // Frame 3 is sent again until it is older than the bound by its
+    // capture; never frame 4.
+    let (again, resent) = harness.next_resent();
+    assert!(resent, "{again:?}");
+    assert_eq!(again.bytes, held.bytes);
+    harness.set_clock(time_of(3) + 1001);
+    harness.skip_sent();
+    harness.next_matching(is_neutral);
+    for _ in 0..2 {
+        assert!(is_neutral(&harness.next()));
+    }
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+}
+
+#[test]
+fn under_the_mask_hold_every_target_gets_one_landmark_run_each_frame() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|_| Step::Faces([Some(face_a()), Some(face_b())])),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=7 {
+        harness.send(n, time_of(n));
+    }
+    for n in FIRST_RUN..=7 {
+        let crops = harness.landmarker.crops_of(n);
+        assert_eq!(crops.len(), 2, "frame {n}: {crops:?}");
+        assert_ne!(
+            crops[0].centre, crops[1].centre,
+            "frame {n}: one face run twice"
+        );
+    }
+}
+
+/// Faces A and B, and a third face on the left, in every frame.
+struct ThreeFaces(Vec<Detection>);
+
+impl Detect for ThreeFaces {
+    fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        Ok(&self.0)
+    }
+}
+
+#[test]
+fn under_the_mask_hold_a_third_face_gets_no_run_of_its_own() {
+    let third = rect(16, 30, 12);
+    let make = move || {
+        Ok(ThreeFaces(
+            [face_a(), face_b(), third].map(detection).to_vec(),
+        ))
+    };
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start_with_detector(make);
+    harness.next();
+    for n in 1..=7 {
+        let sent = harness.send(n, time_of(n));
+        assert_eq!(bare_pixels(&sent, n, third), 0, "frame {n}");
+    }
+    for n in FIRST_RUN..=7 {
+        assert_eq!(harness.landmarker.crops_of(n).len(), 2, "frame {n}");
+    }
+}
+
+#[test]
+fn a_neutral_frame_under_the_mask_hold_runs_no_landmarks() {
+    // Frame 5 holds more faces than the tracker takes: the tracker refuses
+    // it, and the policy plans it, and the frames of one grace period
+    // after it, neutral.
+    let (seen, refused) = mpsc::channel();
+    let make = move || {
+        Ok(Crowd {
+            crowded: 5,
+            seen: seen.clone(),
+            out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+        })
+    };
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start_with_detector(make);
+    harness.next();
+    for n in 1..=4 {
+        harness.send(n, time_of(n));
+    }
+    assert_eq!(harness.landmarker.crops_of(FIRST_RUN).len(), 1);
+    for n in 5..=6 {
+        let sent = harness.send(n, time_of(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+        assert!(harness.landmarker.crops_of(n).is_empty(), "frame {n}");
+    }
+    refused.recv_timeout(GUARD).unwrap();
+}
+
+#[test]
+fn the_landmarker_is_built_on_the_first_frame_under_the_style() {
+    let mut harness = mask_hold(Setup::default());
+    harness.next();
+    harness.send(1, time_of(1));
+    assert_eq!(harness.landmarker.builds(), 1);
+    assert_eq!(harness.landmarker.calls(), 0, "a run before any target");
+}
+
+#[test]
+fn the_switch_without_the_mask_style_and_the_style_without_the_switch_build_no_landmarker() {
+    let mut switch_only = mask_hold_settings();
+    switch_only.render.style = garim_core::CoverStyle::WholeFace;
+    let mut style_only = mask_hold_settings();
+    style_only.render.mask_hold = false;
+    for settings in [switch_only, style_only] {
+        let mut harness = Setup {
+            settings,
+            ..Setup::default()
+        }
+        .start();
+        harness.next();
+        for n in 1..=6 {
+            assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
+        }
+        assert_eq!(harness.landmarker.builds(), 0, "{settings:?}");
+    }
+}
+
+#[test]
+fn a_frame_of_another_size_or_without_a_detector_builds_no_landmarker() {
+    let small = FrameSize::new(64, 36).unwrap();
+    let mut other_size = mask_hold(Setup {
+        capture_size: small,
+        ..Setup::default()
+    });
+    other_size.next();
+    other_size.deliver_from(1, 0, small);
+    assert!(is_neutral(&other_size.next()));
+    assert_eq!(other_size.landmarker.builds(), 0);
+
+    let mut no_detector = mask_hold(Setup {
+        detector_builds: script(|_| Some(DETECT_RESTART)),
+        ..Setup::default()
+    });
+    no_detector.next();
+    assert!(is_neutral(&no_detector.send(1, 0)));
+    assert_eq!(no_detector.landmarker.builds(), 0);
+}
+
+#[test]
+fn the_frame_on_which_the_landmarker_build_fails_is_neutral() {
+    let mut harness = mask_hold(Setup {
+        landmarker_builds: script(|_| Some(POSE_RESTART)),
+        ..Setup::default()
+    });
+    harness.next();
+    let sent = harness.send(1, time_of(1));
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(harness.landmarker.builds(), 1);
+    // The build runs before the detector, and the frame goes no further.
+    assert_eq!(harness.detector.calls(), 0);
+    let status = harness.wait_status(|status| status.sent == 2);
+    assert_eq!(status.inference, InferenceState::Failed(POSE_RESTART));
+}
+
+#[test]
+fn an_unavailable_landmarker_sends_neutral_on_every_frame_under_the_style_also_with_nobody() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n <= 4 || n == 9 {
+                one(face_a())
+            } else {
+                NOTHING
+            }
+        }),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=8 {
+        let sent = harness.send(n, time_of(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+        // Each frame reports the same state, so the status log
+        // (`status::log_change`, which logs a change) has one line for it.
+        let status = harness.wait_status(|status| {
+            status.sent == u64::from(n) + 1 && matches!(status.inference, InferenceState::Failed(_))
+        });
+        assert_eq!(
+            status.inference,
+            InferenceState::Failed(POSE_FATAL),
+            "frame {n}"
+        );
+    }
+    assert_eq!(harness.landmarker.builds(), 1);
+    // Off the style the loop covers as it does without landmarks.
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    assert!(covered(&harness.send(9, time_of(9)), 9, face_a()));
+}
+
+#[test]
+fn a_fatal_landmark_build_is_not_retried_in_this_loop() {
+    let mut harness = mask_hold(Setup {
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..Setup::default()
+    });
+    harness.next();
+    for (n, millis) in [(1, 100), (2, 200), (3, 31_000), (4, 62_000)] {
+        assert!(is_neutral(&harness.send(n, millis)));
+    }
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn a_panic_does_not_retry_a_fatal_landmark_build() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| if n == 2 { Step::Panic } else { one(face_a()) }),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        limits: WATCHDOG,
+        ..Setup::default()
+    });
+    harness.deliver(1, time_of(1));
+    harness.next_matching(|sent| sent.fallback == Some(Fallback::NeutralPolicy));
+    harness.deliver(2, time_of(2));
+    harness.detector.wait_frame(2);
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    harness.deliver(3, time_of(3));
+    harness.detector.wait_frame(3);
+    harness.wait_status(|status| status.inference == InferenceState::Failed(POSE_FATAL));
+    assert_eq!(harness.detector.builds(), 2, "the panic did not restart");
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn a_landmarker_that_restarts_on_every_frame_is_rebuilt_at_most_once_per_capture_timeout() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|_| LandmarkStep::Fail(POSE_RESTART)),
+        ..Setup::default()
+    });
+    followed_through_failing(&mut harness);
+    // Without a landmarker every frame is neutral, until a capture timeout
+    // of capture time after the restart.
+    for n in 5..=6 {
+        assert!(is_neutral(&harness.send(n, time_of(n))), "frame {n}");
+        assert_eq!(harness.landmarker.builds(), 1);
+    }
+    harness.send(7, time_of(FIRST_RUN) + 30_000);
+    assert_eq!(harness.landmarker.builds(), 2);
+}
+
+/// Frames 1 to 3 covered, then frame 4's run, which fails: neutral.
+fn followed_through_failing(harness: &mut Harness) {
+    harness.next();
+    for n in 1..FIRST_RUN {
+        assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
+    }
+    assert!(is_neutral(&harness.send(FIRST_RUN, time_of(FIRST_RUN))));
+    assert_eq!(harness.landmarker.calls(), 1);
+}
+
+#[test]
+fn a_panic_in_the_landmark_run_sends_neutral_and_the_landmarker_is_rebuilt() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::PanicInRun
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    });
+    for n in 1..FIRST_RUN {
+        sent_frame(&mut harness, n, time_of(n));
+    }
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.landmarker.wait_frame(FIRST_RUN);
+    harness.skip_sent();
+    // A frame sent again before the panic may come first; none after it.
+    harness.next_matching(is_neutral);
+    assert!(
+        !harness.next_resent().1,
+        "frame 3 was sent again after the panic"
+    );
+    let sent = sent_frame(&mut harness, 5, time_of(5));
+    assert!(covered(&sent, 5, face_a()), "{sent:?}");
+    assert_eq!(harness.landmarker.builds(), 2);
+    assert_eq!(harness.landmarker.alive(), 1);
+}
+
+// The follower holds nothing after each path below: the next crop of the
+// same face is its DETECTION crop. The positive control shows that a face
+// followed twice gets a tracked crop, so each of these would see a tracked
+// crop if what follows the path did not forget. Unless a test says
+// otherwise, the path keeps the same capture generation and the same track
+// id, the capture time advances by less than one capture timeout (30 s
+// here; the gap rule does not clear), and the track is confirmed before the
+// crop is read: then only the clear after a frame that was not followed
+// forgets the face.
+
+#[test]
+fn a_face_followed_twice_gets_a_tracked_crop() {
+    let mut harness = mask_hold(Setup::default());
+    followed_through(&mut harness, FIRST_RUN + 1);
+    assert!(crop_of(&harness, FIRST_RUN).is_detection_crop_of(face_a()));
+    assert!(!crop_of(&harness, FIRST_RUN + 1).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_capture_timeout_forgets_the_followed_faces() {
+    // The policy lists no target on the frame right after the timeout; that
+    // frame is followed with no target, which by the follower's own rule
+    // forgets too. This pins the path's outcome; that the clear after the
+    // unfollowed timeout alone forgets is pinned in `inference.rs`
+    // (`a_capture_timeout_clears_the_follower`).
+    let mut harness = mask_hold(Setup::default());
+    followed_through(&mut harness, 5);
+    harness.fail(TIMEOUT);
+    assert!(is_neutral(&harness.next()));
+    assert!(first_crop_from(&mut harness, 6, time_of(6)).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_capture_error_forgets_the_followed_faces() {
+    // As for the timeout: the policy lists no target on the frame right
+    // after the error, and that followed frame forgets by the follower's
+    // own rule too; `a_capture_error_clears_the_follower` in
+    // `inference.rs` pins the clear. A `Retry` recovery, so the loop does
+    // not pause.
+    let mut harness = mask_hold(Setup::default());
+    followed_through(&mut harness, 5);
+    harness.fail(StageError {
+        stage: Stage::Capture(CaptureErrorKind::Other),
+        recovery: Recovery::Retry,
+    });
+    assert!(is_neutral(&harness.next()));
+    assert!(first_crop_from(&mut harness, 6, time_of(6)).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_detect_error_under_the_mask_hold_forgets_the_followed_faces() {
+    // Fails without the clear: a detect error leaves the tracker as it was
+    // and makes only its own frame neutral; frame 7 lists the same track.
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == 6 {
+                Step::Fail(DETECT_RETRY)
+            } else {
+                one(face_a())
+            }
+        }),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, 5);
+    assert!(is_neutral(&harness.send(6, time_of(6))));
+    harness.send(7, time_of(7));
+    assert!(crop_of(&harness, 7).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_tracker_error_under_the_mask_hold_forgets_the_followed_faces() {
+    // The tracker's error drops every track, so the face comes back under a
+    // new id; and the refused frame is followed with no target, which by
+    // the follower's own rule forgets every face. This pins the path's
+    // outcome; the clear after an unfollowed frame is not what forgets here.
+    let (seen, refused) = mpsc::channel();
+    let make = move || {
+        Ok(Crowd {
+            crowded: 6,
+            seen: seen.clone(),
+            out: Vec::with_capacity(garim_core::CoverPolicy::MAX_FACES + 1),
+        })
+    };
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start_with_detector(make);
+    followed_through(&mut harness, 5);
+    assert!(is_neutral(&harness.send(6, time_of(6))));
+    refused.recv_timeout(GUARD).unwrap();
+    assert!(first_crop_from(&mut harness, 7, time_of(7)).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn after_a_landmark_restart_the_next_crop_is_the_detection_crop() {
+    // The run's error makes the follower forget every face by its own rule,
+    // and a new landmarker is built only a capture timeout of capture time
+    // later. This pins the path's outcome; the clear after an unfollowed
+    // frame is not what forgets here.
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == 6 {
+                LandmarkStep::Fail(POSE_RESTART)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, 5);
+    assert!(is_neutral(&harness.send(6, time_of(6))));
+    let crop = first_crop_from(&mut harness, 7, time_of(6) + 30_000);
+    assert!(crop.is_detection_crop_of(face_a()));
+    assert_eq!(harness.landmarker.builds(), 2);
+}
+
+#[test]
+fn a_style_change_away_from_the_mask_forgets_the_followed_faces() {
+    // Fails without the clear: frame 6, off the style, is not followed, and
+    // frame 7, back under it, lists the same track 200 ms after frame 5.
+    let mut harness = mask_hold(Setup::default());
+    followed_through(&mut harness, 5);
+    let mut whole_face = mask_hold_settings();
+    whole_face.render.style = garim_core::CoverStyle::WholeFace;
+    harness.pipeline().set_settings(whole_face);
+    assert!(covered(&harness.send(6, time_of(6)), 6, face_a()));
+    assert!(harness.landmarker.crops_of(6).is_empty());
+    harness.pipeline().set_settings(mask_hold_settings());
+    harness.send(7, time_of(7));
+    assert!(crop_of(&harness, 7).is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_device_switch_under_the_mask_hold_starts_landmarks_from_the_detection() {
+    // A new capture generation: the follower forgets by its own rule (and
+    // the tracker starts its ids again). This pins the path's outcome; the
+    // clear after an unfollowed frame is not what forgets here.
+    let other_device = FrameSize::new(WIDTH, HEIGHT + 4).unwrap();
+    let mut harness = mask_hold(Setup::default());
+    followed_through(&mut harness, 5);
+    let mut crop = None;
+    for n in 6..26 {
+        harness.deliver_from(n, time_of(n), other_device);
+        harness.next();
+        if let Some(first) = harness.landmarker.crops_of(n).first() {
+            crop = Some(*first);
+            break;
+        }
+    }
+    assert!(crop.unwrap().is_detection_crop_of(face_a()));
+}
+
+#[test]
+fn a_frame_long_after_the_last_followed_one_starts_from_its_detection() {
+    // Frame 6 comes more than one capture timeout (500 ms) after frame 5
+    // and within the tracker's lost-track buffer (1 s), so the same track
+    // is listed. The detector holds frames 4 and 5 until the next frame
+    // waits in the capture's mailbox: no capture-timeout frame comes
+    // between frames 4, 5 and 6, so only the gap rule can forget the face.
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == FIRST_RUN || n == 5 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        limits: Limits {
+            capture_timeout: Duration::from_millis(500),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    });
+    for n in 1..FIRST_RUN {
+        sent_frame(&mut harness, n, time_of(n));
+    }
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.detector.wait_held(1);
+    harness.deliver(5, time_of(5));
+    harness.detector.release();
+    harness.detector.wait_held(2);
+    let late = time_of(5) + 501;
+    harness.deliver(6, late);
+    harness.detector.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(6));
+    assert!(covered(&sent, 6, face_a()), "{sent:?}");
+    assert!(!crop_of(&harness, 5).is_detection_crop_of(face_a()));
+    assert!(crop_of(&harness, 6).is_detection_crop_of(face_a()));
 }

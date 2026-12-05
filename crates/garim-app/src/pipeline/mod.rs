@@ -55,15 +55,15 @@ use std::time::Duration;
 use garim_capture::FrameReceiver;
 use garim_core::{
     CaptureTime, Cover, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting, Frame, FrameSize,
-    PolicyConfig, Recovery, Stage, StageError,
+    MESH_POINTS, MeshPoint, PolicyConfig, Recovery, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::VirtualCamera;
-use garim_vision::Detection;
+use garim_vision::{Detection, LandmarkCrop};
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
-pub use landmarks::{LandmarkSource, landmark_factory};
+pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{Preview, PreviewImage, PreviewReader, PreviewStop};
 pub use status::{InferenceState, Status, Timing};
@@ -77,6 +77,32 @@ pub trait Detect {
     /// `Fatal` recovery drops the detector; after `Fatal` none is built
     /// again.
     fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError>;
+}
+
+/// The face-landmark model behind the loop, as [`Detect`] is the
+/// detector's seam. Implemented by `Landmarker` (`landmarks.rs`). Called
+/// only on frames under the health-mask style's hold
+/// (`RenderSettings::mask_hold` with `CoverStyle::Mask`).
+pub trait Landmarks {
+    /// One run on `crop` of `frame`: returns the presence logit and writes
+    /// the 478 points into `out`.
+    ///
+    /// # Errors
+    ///
+    /// `stage: Pose`, as `garim_vision::Landmarker::landmarks`: `Retry`
+    /// sends the neutral frame; `Restart` also drops the landmarker, which
+    /// is built again after a capture timeout of capture time; `Fatal`
+    /// drops it for the loop's life.
+    fn landmarks(
+        &mut self,
+        frame: &Frame<'_>,
+        crop: LandmarkCrop,
+        out: &mut [MeshPoint; MESH_POINTS],
+    ) -> Result<f32, StageError>;
+
+    /// Called once per frame in which landmarks were followed, after its
+    /// runs. Never fails.
+    fn frame_done(&mut self);
 }
 
 /// The sleep-counting capture clock: what "now" is for the late-pair rule.
@@ -173,7 +199,12 @@ impl Pipeline {
     /// `make_camera` and starts the camera; the inference thread calls
     /// `make_detector` and the output thread `make_cover`, each at its
     /// start, after a panic and after a `Restart` error (`make_cover` also
-    /// when the render settings change). `clock` reads the capture clock.
+    /// when the render settings change). The inference thread calls
+    /// `make_landmarker` only on a frame under the health-mask style's hold
+    /// when it has no landmarker: the first such frame, and the first after
+    /// a panic or after a `Restart`'s back-off; never again after a `Fatal`
+    /// error, and never while the hold is off. `clock` reads the capture
+    /// clock.
     /// With [`Preview::On`] the output thread copies the frames it composes
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.
@@ -190,11 +221,12 @@ impl Pipeline {
         clippy::too_many_arguments,
         reason = "each factory goes to its own thread; a struct would only rename them"
     )]
-    pub fn start<D, C, V>(
+    pub fn start<D, L, C, V>(
         receiver: FrameReceiver,
         size: FrameSize,
         make_camera: impl FnOnce() -> Result<V, StageError> + Send + 'static,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
         settings: Settings,
         limits: Limits,
@@ -204,6 +236,7 @@ impl Pipeline {
     ) -> Result<Pipeline, StageError>
     where
         D: Detect + 'static,
+        L: Landmarks + 'static,
         C: Cover + 'static,
         V: VirtualCamera + 'static,
     {
@@ -239,7 +272,7 @@ impl Pipeline {
             let _done = InferenceDone(&context.shared);
             let raised = platform::raise_loop_thread(LoopThread::Inference);
             tracing::debug!(?raised, "inference thread raised");
-            inference::run(&context, receiver, make_detector, first);
+            inference::run(&context, receiver, make_detector, make_landmarker, first);
         })?);
         Ok(pipeline)
     }

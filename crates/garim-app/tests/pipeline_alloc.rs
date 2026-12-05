@@ -190,6 +190,54 @@ fn the_loop_allocates_nothing_while_holding() {
     assert_no_allocation_between_readings(&harness);
 }
 
+/// Under the mask hold the landmarker is built on frame 1 and the face's
+/// track is confirmed on frame 4, so every counted frame runs landmarks.
+#[test]
+fn the_loop_allocates_nothing_per_frame_under_the_mask_hold() {
+    let mut harness = Setup {
+        detect: script(|n| one(rect(30 + 4 * n as i32, 30, 12))),
+        counter: Some(thread_allocations),
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    assert!(!harness.landmarker.crops_of(WARM).is_empty());
+    assert!(!harness.landmarker.crops_of(LAST).is_empty());
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// Every third frame's run fails with `Retry` (the neutral frame); the
+/// landmarker is built on frame 1, before the counted frames.
+#[test]
+fn the_loop_allocates_nothing_per_frame_on_the_landmark_error_paths() {
+    let mut harness = Setup {
+        landmarks: script(|n| {
+            if n.is_multiple_of(3) {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        counter: Some(thread_allocations),
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        let sent = harness.send(n, 100 * u64::from(n));
+        if n >= WARM && n.is_multiple_of(3) {
+            assert!(is_neutral(&sent), "frame {n}");
+        }
+    }
+    assert_eq!(harness.landmarker.builds(), 1);
+    assert_no_allocation_between_readings(&harness);
+}
+
 #[test]
 fn the_loop_allocates_nothing_per_frame_with_the_preview_wanted() {
     let mut harness = Setup {
