@@ -45,3 +45,8 @@ test = true
 [[bench]]
 name = "vision"
 harness = false
+
+# `pose/face_pose`: the head pose from one face's landmarks.
+[[bench]]
+name = "pose"
+harness = false

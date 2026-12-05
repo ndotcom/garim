@@ -16,10 +16,12 @@
 mod decode;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
+mod pose;
 pub mod runtime;
 mod track;
 mod yunet;
 
 pub use decode::{Detection, DetectionRule};
+pub use pose::{PoseError, eye_distance_px, face_pose};
 pub use track::{FaceTracker, LOST_TRACK_BUFFER};
 pub use yunet::{DetectorLoadError, YunetDetector};
