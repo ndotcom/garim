@@ -299,6 +299,8 @@ impl ReadingSource {
                 Ok(made)
             },
             || Ok(NoFaces),
+            // The hold is off in these tests, so this is never called.
+            || -> Result<garim_vision::Landmarker, StageError> { Err(FATAL) },
             |_| Ok(Grey),
             settings,
             // Tests here read `composed_frames` growing as "a new frame was

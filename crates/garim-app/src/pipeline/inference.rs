@@ -10,27 +10,56 @@
 //! is handed over for that frame. The panic raises `Shared::epoch`, so the
 //! output sends no frame made before it again, and sends the neutral frame
 //! at its limit unless a pair comes first.
+//!
+//! Under the health-mask style's hold (`RenderSettings::mask_hold` with
+//! `CoverStyle::Mask`, read per frame) the policy observes the frame, the
+//! landmark follower runs the landmark model on the targets it lists, and
+//! the policy plans with the answers (ADR-0004's amendment of 2026-12-05,
+//! ADR-0024). Every other frame is planned with `CoverPolicy::update` and
+//! never builds the landmarker. The follower's state is the per-face state
+//! `privacy-invariants.md` names; it is forgotten on every frame that is not
+//! followed, after a panic and when the loop ends, and the points live only
+//! inside the frame that computed them.
 
+use std::mem;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
-    CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, PersonSignal, PolicyInput, Recovery,
-    Stage, StageError,
+    CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FaceTrack, Frame,
+    FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PolicyConfig,
+    PolicyInput, Recovery, Stage, StageError, TrackId,
 };
-use garim_vision::FaceTracker;
+use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
 use super::handoff::Pair;
 use super::status::InferenceState;
-use super::{Context, Detect, Settings, catch};
+use super::{Context, Detect, Landmarks, Settings, catch};
 
 /// A frame of another size than the pipeline was started for: the capture
 /// was opened for another size, which only a restart of it fixes.
 const OTHER_SIZE: StageError = StageError::capture(CaptureErrorKind::FormatNotOffered);
 
+/// A landmark target the policy listed that is not among the frame's
+/// tracks: a bug's path, answered as an error on the hot path (the neutral
+/// frame), never as "no landmarks".
+const POSE_RETRY: StageError = StageError {
+    stage: Stage::Pose,
+    recovery: Recovery::Retry,
+};
+
+/// `garim-core` exports no zero point; the points are zeroed with this.
+const ZERO_POINT: MeshPoint = MeshPoint {
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+};
+
+type Points = [MeshPoint; MESH_POINTS];
+
 /// The stages one inference thread owns.
-struct Stages<D, F> {
+struct Stages<D, F, L, G> {
     make_detector: F,
     detector: Option<D>,
     /// Set by a `Fatal` error; no detector is built again.
@@ -41,27 +70,76 @@ struct Stages<D, F> {
     backoff: Option<(CaptureTime, StageError)>,
     tracker: FaceTracker,
     policy: CoverPolicy,
+    landmarks: LandmarkStage<L, G>,
 }
 
-pub(super) fn run<D, F>(
+/// The landmark stage's state: the model with its build state, the
+/// follower, and the points of the frame being planned.
+struct LandmarkStage<L, G> {
+    make: G,
+    landmarker: Option<L>,
+    /// A `Fatal` build or run: no landmarker is built again in this loop;
+    /// kept across `restart`, as the detector's is.
+    fatal: Option<StageError>,
+    /// As the detector's: no build until a capture timeout of capture time
+    /// after it began.
+    backoff: Option<(CaptureTime, StageError)>,
+    follower: LandmarkFollower,
+    /// Two faces' points; made once; all zero whenever `landmark_frame` is
+    /// not running.
+    points: Box<[Points; 2]>,
+    /// Capture time of the last frame that called `follow` (the gap rule).
+    /// Written only by such a frame.
+    last_followed: Option<CaptureTime>,
+    /// The frame being planned called `follow`; taken at the clear site.
+    followed: bool,
+    /// The follower may hold a face (a `follow` since the last clear), so
+    /// a loop not under the style writes nothing per frame: one `clear`
+    /// overwrites about 34 kB of filters.
+    holds: bool,
+}
+
+/// Whether the landmarker can run on this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ready {
+    Yes,
+    /// Its build failed on this frame.
+    FailedNow(StageError),
+    /// Its build failed for good, or its back-off is running.
+    Unavailable(StageError),
+}
+
+pub(super) fn run<D, F, L, G>(
     context: &Context,
-    mut receiver: FrameReceiver,
+    receiver: FrameReceiver,
     make_detector: F,
+    make_landmarker: G,
     plan: CoverPlan,
 ) where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
+    L: Landmarks,
+    G: FnMut() -> Result<L, StageError>,
+{
+    let mut stages = Stages::new(make_detector, make_landmarker);
+    run_stages(context, receiver, &mut stages, plan);
+}
+
+/// The loop of [`run`] over `stages`, which forgets the followed faces
+/// when it ends, however it ends short of a panic.
+fn run_stages<D, F, L, G>(
+    context: &Context,
+    mut receiver: FrameReceiver,
+    stages: &mut Stages<D, F, L, G>,
+    plan: CoverPlan,
+) where
+    D: Detect,
+    F: FnMut() -> Result<D, StageError>,
+    L: Landmarks,
+    G: FnMut() -> Result<L, StageError>,
 {
     let shared = &*context.shared;
     let mut plan = plan;
-    let mut stages = Stages {
-        make_detector,
-        detector: None,
-        fatal: None,
-        backoff: None,
-        tracker: FaceTracker::new(),
-        policy: CoverPolicy::new(),
-    };
     while !shared.stopping() {
         let next = receiver.next_frame(context.limits.capture_timeout);
         // The one read of the settings for this frame: the plan is made
@@ -90,6 +168,7 @@ pub(super) fn run<D, F>(
             shared.pause(context.limits.capture_timeout);
         }
     }
+    stages.landmarks.forget();
 }
 
 /// Puts the frame (or its error) with its plan, the settings it was made
@@ -157,14 +236,48 @@ fn standing_after(
     }
 }
 
-impl<D, F> Stages<D, F>
+impl<D, F, L, G> Stages<D, F, L, G>
 where
     D: Detect,
     F: FnMut() -> Result<D, StageError>,
+    L: Landmarks,
+    G: FnMut() -> Result<L, StageError>,
 {
+    /// Every stage before its first frame; builds nothing but the
+    /// landmark follower's buffers and the points (once per loop).
+    fn new(make_detector: F, make_landmarker: G) -> Self {
+        Stages {
+            make_detector,
+            detector: None,
+            fatal: None,
+            backoff: None,
+            tracker: FaceTracker::new(),
+            policy: CoverPolicy::new(),
+            landmarks: LandmarkStage::new(make_landmarker),
+        }
+    }
+
     /// Writes the plan for `next` into `plan` and returns the inference
     /// state to report, if it changed meaning.
     fn plan(
+        &mut self,
+        context: &Context,
+        settings: Settings,
+        next: &Result<PooledFrame, StageError>,
+        plan: &mut CoverPlan,
+    ) -> Option<InferenceState> {
+        let state = self.plan_next(context, settings, next, plan);
+        // The one clear site, after every way out of `plan_next`: a frame
+        // that did not follow forgets the followed faces (`LandmarkFollower`'s
+        // contract: `follow`, `clear`, or both, on every processed frame),
+        // and only when the follower may hold one.
+        if !mem::take(&mut self.landmarks.followed) && mem::take(&mut self.landmarks.holds) {
+            self.landmarks.follower.clear();
+        }
+        state
+    }
+
+    fn plan_next(
         &mut self,
         context: &Context,
         settings: Settings,
@@ -207,35 +320,69 @@ where
             face_lost: settings.face_lost,
             margin: settings.margin,
         };
-        if stamp.size() != context.size {
-            self.policy
-                .update(&input(Err(OTHER_SIZE)), &context.policy, plan);
-            return InferenceState::Failed(OTHER_SIZE);
-        }
-        if let Err(error) = self.ensure_detector(stamp.time(), context.limits.capture_timeout) {
-            self.policy
-                .update(&input(Err(error)), &context.policy, plan);
-            return InferenceState::Failed(error);
-        }
+        let ready = match self.ready_to_detect(context, settings, stamp) {
+            Ok(ready) => ready,
+            Err(error) => {
+                self.policy
+                    .update(&input(Err(error)), &context.policy, plan);
+                return InferenceState::Failed(error);
+            }
+        };
         let Some(detector) = self.detector.as_mut() else {
             // `ensure_detector` rules this out; the plan must still be
             // written, or a recycled plan would ride with this frame.
             self.policy.reset(plan);
             return InferenceState::Unavailable;
         };
-        match detector.detect(&frame.frame()) {
+        let timeout = context.limits.capture_timeout;
+        let view = frame.frame();
+        match detector.detect(&view) {
             Ok(detections) => {
                 // Skipped after a detect error (roadmap, section 9, A2): a missed frame
                 // only lengthens a held track's time.
                 let tracks = self.tracker.update(stamp, detections);
-                self.policy.update(&input(tracks), &context.policy, plan);
-                InferenceState::Running
+                let input = input(tracks);
+                let Some(ready) = ready else {
+                    self.policy.update(&input, &context.policy, plan);
+                    return InferenceState::Running;
+                };
+                let frame = TrackedFrame {
+                    input: &input,
+                    config: &context.policy,
+                    view: &view,
+                    timeout,
+                };
+                plan_under_the_style(&mut self.policy, &mut self.landmarks, ready, &frame, plan)
             }
             Err(error) => {
                 self.policy
                     .update(&input(Err(error)), &context.policy, plan);
                 self.after_detect_error(error, stamp.time())
             }
+        }
+    }
+
+    /// The checks before the detector runs, in order: the frame's size,
+    /// the detector (built when there is none and building is allowed), and
+    /// under the style the landmarker (likewise). `Ok(None)` off the style.
+    /// `Err` is the frame's error: another size, the detector's, or the
+    /// landmarker's build that failed on this frame (an error on the hot
+    /// path, so the frame goes neutral).
+    fn ready_to_detect(
+        &mut self,
+        context: &Context,
+        settings: Settings,
+        stamp: FrameStamp,
+    ) -> Result<Option<Ready>, StageError> {
+        if stamp.size() != context.size {
+            return Err(OTHER_SIZE);
+        }
+        let (now, timeout) = (stamp.time(), context.limits.capture_timeout);
+        self.ensure_detector(now, timeout)?;
+        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
+        match styled.then(|| self.landmarks.ensure(now, timeout)) {
+            Some(Ready::FailedNow(error)) => Err(error),
+            ready => Ok(ready),
         }
     }
 
@@ -305,10 +452,301 @@ where
     /// frame) and the plan in hand reset to neutral.
     fn restart(&mut self, plan: &mut CoverPlan) {
         self.detector = None;
+        // Its fatal error and back-off are kept, as the detector's are.
+        self.landmarks.landmarker = None;
+        self.landmarks.forget();
         self.tracker = FaceTracker::new();
         self.policy = CoverPolicy::new();
         self.policy.reset(plan);
     }
+}
+
+impl<L, G> LandmarkStage<L, G>
+where
+    L: Landmarks,
+    G: FnMut() -> Result<L, StageError>,
+{
+    /// A stage with no landmarker, holding no face; makes the follower's
+    /// buffers and the points, once per loop.
+    fn new(make: G) -> Self {
+        LandmarkStage {
+            make,
+            landmarker: None,
+            fatal: None,
+            backoff: None,
+            follower: LandmarkFollower::new(),
+            points: Box::new([[ZERO_POINT; MESH_POINTS]; 2]),
+            last_followed: None,
+            followed: false,
+            holds: false,
+        }
+    }
+
+    /// Whether a landmarker can run on a frame at `now`, building one when
+    /// there is none and building is allowed: never after a `Fatal` error,
+    /// and not until `wait` of capture time has passed since a back-off
+    /// began. A build's error is `FailedNow` on its own frame only, and is
+    /// kept: `Fatal` for the loop's life, any other as a back-off at `now`.
+    fn ensure(&mut self, now: CaptureTime, wait: Duration) -> Ready {
+        if let Some(error) = self.fatal {
+            return Ready::Unavailable(error);
+        }
+        if self.landmarker.is_some() {
+            return Ready::Yes;
+        }
+        if let Some((at, error)) = self.backoff
+            && now
+                .checked_duration_since(at)
+                .is_some_and(|since| since < wait)
+        {
+            return Ready::Unavailable(error);
+        }
+        match (self.make)() {
+            Ok(landmarker) => {
+                self.landmarker = Some(landmarker);
+                self.backoff = None;
+                Ready::Yes
+            }
+            Err(error) => {
+                if error.recovery == Recovery::Fatal {
+                    self.fatal = Some(error);
+                } else {
+                    self.backoff = Some((now, error));
+                }
+                Ready::FailedNow(error)
+            }
+        }
+    }
+
+    /// After a run's error, as the detector's `after_detect_error`: `Fatal`
+    /// drops the landmarker for the loop's life; `Restart` drops it and
+    /// starts a back-off at `now`; any other keeps it.
+    fn after_error(&mut self, error: StageError, now: CaptureTime) -> InferenceState {
+        match error.recovery {
+            Recovery::Fatal => {
+                self.landmarker = None;
+                self.fatal = Some(error);
+                InferenceState::Failed(error)
+            }
+            Recovery::Restart => {
+                self.landmarker = None;
+                self.backoff = Some((now, error));
+                InferenceState::Running
+            }
+            Recovery::Retry | Recovery::WaitForUser | Recovery::WaitForDevice => {
+                InferenceState::Running
+            }
+        }
+    }
+
+    /// Forgets every followed face and zeroes the points. Never fails.
+    fn forget(&mut self) {
+        self.follower.clear();
+        self.points
+            .iter_mut()
+            .for_each(|points| points.fill(ZERO_POINT));
+        self.followed = false;
+        self.holds = false;
+    }
+}
+
+/// What a frame under the style is planned from besides its policy and the
+/// landmark stage: the policy's input (with the tracks), its configuration,
+/// the frame itself and the capture timeout (the gap rule's bound).
+struct TrackedFrame<'f> {
+    input: &'f PolicyInput<'f>,
+    config: &'f PolicyConfig,
+    view: &'f Frame<'f>,
+    timeout: Duration,
+}
+
+/// Plans a frame under the style whose detector ran: with the landmark
+/// stage when the landmarker is ready, else as [`unavailable`] decides.
+fn plan_under_the_style<L, G>(
+    policy: &mut CoverPolicy,
+    stage: &mut LandmarkStage<L, G>,
+    ready: Ready,
+    frame: &TrackedFrame<'_>,
+    plan: &mut CoverPlan,
+) -> InferenceState
+where
+    L: Landmarks,
+    G: FnMut() -> Result<L, StageError>,
+{
+    let error = match ready {
+        Ready::Yes => None,
+        // `FailedNow` returned before the detector ran.
+        Ready::Unavailable(error) | Ready::FailedNow(error) => Some(error),
+    };
+    if let Some(error) = error {
+        return unavailable(policy, frame.input, frame.config, plan, error);
+    }
+    let Some(landmarker) = stage.landmarker.as_mut() else {
+        // `ensure` rules this out; the plan must still be written.
+        policy.reset(plan);
+        return InferenceState::Unavailable;
+    };
+    let outcome = landmark_frame(
+        policy,
+        &mut stage.follower,
+        landmarker,
+        &mut stage.points,
+        &mut stage.last_followed,
+        &mut stage.followed,
+        &mut stage.holds,
+        frame,
+        plan,
+    );
+    match outcome {
+        Ok(()) => InferenceState::Running,
+        Err(error) => stage.after_error(error, frame.input.stamp.time()),
+    }
+}
+
+/// The one place that decides what the policy is given and what is
+/// reported while the landmarker is not available (its build failed for
+/// good, or its back-off is running). The landmark model's failure is an
+/// error on the hot path, so ADR-0004's amendment of 2026-12-05 sends the
+/// neutral frame: the policy is given `error`, on every frame under the
+/// style, with a face in it or nobody.
+fn unavailable(
+    policy: &mut CoverPolicy,
+    input: &PolicyInput<'_>,
+    config: &PolicyConfig,
+    plan: &mut CoverPlan,
+    error: StageError,
+) -> InferenceState {
+    let failed = PolicyInput {
+        inference: Err(error),
+        ..*input
+    };
+    policy.update(&failed, config, plan);
+    InferenceState::Failed(error)
+}
+
+/// The landmark stage of one frame under the style. `Err`: a run's error or
+/// a listed target without a track, already given to the policy (the plan
+/// is `Neutral`); the caller passes it to `LandmarkStage::after_error`. The
+/// points are zero again on every way out; a panic inside leaves them to
+/// `Stages::restart`, and the follower's own guard and the policy's token
+/// leave the follower empty and the plan `Neutral`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stage's fields are lent apart so its landmarker can be borrowed beside them"
+)]
+fn landmark_frame<L: Landmarks>(
+    policy: &mut CoverPolicy,
+    follower: &mut LandmarkFollower,
+    landmarker: &mut L,
+    points: &mut [Points; 2],
+    last_followed: &mut Option<CaptureTime>,
+    followed: &mut bool,
+    holds: &mut bool,
+    frame: &TrackedFrame<'_>,
+    plan: &mut CoverPlan,
+) -> Result<(), StageError> {
+    let token = policy.observe(frame.input, frame.config, plan);
+    let ids = token.targets();
+    let (found, slot_of, count) = match tracks_for(ids, frame.input.inference.unwrap_or(&[])) {
+        Ok(found) => found,
+        Err(error) => {
+            token.plan(Err(error));
+            return Err(error);
+        }
+    };
+    let now = frame.input.stamp.time();
+    if must_clear(*last_followed, now, frame.timeout) {
+        follower.clear();
+    }
+    (*followed, *holds, *last_followed) = (true, true, Some(now));
+    let pair;
+    let targets: &[&FaceTrack] = match found {
+        [Some(a), Some(b)] => {
+            pair = [a, b];
+            &pair
+        }
+        [Some(a), None] => {
+            pair = [a, a];
+            &pair[..1]
+        }
+        _ => &[],
+    };
+    let view = frame.view;
+    let run = |crop, out: &mut Points| landmarker.landmarks(view, crop, out);
+    let results = follower.follow(frame.input.stamp, targets, run, points);
+    landmarker.frame_done();
+    let outcome = match results {
+        Ok(results) => {
+            token.plan(Ok(answers(ids, slot_of, count, &results)));
+            Ok(())
+        }
+        Err(error) => {
+            token.plan(Err(error));
+            Err(error)
+        }
+    };
+    points.iter_mut().for_each(|points| points.fill(ZERO_POINT));
+    outcome
+}
+
+/// Whether the follower is cleared before a frame at `now` is followed:
+/// time went back, or MORE than `timeout` passed since the last followed
+/// frame (a face is not followed across a gap the loop calls a silence).
+/// No last frame: no. Exactly `timeout`: no.
+fn must_clear(last: Option<CaptureTime>, now: CaptureTime, timeout: Duration) -> bool {
+    last.is_some_and(|last| {
+        now.checked_duration_since(last)
+            .is_none_or(|since| since > timeout)
+    })
+}
+
+/// The listed targets' tracks in slot order, each one's slot index, and
+/// their count.
+type Listed<'t> = ([Option<&'t FaceTrack>; 2], [usize; 2], usize);
+
+/// The tracks of the listed targets, in slot order, with each one's slot
+/// index and their count.
+///
+/// # Errors
+///
+/// `POSE_RETRY` when a listed id is not among `tracks`. The policy lists
+/// only tracks detected in this frame, so this is a bug's path, answered as
+/// an error on the hot path, never as "no landmarks".
+fn tracks_for(ids: [Option<TrackId>; 2], tracks: &[FaceTrack]) -> Result<Listed<'_>, StageError> {
+    let (mut found, mut slot_of, mut count) = ([None; 2], [0; 2], 0);
+    for (slot, id) in ids.into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        let track = tracks.iter().find(|track| track.id() == id);
+        found[count] = Some(track.ok_or(POSE_RETRY)?);
+        slot_of[count] = slot;
+        count += 1;
+    }
+    Ok((found, slot_of, count))
+}
+
+/// The policy's answer: result `i` of `follow` belongs to the `i`-th listed
+/// track, whose slot is `slot_of[i]`. `Landmarks` gives an entry at that
+/// slot with `ready` and `ready_to_start` false, as no mask is placed from
+/// the points (nothing is masked); `NotPresent` or `None` gives no entry,
+/// which the policy draws blurred.
+fn answers(
+    ids: [Option<TrackId>; 2],
+    slot_of: [usize; 2],
+    count: usize,
+    results: &[Option<Followed>; 2],
+) -> MaskReadiness {
+    let mut targets = [None; 2];
+    for (result, &slot) in results.iter().zip(&slot_of).take(count) {
+        let landmarks = matches!(result, Some(Followed::Landmarks(_)));
+        if let (true, Some(Some(track))) = (landmarks, ids.get(slot)) {
+            targets[slot] = Some(LandmarkTarget {
+                track: *track,
+                ready: false,
+                ready_to_start: false,
+            });
+        }
+    }
+    MaskReadiness { targets }
 }
 
 #[cfg(test)]
@@ -316,20 +754,25 @@ mod tests {
     use std::num::NonZeroU8;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use garim_capture::FrameReceiver;
     use garim_capture::fake::{FakeCamera, FakeCapture, FakePicture, Layout, open_fake};
     use garim_core::{
-        CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverRegion, FaceLandmarks,
-        FaceLostSetting, Frame, FrameSize, LandmarkPoint, PixelPoint, PixelRect, PolicyConfig,
-        PolicyOutput, Recovery, Stage, StageError,
+        CaptureErrorKind, CaptureTime, CoverPlan, CoverRegion, CoverStyle, FaceLandmarks,
+        FaceLostSetting, FaceTrack, Frame, FrameSize, LandmarkPoint, LandmarkTarget, MESH_POINTS,
+        MaskReadiness, MeshPoint, Observation, PixelPoint, PixelRect, PolicyConfig, PolicyOutput,
+        Recovery, Stage, StageError, TrackId,
     };
-    use garim_vision::{Detection, FaceTracker};
+    use garim_vision::{CropSource, Detection, Followed, LandmarkCrop};
 
-    use super::{Stages, hand_over};
+    use super::{
+        LandmarkStage, POSE_RETRY, Ready, Stages, ZERO_POINT, answers, hand_over, must_clear,
+        run_stages, tracks_for,
+    };
     use crate::pipeline::handoff::Slot;
-    use crate::pipeline::{Context, Detect, Limits, Settings, Shared};
+    use crate::pipeline::{Context, Detect, Landmarks, Limits, Settings, Shared, catch, lock};
 
     fn context(size: FrameSize) -> Context {
         let settings = crate::settings::UserSettings::default().pipeline(false);
@@ -451,7 +894,7 @@ mod tests {
     struct Bench {
         context: Context,
         settings: Settings,
-        stages: Stages<Faces, fn() -> Result<Faces, StageError>>,
+        stages: Stages<Faces, MakeFaces, Marks, MakeMarks>,
         camera: FakeCamera,
         receiver: FrameReceiver,
         picture: FakePicture,
@@ -459,23 +902,20 @@ mod tests {
         _capture: FakeCapture,
     }
 
+    type MakeFaces = fn() -> Result<Faces, StageError>;
+    type MakeMarks = fn() -> Result<Marks, StageError>;
+
     impl Bench {
         fn new() -> Bench {
             let size = FrameSize::new(128, 72).unwrap();
             let capture = FakeCapture::new();
             let (camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
-            let make: fn() -> Result<Faces, StageError> = || Ok(Faces(Vec::new()));
+            let make: MakeFaces = || Ok(Faces(Vec::new()));
+            let make_marks: MakeMarks = || Ok(Marks::default());
             Bench {
                 context: context(size),
                 settings: settings(),
-                stages: Stages {
-                    make_detector: make,
-                    detector: None,
-                    fatal: None,
-                    backoff: None,
-                    tracker: FaceTracker::new(),
-                    policy: CoverPolicy::new(),
-                },
+                stages: Stages::new(make, make_marks),
                 camera,
                 receiver: receivers.remove(0),
                 picture: FakePicture::marker(Layout::Bgra, size),
@@ -489,14 +929,21 @@ mod tests {
         fn frame(&mut self, millis: u64, xs: &[i32]) -> PolicyOutput {
             let found = xs.iter().map(|&x| detection(face(x))).collect();
             self.stages.detector = Some(Faces(found));
+            self.deliver(millis);
+            self.plan.policy()
+        }
+
+        /// Plans a frame captured at `millis` with whatever detector the
+        /// stages hold, or build; returns the state `plan` reports.
+        fn deliver(&mut self, millis: u64) -> Option<super::InferenceState> {
             self.camera.deliver(
                 &self.picture.picture(),
                 CaptureTime::from_duration(Duration::from_millis(millis)),
             );
             let next = self.receiver.next_frame(Duration::from_secs(1));
             assert!(next.is_ok());
-            self.plan_next(&next);
-            self.plan.policy()
+            let (context, settings) = (&self.context, self.settings);
+            self.stages.plan(context, settings, &next, &mut self.plan)
         }
 
         fn error(&mut self, error: StageError) {
@@ -664,5 +1111,381 @@ mod tests {
         let region = bench.region_at(FACE_2).unwrap();
         assert!(region.landmarks().is_some(), "face 2 is not detected");
         assert_eq!(region.track(), face_2);
+    }
+
+    // The landmark stage under the health-mask style's hold.
+
+    const POSE_RESTART: StageError = StageError {
+        stage: Stage::Pose,
+        recovery: Recovery::Restart,
+    };
+    const POSE_FATAL: StageError = StageError {
+        stage: Stage::Pose,
+        recovery: Recovery::Fatal,
+    };
+
+    /// A landmark model that finds every face present: 478 points spread
+    /// 4 px around the crop's centre, so the follower can crop from them.
+    #[derive(Default)]
+    struct Marks {
+        fail: Option<StageError>,
+        panic_in_frame_done: bool,
+    }
+
+    impl Landmarks for Marks {
+        fn landmarks(
+            &mut self,
+            _frame: &Frame<'_>,
+            crop: LandmarkCrop,
+            out: &mut [MeshPoint; MESH_POINTS],
+        ) -> Result<f32, StageError> {
+            if let Some(error) = self.fail {
+                return Err(error);
+            }
+            let ([x, y], _, _) = crop.parts();
+            for (i, point) in out.iter_mut().enumerate() {
+                let dx = if i % 2 == 0 { -4.0 } else { 4.0 };
+                let dy = if (i / 2) % 2 == 0 { -4.0 } else { 4.0 };
+                *point = MeshPoint {
+                    x: x + dx,
+                    y: y + dy,
+                    z: 0.0,
+                };
+            }
+            Ok(5.0)
+        }
+
+        fn frame_done(&mut self) {
+            assert!(!self.panic_in_frame_done, "scripted panic in frame_done");
+        }
+    }
+
+    impl Bench {
+        /// A bench under the style, its capture timeout (the gap rule's
+        /// bound) one second, longer than any step the tests take.
+        fn styled() -> Bench {
+            let mut bench = Bench::new();
+            bench.settings.render.mask_hold = true;
+            bench.settings.render.style = CoverStyle::Mask;
+            bench.context.limits.capture_timeout = Duration::from_secs(1);
+            bench
+        }
+
+        /// How many faces the follower holds, read from its `Debug`, the
+        /// one thing it says about its state.
+        fn faces_held(&self) -> String {
+            format!("{:?}", self.stages.landmarks.follower)
+        }
+
+        fn points_are_zero(&self) -> bool {
+            let points = self.stages.landmarks.points.iter().flatten();
+            points.copied().all(|point| point == ZERO_POINT)
+        }
+    }
+
+    const NONE_HELD: &str = "LandmarkFollower { faces: 0, .. }";
+    const ONE_HELD: &str = "LandmarkFollower { faces: 1, .. }";
+
+    /// A styled bench whose follower holds face 1: frames 0 to 400 ms, the
+    /// track confirmed at 300 ms, the first run then.
+    fn bench_following_a_face() -> Bench {
+        let mut bench = Bench::styled();
+        for millis in [0, 100, 200, 300, 400] {
+            assert_eq!(bench.frame(millis, &[FACE_1]), PolicyOutput::Covered);
+        }
+        assert_eq!(bench.faces_held(), ONE_HELD);
+        assert!(bench.stages.landmarks.holds);
+        bench
+    }
+
+    #[test]
+    fn ensure_is_unavailable_while_fatal_or_backing_off_and_failed_now_only_on_the_building_frame()
+    {
+        let mut build = 0;
+        let mut stage = LandmarkStage::new(|| {
+            build += 1;
+            match build {
+                1 => Err(POSE_RESTART),
+                2 => Ok(Marks::default()),
+                _ => Err(POSE_FATAL),
+            }
+        });
+        let wait = Duration::from_millis(100);
+        let at = |millis| CaptureTime::from_duration(Duration::from_millis(millis));
+        assert_eq!(stage.ensure(at(0), wait), Ready::FailedNow(POSE_RESTART));
+        assert_eq!(stage.ensure(at(99), wait), Ready::Unavailable(POSE_RESTART));
+        assert_eq!(stage.ensure(at(100), wait), Ready::Yes);
+        assert_eq!(stage.ensure(at(101), wait), Ready::Yes);
+        stage.landmarker = None;
+        assert_eq!(stage.ensure(at(102), wait), Ready::FailedNow(POSE_FATAL));
+        assert_eq!(
+            stage.ensure(at(60_000), wait),
+            Ready::Unavailable(POSE_FATAL)
+        );
+        drop(stage);
+        assert_eq!(build, 3);
+    }
+
+    #[test]
+    fn must_clear_only_for_a_backward_time_or_more_than_the_timeout() {
+        let at = |millis| CaptureTime::from_duration(Duration::from_millis(millis));
+        let timeout = Duration::from_millis(100);
+        assert!(!must_clear(None, at(500), timeout));
+        assert!(!must_clear(Some(at(400)), at(400), timeout));
+        assert!(!must_clear(Some(at(400)), at(500), timeout));
+        assert!(must_clear(Some(at(400)), at(501), timeout));
+        assert!(must_clear(Some(at(400)), at(399), timeout));
+    }
+
+    fn track(id: u32, x: i32) -> FaceTrack {
+        let found = detection(face(x));
+        let observation = Observation::Detected(found.landmarks());
+        FaceTrack::new(TrackId(id), face(x), 0.9, observation).unwrap()
+    }
+
+    #[test]
+    fn the_answer_maps_each_result_to_its_slot() {
+        let (a, b) = (TrackId(1), TrackId(2));
+        let present = Some(Followed::Landmarks(CropSource::Detection));
+        let entry = |track| {
+            Some(LandmarkTarget {
+                track,
+                ready: false,
+                ready_to_start: false,
+            })
+        };
+        // Only the second slot listed: its one result lands at index 1.
+        let second = answers([None, Some(b)], [1, 0], 1, &[present, None]);
+        assert_eq!(
+            second,
+            MaskReadiness {
+                targets: [None, entry(b)]
+            }
+        );
+        // `NotPresent` gives no entry.
+        let results = [Some(Followed::NotPresent), present];
+        let both = answers([Some(a), Some(b)], [0, 1], 2, &results);
+        assert_eq!(
+            both,
+            MaskReadiness {
+                targets: [None, entry(b)]
+            }
+        );
+    }
+
+    #[test]
+    fn a_listed_target_without_a_track_is_an_error() {
+        let tracks = [track(1, FACE_1), track(2, FACE_2)];
+        let (found, slot_of, count) = tracks_for([None, Some(TrackId(2))], &tracks).unwrap();
+        assert_eq!(
+            found.map(|t| t.map(FaceTrack::id)),
+            [Some(TrackId(2)), None]
+        );
+        assert_eq!((slot_of[0], count), (1, 1));
+        let made_up = tracks_for([Some(TrackId(1)), Some(TrackId(99))], &tracks);
+        assert_eq!(made_up.err(), Some(POSE_RETRY));
+    }
+
+    #[test]
+    fn the_clear_site_clears_once_after_a_followed_frame_and_not_again() {
+        let mut bench = bench_following_a_face();
+        assert!(
+            !bench.stages.landmarks.followed,
+            "not taken at the clear site"
+        );
+        // Off the style: the frame is not followed, so the site clears.
+        bench.settings = settings();
+        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Covered);
+        assert_eq!(bench.faces_held(), NONE_HELD);
+        assert!(!bench.stages.landmarks.holds);
+        // Nothing is held, so the next unfollowed frame writes nothing.
+        bench.frame(600, &[FACE_1]);
+        assert!(!bench.stages.landmarks.holds);
+        assert!(!bench.stages.landmarks.followed);
+    }
+
+    #[test]
+    fn the_points_are_zero_after_every_way_out_of_the_landmark_frame() {
+        let mut bench = bench_following_a_face();
+        assert!(bench.points_are_zero(), "after a followed frame");
+        let marks = bench.stages.landmarks.landmarker.as_mut().unwrap();
+        marks.fail = Some(POSE_RETRY);
+        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Neutral);
+        assert!(bench.points_are_zero(), "after a run's error");
+    }
+
+    /// A bench following face 1 whose next frame panics in `frame_done`,
+    /// after the run wrote the points; the loop's `catch` and `restart`.
+    fn bench_after_a_panic_in_frame_done() -> Bench {
+        let mut bench = bench_following_a_face();
+        let marks = bench.stages.landmarks.landmarker.as_mut().unwrap();
+        marks.panic_in_frame_done = true;
+        bench.stages.detector = Some(Faces(vec![detection(face(FACE_1))]));
+        assert_eq!(catch(|| bench.deliver(500)), None, "no panic");
+        bench.stages.restart(&mut bench.plan);
+        bench
+    }
+
+    #[test]
+    fn the_points_are_zero_after_a_panic_in_frame_done() {
+        let bench = bench_after_a_panic_in_frame_done();
+        assert!(bench.points_are_zero());
+    }
+
+    #[test]
+    fn a_panic_in_inference_under_the_mask_hold_leaves_no_followed_face() {
+        // Fails without `restart`'s forget: `follow` returned before the
+        // panic, so the follower still held face 1.
+        let bench = bench_after_a_panic_in_frame_done();
+        assert_eq!(bench.faces_held(), NONE_HELD);
+        let landmarks = &bench.stages.landmarks;
+        assert!(!landmarks.holds && !landmarks.followed);
+        assert!(landmarks.landmarker.is_none());
+    }
+
+    #[test]
+    fn a_frame_of_another_size_forgets_the_followed_faces() {
+        // A frame of another size in the same capture generation, which the
+        // fake capture cannot deliver to a loop: the bench's frames keep
+        // their size and the loop is told to expect another. Fails without
+        // the clear: nothing else forgets face 1 on this frame.
+        let mut bench = bench_following_a_face();
+        let size = bench.context.size;
+        bench.context.size = FrameSize::new(64, 36).unwrap();
+        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Neutral);
+        assert_eq!(bench.faces_held(), NONE_HELD);
+        bench.context.size = size;
+    }
+
+    #[test]
+    fn a_detector_that_fails_to_rebuild_leaves_no_followed_face() {
+        // After a `Restart` the detector is gone; its rebuild fails. Fails
+        // without the clear: nothing else forgets face 1 on that frame.
+        let mut bench = bench_following_a_face();
+        bench.stages.detector = None;
+        bench.stages.make_detector = || {
+            Err(StageError {
+                stage: Stage::Detect,
+                recovery: Recovery::Restart,
+            })
+        };
+        let state = bench.deliver(500);
+        assert!(matches!(state, Some(super::InferenceState::Failed(_))));
+        assert_eq!(bench.faces_held(), NONE_HELD);
+    }
+
+    #[test]
+    fn a_capture_timeout_clears_the_follower() {
+        // Fails without the clear: a timeout is not followed.
+        let mut bench = bench_following_a_face();
+        bench.error(StageError::capture(CaptureErrorKind::Timeout));
+        assert_eq!(bench.faces_held(), NONE_HELD);
+    }
+
+    #[test]
+    fn a_capture_error_clears_the_follower() {
+        // Fails without the clear: a capture error is not followed.
+        let mut bench = bench_following_a_face();
+        bench.error(StageError::capture(CaptureErrorKind::NotFound));
+        assert_eq!(bench.faces_held(), NONE_HELD);
+    }
+
+    #[test]
+    fn an_unavailable_landmarker_leaves_no_followed_face() {
+        // The landmarker failed for good after face 1 was followed. Fails
+        // without the clear: the unavailable frame does not follow.
+        let mut bench = bench_following_a_face();
+        bench.stages.landmarks.landmarker = None;
+        bench.stages.landmarks.fatal = Some(POSE_FATAL);
+        assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Neutral);
+        assert_eq!(bench.faces_held(), NONE_HELD);
+    }
+
+    /// A detector that finds face 1 and says so on `seen`.
+    struct SeenFace {
+        found: Vec<Detection>,
+        seen: mpsc::Sender<()>,
+    }
+
+    impl Detect for SeenFace {
+        fn detect(&mut self, _frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+            let _ = self.seen.send(());
+            Ok(&self.found)
+        }
+    }
+
+    /// A landmark model whose first run says so on `entered` and waits on
+    /// `release`.
+    struct GatedMarks {
+        gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        inner: Marks,
+    }
+
+    impl Landmarks for GatedMarks {
+        fn landmarks(
+            &mut self,
+            frame: &Frame<'_>,
+            crop: LandmarkCrop,
+            out: &mut [MeshPoint; MESH_POINTS],
+        ) -> Result<f32, StageError> {
+            if let Some((entered, release)) = self.gate.take() {
+                entered.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            self.inner.landmarks(frame, crop, out)
+        }
+
+        fn frame_done(&mut self) {}
+    }
+
+    #[test]
+    fn the_loop_end_forgets_the_followed_faces() {
+        // The stop comes while a followed frame is being planned, so the
+        // loop ends right after it, before any frame that would clear.
+        let size = FrameSize::new(128, 72).unwrap();
+        let capture = FakeCapture::new();
+        let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
+        let mut context = context(size);
+        context.limits.capture_timeout = Duration::from_secs(5);
+        let mut styled = settings();
+        styled.render.mask_hold = true;
+        styled.render.style = CoverStyle::Mask;
+        *lock(&context.shared.settings) = styled;
+        let (seen, detected) = mpsc::channel();
+        let (entered, ran) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut gate = Some((entered, released));
+        let make_detector = move || {
+            Ok(SeenFace {
+                found: vec![detection(face(FACE_1))],
+                seen: seen.clone(),
+            })
+        };
+        let make_landmarker = move || {
+            Ok(GatedMarks {
+                gate: gate.take(),
+                inner: Marks::default(),
+            })
+        };
+        let mut stages = Stages::new(make_detector, make_landmarker);
+        let picture = FakePicture::marker(Layout::Bgra, size);
+        let receiver = receivers.remove(0);
+        std::thread::scope(|scope| {
+            let (context, stages) = (&context, &mut stages);
+            scope.spawn(move || run_stages(context, receiver, stages, CoverPlan::new()));
+            for millis in [0, 100, 200, 300] {
+                let time = CaptureTime::from_duration(Duration::from_millis(millis));
+                camera.deliver(&picture.picture(), time);
+                detected.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            ran.recv_timeout(Duration::from_secs(5)).unwrap();
+            context.shared.request_stop();
+            release.send(()).unwrap();
+        });
+        let landmarks = &stages.landmarks;
+        assert_eq!(format!("{:?}", landmarks.follower), NONE_HELD);
+        assert!(!landmarks.holds);
+        let points = landmarks.points.iter().flatten();
+        assert!(points.copied().all(|point| point == ZERO_POINT));
     }
 }

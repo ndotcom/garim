@@ -2,23 +2,45 @@
 //! The landmark factory with the real ONNX Runtime: it builds the bundled
 //! model, and each way the model file can be wrong is `Pose`/`Fatal`. Only
 //! the returned errors are asserted here; the log lines are asserted
-//! through the program's standard error in `first_actions.rs`.
+//! through the program's standard error in `first_actions.rs`. And the
+//! real landmarker in the loop, under the health-mask style's hold.
 //!
 //! Needs the ONNX Runtime library at `GARIM_ONNXRUNTIME_TEST_LIBRARY`; the
 //! failure that never loads it lives in `pipeline_yunet_failures.rs`,
 //! since the runtime, once loaded, is kept for the process.
+//!
+//! A build reads and hashes the 4.9 MB model; in a debug build that takes
+//! a few hundred milliseconds on a slow machine. The loop tests run under
+//! the harness's paced limits (no frame is sent by the output limit within
+//! a test, as in `pipeline_yunet.rs`), observe the build through a counting
+//! wrapper before the frames whose output they assert, and assert nothing
+//! about the frame that builds beyond what any frame may be.
 
 #![expect(
     clippy::unwrap_used,
+    clippy::expect_used,
     reason = "harness helpers outside #[test] functions; a failed setup fails the test"
 )]
 
+#[path = "pipeline/support.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the harness")]
+mod support;
+
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
-use garim_app::pipeline::{LandmarkSource, landmark_factory};
-use garim_core::{Recovery, Stage, StageError};
+use garim_app::pipeline::{
+    InferenceState, LandmarkSource, Landmarks, landmark_factory, landmark_factory_or_none,
+};
+use garim_core::{
+    FaceLostSetting, Frame, MESH_POINTS, MeshPoint, PolicyOutput, Recovery, Stage, StageError,
+};
+use garim_vcam::fake::Sent;
+use garim_vision::{LandmarkCrop, Landmarker};
 use sha2::{Digest, Sha256};
+use support::*;
 
 const POSE_FATAL: StageError = StageError {
     stage: Stage::Pose,
@@ -113,4 +135,143 @@ fn a_file_that_is_not_the_model_but_has_the_expected_digest_is_refused_by_the_lo
     assert_eq!(built(source(junk.0.clone(), digest)), Err(POSE_FATAL));
     let yunet = repository_file("models/yunet/face_detection_yunet_2023mar.onnx");
     assert_eq!(built(source(yunet, YUNET_SHA256)), Err(POSE_FATAL));
+}
+
+#[test]
+fn without_a_landmark_model_every_build_is_fatal_for_pose() {
+    let mut make = landmark_factory_or_none(None);
+    for _ in 0..2 {
+        assert_eq!(make().map(drop), Err(POSE_FATAL));
+    }
+}
+
+/// The real landmarker, counting its runs.
+struct Counted {
+    inner: Landmarker,
+    runs: Arc<AtomicU64>,
+}
+
+impl Landmarks for Counted {
+    fn landmarks(
+        &mut self,
+        frame: &Frame<'_>,
+        crop: LandmarkCrop,
+        out: &mut [MeshPoint; MESH_POINTS],
+    ) -> Result<f32, StageError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        self.inner.landmarks(frame, crop, out)
+    }
+
+    fn frame_done(&mut self) {
+        self.inner.frame_done();
+    }
+}
+
+/// What the counting wrapper saw: builds started and runs.
+#[derive(Clone, Default)]
+struct Counts {
+    builds: Arc<AtomicU64>,
+    runs: Arc<AtomicU64>,
+}
+
+impl Counts {
+    fn builds(&self) -> u64 {
+        self.builds.load(Ordering::SeqCst)
+    }
+
+    fn runs(&self) -> u64 {
+        self.runs.load(Ordering::SeqCst)
+    }
+}
+
+/// The real factory for `source`, counting its builds and the runs of
+/// what it builds in `counts`.
+fn counted(
+    source: LandmarkSource,
+    counts: &Counts,
+) -> impl FnMut() -> Result<Counted, StageError> + Send + 'static {
+    let counts = counts.clone();
+    let mut make = landmark_factory(source);
+    move || {
+        counts.builds.fetch_add(1, Ordering::SeqCst);
+        Ok(Counted {
+            inner: make()?,
+            runs: Arc::clone(&counts.runs),
+        })
+    }
+}
+
+/// Face A covered in frame `n` of `sent`: by the policy, no bare pixel.
+fn covered(sent: &Sent, n: u32) -> bool {
+    sent.policy == PolicyOutput::Covered
+        && frame_number(&sent.bytes) == Some(n)
+        && bare_pixels(sent, n, face_a()) == 0
+}
+
+#[test]
+fn the_real_landmarker_runs_in_the_loop_under_the_switch() {
+    // The scripted detector reports face A on every frame; its track is
+    // confirmed on frame 4, the first with a landmark target.
+    let counts = Counts::default();
+    let make = counted(source(bundled_model(), LANDMARKS_SHA256), &counts);
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start_with_landmarker(make);
+    harness.next();
+    // Frame 1 builds the landmarker; it is asserted only through the count.
+    harness.send(1, 100);
+    assert_eq!(counts.builds(), 1);
+    for n in 2..=8 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        if n >= 4 {
+            assert!(covered(&sent, n), "frame {n}: {sent:?}");
+        }
+    }
+    assert_eq!(counts.runs(), 5, "one run on each of frames 4 to 8");
+    assert_eq!(counts.builds(), 1);
+}
+
+/// A copy of the bundled model with one bit flipped, named after the test,
+/// in the system's temp directory; deleted on drop.
+fn changed_model(test: &str) -> TempFile {
+    let mut bytes = std::fs::read(bundled_model()).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0x01;
+    TempFile::new(test, &bytes)
+}
+
+#[test]
+fn a_changed_landmark_model_ends_in_the_decided_output_under_the_style_only() {
+    let model =
+        changed_model("a_changed_landmark_model_ends_in_the_decided_output_under_the_style_only");
+    let counts = Counts::default();
+    let make = counted(source(model.0.clone(), LANDMARKS_SHA256), &counts);
+    let mut harness = Setup {
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start_with_landmarker(make);
+    harness.next();
+    // Under the style every frame is neutral: the build fails on frame 1
+    // (a neutral frame is all the output limit could send too), and the
+    // landmarker is unavailable from then on.
+    for n in 1..=5 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+    }
+    assert_eq!(counts.builds(), 1);
+    let status = harness.wait_status(|status| status.sent == 6);
+    assert_eq!(status.inference, InferenceState::Failed(POSE_FATAL));
+    // Under the other styles the loop covers as without landmarks, after
+    // the failed build was observed above.
+    let mut whole_face = mask_hold_settings();
+    whole_face.render.style = garim_core::CoverStyle::WholeFace;
+    for (n, settings) in [(6, whole_face), (7, settings(FaceLostSetting::StrongBlur))] {
+        harness.pipeline().set_settings(settings);
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(covered(&sent, n), "frame {n}: {sent:?}");
+    }
+    assert_eq!(counts.builds(), 1);
 }

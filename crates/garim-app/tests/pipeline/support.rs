@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
-    Clock, Detect, Limits, Pipeline, Preview, PreviewImage, PreviewReader, Settings, Status,
+    Clock, Detect, Landmarks, Limits, Pipeline, Preview, PreviewImage, PreviewReader, Settings,
+    Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -29,14 +30,15 @@ use garim_capture::fake::{
 };
 use garim_core::{
     CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting, Frame,
-    FrameMut, FrameSize, LandmarkPoint, PixelRect, PolicyConfig, Recovery, Stage, StageError,
+    FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, PixelRect, PolicyConfig, Recovery,
+    Stage, StageError,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
-use garim_vision::Detection;
+use garim_vision::{Detection, LandmarkCrop};
 
 /// Bounds every wait; reaching it fails the test.
 pub const GUARD: Duration = Duration::from_secs(5);
@@ -128,6 +130,15 @@ pub fn settings(face_lost: FaceLostSetting) -> Settings {
         margin: CoverMargin::Generous,
         render: render(COLOUR),
     }
+}
+
+/// [`settings`] under the health-mask style with its hold switched on:
+/// the settings under which the loop runs landmarks.
+pub fn mask_hold_settings() -> Settings {
+    let mut settings = settings(FaceLostSetting::StrongBlur);
+    settings.render.style = CoverStyle::Mask;
+    settings.render.mask_hold = true;
+    settings
 }
 
 /// The camera pixel at (`x`, `y`) of frame `n`.
@@ -275,6 +286,31 @@ pub struct Probe {
     /// The stage thread's allocation count at each frame number's call.
     readings: [AtomicU64; 64],
     counter: Option<fn() -> u64>,
+    /// The crops a scripted landmarker was handed, in order: a fixed array,
+    /// so recording allocates nothing. Test-only: the product keeps no
+    /// crop past its frame.
+    crops: Mutex<([Option<Crop>; 64], usize)>,
+}
+
+/// One crop a landmark run was handed, with the number of its frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    pub frame: u32,
+    pub centre: [f32; 2],
+    pub size: [f32; 2],
+    /// Cosine and sine of the crop's rotation.
+    pub direction: [f32; 2],
+}
+
+impl Crop {
+    /// Whether this is the crop the follower makes from `face`'s detection
+    /// (`garim-vision`'s `detection_crop`: the box's centre, 1.5 times its
+    /// sides, upright for the harness's detections, whose eyes coincide).
+    pub fn is_detection_crop_of(&self, face: PixelRect) -> bool {
+        let (width, height) = (face.width as f32, face.height as f32);
+        let centre = [face.x as f32 + 0.5 * width, face.y as f32 + 0.5 * height];
+        self.centre == centre && self.size == [1.5 * width, 1.5 * height]
+    }
 }
 
 #[derive(Default)]
@@ -295,7 +331,36 @@ impl Probe {
             changed: Condvar::new(),
             readings: std::array::from_fn(|_| AtomicU64::new(0)),
             counter,
+            crops: Mutex::new(([None; 64], 0)),
         })
+    }
+
+    /// Records `crop` for frame `n`; past 64 crops nothing more is kept.
+    fn record_crop(&self, n: u32, crop: LandmarkCrop) {
+        let (centre, size, direction) = crop.parts();
+        let mut crops = self.crops.lock().unwrap_or_else(PoisonError::into_inner);
+        let (list, count) = &mut *crops;
+        if let Some(slot) = list.get_mut(*count) {
+            *slot = Some(Crop {
+                frame: n,
+                centre,
+                size,
+                direction,
+            });
+            *count += 1;
+        }
+    }
+
+    /// Every crop recorded so far, in order.
+    pub fn crops(&self) -> Vec<Crop> {
+        let crops = self.crops.lock().unwrap_or_else(PoisonError::into_inner);
+        crops.0.iter().flatten().copied().collect()
+    }
+
+    /// The crops recorded for frame `n`, in order.
+    pub fn crops_of(&self, n: u32) -> Vec<Crop> {
+        let crops = self.crops();
+        crops.into_iter().filter(|crop| crop.frame == n).collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, ProbeState> {
@@ -448,6 +513,115 @@ impl Drop for ScriptedCover {
     }
 }
 
+/// A landmark step for one frame.
+#[derive(Clone, Copy, Debug)]
+pub enum LandmarkStep {
+    /// Points and a presence logit above 0.
+    Present,
+    /// Points and a presence logit below 0: not present.
+    Absent,
+    Fail(StageError),
+    PanicInRun,
+    /// Present; then `frame_done` panics.
+    PanicInFrameDone,
+    /// Wait until released, then present.
+    Hold,
+}
+
+/// Where the scripted landmarker puts its points, from the centre of the
+/// crop it was handed: so the crop the follower makes from them (centred on
+/// their bounds) differs from the detection crop of the same face.
+const POINTS_OFFSET: [f32; 2] = [3.0, 2.0];
+
+/// A landmark model scripted by frame number, as [`ScriptedDetector`] is.
+pub struct ScriptedLandmarker {
+    script: Script<LandmarkStep>,
+    probe: Arc<Probe>,
+    /// The frame of the last run, for `frame_done`'s step.
+    current: Option<u32>,
+}
+
+/// 478 finite points around `crop`'s centre moved by [`POINTS_OFFSET`], a
+/// quarter of the crop's width out to each side, the eye-line points 33 and
+/// 263 level.
+fn write_points(crop: LandmarkCrop, out: &mut [MeshPoint; MESH_POINTS]) {
+    let ([x, y], [width, _], _) = crop.parts();
+    let (x, y, s) = (x + POINTS_OFFSET[0], y + POINTS_OFFSET[1], width / 4.0);
+    for (i, point) in out.iter_mut().enumerate() {
+        let dx = if i % 2 == 0 { -s } else { s };
+        let dy = if (i / 2) % 2 == 0 { -s } else { s };
+        *point = MeshPoint {
+            x: x + dx,
+            y: y + dy,
+            z: 0.0,
+        };
+    }
+    out[33] = MeshPoint {
+        x: x - s,
+        y,
+        z: 0.0,
+    };
+    out[263] = MeshPoint {
+        x: x + s,
+        y,
+        z: 0.0,
+    };
+}
+
+impl Landmarks for ScriptedLandmarker {
+    fn landmarks(
+        &mut self,
+        frame: &Frame<'_>,
+        crop: LandmarkCrop,
+        out: &mut [MeshPoint; MESH_POINTS],
+    ) -> Result<f32, StageError> {
+        let n = frame.row(0).and_then(frame_number).unwrap_or(0);
+        self.current = Some(n);
+        self.probe.enter(n);
+        self.probe.record_crop(n, crop);
+        let logit = match (self.script)(n) {
+            LandmarkStep::Present | LandmarkStep::PanicInFrameDone => 5.0,
+            LandmarkStep::Absent => -5.0,
+            LandmarkStep::Fail(error) => return Err(error),
+            LandmarkStep::PanicInRun => panic!("scripted landmarker panic"),
+            LandmarkStep::Hold => {
+                self.probe.hold();
+                5.0
+            }
+        };
+        write_points(crop, out);
+        Ok(logit)
+    }
+
+    fn frame_done(&mut self) {
+        let step = self.current.take().map(|n| (self.script)(n));
+        if matches!(step, Some(LandmarkStep::PanicInFrameDone)) {
+            panic!("scripted landmarker panic in frame_done");
+        }
+    }
+}
+
+impl Drop for ScriptedLandmarker {
+    fn drop(&mut self) {
+        self.probe.change(|state| state.alive -= 1);
+    }
+}
+
+pub const POSE_RETRY: StageError = StageError {
+    stage: Stage::Pose,
+    recovery: Recovery::Retry,
+};
+
+pub const POSE_RESTART: StageError = StageError {
+    stage: Stage::Pose,
+    recovery: Recovery::Restart,
+};
+
+pub const POSE_FATAL: StageError = StageError {
+    stage: Stage::Pose,
+    recovery: Recovery::Fatal,
+};
+
 pub const DETECT_RESTART: StageError = StageError {
     stage: Stage::Detect,
     recovery: Recovery::Restart,
@@ -524,6 +698,10 @@ pub struct Setup {
     /// build on the inference thread. Read by [`Setup::start`] and its
     /// `start_with_*` siblings only, not by [`Setup::start_loop`].
     pub thread_report: Option<mpsc::Sender<(&'static str, ThreadClass)>>,
+    /// The scripted landmarker's step per frame number.
+    pub landmarks: Script<LandmarkStep>,
+    /// Build `k` (from 0) of the landmarker fails with this, if any.
+    pub landmarker_builds: Script<Option<StageError>>,
 }
 
 impl Default for Setup {
@@ -531,6 +709,8 @@ impl Default for Setup {
         Setup {
             detect: script(|_| one(face_a())),
             cover: script(|_| CoverStep::Draw),
+            landmarks: script(|_| LandmarkStep::Present),
+            landmarker_builds: script(|_| None),
             detector_builds: script(|_| None),
             cover_builds: script(|_| None),
             camera_fails: None,
@@ -555,6 +735,8 @@ pub struct Harness {
     pub observer: SentObserver,
     pub detector: Arc<Probe>,
     pub cover: Arc<Probe>,
+    /// The scripted landmarker's own probe.
+    pub landmarker: Arc<Probe>,
     /// The preview's reader, wanting pictures, for `Preview::On`.
     pub preview: Option<PreviewReader>,
     size: FrameSize,
@@ -578,7 +760,47 @@ impl Setup {
             Arc::clone(&self.cover_builds),
             self.size,
         );
-        self.launch(detector, make_detector, cover, make_cover)
+        let landmarker = self.scripted_landmarker();
+        self.launch(detector, make_detector, landmarker, cover, make_cover)
+    }
+
+    /// Starts with `make_landmarker` in place of the scripted landmarker;
+    /// its script, its build script and `Harness::landmarker` go unused.
+    pub fn start_with_landmarker<L: Landmarks + 'static>(
+        self,
+        make_landmarker: impl FnMut() -> Result<L, StageError> + Send + 'static,
+    ) -> Harness {
+        let detector = Probe::new(self.counter);
+        let make_detector = detector_factory(
+            &detector,
+            Arc::clone(&self.detect),
+            Arc::clone(&self.detector_builds),
+        );
+        let cover = Probe::new(self.counter);
+        let make_cover = cover_factory(
+            &cover,
+            Arc::clone(&self.cover),
+            Arc::clone(&self.cover_builds),
+            self.size,
+        );
+        let landmarker = (Probe::new(self.counter), make_landmarker);
+        self.launch(detector, make_detector, landmarker, cover, make_cover)
+    }
+
+    /// The scripted landmarker's probe and factory.
+    fn scripted_landmarker(
+        &self,
+    ) -> (
+        Arc<Probe>,
+        impl FnMut() -> Result<ScriptedLandmarker, StageError> + Send + use<>,
+    ) {
+        let probe = Probe::new(self.counter);
+        let make = landmarker_factory(
+            &probe,
+            Arc::clone(&self.landmarks),
+            Arc::clone(&self.landmarker_builds),
+        );
+        (probe, make)
     }
 
     /// Starts with `make_cover` in place of the scripted cover; the cover
@@ -594,7 +816,8 @@ impl Setup {
             Arc::clone(&self.detector_builds),
         );
         let cover = Probe::new(self.counter);
-        self.launch(detector, make_detector, cover, make_cover)
+        let landmarker = self.scripted_landmarker();
+        self.launch(detector, make_detector, landmarker, cover, make_cover)
     }
 
     /// Starts with `make_detector` in place of the scripted detector; the
@@ -611,7 +834,8 @@ impl Setup {
             Arc::clone(&self.cover_builds),
             self.size,
         );
-        self.launch(detector, make_detector, cover, make_cover)
+        let landmarker = self.scripted_landmarker();
+        self.launch(detector, make_detector, landmarker, cover, make_cover)
     }
 
     /// Starts with both `make_detector` and `make_cover` in place of the
@@ -623,13 +847,18 @@ impl Setup {
     ) -> Harness {
         let detector = Probe::new(self.counter);
         let cover = Probe::new(self.counter);
-        self.launch(detector, make_detector, cover, make_cover)
+        let landmarker = self.scripted_landmarker();
+        self.launch(detector, make_detector, landmarker, cover, make_cover)
     }
 
-    fn launch<D: Detect + 'static, C: Cover + 'static>(
+    fn launch<D: Detect + 'static, L: Landmarks + 'static, C: Cover + 'static>(
         self,
         detector: Arc<Probe>,
         make_detector: impl FnMut() -> Result<D, StageError> + Send + 'static,
+        (landmarker, make_landmarker): (
+            Arc<Probe>,
+            impl FnMut() -> Result<L, StageError> + Send + 'static,
+        ),
         cover: Arc<Probe>,
         make_cover: impl FnMut(RenderSettings) -> Result<C, StageError> + Send + 'static,
     ) -> Harness {
@@ -661,6 +890,7 @@ impl Setup {
             self.size,
             make_camera,
             make_detector,
+            make_landmarker,
             make_cover,
             self.settings,
             self.limits,
@@ -679,6 +909,7 @@ impl Setup {
             observer,
             detector,
             cover,
+            landmarker,
             preview,
             size: self.size,
             clock,
@@ -887,6 +1118,8 @@ impl Setup {
             Arc::clone(&self.cover_builds),
             self.size,
         );
+        // The keeper's loops run with the hold off, so this is not built.
+        let (_, make_landmarker) = self.scripted_landmarker();
         let capture = FakeCapture::new();
         let (camera, mut receivers) =
             open_fake(&capture, self.capture_size, NonZeroU8::MIN).unwrap();
@@ -908,6 +1141,7 @@ impl Setup {
             self.size,
             make_camera,
             make_detector,
+            make_landmarker,
             make_cover,
             self.settings,
             self.limits,
@@ -1017,6 +1251,30 @@ fn detector_factory(
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
             out: Vec::with_capacity(4),
+        })
+    }
+}
+
+fn landmarker_factory(
+    probe: &Arc<Probe>,
+    script: Script<LandmarkStep>,
+    builds: Script<Option<StageError>>,
+) -> impl FnMut() -> Result<ScriptedLandmarker, StageError> + Send + use<> {
+    let probe = Arc::clone(probe);
+    move || {
+        let mut build = 0;
+        probe.change(|state| {
+            build = state.builds;
+            state.builds += 1;
+        });
+        if let Some(error) = builds(u32::try_from(build).unwrap()) {
+            return Err(error);
+        }
+        probe.change(|state| state.alive += 1);
+        Ok(ScriptedLandmarker {
+            script: Arc::clone(&script),
+            probe: Arc::clone(&probe),
+            current: None,
         })
     }
 }
@@ -1153,6 +1411,7 @@ impl Harness {
     pub fn finish(&mut self) {
         self.detector.release_all();
         self.cover.release_all();
+        self.landmarker.release_all();
         drop(self.capture.take());
         if let Some(pipeline) = self.pipeline.take() {
             pipeline.stop();

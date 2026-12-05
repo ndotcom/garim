@@ -12,9 +12,10 @@
 
 use std::path::PathBuf;
 
-use garim_core::{Recovery, Stage, StageError};
-use garim_vision::{Landmarker, LandmarkerLoadError};
+use garim_core::{Frame, MESH_POINTS, MeshPoint, Recovery, Stage, StageError};
+use garim_vision::{LandmarkCrop, Landmarker, LandmarkerLoadError};
 
+use super::Landmarks;
 use super::yunet::{loaded_runtime, verified_model};
 
 /// Where [`landmark_factory`] loads the runtime and the model from, and the
@@ -54,6 +55,44 @@ pub fn landmark_factory(
             tracing::error!(kind, "the face landmarker could not be built");
             failed
         })
+    }
+}
+
+/// [`landmark_factory`] for a source that may be absent (a development
+/// start without `--landmark-model`).
+///
+/// # Errors
+///
+/// With `Some`, as [`landmark_factory`]. With `None`, every call fails
+/// with `StageError { stage: Pose, recovery: Fatal }` and logs "no face
+/// landmark model was given".
+pub fn landmark_factory_or_none(
+    source: Option<LandmarkSource>,
+) -> impl FnMut() -> Result<Landmarker, StageError> + Send + 'static {
+    let mut make = source.map(landmark_factory);
+    move || match make.as_mut() {
+        Some(make) => make(),
+        None => {
+            tracing::error!("no face landmark model was given");
+            Err(POSE_FATAL)
+        }
+    }
+}
+
+impl Landmarks for Landmarker {
+    fn landmarks(
+        &mut self,
+        frame: &Frame<'_>,
+        crop: LandmarkCrop,
+        out: &mut [MeshPoint; MESH_POINTS],
+    ) -> Result<f32, StageError> {
+        // The inherent methods, named by path so no reader takes them for
+        // recursion into these trait methods.
+        Landmarker::landmarks(self, frame, crop, out)
+    }
+
+    fn frame_done(&mut self) {
+        Landmarker::frame_done(self);
     }
 }
 
