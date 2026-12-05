@@ -115,6 +115,10 @@ Chosen option: 1.
   generation, freed with the track, never logged, written, compared with
   anything or matched across faces or time. It is where a face is and how it
   is turned, for the next frame only; it is not a template of a person.
+  The smoothing filter itself (MediaPipe's one-euro filter, already in the
+  repository for the artwork placement of ADR-0015) lives in `garim-core`
+  and is public there, so that `garim-vision` and `garim-render` share one
+  copy.
 - **Cost.** 5.0 ms a face on an Apple M1, one thread (the macOS reference
   machine); a 2018-class laptop (the Windows and Linux reference) is not
   measured and is reported when one is. On a machine that cannot keep 30

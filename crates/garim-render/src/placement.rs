@@ -25,9 +25,7 @@
 
 use std::fmt;
 
-use garim_core::{CaptureGeneration, CaptureTime, CoverPolicy, CoverRegion, TrackId};
-
-use crate::one_euro::OneEuro;
+use garim_core::{CaptureGeneration, CaptureTime, CoverPolicy, CoverRegion, OneEuro, TrackId};
 
 /// Filter slots: one per region a plan can hold.
 pub(crate) const MAX_REGIONS: usize = CoverPolicy::MAX_REGIONS;

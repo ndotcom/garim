@@ -17,7 +17,6 @@ mod artwork;
 mod blur;
 mod frame_cover;
 mod mosaic;
-mod one_euro;
 mod placement;
 mod settings;
 mod whole_frame;

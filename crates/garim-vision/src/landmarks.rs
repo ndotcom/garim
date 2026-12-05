@@ -61,6 +61,7 @@
 //!   allocates nothing outside `ort`'s run (`tests/alloc.rs` pins the run's
 //!   count; ONNX Runtime's own are the exception of ADR-0007).
 
+pub(crate) mod follow;
 #[cfg(test)]
 mod tests;
 
@@ -125,6 +126,32 @@ impl LandmarkCrop {
             size,
             cos,
             sin,
+        })
+    }
+
+    /// The crop centred at `centre` with width and height `size`, turned so
+    /// that its x-axis points along `direction`, which need not be of unit
+    /// length: it is normalised here, so a longer vector never scales the
+    /// crop. `None` when the vector's length is below 1e-6 or not finite,
+    /// and on the same checks of `centre` and `size` as [`LandmarkCrop::new`].
+    /// Built from a vector so the landmark tracking needs no angle.
+    pub(crate) fn from_vector(
+        centre: [f32; 2],
+        size: [f32; 2],
+        direction: [f32; 2],
+    ) -> Option<LandmarkCrop> {
+        let [x, y] = direction;
+        // A square root of basic operations, as everywhere in the crop, so
+        // the result is the same on every platform; a component large
+        // enough to overflow the square gives an infinite length: refused.
+        let length = (x * x + y * y).sqrt();
+        if !(length.is_finite() && length >= 1e-6) {
+            return None;
+        }
+        LandmarkCrop::new(centre, size, 0.0).map(|crop| LandmarkCrop {
+            cos: x / length,
+            sin: y / length,
+            ..crop
         })
     }
 }
