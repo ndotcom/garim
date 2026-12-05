@@ -27,7 +27,7 @@ use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
 use garim_core::{
     CaptureErrorKind, Cover, CoverInput, FaceLostSetting, Fallback, Frame, FrameMut, FrameSize,
-    PolicyConfig, PolicyOutput, Recovery, Stage, StageError, WholeFrameFill,
+    PolicyConfig, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError, WholeFrameFill,
 };
 use garim_render::{FrameCover, RenderSettings};
 use garim_vcam::fake::{FakeDriver, Sent};
@@ -1442,6 +1442,7 @@ fn start_refuses_a_capture_timeout_not_below_the_output_limit() {
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
+        ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
         limits,
@@ -1469,6 +1470,7 @@ fn start_refuses_limits_whose_refresh_is_zero() {
         || garim_vcam::fake::FakeCamera::new(size()).map_err(|_| OUTPUT_FATAL),
         || -> Result<ScriptedDetector, StageError> { Err(DETECT_RESTART) },
         || -> Result<ScriptedLandmarker, StageError> { Err(POSE_RESTART) },
+        ScriptedGate::default(),
         |_| -> Result<ScriptedCover, StageError> { Err(RENDER_RESTART) },
         settings(FaceLostSetting::StrongBlur),
         limits,
@@ -3722,6 +3724,7 @@ fn the_switch_without_the_mask_style_and_the_style_without_the_switch_build_no_l
             assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
         }
         assert_eq!(harness.landmarker.builds(), 0, "{settings:?}");
+        assert_eq!(harness.gate.total(), 0, "{settings:?}");
     }
 }
 
@@ -4630,4 +4633,425 @@ fn a_frame_long_after_the_last_followed_one_starts_from_its_detection() {
     assert!(covered(&sent, 6, face_a()), "{sent:?}");
     assert!(!crop_of(&harness, 5).is_detection_crop_of(face_a()));
     assert!(crop_of(&harness, 6).is_detection_crop_of(face_a()));
+}
+
+// The mask gate: its verdict for each face with landmarks decides whether
+// the face is planned masked, and so whether the picture stands. The product
+// answers every face not ready; these tests script the verdicts
+// (`Setup.verdicts`) and read the plans the cover was handed from its probe.
+// The renderer draws a `Mask` region as a blur, so the pixels of a masked
+// face and a blurred one are alike.
+
+/// Face A answered ready on its first run, not ready on every other frame:
+/// masked on frame [`FIRST_RUN`], then the policy asks to stand.
+fn masked_on_the_first_run(n: u32) -> [GateStep; 2] {
+    if n == FIRST_RUN {
+        [GateStep::Ready; 2]
+    } else {
+        [GateStep::NotReady; 2]
+    }
+}
+
+/// The frame after [`FIRST_RUN`], the first that stands.
+const STOOD: u32 = FIRST_RUN + 1;
+
+/// Sends the start-up frame and frames 1 to [`FIRST_RUN`] covered, face A
+/// masked on the last; then frame [`STOOD`], which stands: what is sent is
+/// frame [`FIRST_RUN`]'s picture again. Returns that stood frame.
+fn stood_after_the_first_run(harness: &mut Harness) -> Sent {
+    followed_through(harness, FIRST_RUN);
+    let masked = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(FIRST_RUN), masked);
+    harness.deliver(STOOD, time_of(STOOD));
+    // Composed, not frame 4 sent again: both carry frame 4's picture.
+    let stood = harness.next_composed();
+    assert_eq!(frame_number(&stood.bytes), Some(FIRST_RUN), "{stood:?}");
+    assert!(harness.cover.stand_requested(STOOD));
+    harness.wait_status(|status| status.published_stood);
+    stood
+}
+
+#[test]
+fn the_gate_is_asked_once_for_each_face_with_landmarks_and_never_for_one_without() {
+    // Face A alone has landmarks on frames 4 and 5, face B alone on 6 and 7.
+    let mut harness = mask_hold(Setup {
+        detect: script(|_| Step::Faces([Some(face_a()), Some(face_b())])),
+        face_landmarks: Some(script(|n| {
+            let (present, absent) = (LandmarkStep::Present, LandmarkStep::Absent);
+            if n <= 5 {
+                [present, absent]
+            } else {
+                [absent, present]
+            }
+        })),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=7 {
+        harness.send(n, time_of(n));
+    }
+    for n in 1..FIRST_RUN {
+        assert_eq!(harness.gate.asked(n), 0, "frame {n}");
+    }
+    for n in FIRST_RUN..=7 {
+        assert_eq!(harness.landmarker.crops_of(n).len(), 2, "frame {n}");
+        assert_eq!(harness.gate.asked(n), 1, "frame {n}");
+        // The present face's own points, not the other's.
+        let present = usize::from(n > 5);
+        assert_eq!(harness.gate.points_of(n), [present], "frame {n}");
+    }
+}
+
+#[test]
+fn a_ready_verdict_plans_a_mask_region_and_a_not_ready_one_a_blur() {
+    let mut harness = mask_hold(Setup {
+        verdicts: script(|n| {
+            if n > FIRST_RUN {
+                [GateStep::Ready; 2]
+            } else {
+                [GateStep::NotReady; 2]
+            }
+        }),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, FIRST_RUN + 2);
+    assert_eq!(harness.cover.draws(FIRST_RUN), [RegionDraw::Blur]);
+    for n in FIRST_RUN + 1..=FIRST_RUN + 2 {
+        let masked = [RegionDraw::Mask(Slot::First)];
+        assert_eq!(harness.cover.draws(n), masked, "frame {n}");
+    }
+}
+
+#[test]
+fn a_ready_verdict_without_ready_to_start_starts_no_mask_and_keeps_one_already_shown() {
+    let mut harness = mask_hold(Setup {
+        verdicts: script(|n| match n {
+            4 | 6 => [GateStep::Keep; 2],
+            5 => [GateStep::Ready; 2],
+            _ => [GateStep::NotReady; 2],
+        }),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, 6);
+    let masked = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(4), [RegionDraw::Blur], "not started");
+    assert_eq!(harness.cover.draws(5), masked, "started");
+    assert_eq!(harness.cover.draws(6), masked, "kept");
+}
+
+#[test]
+fn a_panic_in_the_gate_sends_neutral_and_the_loop_goes_on() {
+    let mut harness = mask_hold(Setup {
+        verdicts: script(|n| {
+            if n == FIRST_RUN {
+                [GateStep::Panic; 2]
+            } else {
+                [GateStep::NotReady; 2]
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    });
+    for n in 1..FIRST_RUN {
+        sent_frame(&mut harness, n, time_of(n));
+    }
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    assert_eq!(harness.gate.asked(FIRST_RUN), 1);
+    harness.skip_sent();
+    // A frame sent again before the panic may come first; none after it.
+    harness.next_matching(is_neutral);
+    assert!(
+        !harness.next_resent().1,
+        "frame 3 was sent again after the panic"
+    );
+    let sent = sent_frame(&mut harness, 5, time_of(5));
+    assert!(covered(&sent, 5, face_a()), "{sent:?}");
+    assert_eq!(harness.landmarker.builds(), 2);
+}
+
+#[test]
+fn a_gate_that_panics_every_time_closes_the_landmark_stage_after_three_panics() {
+    // Each panic rebuilds the tracker, so face A needs its confirmation
+    // frames again: its runs come on frames 4, 8 and 12.
+    let mut harness = mask_hold(Setup {
+        verdicts: script(|_| [GateStep::Panic; 2]),
+        ..Setup::default()
+    });
+    harness.next();
+    for panicked in [FIRST_RUN, 2 * FIRST_RUN, 3 * FIRST_RUN] {
+        for n in panicked + 1 - FIRST_RUN..panicked {
+            let sent = harness.send(n, time_of(n));
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        }
+        harness.deliver(panicked, time_of(panicked));
+        harness.landmarker.wait_frame(panicked);
+        harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    }
+    blurred_without_runs(&mut harness, 13..=16, time_of(13));
+    assert_eq!(harness.landmarker.builds(), 3);
+    assert_eq!(harness.gate.total(), 3);
+}
+
+#[test]
+fn a_stood_frame_is_not_held() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == STOOD + 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        limits: PATIENT,
+        ..Setup::default()
+    });
+    stood_after_the_first_run(&mut harness);
+    harness.deliver(STOOD + 1, time_of(STOOD + 1));
+    harness.detector.wait_held(1);
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent && is_neutral(&sent), "{sent:?}");
+}
+
+#[test]
+fn a_stand_pair_drawn_live_may_be_held() {
+    // A new colour rebuilds the cover, which has no kept frame and so
+    // draws frame 6's request live; frame 6 is planned after the change,
+    // under the settings current when it is sent.
+    let live_at = STOOD + 1;
+    let mut harness = mask_hold(Setup {
+        detect: script(move |n| {
+            if n == live_at + 1 {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        limits: PATIENT,
+        ..Setup::default()
+    });
+    stood_after_the_first_run(&mut harness);
+    let mut other = mask_hold_settings();
+    other.render.colour = OTHER_COLOUR;
+    harness.pipeline().set_settings(other);
+    let live = harness.send(live_at, time_of(live_at));
+    assert!(harness.cover.stand_requested(live_at));
+    assert!(covered(&live, live_at, face_a()), "{live:?}");
+    harness.wait_status(|status| !status.published_stood);
+    harness.deliver(live_at + 1, time_of(live_at + 1));
+    harness.detector.wait_held(1);
+    let (again, resent) = harness.next_resent();
+    assert!(resent, "{again:?}");
+    assert_eq!(again.bytes, live.bytes);
+}
+
+#[test]
+fn a_late_stand_pair_never_sends_a_kept_frame_past_the_output_limit() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| {
+            if n == STOOD {
+                Step::Hold([Some(face_a()), None])
+            } else {
+                one(face_a())
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        limits: PATIENT,
+        ..Setup::default()
+    });
+    followed_through(&mut harness, FIRST_RUN);
+    let masked = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(
+        harness.cover.draws(FIRST_RUN),
+        masked,
+        "no stand would follow"
+    );
+    harness.deliver(STOOD, time_of(STOOD));
+    harness.detector.wait_held(1);
+    // Older than the output limit, inside the bound.
+    harness.set_clock(time_of(STOOD) + 950);
+    let from = harness.observer.sent();
+    harness.detector.release();
+    harness.wait_status(|status| status.late == 1);
+    let composed = composed_since(&harness, from);
+    assert!(
+        composed
+            .iter()
+            .all(|sent| frame_number(&sent.bytes) != Some(FIRST_RUN)),
+        "{composed:?}"
+    );
+    // The stand runs on across the dropped pair: the next frame asks to
+    // stand and is sent as frame 4's picture. Captured 100 ms after frame
+    // 5, inside the policy's grace period (500 ms), so face A's record is
+    // still detected; and 850 ms before the clock (which stays at 1450 ms),
+    // inside the output limit (900 ms), so it is sent.
+    harness.deliver(STOOD + 1, time_of(STOOD + 1));
+    let stood = (0..40)
+        .map(|_| harness.next_resent())
+        .find(|(sent, resent)| !resent && frame_number(&sent.bytes) == Some(FIRST_RUN));
+    assert!(stood.is_some(), "frame 4's picture was not composed again");
+    assert!(harness.cover.stand_requested(STOOD + 1));
+}
+
+#[test]
+fn a_stand_pair_that_turns_late_while_drawn_is_neutral() {
+    let mut harness = mask_hold(Setup {
+        cover: script(|n| {
+            if n == STOOD {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        limits: PATIENT,
+        ..Setup::default()
+    });
+    followed_through(&mut harness, FIRST_RUN);
+    harness.deliver(STOOD, time_of(STOOD));
+    harness.cover.wait_held(1);
+    assert!(harness.cover.stand_requested(STOOD));
+    // Older than the output limit while drawn, inside the bound.
+    harness.set_clock(time_of(STOOD) + 901);
+    harness.skip_sent();
+    harness.cover.release();
+    let sent = harness.next_composed();
+    assert!(is_neutral(&sent), "{sent:?}");
+    let late = Some(Fallback::CoverFailed(OUTPUT_RETRY));
+    assert_eq!(sent.fallback, late);
+    let status = harness.wait_status(|status| status.fallback == late);
+    assert!(!status.published_stood);
+}
+
+#[test]
+fn a_style_change_away_from_the_mask_plans_no_stand_request() {
+    let mut harness = mask_hold(Setup {
+        verdicts: script(masked_on_the_first_run),
+        ..Setup::default()
+    });
+    stood_after_the_first_run(&mut harness);
+    let mut whole_face = mask_hold_settings();
+    whole_face.render.style = garim_core::CoverStyle::WholeFace;
+    harness.pipeline().set_settings(whole_face);
+    // Delivered after the change, so planned under it.
+    for n in STOOD + 1..=STOOD + 3 {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert!(!harness.cover.stand_requested(n), "frame {n}");
+    }
+}
+
+#[test]
+fn the_switch_without_the_mask_style_and_the_style_without_the_switch_plan_no_request() {
+    let mut switch_only = mask_hold_settings();
+    switch_only.render.style = garim_core::CoverStyle::WholeFace;
+    let mut style_only = mask_hold_settings();
+    style_only.render.mask_hold = false;
+    for settings in [switch_only, style_only] {
+        let mut harness = Setup {
+            settings,
+            verdicts: script(masked_on_the_first_run),
+            ..Setup::default()
+        }
+        .start();
+        harness.next();
+        for n in 1..=STOOD + 2 {
+            let sent = harness.send(n, time_of(n));
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+            assert!(!harness.cover.stand_requested(n), "frame {n}: {settings:?}");
+        }
+        assert_eq!(harness.gate.total(), 0, "{settings:?}");
+    }
+}
+
+/// Sends frames `range` and asserts each is face A blurred live: its own
+/// picture, a blur region, no stand request.
+fn blurred_live(harness: &mut Harness, range: std::ops::RangeInclusive<u32>) {
+    for n in range {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+        assert!(!harness.cover.stand_requested(n), "frame {n}");
+    }
+}
+
+#[test]
+fn a_masked_face_whose_landmarker_fails_goes_neutral_and_no_stand_follows() {
+    // Frame 5's run fails with `Restart` while face A holds its slot; the
+    // landmarker is not built again for a capture timeout (30 s).
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == STOOD {
+                LandmarkStep::Fail(POSE_RESTART)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, FIRST_RUN);
+    assert_eq!(
+        harness.cover.draws(FIRST_RUN),
+        [RegionDraw::Mask(Slot::First)]
+    );
+    let sent = harness.send(STOOD, time_of(STOOD));
+    assert!(is_neutral(&sent), "{sent:?}");
+    // A failed run gives no landmarks, so the gate is not asked.
+    assert_eq!(harness.gate.asked(STOOD), 0);
+    blurred_live(&mut harness, STOOD + 1..=STOOD + 3);
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn a_face_masked_before_the_stage_fails_is_blurred_live_after_it() {
+    // Closed: three counted `Retry`s on frames 5 to 7. Then off the style
+    // and on again, where the build on the first frame back (the second
+    // build) fails for good.
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| match n {
+            5..=7 => LandmarkStep::Fail(POSE_RETRY),
+            _ => LandmarkStep::Present,
+        }),
+        landmarker_builds: script(|k| (k == 1).then_some(POSE_FATAL)),
+        verdicts: script(masked_on_the_first_run),
+        ..Setup::default()
+    });
+    followed_through(&mut harness, FIRST_RUN);
+    let masked = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(FIRST_RUN), masked);
+    for n in 5..=7 {
+        let sent = harness.send(n, time_of(n));
+        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+    }
+    blurred_live(&mut harness, 8..=10);
+    // The runs of frames 4 to 7 and none after.
+    assert_eq!(harness.landmarker.calls(), 4);
+    let sent = off_and_on_again(&mut harness, 11);
+    assert!(is_neutral(&sent), "frame 12: {sent:?}");
+    blurred_live(&mut harness, 13..=15);
+    assert_eq!(harness.landmarker.calls(), 4);
+}
+
+#[test]
+fn a_stood_frame_is_never_sent_again_behind_a_hung_landmark_run() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == STOOD + 1 {
+                LandmarkStep::Hold
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        verdicts: script(masked_on_the_first_run),
+        limits: PATIENT,
+        ..Setup::default()
+    });
+    stood_after_the_first_run(&mut harness);
+    harness.deliver(STOOD + 1, time_of(STOOD + 1));
+    harness.landmarker.wait_held(1);
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent && is_neutral(&sent), "{sent:?}");
 }

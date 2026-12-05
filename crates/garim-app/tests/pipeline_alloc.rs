@@ -20,8 +20,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use garim_app::pipeline::Preview;
-use garim_core::CaptureErrorKind;
-use garim_core::StageError;
+use garim_core::{CaptureErrorKind, RegionDraw, Slot, StageError};
 use support::*;
 
 thread_local! {
@@ -213,6 +212,37 @@ fn the_loop_allocates_nothing_per_frame_under_the_mask_hold() {
     }
     assert!(!harness.landmarker.crops_of(WARM).is_empty());
     assert!(!harness.landmarker.crops_of(LAST).is_empty());
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// Face A is answered ready from its first run (frame 4) to frame 9 and
+/// masked; from frame 10 it is answered not ready and the picture stands
+/// on frame 9's. Both lie inside the counted window.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_a_face_is_masked_and_while_the_picture_stands() {
+    const STANDS_FROM: u32 = 10;
+    let mut harness = Setup {
+        verdicts: script(|n| {
+            if n < STANDS_FROM {
+                [GateStep::Ready; 2]
+            } else {
+                [GateStep::NotReady; 2]
+            }
+        }),
+        counter: Some(thread_allocations),
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        let sent = harness.send(n, 100 * u64::from(n));
+        let shown = n.min(STANDS_FROM - 1);
+        assert_eq!(frame_number(&sent.bytes), Some(shown), "frame {n}");
+    }
+    let masked = [RegionDraw::Mask(Slot::First)];
+    assert_eq!(harness.cover.draws(WARM), masked);
+    assert!(harness.cover.stand_requested(LAST));
     assert_no_allocation_between_readings(&harness);
 }
 
