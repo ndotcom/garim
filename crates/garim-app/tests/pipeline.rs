@@ -4479,10 +4479,19 @@ fn after_a_failed_landmark_build_the_picture_says_masks_are_unavailable() {
         hinted_start(&mut harness);
         hinted_neutral(&mut harness, 1, time_of(1));
         hinted_covered(&mut harness, 2..=4, MaskHint::Unavailable);
-        // Nobody in view after the grace period: no region is drawn as a
-        // blur, so the picture says nothing of masks.
-        let (sent, hint) = send_hinted(&mut harness, 5, time_of(4) + 2_000);
-        assert!(!is_neutral(&sent), "{error:?}: {sent:?}");
+        // Face A gone 200 ms after its last detection, inside the policy's
+        // grace period (500 ms, `PolicyConfig::default`): it is held, its
+        // region drawn as a blur, and the picture says so.
+        let (sent, hint) = send_hinted(&mut harness, 5, time_of(4) + 200);
+        assert_eq!(sent.policy, PolicyOutput::Holding, "{error:?}: {sent:?}");
+        assert_eq!(hint, MaskHint::Unavailable, "{error:?}: {sent:?}");
+        // Past the grace period the confirmed face is remembered, not held,
+        // and with no face detected or held the face-lost setting (strong
+        // blur) decides the whole frame: no region is drawn as a blur under
+        // the hold, so the picture says nothing of masks.
+        let (sent, hint) = send_hinted(&mut harness, 6, time_of(4) + 2_000);
+        let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        assert_eq!(sent.policy, lost, "{error:?}: {sent:?}");
         assert_eq!(hint, MaskHint::NoBlur, "{error:?}: {sent:?}");
         assert_eq!(harness.landmarker.builds(), 1, "{error:?}");
     }
@@ -4563,6 +4572,28 @@ fn after_the_style_is_switched_off_and_on_the_picture_does_not_say_unavailable()
     // works.
     hinted_covered(&mut harness, 4..=6, MaskHint::Blurred);
     assert_eq!(harness.landmarker.builds(), 2);
+}
+
+/// A loop whose landmark build failed (the stage closed) is stopped; a new
+/// loop started with the same settings builds the landmarker again and
+/// does not say masks are unavailable. The harness owns one loop, so the
+/// two loops are two harnesses that share nothing: the closed state lives
+/// in the loop's stages, and nothing of it outlives the loop.
+#[test]
+fn a_new_camera_start_builds_the_landmarker_again() {
+    let mut closed = mask_hold(Setup {
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..previewed()
+    });
+    hinted_start(&mut closed);
+    hinted_neutral(&mut closed, 1, time_of(1));
+    hinted_covered(&mut closed, 2..=2, MaskHint::Unavailable);
+    closed.finish();
+
+    let mut started = mask_hold(previewed());
+    hinted_start(&mut started);
+    hinted_covered(&mut started, 1..=FIRST_RUN + 1, MaskHint::Blurred);
+    assert_eq!(started.landmarker.builds(), 1);
 }
 
 /// The product's own settings (the Mask style, its hold off) with a

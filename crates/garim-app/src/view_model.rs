@@ -4771,9 +4771,11 @@ mod tests {
         }
     }
 
-    /// Every mask note, beside an exhaustive `match` that gives each its
-    /// place in the list, so the sweeps that read the list cannot leave a
-    /// variant out.
+    /// Every mask note, for the sweeps below. A new variant must be given
+    /// its place in the exhaustive `match` of [`mask_note_index`], which the
+    /// compiler enforces; the test beside them checks that the list and the
+    /// match agree. A variant given an index and left out of the list still
+    /// passes, so the list is kept by hand beside the match.
     const MASK_NOTES: [MaskNote; 3] =
         [MaskNote::Standing, MaskNote::Blurred, MaskNote::Unavailable];
 
