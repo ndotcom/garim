@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Spike S2 (ADR-0006, ADR-0007): YuNet loads and runs in ONNX Runtime on a
-//! synthetic input, and the process keeps one runtime. It also holds one run
-//! of the landmark model through the product's `Landmarker`; CI's telemetry
-//! proof measures the process that runs both (ADR-0007).
+//! synthetic input, and the process keeps one runtime. CI's telemetry proof
+//! measures the process that runs three of these tests (ADR-0007): the
+//! detector's model in a bare session, the detector through the product's
+//! `YunetDetector`, and the landmark model through the product's
+//! `Landmarker`.
 //!
 //! The ONNX Runtime library comes from `scripts/fetch_onnxruntime.py`; its
 //! absolute path is read from `GARIM_ONNXRUNTIME_TEST_LIBRARY`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use garim_core::test_support::fixed_generation;
 use garim_core::{CaptureTime, FrameBuffer, FrameSize, MESH_POINTS, MeshPoint, PixelFormat};
 use garim_vision::runtime::onnx_runtime;
-use garim_vision::{LandmarkCrop, Landmarker};
+use garim_vision::{DetectionRule, LandmarkCrop, Landmarker, YunetDetector};
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -126,15 +129,65 @@ fn ort_runs_yunet_2023mar() -> TestResult {
     Ok(())
 }
 
+/// Detector runs that returned, counted by `ort_runs_the_detector` only.
+static DETECTOR_RUNS: AtomicU64 = AtomicU64::new(0);
+
+fn count_detector_run(before: bool) {
+    if !before {
+        DETECTOR_RUNS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Landmark runs that returned, counted by `ort_runs_the_landmark_model`
+/// only.
+static LANDMARK_RUNS: AtomicU64 = AtomicU64::new(0);
+
+fn count_landmark_run(before: bool) {
+    if !before {
+        LANDMARK_RUNS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// One detector run through the product's own path (`YunetDetector`: its
+/// session loader, run options and preallocated input), in the process CI's
+/// telemetry proof measures (ADR-0007). The run is the point, so the run
+/// hook counts it: on a black frame an empty list is expected, and an `Ok`
+/// alone would also pass a later shortcut that skips the model.
+#[test]
+fn ort_runs_the_detector() -> TestResult {
+    let bytes = std::fs::read(model("face_detection_yunet_2023mar.onnx"))?;
+    let mut detector = YunetDetector::new(
+        onnx_runtime(&library_path())?,
+        &bytes,
+        DetectionRule::default(),
+    )?;
+    detector.set_around_run(count_detector_run);
+    let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(1280, 720)?)?;
+    let frame = buffer.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    assert!(frame.plane().0.iter().all(|&byte| byte == 0), "not black");
+    assert!(
+        detector.detect(&frame)?.is_empty(),
+        "a face on a black frame"
+    );
+    assert_eq!(DETECTOR_RUNS.load(Ordering::SeqCst), 1, "detector runs");
+    Ok(())
+}
+
 /// One landmark run through the product's own path (`Landmarker`: its
 /// session loader, the run options with the output selector and the
 /// preallocated outputs), in the process CI's telemetry proof measures
 /// (ADR-0007). The run itself is the point: the model's value is pinned in
 /// `landmark_model.rs`. The frame is all zero, alpha included, so its value
-/// is not pinned here.
+/// is not pinned here; the run hook counts the run, as an `Ok` alone would
+/// also pass a later shortcut that skips the model.
 #[test]
 fn ort_runs_the_landmark_model() -> TestResult {
     let mut landmarker = Landmarker::new(onnx_runtime(&library_path())?, &landmark_model()?)?;
+    landmarker.set_around_run(count_landmark_run);
     let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(1280, 720)?)?;
     let frame = buffer.frame(
         fixed_generation(1),
@@ -150,6 +203,7 @@ fn ort_runs_the_landmark_model() -> TestResult {
     }; MESH_POINTS];
     let logit = landmarker.landmarks(&frame, crop, &mut out)?;
     assert!(logit.is_finite(), "presence logit {logit} is not finite");
+    assert_eq!(LANDMARK_RUNS.load(Ordering::SeqCst), 1, "landmark runs");
     Ok(())
 }
 
