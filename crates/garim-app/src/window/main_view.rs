@@ -501,7 +501,7 @@ mod tests {
     use crate::view_model::{
         Action, Facts, Liveness, Readers, Row, StartFailure, StateView, one_view_per_row,
     };
-    use crate::window::picture::PreviewTexture;
+    use crate::window::picture::{PictureFacts, PreviewTexture};
     use crate::window::test_support::{Tree, bounds, click, frame, key, themed};
     use egui::accesskit::{Node, NodeId};
     use egui::epaint::Shape;
@@ -540,6 +540,7 @@ mod tests {
             cameras_listed: 0,
             chosen_camera_not_found: false,
             camera_outdated: false,
+            mask_note: None,
         }
     }
 
@@ -825,7 +826,7 @@ mod tests {
             &ctx,
             [2, 1],
             std::iter::once(row.as_slice()),
-            PolicyOutput::Covered,
+            PictureFacts::live(PolicyOutput::Covered),
         );
         let handle = picture.texture().expect("no texture");
         let (tree, _) = draw(

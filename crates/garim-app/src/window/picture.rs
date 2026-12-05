@@ -16,18 +16,19 @@
 //! (`ImageData::from(Arc<ColorImage>)` keeps the `Arc`, epaint
 //! `src/image.rs`). Once it is painted, `Arc::get_mut` succeeds and the same
 //! pixels are written again; while egui still holds them, the new picture
-//! is skipped and the previous one stays with its own policy, so no second
-//! image is allocated and the policy always describes the pixels on screen.
+//! is skipped and the previous one stays with its own facts (policy,
+//! stood, blurred), so no second image is allocated and the facts always
+//! describe the pixels on screen.
 //!
 //! Invariants:
 //! - The pixels come only from a [`PreviewImage`] (or, for
 //!   [`PreviewTexture::upload`], rows of one); they live in memory only and
-//!   are never logged. `Debug` prints the size and the policy.
-//! - [`PreviewTexture::policy`] is the policy of the picture the texture
+//!   are never logged. `Debug` prints the size and the facts.
+//! - [`PreviewTexture::facts`] are the facts of the picture the texture
 //!   holds, and `None` exactly when no texture is held.
 //! - A picture whose rows do not fill the image exactly is not uploaded and
-//!   changes no policy, so no part of an earlier picture is shown under a
-//!   later picture's policy.
+//!   changes no facts, so no part of an earlier picture is shown under a
+//!   later picture's facts.
 
 use std::sync::Arc;
 
@@ -52,14 +53,48 @@ pub fn bgra_rows_to_rgba<'a>(rows: impl Iterator<Item = &'a [u8]>, out: &mut [Co
     count
 }
 
+/// What the pipeline said about one preview picture, copied with its
+/// pixels ([`PreviewImage::policy`], [`PreviewImage::stood`],
+/// [`PreviewImage::blurred`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PictureFacts {
+    /// The policy of the frame the picture was copied from.
+    pub policy: PolicyOutput,
+    /// The picture is a kept frame sent again, not its own capture.
+    pub stood: bool,
+    /// A face region of the picture was drawn as a blur under the mask
+    /// style (not masked yet).
+    pub blurred: bool,
+}
+
+impl PictureFacts {
+    /// The facts of `from`.
+    pub fn of(from: &PreviewImage) -> PictureFacts {
+        PictureFacts {
+            policy: from.policy(),
+            stood: from.stood(),
+            blurred: from.blurred(),
+        }
+    }
+
+    /// A picture under `policy` that neither stood nor was blurred.
+    pub const fn live(policy: PolicyOutput) -> PictureFacts {
+        PictureFacts {
+            policy,
+            stood: false,
+            blurred: false,
+        }
+    }
+}
+
 /// The texture of the preview picture on screen, with that picture's
-/// policy.
+/// facts.
 #[derive(Default)]
 pub struct PreviewTexture {
     /// The kept image; egui holds a clone while an upload is pending.
     image: Option<Arc<ColorImage>>,
     texture: Option<TextureHandle>,
-    policy: Option<PolicyOutput>,
+    facts: Option<PictureFacts>,
 }
 
 impl PreviewTexture {
@@ -69,25 +104,25 @@ impl PreviewTexture {
     }
 
     /// Converts `from` into the kept image and uploads it. Skips the
-    /// picture (keeps the previous one and its policy) when egui still
+    /// picture (keeps the previous one and its facts) when egui still
     /// holds the image from the last upload.
     pub fn show(&mut self, ctx: &egui::Context, from: &PreviewImage) {
         let size = [from.size().width() as usize, from.size().height() as usize];
-        self.upload(ctx, size, from.rows(), from.policy());
+        self.upload(ctx, size, from.rows(), PictureFacts::of(from));
     }
 
     /// [`PreviewTexture::show`] for rows of BGRA pixels of `size`
-    /// (width, height) under `policy`. A picture of another size than the
+    /// (width, height) with `facts`. A picture of another size than the
     /// kept image replaces the image and drops the texture. Rows that do
     /// not hold exactly `width * height` pixels are not uploaded and change
-    /// no policy, so no part of an earlier picture goes out under a new
-    /// policy.
+    /// no facts, so no part of an earlier picture goes out under a new
+    /// picture's facts.
     pub(crate) fn upload<'a>(
         &mut self,
         ctx: &egui::Context,
         size: [usize; 2],
         rows: impl Iterator<Item = &'a [u8]>,
-        policy: PolicyOutput,
+        facts: PictureFacts,
     ) {
         if self.image.as_ref().is_none_or(|image| image.size != size) {
             self.image = Some(Arc::new(ColorImage::filled(size, Color32::BLACK)));
@@ -117,20 +152,25 @@ impl PreviewTexture {
                 self.texture = Some(texture);
             }
         }
-        self.policy = Some(policy);
+        self.facts = Some(facts);
     }
 
-    /// Drops the texture and forgets the policy; nothing is drawn after it
+    /// Drops the texture and forgets the facts; nothing is drawn after it
     /// until the next [`PreviewTexture::show`]. The kept image stays for
     /// reuse (it is overwritten by the next picture, or freed with this).
     pub fn clear(&mut self) {
         self.texture = None;
-        self.policy = None;
+        self.facts = None;
     }
 
     /// The policy of the picture the texture holds; `None` with no texture.
     pub fn policy(&self) -> Option<PolicyOutput> {
-        self.policy
+        self.facts.map(|facts| facts.policy)
+    }
+
+    /// The facts of the picture the texture holds; `None` with no texture.
+    pub fn facts(&self) -> Option<PictureFacts> {
+        self.facts
     }
 
     /// The texture to draw, if any.
@@ -139,12 +179,12 @@ impl PreviewTexture {
     }
 }
 
-/// Prints the size and the policy only.
+/// Prints the size and the picture's facts only.
 impl std::fmt::Debug for PreviewTexture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewTexture")
             .field("size", &self.image.as_ref().map(|image| image.size))
-            .field("policy", &self.policy)
+            .field("facts", &self.facts)
             .finish_non_exhaustive()
     }
 }
@@ -155,6 +195,7 @@ mod tests {
 
     const COVERED: PolicyOutput = PolicyOutput::Covered;
     const NEUTRAL: PolicyOutput = PolicyOutput::Neutral;
+    const LIVE_NEUTRAL: PictureFacts = PictureFacts::live(NEUTRAL);
 
     /// Two rows of two BGRA pixels, every byte distinct, alphas not 0xFF.
     const ROWS: [[u8; 8]; 2] = [
@@ -175,7 +216,7 @@ mod tests {
     fn uploaded(policy: PolicyOutput) -> (egui::Context, PreviewTexture) {
         let ctx = egui::Context::default();
         let mut texture = PreviewTexture::new();
-        texture.upload(&ctx, [2, 2], rows(), policy);
+        texture.upload(&ctx, [2, 2], rows(), PictureFacts::live(policy));
         (ctx, texture)
     }
 
@@ -207,7 +248,7 @@ mod tests {
         let first = texture.texture().map(TextureHandle::id);
         paint(&ctx);
         let tall: [&[u8]; 2] = [&ROWS[0][..4], &ROWS[1][..4]];
-        texture.upload(&ctx, [1, 2], tall.into_iter(), NEUTRAL);
+        texture.upload(&ctx, [1, 2], tall.into_iter(), LIVE_NEUTRAL);
         let handle = texture.texture().expect("no texture");
         assert_ne!(Some(handle.id()), first);
         assert_eq!(handle.size(), [1, 2]);
@@ -219,14 +260,43 @@ mod tests {
     fn a_picture_still_in_eguis_hands_is_skipped_not_reallocated() {
         let (ctx, mut texture) = uploaded(COVERED);
         let image = texture.image.as_ref().map(Arc::as_ptr);
-        texture.upload(&ctx, [2, 2], rows(), NEUTRAL);
+        texture.upload(&ctx, [2, 2], rows(), LIVE_NEUTRAL);
         assert_eq!(texture.policy(), Some(COVERED));
         assert_eq!(texture.image.as_ref().map(Arc::as_ptr), image);
         // Once painted, the same image takes the next picture.
         paint(&ctx);
-        texture.upload(&ctx, [2, 2], rows(), NEUTRAL);
+        texture.upload(&ctx, [2, 2], rows(), LIVE_NEUTRAL);
         assert_eq!(texture.policy(), Some(NEUTRAL));
         assert_eq!(texture.image.as_ref().map(Arc::as_ptr), image);
+        paint(&ctx);
+    }
+
+    #[test]
+    fn the_texture_keeps_the_old_facts_when_an_upload_is_skipped() {
+        let ctx = egui::Context::default();
+        let mut texture = PreviewTexture::new();
+        let stood = PictureFacts {
+            stood: true,
+            ..PictureFacts::live(COVERED)
+        };
+        texture.upload(&ctx, [2, 2], rows(), stood);
+        assert_eq!(texture.facts(), Some(stood));
+        // egui still holds the image: the picture and its facts are skipped.
+        let blurred = PictureFacts {
+            blurred: true,
+            ..PictureFacts::live(COVERED)
+        };
+        texture.upload(&ctx, [2, 2], rows(), blurred);
+        assert_eq!(texture.facts(), Some(stood));
+        paint(&ctx);
+        // A short picture is refused with its facts.
+        let short: [&[u8]; 1] = [&ROWS[0]];
+        texture.upload(&ctx, [2, 2], short.into_iter(), blurred);
+        assert_eq!(texture.facts(), Some(stood));
+        texture.upload(&ctx, [2, 2], rows(), blurred);
+        assert_eq!(texture.facts(), Some(blurred));
+        texture.clear();
+        assert_eq!(texture.facts(), None);
         paint(&ctx);
     }
 
@@ -235,7 +305,7 @@ mod tests {
         let (ctx, mut texture) = uploaded(COVERED);
         paint(&ctx);
         let short: [&[u8]; 1] = [&ROWS[0]];
-        texture.upload(&ctx, [2, 2], short.into_iter(), NEUTRAL);
+        texture.upload(&ctx, [2, 2], short.into_iter(), LIVE_NEUTRAL);
         assert_eq!(texture.policy(), Some(COVERED));
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
         assert!(
@@ -246,7 +316,7 @@ mod tests {
         // A picture longer than its size is refused too, and a first
         // picture that does not fit leaves no texture.
         let mut fresh = PreviewTexture::new();
-        fresh.upload(&ctx, [1, 1], rows(), NEUTRAL);
+        fresh.upload(&ctx, [1, 1], rows(), LIVE_NEUTRAL);
         assert!(fresh.texture().is_none());
         assert_eq!(fresh.policy(), None);
         paint(&ctx);

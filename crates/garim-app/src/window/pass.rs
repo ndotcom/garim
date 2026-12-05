@@ -5,9 +5,11 @@
 //! view of the state table for the picture it will draw.
 //!
 //! Invariants:
-//! - The facts are built from [`PreviewTexture::policy`] of the texture
+//! - The facts are built from [`PreviewTexture::facts`] of the texture
 //!   that pass draws, never from the loop's status, which may already
-//!   describe a later frame ([`crate::view_model::Facts::picture`]).
+//!   describe a later frame ([`crate::view_model::Facts::picture`]). So is
+//!   the mask note, through a strip clock that is dropped with the picture
+//!   and started again for each loop.
 //! - The picture is cleared, and the reader told to stop copying, before
 //!   anything is taken or drawn when the loop is not live, when it is not
 //!   the loop the picture came from, on the first pass, and after a gap of
@@ -24,10 +26,10 @@ use garim_vcam::ReaderCount;
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
 use crate::pipeline::{InferenceState, PreviewReader};
 use crate::view_model::{
-    self, Dismissed, Facts, Liveness, Picture, Readers, STALE_AFTER, StartFailure, StateView,
-    StatusClock,
+    self, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock, Picture, Readers, Row, STALE_AFTER,
+    StartFailure, StateView, StatusClock,
 };
-use crate::window::picture::PreviewTexture;
+use crate::window::picture::{PictureFacts, PreviewTexture};
 
 /// Whether the picture on screen may be kept on this pass (pure). `false`
 /// when the loop is not live, when the loop is not the one the picture came
@@ -53,15 +55,17 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 }
 
 /// The facts for the state table from the keeper's view (pure).
-/// `picture` is the policy of the texture drawn on this pass. Nothing
-/// reports the normal camera or application names before a later phase, so
-/// `normal_camera_in_use` is `false` and no name is set.
-pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>) -> Facts {
+/// `picture` is the facts of the texture drawn on this pass; only its
+/// policy is read here. [`Facts::mask_note`] is `None`: the pass sets it
+/// from its strip clock, which reads the picture's `stood` and `blurred`.
+/// Nothing reports the normal camera or application names before a later
+/// phase, so `normal_camera_in_use` is `false` and no name is set.
+pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>) -> Facts {
     let status = view.status.as_ref();
     let standing = status.and_then(|status| status.capture_standing);
     Facts {
         liveness,
-        picture,
+        picture: picture.map(|picture| picture.policy),
         composed: status.and_then(|status| status.composed),
         published: view.published,
         readers: match view.readers {
@@ -111,6 +115,7 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         cameras_listed: view.cameras_listed,
         chosen_camera_not_found: chosen_camera_not_found(view),
         camera_outdated: view.camera_outdated,
+        mask_note: None,
     }
 }
 
@@ -248,6 +253,9 @@ pub struct Preview {
     picture_loop: Option<u64>,
     /// One clock per loop, with that loop's generation.
     clock: Option<(u64, StatusClock)>,
+    /// The face-covered row's strip clock, with the generation of the loop
+    /// it was started for; dropped with the picture.
+    strip_clock: Option<(u64, MaskNoteClock)>,
     last_pass: Option<(Instant, SystemTime)>,
     dismissed: Dismissed,
     /// The view of the last pass, whose strip [`Preview::close_strip`]
@@ -289,20 +297,27 @@ impl Preview {
         keeper.shown(now.0);
         let view = keeper.view();
         self.adopt_reader(keeper, &view);
-        let liveness = shown_liveness(&view, self.still_for(&view, now.0));
-        let since = self.last_pass.map(|previous| gap(previous, now));
-        self.last_pass = Some(now);
-        let same_loop = self.picture_loop.is_none_or(|from| from == view.generation);
-        if !keep_picture(liveness, since, same_loop) {
-            self.clear_picture();
-        }
+        let liveness = self.settle(&view, now);
         if may_show_preview(&view, liveness) {
             self.take_picture(ctx, view.generation);
         } else {
             self.clear_picture();
         }
         let group = camera_group(&view);
-        self.output(&view, liveness, group)
+        self.output(&view, liveness, group, now.0)
+    }
+
+    /// The liveness of `view` at `now`, after applying the gap rule: the
+    /// picture is cleared when it may not be kept ([`keep_picture`]).
+    fn settle(&mut self, view: &LoopView, now: (Instant, SystemTime)) -> Liveness {
+        let liveness = shown_liveness(view, self.still_for(view, now.0));
+        let since = self.last_pass.map(|previous| gap(previous, now));
+        self.last_pass = Some(now);
+        let same_loop = self.picture_loop.is_none_or(|from| from == view.generation);
+        if !keep_picture(liveness, since, same_loop) {
+            self.clear_picture();
+        }
+        liveness
     }
 
     /// Asks the reader of loop `generation`, if held, for pictures and
@@ -410,17 +425,30 @@ impl Preview {
         }
         self.texture.clear();
         self.picture_loop = None;
+        self.strip_clock = None;
     }
 
-    /// The view for the picture held. A view that asks for no preview
-    /// clears the picture, and is then chosen again without it, so the
-    /// facts always describe what is drawn.
-    fn output(&mut self, view: &LoopView, liveness: Liveness, camera_group: bool) -> PassOutput {
-        let mut drawn = facts(view, liveness, self.texture.policy());
+    /// The view for the picture held at `now`. A view that asks for no
+    /// preview clears the picture, and is then chosen again without it, so
+    /// the facts always describe what is drawn. The mask note joins the
+    /// facts after the row is known; it changes the strip only, never the
+    /// row.
+    fn output(
+        &mut self,
+        view: &LoopView,
+        liveness: Liveness,
+        camera_group: bool,
+        now: Instant,
+    ) -> PassOutput {
+        let mut drawn = facts(view, liveness, self.texture.facts());
         let mut shown = view_model::window_view(&drawn, camera_group);
-        if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.policy().is_some() {
+        if !matches!(shown.picture, Picture::Preview { .. }) && self.texture.facts().is_some() {
             self.clear_picture();
             drawn = facts(view, liveness, None);
+            shown = view_model::window_view(&drawn, camera_group);
+        }
+        drawn.mask_note = self.mask_note(view.generation, shown.row, now);
+        if drawn.mask_note.is_some() {
             shown = view_model::window_view(&drawn, camera_group);
         }
         self.dismissed.update(&shown);
@@ -436,6 +464,26 @@ impl Preview {
             texture,
             facts: drawn,
         }
+    }
+
+    /// The note for the picture held, under `row`, from the strip clock of
+    /// loop `generation`. With no picture the clock is dropped and there is
+    /// no note: the loop's own status is not read in its place.
+    fn mask_note(&mut self, generation: u64, row: Row, now: Instant) -> Option<MaskNote> {
+        let Some(picture) = self.texture.facts() else {
+            self.strip_clock = None;
+            return None;
+        };
+        if self.strip_clock.is_none_or(|(from, _)| from != generation) {
+            self.strip_clock = Some((generation, MaskNoteClock::default()));
+        }
+        let condition = match picture {
+            PictureFacts { stood: true, .. } => Some(MaskNote::Standing),
+            PictureFacts { blurred: true, .. } => Some(MaskNote::Blurred),
+            PictureFacts { .. } => None,
+        };
+        let (_, clock) = self.strip_clock.as_mut()?;
+        clock.seen(row, condition, now)
     }
 }
 
@@ -616,7 +664,8 @@ mod tests {
             published: Some(BLUR),
             ..running()
         };
-        let shown = facts(&view, Liveness::Live, Some(PolicyOutput::NoPerson));
+        let picture = PictureFacts::live(PolicyOutput::NoPerson);
+        let shown = facts(&view, Liveness::Live, Some(picture));
         assert_eq!(shown.published, Some(BLUR));
         assert_eq!(shown.picture, Some(PolicyOutput::NoPerson));
         assert_eq!(shown.composed, Some(PolicyOutput::Covered));
@@ -700,10 +749,9 @@ mod tests {
         let mut preview = Preview::new();
         let rows = [[0_u8; 8]; 2];
         let rows = rows.iter().map(|row| row.as_slice());
-        preview
-            .texture
-            .upload(&ctx, [2, 2], rows, PolicyOutput::Covered);
-        let shown = preview.output(&view, Liveness::Live, false);
+        let covered = PictureFacts::live(PolicyOutput::Covered);
+        preview.texture.upload(&ctx, [2, 2], rows, covered);
+        let shown = preview.output(&view, Liveness::Live, false, Instant::now());
         assert_eq!(shown.view.row, view_model::Row::NotFeeding);
         let strip = shown.view.strip().map(view_model::Message::id);
         assert_eq!(strip, Some("state-strip-not-feeding"));
@@ -711,6 +759,138 @@ mod tests {
         assert!(shown.texture.is_some());
         assert_eq!(preview.picture_policy(), Some(PolicyOutput::Covered));
         assert!(shown.strip_shown);
+    }
+
+    // The face-covered row's strip, through the pass's own clock.
+
+    const STANDING_ID: Option<&str> = Some("state-strip-mask-standing");
+
+    const STOOD: PictureFacts = PictureFacts {
+        stood: true,
+        ..PictureFacts::live(PolicyOutput::Covered)
+    };
+
+    /// Passes of a shown window over a live covered loop, at injected
+    /// times. Each pass composes a new frame, so the loop stays live.
+    struct Passes {
+        preview: Preview,
+        ctx: egui::Context,
+        start: Instant,
+        frames: u64,
+        /// The loop's status says its last published frame stood.
+        published_stood: bool,
+    }
+
+    impl Passes {
+        fn new() -> Passes {
+            Passes {
+                preview: Preview::new(),
+                ctx: egui::Context::default(),
+                start: Instant::now(),
+                frames: 0,
+                published_stood: false,
+            }
+        }
+
+        /// One pass `ms` after the start on loop `generation`, with
+        /// `picture` handed over as `take_picture` hands the reader's
+        /// newest one; the id of the strip drawn.
+        fn at(
+            &mut self,
+            ms: u64,
+            generation: u64,
+            picture: Option<PictureFacts>,
+        ) -> Option<&'static str> {
+            self.frames += 1;
+            let view = LoopView {
+                generation,
+                status: Some(Status {
+                    composed_frames: self.frames,
+                    published_stood: self.published_stood,
+                    ..status()
+                }),
+                ..running()
+            };
+            let since = Duration::from_millis(ms);
+            let now = self.start + since;
+            let liveness = self
+                .preview
+                .settle(&view, (now, SystemTime::UNIX_EPOCH + since));
+            if let Some(picture) = picture.filter(|_| may_show_preview(&view, liveness)) {
+                let rows = [[0_u8; 8]; 2];
+                let rows = rows.iter().map(|row| row.as_slice());
+                self.preview
+                    .texture
+                    .upload(&self.ctx, [2, 2], rows, picture);
+                self.preview.picture_loop = Some(generation);
+            }
+            let shown = self.preview.output(&view, liveness, false, now);
+            let mut painted = self.ctx.run_ui(egui::RawInput::default(), |_| {});
+            painted.textures_delta.clear();
+            assert_eq!(shown.view.row, Row::FaceCovered);
+            assert!(!shown.strip_shown || shown.view.strip().is_some());
+            shown.view.strip().map(view_model::Message::id)
+        }
+
+        /// Passes every 100 ms from `from` to `to` inclusive; the strip of
+        /// the last.
+        fn run(
+            &mut self,
+            from: u64,
+            to: u64,
+            picture: Option<PictureFacts>,
+        ) -> Option<&'static str> {
+            let mut last = None;
+            for ms in (from..=to).step_by(100) {
+                last = self.at(ms, 1, picture);
+            }
+            last
+        }
+    }
+
+    #[test]
+    fn a_stood_picture_raises_its_strip_after_one_second() {
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 900, Some(STOOD)), None);
+        assert_eq!(passes.at(1000, 1, Some(STOOD)), STANDING_ID);
+        let blurred = PictureFacts {
+            blurred: true,
+            ..PictureFacts::live(PolicyOutput::Covered)
+        };
+        let blurred_id = Some("state-strip-mask-blurred");
+        assert_eq!(passes.at(1100, 1, Some(blurred)), blurred_id);
+    }
+
+    #[test]
+    fn no_picture_no_strip() {
+        let mut passes = Passes::new();
+        passes.published_stood = true;
+        for ms in (0..=3000).step_by(100) {
+            assert_eq!(passes.at(ms, 1, None), None, "{ms}");
+        }
+    }
+
+    #[test]
+    fn the_strip_clock_restarts_when_the_picture_is_cleared() {
+        // A gap between passes over `STALE_AFTER`.
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 1500, Some(STOOD)), STANDING_ID);
+        assert_eq!(passes.at(2501, 1, Some(STOOD)), None);
+        assert_eq!(passes.run(2601, 3401, Some(STOOD)), None);
+        assert_eq!(passes.at(3500, 1, Some(STOOD)), None);
+        assert_eq!(passes.at(3501, 1, Some(STOOD)), STANDING_ID);
+        // The window not painted (`Preview::idle` clears the picture).
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 1500, Some(STOOD)), STANDING_ID);
+        passes.preview.clear_picture();
+        assert_eq!(passes.run(1600, 2500, Some(STOOD)), None);
+        assert_eq!(passes.at(2600, 1, Some(STOOD)), STANDING_ID);
+        // A new loop.
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 1500, Some(STOOD)), STANDING_ID);
+        assert_eq!(passes.at(1600, 2, Some(STOOD)), None);
+        assert_eq!(passes.at(2599, 2, Some(STOOD)), None);
+        assert_eq!(passes.at(2600, 2, Some(STOOD)), STANDING_ID);
     }
 
     #[test]
