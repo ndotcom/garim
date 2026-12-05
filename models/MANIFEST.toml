@@ -6,13 +6,13 @@
 # (the app is GPL-3.0-or-later); large optional downloads go under
 # models/optional/.
 
-# [[model]]
-# name     = "mediapipe-face-landmarker"
-# purpose  = "478-point landmarks + presence score (tracking persistence, mask mesh)"
-# license  = "Apache-2.0"
-# source   = "https://developers.google.com/mediapipe/solutions/vision/face_landmarker"
-# file     = "face_landmarker.task"
-# sha256   = "<fill in>"
+[[model]]
+name    = "face_landmarks_detector"
+purpose = "478 face landmarks and a presence logit for drawing the mask (the bundle's face_landmarks_detector.tflite, converted to ONNX by Garim; the conversion is in MODEL_CARD.md, ADR-0024)"
+license = "Apache-2.0"
+source  = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+file    = "face_landmarks_detector.onnx"
+sha256  = "0325077da125fc520ce026c41769070ef99b79a261d538a34b4a6ab0e25e91b2"
 
 [[model]]
 name    = "yunet"

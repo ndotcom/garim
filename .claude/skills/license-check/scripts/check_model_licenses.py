@@ -30,7 +30,9 @@ DOCS = {"LICENSE", "NOTICE", "MODEL_CARD.md"}
 # Kept in step with the two `/models/...` lines of `.gitignore`.
 IGNORED = {"cache", "optional"}
 # `source` is required: licensing.md says a model's file comes from the
-# upstream source written in MANIFEST.toml.
+# upstream source written in MANIFEST.toml, or was converted by Garim from
+# that source with the conversion recorded in its MODEL_CARD.md; for a
+# converted file `sha256` is the converted file's, not the source's.
 REQUIRED = ("name", "license", "source", "file", "sha256")
 OPTIONAL = ("purpose",)
 PLAIN = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*")
