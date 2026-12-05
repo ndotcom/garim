@@ -48,7 +48,7 @@ yuv = { version = "0.8.21", default-features = false, features = ["avx", "sse", 
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_Threading"] }
 # Named directly only for `#[implement]` of the source reader callback, whose
 # expansion refers to `::windows_core` (ADR-0016, third amendment).
-windows-core = { version = "0.62", default-features = false }
+windows-core = { version = "0.100", default-features = false }
 # The Linux capture backend's own V4L2 calls (ADR-0016, second
 # amendment): ioctl requests on `uoctl`; `open`, `poll`, `mmap`,
 # `munmap`, `pipe2` and the clock on `libc` (the entry above).
