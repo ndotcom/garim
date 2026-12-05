@@ -12,7 +12,10 @@ open (the preview), and sleeps afterwards.
 ## Non-negotiable invariants (privacy by design)
 
 1. **The cover does not come off by accident** (ADR-0004). While a face is
-   found it is covered. A brief loss (head turn, hand, partial exit) holds
+   found it is covered; under the health-mask style that means its mask
+   (nose, mouth and chin; the eyes stay visible by design), or a blur
+   over its region, or the picture standing on a frame in which it was
+   masked or blurred. A brief loss (head turn, hand, partial exit) holds
    and enlarges the cover for a grace period. When a person is present but
    the face stays lost, the output follows the user's setting: strong blur
    (default), a whole-frame cover (a solid frame or a picture), the last
