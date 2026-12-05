@@ -4662,7 +4662,9 @@ fn stood_after_the_first_run(harness: &mut Harness) -> Sent {
     followed_through(harness, FIRST_RUN);
     let masked = [RegionDraw::Mask(Slot::First)];
     assert_eq!(harness.cover.draws(FIRST_RUN), masked);
-    let stood = harness.send(STOOD, time_of(STOOD));
+    harness.deliver(STOOD, time_of(STOOD));
+    // Composed, not frame 4 sent again: both carry frame 4's picture.
+    let stood = harness.next_composed();
     assert_eq!(frame_number(&stood.bytes), Some(FIRST_RUN), "{stood:?}");
     assert!(harness.cover.stand_requested(STOOD));
     harness.wait_status(|status| status.published_stood);
@@ -4880,6 +4882,17 @@ fn a_late_stand_pair_never_sends_a_kept_frame_past_the_output_limit() {
             .all(|sent| frame_number(&sent.bytes) != Some(FIRST_RUN)),
         "{composed:?}"
     );
+    // The stand runs on across the dropped pair: the next frame asks to
+    // stand and is sent as frame 4's picture. Captured 100 ms after frame
+    // 5, inside the policy's grace period (500 ms), so face A's record is
+    // still detected; and 850 ms before the clock (which stays at 1450 ms),
+    // inside the output limit (900 ms), so it is sent.
+    harness.deliver(STOOD + 1, time_of(STOOD + 1));
+    let stood = (0..40)
+        .map(|_| harness.next_resent())
+        .find(|(sent, resent)| !resent && frame_number(&sent.bytes) == Some(FIRST_RUN));
+    assert!(stood.is_some(), "frame 4's picture was not composed again");
+    assert!(harness.cover.stand_requested(STOOD + 1));
 }
 
 #[test]
@@ -4986,6 +4999,8 @@ fn a_masked_face_whose_landmarker_fails_goes_neutral_and_no_stand_follows() {
     );
     let sent = harness.send(STOOD, time_of(STOOD));
     assert!(is_neutral(&sent), "{sent:?}");
+    // A failed run gives no landmarks, so the gate is not asked.
+    assert_eq!(harness.gate.asked(STOOD), 0);
     blurred_live(&mut harness, STOOD + 1..=STOOD + 3);
     assert_eq!(harness.landmarker.builds(), 1);
 }

@@ -107,7 +107,7 @@ pub trait Landmarks {
 
 /// Whether a face's mask may be shown: a [`MaskGate`]'s answer for one face
 /// in one frame.
-// The app's own type; slice S5 (issue #406) replaces it by `garim-vision`'s.
+// The app's own type; `garim-vision` has none (issue #406).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Readiness {
     /// The mask may stay on this face.
@@ -136,8 +136,7 @@ pub trait MaskGate {
 
 /// The gate that masks nothing: every face is answered not ready, and so
 /// drawn blurred.
-// What the product passes; slice S5 (issue #406) builds the gate that
-// replaces it.
+// The gate the product passes; the mask-ready gate is issue #406.
 pub(crate) struct NotReady;
 
 impl MaskGate for NotReady {
@@ -675,7 +674,7 @@ mod tests {
     use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, NotReady, Readiness, Shared, Slot};
 
     #[test]
-    fn not_ready_answers_false_twice() {
+    fn not_ready_answers_neither_fact() {
         let centre = LandmarkPoint { x: 16, y: 16 };
         let landmarks = FaceLandmarks {
             right_eye: centre,

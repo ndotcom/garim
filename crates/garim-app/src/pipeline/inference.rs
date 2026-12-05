@@ -28,8 +28,8 @@ use std::time::Duration;
 use garim_capture::{FrameReceiver, PooledFrame};
 use garim_core::{
     CaptureErrorKind, CaptureTime, CoverPlan, CoverPolicy, CoverStyle, FaceTrack, Frame, FrameSize,
-    FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, PersonSignal, PolicyConfig,
-    PolicyInput, Recovery, Stage, StageError, TrackId,
+    FrameStamp, LandmarkTarget, MESH_POINTS, MaskReadiness, MeshPoint, Observed, PersonSignal,
+    PolicyConfig, PolicyInput, Recovery, Stage, StageError, TrackId,
 };
 use garim_vision::{FaceTracker, Followed, LandmarkFollower};
 
@@ -129,9 +129,9 @@ struct Following {
     /// a loop not under the style writes nothing per frame: one `clear`
     /// overwrites about 34 kB of filters.
     holds: bool,
-    /// The landmarker's factory or a landmark run is in progress: a panic
-    /// that finds it set was the stage's own. Set and cleared only by
-    /// [`at_work`]; taken by `Stages::restart`.
+    /// The landmarker's factory, a landmark run or the gate's call is in
+    /// progress: a panic that finds it set was the stage's own. Set and
+    /// cleared only by [`at_work`]; taken by `Stages::restart`.
     at_work: bool,
 }
 
@@ -561,7 +561,8 @@ where
     /// After a panic on a frame captured at `at` (`None` for a capture
     /// error): every stage made again (the detector on the next frame) and
     /// the plan in hand reset to neutral. A panic in the landmarker's
-    /// factory or in a landmark run is one of the stage's counted failures.
+    /// factory, in a landmark run or in the gate's call is one of the
+    /// stage's counted failures.
     fn restart(&mut self, plan: &mut CoverPlan, at: Option<CaptureTime>) {
         self.detector = None;
         // Its fatal flag, back-off and failures are kept, as the
@@ -828,6 +829,18 @@ fn landmark_frame<L: Landmarks, M: MaskGate>(
             (answers, results)
         })
     });
+    plan_and_clear(token, answered, count, points)
+}
+
+/// The last step of [`landmark_frame`]: plans the frame with the answers
+/// (or the error), zeroes the points, and returns whether any of the
+/// `count` listed results gave landmarks, or the error.
+fn plan_and_clear(
+    token: Observed<'_, '_>,
+    answered: Result<(MaskReadiness, [Option<Followed>; 2]), StageError>,
+    count: usize,
+    points: &mut [Points; 2],
+) -> Result<bool, StageError> {
     let outcome = match answered {
         Ok((answers, results)) => {
             token.plan(Ok(answers));

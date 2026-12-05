@@ -718,6 +718,8 @@ pub enum GateStep {
 /// What a [`ScriptedGate`] was asked, in fixed atomic arrays (recording
 /// allocates nothing). It keeps no point: per call, only the mean `x` of
 /// the points it was handed, which says whose points they were.
+// One number per call of synthetic points, for the tests only; a product
+// gate keeps nothing.
 pub struct GateRecord {
     /// Per frame number below 64, the calls in that frame.
     asked: [AtomicU32; 64],
