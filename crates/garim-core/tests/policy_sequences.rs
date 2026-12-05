@@ -637,6 +637,9 @@ under_each_setting_and_margin! {
     a_face_too_fast_for_its_boxes_to_overlap_stays_covered => fast_motion;
     a_remembered_face_beside_a_detected_one_stays_covered_across_a_silence => remembered_across_a_silence;
     a_person_who_arrives_during_a_silence_and_is_missed_at_first_is_not_sent => arrives_during_a_silence;
+    an_unconfirmed_phantom_beside_a_steady_face_is_held_then_forgotten => phantom_seen_once;
+    a_second_face_seen_for_0_2_s_is_held_then_forgotten => second_face_seen_briefly;
+    a_confirmed_face_stays_remembered_across_a_tracker_error => confirmed_across_a_tracker_error;
 }
 
 fn sitting_still(s: FaceLostSetting, m: CoverMargin) {
@@ -815,6 +818,8 @@ fn a_remembered_face_beside_a_detected_one_across_a_silence(
 ) -> Sequence {
     let name = "a_remembered_face_beside_a_detected_one_across_a_silence";
     let mut script = Script::new(name, s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(10));
     let (one, two) = (face(20, 57), face(160, 57));
     for k in 0..30 {
         script.frame(
@@ -847,6 +852,8 @@ fn a_person_arrives_during_a_silence_and_is_missed_at_first(
 ) -> Sequence {
     let name = "a_person_arrives_during_a_silence_and_is_missed_at_first";
     let mut script = Script::new(name, s, m);
+    script.confirmed_from(1, ms(10));
+    script.confirmed_from(2, ms(86));
     let (one, two) = (face(20, 57), face(160, 57));
     for k in 0..30 {
         script.frame(ms(k), &[Face::detected(1, 1, one)]);
@@ -881,6 +888,38 @@ fn arrives_during_a_silence(s: FaceLostSetting, m: CoverMargin) {
     let after = sequences::CLOCK_START_MS + ms(75);
     assert!(outcome.outputs.contains(&(after, PolicyOutput::Neutral)));
     assert!(outcome.reaches(PolicyOutput::FaceNotFound(s)));
+    let last = outcome.outputs.last().map(|(_, state)| *state);
+    assert_eq!(last, Some(PolicyOutput::Covered));
+}
+
+fn phantom_seen_once(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::a_phantom_seen_once_beside_a_steady_face, s, m);
+    assert!(outcome.reaches(PolicyOutput::Holding));
+    let mut states = outcome.outputs.iter().map(|(_, state)| *state);
+    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+}
+
+fn second_face_seen_briefly(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = run_passing(&scenarios::a_second_face_seen_for_0_2_s, s, m);
+    assert!(outcome.reaches(PolicyOutput::Holding));
+    let mut states = outcome.outputs.iter().map(|(_, state)| *state);
+    assert!(states.all(|s| matches!(s, PolicyOutput::Covered | PolicyOutput::Holding)));
+    // Face 2 stays in the picture after it is forgotten, so it is bare under
+    // `Covered`, which the ledger counts; nothing else is, and nothing before
+    // its grace period ends (last detected on frame 26).
+    let forgotten_from = sequences::CLOCK_START_MS + ms(26) + sequences::GRACE_MS;
+    assert!(!outcome.residuals.is_empty());
+    assert!(
+        outcome
+            .residuals
+            .iter()
+            .all(|&(who, at)| who == 2 && at > forgotten_from)
+    );
+}
+
+fn confirmed_across_a_tracker_error(s: FaceLostSetting, m: CoverMargin) {
+    let outcome = passes(&scenarios::a_confirmed_face_across_a_tracker_error, s, m);
+    assert!(outcome.reaches(PolicyOutput::Neutral));
     let last = outcome.outputs.last().map(|(_, state)| *state);
     assert_eq!(last, Some(PolicyOutput::Covered));
 }
@@ -1141,4 +1180,227 @@ fn the_suite_rejects_a_policy_that_keeps_the_start_up_window_closed_after_a_sile
         why.contains("start-up with no face detected or held requires Neutral"),
         "{why}"
     );
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_remembers_an_unconfirmed_track() {
+    let sequence = scenarios::a_phantom_seen_once_beside_a_steady_face(DEFAULT.0, DEFAULT.1);
+    let mut policy = wrong::RemembersAnUnconfirmedTrack::default();
+    let why = rejection(&sequence, &mut policy);
+    assert!(
+        why.contains("(Remembered, unconfirmed) is covered"),
+        "{why}"
+    );
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_forgets_a_confirmed_track() {
+    let sequence = scenarios::two_people_one_leaves(DEFAULT.0, DEFAULT.1);
+    let why = rejection(&sequence, &mut wrong::ForgetsAConfirmedTrack::default());
+    assert!(why.contains("face 2 (Remembered) is bare"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_drops_confirmation_on_a_tracker_error() {
+    let sequence = scenarios::a_confirmed_face_across_a_tracker_error(DEFAULT.0, DEFAULT.1);
+    let mut policy = wrong::DropsConfirmationOnTrackerError::default();
+    let why = rejection(&sequence, &mut policy);
+    assert!(why.contains("face 1 (Remembered) is bare"), "{why}");
+}
+
+// ---------------------------------------------------------------------------
+// Confirmation: the ledger's over-cover check and inheritance, and the
+// builder's markers and refusal.
+
+/// `rect` grown by 2 px: a cover drawn over it, jitter included.
+fn over(rect: PixelRect) -> PixelRect {
+    PixelRect {
+        x: rect.x - 2,
+        y: rect.y - 2,
+        width: rect.width + 4,
+        height: rect.height + 4,
+    }
+}
+
+/// The steady face's place, where a second face stays apart from it.
+fn apart() -> PixelRect {
+    face(20, 57)
+}
+
+#[test]
+fn ledger_rejects_a_cover_left_on_an_unconfirmed_lost_face() {
+    let mut s = script();
+    s.confirmed_from(1, 0);
+    let phantom = face(4, 4);
+    s.frame(
+        0,
+        &[Face::detected(1, 1, still()), Face::detected(9, 9, phantom)],
+    );
+    s.frame(600, &[Face::detected(1, 1, still())]);
+    let sequence = s.build().unwrap();
+    let first = (
+        PolicyOutput::Covered,
+        Paint::MarkerOver(vec![over(still()), over(phantom)]),
+    );
+    let left_on = (
+        PolicyOutput::Covered,
+        Paint::MarkerOver(vec![over(still()), over(phantom)]),
+    );
+    let verdict = judge_by_hand(&sequence, &[first.clone(), left_on]);
+    assert!(verdict.is_err_and(|why| why.contains("face 9 (Remembered, unconfirmed) is covered")),);
+    assert_eq!(
+        judge_by_hand(&sequence, &[first, (PolicyOutput::Covered, over_still())]),
+        Ok(())
+    );
+}
+
+/// A steady face 1 and face 2 at [`apart`], detected at 0 and hidden at 600;
+/// face 2's track is confirmed from 0 when `confirmed`.
+fn second_face_lost(confirmed: bool) -> Sequence {
+    let mut s = script();
+    s.confirmed_from(1, 0);
+    if confirmed {
+        s.confirmed_from(2, 0);
+    }
+    s.frame(
+        0,
+        &[Face::detected(1, 1, still()), Face::detected(2, 2, apart())],
+    );
+    s.frame(
+        600,
+        &[Face::detected(1, 1, still()), Face::unreported(2, apart())],
+    );
+    s.build().unwrap()
+}
+
+#[test]
+fn ledger_does_not_require_an_unconfirmed_remembered_face_covered() {
+    let first = (
+        PolicyOutput::Covered,
+        Paint::MarkerOver(vec![over(still()), over(apart())]),
+    );
+    let bare = (PolicyOutput::Covered, over_still());
+    let unconfirmed = second_face_lost(false);
+    assert_eq!(
+        judge_by_hand(&unconfirmed, &[first.clone(), bare.clone()]),
+        Ok(())
+    );
+    let confirmed = second_face_lost(true);
+    let verdict = judge_by_hand(&confirmed, &[first, bare]);
+    assert!(verdict.is_err_and(|why| why.contains("face 2 (Remembered) is bare")));
+}
+
+/// Face 1, confirmed, is remembered at the still place beside face 2 at
+/// [`apart`]; at 633 it is detected again at `again` under track 3, which is
+/// not confirmed; then it is hidden there until 1266, past its grace again.
+fn redetected_once(again: PixelRect) -> Sequence {
+    let mut s = script();
+    s.confirmed_from(1, 0);
+    s.confirmed_from(2, 0);
+    let two = Face::detected(2, 2, apart());
+    s.frame(0, &[Face::detected(1, 1, still()), two]);
+    s.frame(600, &[Face::unreported(1, still()), two]);
+    s.frame(633, &[Face::detected(1, 3, again), two]);
+    s.frame(1266, &[Face::unreported(1, again), two]);
+    s.build().unwrap()
+}
+
+#[test]
+fn ledger_inherits_where_a_detection_meets_a_confirmed_remembered_face() {
+    let covered = |rects: Vec<PixelRect>| (PolicyOutput::Covered, Paint::MarkerOver(rects));
+    let outputs = |again: PixelRect| {
+        [
+            covered(vec![over(still()), over(apart())]),
+            covered(vec![over(still()), over(apart())]),
+            covered(vec![over(again), over(apart())]),
+            covered(vec![over(apart())]),
+        ]
+    };
+    // On its own remembered place the detection takes the confirmation over,
+    // so its box past the grace must stay covered.
+    let on_its_place = redetected_once(still());
+    let verdict = judge_by_hand(&on_its_place, &outputs(still()));
+    assert!(verdict.is_err_and(|why| why.contains("face 1 (Remembered) is bare")));
+    // Far from it, beyond every region of the remembered face, nothing is
+    // taken over: the face is unconfirmed and may be left bare.
+    let far = face(180, 57);
+    assert_eq!(judge_by_hand(&redetected_once(far), &outputs(far)), Ok(()));
+}
+
+#[test]
+fn builder_reports_a_track_confirmed_from_its_marker() {
+    let mut s = script();
+    s.confirmed_from(1, 66);
+    for at in [0, 33, 66, 99] {
+        s.frame(at, &[Face::detected(1, 1, still())]);
+    }
+    s.frame(132, &[Face::lost(1, 1, Some(still()))]);
+    let reports: Vec<(bool, bool, Option<u32>)> = s
+        .build()
+        .unwrap()
+        .steps
+        .iter()
+        .map(|step| {
+            let Step::Frame(frame) = step else {
+                panic!("only frames")
+            };
+            let at = frame.faces[0];
+            (frame.tracks[0].confirmed(), at.confirmed, at.track)
+        })
+        .collect();
+    let expected = [false, false, true, true, true].map(|c| (c, c, Some(1)));
+    assert_eq!(reports, expected);
+}
+
+#[test]
+fn builder_refuses_an_unconfirmed_lost_face_inside_another_faces_footprint() {
+    // A 60 px face reaches 111 px beyond its box; the 16 px face 50 px to
+    // its right reaches only 27 px, so only the larger one's footprint meets
+    // the other's box.
+    let large = PixelRect {
+        x: 20,
+        y: 40,
+        width: 60,
+        height: 60,
+    };
+    let small = PixelRect {
+        x: 130,
+        y: 57,
+        width: 16,
+        height: 16,
+    };
+    let lost_beside = |confirmed: bool| {
+        let mut s = script();
+        if confirmed {
+            s.confirmed_from(2, 0);
+        }
+        s.frame(
+            0,
+            &[Face::detected(1, 1, large), Face::detected(2, 2, small)],
+        );
+        s.frame(
+            33,
+            &[Face::detected(1, 1, large), Face::unreported(2, small)],
+        );
+        s
+    };
+    assert_eq!(
+        refusal(lost_beside(false)),
+        sequences::Refusal::UnconfirmedNotApart {
+            lost: 2,
+            by: 1,
+            at_ms: sequences::CLOCK_START_MS + 33
+        }
+    );
+    assert!(lost_beside(true).build().is_ok());
+}
+
+#[test]
+fn the_crowd_scenarios_still_build() {
+    // The crowd's unconfirmed faces are reported only on refused frames, so
+    // the ledger never takes them in and the refusal leaves them alone.
+    for (s, m) in SETTINGS.iter().flat_map(|s| MARGINS.map(|m| (*s, m))) {
+        scenarios::crowd_above_the_limit(s, m);
+        scenarios::crowd_as_track_error(s, m);
+    }
 }

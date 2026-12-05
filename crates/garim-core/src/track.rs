@@ -89,11 +89,14 @@ pub struct FaceTrack {
     rect: PixelRect,
     score: f32,
     observation: Observation,
+    confirmed: bool,
 }
 
 impl FaceTrack {
     /// A track at `rect` with detector confidence `score`. Returns `None`
-    /// unless `score` is finite and within `0.0..=1.0`.
+    /// unless `score` is finite and within `0.0..=1.0`. The track is
+    /// confirmed; a tracker marks the tracks it has not confirmed with
+    /// [`FaceTrack::with_confirmed`].
     pub fn new(
         id: TrackId,
         rect: PixelRect,
@@ -105,6 +108,7 @@ impl FaceTrack {
             rect,
             score,
             observation,
+            confirmed: true,
         })
     }
 
@@ -127,6 +131,24 @@ impl FaceTrack {
     pub fn observation(&self) -> Observation {
         self.observation
     }
+
+    /// Whether the tracker has confirmed this track: a run of its detections
+    /// spanning at least 0.3 s of capture time from the first to the latest,
+    /// holding at least 3 detections, with never two processed frames in a row
+    /// without one. Once set it stays set for the track's life. The cover
+    /// policy remembers a face lost past the grace period only if it is
+    /// confirmed (ADR-0004, its amendment on confirmed tracks). Never fails.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed
+    }
+
+    /// This track with its confirmation set to `confirmed`. Only the tracker
+    /// has a reason to pass `false`; a caller that knows nothing of runs keeps
+    /// `FaceTrack::new`'s covering default. Never fails.
+    #[must_use]
+    pub fn with_confirmed(self, confirmed: bool) -> FaceTrack {
+        FaceTrack { confirmed, ..self }
+    }
 }
 
 impl fmt::Debug for FaceTrack {
@@ -136,6 +158,7 @@ impl fmt::Debug for FaceTrack {
             .field("rect", &self.rect)
             .field("score", &self.score)
             .field("observation", &self.observation)
+            .field("confirmed", &self.confirmed)
             .finish()
     }
 }
@@ -163,5 +186,22 @@ mod tests {
         for good in [0.0, 0.5, 1.0] {
             assert_eq!(make(good).map(|t| t.score()), Some(good));
         }
+    }
+
+    #[test]
+    fn face_track_new_is_confirmed_and_with_confirmed_sets_it() {
+        let rect = PixelRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let observation = Observation::Predicted {
+            lost_for: Duration::ZERO,
+        };
+        let track = FaceTrack::new(TrackId(1), rect, 0.5, observation).unwrap();
+        assert!(track.confirmed());
+        assert!(!track.with_confirmed(false).confirmed());
+        assert!(track.with_confirmed(false).with_confirmed(true).confirmed());
     }
 }

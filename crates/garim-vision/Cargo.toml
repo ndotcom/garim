@@ -36,6 +36,12 @@ criterion.workspace = true
 name = "detector_dump"
 test = true
 
+# Replays a `detector_dump` file through the product's tracker and cover
+# policy; `test = true` runs its unit tests with the crate's.
+[[example]]
+name = "track_replay"
+test = true
+
 [[bench]]
 name = "vision"
 harness = false

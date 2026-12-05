@@ -16,6 +16,11 @@
 //!   one, even across an error; each id appears at most once per frame.
 //! - More faces than [`CoverPolicy::MAX_FACES`] is an error, never a
 //!   truncation, so no face is silently left untracked.
+//! - A track is confirmed once a run of its detections spans 0.3 s with at
+//!   least 3 detections and no two processed frames in a row without one;
+//!   the flag stays for the track's life and is reported on every
+//!   `FaceTrack`. A frame whose detection failed never reaches the tracker,
+//!   so it is no miss.
 
 use std::time::Duration;
 
@@ -36,6 +41,19 @@ pub const LOST_TRACK_BUFFER: Duration = Duration::from_secs(1);
 const MAX_FACES: usize = CoverPolicy::MAX_FACES;
 /// A detection continues a track when their IoU is at least this.
 const MATCH_IOU: f64 = 0.3;
+/// A run confirms its track once it spans at least this, first to latest
+/// detection, by the frames' capture times. Frigate confirms after
+/// max(fps/2, 2) frames of its detect rate (0.4 s at 5 fps), Intel
+/// SceneScape after 1.0 s; SORT, OC-SORT and DeepSORT's 3 frames are 0.1 s
+/// at 30 fps. 0.3 s is Garim's own value (ADR-0004, its amendment on
+/// confirmed tracks).
+const CONFIRM_SPAN: Duration = Duration::from_millis(300);
+/// ...and holds at least this many detections: SORT `min_hits`, OC-SORT
+/// `min_hits`, DeepSORT `n_init`, all 3.
+const CONFIRM_DETECTIONS: u8 = 3;
+/// Processed frames in a row without a detection that end a run: one
+/// isolated miss is bridged (as Norfair's leaky counter does), two are not.
+const MISSES_ENDING_A_RUN: u8 = 2;
 
 struct Track {
     id: TrackId,
@@ -44,10 +62,19 @@ struct Track {
     last_detected: CaptureTime,
     /// How this frame saw the track.
     observation: Observation,
+    /// Capture time of the first detection of the current run.
+    run_start: CaptureTime,
+    /// Detections in the current run, saturating.
+    run_detections: u8,
+    /// Processed frames since the last detection, saturating.
+    misses: u8,
+    /// Set once a run met [`CONFIRM_SPAN`] and [`CONFIRM_DETECTIONS`];
+    /// never cleared.
+    confirmed: bool,
 }
 
 impl Track {
-    /// A track seen at `now` as `detection`.
+    /// A track seen at `now` as `detection`, unconfirmed, starting a run.
     fn detected(id: TrackId, detection: &Detection, now: CaptureTime) -> Track {
         Track {
             id,
@@ -55,7 +82,40 @@ impl Track {
             score: detection.score(),
             last_detected: now,
             observation: Observation::Detected(detection.landmarks()),
+            run_start: now,
+            run_detections: 1,
+            misses: 0,
+            confirmed: false,
         }
+    }
+
+    /// Takes this frame's `detection`: extends the run, or starts a new one
+    /// after [`MISSES_ENDING_A_RUN`] misses, and confirms the track once the
+    /// run qualifies. A stamp equal to the run's start adds a detection but
+    /// no span.
+    fn take(&mut self, detection: &Detection, now: CaptureTime) {
+        if self.misses >= MISSES_ENDING_A_RUN {
+            self.run_start = now;
+            self.run_detections = 1;
+        } else {
+            self.run_detections = self.run_detections.saturating_add(1);
+        }
+        self.misses = 0;
+        self.rect = detection.rect();
+        self.score = detection.score();
+        self.last_detected = now;
+        self.observation = Observation::Detected(detection.landmarks());
+        let spanned = now
+            .checked_duration_since(self.run_start)
+            .is_some_and(|span| span >= CONFIRM_SPAN);
+        if self.run_detections >= CONFIRM_DETECTIONS && spanned {
+            self.confirmed = true;
+        }
+    }
+
+    /// Records one processed frame without a detection of this track.
+    fn missed(&mut self) {
+        self.misses = self.misses.saturating_add(1);
     }
 
     /// How long the face has been missing at `now`, while that is within
@@ -105,7 +165,9 @@ impl FaceTracker {
     ///
     /// A new capture generation drops every track and starts ids at 1. Call
     /// it only for frames whose detection succeeded; a frame skipped after a
-    /// detect error just lengthens `lost_for`.
+    /// detect error just lengthens `lost_for`. Each track carries its
+    /// confirmation (`FaceTrack::confirmed`), computed only from the frames
+    /// passed in here.
     ///
     /// # Errors
     ///
@@ -224,10 +286,11 @@ impl FaceTracker {
         self.tracks
             .retain_mut(|track| match links.next().flatten() {
                 Some(detection) => {
-                    *track = Track::detected(track.id, detection, now);
+                    track.take(detection, now);
                     true
                 }
                 None => track.held_at(now).is_some_and(|lost_for| {
+                    track.missed();
                     track.observation = Observation::Predicted { lost_for };
                     true
                 }),
@@ -246,7 +309,7 @@ impl FaceTracker {
         let (tracks, out) = (&self.tracks, &mut self.out);
         let complete = tracks.iter().all(|track| {
             FaceTrack::new(track.id, track.rect, track.score, track.observation)
-                .map(|face| out.push(face))
+                .map(|face| out.push(face.with_confirmed(track.confirmed)))
                 .is_some()
         });
         if complete { Ok(()) } else { Err(self.fail()) }
@@ -561,6 +624,204 @@ mod tests {
             Some(track_error())
         );
         assert!(tracker.update(at(40), &[]).unwrap().is_empty());
+    }
+
+    /// A frame in which the one face at a fixed place is detected.
+    const D: bool = true;
+    /// A processed frame in which it is missed.
+    const M: bool = false;
+
+    /// Feeds `frames` (capture ms, detected) for one face at a fixed place
+    /// and returns the confirmation reported for its track on each frame.
+    fn flags(tracker: &mut FaceTracker, frames: &[(u64, bool)]) -> Vec<bool> {
+        let detection = [face(10, 10)];
+        frames
+            .iter()
+            .map(|&(millis, detected)| {
+                let faces: &[Detection] = if detected { &detection } else { &[] };
+                let tracks = tracker.update(at(millis), faces).unwrap();
+                assert_eq!(tracks.len(), 1, "at {millis}");
+                tracks[0].confirmed()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_run_of_three_detections_over_0_3_s_confirms() {
+        let mut tracker = FaceTracker::new();
+        let got = flags(&mut tracker, &[(0, D), (100, D), (200, D), (300, D)]);
+        assert_eq!(got, [false, false, false, true]);
+    }
+
+    #[test]
+    fn two_detections_never_confirm_at_any_rate() {
+        for fps in [3_u64, 5, 6, 10, 30] {
+            let period = 1000 / fps;
+            for gap in [1, 2] {
+                // Two detections `gap` frames apart, then misses until the
+                // tracker drops the track.
+                let mut tracker = FaceTracker::new();
+                let mut frame = 0;
+                loop {
+                    let detected = frame == 0 || frame == gap;
+                    let faces = if detected { vec![face(10, 10)] } else { vec![] };
+                    let tracks = tracker.update(at(frame * period), &faces).unwrap();
+                    if tracks.is_empty() {
+                        break;
+                    }
+                    assert!(
+                        !tracks[0].confirmed(),
+                        "{fps} fps, gap {gap}, frame {frame}"
+                    );
+                    frame += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_detections_inside_0_3_s_do_not_confirm_yet() {
+        let mut tracker = FaceTracker::new();
+        let frames: Vec<_> = (0..=10).map(|i| (33 * i, D)).collect();
+        let got = flags(&mut tracker, &frames);
+        // 0, 33, ..., 297 unconfirmed; 330 confirmed.
+        assert_eq!(got[..10], [false; 10]);
+        assert!(got[10]);
+        // Exactly 300 ms is enough.
+        let mut tracker = FaceTracker::new();
+        let got = flags(&mut tracker, &[(0, D), (100, D), (200, D), (300, D)]);
+        assert_eq!(got, [false, false, false, true]);
+    }
+
+    #[test]
+    fn one_missed_frame_does_not_end_the_run() {
+        let mut tracker = FaceTracker::new();
+        let got = flags(&mut tracker, &[(0, D), (100, D), (200, M), (300, D)]);
+        assert_eq!(got, [false, false, false, true]);
+    }
+
+    /// 0, 100, two misses, a detection at 400 that starts a new run.
+    const TWO_MISSES_THEN_A_DETECTION: [(u64, bool); 5] =
+        [(0, D), (100, D), (200, M), (300, M), (400, D)];
+
+    #[test]
+    fn two_missed_frames_in_a_row_end_the_run() {
+        // A run that did not restart would have 3 detections over 400 ms.
+        let mut tracker = FaceTracker::new();
+        let got = flags(&mut tracker, &TWO_MISSES_THEN_A_DETECTION);
+        assert_eq!(got, [false; 5]);
+    }
+
+    #[test]
+    fn a_restarted_run_counts_its_detections_afresh() {
+        let mut tracker = FaceTracker::new();
+        flags(&mut tracker, &TWO_MISSES_THEN_A_DETECTION);
+        let got = flags(&mut tracker, &[(500, D), (600, D), (700, D)]);
+        assert_eq!(got, [false, false, true]);
+    }
+
+    /// At 3 fps: a run of two ended by two misses, then detections with
+    /// single misses between them, the last at 2000 ms.
+    const RESTARTED_AT_3_FPS: [(u64, bool); 7] = [
+        (0, D),
+        (333, D),
+        (667, M),
+        (1000, M),
+        (1333, D),
+        (1667, M),
+        (2000, D),
+    ];
+
+    #[test]
+    fn a_restarted_run_needs_three_detections_of_its_own_at_3_fps() {
+        let mut tracker = FaceTracker::new();
+        let got = flags(&mut tracker, &RESTARTED_AT_3_FPS);
+        assert_eq!(got, [false; 7]);
+    }
+
+    #[test]
+    fn a_restarted_run_needs_three_detections_of_its_own_at_3_fps_and_confirms_with_them() {
+        let mut tracker = FaceTracker::new();
+        flags(&mut tracker, &RESTARTED_AT_3_FPS);
+        let got = flags(&mut tracker, &[(2333, M), (2667, D)]);
+        assert_eq!(got, [false, true]);
+    }
+
+    #[test]
+    fn three_detections_with_single_misses_confirm_at_3_fps() {
+        let mut tracker = FaceTracker::new();
+        let got = flags(
+            &mut tracker,
+            &[(0, D), (333, M), (667, D), (1000, M), (1333, D)],
+        );
+        assert_eq!(got, [false, false, false, false, true]);
+    }
+
+    #[test]
+    fn confirmation_latches() {
+        let mut tracker = FaceTracker::new();
+        flags(&mut tracker, &[(0, D), (100, D), (200, D), (300, D)]);
+        let got = flags(&mut tracker, &[(400, M), (500, M), (600, M), (700, D)]);
+        assert_eq!(got, [true; 4]);
+    }
+
+    #[test]
+    fn detect_errors_between_detections_do_not_count_as_misses() {
+        // No update at 66 and 100 (detect errors). A tracker that inferred
+        // misses from the time gap would restart the run at 133 and not be
+        // confirmed at 333.
+        let mut tracker = FaceTracker::new();
+        let frames = [0, 33, 133, 166, 200, 233, 266, 300, 333].map(|millis| (millis, D));
+        let got = flags(&mut tracker, &frames);
+        assert_eq!(got.last(), Some(&true));
+    }
+
+    #[test]
+    fn with_jittered_stamps_confirmation_comes_at_the_fourth_or_fifth_detection() {
+        // A small linear congruential generator (Numerical Recipes'
+        // constants), so the test needs no dependency and is the same on
+        // every run.
+        let mut seen = HashSet::new();
+        for seed in 0..20_u32 {
+            let mut state = seed;
+            let mut jitter = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Up to ±20 ms, 20% of the 100 ms interval at 10 fps.
+                i64::from(state >> 16) % 41 - 20
+            };
+            let frames: Vec<_> = (0..8_i64)
+                .map(|i| ((100 + 100 * i + jitter()) as u64, D))
+                .collect();
+            let mut tracker = FaceTracker::new();
+            let got = flags(&mut tracker, &frames);
+            let first = got.iter().position(|c| *c).map(|i| i + 1);
+            assert!(
+                matches!(first, Some(4 | 5)),
+                "seed {seed}: {frames:?} -> {first:?}"
+            );
+            seen.insert(first);
+        }
+        // Both outcomes occur, so neither bound is vacuous.
+        assert_eq!(seen.len(), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn tracks_after_an_error_or_a_new_generation_start_unconfirmed() {
+        let confirming = [(0, D), (100, D), (200, D), (300, D)];
+        let too_many: Vec<_> = (0..=MAX_FACES).map(|i| face(200 * i as i32, 0)).collect();
+        let mut tracker = FaceTracker::new();
+        assert_eq!(flags(&mut tracker, &confirming).last(), Some(&true));
+        assert!(tracker.update(at(400), &too_many).is_err());
+        let tracks = tracker.update(at(433), &[face(10, 10)]).unwrap();
+        assert!(tracks.iter().all(|t| !t.confirmed()), "{tracks:?}");
+
+        let mut tracker = FaceTracker::new();
+        assert_eq!(flags(&mut tracker, &confirming).last(), Some(&true));
+        let tracks = tracker
+            .update(stamp_in(2, 400), &[face(10, 10), face(500, 10)])
+            .unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().all(|t| !t.confirmed()), "{tracks:?}");
     }
 
     /// One frame: whether a new generation starts, the time step in ms,

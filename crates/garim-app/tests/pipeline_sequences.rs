@@ -422,6 +422,9 @@ fn hand_over_face_through_the_loop() {
     });
 }
 
+/// The real tracker never confirms a phantom seen on one frame, so each is
+/// held for the grace period and then forgotten; past the grace the shared
+/// ledger requires its box to show camera pixels.
 #[test]
 fn flickering_false_detection_through_the_loop() {
     under_each_setting_and_margin(|s, m| {
