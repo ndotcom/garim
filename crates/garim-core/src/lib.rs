@@ -15,6 +15,7 @@ mod frame;
 mod geometry;
 mod output;
 mod policy;
+mod pose;
 mod signal;
 mod track;
 
@@ -32,6 +33,7 @@ pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
 };
 pub use policy::{CoverPolicy, PolicyInput};
+pub use pose::{FacePose, MESH_POINTS, MeshPoint};
 pub use signal::{
     FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill,
 };

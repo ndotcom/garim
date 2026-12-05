@@ -100,6 +100,7 @@ a quiet machine, or repeat the run before calling a slowdown.
 | `cover/fit_1080p_picture_to_720p` | `FittedPicture::fit`, synthetic 1920x1080 picture to 1280x720; off the frame path, once per cover factory (10 samples) | not set | 5.38 ms (one loaded run) | same run | not measured |
 | `preview/offer_1280x720_wanted` (`garim-app`, `cargo bench -p garim-app --bench preview`) | `PreviewTap::offer` of a covered 1280x720 BGRA output frame, reader wanting pictures; runs inside `send_with`, so it adds to the time the transport's slot is lent. `preview/offer_1280x720_not_wanted`: 2.05 ns | not set (provisional) | 0.194 ms on the development Mac (Apple M1, above), under heavy load; provisional | 21.79 20.80 13.68 / 15.30 19.08 14.31, 2026-12-01 | not measured |
 | `output/bgra_to_yuyv_1280x720` (`garim-vcam`, `cargo bench -p garim-vcam --bench yuyv`) | `yuyv::convert` (reached through `garim_vcam::fake::convert`) of one synthetic 1280x720 BGRA frame to YUYV, BT.601 limited range, rounded to nearest as ADR-0017 fixes; the Linux virtual camera's writer runs it once per frame (ADR-0022) | not set | `median.point_estimate` not recorded; criterion's `time:` line read 633 / 640 / 647 µs (its low / middle / high estimates) on the development Mac (Apple M1, above), under load (other work running); about 2% of a 33.3 ms frame period. Measured by the Linux lane | not recorded, 2026-12-02 | not measured |
+| `pose/face_pose` (`garim-vision`, `cargo bench -p garim-vision --bench pose`) | `face_pose` on MediaPipe's landmarks of the canonical face rendered at a yaw of 20 degrees (fixture `axis_006`, 1280x720): the checks, the Procrustes fit and the three refinement steps; once per face per frame | not set; proposed to the maintainer with the landmark model's budget | 7.98 µs (one run, `--warm-up-time 1 --measurement-time 3`, on the development Mac above: Apple M1, `MacBookAir10,1`, macOS 26.6.2), under load (another job running); criterion's `time:` line 8.08 / 8.12 / 8.16 µs; a second run the same day, same options: 7.90 µs (load 4.08 3.52 3.90 / 3.68 3.45 3.88) | 5.37 4.40 4.34 / 5.57 4.55 4.40, 2026-12-05, base commit `c4719bd` with the pose change uncommitted | not measured |
 
 The capture rows come from three runs of the same code on 2026-11-30, each
 read from `median.point_estimate`, with the load before / after:
@@ -161,6 +162,7 @@ section 9, read from criterion's `time:` line): NV12 0.25 ms and UYVY/YUY2
 | --- | --- |
 | `capture/*` | `cargo bench -p garim-capture --bench publish` |
 | `preprocess/*`, `decode_nms/*`, `track_update/*`, `detect_720p` | `GARIM_ONNXRUNTIME_TEST_LIBRARY=<path to libonnxruntime> ORT_DISABLE_TELEMETRY=1 ORT_RUNNING_UNIT_TESTS=1 cargo bench -p garim-vision --bench vision` (`python3 scripts/fetch_onnxruntime.py` fetches the library) |
+| `pose/face_pose` | `cargo bench -p garim-vision --bench pose` (no ONNX Runtime needed) |
 | `policy_update/*`, `compose/*` | `cargo bench -p garim-core --bench policy` |
 | `cover/*` | `cargo bench -p garim-render --bench cover` |
 | `output/*` | `cargo bench -p garim-vcam --bench yuyv` |
