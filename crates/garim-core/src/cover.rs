@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use crate::frame::FrameStamp;
+use crate::frame::{CaptureTime, FrameStamp};
 use crate::geometry::PixelRect;
 use crate::signal::PolicyOutput;
 use crate::track::{FaceLandmarks, TrackId};
@@ -42,6 +42,46 @@ pub enum CoverStyle {
     Emoji,
 }
 
+/// One of the two mask slots of the health-mask style (ADR-0004, the
+/// amendment of 2026-12-05: at most two faces wear a mask). The policy gives
+/// the slots; a landmark run is made per slot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slot {
+    /// The first slot (index 0 of [`crate::MaskReadiness::targets`]).
+    First,
+    /// The second slot (index 1).
+    Second,
+}
+
+/// How a cover draws one region.
+///
+/// `AsStyle` is every region of a plan made by [`crate::CoverPolicy::update`]:
+/// the cover draws its own style over it. The health-mask style's plans
+/// ([`crate::Observed::plan`]) give every region of a `Covered` or `Holding`
+/// plan `Mask` or `Blur`. A cover of the health-mask style draws a `Blur`
+/// region so that no unchanged camera pixel is left inside it, and a `Mask`
+/// region with the mask given for that slot, or blurred; a cover of another
+/// style draws its own cover over every pixel of every region whatever its
+/// choice.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RegionDraw {
+    /// The cover's own style.
+    AsStyle,
+    /// The mask placed for this slot's face.
+    Mask(Slot),
+    /// A blur over the region, reading the camera frame only.
+    Blur,
+}
+
+/// The policy's request to send again a kept frame instead of drawing this
+/// plan (the standing picture of ADR-0004's amendment of 2026-12-05).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StandRequest {
+    /// The earliest capture time a kept frame may have to be sent for this
+    /// request: no frame captured before it may stand.
+    pub not_before: CaptureTime,
+}
+
 /// One area to cover, in the stamped frame's full-size pixel space, with the
 /// track it came from and the landmarks of a detected face when there are
 /// any.
@@ -56,11 +96,13 @@ pub struct CoverRegion {
     rect: PixelRect,
     track: Option<TrackId>,
     landmarks: Option<FaceLandmarks>,
+    draw: RegionDraw,
 }
 
 impl CoverRegion {
-    /// A region covering `rect`, from `track` if it came from one. Returns
-    /// `None` for an empty rectangle, which would cover nothing.
+    /// A region covering `rect`, from `track` if it came from one, drawn
+    /// [`RegionDraw::AsStyle`]. Returns `None` for an empty rectangle, which
+    /// would cover nothing.
     pub fn new(
         rect: PixelRect,
         track: Option<TrackId>,
@@ -70,6 +112,7 @@ impl CoverRegion {
             rect,
             track,
             landmarks,
+            draw: RegionDraw::AsStyle,
         })
     }
 
@@ -88,6 +131,17 @@ impl CoverRegion {
     pub fn landmarks(&self) -> Option<FaceLandmarks> {
         self.landmarks
     }
+
+    /// How the cover draws this region; see [`RegionDraw`].
+    pub fn draw(&self) -> RegionDraw {
+        self.draw
+    }
+
+    /// This region drawn as `draw`. Only the policy chooses a draw.
+    #[must_use]
+    pub(crate) fn with_draw(self, draw: RegionDraw) -> CoverRegion {
+        CoverRegion { draw, ..self }
+    }
 }
 
 /// Prints the rectangle, the track handle and only whether landmarks are
@@ -99,6 +153,7 @@ impl fmt::Debug for CoverRegion {
             .field("rect", &self.rect)
             .field("track", &self.track)
             .field("has_landmarks", &self.landmarks.is_some())
+            .field("draw", &self.draw)
             .finish()
     }
 }
@@ -149,6 +204,7 @@ pub struct CoverPlan {
     policy: PolicyOutput,
     regions: Vec<CoverRegion>,
     stamp: Option<FrameStamp>,
+    stand: Option<StandRequest>,
 }
 
 impl CoverPlan {
@@ -165,11 +221,12 @@ impl CoverPlan {
             policy: PolicyOutput::Neutral,
             regions: Vec::with_capacity(regions),
             stamp: None,
+            stand: None,
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
-    /// Clears the regions and keeps their capacity.
+    /// Clears the regions, keeping their capacity, and the stand request.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -178,6 +235,25 @@ impl CoverPlan {
         self.regions.clear();
         self.stamp = Some(stamp);
         self.policy = policy;
+        self.stand = None;
+    }
+
+    /// Asks for the standing picture on this plan. Only the policy asks, and
+    /// only on a `Covered` or `Holding` plan with regions; on any other plan
+    /// this does nothing, so a plan that asks to stand is always a complete
+    /// live plan as well.
+    pub(crate) fn request_stand(&mut self, request: StandRequest) {
+        let covering = matches!(self.policy, PolicyOutput::Covered | PolicyOutput::Holding);
+        if covering && !self.regions.is_empty() {
+            self.stand = Some(request);
+        }
+    }
+
+    /// Sets the stand request whatever the plan, for tests that need a plan
+    /// the policy never makes (`test_support::fake_plan_standing`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn force_stand(&mut self, request: StandRequest) {
+        self.stand = Some(request);
     }
 
     /// Adds `region`, clipped to the stamped frame. Returns `false`, storing
@@ -209,6 +285,16 @@ impl CoverPlan {
     pub fn stamp(&self) -> Option<FrameStamp> {
         self.stamp
     }
+
+    /// `Some` when the policy asks for the standing picture: a kept frame
+    /// sent again instead of this plan. The plan itself is still the
+    /// complete live plan for this frame (`policy()` is `Covered` or
+    /// `Holding`, every region has its draw choice), so a cover that sends
+    /// no kept frame draws it as it stands. `None` for every plan made by
+    /// [`crate::CoverPolicy::update`].
+    pub fn stand(&self) -> Option<StandRequest> {
+        self.stand
+    }
 }
 
 impl Default for CoverPlan {
@@ -223,6 +309,7 @@ impl fmt::Debug for CoverPlan {
             .field("policy", &self.policy)
             .field("regions", &self.regions.len())
             .field("stamp", &self.stamp)
+            .field("stand", &self.stand)
             .finish()
     }
 }
@@ -302,6 +389,38 @@ mod tests {
             assert!(plan.push(region(rect(x, 0, 1, 1))));
         }
         assert_eq!(plan.regions().len(), 5);
+    }
+
+    #[test]
+    fn request_stand_on_a_plan_that_is_not_covered_or_holding_is_ignored() {
+        use crate::signal::FaceLostSetting;
+        let request = StandRequest {
+            not_before: CaptureTime::from_duration(Duration::ZERO),
+        };
+        for policy in [
+            PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
+            PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs),
+            PolicyOutput::NoPerson,
+            PolicyOutput::Neutral,
+        ] {
+            let mut plan = CoverPlan::new();
+            plan.begin(stamp(), policy);
+            assert!(plan.push(region(rect(0, 0, 2, 2))));
+            plan.request_stand(request);
+            assert_eq!(plan.stand(), None, "{policy:?}");
+        }
+        // A covering plan with no region is refused by `compose`; it asks
+        // for nothing either.
+        let mut plan = CoverPlan::new();
+        plan.begin(stamp(), PolicyOutput::Covered);
+        plan.request_stand(request);
+        assert_eq!(plan.stand(), None);
+        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+            plan.begin(stamp(), policy);
+            assert!(plan.push(region(rect(0, 0, 2, 2))));
+            plan.request_stand(request);
+            assert_eq!(plan.stand(), Some(request), "{policy:?}");
+        }
     }
 
     #[test]

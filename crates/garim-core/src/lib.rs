@@ -22,7 +22,7 @@ mod track;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
-pub use cover::{CoverMargin, CoverPlan, CoverRegion, CoverStyle};
+pub use cover::{CoverMargin, CoverPlan, CoverRegion, CoverStyle, RegionDraw, Slot, StandRequest};
 pub use error::{CaptureErrorKind, Recovery, Stage, StageError};
 pub use frame::{
     CaptureGeneration, CaptureTime, CapturedFrame, Frame, FrameBuffer, FrameError, FrameMut,
@@ -32,7 +32,7 @@ pub use geometry::{PixelPoint, PixelRect};
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
 };
-pub use policy::{CoverPolicy, PolicyInput};
+pub use policy::{CoverPolicy, LandmarkTarget, MaskReadiness, Observed, PolicyInput};
 pub use pose::{FacePose, MESH_POINTS, MeshPoint};
 pub use signal::{
     FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill,

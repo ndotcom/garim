@@ -2653,3 +2653,5 @@ fn capture_silence_keeps_confirmation() {
     assert_eq!(rig.step(700, &[steady()]), PolicyOutput::Covered);
     assert!(has_remembered_region_of(&rig, face_at(50)));
 }
+
+mod hold;

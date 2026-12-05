@@ -10,6 +10,12 @@
 //! the script marks with [`Script::confirmed_from`], and unconfirmed before
 //! it or with no mark, as a tracker starts every track.
 //!
+//! Under the health-mask style ([`Script::mask_hold`]) a detected face may
+//! be marked ready for a mask ([`Face::ready`], [`Face::ready_not_to_start`]);
+//! the runner answers the policy's landmark targets from these marks, and a
+//! frame may make at most two faces ready, as the landmark side runs at most
+//! two faces a frame.
+//!
 //! It refuses, at construction, a script that breaks a limit of the ledger:
 //! a face under 16 px; a detected face wholly outside the frame (a plan with
 //! no region left is neutral, which the ledger does not model); a prediction
@@ -48,6 +54,27 @@ pub struct Face {
     who: u32,
     truth: Option<PixelRect>,
     report: Report,
+    fit: Fit,
+}
+
+/// What the landmark side says of a detected face under the health-mask
+/// style: neither fact, `ready` only, or `ready` and `ready_to_start`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    No,
+    Keep,
+    Yes,
+}
+
+/// What the landmark side answers on a frame under the health-mask style.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Landmarks {
+    /// Each target as the script's faces say.
+    Answer,
+    /// Nothing for any target: the model found no face.
+    Nothing,
+    /// An error: the model failed or timed out.
+    Error,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +91,26 @@ impl Face {
             who,
             truth: Some(truth),
             report: Report::Detected(track),
+            fit: Fit::No,
+        }
+    }
+
+    /// This face with a mask that passes both readiness facts.
+    #[must_use]
+    pub fn ready(self) -> Face {
+        Face {
+            fit: Fit::Yes,
+            ..self
+        }
+    }
+
+    /// This face with a mask that passes `ready` but not the stricter
+    /// `ready_to_start`.
+    #[must_use]
+    pub fn ready_not_to_start(self) -> Face {
+        Face {
+            fit: Fit::Keep,
+            ..self
         }
     }
 
@@ -75,6 +122,7 @@ impl Face {
             who,
             truth,
             report: Report::Lost(track),
+            fit: Fit::No,
         }
     }
 
@@ -85,6 +133,7 @@ impl Face {
             who,
             truth: Some(truth),
             report: Report::Unreported,
+            fit: Fit::No,
         }
     }
 }
@@ -107,6 +156,9 @@ pub enum Refusal {
     /// The last true box of `lost`, not detected and last reported
     /// unconfirmed, meets the footprint of `by`.
     UnconfirmedNotApart { lost: u32, by: u32, at_ms: u64 },
+    /// More than two faces marked ready on one frame, or a face marked
+    /// ready that is not detected.
+    TooManyReady { at_ms: u64 },
 }
 
 /// A scenario being written: frames in capture order, with the setting,
@@ -119,6 +171,8 @@ pub struct Script {
     person: PersonSignal,
     excused: Vec<u32>,
     confirmed_from: BTreeMap<u32, u64>,
+    mask_hold: bool,
+    landmarks: Landmarks,
     entries: Vec<Entry>,
 }
 
@@ -136,6 +190,8 @@ struct RawFrame {
     person: PersonSignal,
     face_lost: FaceLostSetting,
     margin: CoverMargin,
+    mask_hold: bool,
+    landmarks: Landmarks,
 }
 
 impl Script {
@@ -160,8 +216,27 @@ impl Script {
             person: PersonSignal::Unknown,
             excused: Vec::new(),
             confirmed_from: BTreeMap::new(),
+            mask_hold: false,
+            landmarks: Landmarks::Answer,
             entries: Vec::new(),
         }
+    }
+
+    /// The frames added from now on go through the health-mask style's two
+    /// phases (`CoverPolicy::observe`, then `Observed::plan`).
+    pub fn mask_hold(&mut self) {
+        self.mask_hold = true;
+    }
+
+    /// The frames added from now on go through `CoverPolicy::update`: the
+    /// style is switched off.
+    pub fn style_off(&mut self) {
+        self.mask_hold = false;
+    }
+
+    /// What the landmark side answers on the frames added from now on.
+    pub fn landmarks(&mut self, answer: Landmarks) {
+        self.landmarks = answer;
     }
 
     /// The setting and margin for the frames added from now on.
@@ -207,6 +282,8 @@ impl Script {
             person: self.person,
             face_lost: self.face_lost,
             margin: self.margin,
+            mask_hold: self.mask_hold,
+            landmarks: self.landmarks,
         }));
     }
 
@@ -390,6 +467,9 @@ impl<'a> Checker<'a> {
                 tracks.push(track);
             }
         }
+        if faces.iter().filter(|f| f.ready).count() > 2 {
+            return Err(Refusal::TooManyReady { at_ms });
+        }
         let ids: Vec<u32> = tracks.iter().map(|t| t.id().0).collect();
         if let Some(track) = ids
             .iter()
@@ -416,6 +496,8 @@ impl<'a> Checker<'a> {
             face_lost: raw.face_lost,
             margin: raw.margin,
             neighbour_hits,
+            mask_hold: raw.mask_hold,
+            landmarks: raw.landmarks,
         })
     }
 
@@ -437,6 +519,8 @@ impl<'a> Checker<'a> {
             detected: None,
             track: None,
             confirmed: false,
+            ready: false,
+            ready_to_start: false,
         };
         let track = match face.report {
             Report::Detected(track) => {
@@ -449,6 +533,11 @@ impl<'a> Checker<'a> {
                     self.reported.insert(who, (at_ms, rect));
                 }
                 at.detected = Some(rect);
+                (at.ready, at.ready_to_start) = match face.fit {
+                    Fit::No => (false, false),
+                    Fit::Keep => (true, false),
+                    Fit::Yes => (true, true),
+                };
                 let observation = Observation::Detected(landmarks(rect));
                 FaceTrack::new(TrackId(track), rect, 0.9, observation)
             }

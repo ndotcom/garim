@@ -55,6 +55,21 @@ pub enum FaceLostSetting {
 /// whole-frame cover is drawn (maintainer, 2026-12-02).
 pub const FREEZE_BOUND: Duration = Duration::from_secs(60);
 
+/// The health-mask style's standing picture may last at most this long
+/// after the last live plan while one face is shown masked or trusted
+/// (ADR-0004, amendment of 2026-12-05, rule 2: the maintainer's value).
+pub(crate) const STAND_ALONE: Duration = Duration::from_secs(60);
+/// The same bound while two or more faces are shown masked or trusted
+/// (rule 2: "at most 1 second when there are others").
+pub(crate) const STAND_WITH_OTHERS: Duration = Duration::from_secs(1);
+/// A stand, once begun, lasts at least this long within its bound, so trust
+/// that flickers does not flicker the picture (Garim's own value; the plan's
+/// precedent paragraph: OBS's noise gate hold, WebRTC's VAD hangover).
+pub(crate) const MINIMUM_STAND: Duration = Duration::from_millis(300);
+/// A face drawn blurred after it was shown masked stays untrusted at least
+/// this long (Garim's own value, the same precedents).
+pub(crate) const BLUR_DWELL: Duration = Duration::from_millis(300);
+
 /// The cover policy's decision for one frame (ADR-0004).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PolicyOutput {

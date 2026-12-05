@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! One criterion group per stage: the cover policy's update, and `compose`
+//! One criterion group per stage: the cover policy's update (and the
+//! health-mask style's two phases, `observe` then `plan`), and `compose`
 //! with the fake cover. Synthetic tracks and frames only; public API and
 //! `test_support` only.
 
@@ -16,8 +17,9 @@ use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
     CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack,
-    FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, Observation, OutputLoan, PersonSignal,
-    PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, TrackId, compose,
+    FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness, Observation,
+    OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput,
+    TrackId, compose,
 };
 
 fn at(millis: u64) -> CaptureTime {
@@ -115,6 +117,51 @@ fn full_table(group: &mut BenchmarkGroup<'_, WallTime>, buffer: &FrameBuffer) {
     });
 }
 
+/// The health-mask style's two phases for one frame, every listed target
+/// answered ready.
+fn observe_and_plan(
+    policy: &mut CoverPolicy,
+    input: &PolicyInput<'_>,
+    config: &PolicyConfig,
+    plan: &mut CoverPlan,
+) -> PolicyOutput {
+    let token = policy.observe(input, config, plan);
+    let ready = |listed: Option<TrackId>| {
+        listed.map(|track| LandmarkTarget {
+            track,
+            ready: true,
+            ready_to_start: true,
+        })
+    };
+    let [first, second] = token.targets();
+    token.plan(Ok(MaskReadiness {
+        targets: [ready(first), ready(second)],
+    }))
+}
+
+/// Steady state under the health-mask style: two faces masked, detected
+/// again on frames with equal stamps.
+fn mask_hold(group: &mut BenchmarkGroup<'_, WallTime>, buffer: &FrameBuffer) {
+    let stamp = buffer.frame(fixed_generation(1), 0, at(0)).stamp();
+    let tracks = grid(2, 1, 30);
+    let config = PolicyConfig::default();
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let frame = input(stamp, &tracks);
+    let output = observe_and_plan(&mut policy, &frame, &config, &mut plan);
+    assert_eq!(output, PolicyOutput::Covered);
+    group.bench_function("mask_hold_2", |b| {
+        b.iter(|| {
+            black_box(observe_and_plan(
+                &mut policy,
+                black_box(&frame),
+                &config,
+                &mut plan,
+            ))
+        })
+    });
+}
+
 fn policy_update(c: &mut Criterion) {
     let buffer = frame_720p();
     let mut group = c.benchmark_group("policy_update");
@@ -122,6 +169,7 @@ fn policy_update(c: &mut Criterion) {
         steady(&mut group, &buffer, faces);
     }
     full_table(&mut group, &buffer);
+    mask_hold(&mut group, &buffer);
     group.finish();
 }
 

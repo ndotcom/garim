@@ -34,6 +34,11 @@ use crate::geometry::PixelRect;
 use crate::signal::{FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput};
 use crate::track::{FaceTrack, Observation, TrackId};
 
+mod hold;
+
+use hold::{Hold, MaskState};
+pub use hold::{LandmarkTarget, MaskReadiness, Observed};
+
 /// Face records: tracks of this frame plus faces remembered past the grace
 /// period, which outlive their tracks.
 const RECORDS: usize = 2 * CoverPolicy::MAX_FACES;
@@ -105,6 +110,29 @@ pub struct CoverPolicy {
     /// overflow. Cleared with every record by `reset` and on a new
     /// generation; kept through a capture silence.
     inherited: [Option<TrackId>; CoverPolicy::MAX_FACES],
+    /// The health-mask style's frame-level state (`hold.rs`). `None` until
+    /// [`CoverPolicy::observe`] starts one; every reset sets it back to
+    /// `None` with every record's mask state.
+    hold: Option<Hold>,
+    /// The health-mask style's state of each record, by the record's index
+    /// in `faces` (`hold.rs`); all `NONE` while the style is off. Kept beside
+    /// the records, not in them: the record is copied by value in the scans
+    /// below, and holding this state made `update` about twice as slow.
+    ///
+    /// Invariant: while `hold` is `None`, every entry is `MaskState::NONE`.
+    /// Only the style's phases write another state, and only while a hold
+    /// exists; every path that ends the hold (`drop_hold`, a new generation,
+    /// `reset`) clears the whole table. So the per-record clears where a
+    /// record is created or freed are made only while a hold exists, and
+    /// `update` with the style off writes nothing here; with them a state
+    /// never outlives its face or passes to another. Any code that moves a
+    /// record to another index must move `masks[i]` with it; today no code
+    /// moves a record.
+    masks: [MaskState; RECORDS],
+    /// Test only: never set a record's `refused` bit, to show that with
+    /// both readiness facts equal the bit changes no plan.
+    #[cfg(test)]
+    never_refused: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,6 +321,10 @@ impl CoverPolicy {
             run: None,
             faces: [None; RECORDS],
             inherited: [None; CoverPolicy::MAX_FACES],
+            hold: None,
+            masks: [MaskState::NONE; RECORDS],
+            #[cfg(test)]
+            never_refused: false,
         }
     }
 
@@ -319,14 +351,22 @@ impl CoverPolicy {
     /// if the tracker still predicts that track within its own count of the
     /// grace period (which can be shorter than the policy's after frames the
     /// policy did not take in), the prediction makes the record again and
-    /// it is held for the rest of that grace. Never panics and, with a plan
-    /// of `MAX_REGIONS` capacity, never allocates.
+    /// it is held for the rest of that grace. Plans without the health-mask
+    /// style (every region [`RegionDraw::AsStyle`](crate::RegionDraw::AsStyle), no stand request) and
+    /// forgets that style's hold, if [`CoverPolicy::observe`] began one.
+    /// Never panics and, with a plan of `MAX_REGIONS` capacity, never
+    /// allocates.
     pub fn update(
         &mut self,
         input: &PolicyInput<'_>,
         config: &PolicyConfig,
         plan: &mut CoverPlan,
     ) -> PolicyOutput {
+        // A frame planned without the health-mask style forgets its hold,
+        // so a style change clears it; with the style off this is one test.
+        if self.hold.is_some() {
+            self.drop_hold();
+        }
         let grace = config.grace_period();
         let Some(tracks) = self.guard(input, grace) else {
             return neutral(input.stamp, plan);
@@ -370,6 +410,8 @@ impl CoverPolicy {
     /// begun again as `Neutral` with its own stamp, for the reason `reset`
     /// gives; a plan never begun is neutral already.
     ///
+    /// Forgets the health-mask style's hold, as every Neutral cause does.
+    ///
     /// Never fails, allocates nothing; twice is the same as once; before any
     /// frame it touches only the plan. The run's latest accepted time is kept:
     /// a later frame of the same generation with an EARLIER capture time is
@@ -389,6 +431,7 @@ impl CoverPolicy {
         if let Some(run) = &mut self.run {
             run.started = None;
         }
+        self.drop_hold();
         if let Some(stamp) = plan.stamp() {
             plan.begin(stamp, PolicyOutput::Neutral);
         }
@@ -420,6 +463,9 @@ impl CoverPolicy {
             _ => {
                 self.faces = [None; RECORDS];
                 self.inherited = [None; CoverPolicy::MAX_FACES];
+                if self.hold.take().is_some() {
+                    self.masks = [MaskState::NONE; RECORDS];
+                }
                 self.run = Some(Run {
                     generation,
                     started: None,
@@ -564,9 +610,11 @@ impl CoverPolicy {
     /// Frees every record that is not confirmed and is lost past the grace
     /// period.
     fn forget_unconfirmed(&mut self, now: CaptureTime, grace: Duration) {
-        for slot in &mut self.faces {
+        let holding = self.hold.is_some();
+        for (at, slot) in self.faces.iter_mut().enumerate() {
             if slot.is_some_and(|f| !f.confirmed && f.class(now, grace) == Class::Remembered) {
                 *slot = None;
+                clear_mask(holding, &mut self.masks, at);
             }
         }
     }
@@ -662,18 +710,22 @@ impl CoverPolicy {
                 Placement::New => self.release_id(track),
             }
         }
-        for (slot, ended) in self.faces.iter_mut().zip(ended) {
+        let holding = self.hold.is_some();
+        for (at, (slot, ended)) in self.faces.iter_mut().zip(ended).enumerate() {
             if *ended {
                 *slot = None;
+                clear_mask(holding, &mut self.masks, at);
             }
         }
         let new = tracks.iter().zip(placements);
         for (track, _) in new.filter(|(_, p)| matches!(p, Placement::New)) {
             let confirmed = self.confirmed_for_policy(track);
-            let Some(slot) = self.faces.iter_mut().find(|slot| slot.is_none()) else {
+            let mut slots = self.faces.iter_mut().enumerate();
+            let Some((at, slot)) = slots.find(|(_, slot)| slot.is_none()) else {
                 return false;
             };
             *slot = Some(Face::first_seen(track, now, confirmed));
+            clear_mask(holding, &mut self.masks, at);
         }
         true
     }
@@ -774,6 +826,15 @@ impl CoverPolicy {
     }
 }
 
+#[cfg(test)]
+impl CoverPolicy {
+    /// Whether every record's mask state is `NONE`: true whenever no hold
+    /// exists (the invariant on `masks`).
+    pub(crate) fn masks_all_none(&self) -> bool {
+        self.masks.iter().all(|mask| *mask == MaskState::NONE)
+    }
+}
+
 impl Default for CoverPolicy {
     /// Written by hand: the derive does not cover the record array's length.
     fn default() -> CoverPolicy {
@@ -839,6 +900,15 @@ fn bounding_union(a: PixelRect, b: PixelRect) -> PixelRect {
         y,
         width,
         height,
+    }
+}
+
+/// Clears the mask state of the record at `at`, created or freed, while a
+/// hold exists; without one every entry is `NONE` already (the invariant on
+/// `CoverPolicy::masks`).
+fn clear_mask(holding: bool, masks: &mut [MaskState; RECORDS], at: usize) {
+    if let (true, Some(mask)) = (holding, masks.get_mut(at)) {
+        *mask = MaskState::NONE;
     }
 }
 

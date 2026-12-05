@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 13279ce61d11176f1e3be80df2fa825a0baa88113135f703be811c8ea63a958c # shrinks to events = [Frame { step: 0, draws: [Draw { id: 0, rect: PixelRect { x: 0, y: 0, width: 1, height: 1 }, lost_for: None, confirmed: false }], person: Present, face_lost: StrongBlur, margin: Snug }]
