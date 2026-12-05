@@ -17,6 +17,7 @@ mod artwork;
 mod blur;
 mod frame_cover;
 mod kept;
+mod level;
 mod mosaic;
 mod placement;
 mod region_blur;
