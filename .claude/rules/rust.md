@@ -24,13 +24,16 @@ paths:
   such a bounded hand-off.
 - `unsafe` only in FFI/driver glue (`garim-vcam`, `garim-capture`'s
   backends per ADR-0013, platform crates) with a
-  `// SAFETY:` comment naming the invariant. Eight exceptions, approved by
+  `// SAFETY:` comment naming the invariant. Eleven exceptions, approved by
   the maintainer (the first two on 2026-11-30, the third on 2026-12-01,
   the fourth on 2026-12-02; the fifth and the sixth entered on
   2026-12-02 on their word to proceed; the seventh approved on
   2026-12-03; the eighth on 2026-12-04, in a smaller form than the one
-  they were asked about; the wording of the last four to be reviewed by
-  them):
+  they were asked about; the ninth on 2026-12-04, with the second start
+  that asks the first instance to show its window; the tenth on
+  2026-12-04, with the log's destination on Windows; the eleventh on
+  2026-12-04, the Windows half of that second start; the wording of the
+  last seven to be reviewed by them):
   `garim-app`'s `main` may call
   `std::env::set_var` for `ORT_DISABLE_TELEMETRY` and
   `ORT_RUNNING_UNIT_TESTS` as its first action, before any thread exists
@@ -73,7 +76,55 @@ paths:
   and only after checking the buffer's length, and nothing else; and
   one `WTSFreeMemory` call frees that buffer; and a Windows-only test
   makes the same call twice to check the buffer's level and length.
-  Nothing is written (ADR-0012's lock rule).
+  Nothing is written (ADR-0012's lock rule). And the same module may, on
+  macOS, receive the system's notice that the user opened Garim again
+  while it runs (the 'reopen application' Apple event): through
+  `objc2`'s `define_class!` and `msg_send!` it defines one Objective-C
+  class with one method, fetches the shared `NSAppleEventManager`
+  (`sharedAppleEventManager`), registers one instance of the class with
+  it for the event class 'aevt' and the event id 'rapp'
+  (`setEventHandler:andSelector:forEventClass:andEventID:`) on the main
+  thread once launching has finished, and removes that registration
+  again (`removeEventHandlerForEventClass:andEventID:`) before the
+  instance is released; the method reads nothing from the event or its
+  reply and only calls a closure fixed at registration, catching a panic
+  of it; a macOS-only test sends that method to an instance directly,
+  and another, off the main thread, registers an instance and
+  dispatches one built 'aevt'/'rapp' event through the manager before
+  and after the removal, to prove that the removal took
+  the handler out (for which it declares the encoding of the event
+  descriptor's C structure) (ADR-0010). And the same module may, on Windows, join the console of
+  the process that started Garim: it reads the process's standard error
+  handle (`GetStdHandle`) and, when that value is neither null nor
+  `INVALID_HANDLE_VALUE`, asks what kind of object it names
+  (`GetFileType`), and makes one `AttachConsole` call with
+  `ATTACH_PARENT_PROCESS` unless that is a disk file or a pipe, all
+  through `windows-sys`, once, by `main` after the start-up protection
+  and before anything is written, and not when Garim was started by the
+  camera filter; the results are used for nothing else; the attach
+  writes nothing and reads nothing back; it replaces the process's
+  standard handles with the console's (Microsoft: always, unless the
+  parent passed handles with `STARTF_USESTDHANDLES`, and then only null
+  ones and console pseudo-handles), which is why it is not made when
+  standard error is a file or a pipe (approved by the maintainer on
+  2026-12-04: "승인"; the earlier clause, that the attach only gives
+  handles a console program would have had, was false) (so that a start from a terminal shows the log
+  there while the program has no console window of its own). And the
+  same module may, on Windows, let a second start ask the running Garim
+  to show its window through one named event: in the running Garim,
+  `SetLastError` then `CreateEventW` with a fixed name of Garim's in the
+  session's namespace and null security attributes, and `GetLastError`
+  right after it, to tell an event Garim made from one that already
+  existed; one more unnamed event that stops the wait; on a thread of
+  its own `WaitForSingleObject` on that stop event before each try to
+  make the named event and, while the name is taken, between tries, then
+  `WaitForMultipleObjects` on the two; `SetEvent` on the stop event when
+  the app lets go; and, in the second start, `OpenEventW` asking only
+  `EVENT_MODIFY_STATE` and `SetEvent`. Each handle is taken into the
+  standard library's owned handle once (`from_raw_handle`), which closes
+  it. Nothing is read from the event and nothing but the signal passes
+  through it. Windows-only tests make, set and wait on events, and make
+  one mutex, under names of their own (ADR-0010).
 - Dependencies: workspace-level `[workspace.dependencies]`, exact-enough
   semver, no git dependencies. Check the license with `cargo deny check
   licenses` before adding; prefer rustls over openssl.

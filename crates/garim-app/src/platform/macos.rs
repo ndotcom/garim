@@ -18,15 +18,21 @@
 //!   line repeats it as text, as tray-icon, Qt and Electron do there.
 //!
 //! tray-icon's API is safe, and so are the two calls that open an address.
-//! One `unsafe` call: a loop thread raising its own class
-//! (`raise_loop_thread`).
+//! `unsafe` here: a loop thread raising its own class
+//! (`raise_loop_thread`, rust.md's seventh exception), and the handler of
+//! the "reopen application" Apple event ([`ReopenHandler`], the ninth):
+//! one Objective-C class with one method, registered with
+//! `NSAppleEventManager` and removed again before it is released.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyClass, AnyObject, NSObject};
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send, sel};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSThread, NSURL};
 
@@ -228,11 +234,351 @@ pub(super) fn current_thread_class() -> ThreadClass {
     autoreleasepool(|_| ThreadClass(NSThread::currentThread().qualityOfService().0))
 }
 
+/// The Core suite's event class and the "reopen application" event's id,
+/// as the four-character codes (`FourCharCode`, a `u32`) the Apple Event
+/// Manager takes (`AERegistry.h`: `kCoreEventClass`,
+/// `kAEReopenApplication`).
+const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+const REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
+
+// `define_class!`'s expansion does not trip `unsafe_code` (an `expect` on
+// it goes unfulfilled); the hand-written `unsafe` below carries the
+// `expect`s.
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirement; the class adds no
+    // `Drop` and its one method takes the two descriptor objects the
+    // manager passes (`v@:@@`, `NSAppleEventManager.h`). The default thread
+    // kind adds no auto trait of its own, so the class's are `NSObject`'s
+    // (`Send + Sync`) and its ivar's: the `Box<dyn Fn() + Send>` is `Send`
+    // and NOT `Sync`, so the class is not `Sync`, and `Retained<T>` is
+    // `Send` or `Sync` only for `T: Send + Sync` (objc2 0.6.5
+    // `src/macros/define_class.rs:538`, `src/rc/retained.rs:865, 877`): a
+    // `Retained` of it, and so `ReopenHandler`, cannot leave the thread
+    // that made it.
+    #[unsafe(super(NSObject))]
+    #[name = "GarimReopenTarget"]
+    #[ivars = Box<dyn Fn() + Send>]
+    struct ReopenTarget;
+
+    impl ReopenTarget {
+        /// Reads neither argument: the event carries nothing Garim uses,
+        /// and a nullable type means a nil one is no fault.
+        #[unsafe(method(handleReopen:withReplyEvent:))]
+        fn handle_reopen(&self, _event: Option<&AnyObject>, _reply: Option<&AnyObject>) {
+            self.call_closure();
+        }
+    }
+);
+
+impl ReopenTarget {
+    /// A new target that calls `reopened`.
+    #[expect(
+        unsafe_code,
+        reason = "initialising the reopen handler's instance (rust.md, the ninth exception)"
+    )]
+    fn new(reopened: Box<dyn Fn() + Send>) -> Retained<ReopenTarget> {
+        let this = Self::alloc().set_ivars(reopened);
+        // SAFETY: `init` of `NSObject` on an instance just allocated with
+        // its ivars set, as `define_class!` documents.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// Calls the closure; a panic of it stops here, so nothing unwinds into
+    /// AppKit's event dispatch. It is logged as one fixed line; the log line
+    /// carries no payload (Rust's default panic hook still prints the
+    /// payload to standard error; this crate sets no hook).
+    fn call_closure(&self) {
+        let reopened = self.ivars();
+        if catch_unwind(AssertUnwindSafe(reopened)).is_err() {
+            tracing::error!("the reopen notice's callback panicked");
+        }
+    }
+}
+
+/// The registration of a [`ReopenTarget`] for ('aevt', 'rapp') with the
+/// shared Apple Event Manager, which then calls it for each reopen of the
+/// running application. It is made after AppKit installed its own
+/// handlers (eframe's creator runs once launching has finished), and a
+/// later registration for the same event replaces the earlier one
+/// (Apple's `setEventHandler:andSelector:forEventClass:andEventID:`), so
+/// it replaces AppKit's own. Two live registrations would unwire each
+/// other (a second replaces the first, and dropping either removes
+/// whichever is current); the app makes one.
+///
+/// Garim keeps its own strong reference to the target for the
+/// registration's life and removes the registration in `Drop` before
+/// releasing it, so the manager never calls a freed object whether or not
+/// it retains its handler. Garim does not put AppKit's own handler back
+/// at the removal; the hook is dropped with `App`, at exit.
+pub(super) struct ReopenHandler {
+    manager: Retained<AnyObject>,
+    /// Held only to keep the target alive while it is registered.
+    _target: Retained<ReopenTarget>,
+}
+
+impl ReopenHandler {
+    /// Registers a new handler that calls `reopened`. Call it on the main
+    /// thread (asserted in debug builds), where AppKit dispatches Apple
+    /// events. `None`, logged once, when the manager cannot be found.
+    pub(super) fn install(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHandler> {
+        debug_assert!(
+            MainThreadMarker::new().is_some(),
+            "the reopen handler is installed off the main thread"
+        );
+        let installed = Self::install_here(reopened);
+        if installed.is_none() {
+            tracing::warn!("the reopen notice could not be wired");
+        }
+        installed
+    }
+
+    /// [`ReopenHandler::install`] without the thread assertion, for the one
+    /// test that registers, dispatches and removes
+    /// (`dropping_the_hook_takes_the_handler_out_of_the_manager`), which
+    /// runs off the main thread.
+    #[expect(
+        unsafe_code,
+        reason = "fetching the Apple Event Manager and registering the reopen handler (rust.md, the ninth exception)"
+    )]
+    fn install_here(reopened: Box<dyn Fn() + Send>) -> Option<ReopenHandler> {
+        autoreleasepool(|_| {
+            let class = AnyClass::get(c"NSAppleEventManager")?;
+            // SAFETY: a class method with no argument that returns the
+            // shared manager, an object (`NSAppleEventManager.h`); taken as
+            // nullable, so a nil one is `None`.
+            let manager: Option<Retained<AnyObject>> =
+                unsafe { msg_send![class, sharedAppleEventManager] };
+            let manager = manager?;
+            let target = ReopenTarget::new(reopened);
+            // SAFETY: the selector is the one method `ReopenTarget`
+            // defines, with the signature the manager calls (`v@:@@`); the
+            // two codes are `AEEventClass` and `AEEventID`, both
+            // `FourCharCode`. `target` outlives the registration: `Drop`
+            // removes it before `target` is released.
+            let () = unsafe {
+                msg_send![
+                    &manager,
+                    setEventHandler: &*target,
+                    andSelector: sel!(handleReopen:withReplyEvent:),
+                    forEventClass: CORE_EVENT_CLASS,
+                    andEventID: REOPEN_APPLICATION
+                ]
+            };
+            Some(ReopenHandler {
+                manager,
+                _target: target,
+            })
+        })
+    }
+}
+
+impl Drop for ReopenHandler {
+    #[expect(
+        unsafe_code,
+        reason = "removing the reopen handler's registration (rust.md, the ninth exception)"
+    )]
+    fn drop(&mut self) {
+        // SAFETY: the manager is the one the target was registered with,
+        // still retained; the codes are the registration's. Runs before
+        // the fields drop, so the target is released only after this.
+        let () = unsafe {
+            msg_send![
+                &self.manager,
+                removeEventHandlerForEventClass: CORE_EVENT_CLASS,
+                andEventID: REOPEN_APPLICATION
+            ]
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use objc2_foundation::NSQualityOfService;
+
+    /// Sends the handler's method to `target` with two plain objects as the
+    /// event and its reply, where the manager passes descriptors.
+    #[expect(
+        unsafe_code,
+        reason = "a test sending the reopen handler's method to an instance (rust.md, the ninth exception)"
+    )]
+    fn send_reopen(target: &ReopenTarget) {
+        let (event, reply) = (NSObject::new(), NSObject::new());
+        // SAFETY: the one method `ReopenTarget` defines: two objects, no
+        // result (`v@:@@`).
+        let () = unsafe { msg_send![target, handleReopen: &*event, withReplyEvent: &*reply] };
+    }
+
+    /// The method calls its closure once and reads neither argument: they
+    /// are plain `NSObject`s, so a handler that read one through a
+    /// descriptor's selector (`eventClass`, `paramDescriptorForKeyword:`)
+    /// would raise an Objective-C exception there, which aborts the test
+    /// process (nextest runs each test in a process of its own).
+    #[test]
+    fn the_reopen_handler_calls_its_closure_and_reads_nothing() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let target = ReopenTarget::new(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        send_reopen(&target);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A panic of the closure stops in the method (nothing unwinds into
+    /// AppKit) and is logged as one fixed line without its payload.
+    #[test]
+    fn a_closure_that_panics_does_not_unwind_out_of_the_handler() {
+        let target = ReopenTarget::new(Box::new(|| panic!("a payload that must not be logged")));
+        let mut unwound = None;
+        let line = crate::test_log::captured(|| {
+            unwound = Some(catch_unwind(AssertUnwindSafe(|| send_reopen(&target))));
+        });
+        assert!(matches!(unwound, Some(Ok(()))), "it unwound out");
+        assert!(line.contains("ERROR"), "{line}");
+        assert!(
+            line.contains("the reopen notice's callback panicked"),
+            "{line}"
+        );
+        assert!(!line.contains("payload"), "{line}");
+    }
+
+    /// The C structure of an Apple event descriptor (`AEDataModel.h`:
+    /// `AEDesc`, a `DescType` and an `AEDataStorage`, declared inside
+    /// `#pragma pack(push, 2)`), declared only so that the dispatch below
+    /// passes it with the encoding the manager's method states. Packed, so
+    /// its fields are never borrowed: only written whole, by value.
+    #[repr(C, packed(2))]
+    struct AeDesc {
+        _descriptor_type: u32,
+        _data_handle: *mut *mut std::ffi::c_void,
+    }
+
+    // The header packs `AEDesc` to 2 bytes: 12 bytes, the handle at offset 4
+    // (not 16 and 8, as plain `repr(C)` would lay it out on a 64-bit target).
+    const _: () = assert!(std::mem::size_of::<AeDesc>() == 12);
+    const _: () = assert!(std::mem::offset_of!(AeDesc, _data_handle) == 4);
+
+    // SAFETY: the layout is `AEDesc`'s as `AEDataModel.h` declares it,
+    // packed to 2 bytes (`#[repr(C, packed(2))]`: a `u32`, then at offset 4
+    // the pointer to the opaque storage pointer; pinned by the assertions
+    // above). objc2's encoding check cannot see packing, so this comment
+    // carries it. The encoding is the one the runtime states for it,
+    // `{AEDesc=I^^{OpaqueAEDataStorageType}}`.
+    #[expect(
+        unsafe_code,
+        reason = "a test that dispatches a built reopen event declares the descriptor's C structure (rust.md, the ninth exception's test clause)"
+    )]
+    unsafe impl objc2::encode::Encode for AeDesc {
+        const ENCODING: objc2::encode::Encoding = objc2::encode::Encoding::Struct(
+            "AEDesc",
+            &[
+                objc2::encode::Encoding::UInt,
+                objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Pointer(
+                    &objc2::encode::Encoding::Struct("OpaqueAEDataStorageType", &[]),
+                )),
+            ],
+        );
+    }
+
+    // SAFETY: a reference to an `AeDesc` is a pointer to that structure.
+    #[expect(
+        unsafe_code,
+        reason = "a test that dispatches a built reopen event declares the descriptor's C structure (rust.md, the ninth exception's test clause)"
+    )]
+    unsafe impl objc2::encode::RefEncode for AeDesc {
+        const ENCODING_REF: objc2::encode::Encoding =
+            objc2::encode::Encoding::Pointer(&<Self as objc2::encode::Encode>::ENCODING);
+    }
+
+    /// One built ('aevt', 'rapp') event with no target, kept as its
+    /// descriptor object (which owns the C structure).
+    #[expect(
+        unsafe_code,
+        reason = "a test that dispatches a built reopen event builds it (rust.md, the ninth exception's test clause)"
+    )]
+    fn reopen_event() -> Retained<AnyObject> {
+        autoreleasepool(|_| {
+            let class = AnyClass::get(c"NSAppleEventDescriptor").expect("the descriptor class");
+            let no_target: Option<&AnyObject> = None;
+            // SAFETY: the class method `NSAppleEventDescriptor.h` declares,
+            // with two `FourCharCode`s, a nullable target,
+            // `kAutoGenerateReturnID` (-1, an `AEReturnID`, `i16`) and
+            // `kAnyTransactionID` (0, an `AETransactionID`, `i32`); it
+            // returns a new descriptor.
+            let event: Option<Retained<AnyObject>> = unsafe {
+                msg_send![
+                    class,
+                    appleEventWithEventClass: CORE_EVENT_CLASS,
+                    eventID: REOPEN_APPLICATION,
+                    targetDescriptor: no_target,
+                    returnID: -1i16,
+                    transactionID: 0i32
+                ]
+            };
+            event.expect("the event")
+        })
+    }
+
+    /// Dispatches `event` through `manager` as if it had arrived, with a
+    /// null reply of the test's own (both fields written: `typeNull` and a
+    /// null handle); the manager's answer (an `OSErr`). In a pool: the
+    /// manager wraps the raw event in descriptor objects for the handler.
+    #[expect(
+        unsafe_code,
+        reason = "a test that dispatches a built reopen event through the manager (rust.md, the ninth exception's test clause)"
+    )]
+    fn dispatch(manager: &AnyObject, event: &AnyObject) -> i16 {
+        autoreleasepool(|_| {
+            let mut reply = AeDesc {
+                _descriptor_type: u32::from_be_bytes(*b"null"),
+                _data_handle: std::ptr::null_mut(),
+            };
+            // SAFETY: `aeDesc` returns the descriptor's own structure, valid
+            // while `event` lives, which outlives this call.
+            let event: *const AeDesc = unsafe { msg_send![event, aeDesc] };
+            let no_context = std::ptr::null_mut::<std::ffi::c_void>();
+            // SAFETY: the method `NSAppleEventManager.h` declares: the
+            // event's structure, a reply structure the test owns for the
+            // call, laid out as the header packs it, and an `SRefCon` the
+            // handler is not given; it answers an `OSErr`.
+            unsafe {
+                msg_send![
+                    manager,
+                    dispatchRawAppleEvent: event,
+                    withRawReply: &raw mut reply,
+                    handlerRefCon: no_context
+                ]
+            }
+        })
+    }
+
+    /// "The event was not handled" (`MacErrors.h`: `errAEEventNotHandled`).
+    const NOT_HANDLED: i16 = -1708;
+
+    /// The removal takes the handler out: a built reopen event dispatched
+    /// through the manager reaches the closure while the handler is
+    /// installed, and nobody after the drop. The only test that touches
+    /// the manager; it runs off the main thread, as the dispatch allows.
+    #[test]
+    fn dropping_the_hook_takes_the_handler_out_of_the_manager() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let handler = ReopenHandler::install_here(Box::new(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }))
+        .expect("the handler");
+        let manager = handler.manager.clone();
+        let event = reopen_event();
+        assert_eq!(dispatch(&manager, &event), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(handler);
+        assert_eq!(dispatch(&manager, &event), NOT_HANDLED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn class_of_follows_its_table() {

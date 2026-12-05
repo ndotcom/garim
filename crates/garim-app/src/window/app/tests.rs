@@ -1326,6 +1326,325 @@ fn an_open_while_shown_only_brings_it_forward() {
     assert!(!app.hidden && !app.quitting);
 }
 
+// Opening Garim again while it runs (`platform::on_reopen`).
+
+/// Gives `app` a fresh receiver of the reopen notices; its sender, which
+/// stands for the platform hook's callback.
+fn opened_again_on(app: &mut App) -> std::sync::mpsc::Sender<()> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.opened_again = receiver;
+    sender
+}
+
+#[test]
+fn a_reopen_shows_a_hidden_window_on_the_main_screen() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    app.set_screen(&ctx, Screen::Settings);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden && app.screen == Screen::Settings);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert!(!app.hidden);
+    assert_eq!(app.screen, Screen::Main);
+}
+
+/// A visible window on Settings stays there: no main-screen pass, so the
+/// keeper is asked for no loop.
+#[test]
+fn a_reopen_brings_a_visible_window_forward_where_it_is() {
+    let ctx = themed();
+    let (mut app, starts) = counted(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    app.set_screen(&ctx, Screen::Settings);
+    full(&ctx, &mut app, Some(true), false);
+    opened.send(()).expect("the receiver");
+    let sent = full(&ctx, &mut app, Some(true), false);
+    assert_eq!(sent, show_commands());
+    assert_eq!(app.screen, Screen::Settings);
+    full(&ctx, &mut app, Some(true), false);
+    assert!(app.keeper.wait_for_turn(GUARD));
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "a loop was asked for");
+}
+
+/// eframe reports a minimised window as not visible; it is not hidden.
+#[test]
+fn a_reopen_un_minimises_a_window_where_it_is() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    app.set_screen(&ctx, Screen::Settings);
+    logic(&ctx, &mut app, Some(false), false);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert_eq!(sent, show_commands());
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+#[test]
+fn a_reopen_while_quitting_does_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    record.borrow_mut().queued.push(TrayEvent::Quit);
+    logic(&ctx, &mut app, Some(false), false);
+    assert!(app.quitting);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+    assert!(app.hidden);
+}
+
+#[test]
+fn a_reopen_with_the_refused_quit_dialog_open_keeps_the_dialog() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    run.quit(Some(true));
+    assert!(run.app.refusal.is_some());
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    let sent = full(&run.ctx, &mut run.app, Some(true), false);
+    assert!(brought_forward(&sent), "{sent:?}");
+    assert_eq!(run.app.screen, Screen::Settings);
+    assert!(run.app.refusal.is_some());
+}
+
+/// The close of the same pass wins: the window ends hidden, and a window
+/// hidden on Settings keeps that screen.
+#[test]
+fn a_reopen_in_the_same_pass_as_a_close_request_ends_hidden() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(app.hidden);
+    app.set_screen(&ctx, Screen::Settings);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), true);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(app.hidden);
+    assert_eq!(app.screen, Screen::Settings);
+}
+
+/// With no tray a close request quits, and a reopen in the same pass
+/// neither shows the window nor cancels the close.
+#[test]
+fn a_reopen_in_the_same_pass_as_a_close_request_without_a_tray_shows_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let opened = opened_again_on(&mut app);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(true), true);
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::CancelClose), "{sent:?}");
+    assert!(!app.quitting && !app.hidden);
+}
+
+/// The tray's Quit, refused (an application reads Garim Camera), and a
+/// reopen in one pass, the window hidden on Settings. This pins what the
+/// code does: the refused Quit shows the window first (`quit_from_tray`
+/// calls `show_window`), so the reopen finds it not hidden and only
+/// brings it forward; the screen stays and the dialog stays open.
+#[test]
+fn a_reopen_in_the_same_pass_as_a_refused_tray_quit_keeps_the_dialog_where_it_is() {
+    let mut run = reading();
+    run.app.set_screen(&run.ctx, Screen::Settings);
+    logic(&run.ctx, &mut run.app, Some(true), true);
+    assert!(run.app.hidden);
+    let opened = opened_again_on(&mut run.app);
+    opened.send(()).expect("the receiver");
+    let sent = run.quit(Some(false));
+    assert!(!sent.contains(&ViewportCommand::Close), "{sent:?}");
+    for command in show_commands() {
+        assert!(sent.contains(&command), "{sent:?}");
+    }
+    assert!(!run.app.hidden);
+    assert!(run.app.refusal.is_some());
+    assert_eq!(run.app.screen, Screen::Settings);
+}
+
+/// The tray's Quit, allowed (the reader count is not known and no loop
+/// runs), and a reopen in one pass: the quit goes ahead and nothing shows.
+#[test]
+fn a_reopen_in_the_same_pass_as_the_tray_quit_does_nothing() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let record = tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    logic(&ctx, &mut app, Some(true), true);
+    assert!(app.hidden);
+    record.borrow_mut().queued.push(TrayEvent::Quit);
+    opened.send(()).expect("the receiver");
+    let sent = logic(&ctx, &mut app, Some(false), false);
+    assert!(sent.contains(&ViewportCommand::Close), "{sent:?}");
+    assert!(!sent.contains(&ViewportCommand::Visible(true)), "{sent:?}");
+    assert!(app.hidden && app.quitting);
+}
+
+#[test]
+fn several_reopens_before_a_pass_act_once() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let opened = opened_again_on(&mut app);
+    for _ in 0..3 {
+        opened.send(()).expect("the receiver");
+    }
+    let sent = logic(&ctx, &mut app, Some(true), false);
+    assert_eq!(sent, show_commands());
+    let sent = logic(&ctx, &mut app, Some(true), false);
+    assert!(!sent.contains(&ViewportCommand::Focus), "{sent:?}");
+}
+
+#[test]
+fn a_reopen_works_without_a_tray() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    let opened = opened_again_on(&mut app);
+    for visible in [Some(false), Some(true)] {
+        opened.send(()).expect("the receiver");
+        let sent = logic(&ctx, &mut app, visible, false);
+        assert_eq!(sent, show_commands(), "{visible:?}");
+    }
+}
+
+/// The lines about a reopen logged on this thread while one logic pass
+/// runs, after `notices` reopen notices were sent.
+fn reopen_lines(
+    ctx: &egui::Context,
+    app: &mut App,
+    notices: usize,
+    visible: Option<bool>,
+    close: bool,
+) -> Vec<String> {
+    let opened = opened_again_on(app);
+    for _ in 0..notices {
+        opened.send(()).expect("the receiver");
+    }
+    let text = crate::test_log::captured(|| {
+        logic(ctx, app, visible, close);
+    });
+    text.lines()
+        .filter(|line| line.contains("opened again"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_reopen_logs_its_answer() {
+    /// Brings a tray app into the case's state; the reopen pass's
+    /// visibility and close request.
+    type Setup = fn(&egui::Context, &mut App) -> (Option<bool>, bool);
+    let hidden: Setup = |ctx, app| {
+        tray_on(app);
+        logic(ctx, app, Some(true), true);
+        assert!(app.hidden);
+        (Some(false), false)
+    };
+    let on_settings: Setup = |ctx, app| {
+        tray_on(app);
+        app.set_screen(ctx, Screen::Settings);
+        (Some(true), false)
+    };
+    let quitting: Setup = |ctx, app| {
+        let record = tray_on(app);
+        logic(ctx, app, Some(true), true);
+        record.borrow_mut().queued.push(TrayEvent::Quit);
+        logic(ctx, app, Some(false), false);
+        assert!(app.quitting);
+        (Some(false), false)
+    };
+    let closing: Setup = |_, app| {
+        tray_on(app);
+        (Some(true), true)
+    };
+    let cases = [
+        (hidden, "main-screen"),
+        (on_settings, "in-place"),
+        (quitting, "ignored"),
+        (closing, "ignored"),
+    ];
+    for (setup, answer) in cases {
+        let ctx = themed();
+        let mut app = app(System::Macos);
+        let (visible, close) = setup(&ctx, &mut app);
+        let lines = reopen_lines(&ctx, &mut app, 1, visible, close);
+        assert_eq!(lines.len(), 1, "{answer}: {lines:?}");
+        assert!(lines[0].contains(" INFO "), "{answer}: {lines:?}");
+        let expected = format!("opened again answer=\"{answer}\"");
+        assert!(lines[0].contains(&expected), "{answer}: {lines:?}");
+    }
+}
+
+#[test]
+fn two_reopens_before_a_pass_log_one_line() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let lines = reopen_lines(&ctx, &mut app, 2, Some(true), false);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_pass_without_a_reopen_logs_nothing_about_one() {
+    let ctx = themed();
+    let mut app = app(System::Macos);
+    tray_on(&mut app);
+    let lines = reopen_lines(&ctx, &mut app, 0, Some(true), false);
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+/// The reopen hook is wired in [`run`]'s creator, once outside tests,
+/// after the tray is built (the macOS hook wants launching finished, which
+/// the tray's status item also needs), and the app keeps the hook and the
+/// receiver. Placement only: the hands-on rows prove the timing, and
+/// the order in `on_logic` is proved by
+/// `a_reopen_in_the_same_pass_as_a_close_request_ends_hidden` and
+/// `a_reopen_in_the_same_pass_as_the_tray_quit_does_nothing`. Read by
+/// lines, so it holds for a checkout with either line ending; both are
+/// checked.
+#[test]
+fn the_app_installs_the_reopen_hook_where_it_builds_the_tray() {
+    for ending in ["\n", "\r\n"] {
+        let with = |text: &str| text.replace("\r\n", "\n").replace('\n', ending);
+        let call = concat!("platform::on", "_reopen(");
+        assert_eq!(calls_outside_tests(call, &with), 1, "{call} outside tests");
+        let file = compact_outside_tests(&with(include_str!("../app.rs")));
+        let start = file.find("pubfnrun(").expect("run");
+        let body = &file[start..];
+        let body = &body[..body.find("Ok(Box::new(app))").expect("the app")];
+        let steps = [
+            "lettray=tray_from(platform::build_tray(",
+            "let(opened,opened_again)=mpsc::channel();",
+            concat!("letreopen_hook=platform::on", "_reopen(Box::new(move||{"),
+            "let_=opened.send(());",
+            "wake();}));",
+            "letmutapp=App::new(",
+            "app.opened_again=opened_again;",
+            "app.reopen_hook=reopen_hook;",
+        ];
+        let at: Vec<usize> = steps
+            .iter()
+            .map(|step| {
+                body.find(step)
+                    .unwrap_or_else(|| panic!("{step} in {body}"))
+            })
+            .collect();
+        assert!(at.is_sorted(), "{at:?} in {body}");
+    }
+}
+
 // The tray's Quit.
 
 #[test]
@@ -6400,6 +6719,22 @@ fn unseen_facts_carry_the_two_reopen_facts() {
 #[test]
 fn unseen_facts_carry_a_silent_camera() {
     let mut rig = standing_on(CaptureErrorKind::Other);
+    let facts = rig
+        .run
+        .app
+        .preview
+        .unseen_facts(&rig.run.app.keeper, Instant::now());
+    assert!(facts.camera_unavailable && facts.camera_silent, "{facts:?}");
+    let shown = crate::view_model::tray::tray_view(&facts, false);
+    assert_eq!(shown.glyph, crate::view_model::tray::Glyph::MaskWithDot);
+    assert_eq!(shown.sentence.id(), "state-badge-check-camera");
+}
+
+/// The same for a camera whose pictures have no centred crop to the
+/// output size.
+#[test]
+fn unseen_facts_carry_a_camera_whose_pictures_have_no_crop() {
+    let mut rig = standing_on(CaptureErrorKind::FormatNotOffered);
     let facts = rig
         .run
         .app

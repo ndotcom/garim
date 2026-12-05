@@ -70,14 +70,14 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use egui::{Event, Id, Key, Margin, Modal, Ui, ViewportCommand};
 
 use crate::i18n::Strings;
 use crate::keeper::{CameraChoice, CameraList, Keeper, LoopSource, RetryCause, Timing};
-use crate::platform::{self, Address, LockWatch, NoTray, Settled, System, TrayLabels};
+use crate::platform::{self, Address, LockWatch, NoTray, ReopenHook, Settled, System, TrayLabels};
 use crate::settings::{self, FaceLost, UserSettings};
 use crate::theme::tokens::{size, space};
 use crate::theme::{self, tokens};
@@ -211,6 +211,15 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
             // macOS status item needs.
             let labels = tray_labels(&parts.strings);
             let tray = tray_from(platform::build_tray(labels, waker(&cc.egui_ctx)));
+            // Also here: the macOS hook wants the main thread once launching
+            // has finished (`platform::on_reopen`).
+            let (opened, opened_again) = mpsc::channel();
+            let wake = waker(&cc.egui_ctx);
+            let reopen_hook = platform::on_reopen(Box::new(move || {
+                // The receiver goes with the app; a send after that is moot.
+                let _ = opened.send(());
+                wake();
+            }));
             let desktop = Desktop {
                 system: platform::SYSTEM,
                 open: Box::new(platform::open),
@@ -229,6 +238,8 @@ pub fn run(settled: &Settled, parts: Parts) -> Result<(), Failed> {
                 parts.whole_frame_picture,
             );
             app.lock_watch = lock_watch;
+            app.opened_again = opened_again;
+            app.reopen_hook = reopen_hook;
             Ok(Box::new(app))
         }),
     )
@@ -521,9 +532,11 @@ struct App {
     reader_starts_sent: Option<bool>,
     /// [`Parts::whole_frame_picture`].
     whole_frame_picture: bool,
-    /// The user closed the window to the tray. Only the tray's Open, or a
-    /// refused Quit, shows it again (winit 0.30 reports no Dock reopen on
-    /// macOS, ui-spec 4.3).
+    /// The user closed the window to the tray. Only the tray's Open, a
+    /// refused Quit, or on macOS and Windows opening Garim again while it
+    /// runs ([`App::drain_opened_again`]) shows it again. winit 0.30 reports no
+    /// Dock reopen on macOS (ui-spec 4.3), so Garim takes the system's
+    /// reopen event itself ([`platform::on_reopen`]).
     hidden: bool,
     /// A quit is going ahead: the close request it causes must not hide.
     quitting: bool,
@@ -563,6 +576,14 @@ struct App {
     /// watch's last "not locked" can arrive; reversed, that unlock could
     /// reach a live keeper.
     lock_watch: Option<LockWatch>,
+    /// One notice each time the user opened Garim again while it runs,
+    /// sent by the hook's callback. Without a hook (other systems, tests
+    /// that give none) its sender is already gone and it yields nothing.
+    opened_again: mpsc::Receiver<()>,
+    /// The platform's reopen hook ([`platform::on_reopen`]), held so that
+    /// it stays wired for the app's life; dropping it unwires it. `None`
+    /// on Linux, in tests, and when the hook could not be made.
+    reopen_hook: Option<ReopenHook>,
 }
 
 /// The keeper's list of cameras as the window last read it, and the
@@ -627,6 +648,8 @@ impl App {
             focus_camera_group: false,
             start_failed_seen: false,
             lock_watch: None,
+            opened_again: mpsc::channel().1,
+            reopen_hook: None,
         }
     }
 
@@ -761,6 +784,7 @@ impl App {
             self.refocus_face_lost = false;
         }
         self.drain_tray(ctx, now);
+        self.drain_opened_again(ctx, close_requested);
         self.saved.write_if_due(now);
         // `None` (the toolkit cannot tell) and `Some(true)` leave it to the
         // full pass that follows, or to the lease.
@@ -1010,6 +1034,47 @@ impl App {
                 TrayEvent::Quit => self.quit_from_tray(ctx, now),
             }
         }
+    }
+
+    /// The user opened Garim again while it runs ([`platform::on_reopen`]):
+    /// a window hidden to the tray is shown on the main screen, as the
+    /// tray's Open does (which starts the preview's camera); a visible or
+    /// minimised one is brought forward on the screen it shows, which a
+    /// reopen never changes. Several notices before a pass act once.
+    ///
+    /// A pass that had notices logs one INFO line, `opened again`, whose
+    /// `answer` says what this handler decided: `main-screen` (the window
+    /// was hidden), `in-place` (it was brought forward where it is) or
+    /// `ignored` (below).
+    ///
+    /// The notices are dropped, and nothing is done but the log line, in a
+    /// pass that had a close request (`closing`) and while quitting. A
+    /// close in the same pass wins, as in the two egui applications that
+    /// take this route
+    /// (HasteClip, Mister Download Manager: the reopen's show and the
+    /// close's hide meet in one frame and the hide is applied last); the
+    /// tray's own Open keeps its place after the close. "Quitting" is
+    /// [`App::quitting`]: the tray's Quit that went ahead. A close with no
+    /// tray drops the notices as a close request; Cmd-Q and the system's
+    /// Quit do not set `quitting`, so a reopen in such a pass sends the
+    /// show commands to a window that is closing, which is expected to
+    /// change nothing (no `CancelClose` is sent), and logs `in-place`
+    /// while the window is closing; this is not tested (a hands-on row).
+    fn drain_opened_again(&mut self, ctx: &egui::Context, closing: bool) {
+        let asked = self.opened_again.try_iter().count() > 0;
+        if !asked {
+            return;
+        }
+        let answer = if self.quitting || closing {
+            "ignored"
+        } else if self.hidden {
+            self.show_on(ctx, Screen::Main);
+            "main-screen"
+        } else {
+            self.show_window(ctx);
+            "in-place"
+        };
+        tracing::info!(answer, "opened again");
     }
 
     /// Shows the window on `screen`. The focus is left alone when the

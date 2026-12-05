@@ -84,12 +84,12 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
         normal_camera_app: None,
         start_failure: start_failure_of(view.start_error),
         // The kinds the camera row names: busy, gone, or no usable picture
-        // (`Other`, which also picks the row's own strip through
-        // `camera_silent`). `NoCamera` is a failed start's kind (only
-        // `Source::start` makes it); it stands here beside `NotFound` as a
-        // guard: a running loop that ever got it had its camera go away,
-        // which the camera row says. `FormatNotOffered` is left to the
-        // neutral frame's row (rule 14 of `window_row`).
+        // (`Other`, and `FormatNotOffered`: pictures of a size with no
+        // centred crop to the output; both also pick the row's own strip
+        // through `camera_silent`). `NoCamera` is a failed start's kind
+        // (only `Source::start` makes it); it stands here beside `NotFound`
+        // as a guard: a running loop that ever got it had its camera go
+        // away, which the camera row says.
         camera_unavailable: matches!(
             standing,
             Some(
@@ -97,9 +97,13 @@ pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PolicyOutput>)
                     | CaptureErrorKind::NotFound
                     | CaptureErrorKind::NoCamera
                     | CaptureErrorKind::Other
+                    | CaptureErrorKind::FormatNotOffered
             )
         ),
-        camera_silent: standing == Some(CaptureErrorKind::Other),
+        camera_silent: matches!(
+            standing,
+            Some(CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered)
+        ),
         can_reopen: view.can_reopen,
         reopening: view.reopening,
         access: view.access,
@@ -852,6 +856,7 @@ mod tests {
                     | CaptureErrorKind::NotFound
                     | CaptureErrorKind::NoCamera
                     | CaptureErrorKind::Other
+                    | CaptureErrorKind::FormatNotOffered
             );
             let (expected, strip) = match kind {
                 CaptureErrorKind::Busy
@@ -860,14 +865,12 @@ mod tests {
                     Row::CameraCannotOpen,
                     Some("state-strip-cannot-open-camera"),
                 ),
-                CaptureErrorKind::Other => {
+                CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered => {
                     (Row::CameraCannotOpen, Some("state-strip-camera-silent"))
                 }
                 CaptureErrorKind::Permission => (Row::CameraPermissionOff, None),
                 // The policy's row for the neutral frame, which has no strip.
-                CaptureErrorKind::FormatNotOffered | CaptureErrorKind::Timeout => {
-                    (Row::Preparing, None)
-                }
+                CaptureErrorKind::Timeout => (Row::Preparing, None),
             };
             let read = facts(&view, Liveness::Live, None);
             let shown = view_model::window_view(&read, false);
@@ -880,14 +883,54 @@ mod tests {
 
     /// The fact is the standing kind only, set with `camera_unavailable`.
     #[test]
-    fn only_a_standing_other_reads_as_camera_silent() {
+    fn only_other_and_an_unusable_picture_size_read_as_camera_silent() {
         for kind in KINDS {
             let read = facts(&standing(kind), Liveness::Live, None);
-            let silent = kind == CaptureErrorKind::Other;
+            let silent = matches!(
+                kind,
+                CaptureErrorKind::Other | CaptureErrorKind::FormatNotOffered
+            );
             assert_eq!(read.camera_silent, silent, "{kind:?}");
             assert!(!read.camera_silent || read.camera_unavailable, "{kind:?}");
         }
         assert!(!facts(&running(), Liveness::Live, None).camera_silent);
+    }
+
+    #[test]
+    fn a_standing_format_error_with_a_reopen_running_reads_starting() {
+        let view = LoopView {
+            can_reopen: true,
+            reopening: true,
+            ..standing(CaptureErrorKind::FormatNotOffered)
+        };
+        assert_eq!(row_of(&view), Row::Starting);
+    }
+
+    /// Rule 14's camera row sits above rule 15's. The second half is built
+    /// by hand to pin that order only: in the loop the two never outlive
+    /// each other, since the frame that clears the standing kind also
+    /// rewrites the inference state.
+    #[test]
+    fn a_standing_format_error_outranks_the_other_size_inference_failure() {
+        let other_size = StageError::capture(CaptureErrorKind::FormatNotOffered);
+        let both = standing(CaptureErrorKind::FormatNotOffered);
+        let both = LoopView {
+            status: both.status.map(|status| Status {
+                inference: InferenceState::Failed(other_size),
+                ..status
+            }),
+            ..both
+        };
+        assert_eq!(row_of(&both), Row::CameraCannotOpen);
+        let inference_only = LoopView {
+            status: both.status.map(|status| Status {
+                capture: None,
+                capture_standing: None,
+                ..status
+            }),
+            ..both
+        };
+        assert_eq!(row_of(&inference_only), Row::InferenceUnavailable);
     }
 
     // The chosen camera.

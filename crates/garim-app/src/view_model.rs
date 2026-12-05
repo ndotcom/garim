@@ -159,12 +159,13 @@ pub struct Facts {
     /// names: busy, not found, or no usable picture
     /// ([`Facts::camera_silent`]).
     pub camera_unavailable: bool,
-    /// The running loop's standing capture error is of kind `Other`: the
-    /// camera gives no picture Garim can use (it reported a fault, stopped,
-    /// or its buffers cannot be read). It is the standing kind only; the
-    /// strip of [`Row::CameraCannotOpen`] reads it on a live loop with no
-    /// failed start, and picks its own sentence then. True only where
-    /// `camera_unavailable` is.
+    /// The running loop's standing capture error is of kind `Other` or
+    /// `FormatNotOffered`: the camera gives no picture Garim can use (it
+    /// reported a fault, its stream stopped, its buffers cannot be read, or
+    /// its pictures are of a size with no centred crop to the output). It
+    /// is the standing kind only; the strip of [`Row::CameraCannotOpen`]
+    /// reads it on a live loop with no failed start, and picks its own
+    /// sentence then. True only where `camera_unavailable` is.
     pub camera_silent: bool,
     /// The running loop can be asked to reopen its camera
     /// (`LoopView::can_reopen`); false with no loop and while one stops.
@@ -564,14 +565,9 @@ impl StateView {
 ///   reached over a covered picture.
 ///
 ///   Rule 14 leaves these accepted oddities:
-///   - of the kinds that can stand on a running loop, `FormatNotOffered`
-///     (the hand-off's picture with no centred crop to the output size) is
-///     the one that still reads the neutral frame's row, "준비 중", with no
-///     strip: frames do arrive. The standing kind is replaced by any later
-///     capture error that is not a timeout, so a camera row gives way to
-///     that row when this kind follows;
-///   - a one-off `Other` (a single bad buffer, a caught panic) stands until
-///     the next good frame: the row and its strip show for about the
+///   - a one-off `Other` (a single bad buffer, a caught panic) or a one-off
+///     picture with no centred crop to the output stands until the next
+///     good frame: the row and its strip show for about the
 ///     inference pause plus a frame period, over the grey frame the loop
 ///     sends meanwhile. The camera row goes with the next good frame, and
 ///     the row then follows the picture (it may read "준비 중" until a
@@ -592,6 +588,13 @@ impl StateView {
 ///     press acts at most once per warm-up. A reopen whose drain never
 ///     ended is final there: every receiver is closed and only a new loop
 ///     recovers;
+///   - on Windows pictures with no centred crop to the output size arrive
+///     during the stream by a driver's own change of type. A refused
+///     picture is an error, so it ends the warm-up after a reopen and a
+///     press acts again. A rebuild whose set-and-read-back fails gives one
+///     error of this kind and then silence: the standing kind stays, and a
+///     press acts. A first open that fails with this kind is a failed
+///     start's row ([`Row::CameraFormatUnusable`]);
 ///   - while a reopen is queued or the system is still starting the device
 ///     (a camera another program holds, for one), the row reads "준비 중",
 ///     neutral and with no button, for as long as that takes: the capture

@@ -62,8 +62,22 @@ and both macOS shapes; the spike only picks between them.
      spike: the first shape passes if a post from the sandboxed extension
      starts the agent on a stock Mac; several logged-in users are its open
      question.
+   - Whichever shape is built, a reader start must never reach a host
+     that already runs as a LaunchServices open: that arrives as a
+     reopen, and a reopen shows the window (ADR-0010). The first shape's
+     agent runs the host's binary directly (a second process that finds
+     the lock held exits with no window and sends the running host
+     nothing). The second shape's agent may use `NSWorkspace` only when
+     no host runs; the race that leaves (an open delivered to a host
+     that is just starting or exiting) is for B1's spike to close
+     (added 2026-12-04, with the reopen handler).
    - Any local process can post that notification or start the host:
      accepted, since such a start opens no camera and ends after 30 s.
+     A local process that asks LaunchServices to open Garim while it
+     runs with its window hidden makes it show that window on the main
+     screen, which starts the preview's camera: also accepted: such a
+     process can already start a Garim that is not running, which shows
+     the same window (added 2026-12-04).
      Accepting this ADR names the notification centre in ADR-0010's
      operating-system row.
 3. **Release at once.** The host closes the physical camera when the
