@@ -25,6 +25,16 @@ pub struct RenderSettings {
     /// [`crate::FrameCover::set_settings`] frees it, and turning it on there
     /// makes none, so nothing is kept until a new cover is built.
     pub keep_covered: bool,
+    /// The health-mask style's hold (ADR-0004, amendment of 2026-12-05):
+    /// keep live frames for the standing picture, honour the plan's stand
+    /// request, and draw each region by its [`garim_core::RegionDraw`].
+    /// Effective only together with [`CoverStyle::Mask`]; under another
+    /// style, or when false, the cover draws its style over every region and
+    /// never stands. Like `keep_covered`, its frame-sized buffer is made
+    /// only by [`crate::FrameCover::new`]: turning it on with
+    /// [`crate::FrameCover::set_settings`] keeps nothing for standing until
+    /// a new cover is built.
+    pub mask_hold: bool,
 }
 
 /// The six emoji of 이모지, in the order of [`crate::CoverArtwork::emoji`]:

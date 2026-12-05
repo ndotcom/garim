@@ -48,21 +48,21 @@ use garim_core::{Frame, FrameMut, StageError};
 use crate::frame_cover::RETRY;
 
 /// The small image's long side, about.
-const SMALL_LONG_SIDE: usize = 80;
+pub(crate) const SMALL_LONG_SIDE: usize = 80;
 /// Box blur radius, in small pixels.
 const RADIUS: usize = 2;
 /// Box blurs, each horizontal then vertical.
-const PASSES: usize = 4;
+pub(crate) const PASSES: usize = 4;
 /// The scale of the sums after every pass: (2 × RADIUS + 1)^(2 × PASSES).
-const SCALE: u32 = 390_625;
+pub(crate) const SCALE: u32 = 390_625;
 
 /// A bilinear lookup: the two small pixels around a full-size position and
 /// the weight of the second, out of `2 × factor`.
 #[derive(Clone, Copy, Debug)]
-struct Lerp {
-    low: usize,
-    high: usize,
-    weight: u32,
+pub(crate) struct Lerp {
+    pub(crate) low: usize,
+    pub(crate) high: usize,
+    pub(crate) weight: u32,
 }
 
 impl Lerp {
@@ -70,7 +70,7 @@ impl Lerp {
     /// at `x + 0.5`), on the regular grid even for a partial last tile;
     /// positions before the first or past the last centre take that pixel
     /// alone.
-    fn at(position: usize, factor: usize, small: usize) -> Option<Lerp> {
+    pub(crate) fn at(position: usize, factor: usize, small: usize) -> Option<Lerp> {
         let twice = u64::try_from(position)
             .ok()?
             .checked_mul(2)?
@@ -239,7 +239,7 @@ fn clamped(index: usize, offset: usize, len: usize) -> usize {
 }
 
 /// One horizontal box pass of width `2 × RADIUS + 1`, unnormalised.
-fn box_horizontal(from: &[u32], to: &mut [u32], row_len: usize) {
+pub(crate) fn box_horizontal(from: &[u32], to: &mut [u32], row_len: usize) {
     let pixels = row_len / 3;
     for (source, target) in from.chunks_exact(row_len).zip(to.chunks_exact_mut(row_len)) {
         for i in 0..pixels {
@@ -253,7 +253,7 @@ fn box_horizontal(from: &[u32], to: &mut [u32], row_len: usize) {
 }
 
 /// One vertical box pass of height `2 × RADIUS + 1`, unnormalised.
-fn box_vertical(from: &[u32], to: &mut [u32], row_len: usize) {
+pub(crate) fn box_vertical(from: &[u32], to: &mut [u32], row_len: usize) {
     let rows = from.len() / row_len;
     for (j, target) in to.chunks_exact_mut(row_len).enumerate() {
         target.fill(0);

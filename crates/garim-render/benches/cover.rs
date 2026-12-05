@@ -14,10 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+use garim_core::test_support::{
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover,
+};
 use garim_core::{
     CaptureTime, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize,
-    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, TrackId, WholeFrameFill,
+    LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
@@ -145,6 +147,7 @@ fn settings(style: CoverStyle, keep_covered: bool) -> RenderSettings {
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
         keep_covered,
+        mask_hold: false,
     }
 }
 
@@ -173,6 +176,81 @@ fn freeze(c: &mut Criterion) {
     run_cover(&mut cover, frame, &covered, out.frame_mut()).unwrap();
     group.bench_function("720p_freeze", |b| {
         b.iter(|| run_cover(&mut cover, black_box(frame), &freeze, out.frame_mut()).unwrap());
+    });
+}
+
+/// `regions` drawn `draw`, each with a track.
+fn drawn_as(regions: &[CoverRegion], draw: RegionDraw) -> Vec<CoverRegion> {
+    let ids = (0..).map(TrackId);
+    let drawn = regions.iter().zip(ids);
+    drawn
+        .map(|(r, id)| region_drawn(r.rect(), Some(id), r.landmarks(), draw).unwrap())
+        .collect()
+}
+
+/// The health-mask style with its hold switched on, at 720p: the blur of
+/// one face for a far (128x128), a typical (300x360) and a close
+/// (1100x700) face, and eight overlapping 600x600 regions, whose sources
+/// each reach most of the frame; then a live frame of one `Mask` region
+/// (blurred until the mask drawing exists) kept on every call, and the
+/// stand on that kept frame.
+fn mask_hold(c: &mut Criterion) {
+    let hold = RenderSettings {
+        mask_hold: true,
+        ..settings(CoverStyle::Mask, false)
+    };
+    let blur = RegionDraw::Blur;
+    let eight: Vec<_> = (0..8)
+        .map(|i| region(40 + 80 * i, 20 + 10 * i, 600, 600))
+        .collect();
+    for (name, regions) in [
+        (
+            "720p_blur_region_far_face",
+            vec![region(576, 296, 128, 128)],
+        ),
+        ("720p_blur_region_1_face", one_face()),
+        ("720p_blur_region_close_face", one_face_full_frame()),
+        ("720p_blur_region_8_large_overlapping", eight),
+    ] {
+        let plan_regions = drawn_as(&regions, blur);
+        bench_hold(c, name, hold, &plan_regions, None);
+    }
+    let masked = drawn_as(&tilted(&one_face()), RegionDraw::Mask(Slot::First));
+    bench_hold(c, "720p_mask_hold_1_face_live_kept", hold, &masked, None);
+    bench_hold(c, "720p_stand", hold, &masked, Some(Duration::ZERO));
+}
+
+/// `run_cover` at 720p under `Covered` with `regions`, and a stand
+/// request for `not_before` when given (a live frame is kept first, so
+/// every call stands).
+fn bench_hold(
+    c: &mut Criterion,
+    name: &str,
+    settings: RenderSettings,
+    regions: &[CoverRegion],
+    not_before: Option<Duration>,
+) {
+    let camera = pattern(size());
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let frame = camera.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    let live = fake_plan(frame.stamp(), PolicyOutput::Covered, regions);
+    let mut cover = FrameCover::new(size(), settings, artwork()).unwrap();
+    run_cover(&mut cover, frame, &live, out.frame_mut()).unwrap();
+    let plan = match not_before {
+        Some(t) => fake_plan_standing(
+            frame.stamp(),
+            PolicyOutput::Covered,
+            regions,
+            CaptureTime::from_duration(t),
+        ),
+        None => live,
+    };
+    c.benchmark_group("cover").bench_function(name, |b| {
+        b.iter(|| run_cover(&mut cover, black_box(frame), &plan, out.frame_mut()).unwrap());
     });
 }
 
@@ -283,5 +361,5 @@ fn covers(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, covers);
+criterion_group!(benches, covers, mask_hold);
 criterion_main!(benches);

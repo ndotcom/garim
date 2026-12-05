@@ -172,6 +172,7 @@ impl UserSettings {
                 emoji: self.emoji,
                 // The cover holds a frame-sized copy only for the freeze.
                 keep_covered: self.face_lost == FaceLost::Freeze,
+                mask_hold: false,
             },
         }
     }
