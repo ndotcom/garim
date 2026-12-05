@@ -78,7 +78,8 @@ impl PictureFacts {
     }
 
     /// A picture under `policy` that neither stood nor was blurred.
-    pub const fn live(policy: PolicyOutput) -> PictureFacts {
+    #[cfg(test)]
+    pub(crate) const fn live(policy: PolicyOutput) -> PictureFacts {
         PictureFacts {
             policy,
             stood: false,

@@ -1167,7 +1167,7 @@ impl StatusClock {
 }
 
 /// How long the picture must have stood or been blurred under the mask
-/// style, with gaps no longer than [`MASK_NOTE_HIDE_DELAY`] merged, before
+/// style, with gaps shorter than [`MASK_NOTE_HIDE_DELAY`] merged, before
 /// [`Row::FaceCovered`] carries its strip. A 0.3 s still is ordinary under
 /// this style and must not raise a strip. AndroidX's
 /// `ContentLoadingProgressBar` waits 500 ms (`MIN_DELAY`) before it shows,
@@ -1182,15 +1182,17 @@ pub const MASK_NOTE_SHOW_DELAY: Duration = Duration::from_secs(1);
 /// every 33 ms, sees or misses by chance; and it bounds how long a
 /// sentence about the picture may be stale. Jitsi Meet's connection
 /// indicator hides on a timer a relapse cancels, after 5 s; Garim takes
-/// 1 s because the sentence describes the current picture. A gap in the
-/// condition longer than this ends the episode.
+/// 1 s because the sentence describes the current picture. The episode
+/// ends at the instant the strip is hidden: a gap in the condition of this
+/// long or longer ends it, so a picture that stands or is blurred again at
+/// that instant or later starts a new episode with its own show delay.
 pub const MASK_NOTE_HIDE_DELAY: Duration = Duration::from_secs(1);
 
 /// When the strip of [`Row::FaceCovered`] shows, from the picture's facts
 /// on each pass. Fed the time; reads no clock. One clock per loop and per
 /// picture: the window replaces it when the loop changes and when its
 /// picture is cleared.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MaskNoteClock {
     episode: Option<MaskEpisode>,
 }
@@ -1207,9 +1209,11 @@ struct MaskEpisode {
 impl MaskNoteClock {
     /// Records what the picture drawn at `now` under `row` says (`None`:
     /// it neither stands nor is blurred) and returns the note to show: the
-    /// latest condition's, once the condition, gaps merged, has held for
+    /// latest condition's, once the condition, gaps shorter than
+    /// [`MASK_NOTE_HIDE_DELAY`] merged, has held for
     /// [`MASK_NOTE_SHOW_DELAY`], and until [`MASK_NOTE_HIDE_DELAY`] after
-    /// it last held. Any row but [`Row::FaceCovered`] clears the clock and
+    /// it last held. A condition that returns [`MASK_NOTE_HIDE_DELAY`] or
+    /// more after it last held starts a new episode. Any row but [`Row::FaceCovered`] clears the clock and
     /// shows none. A `now` earlier than an instant already seen counts as
     /// that instant.
     pub fn seen(
@@ -1225,7 +1229,7 @@ impl MaskNoteClock {
         if let Some(note) = condition {
             match &mut self.episode {
                 Some(episode)
-                    if now.saturating_duration_since(episode.last_true) <= MASK_NOTE_HIDE_DELAY =>
+                    if now.saturating_duration_since(episode.last_true) < MASK_NOTE_HIDE_DELAY =>
                 {
                     episode.last_true = now;
                     episode.note = note;
@@ -4655,18 +4659,36 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_over_one_second_starts_a_new_episode() {
+    fn a_gap_of_one_second_or_more_starts_a_new_episode() {
         let (mut clock, start) = note_clock();
         feed(&mut clock, start, STANDING, (0..=500).step_by(100));
-        feed(&mut clock, start, None, [1000, 1500]);
-        // 1001 ms after the condition last held: a new episode.
-        assert_eq!(feed(&mut clock, start, STANDING, [1501]), None);
-        assert_eq!(feed(&mut clock, start, STANDING, [2500]), None);
-        assert_eq!(feed(&mut clock, start, STANDING, [2501]), STANDING);
-        // A gap of exactly one second is merged into the episode.
+        feed(&mut clock, start, None, [1000, 1499]);
+        // Exactly one second after the condition last held: a new episode.
+        assert_eq!(feed(&mut clock, start, STANDING, [1500]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [2499]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [2500]), STANDING);
+        // A gap of 999 ms is merged into the episode.
         let (mut clock, start) = note_clock();
         feed(&mut clock, start, STANDING, (0..=500).step_by(100));
-        assert_eq!(feed(&mut clock, start, STANDING, [1500]), STANDING);
+        assert_eq!(feed(&mut clock, start, STANDING, [1499]), STANDING);
+    }
+
+    #[test]
+    fn a_sample_at_the_hide_instant_does_not_bring_the_strip_back() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=2000).step_by(100)),
+            STANDING
+        );
+        assert_eq!(feed(&mut clock, start, None, [2500, 2999]), STANDING);
+        // At exactly the hide instant: hidden, and a true sample at that
+        // same instant starts a new episode instead of reviving the old.
+        let mut hidden = clock.clone();
+        assert_eq!(feed(&mut hidden, start, None, [3000]), None);
+        assert_eq!(feed(&mut hidden, start, STANDING, [3000]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [3000]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [3500, 3999]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [4000]), STANDING);
     }
 
     #[test]
@@ -4702,7 +4724,7 @@ mod tests {
         );
         let now = start + Duration::from_millis(1533);
         for row in ROWS.into_iter().filter(|row| *row != Row::FaceCovered) {
-            let mut left = clock;
+            let mut left = clock.clone();
             assert_eq!(left.seen(row, STANDING, now), None, "{row:?}");
         }
     }

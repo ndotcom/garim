@@ -474,7 +474,11 @@ impl Preview {
             self.strip_clock = None;
             return None;
         };
-        if self.strip_clock.is_none_or(|(from, _)| from != generation) {
+        if self
+            .strip_clock
+            .as_ref()
+            .is_none_or(|(from, _)| *from != generation)
+        {
             self.strip_clock = Some((generation, MaskNoteClock::default()));
         }
         let condition = match picture {
@@ -779,6 +783,9 @@ mod tests {
         frames: u64,
         /// The loop's status says its last published frame stood.
         published_stood: bool,
+        /// How far the wall clock runs ahead of the monotonic one, as after
+        /// a sleep the monotonic clock did not count.
+        wall_ahead: Duration,
     }
 
     impl Passes {
@@ -789,6 +796,7 @@ mod tests {
                 start: Instant::now(),
                 frames: 0,
                 published_stood: false,
+                wall_ahead: Duration::ZERO,
             }
         }
 
@@ -813,9 +821,10 @@ mod tests {
             };
             let since = Duration::from_millis(ms);
             let now = self.start + since;
-            let liveness = self
-                .preview
-                .settle(&view, (now, SystemTime::UNIX_EPOCH + since));
+            let liveness = self.preview.settle(
+                &view,
+                (now, SystemTime::UNIX_EPOCH + since + self.wall_ahead),
+            );
             if let Some(picture) = picture.filter(|_| may_show_preview(&view, liveness)) {
                 let rows = [[0_u8; 8]; 2];
                 let rows = rows.iter().map(|row| row.as_slice());
@@ -872,7 +881,17 @@ mod tests {
 
     #[test]
     fn the_strip_clock_restarts_when_the_picture_is_cleared() {
-        // A gap between passes over `STALE_AFTER`.
+        // A wake from sleep: 100 ms by the monotonic clock, 3.5 s by the
+        // wall clock (`gap` takes the longer). Only the cleared picture
+        // restarts the episode here; the strip clock's own gap rule would
+        // merge 100 ms.
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 1500, Some(STOOD)), STANDING_ID);
+        passes.wall_ahead = Duration::from_millis(3400);
+        assert_eq!(passes.at(1600, 1, Some(STOOD)), None);
+        assert_eq!(passes.at(2599, 1, Some(STOOD)), None);
+        assert_eq!(passes.at(2600, 1, Some(STOOD)), STANDING_ID);
+        // A gap between passes over `STALE_AFTER` by both clocks.
         let mut passes = Passes::new();
         assert_eq!(passes.run(0, 1500, Some(STOOD)), STANDING_ID);
         assert_eq!(passes.at(2501, 1, Some(STOOD)), None);
