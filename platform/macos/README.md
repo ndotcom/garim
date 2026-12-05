@@ -50,7 +50,8 @@ macOS replaces it.
 Beside the tool bundle above, the CMake target `GarimHostBundle` assembles
 the host's bundle in ADR-0019's layout: the cargo-built host as
 `Contents/MacOS/Garim`, the ONNX Runtime library in `Contents/Frameworks`,
-the YuNet model in `Contents/Resources/models/yunet`, the licence files in
+the YuNet model in `Contents/Resources/models/yunet`, the face-landmark
+model in `Contents/Resources/models/face_landmarks_detector`, the licence files in
 `Contents/Resources/licenses`, and this camera extension in
 `Contents/Library/SystemExtensions`. It is assembled unsigned, and it is
 not what is installed today; that is still `build/Release/Garim.app`. The

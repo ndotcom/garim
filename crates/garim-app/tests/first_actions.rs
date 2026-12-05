@@ -124,15 +124,15 @@ fn a_missing_runtime_fails_the_self_check() {
     assert!(!stderr.contains(READY), "{stderr}");
 }
 
-/// A copy of the bundled model with one bit flipped, under a unique name
-/// in the system's temp directory, deleted on drop.
+/// A copy of `model` with one bit flipped, under a name carrying the
+/// test's in the system's temp directory, deleted on drop.
 struct ChangedModel(PathBuf);
 
 impl ChangedModel {
-    fn new() -> ChangedModel {
-        let name = format!("garim-{}-first-actions.onnx", std::process::id());
+    fn new(test: &str, model: &Path) -> ChangedModel {
+        let name = format!("garim-{}-{test}.onnx", std::process::id());
         let path = std::env::temp_dir().join(name);
-        let mut bytes = std::fs::read(bundled_model()).unwrap();
+        let mut bytes = std::fs::read(model).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0x01;
         std::fs::write(&path, bytes).unwrap();
@@ -150,11 +150,81 @@ impl Drop for ChangedModel {
 #[test]
 fn a_changed_model_fails_the_self_check() {
     let library = library_path();
-    let model = ChangedModel::new();
+    let model = ChangedModel::new("a_changed_model_fails_the_self_check", &bundled_model());
     let (code, stderr) = outcome(&mut program(Some((&library, &model.0))));
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("SHA-256 differs"), "{stderr}");
+    assert!(stderr.contains("model=\"detector\""), "{stderr}");
     assert!(!stderr.contains(READY), "{stderr}");
+}
+
+const LANDMARKER_READY: &str = "self-check: landmarker ready";
+const NO_LANDMARKER: &str = "self-check failed: no landmarker";
+
+fn landmark_model() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/face_landmarks_detector/face_landmarks_detector.onnx")
+}
+
+/// The development self-check with the bundled detector and `landmarks`
+/// as `--landmark-model`.
+fn with_landmarks(landmarks: &Path) -> Command {
+    let library = library_path();
+    let mut command = program(Some((&library, &bundled_model())));
+    command.arg("--landmark-model").arg(landmarks);
+    command
+}
+
+#[test]
+fn the_self_check_builds_the_landmarker_when_given() {
+    let (code, stderr) = outcome(&mut with_landmarks(&landmark_model()));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(stderr.contains(LANDMARKER_READY), "{stderr}");
+}
+
+/// The detector is built first, so `READY` is logged before the landmark
+/// model is refused.
+#[test]
+fn a_changed_landmark_model_fails_the_self_check() {
+    let test = "a_changed_landmark_model_fails_the_self_check";
+    let model = ChangedModel::new(test, &landmark_model());
+    let (code, stderr) = outcome(&mut with_landmarks(&model.0));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(stderr.contains("SHA-256 differs"), "{stderr}");
+    assert!(stderr.contains("model=\"landmarks\""), "{stderr}");
+    assert!(stderr.contains(NO_LANDMARKER), "{stderr}");
+    assert!(!stderr.contains(LANDMARKER_READY), "{stderr}");
+    assert!(!stderr.contains(test), "a path in the log: {stderr}");
+}
+
+#[test]
+fn a_missing_landmark_model_fails_the_self_check() {
+    let test = "a_missing_landmark_model_fails_the_self_check";
+    let dir = std::env::temp_dir().join(format!("garim-{}-{test}", std::process::id()));
+    let (code, stderr) = outcome(&mut with_landmarks(&dir.join("missing.onnx")));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains(READY), "{stderr}");
+    assert!(
+        stderr.contains("the model file could not be read"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("model=\"landmarks\""), "{stderr}");
+    assert!(stderr.contains(NO_LANDMARKER), "{stderr}");
+    assert!(!stderr.contains(test), "a path in the log: {stderr}");
+}
+
+#[test]
+fn the_self_check_without_a_landmark_model_skips_it_and_says_so() {
+    let library = library_path();
+    let (code, stderr) = outcome(&mut program(Some((&library, &bundled_model()))));
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("self-check: no landmark model was given; not checked"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(LANDMARKER_READY), "{stderr}");
 }
 
 /// The line `id` of `start.ftl` in English and in Korean: the child's

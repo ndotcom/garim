@@ -9,9 +9,10 @@
 //! takes the one-instance lock, logs one line about itself and ends, with
 //! no window. A release build accepts no other argument. A
 //! build with debug assertions also accepts `--self-check`, which loads
-//! the runtime and builds one detector, so the order of `main`'s first
-//! actions can be observed from outside (ADR-0007), and `--onnxruntime
-//! <absolute path>` with `--model <path>` (ADR-0019), always together: with
+//! the runtime and builds the detector and the landmarker, so the order of
+//! `main`'s first actions can be observed from outside (ADR-0007), and
+//! `--onnxruntime <absolute path>` with `--model <path>` (ADR-0019), always
+//! together, and optionally with them `--landmark-model <path>`: with
 //! `--self-check` the self-check loads them, without it the window's camera
 //! loop does. Any other start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
@@ -26,13 +27,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use garim_core::StageError;
+use garim_core::{Stage, StageError};
 
 use crate::harden::{Outcome, Report};
 use crate::i18n::{self, LanguageChoice, Locale, Strings};
 use crate::install::{self, Paths};
 use crate::instance::{InstanceLock, Refusal};
-use crate::pipeline::yunet_factory;
+use crate::pipeline::{landmark_factory, yunet_factory};
 use crate::platform::{Settled, StartEnvironment};
 
 /// The ids of `i18n/<locale>/start.ftl`: the lines [`run`] writes when
@@ -49,11 +50,13 @@ pub const START_IDS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// No `--self-check`: open the window, whose loop loads the runtime
-    /// and the model from the paths of `--onnxruntime` and `--model`, or,
-    /// without them, from the installation (`install::installed`).
+    /// and the models from the paths of `--onnxruntime`, `--model` and
+    /// `--landmark-model`, or, without them, from the installation
+    /// (`install::installed`).
     Idle(Option<Paths>),
-    /// Load the runtime and build one detector, then exit: from the paths
-    /// of `--onnxruntime` and `--model`, or, without both, from the
+    /// Load the runtime and build the detector and, when the paths name
+    /// one, the landmarker, then exit: from the paths of `--onnxruntime`,
+    /// `--model` and `--landmark-model`, or, without them, from the
     /// installation (`install::installed`).
     SelfCheck(Option<Paths>),
     /// Started by a camera reader (ADR-0012 item 2): the one argument
@@ -108,8 +111,9 @@ pub fn report(hardened: &Report) {
 ///
 /// [`UsageError`] for any other argument when `accept_development` is
 /// false; else for an unknown, repeated or value-less argument (the camera
-/// reader's among them when it is not alone), or for `--onnxruntime` or
-/// `--model` without the other one.
+/// reader's among them when it is not alone), for `--onnxruntime` or
+/// `--model` without the other one, or for `--landmark-model` without both
+/// of them (it is optional: without it the paths name no landmark model).
 pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     accept_development: bool,
@@ -121,7 +125,7 @@ pub fn parse(
         return Ok(Mode::ByCamera);
     }
     let mut args = first.into_iter().chain(second).chain(args).zip(1..);
-    let (mut self_check, mut runtime, mut model) = (false, None, None);
+    let (mut self_check, mut runtime, mut model, mut landmark) = (false, None, None, None);
     // Where the first path argument stood, for the error when the other
     // path does not follow.
     let mut first_path = None;
@@ -139,6 +143,7 @@ pub fn parse(
             }
             Some("--onnxruntime") => &mut runtime,
             Some("--model") => &mut model,
+            Some("--landmark-model") => &mut landmark,
             _ => return Err(error),
         };
         if slot.is_some() {
@@ -157,6 +162,7 @@ pub fn parse(
             let paths = Some(Paths {
                 runtime_library,
                 model,
+                landmark_model: landmark,
             });
             Ok(if self_check {
                 Mode::SelfCheck(paths)
@@ -165,7 +171,7 @@ pub fn parse(
             })
         }
         // One path without the other (ADR-0019: a development build takes
-        // both).
+        // both), or the landmark model's without both of them.
         (_, Some(position), ..) => Err(UsageError { position }),
     }
 }
@@ -186,7 +192,8 @@ pub enum Start {
 
 /// Runs the mode the arguments choose and returns the process's exit code:
 /// 0 when it succeeded, 1 when the start or the self-check failed (the
-/// detector was not built, or a step of `hardened` failed), 2 for a usage
+/// detector or the landmarker was not built, or a step of `hardened`
+/// failed), 2 for a usage
 /// error, and the window's own code when it opened.
 ///
 /// `environment` is what `platform::settle_start_environment` returned.
@@ -273,7 +280,7 @@ pub fn run(
                 ExitCode::FAILURE
             }
         },
-        Ok(Mode::SelfCheck(paths)) => self_check_exit(build_detector(paths).is_ok(), hardened),
+        Ok(Mode::SelfCheck(paths)) => self_check_exit(build_models(paths), hardened),
         Ok(Mode::ByCamera) => by_camera(lock),
         Err(UsageError { position }) => {
             tracing::error!(
@@ -367,25 +374,39 @@ fn tell(messages: &mut dyn Write, locale: Locale, id: &str) {
     let _ = writeln!(messages, "{}", Strings::new(locale).label(id));
 }
 
-/// Builds one detector through the pipeline's factory, from the given
-/// paths or else the installation's. Each failure is logged where it
-/// happens.
-fn build_detector(paths: Option<Paths>) -> Result<(), StageError> {
+/// Builds the detector and, when the paths name one, the landmarker,
+/// through the pipeline's factories, from the given paths or else the
+/// installation's. An installation always names the landmark model, so
+/// only a development start without `--landmark-model` skips it, and says
+/// so. Each failure is logged where it happens.
+fn build_models(paths: Option<Paths>) -> Result<(), StageError> {
     let paths = match paths {
         Some(paths) => paths,
         None => install::installed()?,
     };
-    let mut build = yunet_factory(install::detector_source(paths));
-    build()?;
+    let landmarks = install::landmark_source(&paths);
+    yunet_factory(install::detector_source(paths))()?;
     tracing::info!("self-check: runtime loaded and detector ready");
+    match landmarks {
+        Some(source) => {
+            landmark_factory(source)()?;
+            tracing::info!("self-check: landmarker ready");
+        }
+        None => tracing::info!("self-check: no landmark model was given; not checked"),
+    }
     Ok(())
 }
 
-/// The self-check's exit code: 0 only when the detector was built and no
-/// step of `hardened` failed (plan H4).
-fn self_check_exit(detector_built: bool, hardened: &Report) -> ExitCode {
-    if !detector_built {
-        tracing::error!("self-check failed: no detector");
+/// The self-check's exit code: 0 only when the models were built and no
+/// step of `hardened` failed (plan H4). A failure of the landmarker (stage
+/// `Pose`) and one of the detector (any other stage) log their own lines.
+fn self_check_exit(models: Result<(), StageError>, hardened: &Report) -> ExitCode {
+    if let Err(error) = models {
+        if error.stage == Stage::Pose {
+            tracing::error!("self-check failed: no landmarker");
+        } else {
+            tracing::error!("self-check failed: no detector");
+        }
         return ExitCode::FAILURE;
     }
     if !hardened.all_done() {
@@ -431,6 +452,7 @@ mod tests {
         let both = Ok(Mode::SelfCheck(Some(Paths {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
+            landmark_model: None,
         })));
         assert_eq!(
             parsed(&[
@@ -466,10 +488,64 @@ mod tests {
                 "m.onnx",
             ],
             &["--model", "m.onnx"],
+            &["--landmark-model", "l.onnx"],
+            &[
+                "--onnxruntime",
+                "/lib/ort",
+                "--model",
+                "m.onnx",
+                "--landmark-model",
+                "l.onnx",
+            ],
             &["anything"],
         ] {
             assert_eq!(parse(args(list), false), at(1), "{list:?}");
         }
+    }
+
+    /// The landmark model's path is optional, and taken only together with
+    /// both of ADR-0019's paths.
+    #[test]
+    fn the_landmark_model_is_taken_only_with_both_other_paths() {
+        let all = [
+            "--self-check",
+            "--landmark-model",
+            "l.onnx",
+            "--onnxruntime",
+            "/lib/ort",
+            "--model",
+            "m.onnx",
+        ];
+        assert_eq!(
+            parsed(&all),
+            Ok(Mode::SelfCheck(Some(Paths {
+                runtime_library: PathBuf::from("/lib/ort"),
+                model: PathBuf::from("m.onnx"),
+                landmark_model: Some(PathBuf::from("l.onnx")),
+            })))
+        );
+        assert_eq!(
+            parsed(&["--self-check", "--landmark-model", "l.onnx"]),
+            at(2)
+        );
+        assert_eq!(
+            parsed(&["--landmark-model", "l.onnx", "--model", "m.onnx"]),
+            at(1)
+        );
+        assert_eq!(
+            parsed(&["--onnxruntime", "/lib/ort", "--landmark-model", "l.onnx"]),
+            at(1)
+        );
+        assert_eq!(parsed(&["--landmark-model"]), at(2));
+        assert_eq!(
+            parsed(&["--landmark-model", "a", "--landmark-model", "b"]),
+            at(3)
+        );
+        let without = parsed(&["--onnxruntime", "/lib/ort", "--model", "m.onnx"]);
+        let Ok(Mode::Idle(Some(paths))) = without else {
+            panic!("{without:?}");
+        };
+        assert_eq!(paths.landmark_model, None);
     }
 
     #[test]
@@ -503,6 +579,7 @@ mod tests {
         let paths = Paths {
             runtime_library: PathBuf::from("/lib/ort"),
             model: PathBuf::from("m.onnx"),
+            landmark_model: None,
         };
         assert_eq!(parsed(&list), Ok(Mode::Idle(Some(paths.clone()))));
         assert_eq!(parsed(&["--onnxruntime", "/lib/ort"]), at(1));
@@ -515,12 +592,22 @@ mod tests {
 
     #[test]
     fn the_paths_are_still_refused_in_a_release_build() {
-        let list = ["--onnxruntime", "/lib/ort", "--model", "m.onnx"];
-        assert_eq!(parse(args(&list), false), at(1));
-        let (_, environment) = settled();
-        let refused = ran(args(&list), false, &done(), &environment);
-        assert_eq!(refused.code, ExitCode::from(2));
-        assert_eq!(refused.opened, None);
+        let two = &["--onnxruntime", "/lib/ort", "--model", "m.onnx"][..];
+        let three = &[
+            "--onnxruntime",
+            "/lib/ort",
+            "--model",
+            "m.onnx",
+            "--landmark-model",
+            "l.onnx",
+        ][..];
+        for list in [two, three] {
+            assert_eq!(parse(args(list), false), at(1), "{list:?}");
+            let (_, environment) = settled();
+            let refused = ran(args(list), false, &done(), &environment);
+            assert_eq!(refused.code, ExitCode::from(2), "{list:?}");
+            assert_eq!(refused.opened, None, "{list:?}");
+        }
     }
 
     /// The exit code the test opener returns, so a test can tell it from
@@ -796,10 +883,27 @@ mod tests {
             None,
             None,
         ]);
-        assert_eq!(self_check_exit(true, &done), ExitCode::SUCCESS);
-        assert_eq!(self_check_exit(false, &done), ExitCode::from(1));
-        assert_eq!(self_check_exit(true, &failed), ExitCode::from(1));
-        assert_eq!(self_check_exit(false, &failed), ExitCode::from(1));
+        let detect = Err(StageError {
+            stage: garim_core::Stage::Detect,
+            recovery: garim_core::Recovery::Fatal,
+        });
+        let pose = Err(StageError {
+            stage: garim_core::Stage::Pose,
+            recovery: garim_core::Recovery::Fatal,
+        });
+        assert_eq!(self_check_exit(Ok(()), &done), ExitCode::SUCCESS);
+        assert_eq!(self_check_exit(Ok(()), &failed), ExitCode::from(1));
+        for report in [&done, &failed] {
+            for (models, line) in [
+                (detect, "self-check failed: no detector"),
+                (pose, "self-check failed: no landmarker"),
+            ] {
+                let mut code = None;
+                let text = logged(|| code = Some(self_check_exit(models, report)));
+                assert_eq!(code, Some(ExitCode::from(1)), "{models:?}");
+                assert!(text.contains(line), "{text}");
+            }
+        }
     }
 
     /// Everything logged on this thread while `body` runs, one formatted

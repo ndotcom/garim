@@ -40,6 +40,7 @@
 
 mod handoff;
 mod inference;
+mod landmarks;
 mod output;
 mod preview;
 mod status;
@@ -62,6 +63,7 @@ use garim_vision::Detection;
 
 use crate::platform::{self, LoopThread};
 use handoff::Slot;
+pub use landmarks::{LandmarkSource, landmark_factory};
 use preview::PreviewTap;
 pub use preview::{Preview, PreviewImage, PreviewReader, PreviewStop};
 pub use status::{InferenceState, Status, Timing};

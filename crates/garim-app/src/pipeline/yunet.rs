@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real face detector behind the loop's [`Detect`] seam, and the
-//! factory that loads ONNX Runtime and the YuNet model for it.
+//! factory that loads ONNX Runtime and the YuNet model for it. Its runtime
+//! load and its hash check are shared with the landmark factory
+//! (`landmarks.rs`), which passes its own stage and model name.
 //!
 //! Every load failure is `Fatal` for the pipeline that met it: the loop
 //! keeps the neutral frame, reports the failure, and never builds again; a
@@ -20,7 +22,7 @@
 use std::path::{Path, PathBuf};
 
 use garim_core::{Frame, Recovery, Stage, StageError};
-use garim_vision::runtime::{RuntimeError, onnx_runtime};
+use garim_vision::runtime::{OnnxRuntime, RuntimeError, onnx_runtime};
 use garim_vision::{Detection, DetectionRule, DetectorLoadError, YunetDetector};
 use sha2::{Digest, Sha256};
 
@@ -66,16 +68,13 @@ pub fn yunet_factory(
     source: DetectorSource,
 ) -> impl FnMut() -> Result<YunetDetector, StageError> + Send + 'static {
     move || {
-        let runtime = onnx_runtime(&source.runtime_library).map_err(|error| {
-            let variable = match &error {
-                RuntimeError::TelemetrySwitch { variable } => Some(*variable),
-                _ => None,
-            };
-            let kind = runtime_failure_kind(&error);
-            tracing::error!(kind, variable, "ONNX Runtime could not be loaded");
-            load_failed(&error)
-        })?;
-        let model = verified_model(&source.model, &source.model_sha256)?;
+        let runtime = loaded_runtime(&source.runtime_library, DETECT_FATAL)?;
+        let model = verified_model(
+            &source.model,
+            &source.model_sha256,
+            "detector",
+            DETECT_FATAL,
+        )?;
         YunetDetector::new(runtime, &model, source.rule).map_err(|error| {
             let kind = detector_failure_kind(&error);
             tracing::error!(kind, "the face detector could not be built");
@@ -84,24 +83,61 @@ pub fn yunet_factory(
     }
 }
 
-/// The bytes of the file at `path`, only when their SHA-256 is `expected`.
-/// Returning the bytes rather than a verdict means the detector can be
-/// built only from what was checked: there is no window between the check
-/// and the load in which the file could be replaced. The file is about
-/// 230 kB and is read at build time, not per frame.
+/// The process's ONNX Runtime from `library` (loaded once per process;
+/// `onnx_runtime` keeps it). Shared by the detector's and the landmarker's
+/// factories, so both load the one runtime the same way.
 ///
-/// Neither digest is logged on a mismatch (neither helps anyone); an
-/// unreadable file logs its `io::ErrorKind`, never the path.
-fn verified_model(path: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, StageError> {
+/// # Errors
+///
+/// `fatal`, the caller's stage, for every [`RuntimeError`], after logging
+/// its kind (and the switch's name for `TelemetrySwitch`), never its text.
+pub(super) fn loaded_runtime(
+    library: &Path,
+    fatal: StageError,
+) -> Result<&'static OnnxRuntime, StageError> {
+    onnx_runtime(library).map_err(|error| {
+        let variable = match &error {
+            RuntimeError::TelemetrySwitch { variable } => Some(*variable),
+            _ => None,
+        };
+        let kind = runtime_failure_kind(&error);
+        tracing::error!(kind, variable, "ONNX Runtime could not be loaded");
+        load_failed(&error, fatal)
+    })
+}
+
+/// The bytes of the file at `path`, only when their SHA-256 is `expected`.
+/// Returning the bytes rather than a verdict means a model can be built
+/// only from what was checked: there is no window between the check and
+/// the load in which the file could be replaced. The file is read at build
+/// time, not per frame (the larger, the landmark model, is about 4.9 MB).
+///
+/// `model` names which model failed in the log line ("detector" or
+/// "landmarks"). Neither digest is logged on a mismatch (neither helps
+/// anyone); an unreadable file logs its `io::ErrorKind`, never the path.
+///
+/// # Errors
+///
+/// `fatal`, the caller's stage, when the file cannot be read or its digest
+/// is not `expected`.
+pub(super) fn verified_model(
+    path: &Path,
+    expected: &[u8; 32],
+    model: &'static str,
+    fatal: StageError,
+) -> Result<Vec<u8>, StageError> {
     // No size cap: the installed path is fixed inside Garim's own
     // installation (ADR-0019), and a development path is the developer's.
     let bytes = std::fs::read(path).map_err(|error| {
-        tracing::error!(kind = ?error.kind(), "the model file could not be read");
-        DETECT_FATAL
+        tracing::error!(kind = ?error.kind(), model, "the model file could not be read");
+        fatal
     })?;
     if Sha256::digest(&bytes)[..] != expected[..] {
-        tracing::error!("the model file is not the bundled model: its SHA-256 differs");
-        return Err(DETECT_FATAL);
+        tracing::error!(
+            model,
+            "the model file is not the bundled model: its SHA-256 differs"
+        );
+        return Err(fatal);
     }
     Ok(bytes)
 }
@@ -112,14 +148,14 @@ const DETECT_FATAL: StageError = StageError {
 };
 
 /// Exhaustive, without a wildcard: a new variant must be given a recovery
-/// on purpose.
-fn load_failed(error: &RuntimeError) -> StageError {
+/// on purpose. Every one is `fatal`, the caller's stage.
+fn load_failed(error: &RuntimeError, fatal: StageError) -> StageError {
     match error {
         RuntimeError::RelativePath(_)
         | RuntimeError::Missing(_)
         | RuntimeError::Load { .. }
         | RuntimeError::Environment(_)
-        | RuntimeError::TelemetrySwitch { .. } => DETECT_FATAL,
+        | RuntimeError::TelemetrySwitch { .. } => fatal,
     }
 }
 
@@ -179,7 +215,7 @@ mod tests {
             },
         ];
         for error in errors {
-            assert_eq!(load_failed(&error), EXPECTED, "{error:?}");
+            assert_eq!(load_failed(&error, DETECT_FATAL), EXPECTED, "{error:?}");
         }
     }
 
@@ -248,21 +284,26 @@ mod tests {
 
     #[test]
     fn the_bundled_model_is_returned_whole_when_its_digest_matches() {
-        let bytes = verified_model(&bundled_model(), &crate::install::YUNET_SHA256);
+        let bytes = verified(&bundled_model(), &crate::install::YUNET_SHA256);
         assert_eq!(bytes, Ok(std::fs::read(bundled_model()).unwrap()));
+    }
+
+    /// `verified_model` as the detector's factory calls it.
+    fn verified(path: &Path, expected: &[u8; 32]) -> Result<Vec<u8>, StageError> {
+        verified_model(path, expected, "detector", DETECT_FATAL)
     }
 
     #[test]
     fn a_wrong_digest_returns_an_error_and_no_bytes() {
         let mut wrong = crate::install::YUNET_SHA256;
         wrong[31] ^= 1;
-        assert_eq!(verified_model(&bundled_model(), &wrong), Err(EXPECTED));
+        assert_eq!(verified(&bundled_model(), &wrong), Err(EXPECTED));
     }
 
     #[test]
     fn a_missing_model_is_refused_by_the_hash_step() {
         let missing = bundled_model().with_file_name("no_such_model.onnx");
-        let result = verified_model(&missing, &crate::install::YUNET_SHA256);
+        let result = verified(&missing, &crate::install::YUNET_SHA256);
         assert_eq!(result, Err(EXPECTED));
     }
 }

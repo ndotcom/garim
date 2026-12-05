@@ -4,7 +4,8 @@
 # Assembles the host bundle Garim.app in ADR-0019's layout from files that
 # already exist: the cargo-built host, the ONNX Runtime library and its two
 # licence files, the built camera extension and the configured plist; the
-# model, the licences and the camera usage description
+# two models (YuNet and the face landmarks), the licences and the camera
+# usage description
 # (i18n/<language>/macos.ftl, read by usage-string.sh) come from this
 # repository. Builds nothing, signs nothing, runs nothing of what it copies.
 # Check the result with check-bundle.sh. Called by CMake's GarimHostBundle
@@ -59,11 +60,15 @@ models=("$repository"/models/yunet/*.onnx)
 [[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
     { echo "bundle-host: models/yunet must hold exactly one .onnx file" >&2; exit 1; }
 model=${models[0]}
+models=("$repository"/models/face_landmarks_detector/*.onnx)
+[[ ${#models[@]} -eq 1 && -f ${models[0]} ]] ||
+    { echo "bundle-host: models/face_landmarks_detector must hold exactly one .onnx file" >&2; exit 1; }
+landmark_model=${models[0]}
 
 # Each input with its SHA-256, so a stale path (an old CMake cache value)
 # shows in the build log.
 for f in "$host" "$plist" "$runtime_dir/libonnxruntime.dylib" "$extension"/Contents/MacOS/* "$model" \
-    "$repository"/i18n/{en,ko}/macos.ftl; do
+    "$landmark_model" "$repository"/i18n/{en,ko}/macos.ftl; do
     echo "bundle-host: $(shasum -a 256 "$f")"
 done
 
@@ -85,14 +90,17 @@ fi
 contents=$app/Contents
 licenses=$contents/Resources/licenses
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources/models/yunet" \
-    "$contents/Library/SystemExtensions" "$licenses/models/yunet" "$licenses/onnxruntime"
+    "$contents/Resources/models/face_landmarks_detector" "$contents/Library/SystemExtensions" \
+    "$licenses/models/yunet" "$licenses/models/face_landmarks_detector" "$licenses/onnxruntime"
 
 cp "$plist" "$contents/Info.plist"
 cp "$host" "$contents/MacOS/Garim"
 cp "$runtime_dir/libonnxruntime.dylib" "$contents/Frameworks/libonnxruntime.dylib"
 cp "$model" "$contents/Resources/models/yunet/"
+cp "$landmark_model" "$contents/Resources/models/face_landmarks_detector/"
 cp "$repository/LICENSE" "$repository/THIRD_PARTY.md" "$licenses/"
 cp "$repository/models/yunet/LICENSE" "$licenses/models/yunet/LICENSE"
+cp "$repository/models/face_landmarks_detector/LICENSE" "$licenses/models/face_landmarks_detector/LICENSE"
 cp "$runtime_dir/LICENSE" "$runtime_dir/ThirdPartyNotices.txt" "$licenses/onnxruntime/"
 # That script reads assets/ relative to the working directory.
 (cd "$repository" && bash scripts/package_asset_licences.sh "$licenses")
