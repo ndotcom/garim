@@ -92,7 +92,7 @@ pub trait Landmarks {
     /// `stage: Pose`, as `garim_vision::Landmarker::landmarks`: `Retry`
     /// sends the neutral frame; `Restart` also drops the landmarker, which
     /// is built again after a capture timeout of capture time; `Fatal`
-    /// drops it for the loop's life.
+    /// drops it while the style stays on.
     fn landmarks(
         &mut self,
         frame: &Frame<'_>,
@@ -204,8 +204,8 @@ impl Pipeline {
     /// `make_landmarker` only on a frame under the health-mask style's hold
     /// when it has no landmarker: the first such frame, and the first after
     /// a panic or after a `Restart`'s back-off; never again after a `Fatal`
-    /// error, and never while the hold is off. `clock` reads the capture
-    /// clock.
+    /// error or the landmark stage's closing while the style stays on, and
+    /// never while the hold is off. `clock` reads the capture clock.
     /// With [`Preview::On`] the output thread copies the frames it composes
     /// for the reader [`Pipeline::take_preview`] hands out, while that
     /// reader wants them; a frame sent again offers nothing.

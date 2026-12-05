@@ -210,13 +210,16 @@ fn the_loop_allocates_nothing_per_frame_under_the_mask_hold() {
     assert_no_allocation_between_readings(&harness);
 }
 
-/// Every third frame's run fails with `Retry` (the neutral frame); the
-/// landmarker is built on frame 1, before the counted frames.
+/// Frame 4's run (the first) fails with `Retry`: counted, neutral. Frames
+/// 5 to 14 give landmarks; frame 15, 30 s after frame 4, fails with
+/// `Retry` again: forgiven, neutral. Frame 16 still runs, so the stage was
+/// not closed by mistake. The landmarker is built on frame 1, before the
+/// counted frames.
 #[test]
 fn the_loop_allocates_nothing_per_frame_on_the_landmark_error_paths() {
     let mut harness = Setup {
         landmarks: script(|n| {
-            if n.is_multiple_of(3) {
+            if n == 4 || n == 15 {
                 LandmarkStep::Fail(POSE_RETRY)
             } else {
                 LandmarkStep::Present
@@ -229,12 +232,38 @@ fn the_loop_allocates_nothing_per_frame_on_the_landmark_error_paths() {
     .start();
     harness.next();
     for n in 1..=LAST {
-        let sent = harness.send(n, 100 * u64::from(n));
-        if n >= WARM && n.is_multiple_of(3) {
-            assert!(is_neutral(&sent), "frame {n}");
-        }
+        let millis = if n < 15 {
+            100 * u64::from(n)
+        } else {
+            30_400 + 100 * u64::from(n - 15)
+        };
+        let sent = harness.send(n, millis);
+        assert_eq!(is_neutral(&sent), n == 4 || n == 15, "frame {n}");
     }
     assert_eq!(harness.landmarker.builds(), 1);
+    assert!(!harness.landmarker.crops_of(LAST).is_empty());
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// The landmarker's build fails for good on frame 1; every counted frame
+/// plans face A blurred, with no landmark answers.
+#[test]
+fn the_loop_allocates_nothing_per_frame_while_the_landmarker_is_unavailable() {
+    let mut harness = Setup {
+        detect: script(|n| one(rect(30 + 4 * n as i32, 30, 12))),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        counter: Some(thread_allocations),
+        settings: mask_hold_settings(),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert_eq!(is_neutral(&sent), n == 1, "frame {n}");
+    }
+    assert_eq!(harness.landmarker.builds(), 1);
+    assert_eq!(harness.landmarker.calls(), 0);
     assert_no_allocation_between_readings(&harness);
 }
 

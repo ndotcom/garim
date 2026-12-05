@@ -254,16 +254,18 @@ fn a_changed_landmark_model_ends_in_the_decided_output_under_the_style_only() {
     }
     .start_with_landmarker(make);
     harness.next();
-    // Under the style every frame is neutral: the build fails on frame 1
-    // (a neutral frame is all the output limit could send too), and the
-    // landmarker is unavailable from then on.
-    for n in 1..=5 {
+    // Under the style the build fails on frame 1, which is neutral (a
+    // neutral frame is all the output limit could send too); the
+    // landmarker is unavailable from then on, and face A is blurred.
+    let sent = harness.send(1, 100);
+    assert!(is_neutral(&sent), "frame 1: {sent:?}");
+    for n in 2..=5 {
         let sent = harness.send(n, 100 * u64::from(n));
-        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+        assert!(covered(&sent, n), "frame {n}: {sent:?}");
     }
     assert_eq!(counts.builds(), 1);
     let status = harness.wait_status(|status| status.sent == 6);
-    assert_eq!(status.inference, InferenceState::Failed(POSE_FATAL));
+    assert_eq!(status.inference, InferenceState::Running);
     // Under the other styles the loop covers as without landmarks, after
     // the failed build was observed above.
     let mut whole_face = mask_hold_settings();

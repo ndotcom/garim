@@ -3759,56 +3759,86 @@ fn the_frame_on_which_the_landmarker_build_fails_is_neutral() {
     // The build runs before the detector, and the frame goes no further.
     assert_eq!(harness.detector.calls(), 0);
     let status = harness.wait_status(|status| status.sent == 2);
-    assert_eq!(status.inference, InferenceState::Failed(POSE_RESTART));
+    assert_eq!(status.inference, InferenceState::Running);
+}
+
+/// The detector's faces in the frames of the unavailable-landmarker test:
+/// face A, both faces, nobody, then face A on every other frame.
+fn unavailable_faces(n: u32) -> Step {
+    match n {
+        ..=4 => one(face_a()),
+        5..=6 => Step::Faces([Some(face_a()), Some(face_b())]),
+        7..=8 => NOTHING,
+        _ if n.is_multiple_of(2) => one(face_a()),
+        _ => NOTHING,
+    }
+}
+
+/// The policy's output for frames 1 to `last` of `faces` without the hold.
+fn policies_without_the_hold(faces: fn(u32) -> Step, last: u32) -> Vec<PolicyOutput> {
+    let mut harness = Setup {
+        detect: script(faces),
+        ..Setup::default()
+    }
+    .start();
+    harness.next();
+    let sent = (1..=last).map(|n| harness.send(n, time_of(n)));
+    sent.map(|sent| sent.policy).collect()
 }
 
 #[test]
-fn an_unavailable_landmarker_sends_neutral_on_every_frame_under_the_style_also_with_nobody() {
+fn an_unavailable_landmarker_blurs_every_face_and_is_neutral_only_on_the_failing_frame() {
+    const LAST: u32 = 14;
+    let without = policies_without_the_hold(unavailable_faces, LAST);
     let mut harness = mask_hold(Setup {
-        detect: script(|n| {
-            if n <= 4 || n == 9 {
-                one(face_a())
-            } else {
-                NOTHING
-            }
-        }),
+        detect: script(unavailable_faces),
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         ..Setup::default()
     });
     harness.next();
-    for n in 1..=8 {
+    for n in 1..=LAST {
         let sent = harness.send(n, time_of(n));
-        assert!(is_neutral(&sent), "frame {n}: {sent:?}");
-        // Each frame reports the same state, so the status log
-        // (`status::log_change`, which logs a change) has one line for it.
-        let status = harness.wait_status(|status| {
-            status.sent == u64::from(n) + 1 && matches!(status.inference, InferenceState::Failed(_))
-        });
-        assert_eq!(
-            status.inference,
-            InferenceState::Failed(POSE_FATAL),
-            "frame {n}"
-        );
+        let status = harness.wait_status(|status| status.sent == u64::from(n) + 1);
+        assert_eq!(status.inference, InferenceState::Running, "frame {n}");
+        if n == 1 {
+            assert!(is_neutral(&sent), "the failing frame: {sent:?}");
+            continue;
+        }
+        // Never neutral, also when the face drops out every other frame.
+        assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
+        let faces = match unavailable_faces(n) {
+            Step::Faces(faces) => faces,
+            step => panic!("frame {n}: {step:?}"),
+        };
+        // As without the hold: faces covered, a lost face held.
+        assert_eq!(sent.policy, without[n as usize - 1], "frame {n}");
+        assert_eq!(frame_number(&sent.bytes), Some(n));
+        if faces == [None, None] {
+            assert_eq!(bare_pixels(&sent, n, face_a()), 0, "frame {n}");
+        }
+        for face in faces.into_iter().flatten() {
+            assert_eq!(bare_pixels(&sent, n, face), 0, "frame {n}");
+        }
     }
     assert_eq!(harness.landmarker.builds(), 1);
-    // Off the style the loop covers as it does without landmarks.
-    harness
-        .pipeline()
-        .set_settings(settings(FaceLostSetting::StrongBlur));
-    assert!(covered(&harness.send(9, time_of(9)), 9, face_a()));
+    assert_eq!(harness.landmarker.calls(), 0);
 }
 
 #[test]
-fn a_fatal_landmark_build_is_not_retried_in_this_loop() {
+fn a_fatal_landmark_build_is_not_retried_while_the_style_stays_on() {
     let mut harness = mask_hold(Setup {
         landmarker_builds: script(|_| Some(POSE_FATAL)),
         ..Setup::default()
     });
     harness.next();
-    for (n, millis) in [(1, 100), (2, 200), (3, 31_000), (4, 62_000)] {
-        assert!(is_neutral(&harness.send(n, millis)));
+    assert!(is_neutral(&harness.send(1, 100)));
+    for (n, millis) in [(2, 200), (3, 31_000), (4, 62_000)] {
+        let sent = harness.send(n, millis);
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
     }
     assert_eq!(harness.landmarker.builds(), 1);
+    let status = harness.wait_status(|status| status.sent == 5);
+    assert_eq!(status.inference, InferenceState::Running);
 }
 
 #[test]
@@ -3826,42 +3856,71 @@ fn a_panic_does_not_retry_a_fatal_landmark_build() {
     harness.wait_status(|status| status.inference == InferenceState::Unavailable);
     harness.deliver(3, time_of(3));
     harness.detector.wait_frame(3);
-    harness.wait_status(|status| status.inference == InferenceState::Failed(POSE_FATAL));
+    harness.wait_status(|status| status.inference == InferenceState::Running);
     assert_eq!(harness.detector.builds(), 2, "the panic did not restart");
     assert_eq!(harness.landmarker.builds(), 1);
 }
 
+/// Delivers frame `n` at `millis` and returns its sent frame with whether
+/// it had a landmark run.
+fn send_counting_runs(harness: &mut Harness, n: u32, millis: u64) -> (Sent, bool) {
+    let calls = harness.landmarker.calls();
+    let sent = harness.send(n, millis);
+    (sent, harness.landmarker.calls() > calls)
+}
+
+/// Delivers frames from `first` on, 100 ms apart from `millis`, until one
+/// has a landmark run; every frame before it is covered (blurred), and the
+/// frame with the run is returned with its number.
+fn until_a_run(harness: &mut Harness, first: u32, millis: u64) -> (u32, Sent) {
+    for (k, n) in (first..first + 20).enumerate() {
+        let (sent, ran) = send_counting_runs(harness, n, millis + 100 * k as u64);
+        if ran {
+            return (n, sent);
+        }
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    panic!("no landmark run after frame {first}");
+}
+
+/// Sends frames `range`, 100 ms apart from `millis`: each covered, none
+/// with a landmark run.
+fn blurred_without_runs(harness: &mut Harness, range: std::ops::RangeInclusive<u32>, millis: u64) {
+    let first = *range.start();
+    for n in range {
+        let (sent, ran) = send_counting_runs(harness, n, millis + 100 * u64::from(n - first));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert!(!ran, "frame {n} ran landmarks");
+    }
+}
+
 #[test]
-fn a_landmarker_that_restarts_on_every_frame_is_rebuilt_at_most_once_per_capture_timeout() {
+fn a_landmarker_that_fails_after_every_rebuild_is_given_up_after_three_restarts() {
     let mut harness = mask_hold(Setup {
         landmarks: script(|_| LandmarkStep::Fail(POSE_RESTART)),
         ..Setup::default()
     });
     followed_through_failing(&mut harness);
-    // Without a landmarker every frame is neutral, until a capture timeout
-    // of capture time after the restart.
-    for n in 5..=6 {
-        assert!(is_neutral(&harness.send(n, time_of(n))), "frame {n}");
-        assert_eq!(harness.landmarker.builds(), 1);
-        let status = harness.wait_status(|status| {
-            status.sent == u64::from(n) + 1 && matches!(status.inference, InferenceState::Failed(_))
-        });
-        assert_eq!(status.inference, InferenceState::Failed(POSE_RESTART));
+    // The back-off: blurred, no build, until a capture timeout (30 s) of
+    // capture time after each restart, whose rebuilt landmarker fails on
+    // its first run again.
+    let mut n = FIRST_RUN + 1;
+    let mut millis = time_of(FIRST_RUN);
+    for builds in 2..=3 {
+        blurred_without_runs(&mut harness, n..=n + 1, millis + 100);
+        assert_eq!(harness.landmarker.builds(), builds - 1);
+        millis += 30_000;
+        let (ran, sent) = until_a_run(&mut harness, n + 2, millis);
+        assert!(is_neutral(&sent), "frame {ran}: {sent:?}");
+        assert_eq!(harness.landmarker.builds(), builds);
+        (n, millis) = (ran + 1, millis + 100 * u64::from(ran - n - 2));
     }
-    // Frame 7 comes 30 s after the restart: the back-off is over and the
-    // build succeeds on it. Face A's new track inherits the confirmation
-    // of the face the policy remembers at that place, so it is listed at
-    // once and run; that run fails with `Restart`, as every run here does:
-    // the frame is neutral, the new landmarker is dropped with a new
-    // back-off, and the loop reports `Running`, as for the detector's
-    // `Restart`.
-    let sent = harness.send(7, time_of(FIRST_RUN) + 30_000);
-    assert_eq!(harness.landmarker.builds(), 2);
-    assert!(is_neutral(&sent), "{sent:?}");
-    assert_eq!(harness.landmarker.calls(), 2, "frame 7 ran once");
-    assert_eq!(harness.landmarker.alive(), 0);
-    let status = harness
-        .wait_status(|status| status.sent == 8 && status.inference == InferenceState::Running);
+    // Closed on the third: blurred from then on, also 60 s later.
+    blurred_without_runs(&mut harness, n..=n + 1, millis + 100);
+    blurred_without_runs(&mut harness, n + 2..=n + 3, millis + 60_000);
+    assert_eq!(harness.landmarker.builds(), 3);
+    assert_eq!(harness.landmarker.calls(), 3);
+    let status = harness.wait_status(|status| status.sent == u64::from(n) + 4);
     assert_eq!(status.inference, InferenceState::Running);
 }
 
@@ -3888,10 +3947,8 @@ fn an_unavailable_landmarker_is_neutral_on_a_tracker_error_too() {
     let sent = harness.send(2, time_of(2));
     refused.recv_timeout(GUARD).unwrap();
     assert!(is_neutral(&sent), "{sent:?}");
-    let status = harness.wait_status(|status| {
-        status.sent == 3 && matches!(status.inference, InferenceState::Failed(_))
-    });
-    assert_eq!(status.inference, InferenceState::Failed(POSE_FATAL));
+    let status = harness.wait_status(|status| status.sent == 3);
+    assert_eq!(status.inference, InferenceState::Running);
 }
 
 /// Frames 1 to 3 covered, then frame 4's run, which fails: neutral.
@@ -3902,6 +3959,376 @@ fn followed_through_failing(harness: &mut Harness) {
     }
     assert!(is_neutral(&harness.send(FIRST_RUN, time_of(FIRST_RUN))));
     assert_eq!(harness.landmarker.calls(), 1);
+}
+
+/// Landmark runs that fail with `Retry` on frames 4 to 6, the rest present.
+fn retry_on_frames_4_to_6(n: u32) -> LandmarkStep {
+    match n {
+        4..=6 => LandmarkStep::Fail(POSE_RETRY),
+        _ => LandmarkStep::Present,
+    }
+}
+
+/// Frames 1 to 3 covered, frames 4 to 6 neutral (each a run that fails),
+/// frame 7 blurred with no run: the stage closed on frame 6.
+fn closed_on_frame_6(harness: &mut Harness) {
+    harness.next();
+    for n in 1..FIRST_RUN {
+        assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
+    }
+    for n in FIRST_RUN..=6 {
+        let (sent, ran) = send_counting_runs(harness, n, time_of(n));
+        assert!(is_neutral(&sent) && ran, "frame {n}: {sent:?}");
+    }
+    blurred_without_runs(harness, 7..=7, time_of(7));
+}
+
+#[test]
+fn a_landmarker_that_fails_with_retry_on_every_run_is_given_up_after_three_failures() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|_| LandmarkStep::Fail(POSE_RETRY)),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut harness);
+    blurred_without_runs(&mut harness, 8..=10, time_of(8));
+    assert_eq!(harness.landmarker.calls(), 3);
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn a_landmark_run_that_panics_every_time_is_given_up_after_three_panics() {
+    // Each panic rebuilds the tracker, so face A needs its confirmation
+    // frames again: its runs come on frames 4, 8 and 12. A panicked frame
+    // hands nothing over; the paced output sends nothing in its place.
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|_| LandmarkStep::PanicInRun),
+        ..Setup::default()
+    });
+    harness.next();
+    for panicked in [FIRST_RUN, 2 * FIRST_RUN, 3 * FIRST_RUN] {
+        for n in panicked + 1 - FIRST_RUN..panicked {
+            let sent = harness.send(n, time_of(n));
+            assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        }
+        harness.deliver(panicked, time_of(panicked));
+        harness.landmarker.wait_frame(panicked);
+        harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    }
+    blurred_without_runs(&mut harness, 13..=16, time_of(13));
+    assert_eq!(harness.landmarker.builds(), 3);
+    assert_eq!(harness.landmarker.calls(), 3);
+    assert_eq!(
+        harness.detector.builds(),
+        4,
+        "the detector is rebuilt after each panic"
+    );
+}
+
+/// The landmark steps of the stable-stretch test: present, except `Retry`
+/// on frames 4 and 5 and on every frame from 50 on.
+fn retry_before_and_after_a_stable_stretch(n: u32) -> LandmarkStep {
+    match n {
+        4 | 5 | 50.. => LandmarkStep::Fail(POSE_RETRY),
+        _ => LandmarkStep::Present,
+    }
+}
+
+#[test]
+fn a_failure_after_thirty_seconds_and_ten_good_frames_starts_the_count_again() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(retry_before_and_after_a_stable_stretch),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=16 {
+        let sent = harness.send(n, time_of(n));
+        assert_eq!(is_neutral(&sent), n == 4 || n == 5, "frame {n}: {sent:?}");
+    }
+    // Two counted failures (4 and 5), then eleven good frames; frame 50's
+    // run, more than 30 s after frame 5, fails: forgiven, the count is 0.
+    let (forgiven, sent) = until_a_run(&mut harness, 50, time_of(5) + 30_000);
+    assert!(is_neutral(&sent), "frame {forgiven}: {sent:?}");
+    let millis = time_of(5) + 30_000 + 100 * u64::from(forgiven - 50);
+    // Two more quick failures do not close; the third does.
+    for k in 1..=3 {
+        let n = forgiven + k;
+        let (sent, ran) = send_counting_runs(&mut harness, n, millis + 100 * u64::from(k));
+        assert!(is_neutral(&sent) && ran, "frame {n}: {sent:?}");
+    }
+    let next = forgiven + 4;
+    blurred_without_runs(&mut harness, next..=next + 1, millis + 400);
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+/// Face A on every frame below 20 and from 30 on; nobody on frames 20 to
+/// 29.
+fn idle_from_20_to_29(n: u32) -> Step {
+    if (20..30).contains(&n) {
+        NOTHING
+    } else {
+        one(face_a())
+    }
+}
+
+#[test]
+fn a_restart_on_the_first_run_of_an_old_idle_landmarker_counts() {
+    let mut harness = mask_hold(Setup {
+        detect: script(idle_from_20_to_29),
+        landmarks: script(|_| LandmarkStep::Fail(POSE_RESTART)),
+        ..Setup::default()
+    });
+    followed_through_failing(&mut harness);
+    // The second quick restart, on the first run of the landmarker built
+    // after the back-off.
+    let (ran, sent) = until_a_run(&mut harness, FIRST_RUN + 1, time_of(FIRST_RUN) + 30_000);
+    assert!(is_neutral(&sent), "frame {ran}: {sent:?}");
+    let restarted = time_of(FIRST_RUN) + 30_000 + 100 * u64::from(ran - FIRST_RUN - 1);
+    // A rebuild on a faceless frame after the back-off, then faceless
+    // frames for 31 s: an old landmarker that has given no landmarks.
+    let rebuilt = restarted + 30_000;
+    for (k, n) in (20..=22).enumerate() {
+        harness.send(n, rebuilt + 15_500 * k as u64);
+    }
+    assert_eq!(harness.landmarker.builds(), 3);
+    // Face A appears; its first run fails: the third counted failure.
+    let (closing, sent) = until_a_run(&mut harness, 30, rebuilt + 31_100);
+    assert!(is_neutral(&sent), "frame {closing}: {sent:?}");
+    let after = rebuilt + 31_100 + 100 * u64::from(closing - 30);
+    blurred_without_runs(&mut harness, closing + 1..=closing + 2, after + 100);
+    blurred_without_runs(&mut harness, closing + 3..=closing + 3, after + 31_000);
+    assert_eq!(harness.landmarker.builds(), 3);
+}
+
+/// The landmark steps of the new-stretch test: present below frame 50,
+/// `Retry` from 50 on.
+fn retry_from_frame_50(n: u32) -> LandmarkStep {
+    if n >= 50 {
+        LandmarkStep::Fail(POSE_RETRY)
+    } else {
+        LandmarkStep::Present
+    }
+}
+
+/// Face A below 60 and from 70 on; nobody on frames 60 to 69.
+fn idle_from_60_to_69(n: u32) -> Step {
+    if (60..70).contains(&n) {
+        NOTHING
+    } else {
+        one(face_a())
+    }
+}
+
+#[test]
+fn a_retry_starts_a_new_stretch_of_time_and_good_frames() {
+    let mut harness = mask_hold(Setup {
+        detect: script(idle_from_60_to_69),
+        landmarks: script(retry_from_frame_50),
+        ..Setup::default()
+    });
+    // Built on frame 1 (100 ms); ten good frames, 4 to 13.
+    followed_through(&mut harness, 13);
+    // A `Retry` before 30 s since the build: counted, and a new stretch.
+    let (first, sent) = until_a_run(&mut harness, 50, 29_000);
+    assert!(is_neutral(&sent), "frame {first}: {sent:?}");
+    let failed = 29_000 + 100 * u64::from(first - 50);
+    assert!(
+        failed < time_of(1) + 30_000,
+        "the first failure at {failed} ms"
+    );
+    // Faceless frames to 61 s.
+    for (k, n) in (60..=62).enumerate() {
+        harness.send(n, 40_000 + 10_000 * k as u64);
+    }
+    // The first face's run, 32 s after the failure but with no good frame
+    // since: counted; one more closes.
+    let (second, sent) = until_a_run(&mut harness, 70, failed + 32_000);
+    assert!(is_neutral(&sent), "frame {second}: {sent:?}");
+    let millis = failed + 32_000 + 100 * u64::from(second - 70);
+    let (sent, ran) = send_counting_runs(&mut harness, second + 1, millis + 100);
+    assert!(is_neutral(&sent) && ran, "frame {}: {sent:?}", second + 1);
+    blurred_without_runs(&mut harness, second + 2..=second + 3, millis + 200);
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+/// Landmark runs that fail with `Retry` on frames 4 and 5; a detector
+/// that panics on frame 6.
+fn primed_then_a_detector_panic() -> Harness {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| if n == 6 { Step::Panic } else { one(face_a()) }),
+        landmarks: script(|n| {
+            if n == 4 || n == 5 {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=5 {
+        assert_eq!(is_neutral(&harness.send(n, time_of(n))), n >= FIRST_RUN);
+    }
+    harness.deliver(6, time_of(6));
+    harness.detector.wait_frame(6);
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    harness
+}
+
+#[test]
+fn a_panic_outside_the_landmark_run_is_not_counted() {
+    // Two counted failures within 30 s: a count that also took the panic
+    // would have closed the stage.
+    let mut harness = primed_then_a_detector_panic();
+    let (ran, sent) = until_a_run(&mut harness, 7, time_of(7));
+    assert!(covered(&sent, ran, face_a()), "frame {ran}: {sent:?}");
+    let (sent, ran_again) = send_counting_runs(&mut harness, ran + 1, time_of(ran + 1));
+    assert!(covered(&sent, ran + 1, face_a()) && ran_again, "{sent:?}");
+    assert_eq!(harness.landmarker.builds(), 2);
+}
+
+#[test]
+fn a_panic_after_giving_up_does_not_rebuild_the_landmarker() {
+    let mut harness = mask_hold(Setup {
+        detect: script(|n| if n == 8 { Step::Panic } else { one(face_a()) }),
+        landmarks: script(retry_on_frames_4_to_6),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut harness);
+    harness.deliver(8, time_of(8));
+    harness.detector.wait_frame(8);
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    blurred_without_runs(&mut harness, 9..=14, time_of(9));
+    assert_eq!(harness.landmarker.builds(), 1);
+    assert_eq!(harness.detector.builds(), 2, "the panic did not restart");
+}
+
+/// Sends frame `n` off the style, then frame `n + 1` back under it, which
+/// builds the landmarker once more.
+fn off_and_on_again(harness: &mut Harness, n: u32) -> Sent {
+    let builds = harness.landmarker.builds();
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    assert!(covered(&harness.send(n, time_of(n)), n, face_a()));
+    harness.pipeline().set_settings(mask_hold_settings());
+    let sent = harness.send(n + 1, time_of(n + 1));
+    assert_eq!(harness.landmarker.builds(), builds + 1, "frame {}", n + 1);
+    sent
+}
+
+#[test]
+fn switching_the_style_off_and_on_tries_the_landmarker_again() {
+    // After a fatal load.
+    let mut fatal = mask_hold(Setup {
+        landmarker_builds: script(|k| (k == 0).then_some(POSE_FATAL)),
+        ..Setup::default()
+    });
+    fatal.next();
+    assert!(is_neutral(&fatal.send(1, time_of(1))));
+    blurred_without_runs(&mut fatal, 2..=2, time_of(2));
+    off_and_on_again(&mut fatal, 3);
+
+    // After a closing; the count starts from 0: two quick failures (frames
+    // 9 and 10) do not close, so frame 11 runs.
+    let mut closed = mask_hold(Setup {
+        landmarks: script(|n| match n {
+            4..=6 | 9 | 10 => LandmarkStep::Fail(POSE_RETRY),
+            _ => LandmarkStep::Present,
+        }),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut closed);
+    let sent = off_and_on_again(&mut closed, 8);
+    assert!(is_neutral(&sent), "frame 9: {sent:?}");
+    let (sent, ran) = send_counting_runs(&mut closed, 10, time_of(10));
+    assert!(is_neutral(&sent) && ran, "frame 10: {sent:?}");
+    let (sent, ran) = send_counting_runs(&mut closed, 11, time_of(11));
+    assert!(covered(&sent, 11, face_a()) && ran, "frame 11: {sent:?}");
+
+    // During a `Restart`'s back-off (30 s of capture time).
+    let mut backing_off = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::Fail(POSE_RESTART)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..Setup::default()
+    });
+    followed_through_failing(&mut backing_off);
+    blurred_without_runs(&mut backing_off, 5..=5, time_of(5));
+    let sent = off_and_on_again(&mut backing_off, 6);
+    assert!(covered(&sent, 7, face_a()), "frame 7: {sent:?}");
+}
+
+// The order of plans: no blurred frame is planned with a hold left from
+// before the failure. Every way into the blurred frames of an unavailable
+// landmarker passes a neutral plan first, and the first frame back under
+// the style after a closing builds.
+
+#[test]
+fn the_frame_of_a_run_error_is_neutral_before_any_blurred_frame() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|_| LandmarkStep::Fail(POSE_RESTART)),
+        ..Setup::default()
+    });
+    followed_through_failing(&mut harness);
+    blurred_without_runs(&mut harness, 5..=6, time_of(5));
+}
+
+#[test]
+fn the_closing_frame_is_neutral_before_any_blurred_frame() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(retry_on_frames_4_to_6),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut harness);
+}
+
+#[test]
+fn a_closing_panic_in_the_run_hands_nothing_before_any_blurred_frame() {
+    // Two counted `Retry`s, then a run that panics: the third, closing.
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| match n {
+            4 | 5 => LandmarkStep::Fail(POSE_RETRY),
+            _ => LandmarkStep::PanicInRun,
+        }),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=5 {
+        assert_eq!(is_neutral(&harness.send(n, time_of(n))), n >= FIRST_RUN);
+    }
+    harness.deliver(6, time_of(6));
+    harness.landmarker.wait_frame(6);
+    harness.wait_status(|status| status.inference == InferenceState::Unavailable);
+    // Nothing was sent for frame 6: the next frame sent is frame 7's.
+    blurred_without_runs(&mut harness, 7..=8, time_of(7));
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn the_first_frame_back_under_the_style_after_a_closing_builds() {
+    // Its build fails: neutral.
+    let mut failing = mask_hold(Setup {
+        landmarks: script(retry_on_frames_4_to_6),
+        landmarker_builds: script(|k| (k == 1).then_some(POSE_RESTART)),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut failing);
+    let sent = off_and_on_again(&mut failing, 8);
+    assert!(is_neutral(&sent), "frame 9: {sent:?}");
+    // It builds: planned with its own answers, a run on the frame itself.
+    let mut building = mask_hold(Setup {
+        landmarks: script(retry_on_frames_4_to_6),
+        ..Setup::default()
+    });
+    closed_on_frame_6(&mut building);
+    let calls = building.landmarker.calls();
+    let sent = off_and_on_again(&mut building, 8);
+    assert!(covered(&sent, 9, face_a()), "frame 9: {sent:?}");
+    assert_eq!(building.landmarker.calls(), calls + 1, "no run on frame 9");
 }
 
 #[test]
