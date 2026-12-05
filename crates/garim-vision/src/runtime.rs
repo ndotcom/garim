@@ -146,6 +146,21 @@ fn onnx_runtime_with(
     Ok(RUNTIME.get_or_init(|| OnnxRuntime { environment }))
 }
 
+/// A session of `runtime` over the model bytes `model` that runs on the
+/// calling thread: one intra-op thread, no spinning. Every model Garim runs
+/// is loaded through this one function, so all sessions share the one
+/// environment built above. `commit_from_memory` rather than
+/// `commit_from_memory_directly`: the session must not borrow `model`.
+pub(crate) fn load_session(
+    runtime: &OnnxRuntime,
+    model: &[u8],
+) -> Result<ort::session::Session, ort::Error> {
+    ort::session::Session::builder(runtime.environment())?
+        .with_intra_threads(1)?
+        .with_intra_op_spinning(false)?
+        .commit_from_memory(model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

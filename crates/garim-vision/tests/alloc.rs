@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! After warm-up, Garim's code around the detector's run and the tracker
-//! allocate nothing per frame; the run itself (`ort`'s bookkeeping inside
-//! `Session::run_with_options`) makes exactly four allocations and two
-//! reallocations (the hot-path exception in `rust.md`, ADR-0007).
+//! After warm-up, Garim's code around the detector's run, the tracker, and
+//! the landmark model's crop and decode allocate nothing per frame; the run
+//! itself (`ort`'s bookkeeping inside `Session::run_with_options`) makes a
+//! pinned number of allocations (the hot-path exception in `rust.md`,
+//! ADR-0007).
 //!
 //! A small counting allocator local to this test binary (the test-only
 //! exception in `rust.md`) counts what is allocated on this thread while it
 //! is armed, into one of two scopes: the run, or everything else in
-//! `detect`. The detector's `set_around_run` hook switches scope just before
-//! and just after the run call, so the two are measured apart within one
-//! `detect`. ONNX Runtime's C++ allocations do not pass through this
+//! `detect` (or `landmarks`). The `set_around_run` hooks switch scope just
+//! before and just after the run call, so the two are measured apart within
+//! one call. ONNX Runtime's C++ allocations do not pass through this
 //! allocator and are not counted.
 //!
-//! The only test in this binary, so no other test shares the allocator.
+//! The counters are per thread, so the tests of this binary may run on
+//! parallel threads without counting each other's allocations.
 
 #![expect(
     clippy::unwrap_used,
@@ -27,11 +29,13 @@ mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
-use common::{Background, Style, detector_with, frame_at, scene};
+use common::{Background, Style, detector_with, frame_at, library_path, scene, uniform};
+use garim_core::{MESH_POINTS, MeshPoint};
 use garim_vision::hooks::Stages;
-use garim_vision::{DetectionRule, FaceTracker};
+use garim_vision::runtime::onnx_runtime;
+use garim_vision::{DetectionRule, FaceTracker, LandmarkCrop, Landmarker};
 
 /// Not counting.
 const OFF: usize = 0;
@@ -40,30 +44,34 @@ const AROUND_RUN: usize = 1;
 /// Counting inside the run call.
 const IN_RUN: usize = 2;
 
-/// Allocations and reallocations, per scope.
-static ALLOCATIONS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static REALLOCATIONS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-
 thread_local! {
-    // `const` initialisation with no destructor: reading it never allocates.
+    // `const` initialisation with no destructor: reading or writing them
+    // never allocates.
     static SCOPE: Cell<usize> = const { Cell::new(OFF) };
+    /// Allocations and reallocations on this thread, per scope.
+    static ALLOCATIONS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
+    static REALLOCATIONS: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
 }
 
 /// Counts every allocation and reallocation made on this thread into the
 /// current scope.
 struct Counting;
 
-fn count(counters: &[AtomicUsize; 3]) {
+fn count(counters: &'static std::thread::LocalKey<Cell<[usize; 3]>>) {
     let scope = SCOPE.with(Cell::get);
     if scope != OFF {
-        counters[scope].fetch_add(1, Ordering::Relaxed);
+        counters.with(|c| {
+            let mut counts = c.get();
+            counts[scope] += 1;
+            c.set(counts);
+        });
     }
 }
 
 // SAFETY: every method forwards to `System` with the caller's arguments
 // unchanged, so `System`'s contract is this allocator's; the counting
-// touches only atomics and a const thread-local, none of which allocates or
-// frees.
+// touches only const thread-locals without destructors, none of which
+// allocates or frees.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         count(&ALLOCATIONS);
@@ -103,8 +111,8 @@ fn mark_run(inside: bool) {
 
 fn snapshot(scope: usize) -> (usize, usize) {
     (
-        ALLOCATIONS[scope].load(Ordering::Relaxed),
-        REALLOCATIONS[scope].load(Ordering::Relaxed),
+        ALLOCATIONS.with(Cell::get)[scope],
+        REALLOCATIONS.with(Cell::get)[scope],
     )
 }
 
@@ -172,5 +180,46 @@ fn detect_and_track_do_not_allocate_after_warm_up() {
         });
         assert_eq!(around, (0, 0), "detect outside the run");
         assert_eq!(inside, ORT_PER_RUN, "the run");
+    }
+}
+
+/// Measured with `ort` 2.0.0-rc.15 and two pre-allocated outputs (the third
+/// deselected): inside `run_with_options`, no allocation on the Rust heap,
+/// because two outputs stay within `ort`'s `STACK_SESSION_OUTPUTS = 4`. An
+/// `ort` bump that changes this fails here and is reviewed.
+const ORT_PER_LANDMARK_RUN: (usize, usize) = (0, 0);
+
+#[test]
+fn landmarks_do_not_allocate_outside_the_run() {
+    let model = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/face_landmarks_detector/face_landmarks_detector.onnx"),
+    )
+    .unwrap();
+    let runtime = onnx_runtime(&library_path()).unwrap();
+    let mut landmarker = Landmarker::new(runtime, &model).unwrap();
+    landmarker.set_around_run(mark_run);
+    let grey = uniform(128, (1280, 720));
+    let crop = LandmarkCrop::new([640.0, 360.0], [400.0, 400.0], 0.3).unwrap();
+    let mut out = [MeshPoint {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }; MESH_POINTS];
+
+    // Warm-up: the first run sizes whatever is lazily sized.
+    landmarker
+        .landmarks(&frame_at(&grey, 0), crop, &mut out)
+        .unwrap();
+    landmarker.frame_done();
+
+    for millis in 1..=3 {
+        let frame = frame_at(&grey, millis * 33);
+        let [around, inside] = allocations_in(|| {
+            assert!(landmarker.landmarks(&frame, crop, &mut out).is_ok());
+            landmarker.frame_done();
+        });
+        assert_eq!(around, (0, 0), "landmarks outside the run");
+        assert_eq!(inside, ORT_PER_LANDMARK_RUN, "the run");
     }
 }

@@ -5,3 +5,4 @@
 # Every file under assets/covers has a SHA-256 in its SOURCES.md; keep the bytes on every OS.
 assets/covers/** -text
 crates/garim-vision/tests/fixtures/pose/*.txt -text
+crates/garim-vision/tests/fixtures/landmarks/*.txt -text

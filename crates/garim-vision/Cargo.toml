@@ -29,6 +29,8 @@ garim-core = { workspace = true, features = ["test-support"] }
 garim-vision = { workspace = true, features = ["test-hooks"] }
 proptest.workspace = true
 criterion.workspace = true
+# Decodes the landmark fixtures (`tests/fixtures/landmarks/*.png`).
+png.workspace = true
 
 # Measures the detector's boxes and scores on raw frames; `test = true`
 # runs its unit tests with the crate's.
@@ -49,4 +51,10 @@ harness = false
 # `pose/face_pose`: the head pose from one face's landmarks.
 [[bench]]
 name = "pose"
+harness = false
+
+# `landmarks/crop_256`: the landmark crop alone; `landmarks/run`: one whole
+# landmark call with the real model (needs `GARIM_ONNXRUNTIME_TEST_LIBRARY`).
+[[bench]]
+name = "landmarks"
 harness = false
