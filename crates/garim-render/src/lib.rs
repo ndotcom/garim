@@ -16,8 +16,10 @@ use thiserror as _;
 mod artwork;
 mod blur;
 mod frame_cover;
+mod kept;
 mod mosaic;
 mod placement;
+mod region_blur;
 mod settings;
 mod whole_frame;
 

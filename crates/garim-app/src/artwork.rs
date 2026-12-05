@@ -377,6 +377,7 @@ mod tests {
             mosaic: MosaicSize::Medium,
             emoji: EmojiChoice::Dog,
             keep_covered: false,
+            mask_hold: false,
         }
     }
 }

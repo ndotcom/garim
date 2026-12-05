@@ -42,6 +42,7 @@ pub fn settings(style: CoverStyle) -> RenderSettings {
         mosaic: MosaicSize::Medium,
         emoji: EmojiChoice::default(),
         keep_covered: false,
+        mask_hold: false,
     }
 }
 

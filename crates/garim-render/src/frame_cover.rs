@@ -9,15 +9,17 @@
 //! is then blended onto the fill already in `out`.
 
 use garim_core::{
-    CaptureGeneration, CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FREEZE_BOUND,
-    FaceLostSetting, Frame, FrameMut, FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery,
-    Stage, StageError, WholeFrameFill,
+    CaptureTime, Cover, CoverInput, CoverRegion, CoverStyle, FaceLostSetting, Frame, FrameMut,
+    FrameSize, PixelFormat, PixelRect, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
+    WholeFrameFill,
 };
 
 use crate::artwork::{self, CoverArtwork, Picture};
 use crate::blur::StrongBlur;
+use crate::kept::{Kept, KeptFrom};
 use crate::mosaic;
 use crate::placement::Slots;
+use crate::region_blur::RegionBlur;
 use crate::settings::RenderSettings;
 
 /// A layout or index that `CoverPlan` and the size guard rule out; this
@@ -103,11 +105,28 @@ impl Span {
 /// that frame, after the draw succeeded; never a `Holding`, `FaceNotFound`
 /// or `NoPerson` frame, and never after an `Err`. Under the freeze it sends
 /// that copy while it is of the frame's capture generation and at most
-/// [`FREEZE_BOUND`] older by capture time; otherwise it draws the solid
-/// cover colour over every pixel and calls
+/// [`FREEZE_BOUND`](garim_core::FREEZE_BOUND) older by capture time;
+/// otherwise it draws the solid cover colour over every pixel and calls
 /// [`CoverInput::drew_solid_instead`]. Either way no pixel of the current
 /// camera frame is read. A new capture generation drops the copy. The copy
 /// can hold a face, or part of one, that its frame did not cover.
+///
+/// The health-mask style's hold ([`RenderSettings::mask_hold`] with
+/// [`CoverStyle::Mask`]; ADR-0004, amendment of 2026-12-05): each region is
+/// drawn by its [`RegionDraw`], every `Blur` and `Mask` region with the blur
+/// of one face (a `Mask` region is blurred until the mask drawing exists:
+/// no mask is computed for any track yet, and a `Mask` region without one
+/// is blurred). A cover built with the switch keeps the last frame it drew
+/// live from a `Covered` or `Holding` plan without a stand request, after
+/// the whole draw succeeded; for a plan with a request it sends that frame
+/// again instead of drawing ([`CoverInput::stood`]) when it is of this
+/// capture generation, captured at or after the request's `not_before` and
+/// at most [`FREEZE_BOUND`](garim_core::FREEZE_BOUND) before this frame.
+/// Once it has drawn a plan with a request live, or failed a draw, it
+/// draws every request live until a plan without one has been drawn and
+/// kept, so the picture never returns to an older still after a live
+/// frame. A stood frame reads no camera pixel. The freeze then sends the
+/// kept frame only when it was drawn `Covered` with every region detected.
 ///
 /// A mosaic or a blur reduces detail; it is not described as hiding a face
 /// beyond that. Their strengths are provisional
@@ -123,30 +142,13 @@ pub struct FrameCover {
     /// The mask tinted with `settings.colour`, premultiplied BGRA.
     tinted_mask: Box<[u8]>,
     slots: Slots,
-    /// The frame kept for the freeze; `None` without `keep_covered`.
+    /// The frame kept for the freeze and for standing; `None` unless the
+    /// cover was built with `keep_covered` or `mask_hold`.
     kept: Option<Kept>,
-}
-
-/// The last frame [`FrameCover`] drew `Covered` with every region a face
-/// detected in that frame (only those carry landmarks), for
-/// `FaceLostSetting::Freeze`. Output pixels only, never the camera's
-/// alone; memory only, never logged or written anywhere but the output.
-struct Kept {
-    /// Tightly packed BGRA rows of the cover's size, alpha 0xFF.
-    pixels: Box<[u8]>,
-    /// The kept frame's capture generation and time; `None` while nothing
-    /// is kept.
-    from: Option<(CaptureGeneration, CaptureTime)>,
-}
-
-impl Kept {
-    /// The kept pixels when they are of `generation` and at most
-    /// [`FREEZE_BOUND`] older than `time`, `time` not before them.
-    fn for_frame(&self, generation: CaptureGeneration, time: CaptureTime) -> Option<&[u8]> {
-        let (kept_generation, kept_time) = self.from?;
-        let age = time.checked_duration_since(kept_time)?;
-        (kept_generation == generation && age <= FREEZE_BOUND).then_some(&self.pixels[..])
-    }
+    /// A plan with a stand request was drawn live, or a draw failed, since
+    /// the last frame was kept: no request stands until one is kept.
+    drew_live_for_a_stand: bool,
+    region_blur: RegionBlur,
 }
 
 impl FrameCover {
@@ -165,12 +167,9 @@ impl FrameCover {
         let rows = usize::try_from(size.height()).map_err(|_| FATAL)?;
         let row_bytes = width.checked_mul(4).ok_or(FATAL)?;
         let blur = StrongBlur::new(width, rows).ok_or(FATAL)?;
-        let kept = if settings.keep_covered {
+        let kept = if settings.keep_covered || settings.mask_hold {
             let len = row_bytes.checked_mul(rows).ok_or(FATAL)?;
-            Some(Kept {
-                pixels: vec![0; len].into_boxed_slice(),
-                from: None,
-            })
+            Some(Kept::new(len, settings.mask_hold))
         } else {
             None
         };
@@ -199,41 +198,70 @@ impl FrameCover {
             tinted_mask,
             slots: Slots::new(),
             kept,
+            drew_live_for_a_stand: false,
+            region_blur: RegionBlur::new(width, rows).ok_or(FATAL)?,
         })
     }
 
     /// Replaces the settings; the next frame drawn uses them. A new colour
     /// re-tints the mask in place, without allocating. Turning
-    /// `keep_covered` off frees the kept frame; turning it on here makes no
-    /// buffer, so nothing is kept and the freeze draws the solid cover until
-    /// a new cover is built.
+    /// `keep_covered` off frees the kept frame unless `mask_hold` keeps it,
+    /// and turning `mask_hold` off ends standing; turning either on here
+    /// makes no buffer and starts no standing, so nothing new is kept for it
+    /// until a new cover is built. A change of the hold's effective switch,
+    /// or of the style or the colour while either side has `mask_hold`,
+    /// forgets the kept frame, so no stand is ever made on a frame drawn
+    /// with other settings.
     pub fn set_settings(&mut self, settings: RenderSettings) {
         if settings.colour != self.settings.colour {
             artwork::tint_into(&self.artwork.mask, settings.colour, &mut self.tinted_mask);
         }
-        if !settings.keep_covered {
+        if !settings.keep_covered && !settings.mask_hold {
             self.kept = None;
+        }
+        let looks_changed = self.looks_changed(settings);
+        if let Some(kept) = self.kept.as_mut() {
+            kept.for_standing &= settings.mask_hold;
+            if looks_changed {
+                kept.from = None;
+            }
+        }
+        if looks_changed {
+            self.drew_live_for_a_stand = true;
         }
         self.settings = settings;
     }
 
-    fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<(), StageError> {
+    /// Whether `settings` change the look of a frame kept under the hold:
+    /// its effective switch, or, while either side has `mask_hold`, the
+    /// style or the colour (the fill and the mask's tint). `mosaic` and
+    /// `emoji` draw nothing under the health-mask style, and
+    /// `keep_covered` draws nothing at all. With `mask_hold` off on both
+    /// sides only the switch could change, and it cannot, so the freeze
+    /// keeps today's behaviour: its kept frame survives a new colour.
+    fn looks_changed(&self, settings: RenderSettings) -> bool {
+        let old = self.settings;
+        let under_hold = settings.mask_hold || old.mask_hold;
+        let drawn_differently = settings.style != old.style || settings.colour != old.colour;
+        hold_switch(settings) != hold_switch(old) || (under_hold && drawn_differently)
+    }
+
+    /// Whether the hold may stand: the effective switch, and a buffer made
+    /// for it when the cover was built.
+    fn may_stand(&self) -> bool {
+        hold_switch(self.settings) && self.kept.as_ref().is_some_and(|k| k.for_standing)
+    }
+
+    /// Draws the plan, or stands; returns whether it stood.
+    fn draw(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) -> Result<bool, StageError> {
         let frame = input.frame();
-        match input.policy() {
+        let drawn = match input.policy() {
             // Nothing to draw over the copy would pass the camera picture
             // through; `compose` refuses this plan too (`NoRegions`).
             PolicyOutput::Covered | PolicyOutput::Holding if input.regions().is_empty() => {
                 Err(RETRY)
             }
-            PolicyOutput::Covered | PolicyOutput::Holding => {
-                copy_picture(&frame, out)?;
-                for region in input.regions() {
-                    let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
-                    self.draw_region(&frame, out, span)?;
-                    self.draw_artwork(region, frame.time(), out);
-                }
-                Ok(())
-            }
+            PolicyOutput::Covered | PolicyOutput::Holding => return self.draw_covering(input, out),
             PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur) => self.blur.draw(&frame, out),
             PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(choice)) => {
                 self.draw_whole_frame(choice, out)
@@ -244,7 +272,54 @@ impl FrameCover {
             PolicyOutput::FaceNotFound(FaceLostSetting::Freeze) => self.draw_freeze(input, out),
             // `compose` never calls a cover for it.
             PolicyOutput::Neutral => Err(RETRY),
+        };
+        drawn.map(|()| false)
+    }
+
+    /// A `Covered` or `Holding` plan with regions: the kept frame when the
+    /// plan's stand request may be honoured, else the plan drawn live.
+    /// Returns whether it stood.
+    fn draw_covering(
+        &mut self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<bool, StageError> {
+        if let Some(pixels) = self.stood_frame(input) {
+            copy_rows(pixels, self.row_bytes, out)?;
+            input.stood();
+            return Ok(true);
         }
+        let frame = input.frame();
+        let by_choice = hold_switch(self.settings);
+        copy_picture(&frame, out)?;
+        for region in input.regions() {
+            let span = Span::inside(region.rect(), self.size).ok_or(RETRY)?;
+            match (by_choice, region.draw()) {
+                (true, RegionDraw::Blur | RegionDraw::Mask(_)) => {
+                    let rect = region.rect();
+                    let longer = usize::try_from(rect.width.max(rect.height)).map_err(|_| RETRY)?;
+                    self.region_blur.draw(&frame, out, span, longer)?;
+                }
+                // `AsStyle` with the switch: only a plan of `update` reaching
+                // this cover around a settings change; the style's own cover.
+                _ => {
+                    self.draw_region(&frame, out, span)?;
+                    self.draw_artwork(region, frame.time(), out);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The kept pixels a stand request of this plan may send, if any.
+    fn stood_frame(&self, input: &CoverInput<'_>) -> Option<&[u8]> {
+        if !self.may_stand() || self.drew_live_for_a_stand {
+            return None;
+        }
+        let request = input.stand()?;
+        let frame = input.frame();
+        let kept = self.kept.as_ref()?;
+        kept.for_stand(frame.generation(), frame.time(), request.not_before)
     }
 
     /// The picture when `choice` is `Image` and the cover holds one (always
@@ -275,8 +350,8 @@ impl FrameCover {
         out: &mut FrameMut<'_>,
     ) -> Result<(), StageError> {
         let frame = input.frame();
-        let kept = self.kept.as_ref();
-        match kept.and_then(|k| k.for_frame(frame.generation(), frame.time())) {
+        let kept = self.kept.as_ref().filter(|_| self.settings.keep_covered);
+        match kept.and_then(|k| k.for_freeze(frame.generation(), frame.time())) {
             Some(pixels) => copy_rows(pixels, self.row_bytes, out),
             None => {
                 let span = Span::inside(full(self.size), self.size).ok_or(RETRY)?;
@@ -287,29 +362,35 @@ impl FrameCover {
         }
     }
 
-    /// Keeps `out`'s pixels when the frame was drawn `Covered` with every
-    /// region a face detected in this frame and the setting asks for it.
-    /// Called only after a draw that succeeded.
-    fn keep_if_all_detected(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
-        let all_detected = input.policy() == PolicyOutput::Covered
+    /// Keeps `out`'s pixels after a draw that succeeded and did not stand.
+    /// With the hold: every live `Covered` or `Holding` frame of a plan
+    /// without a request, which clears the sticky flag. Without it: a
+    /// `Covered` frame with every region a face detected in this frame,
+    /// when the freeze's setting asks for it.
+    fn keep(&mut self, input: &CoverInput<'_>, out: &mut FrameMut<'_>) {
+        let policy = input.policy();
+        let all_detected = policy == PolicyOutput::Covered
             && input.regions().iter().all(|r| r.landmarks().is_some());
-        let Some(kept) = self.kept.as_mut() else {
+        let hold = self.may_stand();
+        let wanted = if hold {
+            matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding)
+                && input.stand().is_none()
+        } else {
+            self.settings.keep_covered && all_detected
+        };
+        let Some(kept) = self.kept.as_mut().filter(|_| wanted) else {
             return;
         };
-        if !(self.settings.keep_covered && all_detected) {
-            return;
-        }
         let frame = input.frame();
-        for (y, to) in (0..self.size.height()).zip(kept.pixels.chunks_exact_mut(self.row_bytes)) {
-            match out.row_mut(y) {
-                Some(from) if from.len() == to.len() => to.copy_from_slice(from),
-                _ => {
-                    kept.from = None;
-                    return;
-                }
-            }
+        let from = KeptFrom {
+            generation: frame.generation(),
+            time: frame.time(),
+            all_detected,
+        };
+        kept.write(out, self.row_bytes, from);
+        if hold && kept.from.is_some() {
+            self.drew_live_for_a_stand = false;
         }
-        kept.from = Some((frame.generation(), frame.time()));
     }
 
     fn draw_region(
@@ -370,23 +451,38 @@ impl Cover for FrameCover {
             && frame.format() == PixelFormat::Bgra8
             && out.format() == PixelFormat::Bgra8;
         if !fits {
+            self.drew_live_for_a_stand = true;
             return Err(RESTART);
         }
         self.slots.begin(frame.generation());
         if let Some(kept) = self.kept.as_mut()
             && kept
                 .from
-                .is_some_and(|(generation, _)| generation != frame.generation())
+                .is_some_and(|from| from.generation != frame.generation())
         {
             kept.from = None;
+            self.drew_live_for_a_stand = false;
         }
         let drawn = self.draw(input, &mut out);
         self.slots.end();
-        drawn?;
+        // A render error is a Neutral cause the policy never sees: no
+        // request stands on a frame kept before it.
+        let stood = drawn.inspect_err(|_| self.drew_live_for_a_stand = true)?;
         self.zero_non_pixel_bytes(&mut out);
-        self.keep_if_all_detected(input, &mut out);
+        if !stood {
+            if self.may_stand() && input.stand().is_some() {
+                self.drew_live_for_a_stand = true;
+            }
+            self.keep(input, &mut out);
+        }
         Ok(())
     }
+}
+
+/// The hold's effective switch: `mask_hold` under the health-mask style
+/// only; another style draws its own cover and never stands.
+fn hold_switch(settings: RenderSettings) -> bool {
+    settings.mask_hold && settings.style == CoverStyle::Mask
 }
 
 fn full(size: FrameSize) -> PixelRect {
@@ -469,6 +565,10 @@ mod tests {
     use std::sync::Arc;
 
     fn settings(keep_covered: bool) -> RenderSettings {
+        settings_with(keep_covered, false)
+    }
+
+    fn settings_with(keep_covered: bool, mask_hold: bool) -> RenderSettings {
         RenderSettings {
             style: CoverStyle::WholeFace,
             colour: Bgr {
@@ -479,10 +579,15 @@ mod tests {
             mosaic: MosaicSize::Medium,
             emoji: EmojiChoice::default(),
             keep_covered,
+            mask_hold,
         }
     }
 
     fn cover(keep_covered: bool) -> FrameCover {
+        cover_with(settings(keep_covered))
+    }
+
+    fn cover_with(settings: RenderSettings) -> FrameCover {
         let picture = Arc::new(Artwork::new(1, vec![0; 4]).unwrap());
         let artwork = CoverArtwork {
             mask: Arc::clone(&picture),
@@ -490,7 +595,76 @@ mod tests {
             whole_frame: None,
         };
         let size = FrameSize::new(8, 6).unwrap();
-        FrameCover::new(size, settings(keep_covered), artwork).unwrap()
+        FrameCover::new(size, settings, artwork).unwrap()
+    }
+
+    fn mask_hold() -> RenderSettings {
+        RenderSettings {
+            style: CoverStyle::Mask,
+            ..settings_with(false, true)
+        }
+    }
+
+    /// The switch alone makes the kept buffer; turning both settings off
+    /// frees it, and turning the switch on again makes none.
+    #[test]
+    fn the_switch_alone_holds_a_buffer_until_both_settings_are_off() {
+        let mut cover = cover_with(mask_hold());
+        assert_eq!(cover.kept.as_ref().map(|k| k.pixels.len()), Some(8 * 6 * 4));
+        cover.set_settings(RenderSettings {
+            mask_hold: false,
+            ..mask_hold()
+        });
+        assert!(cover.kept.is_none());
+        cover.set_settings(mask_hold());
+        assert!(cover.kept.is_none());
+    }
+
+    /// A new capture generation drops the kept frame and clears the sticky
+    /// flag with it (nothing can stand until a frame of the new generation
+    /// is kept, which clears the flag anyway: this pins the field).
+    #[test]
+    fn a_new_generation_clears_the_sticky_flag() {
+        use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+        let mut cover = cover_with(mask_hold());
+        let size = FrameSize::new(8, 6).unwrap();
+        let camera = garim_core::FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let time = CaptureTime::from_duration(std::time::Duration::ZERO);
+        let first = camera.frame(fixed_generation(1), 0, time);
+        let area = PixelRect {
+            x: 1,
+            y: 1,
+            width: 4,
+            height: 4,
+        };
+        let live = fake_plan(
+            first.stamp(),
+            PolicyOutput::Covered,
+            &[CoverRegion::new(area, None, None).unwrap()],
+        );
+        run_cover(&mut cover, first, &live, out.frame_mut()).unwrap();
+        assert!(cover.kept.as_ref().unwrap().from.is_some(), "kept");
+        cover.drew_live_for_a_stand = true;
+        let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        run_cover(
+            &mut cover,
+            first,
+            &fake_plan(first.stamp(), blur, &[]),
+            out.frame_mut(),
+        )
+        .unwrap();
+        assert!(cover.drew_live_for_a_stand, "same generation: kept");
+        let second = camera.frame(fixed_generation(2), 1, time);
+        run_cover(
+            &mut cover,
+            second,
+            &fake_plan(second.stamp(), blur, &[]),
+            out.frame_mut(),
+        )
+        .unwrap();
+        assert!(cover.kept.as_ref().unwrap().from.is_none(), "dropped");
+        assert!(!cover.drew_live_for_a_stand, "new generation: cleared");
     }
 
     #[test]

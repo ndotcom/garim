@@ -18,11 +18,13 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
 
-use garim_core::test_support::{fake_plan, fixed_generation, run_cover};
+use garim_core::test_support::{
+    fake_plan, fake_plan_standing, fixed_generation, region_drawn, run_cover,
+};
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
-    FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, TrackId,
-    WholeFrameFill,
+    FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot,
+    TrackId, WholeFrameFill,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
@@ -98,6 +100,7 @@ fn settings(style: CoverStyle) -> RenderSettings {
         mosaic: MosaicSize::Fine,
         emoji: EmojiChoice::default(),
         keep_covered: false,
+        mask_hold: false,
     }
 }
 
@@ -332,4 +335,86 @@ fn keeping_and_freezing_allocate_nothing() {
         });
         assert_eq!(counted, 0, "{:?} at {:?}", plan.policy(), frame.time());
     }
+}
+
+/// With the health-mask style's hold switched on (and the freeze's
+/// setting, so the one buffer serves both): a live frame kept, a stand on
+/// it, a request refused for its `not_before` (drawn live, the flag set), a
+/// request drawn live for the flag, a live frame kept again, the freeze,
+/// and both region kinds (`Blur`, `Mask`) inside, at an edge, in a corner,
+/// overlapping, and one region the size of the frame.
+#[test]
+fn mask_hold_allocates_nothing() {
+    let size = FrameSize::new(320, 180).unwrap();
+    let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let rect = |x, y, width, height| PixelRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let drawn = |r, draw| region_drawn(r, Some(TrackId(1)), None, draw).unwrap();
+    let mask = RegionDraw::Mask(Slot::First);
+    let regions = [
+        drawn(rect(25, 25, 75, 90), RegionDraw::Blur),
+        drawn(rect(275, 50, 75, 90), RegionDraw::Blur),
+        drawn(rect(-12, -12, 50, 50), RegionDraw::Blur),
+        drawn(rect(0, 0, 320, 180), RegionDraw::Blur),
+        drawn(rect(125, 75, 50, 50), mask),
+        drawn(rect(150, 88, 50, 50), mask),
+    ];
+    let at = |millis: u64| {
+        camera.frame(
+            fixed_generation(1),
+            millis,
+            CaptureTime::from_duration(Duration::from_millis(millis)),
+        )
+    };
+    let ms = |millis| CaptureTime::from_duration(Duration::from_millis(millis));
+    let covered = PolicyOutput::Covered;
+    let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+    let plans = [
+        (at(0), fake_plan(at(0).stamp(), covered, &regions)),
+        (
+            at(10),
+            fake_plan_standing(at(10).stamp(), covered, &regions, ms(0)),
+        ),
+        (
+            at(20),
+            fake_plan_standing(at(20).stamp(), covered, &regions, ms(15)),
+        ),
+        (
+            at(30),
+            fake_plan_standing(at(30).stamp(), covered, &regions, ms(0)),
+        ),
+        (
+            at(40),
+            fake_plan(at(40).stamp(), PolicyOutput::Holding, &regions),
+        ),
+        (at(50), fake_plan(at(50).stamp(), freeze, &[])),
+    ];
+    let hold = RenderSettings {
+        keep_covered: true,
+        mask_hold: true,
+        ..settings(CoverStyle::Mask)
+    };
+    let mut cover = FrameCover::new(size, hold, artwork()).unwrap();
+    for (frame, plan) in &plans {
+        let counted = allocations_in(|| {
+            run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
+        });
+        assert_eq!(counted, 0, "{:?} at {:?}", plan.policy(), frame.time());
+    }
+    // The error path: an output of another size is refused (and sets the
+    // sticky flag); then a live frame is kept again and a request stands.
+    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
+    let (frame, plan) = &plans[0];
+    let counted = allocations_in(|| {
+        assert!(run_cover(&mut cover, *frame, plan, small.frame_mut()).is_err());
+        for (frame, plan) in &plans[..2] {
+            run_cover(&mut cover, *frame, plan, out.frame_mut()).unwrap();
+        }
+    });
+    assert_eq!(counted, 0, "the size refusal");
 }

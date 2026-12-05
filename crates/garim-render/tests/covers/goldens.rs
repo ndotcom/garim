@@ -245,3 +245,44 @@ fn golden_freeze() {
     garim_core::test_support::run_cover(&mut cover, input, &plan, frozen.frame_mut()).unwrap();
     assert_golden("freeze", &frozen);
 }
+
+/// The health-mask style with its hold switched on: regions drawn by their
+/// draw choice, each blurred for its own size (a `Mask` region too, until
+/// the mask drawing exists). No tolerance, as above: the region blur is
+/// integer arithmetic.
+fn hold_golden(name: &str, regions: &[CoverRegion]) {
+    let camera = pattern(size(160, 90));
+    let plan = fake_plan(frame(&camera).stamp(), PolicyOutput::Covered, regions);
+    let mut out = uniform(camera.size(), [0xEE; 4]);
+    let mut cover = cover(camera.size(), crate::hold::mask_hold());
+    garim_core::test_support::run_cover(&mut cover, frame(&camera), &plan, out.frame_mut())
+        .unwrap();
+    assert_golden(name, &out);
+}
+
+/// `FACES` blurred: one held, one masked (blurred) and cut by the edge.
+#[test]
+fn golden_blur_regions() {
+    let regions = [
+        crate::hold::held_blur(FACES[0], 1),
+        crate::hold::detected_as(FACES[1], 2, crate::hold::MASK),
+    ];
+    hold_golden("blur_regions", &regions);
+}
+
+#[test]
+fn golden_blur_region_corner() {
+    hold_golden(
+        "blur_region_corner",
+        &[crate::hold::held_blur(rect(0, 0, 50, 50), 1)],
+    );
+}
+
+#[test]
+fn golden_blur_then_mask_overlap() {
+    let regions = [
+        crate::hold::held_blur(rect(40, 20, 60, 50), 1),
+        crate::hold::detected_as(rect(70, 30, 60, 50), 2, crate::hold::MASK),
+    ];
+    hold_golden("blur_then_mask_overlap", &regions);
+}

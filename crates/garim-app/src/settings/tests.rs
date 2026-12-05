@@ -681,6 +681,7 @@ fn pipeline_settings_follow_the_user_settings() {
             mosaic: MosaicSize::Coarse,
             emoji: EmojiChoice::Panda,
             keep_covered: false,
+            mask_hold: false,
         }
     );
     for (face_lost, fill, expected) in [

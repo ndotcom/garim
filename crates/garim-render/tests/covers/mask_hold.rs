@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The health-mask style's hold through the real policy (`observe`, then
+//! `Observed::plan`), `compose` and a `FrameCover` with the switch: the two
+//! mandatory failure-mode tests (`testing.md`), where "the model" is the
+//! landmark model whose answer `Observed::plan` takes, and the pairs the
+//! output side drops (planned, never composed).
+//!
+//! Until the mask drawing exists, a `Mask` region is blurred as a `Blur`
+//! region is, so "masked" below means "planned `Mask`".
+
+use garim_core::{
+    CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack, FrameBuffer,
+    LandmarkPoint, LandmarkTarget, MaskReadiness, Observation, OutputFrame, OutputLoan,
+    PersonSignal, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Stage, StageError,
+    TrackId, compose,
+};
+use garim_render::FrameCover;
+
+use crate::common::*;
+use crate::hold::{mask_hold, other_camera};
+
+const NEUTRAL: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+
+/// The landmark side's answer for the listed targets.
+type Answer = fn([Option<TrackId>; 2]) -> Result<MaskReadiness, StageError>;
+
+/// Every listed target's mask fits.
+fn ready(targets: [Option<TrackId>; 2]) -> Result<MaskReadiness, StageError> {
+    let entry = |t: Option<TrackId>| {
+        t.map(|track| LandmarkTarget {
+            track,
+            ready: true,
+            ready_to_start: true,
+        })
+    };
+    Ok(MaskReadiness {
+        targets: [entry(targets[0]), entry(targets[1])],
+    })
+}
+
+/// The model returns nothing: no entry for any target.
+fn nothing(_: [Option<TrackId>; 2]) -> Result<MaskReadiness, StageError> {
+    Ok(MaskReadiness {
+        targets: [None, None],
+    })
+}
+
+fn landmark_error(_: [Option<TrackId>; 2]) -> Result<MaskReadiness, StageError> {
+    Err(StageError {
+        stage: Stage::Pose,
+        recovery: Recovery::Retry,
+    })
+}
+
+/// The real policy and a cover with the switch.
+struct Rig {
+    policy: CoverPolicy,
+    plan: CoverPlan,
+    cover: FrameCover,
+    sequence: u64,
+}
+
+impl Rig {
+    fn new(camera: &FrameBuffer) -> Rig {
+        Rig {
+            policy: CoverPolicy::new(),
+            plan: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
+            cover: cover(camera.size(), mask_hold()),
+            sequence: 0,
+        }
+    }
+
+    /// Plans the frame of `camera` at `millis`; composes it into `slot`
+    /// when `slot` is given, else drops the pair.
+    fn step<'s>(
+        &mut self,
+        camera: &FrameBuffer,
+        millis: u64,
+        inference: Result<&[FaceTrack], StageError>,
+        answer: Answer,
+        slot: Option<&'s mut FrameBuffer>,
+    ) -> Option<OutputFrame<'s>> {
+        self.sequence += 1;
+        let generation = garim_core::test_support::fixed_generation(1);
+        let input = camera.frame(generation, self.sequence, at(millis));
+        let policy_input = PolicyInput {
+            stamp: input.stamp(),
+            inference,
+            person: PersonSignal::Present,
+            face_lost: FaceLostSetting::StrongBlur,
+            margin: CoverMargin::Generous,
+        };
+        let config = PolicyConfig::default();
+        let token = self.policy.observe(&policy_input, &config, &mut self.plan);
+        let targets = token.targets();
+        token.plan(answer(targets));
+        let slot = slot?;
+        Some(compose(
+            input,
+            &self.plan,
+            &config,
+            &mut self.cover,
+            OutputLoan::new(slot.frame_mut()),
+        ))
+    }
+}
+
+fn face() -> FaceTrack {
+    let point = LandmarkPoint { x: 20, y: 15 };
+    let landmarks = FaceLandmarks {
+        right_eye: point,
+        left_eye: point,
+        nose_tip: point,
+        mouth_right: point,
+        mouth_left: point,
+    };
+    FaceTrack::new(
+        TrackId(1),
+        rect(16, 10, 10, 12),
+        0.9,
+        Observation::Detected(landmarks),
+    )
+    .unwrap()
+}
+
+fn pixels(output: &OutputFrame<'_>) -> Vec<[u8; 4]> {
+    let (bytes, stride) = output.plane();
+    let (width, height) = (output.size().width(), output.size().height());
+    (0..height as usize)
+        .flat_map(|y| (0..width as usize).map(move |x| (x, y)))
+        .map(|(x, y)| bytes[y * stride + 4 * x..][..4].try_into().unwrap())
+        .collect()
+}
+
+fn output_pixel(output: &OutputFrame<'_>, x: u32, y: u32) -> [u8; 4] {
+    let (bytes, stride) = output.plane();
+    bytes[y as usize * stride + 4 * x as usize..][..4]
+        .try_into()
+        .unwrap()
+}
+
+/// Nothing ready: every face region is blurred and holds no camera pixel.
+/// After masked live frames and a lapse: the frame stands on the last
+/// one kept. With no face at all past the start-up wait: the face-lost
+/// setting, never a stand.
+#[test]
+fn mask_hold_follows_cover_policy_when_model_returns_nothing() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+
+    let mut rig = Rig::new(&camera);
+    for millis in [0, 33] {
+        let output = rig
+            .step(&camera, millis, Ok(&faces), nothing, Some(&mut slot))
+            .unwrap();
+        assert_eq!(
+            (output.policy(), output.stood()),
+            (PolicyOutput::Covered, false)
+        );
+        let regions = rig.plan.regions();
+        assert!(regions.iter().all(|r| r.draw() == RegionDraw::Blur));
+        for region in regions {
+            for (x, y) in positions(region.rect()) {
+                let camera_pixel = opaque(pixel(&camera, x, y));
+                assert_ne!(output_pixel(&output, x, y), camera_pixel, "({x}, {y})");
+            }
+        }
+    }
+
+    let mut rig = Rig::new(&camera);
+    rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+    let kept = pixels(
+        &rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot))
+            .unwrap(),
+    );
+    let output = rig
+        .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert!(rig.plan.stand().is_some(), "the policy asked no stand");
+    assert!(output.stood(), "drawn, not stood");
+    assert_eq!(output.policy(), PolicyOutput::Covered);
+    assert!(pixels(&output) == kept);
+
+    let mut rig = Rig::new(&camera);
+    rig.step(&camera, 0, Ok(&[]), nothing, Some(&mut slot));
+    let output = rig
+        .step(&camera, 600, Ok(&[]), nothing, Some(&mut slot))
+        .unwrap();
+    let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!((output.policy(), output.stood()), (blur, false));
+}
+
+/// An error from the landmark model, or from the detector (a timeout),
+/// after masked live frames: the neutral frame at once; the frames after it
+/// never stand on the frame kept before the error.
+#[test]
+fn mask_hold_sends_neutral_frame_when_model_errors_or_times_out() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let timed_out = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Restart,
+    };
+    let mut slot = uniform(camera.size(), [0; 4]);
+    for detector_fails in [false, true] {
+        let mut rig = Rig::new(&camera);
+        rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+        rig.step(&camera, 33, Ok(&faces), ready, Some(&mut slot));
+        let (inference, answer): (Result<&[FaceTrack], _>, Answer) = if detector_fails {
+            (Err(timed_out), ready)
+        } else {
+            (Ok(&faces), landmark_error)
+        };
+        let output = rig
+            .step(&other, 66, inference, answer, Some(&mut slot))
+            .unwrap();
+        assert!(output.is_neutral());
+        assert!(pixels(&output).iter().all(|px| *px == NEUTRAL));
+        for millis in (99..700).step_by(33) {
+            let output = rig
+                .step(&other, millis, Ok(&faces), nothing, Some(&mut slot))
+                .unwrap();
+            assert!(!output.stood(), "stood at {millis} on a pre-error frame");
+            assert_eq!(output.fallback(), None, "at {millis}");
+            assert_eq!(output.policy(), PolicyOutput::Covered, "at {millis}");
+        }
+    }
+}
+
+/// Frame 0 composed (blurred: nothing ready); frame 33 planned masked and
+/// dropped; frame 66 lapses and asks to stand from 33: the frame kept at 0
+/// is older than that, so the plan is drawn.
+#[test]
+fn dropped_clean_pair_never_stands_on_a_frame_before_not_before() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut rig = Rig::new(&camera);
+    rig.step(&camera, 0, Ok(&faces), nothing, Some(&mut slot));
+    rig.step(&camera, 33, Ok(&faces), ready, None);
+    let output = rig
+        .step(&other, 66, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert_eq!(
+        rig.plan.stand().map(|r| r.not_before),
+        Some(at(33)),
+        "the scenario needs a request from 33"
+    );
+    assert!(!output.stood(), "stood on a frame from before not_before");
+    assert_eq!(output.fallback(), None);
+}
+
+/// Frame 0 composed masked (kept); frame 33's landmark error and frame
+/// 66's masked live plan both dropped; frame 99 lapses: the request's
+/// `not_before` is 66, after the kept frame, so the plan is drawn.
+#[test]
+fn no_stand_on_a_pre_error_kept_frame_when_the_neutral_pair_was_dropped() {
+    let camera = pattern(size(64, 36));
+    let other = other_camera(camera.size());
+    let faces = [face()];
+    let mut slot = uniform(camera.size(), [0; 4]);
+    let mut rig = Rig::new(&camera);
+    rig.step(&camera, 0, Ok(&faces), ready, Some(&mut slot));
+    rig.step(&camera, 33, Ok(&faces), landmark_error, None);
+    assert_eq!(rig.plan.policy(), PolicyOutput::Neutral);
+    rig.step(&camera, 66, Ok(&faces), ready, None);
+    let output = rig
+        .step(&other, 99, Ok(&faces), nothing, Some(&mut slot))
+        .unwrap();
+    assert!(rig.plan.stand().is_some(), "the scenario needs a request");
+    assert!(!output.stood(), "stood on the frame kept before the error");
+    assert_eq!(output.fallback(), None);
+}
