@@ -807,6 +807,46 @@ fn a_new_capture_generation_forgets_every_face() {
     assert!(out[0] == moved);
 }
 
+/// `clear` then `follow` in one frame is one of the caller's allowed
+/// sequences: it must leave no trace of the face's earlier frame. `face()`
+/// at N gives a next crop (300 x 300 about (600, 400)) that differs from
+/// the detection crop, so a surviving slot would show in the crop handed
+/// to `run` and in smoothed points.
+#[test]
+fn clear_then_follow_in_one_frame_equals_a_follower_that_never_saw_the_face() {
+    let moved = shape([630.0, 400.0], 210.0, 200.0);
+
+    let mut a = following_one();
+    a.clear();
+    let mut out_a = blank();
+    let (outcome_a, crops_a) = step(
+        &mut a,
+        stamp(33),
+        &[&track(1)],
+        &[present(moved)],
+        &mut out_a,
+    );
+
+    let mut b = LandmarkFollower::new();
+    let mut out_b = blank();
+    let (outcome_b, crops_b) = step(
+        &mut b,
+        stamp(33),
+        &[&track(1)],
+        &[present(moved)],
+        &mut out_b,
+    );
+
+    // All three are compared before the one assertion, so a failure names
+    // each that differs: (crops handed to `run`, results, `out`).
+    let same = (
+        crops_a == crops_b && crops_b == [track_crop()],
+        outcome_a == outcome_b && outcome_b == Ok([DETECTED, None]),
+        out_a == out_b && out_b[0] == moved,
+    );
+    assert_eq!(same, (true, true, true));
+}
+
 #[test]
 fn a_face_that_is_not_a_target_in_a_frame_is_freed() {
     let mut follower = following_one();
