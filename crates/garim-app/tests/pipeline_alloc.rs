@@ -79,8 +79,14 @@ const WARM: u32 = 5;
 const LAST: u32 = 16;
 
 fn assert_no_allocation_between_readings(harness: &Harness) {
-    let inference = harness.detector.reading(LAST) - harness.detector.reading(WARM);
-    let output = harness.cover.reading(LAST) - harness.cover.reading(WARM);
+    assert_no_allocation_up_to(harness, LAST);
+}
+
+/// As [`assert_no_allocation_between_readings`], the count compared from
+/// frame `WARM` to frame `last`.
+fn assert_no_allocation_up_to(harness: &Harness, last: u32) {
+    let inference = harness.detector.reading(last) - harness.detector.reading(WARM);
+    let output = harness.cover.reading(last) - harness.cover.reading(WARM);
     assert_eq!(
         (inference, output),
         (0, 0),
@@ -210,16 +216,20 @@ fn the_loop_allocates_nothing_per_frame_under_the_mask_hold() {
     assert_no_allocation_between_readings(&harness);
 }
 
-/// Frame 4's run (the first) fails with `Retry`: counted, neutral. Frames
-/// 5 to 14 give landmarks; frame 15, 30 s after frame 4, fails with
-/// `Retry` again: forgiven, neutral. Frame 16 still runs, so the stage was
-/// not closed by mistake. The landmarker is built on frame 1, before the
-/// counted frames.
+/// Both failure branches that do not close fall inside the counted window
+/// (frames `WARM` to 18): frame 6's run fails with `Retry` (counted,
+/// neutral); frames 7 to 16 give landmarks; frame 17, more than 30 s after
+/// frame 6, fails with `Retry` again (forgiven, neutral). Frame 18 still
+/// runs, so the stage was not closed by mistake. The landmarker is built
+/// on frame 1, before the counted frames; the closing branch, which logs
+/// once, is not run.
 #[test]
 fn the_loop_allocates_nothing_per_frame_on_the_landmark_error_paths() {
+    const LAST_HERE: u32 = 18;
+    let failing = |n: u32| n == 6 || n == 17;
     let mut harness = Setup {
-        landmarks: script(|n| {
-            if n == 4 || n == 15 {
+        landmarks: script(move |n| {
+            if failing(n) {
                 LandmarkStep::Fail(POSE_RETRY)
             } else {
                 LandmarkStep::Present
@@ -231,18 +241,18 @@ fn the_loop_allocates_nothing_per_frame_on_the_landmark_error_paths() {
     }
     .start();
     harness.next();
-    for n in 1..=LAST {
-        let millis = if n < 15 {
+    for n in 1..=LAST_HERE {
+        let millis = if n < 17 {
             100 * u64::from(n)
         } else {
-            30_400 + 100 * u64::from(n - 15)
+            30_700 + 100 * u64::from(n - 17)
         };
         let sent = harness.send(n, millis);
-        assert_eq!(is_neutral(&sent), n == 4 || n == 15, "frame {n}");
+        assert_eq!(is_neutral(&sent), failing(n), "frame {n}");
     }
     assert_eq!(harness.landmarker.builds(), 1);
-    assert!(!harness.landmarker.crops_of(LAST).is_empty());
-    assert_no_allocation_between_readings(&harness);
+    assert!(!harness.landmarker.crops_of(LAST_HERE).is_empty());
+    assert_no_allocation_up_to(&harness, LAST_HERE);
 }
 
 /// The landmarker's build fails for good on frame 1; every counted frame

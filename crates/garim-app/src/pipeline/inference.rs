@@ -458,24 +458,27 @@ where
 
     /// The checks before the detector runs, in order: the frame's size,
     /// the detector (built when there is none and building is allowed), and
-    /// under the style the landmarker (likewise). `Ok(None)` off the style,
-    /// which forgives the landmark stage. `Err` is the frame's error:
-    /// another size, the detector's, or the landmarker's build that failed
-    /// on this frame (an error on the hot path, so the frame goes neutral).
+    /// under the style the landmarker (likewise). Every frame off the style
+    /// forgives the landmark stage, whatever its checks give, and is
+    /// `Ok(None)` when they pass. `Err` is the frame's error: another size,
+    /// the detector's, or the landmarker's build that failed on this frame
+    /// (an error on the hot path, so the frame goes neutral).
     fn ready_to_detect(
         &mut self,
         context: &Context,
         settings: Settings,
         stamp: FrameStamp,
     ) -> Result<Option<Ready>, StageError> {
+        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
+        if !styled {
+            self.landmarks.forgive();
+        }
         if stamp.size() != context.size {
             return Err(OTHER_SIZE);
         }
         let (now, timeout) = (stamp.time(), context.limits.capture_timeout);
         self.ensure_detector(now, timeout)?;
-        let styled = settings.render.mask_hold && settings.render.style == CoverStyle::Mask;
         if !styled {
-            self.landmarks.forgive();
             return Ok(None);
         }
         match self.landmarks.ensure(now, timeout) {
@@ -1265,6 +1268,8 @@ mod tests {
         fail: Option<StageError>,
         panic_in_run: bool,
         panic_in_frame_done: bool,
+        /// A face whose crop is centred left of this x is not present.
+        absent_left_of: f32,
     }
 
     impl Landmarks for Marks {
@@ -1288,7 +1293,7 @@ mod tests {
                     z: 0.0,
                 };
             }
-            Ok(5.0)
+            Ok(if x < self.absent_left_of { -5.0 } else { 5.0 })
         }
 
         fn frame_done(&mut self) {
@@ -1655,6 +1660,78 @@ mod tests {
             good: 7,
         };
         assert_eq!(stage.failures, kept);
+    }
+
+    /// The good frames counted after styled frames at 0 to `last` ms, 100 ms
+    /// apart, with the faces at `xs`, from a landmarker made by `make`.
+    /// `landmark_frame`'s `Ok(gave)` is read through its one consumer,
+    /// `Failures::good_frame`; the build on the first frame starts the
+    /// stretch at 0.
+    fn good_frames(make: MakeMarks, last: u64, xs: &[i32]) -> u8 {
+        let mut bench = Bench::styled();
+        bench.stages.landmarks.make = make;
+        for millis in (0..=last).step_by(100) {
+            assert_eq!(bench.frame(millis, xs), PolicyOutput::Covered);
+        }
+        bench.stages.landmarks.failures.good
+    }
+
+    #[test]
+    fn landmark_frame_gives_true_only_when_a_listed_face_gave_landmarks() {
+        let present: MakeMarks = || Ok(Marks::default());
+        // Frames 0 to 200 ms: the track is not confirmed, no target.
+        assert_eq!(good_frames(present, 200, &[FACE_1]), 0, "no target");
+        // Runs at 300 and 400 ms whose only face is not present.
+        let absent: MakeMarks = || {
+            Ok(Marks {
+                absent_left_of: f32::MAX,
+                ..Marks::default()
+            })
+        };
+        assert_eq!(good_frames(absent, 400, &[FACE_1]), 0, "not present");
+        // Face 1 not present, face 2 present, on the runs at 300 and 400 ms.
+        let one_of_two: MakeMarks = || {
+            Ok(Marks {
+                absent_left_of: 50.0,
+                ..Marks::default()
+            })
+        };
+        let good = good_frames(one_of_two, 400, &[FACE_1, FACE_2]);
+        assert_eq!(good, 2, "one of two faces gave landmarks");
+    }
+
+    /// Marks `bench`'s landmark stage as closed with a back-off and a count.
+    fn close_the_stage(bench: &mut Bench) {
+        let landmarks = &mut bench.stages.landmarks;
+        (landmarks.fatal, landmarks.backoff) = (true, Some((at(0), POSE_RESTART)));
+        landmarks.failures.count = GIVE_UP_AFTER;
+    }
+
+    fn forgiven(bench: &Bench) -> bool {
+        let landmarks = &bench.stages.landmarks;
+        !landmarks.fatal && landmarks.backoff.is_none() && landmarks.failures.count == 0
+    }
+
+    #[test]
+    fn a_frame_off_the_style_forgives_even_when_its_size_or_detector_fails() {
+        // Another size: the frame fails the size check.
+        let mut bench = Bench::new();
+        close_the_stage(&mut bench);
+        bench.context.size = FrameSize::new(64, 36).unwrap();
+        assert_eq!(bench.frame(0, &[FACE_1]), PolicyOutput::Neutral);
+        assert!(forgiven(&bench), "another size");
+        // No detector, and its build fails.
+        let mut bench = Bench::new();
+        close_the_stage(&mut bench);
+        bench.stages.make_detector = || {
+            Err(StageError {
+                stage: Stage::Detect,
+                recovery: Recovery::Restart,
+            })
+        };
+        let state = bench.deliver(0);
+        assert!(matches!(state, Some(super::InferenceState::Failed(_))));
+        assert!(forgiven(&bench), "no detector");
     }
 
     #[test]
