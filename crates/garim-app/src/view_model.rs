@@ -59,6 +59,8 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-face-lost-image",
     "state-strip-face-lost-frozen",
     "state-strip-face-lost-as-is",
+    "state-strip-mask-standing",
+    "state-strip-mask-blurred",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-stopped",
@@ -200,6 +202,37 @@ pub struct Facts {
     /// a choice that is no longer the stored one (`LoopView::camera_outdated`).
     /// No row reads it; Settings' note under the camera group does.
     pub camera_outdated: bool,
+    /// What the strip of [`Row::FaceCovered`] says about the picture on
+    /// screen. Set by the window's pass from that picture's own facts once
+    /// its [`MaskNoteClock`] lets the strip show; `None` with no picture,
+    /// while the clock holds the strip back, and on every row but
+    /// [`Row::FaceCovered`], which is the only row that reads it.
+    pub mask_note: Option<MaskNote>,
+}
+
+/// Why the picture on screen, under the face-covered row, is not the live
+/// masked picture. Neither changes the row, its badge or the tray: in such
+/// a picture every face detected in that frame was masked or blurred.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MaskNote {
+    /// The picture is a kept frame the cover sends again while the mask
+    /// cannot be placed.
+    Standing,
+    /// A face region of the picture is drawn as a blur under the mask
+    /// style: not masked yet. It says no cause, since the plan it is read
+    /// from does not.
+    Blurred,
+}
+
+impl MaskNote {
+    /// The Fluent identifier of the strip that says this note; takes no
+    /// argument.
+    pub const fn strip_id(self) -> &'static str {
+        match self {
+            MaskNote::Standing => "state-strip-mask-standing",
+            MaskNote::Blurred => "state-strip-mask-blurred",
+        }
+    }
 }
 
 /// What a failed start, not a loop that ended by itself, says about why
@@ -892,11 +925,8 @@ fn preview_strip(row: Row, facts: &Facts) -> Option<Message> {
         Row::NoCamera => plain("state-strip-no-camera"),
         Row::CameraFormatUnusable => plain("state-strip-camera-format"),
         Row::CoverNotStarted => plain("state-strip-cover-not-started"),
-        Row::FaceCovered
-        | Row::Resting
-        | Row::GarimCameraMissing
-        | Row::NoPerson
-        | Row::Preparing => None,
+        Row::FaceCovered => facts.mask_note.map(|note| Message::plain(note.strip_id())),
+        Row::Resting | Row::GarimCameraMissing | Row::NoPerson | Row::Preparing => None,
         // Drawn without a live picture by `picture_for`.
         Row::CameraPermissionOff
         | Row::CameraAccessAsking
@@ -1136,6 +1166,94 @@ impl StatusClock {
     }
 }
 
+/// How long the picture must have stood or been blurred under the mask
+/// style, with gaps shorter than [`MASK_NOTE_HIDE_DELAY`] merged, before
+/// [`Row::FaceCovered`] carries its strip. A 0.3 s still is ordinary under
+/// this style and must not raise a strip. AndroidX's
+/// `ContentLoadingProgressBar` waits 500 ms (`MIN_DELAY`) before it shows,
+/// for an action the user started; for a status Garim waits the 1 s that
+/// [`STALE_AFTER`] also uses (Nielsen's one-second limit).
+pub const MASK_NOTE_SHOW_DELAY: Duration = Duration::from_secs(1);
+
+/// How long the strip of [`Row::FaceCovered`] stays, with its last text,
+/// after the picture last stood or was blurred; a picture that stands or
+/// is blurred again within it cancels the hide. It bridges one-frame
+/// breaks inside a long episode, which the window, sampling the picture
+/// every 33 ms, sees or misses by chance; and it bounds how long a
+/// sentence about the picture may be stale. Jitsi Meet's connection
+/// indicator hides on a timer a relapse cancels, after 5 s; Garim takes
+/// 1 s because the sentence describes the current picture. The episode
+/// ends at the instant the strip is hidden: a gap in the condition of this
+/// long or longer ends it, so a picture that stands or is blurred again at
+/// that instant or later starts a new episode with its own show delay.
+pub const MASK_NOTE_HIDE_DELAY: Duration = Duration::from_secs(1);
+
+/// When the strip of [`Row::FaceCovered`] shows, from the picture's facts
+/// on each pass. Fed the time; reads no clock. One clock per loop and per
+/// picture: the window replaces it when the loop changes and when its
+/// picture is cleared.
+#[derive(Clone, Debug, Default)]
+pub struct MaskNoteClock {
+    episode: Option<MaskEpisode>,
+}
+
+/// One episode of the condition: when it began, when it last held, and
+/// what it said then.
+#[derive(Clone, Copy, Debug)]
+struct MaskEpisode {
+    start: Instant,
+    last_true: Instant,
+    note: MaskNote,
+}
+
+impl MaskNoteClock {
+    /// Records what the picture drawn at `now` under `row` says (`None`:
+    /// it neither stands nor is blurred) and returns the note to show: the
+    /// latest condition's, once the condition, gaps shorter than
+    /// [`MASK_NOTE_HIDE_DELAY`] merged, has held for
+    /// [`MASK_NOTE_SHOW_DELAY`], and until [`MASK_NOTE_HIDE_DELAY`] after
+    /// it last held. A condition that returns [`MASK_NOTE_HIDE_DELAY`] or
+    /// more after it last held starts a new episode. Any row but [`Row::FaceCovered`] clears the clock and
+    /// shows none. A `now` earlier than an instant already seen counts as
+    /// that instant.
+    pub fn seen(
+        &mut self,
+        row: Row,
+        condition: Option<MaskNote>,
+        now: Instant,
+    ) -> Option<MaskNote> {
+        if row != Row::FaceCovered {
+            self.episode = None;
+            return None;
+        }
+        if let Some(note) = condition {
+            match &mut self.episode {
+                Some(episode)
+                    if now.saturating_duration_since(episode.last_true) < MASK_NOTE_HIDE_DELAY =>
+                {
+                    episode.last_true = now;
+                    episode.note = note;
+                }
+                _ => {
+                    self.episode = Some(MaskEpisode {
+                        start: now,
+                        last_true: now,
+                        note,
+                    });
+                }
+            }
+        }
+        let episode = self.episode?;
+        // Counted to the last time the condition held, not to `now`: an
+        // episode that ended before the delay ran out raises no strip in
+        // the gap after it.
+        let lasted =
+            episode.last_true.saturating_duration_since(episode.start) >= MASK_NOTE_SHOW_DELAY;
+        let fresh = now.saturating_duration_since(episode.last_true) < MASK_NOTE_HIDE_DELAY;
+        (lasted && fresh).then_some(episode.note)
+    }
+}
+
 /// Whether the loop whose status is `status` is live, given that its
 /// composed-frame count has stood still for `still_for` (from
 /// [`StatusClock::seen`]). `None` is no loop. A loop whose last composed
@@ -1208,6 +1326,7 @@ mod tests {
             cameras_listed: 0,
             chosen_camera_not_found: false,
             camera_outdated: false,
+            mask_note: None,
         }
     }
 
@@ -1247,9 +1366,19 @@ mod tests {
         }
     }
 
-    /// Facts that reach every row, with and without app names; the i18n and
-    /// font tests format their views.
+    /// The views of [`one_facts_per_row`]; the i18n and font tests format
+    /// them.
     pub(super) fn one_view_per_row() -> Vec<StateView> {
+        one_facts_per_row()
+            .iter()
+            .map(|(facts, camera_group)| window_view(facts, *camera_group))
+            .collect()
+    }
+
+    /// Facts that reach every row, with and without app names, each with
+    /// whether Settings' camera group is shown; a face-covered picture also
+    /// with each mask note, so every strip is reached.
+    fn one_facts_per_row() -> Vec<(Facts, bool)> {
         let mut views = Vec::new();
         for name in [None, Some(app("Zoom"))] {
             let base = Facts {
@@ -1338,12 +1467,18 @@ mod tests {
                 picture: Some(PolicyOutput::Neutral),
                 ..base.clone()
             });
+            for note in [MaskNote::Standing, MaskNote::Blurred] {
+                all.push(Facts {
+                    mask_note: Some(note),
+                    ..base.clone()
+                });
+            }
             all.extend(recovery_facts(&base));
-            views.extend(all.iter().map(|facts| window_view(facts, false)));
+            views.extend(all.into_iter().map(|facts| (facts, false)));
             // The camera-format row with the camera group shown offers
             // 카메라 선택.
             let format = names_of(&base, failed_start(StartFailure::CameraFormat));
-            views.push(window_view(&format, true));
+            views.push((format, true));
         }
         views
     }
@@ -2760,6 +2895,8 @@ mod tests {
                 // Swept with the camera rows in `recovery_sweep`.
                 chosen_camera_not_found: false,
                 camera_outdated: false,
+                // Changes the face-covered strip only; swept on its own.
+                mask_note: None,
             }
         })
     }
@@ -3020,6 +3157,14 @@ mod tests {
             for camera_group in [false, true] {
                 returned.add_view(&window_view(&input, camera_group));
             }
+        }
+        // The mask notes are set by the window's clock, not swept above.
+        for note in [MaskNote::Standing, MaskNote::Blurred] {
+            let input = Facts {
+                mask_note: Some(note),
+                ..facts()
+            };
+            returned.add_view(&window_view(&input, false));
         }
         // No identifier comes both with and without a name, and the list
         // holds exactly the identifiers returned and the close label, each
@@ -3980,6 +4125,7 @@ mod tests {
                 cameras_listed: 0,
                 chosen_camera_not_found,
                 camera_outdated: false,
+                mask_note: None,
             }
         })
     }
@@ -4449,5 +4595,208 @@ mod tests {
         // A new loop counts from zero again.
         assert_eq!(clock.seen(1, start + OVER + OVER), Duration::ZERO);
         assert_eq!(clock.seen(1, start + OVER + OVER + OVER), OVER);
+    }
+
+    // The mask note's strip clock.
+
+    const STANDING: Option<MaskNote> = Some(MaskNote::Standing);
+    const BLURRED: Option<MaskNote> = Some(MaskNote::Blurred);
+
+    /// A clock and the instant its milliseconds count from.
+    fn note_clock() -> (MaskNoteClock, Instant) {
+        (MaskNoteClock::default(), Instant::now())
+    }
+
+    /// Feeds `condition` under the face-covered row at each of `millis`
+    /// after `start`, and returns what the last one showed.
+    fn feed(
+        clock: &mut MaskNoteClock,
+        start: Instant,
+        condition: Option<MaskNote>,
+        millis: impl IntoIterator<Item = u64>,
+    ) -> Option<MaskNote> {
+        let mut shown = None;
+        for ms in millis {
+            let now = start + Duration::from_millis(ms);
+            shown = clock.seen(Row::FaceCovered, condition, now);
+        }
+        shown
+    }
+
+    #[test]
+    fn no_strip_before_the_episode_has_lasted_one_second() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(feed(&mut clock, start, STANDING, [0, 500, 999]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [1000]), STANDING);
+    }
+
+    #[test]
+    fn a_switch_between_standing_and_blurred_does_not_restart_the_show_delay() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=600).step_by(100)),
+            None
+        );
+        assert_eq!(
+            feed(&mut clock, start, BLURRED, (700..=999).step_by(100)),
+            None
+        );
+        assert_eq!(feed(&mut clock, start, BLURRED, [999]), None);
+        assert_eq!(feed(&mut clock, start, BLURRED, [1000]), BLURRED);
+    }
+
+    #[test]
+    fn gaps_under_one_second_are_merged_before_the_strip_shows() {
+        let (mut clock, start) = note_clock();
+        // 0.3 s on, 0.1 s off, sampled every 0.1 s.
+        let mut last = None;
+        for ms in (0..=900).step_by(100) {
+            let condition = if ms % 400 == 300 { None } else { STANDING };
+            last = feed(&mut clock, start, condition, [ms]);
+        }
+        assert_eq!(last, None);
+        assert_eq!(feed(&mut clock, start, STANDING, [1000]), STANDING);
+    }
+
+    #[test]
+    fn a_gap_of_one_second_or_more_starts_a_new_episode() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, STANDING, (0..=500).step_by(100));
+        feed(&mut clock, start, None, [1000, 1499]);
+        // Exactly one second after the condition last held: a new episode.
+        assert_eq!(feed(&mut clock, start, STANDING, [1500]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [2499]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [2500]), STANDING);
+        // A gap of 999 ms is merged into the episode.
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, STANDING, (0..=500).step_by(100));
+        assert_eq!(feed(&mut clock, start, STANDING, [1499]), STANDING);
+    }
+
+    #[test]
+    fn a_sample_at_the_hide_instant_does_not_bring_the_strip_back() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=2000).step_by(100)),
+            STANDING
+        );
+        assert_eq!(feed(&mut clock, start, None, [2500, 2999]), STANDING);
+        // At exactly the hide instant: hidden, and a true sample at that
+        // same instant starts a new episode instead of reviving the old.
+        let mut hidden = clock.clone();
+        assert_eq!(feed(&mut hidden, start, None, [3000]), None);
+        assert_eq!(feed(&mut hidden, start, STANDING, [3000]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [3000]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [3500, 3999]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [4000]), STANDING);
+    }
+
+    #[test]
+    fn strip_stays_until_one_second_after_the_condition_last_held() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=900).step_by(100)),
+            None
+        );
+        for ms in (1000..=5000).step_by(100) {
+            assert_eq!(feed(&mut clock, start, STANDING, [ms]), STANDING, "{ms}");
+        }
+        assert_eq!(feed(&mut clock, start, None, [5100, 5500, 5900]), STANDING);
+        assert_eq!(feed(&mut clock, start, None, [6000]), None);
+    }
+
+    #[test]
+    fn a_relapse_within_the_hide_delay_keeps_the_strip() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, STANDING, (0..=2000).step_by(100));
+        assert_eq!(feed(&mut clock, start, None, [2500, 2900]), STANDING);
+        assert_eq!(feed(&mut clock, start, BLURRED, [2950]), BLURRED);
+        assert_eq!(feed(&mut clock, start, None, [3500, 3949]), BLURRED);
+        assert_eq!(feed(&mut clock, start, None, [3950]), None);
+    }
+
+    #[test]
+    fn strip_goes_at_once_when_the_row_leaves_face_covered() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=1500).step_by(100)),
+            STANDING
+        );
+        let now = start + Duration::from_millis(1533);
+        for row in ROWS.into_iter().filter(|row| *row != Row::FaceCovered) {
+            let mut left = clock.clone();
+            assert_eq!(left.seen(row, STANDING, now), None, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_clock_restarts_when_the_row_returns_to_face_covered() {
+        let (mut clock, start) = note_clock();
+        feed(&mut clock, start, STANDING, (0..=1500).step_by(100));
+        let away = start + Duration::from_millis(1533);
+        assert_eq!(clock.seen(Row::NoPerson, None, away), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [1566, 2000, 2565]), None);
+        assert_eq!(feed(&mut clock, start, STANDING, [2566]), STANDING);
+    }
+
+    #[test]
+    fn the_text_changes_from_standing_to_blurred_in_place_at_the_bound() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=999).step_by(111)),
+            None
+        );
+        assert_eq!(feed(&mut clock, start, BLURRED, [1000]), BLURRED);
+        assert_eq!(feed(&mut clock, start, STANDING, [1033]), STANDING);
+        assert_eq!(feed(&mut clock, start, BLURRED, [1066]), BLURRED);
+        // During the hide the last text stays.
+        assert_eq!(feed(&mut clock, start, None, [2065]), BLURRED);
+        assert_eq!(feed(&mut clock, start, None, [2066]), None);
+    }
+
+    #[test]
+    fn a_stand_shorter_than_one_second_shows_no_strip() {
+        let (mut clock, start) = note_clock();
+        assert_eq!(
+            feed(&mut clock, start, STANDING, (0..=900).step_by(100)),
+            None
+        );
+        for ms in [1000, 1500, 1900, 2500] {
+            assert_eq!(feed(&mut clock, start, None, [ms]), None, "{ms}");
+        }
+    }
+
+    #[test]
+    fn badge_and_tray_are_unchanged_by_stood_and_blurred() {
+        let mut rows = Vec::new();
+        for (input, camera_group) in one_facts_per_row() {
+            let without = window_view(&input, camera_group);
+            rows.push(without.row);
+            for note in [MaskNote::Standing, MaskNote::Blurred] {
+                let with = Facts {
+                    mask_note: Some(note),
+                    ..input.clone()
+                };
+                let shown = window_view(&with, camera_group);
+                assert_eq!(shown.row, without.row, "{input:?}");
+                assert_eq!(shown.badge, without.badge, "{input:?}");
+                assert_eq!(shown.tone, without.tone, "{input:?}");
+                assert_eq!(shown.action, without.action, "{input:?}");
+                for wanted in [false, true] {
+                    let tray = tray::tray_view(&with, wanted);
+                    assert_eq!(tray, tray::tray_view(&input, wanted), "{input:?}");
+                }
+                if without.row == Row::FaceCovered {
+                    let strip = Message::plain(note.strip_id());
+                    assert_eq!(shown.picture, Picture::Preview { strip: Some(strip) });
+                    assert!(!strip_can_close(shown.row));
+                } else {
+                    assert_eq!(shown.picture, without.picture, "{input:?}");
+                }
+            }
+        }
+        for row in ROWS {
+            assert!(rows.contains(&row), "{row:?} is not reached");
+        }
     }
 }

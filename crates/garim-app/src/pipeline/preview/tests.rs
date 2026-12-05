@@ -239,6 +239,33 @@ fn a_blank_picture_says_neutral() {
     );
 }
 
+/// The window's facts of a picture copy its two flags, each into its own
+/// field, through `PictureFacts::of` and through `PreviewTexture::show`
+/// (an egui context with no painter is enough for an upload).
+#[test]
+fn picture_facts_copy_stood_and_blurred_from_the_image() {
+    use crate::window::picture::{PictureFacts, PreviewTexture};
+    let ctx = egui::Context::default();
+    for (stood, blurred) in [(true, false), (false, true)] {
+        let mut image = PreviewImage::blank(size()).unwrap();
+        image.policy = PolicyOutput::Covered;
+        image.stood = stood;
+        image.blurred = blurred;
+        let facts = PictureFacts::of(&image);
+        let expected = PictureFacts {
+            policy: PolicyOutput::Covered,
+            stood,
+            blurred,
+        };
+        assert_eq!(facts, expected);
+        let mut texture = PreviewTexture::new();
+        texture.show(&ctx, &image);
+        assert_eq!(texture.facts(), Some(expected));
+    }
+    let mut painted = ctx.run_ui(egui::RawInput::default(), |_| {});
+    painted.textures_delta.clear();
+}
+
 #[test]
 fn the_stopper_ends_copies_while_the_reader_is_held() {
     let (mut tap, mut reader) = wanted_pair();

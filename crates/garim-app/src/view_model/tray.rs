@@ -236,6 +236,7 @@ mod tests {
             cameras_listed: 0,
             chosen_camera_not_found: false,
             camera_outdated: false,
+            mask_note: None,
         }
     }
 
@@ -691,6 +692,7 @@ mod tests {
                 cameras_listed: 0,
                 chosen_camera_not_found: false,
                 camera_outdated: false,
+                mask_note: None,
             };
             (facts, pick(&[false, true], &mut i))
         })

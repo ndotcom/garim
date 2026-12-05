@@ -828,6 +828,7 @@ fn covered_facts() -> Facts {
         cameras_listed: 0,
         chosen_camera_not_found: false,
         camera_outdated: false,
+        mask_note: None,
     }
 }
 
