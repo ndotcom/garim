@@ -32,10 +32,16 @@ use std::cell::Cell;
 use std::path::Path;
 
 use common::{Background, Style, detector_with, frame_at, library_path, scene, uniform};
-use garim_core::{MESH_POINTS, MeshPoint};
+use garim_core::test_support::fixed_generation;
+use garim_core::{
+    CaptureTime, FaceLandmarks, FaceTrack, FrameStamp, LandmarkPoint, MESH_POINTS, MeshPoint,
+    Observation, PixelRect, TrackId,
+};
 use garim_vision::hooks::Stages;
 use garim_vision::runtime::onnx_runtime;
-use garim_vision::{DetectionRule, FaceTracker, LandmarkCrop, Landmarker};
+use garim_vision::{
+    DetectionRule, FaceTracker, Followed, LandmarkCrop, LandmarkFollower, Landmarker, MAX_FOLLOWED,
+};
 
 /// Not counting.
 const OFF: usize = 0;
@@ -222,4 +228,138 @@ fn landmarks_do_not_allocate_outside_the_run() {
         assert_eq!(around, (0, 0), "landmarks outside the run");
         assert_eq!(inside, ORT_PER_LANDMARK_RUN, "the run");
     }
+}
+
+/// A detected track `id` with an upright box at `x`.
+fn upright_track(id: u32, x: i32) -> FaceTrack {
+    let point = |x, y| LandmarkPoint { x, y };
+    let landmarks = FaceLandmarks {
+        right_eye: point(x + 60, 380),
+        left_eye: point(x + 140, 380),
+        nose_tip: point(x + 100, 420),
+        mouth_right: point(x + 70, 460),
+        mouth_left: point(x + 130, 460),
+    };
+    let rect = PixelRect {
+        x,
+        y: 300,
+        width: 200,
+        height: 240,
+    };
+    FaceTrack::new(TrackId(id), rect, 0.9, Observation::Detected(landmarks)).unwrap()
+}
+
+/// 478 points of a face about (`x`, 400): a grid 200 px wide and high.
+fn face_points(x: f32) -> [MeshPoint; MESH_POINTS] {
+    let mut points = [MeshPoint {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }; MESH_POINTS];
+    for (k, p) in points.iter_mut().enumerate() {
+        p.x = x - 100.0 + 200.0 * (k % 22) as f32 / 21.0;
+        p.y = 300.0 + 200.0 * (k / 22) as f32 / 21.0;
+    }
+    points
+}
+
+/// The tracking with a scripted run in place of the model: every path of
+/// `follow` and `clear` allocates nothing once the follower is made.
+#[test]
+fn landmark_tracking_does_not_allocate_outside_the_run() {
+    let grey = uniform(128, (64, 64));
+    let stamp = |generation: u64, millis: u64| -> FrameStamp {
+        let time = CaptureTime::from_duration(std::time::Duration::from_millis(millis));
+        grey.frame(fixed_generation(generation), millis, time)
+            .stamp()
+    };
+    let (a, b) = (upright_track(1, 400), upright_track(2, 800));
+    let (face_a, face_b) = (face_points(500.0), face_points(900.0));
+    // The depth of point 0 jumping from -MAX to +MAX overflows the filter's
+    // speed: the face restarts at the raw points.
+    let (mut deep_a, mut high_a) = (face_a, face_a);
+    deep_a[0].z = -f32::MAX;
+    high_a[0].z = f32::MAX;
+    let mut follower = LandmarkFollower::new();
+    let mut out = [[face_a[0]; MESH_POINTS]; MAX_FOLLOWED];
+    // Each frame: generation, time, targets, what the runs answer, and the
+    // outcome expected.
+    let frames: [(u64, u64, &[&FaceTrack], Run, Expect); 13] = [
+        (1, 0, &[&a], Run::Present, Expect::Found),   // a new face
+        (1, 33, &[&a], Run::Present, Expect::Found),  // tracked
+        (1, 66, &[&a], Run::Lost, Expect::Lost),      // a loss
+        (1, 99, &[&a], Run::Present, Expect::Found),  // a new start
+        (2, 132, &[&a], Run::Present, Expect::Found), // a generation change
+        (2, 165, &[&a, &b], Run::Present, Expect::Found), // two faces
+        (2, 198, &[&b], Run::Present, Expect::Found), // a freed face
+        (2, 231, &[&a, &a], Run::Present, Expect::Failed), // a repeated target
+        (2, 264, &[&a, &b], Run::Fails, Expect::Failed), // a failed run
+        (2, 297, &[&a], Run::Deep, Expect::Found),    // depth at -MAX
+        (2, 330, &[&a], Run::High, Expect::Found),    // a non-finite restart
+        (2, 363, &[&a], Run::Present, Expect::Found), // tracked after it
+        (2, 396, &[&a, &b], Run::Present, Expect::Found), // after `clear`
+    ];
+    let [around, _] = allocations_in(|| {
+        for (n, (generation, millis, targets, run, expect)) in frames.iter().enumerate() {
+            if n == 12 {
+                follower.clear();
+            }
+            let mut call = 0;
+            let outcome = follower.follow(
+                stamp(*generation, *millis),
+                targets,
+                |_, points| {
+                    call += 1;
+                    *points = match run {
+                        Run::Deep => deep_a,
+                        Run::High => high_a,
+                        _ if call == 2 => face_b,
+                        _ => face_a,
+                    };
+                    match run {
+                        Run::Lost => Ok(-3.0),
+                        Run::Fails => Err(garim_core::StageError {
+                            stage: garim_core::Stage::Pose,
+                            recovery: garim_core::Recovery::Retry,
+                        }),
+                        _ => Ok(3.0),
+                    }
+                },
+                &mut out,
+            );
+            let found = match outcome {
+                Err(_) => Expect::Failed,
+                Ok([Some(Followed::NotPresent), _]) => Expect::Lost,
+                Ok(_) => Expect::Found,
+            };
+            assert!(found == *expect, "frame {n}");
+        }
+    });
+    assert_eq!(around, (0, 0), "the tracking");
+}
+
+/// What the scripted run answers in a frame of the allocation test.
+#[derive(Clone, Copy)]
+enum Run {
+    /// Present, with an ordinary face.
+    Present,
+    /// Not present.
+    Lost,
+    /// An error.
+    Fails,
+    /// Present, the depth of point 0 at -MAX.
+    Deep,
+    /// Present, the depth of point 0 at +MAX.
+    High,
+}
+
+/// The outcome expected of a frame of the allocation test.
+#[derive(Clone, Copy, PartialEq)]
+enum Expect {
+    /// `Ok`, landmarks for the first target.
+    Found,
+    /// `Ok`, `NotPresent` for the first target.
+    Lost,
+    /// `Err`.
+    Failed,
 }
