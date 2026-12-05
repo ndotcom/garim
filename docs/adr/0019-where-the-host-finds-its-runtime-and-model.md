@@ -127,6 +127,13 @@ The packaging scripts carry the file from the slice that first loads it;
 until then nothing is added to a package. Accepted with ADR-0024
 (maintainer, 2026-12-05).
 
+Note, 2026-12-05 (the coordinator; wording to be reviewed by the
+maintainer): "the slice that first loads it" is slice S1d as a whole. It
+is built as two pull requests: the first makes the host able to find,
+check and build the landmark model (only the self-check builds it) and
+changes the packaging with it; the second makes the loop use it. No
+release is cut between the two.
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:
