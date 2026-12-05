@@ -117,6 +117,16 @@ turns the start by a reader on and removes it when they turn it off
 user's entry behind, which starts nothing once the helper's program is
 gone (`TryExec`).
 
+## Amendment, 2026-12-05: the landmark model (ADR-0024)
+
+The face landmark model that ADR-0024 adds is found and checked as the
+detector's model is: it lies beside it in the installation, at the place
+this ADR fixes for models, and the host refuses a file whose hash differs
+from the one compiled in from `models/MANIFEST.toml` before it is used.
+The packaging scripts carry the file from the slice that first loads it;
+until then nothing is added to a package. Accepted with ADR-0024
+(maintainer, 2026-12-05).
+
 ## More Information
 
 Relates to ADR-0003, ADR-0007, ADR-0009, ADR-0018 (proposed). Sources:

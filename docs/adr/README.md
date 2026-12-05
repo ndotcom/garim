@@ -29,3 +29,4 @@ the `/adr` skill.
 | [0021](0021-windows-transport-shared-section-polled.md) | Windows transport: a read-only shared section of three frame slots that the filter polls, and a table of readers | accepted |
 | [0022](0022-linux-virtual-camera-on-v4l2loopback.md) | The Linux virtual camera is a v4l2loopback device the host writes, held by a small helper when the host is not running | accepted |
 | [0023](0023-the-loop-composes-and-previews-where-no-virtual-camera-is-fed.md) | Where no virtual camera is being fed, the loop still composes and previews | accepted |
+| [0024](0024-a-landmark-model-converted-by-garim-and-mediapipes-pose-solver.md) | A face landmark model converted by Garim from Google's Face Landmarker, and MediaPipe's pose solver ported to Rust | accepted |
