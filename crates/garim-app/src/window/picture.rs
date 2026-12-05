@@ -17,7 +17,7 @@
 //! `src/image.rs`). Once it is painted, `Arc::get_mut` succeeds and the same
 //! pixels are written again; while egui still holds them, the new picture
 //! is skipped and the previous one stays with its own facts (policy,
-//! stood, blurred), so no second image is allocated and the facts always
+//! stood, mask hint), so no second image is allocated and the facts always
 //! describe the pixels on screen.
 //!
 //! Invariants:
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 use garim_core::PolicyOutput;
 
-use crate::pipeline::PreviewImage;
+use crate::pipeline::{MaskHint, PreviewImage};
 
 /// Converts BGRA rows (each `4 * width` bytes) into RGBA pixels, row by
 /// row, and returns how many pixels the rows held. Alpha is not read: the
@@ -55,16 +55,16 @@ pub fn bgra_rows_to_rgba<'a>(rows: impl Iterator<Item = &'a [u8]>, out: &mut [Co
 
 /// What the pipeline said about one preview picture, copied with its
 /// pixels ([`PreviewImage::policy`], [`PreviewImage::stood`],
-/// [`PreviewImage::blurred`]).
+/// [`PreviewImage::mask_hint`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PictureFacts {
     /// The policy of the frame the picture was copied from.
     pub policy: PolicyOutput,
     /// The picture is a kept frame sent again, not its own capture.
     pub stood: bool,
-    /// A face region of the picture was drawn as a blur under the mask
-    /// style (not masked yet).
-    pub blurred: bool,
+    /// Whether a face region of the picture was drawn as a blur under the
+    /// mask style, and whether masks were unavailable for that frame.
+    pub mask_hint: MaskHint,
 }
 
 impl PictureFacts {
@@ -73,7 +73,7 @@ impl PictureFacts {
         PictureFacts {
             policy: from.policy(),
             stood: from.stood(),
-            blurred: from.blurred(),
+            mask_hint: from.mask_hint(),
         }
     }
 
@@ -83,7 +83,7 @@ impl PictureFacts {
         PictureFacts {
             policy,
             stood: false,
-            blurred: false,
+            mask_hint: MaskHint::NoBlur,
         }
     }
 }
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(texture.facts(), Some(stood));
         // egui still holds the image: the picture and its facts are skipped.
         let blurred = PictureFacts {
-            blurred: true,
+            mask_hint: MaskHint::Blurred,
             ..PictureFacts::live(COVERED)
         };
         texture.upload(&ctx, [2, 2], rows(), blurred);

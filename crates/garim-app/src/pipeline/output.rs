@@ -32,14 +32,14 @@ use std::time::Duration;
 
 use garim_capture::output_for;
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverPlan, CoverStyle, FaceLostSetting, Fallback, FrameMut,
-    OutputFrame, PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
+    CaptureTime, Cover, CoverInput, CoverStyle, FaceLostSetting, Fallback, FrameMut, OutputFrame,
+    PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
-use super::preview::PreviewTap;
+use super::preview::{MaskHint, PreviewTap};
 use super::status::{InferenceState, Timing};
 use super::{Context, Limits, Settings, catch};
 
@@ -63,25 +63,33 @@ impl Seen {
     }
 }
 
-/// Whether `frame` drew a face region as a blur under the health-mask
-/// style, for the window's hint (`PreviewImage::blurred`): a covering frame
-/// that did not stand, a cover built with the hold's effective switch on
-/// (`render`, the settings the cover was built for, never the pair's: a
+/// The window's hint for `frame` (`PreviewImage::mask_hint`). A face region
+/// was drawn as a blur under the health-mask style when the frame covers
+/// and did not stand, the cover was built with the hold's effective switch
+/// on (`render`, the settings the cover was built for, never the pair's: a
 /// pair planned under the mask style and drawn after a change of style is
-/// drawn in the new style), and a region the plan draws `Blur`. Read from
-/// the plan, which render obeys with the switch on; scans the regions in
-/// place.
-fn drew_blur(frame: &OutputFrame<'_>, plan: &CoverPlan, render: RenderSettings) -> bool {
-    matches!(
+/// drawn in the new style), and the plan draws a region `Blur`; read from
+/// the plan, which render obeys with the switch on, scanning the regions in
+/// place. Such a frame is [`MaskHint::Unavailable`] when the pair says the
+/// landmark stage was closed for it, else [`MaskHint::Blurred`]; any other
+/// frame is [`MaskHint::NoBlur`].
+fn mask_hint(frame: &OutputFrame<'_>, pair: &Pair, render: RenderSettings) -> MaskHint {
+    let drew_blur = matches!(
         frame.policy(),
         PolicyOutput::Covered | PolicyOutput::Holding
     ) && !frame.stood()
         && render.mask_hold
         && render.style == CoverStyle::Mask
-        && plan
+        && pair
+            .plan
             .regions()
             .iter()
-            .any(|region| region.draw() == RegionDraw::Blur)
+            .any(|region| region.draw() == RegionDraw::Blur);
+    match (drew_blur, pair.masks_unavailable) {
+        (false, _) => MaskHint::NoBlur,
+        (true, false) => MaskHint::Blurred,
+        (true, true) => MaskHint::Unavailable,
+    }
 }
 
 /// Reported for a cover whose build failed with `Fatal` and is not tried
@@ -707,7 +715,7 @@ where
                 let id = loan.id();
                 let frame = output_for(&pair.frame, &pair.plan, &context.policy, &mut fresh, loan);
                 if let Some(tap) = preview {
-                    tap.offer(&frame, drew_blur(&frame, &pair.plan, render));
+                    tap.offer(&frame, mask_hint(&frame, pair, render));
                 }
                 let proof = frame.publish(id).ok()?;
                 seen = Some(Seen::of(&proof));
@@ -786,7 +794,7 @@ where
             let id = loan.id();
             let frame = OutputFrame::neutral(loan);
             if let Some(tap) = preview {
-                tap.offer(&frame, false);
+                tap.offer(&frame, MaskHint::NoBlur);
             }
             let proof = frame.publish(id).ok()?;
             seen = Some(Seen::of(&proof));
@@ -870,7 +878,7 @@ mod tests {
         too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
-    use crate::pipeline::preview::{self, PreviewReader, PreviewTap};
+    use crate::pipeline::preview::{self, MaskHint, PreviewReader, PreviewTap};
     use crate::pipeline::{Context, Limits, Settings, Shared, lock};
 
     const SEND_FAILED: StageError = StageError {
@@ -1109,6 +1117,7 @@ mod tests {
             captured: at(0),
             settings: settings(),
             epoch: 0,
+            masks_unavailable: false,
         };
         output.send_pair(&context, &pair);
         let status = lock(&context.shared.status).0;
@@ -1185,6 +1194,7 @@ mod tests {
             captured: at(0),
             settings: settings(),
             epoch: 0,
+            masks_unavailable: false,
         }
     }
 
@@ -1344,9 +1354,12 @@ mod tests {
         assert_eq!(lock(&context.shared.status).0.timing.resent, 1);
     }
 
-    /// What the window is handed: `(stood, blurred)` of the newest picture.
-    fn facts(reader: &mut PreviewReader) -> Option<(bool, bool)> {
-        reader.take().map(|image| (image.stood(), image.blurred()))
+    /// What the window is handed: `(stood, mask_hint)` of the newest
+    /// picture.
+    fn facts(reader: &mut PreviewReader) -> Option<(bool, MaskHint)> {
+        reader
+            .take()
+            .map(|image| (image.stood(), image.mask_hint()))
     }
 
     fn wanted(size: FrameSize) -> (PreviewTap, PreviewReader) {
@@ -1363,18 +1376,20 @@ mod tests {
         let mut output = started(&context, || StandWhenAsked, Some(tap));
         let mut frames = Frames::new(size);
         output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
-        assert_eq!(facts(&mut reader), Some((true, false)));
+        assert_eq!(facts(&mut reader), Some((true, NO_BLUR)));
         output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, false));
-        assert_eq!(facts(&mut reader), Some((false, false)));
+        assert_eq!(facts(&mut reader), Some((false, NO_BLUR)));
         let (tap, mut reader) = wanted(size);
         let mut live = started(&context, || NoDraw, Some(tap));
         live.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
         assert_eq!(
             facts(&mut reader),
-            Some((false, false)),
+            Some((false, NO_BLUR)),
             "a request drawn live"
         );
     }
+
+    const NO_BLUR: MaskHint = MaskHint::NoBlur;
 
     /// Fails every draw, so `compose` seals the frame neutral.
     struct FailsToDraw;
@@ -1400,11 +1415,21 @@ mod tests {
         Settings { render, ..current }
     }
 
-    /// Blurred only when the settings the cover is built for (those
+    /// A blur hint only when the settings the cover is built for (those
     /// current when drawn, not the pair's) have the mask style's hold on,
-    /// the frame did not stand, and a region was planned as a blur.
+    /// the frame did not stand, and a region was planned as a blur: then
+    /// `Unavailable` when the pair says the landmark stage is closed, else
+    /// `Blurred`. Every other case is the no-blur value whatever the flag.
     #[test]
-    fn preview_image_carries_blurred_only_under_the_covers_own_mask_switch() {
+    fn the_mask_hint_is_blurred_or_unavailable_only_with_a_blur_drawn_under_the_covers_own_switch()
+    {
+        assert_mask_hints(false, MaskHint::Blurred);
+        assert_mask_hints(true, MaskHint::Unavailable);
+    }
+
+    /// The cases of the mask-hint test with pairs whose flag is `closed`;
+    /// `blurred` is the hint of a frame drawn with a blur under the switch.
+    fn assert_mask_hints(closed: bool, blurred: MaskHint) {
         let size = FrameSize::new(64, 48).unwrap();
         let context = context(size);
         let (tap, mut reader) = wanted(size);
@@ -1413,6 +1438,7 @@ mod tests {
         let mask = with_cover(CoverStyle::Mask, true);
         let blur_pair = |frames: &mut Frames, stand: bool| Pair {
             settings: mask,
+            masks_unavailable: closed,
             ..pair_of(frames, RegionDraw::Blur, stand)
         };
         let send = |output: &mut Output<_, _, _>, current: Settings, pair: &Pair| {
@@ -1420,29 +1446,27 @@ mod tests {
             output.send_pair(&context, pair);
         };
         send(&mut output, mask, &blur_pair(&mut frames, false));
-        assert_eq!(facts(&mut reader), Some((false, true)), "the switch on");
+        assert_eq!(facts(&mut reader), Some((false, blurred)), "the switch on");
         let emoji = with_cover(CoverStyle::Emoji, true);
         send(&mut output, emoji, &blur_pair(&mut frames, false));
-        assert_eq!(facts(&mut reader), Some((false, false)), "another style");
+        assert_eq!(facts(&mut reader), Some((false, NO_BLUR)), "another style");
         let off = with_cover(CoverStyle::Mask, false);
         send(&mut output, off, &blur_pair(&mut frames, false));
-        assert_eq!(facts(&mut reader), Some((false, false)), "the hold off");
+        assert_eq!(facts(&mut reader), Some((false, NO_BLUR)), "the hold off");
         let as_style = Pair {
             settings: mask,
+            masks_unavailable: closed,
             ..pair_of(&mut frames, RegionDraw::AsStyle, false)
         };
         send(&mut output, mask, &as_style);
-        assert_eq!(facts(&mut reader), Some((false, false)), "no blur region");
+        assert_eq!(facts(&mut reader), Some((false, NO_BLUR)), "no blur region");
         send(&mut output, mask, &blur_pair(&mut frames, true));
-        assert_eq!(facts(&mut reader), Some((true, false)), "a stood frame");
+        assert_eq!(facts(&mut reader), Some((true, NO_BLUR)), "a stood frame");
         send(&mut output, mask, &blur_pair(&mut frames, false));
-        assert_eq!(facts(&mut reader), Some((false, true)));
+        assert_eq!(facts(&mut reader), Some((false, blurred)));
         output.send_neutral(&context);
-        assert_eq!(
-            facts(&mut reader),
-            Some((false, false)),
-            "the neutral frame"
-        );
+        let neutral = facts(&mut reader);
+        assert_eq!(neutral, Some((false, NO_BLUR)), "the neutral frame");
         let (tap, mut reader) = wanted(size);
         let mut failing = started(&context, || FailsToDraw, Some(tap));
         *lock(&context.shared.settings) = mask;
@@ -1451,10 +1475,7 @@ mod tests {
             lock(&context.shared.status).0.published,
             Some(PolicyOutput::Neutral)
         );
-        assert_eq!(
-            facts(&mut reader),
-            Some((false, false)),
-            "a frame that fell back"
-        );
+        let fell_back = facts(&mut reader);
+        assert_eq!(fell_back, Some((false, NO_BLUR)), "a frame that fell back");
     }
 }

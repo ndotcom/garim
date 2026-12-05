@@ -168,12 +168,13 @@ struct Stages<D, F, L, G, M> {
 struct LandmarkStage<L, G> {
     make: G,
     landmarker: Option<L>,
-    /// A `Fatal` build or run, or the stage closed: no landmarker is built
-    /// again while the style stays on; kept across `restart`, as the
-    /// detector's is, and cleared by `forgive`.
-    fatal: bool,
-    /// As the detector's: no build until a capture timeout of capture time
-    /// after it began.
+    /// The stage is closed for as long as the style stays on, by a failed
+    /// build of any recovery, a `Fatal` run, or too many failures: no
+    /// landmarker is built again; kept across `restart`, as the detector's
+    /// fatal error is, and cleared by `forgive`.
+    closed: bool,
+    /// Set only by a run's `Restart` (`after_error`), never by a build: no
+    /// build until a capture timeout of capture time after it began.
     backoff: Option<(CaptureTime, StageError)>,
     follower: LandmarkFollower,
     /// Two faces' points; made once; all zero whenever `landmark_frame` is
@@ -190,8 +191,8 @@ enum Ready {
     Yes,
     /// Its build failed on this frame.
     FailedNow(StageError),
-    /// Its build failed for good, its back-off is running, or the stage was
-    /// closed.
+    /// Its build failed (any error ends the stage), a run's back-off is
+    /// running, or the stage was closed.
     Unavailable,
 }
 
@@ -254,7 +255,10 @@ fn run_stages<D, F, L, G, M>(
         let pause = next
             .as_ref()
             .is_err_and(|error| error.recovery != Recovery::Retry);
-        plan = hand_over(context, next, plan, inference, settings);
+        // Read after the frame's plan: a frame off the style was forgiven
+        // in it and says false.
+        let masks_unavailable = stages.landmarks.closed;
+        plan = hand_over(context, next, plan, inference, settings, masks_unavailable);
         if pause {
             // No busy loop on a closed or failing camera; `stop` ends it.
             shared.pause(context.limits.capture_timeout);
@@ -264,14 +268,16 @@ fn run_stages<D, F, L, G, M>(
 }
 
 /// Puts the frame (or its error) with its plan, the settings it was made
-/// under and the current epoch in the mailbox, reports it, and returns the
-/// plan the inference thread holds next.
+/// under, the current epoch and whether the landmark stage is closed for
+/// it in the mailbox, reports it, and returns the plan the inference
+/// thread holds next.
 fn hand_over(
     context: &Context,
     next: Result<PooledFrame, StageError>,
     plan: CoverPlan,
     inference: Option<InferenceState>,
     settings: Settings,
+    masks_unavailable: bool,
 ) -> CoverPlan {
     let captured = match &next {
         Ok(frame) => frame.stamp().time(),
@@ -291,6 +297,7 @@ fn hand_over(
         captured,
         settings,
         epoch: context.shared.epoch.load(Ordering::Acquire),
+        masks_unavailable,
     });
     context.shared.update_status(|status| {
         status.capture = capture;
@@ -565,7 +572,7 @@ where
     /// stage's counted failures.
     fn restart(&mut self, plan: &mut CoverPlan, at: Option<CaptureTime>) {
         self.detector = None;
-        // Its fatal flag, back-off and failures are kept, as the
+        // Its closed flag, back-off and failures are kept, as the
         // detector's fatal error and back-off are.
         self.landmarks.landmarker = None;
         self.landmarks.forget();
@@ -592,7 +599,7 @@ where
         LandmarkStage {
             make,
             landmarker: None,
-            fatal: false,
+            closed: false,
             backoff: None,
             follower: LandmarkFollower::new(),
             points: Box::new([[ZERO_POINT; MESH_POINTS]; 2]),
@@ -602,13 +609,15 @@ where
     }
 
     /// Whether a landmarker can run on a frame at `now`, building one when
-    /// there is none and building is allowed: never after a `Fatal` error
-    /// or the stage's closing, and not until `wait` of capture time has
-    /// passed since a back-off began. A build's error is `FailedNow` on its
-    /// own frame only, is not a counted failure, and is kept: `Fatal` while
-    /// the style stays on, any other as a back-off at `now`.
+    /// there is none and building is allowed: never after a `Fatal` error,
+    /// a failed build or the stage's closing, and not until `wait` of
+    /// capture time has passed since a run's `Restart` began a back-off. A
+    /// build's error of any recovery ends the stage while the style stays
+    /// on and is `FailedNow` on its own frame only; it is not a counted
+    /// failure and starts no back-off (ADR-0004's amendment of 2026-12-05:
+    /// a build that returns an error ends the stage at once).
     fn ensure(&mut self, now: CaptureTime, wait: Duration) -> Ready {
-        if self.fatal {
+        if self.closed {
             return Ready::Unavailable;
         }
         if self.landmarker.is_some() {
@@ -630,11 +639,10 @@ where
                 Ready::Yes
             }
             Err(error) => {
-                if error.recovery == Recovery::Fatal {
-                    self.fatal = true;
-                } else {
-                    self.backoff = Some((now, error));
-                }
+                // A back-off left by an earlier run's `Restart` ends with
+                // the stage, so the field speaks only of a running back-off.
+                self.closed = true;
+                self.backoff = None;
                 Ready::FailedNow(error)
             }
         }
@@ -653,7 +661,7 @@ where
         match error.recovery {
             Recovery::Fatal => {
                 self.landmarker = None;
-                self.fatal = true;
+                self.closed = true;
             }
             Recovery::Restart => {
                 self.landmarker = None;
@@ -667,18 +675,18 @@ where
     /// on, and every face is blurred (ADR-0004's amendment of 2026-12-05).
     fn close(&mut self) {
         self.landmarker = None;
-        self.fatal = true;
+        self.closed = true;
         self.backoff = None;
         // `warn`, not `error`: the loop keeps covering.
         tracing::warn!("the face landmark stage keeps failing; faces are blurred");
     }
 
-    /// Called on every frame off the style: a stored fatal error, a
-    /// back-off and the count are cleared, so the style switched off and on
-    /// builds afresh. The stretch is kept: a landmarker that ran well keeps
-    /// what it earned. Writes three small fields and reads no clock.
+    /// Called on every frame off the style: the closed flag, a back-off and
+    /// the count are cleared, so the style switched off and on builds
+    /// afresh. The stretch is kept: a landmarker that ran well keeps what
+    /// it earned. Writes three small fields and reads no clock.
     fn forgive(&mut self) {
-        self.fatal = false;
+        self.closed = false;
         self.backoff = None;
         self.failures.count = 0;
     }
@@ -988,10 +996,32 @@ mod tests {
         };
         context.shared.epoch.store(7, Ordering::Release);
         let timeout = StageError::capture(CaptureErrorKind::Timeout);
-        let _plan = hand_over(&context, Err(timeout), CoverPlan::new(), None, planned);
+        let _plan = hand_over(
+            &context,
+            Err(timeout),
+            CoverPlan::new(),
+            None,
+            planned,
+            false,
+        );
         let stop = AtomicBool::new(false);
         let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
         assert_eq!((pair.settings, pair.epoch), (planned, 7));
+    }
+
+    /// The pair carries the flag it is handed with, either way.
+    #[test]
+    fn a_pair_carries_whether_the_landmark_stage_is_closed() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let timeout = StageError::capture(CaptureErrorKind::Timeout);
+        let stop = AtomicBool::new(false);
+        let mut plan = CoverPlan::new();
+        for closed in [true, false] {
+            plan = hand_over(&context, Err(timeout), plan, None, settings(), closed);
+            let pair = context.shared.slot.take(Duration::ZERO, &stop).unwrap();
+            assert_eq!(pair.masks_unavailable, closed);
+            context.shared.slot.shelve(pair.plan);
+        }
     }
 
     /// A timeout is counted whatever recovery it carries; a silence named
@@ -1003,16 +1033,16 @@ mod tests {
         let mut plan = CoverPlan::new();
         let timeout = StageError::capture(CaptureErrorKind::Timeout);
         assert_eq!(timeout.recovery, Recovery::Retry);
-        plan = hand_over(&context, Err(timeout), plan, None, settings());
+        plan = hand_over(&context, Err(timeout), plan, None, settings(), false);
         assert_eq!(counted(&context), 1);
         let escalated = StageError {
             stage: Stage::Capture(CaptureErrorKind::Timeout),
             recovery: Recovery::Restart,
         };
-        plan = hand_over(&context, Err(escalated), plan, None, settings());
+        plan = hand_over(&context, Err(escalated), plan, None, settings(), false);
         assert_eq!(counted(&context), 2);
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
-        plan = hand_over(&context, Err(not_found), plan, None, settings());
+        plan = hand_over(&context, Err(not_found), plan, None, settings(), false);
         assert_eq!(counted(&context), 2);
 
         let capture = FakeCapture::new();
@@ -1024,7 +1054,7 @@ mod tests {
         );
         let frame = receivers[0].next_frame(Duration::from_secs(1));
         assert!(frame.is_ok());
-        let _plan = hand_over(&context, frame, plan, None, settings());
+        let _plan = hand_over(&context, frame, plan, None, settings(), false);
         assert_eq!(counted(&context), 2);
     }
 
@@ -1398,29 +1428,32 @@ mod tests {
         bench
     }
 
+    /// A run's `Restart` backs off; a build's error of any recovery ends the
+    /// stage, and is `FailedNow` on its own frame only.
     #[test]
-    fn ensure_is_unavailable_while_fatal_or_backing_off_and_failed_now_only_on_the_building_frame()
-    {
+    fn ensure_backs_off_after_a_runs_restart_and_any_build_error_ends_the_stage() {
         let mut build = 0;
         let mut stage = LandmarkStage::new(|| {
             build += 1;
             match build {
-                1 => Err(POSE_RESTART),
-                2 => Ok(Marks::default()),
-                _ => Err(POSE_FATAL),
+                1 => Ok(Marks::default()),
+                _ => Err(POSE_RESTART),
             }
         });
         let wait = Duration::from_millis(100);
         let at = |millis| CaptureTime::from_duration(Duration::from_millis(millis));
-        assert_eq!(stage.ensure(at(0), wait), Ready::FailedNow(POSE_RESTART));
+        assert_eq!(stage.ensure(at(0), wait), Ready::Yes);
+        stage.after_error(POSE_RESTART, at(0));
         assert_eq!(stage.ensure(at(99), wait), Ready::Unavailable);
-        assert_eq!(stage.ensure(at(100), wait), Ready::Yes);
-        assert_eq!(stage.ensure(at(101), wait), Ready::Yes);
-        stage.landmarker = None;
-        assert_eq!(stage.ensure(at(102), wait), Ready::FailedNow(POSE_FATAL));
+        assert_eq!(stage.ensure(at(100), wait), Ready::FailedNow(POSE_RESTART));
+        assert!(stage.closed && stage.backoff.is_none());
+        assert_eq!(stage.ensure(at(101), wait), Ready::Unavailable);
         assert_eq!(stage.ensure(at(60_000), wait), Ready::Unavailable);
         drop(stage);
-        assert_eq!(build, 3);
+        assert_eq!(build, 2);
+        let mut fatal = LandmarkStage::new(|| Err::<Marks, _>(POSE_FATAL));
+        assert_eq!(fatal.ensure(at(0), wait), Ready::FailedNow(POSE_FATAL));
+        assert_eq!(fatal.ensure(at(60_000), wait), Ready::Unavailable);
     }
 
     #[test]
@@ -1649,7 +1682,7 @@ mod tests {
         // Fails without the clear: the unavailable frame does not follow.
         let mut bench = bench_following_a_face();
         bench.stages.landmarks.landmarker = None;
-        bench.stages.landmarks.fatal = true;
+        bench.stages.landmarks.closed = true;
         assert_eq!(bench.frame(500, &[FACE_1]), PolicyOutput::Covered);
         let region = bench.region_at(FACE_1).map(CoverRegion::draw);
         assert_eq!(region, Some(RegionDraw::Blur));
@@ -1758,7 +1791,7 @@ mod tests {
     #[test]
     fn forgive_clears_the_fatal_flag_the_back_off_and_the_count_and_keeps_the_stretch() {
         let mut stage = LandmarkStage::new(|| Ok(Marks::default()));
-        stage.fatal = true;
+        stage.closed = true;
         stage.backoff = Some((at(100), POSE_RESTART));
         stage.failures = Failures {
             count: 2,
@@ -1766,7 +1799,7 @@ mod tests {
             good: 7,
         };
         stage.forgive();
-        assert!(!stage.fatal);
+        assert!(!stage.closed);
         assert_eq!(stage.backoff, None);
         let kept = Failures {
             count: 0,
@@ -1817,13 +1850,13 @@ mod tests {
     /// Marks `bench`'s landmark stage as closed with a back-off and a count.
     fn close_the_stage(bench: &mut Bench) {
         let landmarks = &mut bench.stages.landmarks;
-        (landmarks.fatal, landmarks.backoff) = (true, Some((at(0), POSE_RESTART)));
+        (landmarks.closed, landmarks.backoff) = (true, Some((at(0), POSE_RESTART)));
         landmarks.failures.count = GIVE_UP_AFTER;
     }
 
     fn forgiven(bench: &Bench) -> bool {
         let landmarks = &bench.stages.landmarks;
-        !landmarks.fatal && landmarks.backoff.is_none() && landmarks.failures.count == 0
+        !landmarks.closed && landmarks.backoff.is_none() && landmarks.failures.count == 0
     }
 
     #[test]
@@ -1861,7 +1894,7 @@ mod tests {
             lines[0].ends_with("the face landmark stage keeps failing; faces are blurred"),
             "{text}"
         );
-        assert!(stage.landmarker.is_none() && stage.fatal && stage.backoff.is_none());
+        assert!(stage.landmarker.is_none() && stage.closed && stage.backoff.is_none());
     }
 
     /// Plans a frame at `millis` with face 1 on `bench` inside the loop's
@@ -1924,7 +1957,7 @@ mod tests {
         assert!(catch(|| stages.plan(context, settings, &next, &mut bench.plan)).is_none());
         stages.restart(&mut bench.plan, Some(at(500)));
         assert_eq!(stages.landmarks.failures.count, 0);
-        assert!(!stages.landmarks.fatal);
+        assert!(!stages.landmarks.closed);
     }
 
     #[test]
@@ -1933,10 +1966,10 @@ mod tests {
         bench.stages.landmarks.make = || panic!("scripted panic in the factory");
         for millis in [0, 100] {
             assert!(panicked_at(&mut bench, millis));
-            assert!(!bench.stages.landmarks.fatal, "closed at {millis}");
+            assert!(!bench.stages.landmarks.closed, "closed at {millis}");
         }
         assert!(panicked_at(&mut bench, 200));
-        assert!(bench.stages.landmarks.fatal, "not closed");
+        assert!(bench.stages.landmarks.closed, "not closed");
         // Closed: no build on the next frame, which plans face 1 blurred.
         assert!(!panicked_at(&mut bench, 300));
     }

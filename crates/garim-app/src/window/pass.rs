@@ -24,7 +24,7 @@ use garim_core::{CaptureErrorKind, PolicyOutput, Stage, StageError};
 use garim_vcam::ReaderCount;
 
 use crate::keeper::{Keeper, LoopView, Phase, StartError};
-use crate::pipeline::{InferenceState, PreviewReader};
+use crate::pipeline::{InferenceState, MaskHint, PreviewReader};
 use crate::view_model::{
     self, Dismissed, Facts, Liveness, MaskNote, MaskNoteClock, Picture, Readers, Row, STALE_AFTER,
     StartFailure, StateView, StatusClock,
@@ -57,7 +57,7 @@ pub fn gap(previous: (Instant, SystemTime), now: (Instant, SystemTime)) -> Durat
 /// The facts for the state table from the keeper's view (pure).
 /// `picture` is the facts of the texture drawn on this pass; only its
 /// policy is read here. [`Facts::mask_note`] is `None`: the pass sets it
-/// from its strip clock, which reads the picture's `stood` and `blurred`.
+/// from its strip clock, which reads the picture's `stood` and mask hint.
 /// Nothing reports the normal camera or application names before a later
 /// phase, so `normal_camera_in_use` is `false` and no name is set.
 pub fn facts(view: &LoopView, liveness: Liveness, picture: Option<PictureFacts>) -> Facts {
@@ -481,10 +481,13 @@ impl Preview {
         {
             self.strip_clock = Some((generation, MaskNoteClock::default()));
         }
-        let condition = match picture {
-            PictureFacts { stood: true, .. } => Some(MaskNote::Standing),
-            PictureFacts { blurred: true, .. } => Some(MaskNote::Blurred),
-            PictureFacts { .. } => None,
+        // A stood picture says so whatever its hint: the pipeline gives a
+        // stood frame the no-blur hint, and standing is what is on screen.
+        let condition = match (picture.stood, picture.mask_hint) {
+            (true, _) => Some(MaskNote::Standing),
+            (false, MaskHint::Unavailable) => Some(MaskNote::Unavailable),
+            (false, MaskHint::Blurred) => Some(MaskNote::Blurred),
+            (false, MaskHint::NoBlur) => None,
         };
         let (_, clock) = self.strip_clock.as_mut()?;
         clock.seen(row, condition, now)
@@ -862,12 +865,69 @@ mod tests {
         let mut passes = Passes::new();
         assert_eq!(passes.run(0, 900, Some(STOOD)), None);
         assert_eq!(passes.at(1000, 1, Some(STOOD)), STANDING_ID);
-        let blurred = PictureFacts {
-            blurred: true,
+        assert_eq!(passes.at(1100, 1, Some(BLURRED)), BLURRED_ID);
+    }
+
+    const BLURRED_ID: Option<&str> = Some("state-strip-mask-blurred");
+    const UNAVAILABLE_ID: Option<&str> = Some("state-strip-mask-unavailable");
+
+    /// A covered picture with `mask_hint`.
+    const fn hinted(mask_hint: MaskHint) -> PictureFacts {
+        PictureFacts {
+            mask_hint,
             ..PictureFacts::live(PolicyOutput::Covered)
-        };
-        let blurred_id = Some("state-strip-mask-blurred");
-        assert_eq!(passes.at(1100, 1, Some(blurred)), blurred_id);
+        }
+    }
+
+    const BLURRED: PictureFacts = hinted(MaskHint::Blurred);
+    const UNAVAILABLE: PictureFacts = hinted(MaskHint::Unavailable);
+
+    #[test]
+    fn an_unavailable_picture_shows_its_sentence_after_one_second_and_never_the_blurred_one() {
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 900, Some(UNAVAILABLE)), None);
+        for ms in (1000..=3000).step_by(100) {
+            assert_eq!(passes.at(ms, 1, Some(UNAVAILABLE)), UNAVAILABLE_ID, "{ms}");
+        }
+        // Kept one second after the condition last held, then gone.
+        let live = PictureFacts::live(PolicyOutput::Covered);
+        assert_eq!(passes.run(3100, 3900, Some(live)), UNAVAILABLE_ID);
+        assert_eq!(passes.at(4000, 1, Some(live)), None);
+    }
+
+    #[test]
+    fn a_blurred_picture_without_the_flag_keeps_the_blurred_sentence_until_an_unavailable_picture_is_on_screen()
+     {
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 1500, Some(BLURRED)), BLURRED_ID);
+        assert_eq!(passes.at(1600, 1, Some(UNAVAILABLE)), UNAVAILABLE_ID);
+        assert_eq!(passes.at(1700, 1, Some(BLURRED)), BLURRED_ID);
+    }
+
+    #[test]
+    fn a_restart_storm_shows_only_the_unavailable_sentence() {
+        let mut passes = Passes::new();
+        assert_eq!(passes.run(0, 600, Some(BLURRED)), None);
+        assert_eq!(passes.run(700, 900, Some(UNAVAILABLE)), None);
+        assert_eq!(passes.at(1000, 1, Some(UNAVAILABLE)), UNAVAILABLE_ID);
+    }
+
+    /// Cannot come from the pipeline (a stood frame's hint is the no-blur
+    /// value); pins the ranking.
+    #[test]
+    fn a_stood_picture_says_standing_whatever_its_hint() {
+        for mask_hint in [MaskHint::NoBlur, MaskHint::Blurred, MaskHint::Unavailable] {
+            let stood = PictureFacts {
+                stood: true,
+                ..hinted(mask_hint)
+            };
+            let mut passes = Passes::new();
+            assert_eq!(
+                passes.run(0, 1000, Some(stood)),
+                STANDING_ID,
+                "{mask_hint:?}"
+            );
+        }
     }
 
     #[test]

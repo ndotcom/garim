@@ -61,6 +61,7 @@ pub const STATE_IDS: &[&str] = &[
     "state-strip-face-lost-as-is",
     "state-strip-mask-standing",
     "state-strip-mask-blurred",
+    "state-strip-mask-unavailable",
     "state-strip-as-is-not-sent",
     "state-strip-as-is-last-sent",
     "state-strip-stopped",
@@ -211,17 +212,20 @@ pub struct Facts {
 }
 
 /// Why the picture on screen, under the face-covered row, is not the live
-/// masked picture. Neither changes the row, its badge or the tray: in such
-/// a picture every face detected in that frame was masked or blurred.
+/// masked picture. None changes the row, its badge or the tray: in such a
+/// picture every face detected in that frame was masked or blurred.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MaskNote {
     /// The picture is a kept frame the cover sends again while the mask
     /// cannot be placed.
     Standing,
     /// A face region of the picture is drawn as a blur under the mask
-    /// style: not masked yet. It says no cause, since the plan it is read
-    /// from does not.
+    /// style while the landmark stage works: not masked yet.
     Blurred,
+    /// A face region of the picture is drawn as a blur under the mask
+    /// style and the landmark stage is closed: the mask style cannot be
+    /// used until it is switched off and on or the camera starts again.
+    Unavailable,
 }
 
 impl MaskNote {
@@ -231,6 +235,7 @@ impl MaskNote {
         match self {
             MaskNote::Standing => "state-strip-mask-standing",
             MaskNote::Blurred => "state-strip-mask-blurred",
+            MaskNote::Unavailable => "state-strip-mask-unavailable",
         }
     }
 }
@@ -1467,7 +1472,7 @@ mod tests {
                 picture: Some(PolicyOutput::Neutral),
                 ..base.clone()
             });
-            for note in [MaskNote::Standing, MaskNote::Blurred] {
+            for note in MASK_NOTES {
                 all.push(Facts {
                     mask_note: Some(note),
                     ..base.clone()
@@ -3159,7 +3164,7 @@ mod tests {
             }
         }
         // The mask notes are set by the window's clock, not swept above.
-        for note in [MaskNote::Standing, MaskNote::Blurred] {
+        for note in MASK_NOTES {
             let input = Facts {
                 mask_note: Some(note),
                 ..facts()
@@ -4766,13 +4771,37 @@ mod tests {
         }
     }
 
+    /// Every mask note, for the sweeps below. A new variant must be given
+    /// its place in the exhaustive `match` of [`mask_note_index`], which the
+    /// compiler enforces; the test beside them checks that the list and the
+    /// match agree. A variant given an index and left out of the list still
+    /// passes, so the list is kept by hand beside the match.
+    const MASK_NOTES: [MaskNote; 3] =
+        [MaskNote::Standing, MaskNote::Blurred, MaskNote::Unavailable];
+
+    fn mask_note_index(note: MaskNote) -> usize {
+        match note {
+            MaskNote::Standing => 0,
+            MaskNote::Blurred => 1,
+            MaskNote::Unavailable => 2,
+        }
+    }
+
     #[test]
-    fn badge_and_tray_are_unchanged_by_stood_and_blurred() {
+    fn the_list_of_mask_notes_holds_each_note_at_its_index() {
+        for note in MASK_NOTES {
+            assert_eq!(MASK_NOTES[mask_note_index(note)], note);
+        }
+    }
+
+    /// Over every row and every mask note, the unavailable one included.
+    #[test]
+    fn badge_and_tray_are_unchanged_by_an_unavailable_picture() {
         let mut rows = Vec::new();
         for (input, camera_group) in one_facts_per_row() {
             let without = window_view(&input, camera_group);
             rows.push(without.row);
-            for note in [MaskNote::Standing, MaskNote::Blurred] {
+            for note in MASK_NOTES {
                 let with = Facts {
                     mask_note: Some(note),
                     ..input.clone()

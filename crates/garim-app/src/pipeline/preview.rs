@@ -43,6 +43,26 @@ pub enum Preview {
     On,
 }
 
+/// What a preview picture says of the health-mask style's blur. A hint for
+/// the window's note only: nothing decides what is sent from it. Read from
+/// the plan and the cover's settings, not from the pixels.
+///
+/// Defined here, with no import from the rest of the pipeline, because
+/// `benches/preview.rs` compiles this file on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskHint {
+    /// No face region was drawn as a blur under the hold, or the frame
+    /// stood, fell back, or is the neutral frame.
+    NoBlur,
+    /// A face region was drawn as a blur under the hold: that face has no
+    /// mask in this frame.
+    Blurred,
+    /// As `Blurred`, and the landmark stage is closed for this frame: no
+    /// face can be masked until the style is switched off and on or the
+    /// camera starts again (ADR-0004's amendment of 2026-12-05).
+    Unavailable,
+}
+
 /// A copy of one output frame: BGRA, opaque, rows without stride padding,
 /// with the policy that frame was composed under.
 /// Only [`PreviewTap::offer`] writes one, from an [`OutputFrame`]; there is
@@ -51,7 +71,7 @@ pub enum Preview {
 /// The policy says what the picture shows: it is copied in the same step as
 /// the rows, so a picture always carries its own frame's policy. A window
 /// labels a picture with it and with nothing else (not the loop's status,
-/// which may already describe a later frame). `stood` and `blurred` are
+/// which may already describe a later frame). `stood` and the mask hint are
 /// copied in that same step, so they too belong to the picture's own frame.
 pub struct PreviewImage {
     size: FrameSize,
@@ -60,9 +80,9 @@ pub struct PreviewImage {
     /// The frame is a kept frame sent again at the plan's stand request
     /// (`OutputFrame::stood`).
     stood: bool,
-    /// The output thread's hint that a face region was drawn as a blur under
-    /// the health-mask style, as [`PreviewTap::offer`] was told.
-    blurred: bool,
+    /// The output thread's hint about the health-mask style's blur, as
+    /// [`PreviewTap::offer`] was told.
+    mask_hint: MaskHint,
     /// [`Shared::generation`] when the copy began.
     generation: u64,
 }
@@ -83,7 +103,7 @@ impl PreviewImage {
             bytes,
             policy: PolicyOutput::Neutral,
             stood: false,
-            blurred: false,
+            mask_hint: MaskHint::NoBlur,
             generation: 0,
         })
     }
@@ -102,13 +122,12 @@ impl PreviewImage {
         self.stood
     }
 
-    /// Whether the output thread said, when it offered the frame, that a
-    /// face region of it was drawn as a blur under the health-mask style
-    /// (not masked yet). A hint read from the plan and the cover's settings,
-    /// not from the pixels; it does not say why the region was blurred.
-    /// False for a stood frame, a frame that fell back, and a blank picture.
-    pub fn blurred(&self) -> bool {
-        self.blurred
+    /// What the output thread said, when it offered the frame, of a face
+    /// region drawn as a blur under the health-mask style, and whether the
+    /// landmark stage was closed for that frame. [`MaskHint::NoBlur`] for a
+    /// stood frame, a frame that fell back, and a blank picture.
+    pub fn mask_hint(&self) -> MaskHint {
+        self.mask_hint
     }
 
     /// Dimensions, the loop's frame size.
@@ -213,9 +232,9 @@ impl PreviewTap {
     /// two atomic loads. Never blocks: when the reader holds the slot, the
     /// copy is not handed over and the next frame tries again. Never
     /// allocates, never fails; a frame of another size or format than the
-    /// pair's is skipped. `blurred` is the caller's hint for
-    /// [`PreviewImage::blurred`], kept with this frame's copy.
-    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>, blurred: bool) {
+    /// pair's is skipped. `hint` is the caller's hint for
+    /// [`PreviewImage::mask_hint`], kept with this frame's copy.
+    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>, hint: MaskHint) {
         // The generation is read before `wanted`: a `want(false)` that lands
         // after this point leaves the copy with an older generation, which
         // `take` refuses.
@@ -225,7 +244,7 @@ impl PreviewTap {
         }
         self.own.policy = frame.policy();
         self.own.stood = frame.stood();
-        self.own.blurred = blurred;
+        self.own.mask_hint = hint;
         self.own.generation = generation;
         let mut slot = match self.shared.slot.try_lock() {
             Ok(slot) => slot,

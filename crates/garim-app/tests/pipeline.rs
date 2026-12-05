@@ -21,7 +21,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use garim_app::pipeline::Status;
-use garim_app::pipeline::{Detect, InferenceState, Limits, Pipeline, Preview, Settings};
+use garim_app::pipeline::{Detect, InferenceState, Limits, MaskHint, Pipeline, Preview, Settings};
 use garim_app::platform::{self, LoopThread, RaiseStep, Raised, ThreadClass};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
@@ -3844,6 +3844,24 @@ fn a_fatal_landmark_build_is_not_retried_while_the_style_stays_on() {
     assert_eq!(status.inference, InferenceState::Running);
 }
 
+/// A build that fails with `Restart` ends the stage as `Fatal` does
+/// (ADR-0004's amendment: a build that returns an error ends the stage at
+/// once): no build follows, also more than a capture timeout (30 s) of
+/// capture time later, and every frame after the failing one is blurred.
+#[test]
+fn a_build_that_returns_any_error_ends_the_stage_at_once() {
+    let mut harness = mask_hold(Setup {
+        landmarker_builds: script(|_| Some(POSE_RESTART)),
+        ..Setup::default()
+    });
+    harness.next();
+    assert!(is_neutral(&harness.send(1, time_of(1))));
+    blurred_without_runs(&mut harness, 2..=2, time_of(2));
+    blurred_without_runs(&mut harness, 3..=4, time_of(1) + 30_100);
+    blurred_without_runs(&mut harness, 5..=5, time_of(1) + 62_000);
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
 #[test]
 fn a_panic_does_not_retry_a_fatal_landmark_build() {
     let mut harness = mask_hold(Setup {
@@ -4400,6 +4418,199 @@ fn the_first_frame_back_under_the_style_after_a_closing_builds() {
     let sent = off_and_on_again(&mut building, 8);
     assert!(covered(&sent, 9, face_a()), "frame 9: {sent:?}");
     assert_eq!(building.landmarker.calls(), calls + 1, "no run on frame 9");
+}
+
+// The preview picture's mask hint: whether a face was drawn as a blur under
+// the hold, and whether the landmark stage was closed for that frame. Each
+// test takes the picture after every send, so the hint read is that of the
+// frame just sent (`take_preview` returns the newest since the last call).
+
+/// Takes the start-up neutral frame and its picture, which says no blur.
+fn hinted_start(harness: &mut Harness) {
+    assert!(is_neutral(&harness.next()));
+    assert_eq!(taken_hint(harness), MaskHint::NoBlur, "the start-up frame");
+}
+
+/// The mask hint of the newest preview picture.
+fn taken_hint(harness: &mut Harness) -> MaskHint {
+    harness
+        .take_preview()
+        .expect("no preview picture")
+        .mask_hint()
+}
+
+/// Sends frame `n` at `millis`; its sent frame and its picture's hint.
+fn send_hinted(harness: &mut Harness, n: u32, millis: u64) -> (Sent, MaskHint) {
+    let sent = harness.send(n, millis);
+    (sent, taken_hint(harness))
+}
+
+/// Sends frames `range` at their [`time_of`]: each covered, each picture
+/// with `hint`.
+fn hinted_covered(harness: &mut Harness, range: std::ops::RangeInclusive<u32>, hint: MaskHint) {
+    for n in range {
+        let (sent, shown) = send_hinted(harness, n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        assert_eq!(shown, hint, "frame {n}");
+    }
+}
+
+/// Sends frame `n` at `millis` and asserts it went out neutral with a
+/// picture that says no blur.
+fn hinted_neutral(harness: &mut Harness, n: u32, millis: u64) {
+    let (sent, hint) = send_hinted(harness, n, millis);
+    assert!(is_neutral(&sent), "frame {n}: {sent:?}");
+    assert_eq!(hint, MaskHint::NoBlur, "frame {n}");
+}
+
+/// Face A on frames 1 to 4, nobody from 5 on.
+fn face_then_nobody(n: u32) -> Step {
+    if n <= 4 { one(face_a()) } else { NOTHING }
+}
+
+#[test]
+fn after_a_failed_landmark_build_the_picture_says_masks_are_unavailable() {
+    for error in [POSE_RESTART, POSE_FATAL] {
+        let mut harness = mask_hold(Setup {
+            detect: script(face_then_nobody),
+            landmarker_builds: script(move |_| Some(error)),
+            ..previewed()
+        });
+        hinted_start(&mut harness);
+        hinted_neutral(&mut harness, 1, time_of(1));
+        hinted_covered(&mut harness, 2..=4, MaskHint::Unavailable);
+        // Face A gone 200 ms after its last detection, inside the policy's
+        // grace period (500 ms, `PolicyConfig::default`): it is held, its
+        // region drawn as a blur, and the picture says so.
+        let (sent, hint) = send_hinted(&mut harness, 5, time_of(4) + 200);
+        assert_eq!(sent.policy, PolicyOutput::Holding, "{error:?}: {sent:?}");
+        assert_eq!(hint, MaskHint::Unavailable, "{error:?}: {sent:?}");
+        // Past the grace period the confirmed face is remembered, not held,
+        // and with no face detected or held the face-lost setting (strong
+        // blur) decides the whole frame: no region is drawn as a blur under
+        // the hold, so the picture says nothing of masks.
+        let (sent, hint) = send_hinted(&mut harness, 6, time_of(4) + 2_000);
+        let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        assert_eq!(sent.policy, lost, "{error:?}: {sent:?}");
+        assert_eq!(hint, MaskHint::NoBlur, "{error:?}: {sent:?}");
+        assert_eq!(harness.landmarker.builds(), 1, "{error:?}");
+    }
+}
+
+#[test]
+fn after_a_fatal_landmark_run_and_after_a_closing_the_picture_says_masks_are_unavailable() {
+    let mut fatal = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::Fail(POSE_FATAL)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..previewed()
+    });
+    hinted_start(&mut fatal);
+    hinted_covered(&mut fatal, 1..=FIRST_RUN - 1, MaskHint::Blurred);
+    hinted_neutral(&mut fatal, FIRST_RUN, time_of(FIRST_RUN));
+    hinted_covered(
+        &mut fatal,
+        FIRST_RUN + 1..=FIRST_RUN + 2,
+        MaskHint::Unavailable,
+    );
+
+    let mut closed = mask_hold(Setup {
+        landmarks: script(retry_on_frames_4_to_6),
+        ..previewed()
+    });
+    hinted_start(&mut closed);
+    hinted_covered(&mut closed, 1..=FIRST_RUN - 1, MaskHint::Blurred);
+    for n in FIRST_RUN..=6 {
+        hinted_neutral(&mut closed, n, time_of(n));
+    }
+    hinted_covered(&mut closed, 7..=8, MaskHint::Unavailable);
+}
+
+#[test]
+fn during_a_restarts_back_off_the_picture_says_blurred_not_unavailable() {
+    let mut harness = mask_hold(Setup {
+        landmarks: script(|n| {
+            if n == FIRST_RUN {
+                LandmarkStep::Fail(POSE_RESTART)
+            } else {
+                LandmarkStep::Present
+            }
+        }),
+        ..previewed()
+    });
+    hinted_start(&mut harness);
+    hinted_covered(&mut harness, 1..=FIRST_RUN - 1, MaskHint::Blurred);
+    hinted_neutral(&mut harness, FIRST_RUN, time_of(FIRST_RUN));
+    // Within the back-off (30 s of capture time): blurred, no build.
+    hinted_covered(
+        &mut harness,
+        FIRST_RUN + 1..=FIRST_RUN + 3,
+        MaskHint::Blurred,
+    );
+    assert_eq!(harness.landmarker.builds(), 1);
+}
+
+#[test]
+fn after_the_style_is_switched_off_and_on_the_picture_does_not_say_unavailable() {
+    let mut harness = mask_hold(Setup {
+        landmarker_builds: script(|k| (k == 0).then_some(POSE_FATAL)),
+        ..previewed()
+    });
+    hinted_start(&mut harness);
+    hinted_neutral(&mut harness, 1, time_of(1));
+    hinted_covered(&mut harness, 2..=2, MaskHint::Unavailable);
+    harness
+        .pipeline()
+        .set_settings(settings(FaceLostSetting::StrongBlur));
+    hinted_covered(&mut harness, 3..=3, MaskHint::NoBlur);
+    harness.pipeline().set_settings(mask_hold_settings());
+    // Built afresh on frame 4; its faces are not masked yet, and the stage
+    // works.
+    hinted_covered(&mut harness, 4..=6, MaskHint::Blurred);
+    assert_eq!(harness.landmarker.builds(), 2);
+}
+
+/// A loop whose landmark build failed (the stage closed) is stopped; a new
+/// loop started with the same settings builds the landmarker again and
+/// does not say masks are unavailable. The harness owns one loop, so the
+/// two loops are two harnesses that share nothing: the closed state lives
+/// in the loop's stages, and nothing of it outlives the loop.
+#[test]
+fn a_new_camera_start_builds_the_landmarker_again() {
+    let mut closed = mask_hold(Setup {
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..previewed()
+    });
+    hinted_start(&mut closed);
+    hinted_neutral(&mut closed, 1, time_of(1));
+    hinted_covered(&mut closed, 2..=2, MaskHint::Unavailable);
+    closed.finish();
+
+    let mut started = mask_hold(previewed());
+    hinted_start(&mut started);
+    hinted_covered(&mut started, 1..=FIRST_RUN + 1, MaskHint::Blurred);
+    assert_eq!(started.landmarker.builds(), 1);
+}
+
+/// The product's own settings (the Mask style, its hold off) with a
+/// landmark build that would fail and a face in view: no picture says
+/// anything of masks, and no landmarker is built. This is the proof that
+/// nothing of the hint is reachable while `mask_hold` is false.
+#[test]
+fn with_the_hold_off_no_picture_says_blurred_or_unavailable() {
+    let mut harness = Setup {
+        settings: garim_app::settings::UserSettings::default().pipeline(false),
+        landmarker_builds: script(|_| Some(POSE_FATAL)),
+        ..previewed()
+    }
+    .start();
+    hinted_start(&mut harness);
+    hinted_covered(&mut harness, 1..=8, MaskHint::NoBlur);
+    assert_eq!(harness.landmarker.builds(), 0);
 }
 
 #[test]
