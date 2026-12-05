@@ -51,7 +51,8 @@ pub enum Preview {
 /// The policy says what the picture shows: it is copied in the same step as
 /// the rows, so a picture always carries its own frame's policy. A window
 /// labels a picture with it and with nothing else (not the loop's status,
-/// which may already describe a later frame).
+/// which may already describe a later frame). `stood` and `blurred` are
+/// copied in that same step, so they too belong to the picture's own frame.
 pub struct PreviewImage {
     size: FrameSize,
     bytes: Vec<u8>,

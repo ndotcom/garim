@@ -179,9 +179,9 @@ fn on_timeout(waited: Duration, wait: Duration, limit: Duration) -> Timeout {
 /// pair that asked to stand and was drawn live may be held), made under the
 /// settings and in the epoch current now, and no neutral frame owed.
 /// Whether the frame is still inside the bound, and whether the transport
-/// still has it, are judged after this. A change of settings or epoch between this read and
-/// the `resend` lets one more already-sent frame out, which the rule
-/// allows: it is a frame the cover policy decided for itself.
+/// still has it, are judged after this. A change of settings or epoch
+/// between this read and the `resend` lets one more already-sent frame out,
+/// which the rule allows: it is a frame the cover policy decided for itself.
 fn may_hold(
     held: &Held,
     current: Settings,
@@ -850,6 +850,7 @@ where
 mod tests {
     use std::num::NonZeroU8;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use garim_capture::fake::open_fake;
@@ -858,14 +859,14 @@ mod tests {
     use garim_core::test_support::{fake_plan, fake_plan_standing, region_drawn};
     use garim_core::{
         CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverMargin, CoverPlan, CoverStyle,
-        FaceLostSetting, FrameMut, FrameSize, PixelRect, PolicyConfig, PolicyOutput, Recovery,
-        RegionDraw, Stage, StageError, WholeFrameFill,
+        FaceLostSetting, Fallback, FrameMut, FrameSize, PixelRect, PolicyConfig, PolicyOutput,
+        Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
     };
     use garim_render::{FrameCover, RenderSettings};
     use garim_vcam::fake::FakeCamera;
 
     use super::{
-        Held, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt, on_timeout,
+        Held, LATE, Output, Timeout, age_limit, gap, may_hold, next_wait, note_attempt, on_timeout,
         too_old,
     };
     use crate::pipeline::handoff::{Pair, Slot};
@@ -1218,7 +1219,7 @@ mod tests {
     /// the cover for any render settings.
     fn started<C: Cover>(
         context: &Context,
-        cover: fn() -> C,
+        cover: impl Fn() -> C,
         preview: Option<PreviewTap>,
     ) -> Output<FakeCamera, C, impl FnMut(RenderSettings) -> Result<C, StageError>> {
         let make = move |_| Ok(cover());
@@ -1246,6 +1247,84 @@ mod tests {
         );
         assert_eq!(output.held, None);
         assert_eq!(lock(&context.shared.status).0.timing.resent, 0);
+        output.send_neutral(&context);
+        assert!(
+            !lock(&context.shared.status).0.published_stood,
+            "the neutral frame sent after it did not stand"
+        );
+    }
+
+    /// Advances the test clock to `to` inside `cover()`, as a draw that
+    /// takes that long does, then stands at the plan's request.
+    struct StandsLate {
+        now: Arc<AtomicU64>,
+        to: u64,
+    }
+
+    impl Cover for StandsLate {
+        fn cover(&mut self, input: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            self.now.store(self.to, Ordering::SeqCst);
+            if input.stand().is_some() {
+                input.stood();
+            }
+            Ok(())
+        }
+    }
+
+    /// `context(size)` with a clock that reads `now` in milliseconds.
+    fn context_reading(size: FrameSize, now: &Arc<AtomicU64>) -> Context {
+        let now = Arc::clone(now);
+        Context {
+            clock: Arc::new(move || at(now.load(Ordering::SeqCst))),
+            ..context(size)
+        }
+    }
+
+    /// A stand pair is held to the output limit, not the hold bound: older
+    /// than the limit at the take it goes out neutral; fresh at the take but
+    /// past the limit after its draw it is sealed neutral as late. Neither
+    /// is stood or held.
+    #[test]
+    fn a_stand_pair_older_than_the_output_limit_is_neutral_and_one_that_turns_late_while_drawn_is_too()
+     {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let limits = context.limits;
+        // Between the output limit (100 ms) and the hold bound (1 s).
+        let between = 150;
+        assert!(ms(between) > limits.output_limit && ms(between) < limits.hold_bound());
+        let stands = || StandsLate {
+            now: Arc::clone(&now),
+            to: between,
+        };
+        let mut frames = Frames::new(size);
+
+        let mut output = started(&context, stands, None);
+        now.store(between, Ordering::SeqCst);
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        let status = lock(&context.shared.status).0;
+        assert_eq!(
+            (status.published, status.published_stood),
+            (Some(PolicyOutput::Neutral), false),
+            "late at the take"
+        );
+        assert_eq!(output.held, None);
+
+        now.store(0, Ordering::SeqCst);
+        let mut output = started(&context, stands, None);
+        output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        let status = lock(&context.shared.status).0;
+        assert_eq!(
+            (status.published, status.fallback, status.published_stood),
+            (
+                Some(PolicyOutput::Neutral),
+                Some(Fallback::CoverFailed(LATE)),
+                false
+            ),
+            "late after the draw"
+        );
+        assert_eq!(output.held, None);
     }
 
     /// A pair that asked to stand but that the cover drew live is a frame
@@ -1287,6 +1366,26 @@ mod tests {
         assert_eq!(facts(&mut reader), Some((true, false)));
         output.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, false));
         assert_eq!(facts(&mut reader), Some((false, false)));
+        let (tap, mut reader) = wanted(size);
+        let mut live = started(&context, || NoDraw, Some(tap));
+        live.send_pair(&context, &pair_of(&mut frames, RegionDraw::AsStyle, true));
+        assert_eq!(
+            facts(&mut reader),
+            Some((false, false)),
+            "a request drawn live"
+        );
+    }
+
+    /// Fails every draw, so `compose` seals the frame neutral.
+    struct FailsToDraw;
+
+    impl Cover for FailsToDraw {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            Err(StageError {
+                stage: Stage::Render,
+                recovery: Recovery::Retry,
+            })
+        }
     }
 
     /// `settings()` with the cover's own render settings set to `style`
@@ -1343,6 +1442,19 @@ mod tests {
             facts(&mut reader),
             Some((false, false)),
             "the neutral frame"
+        );
+        let (tap, mut reader) = wanted(size);
+        let mut failing = started(&context, || FailsToDraw, Some(tap));
+        *lock(&context.shared.settings) = mask;
+        failing.send_pair(&context, &blur_pair(&mut frames, false));
+        assert_eq!(
+            lock(&context.shared.status).0.published,
+            Some(PolicyOutput::Neutral)
+        );
+        assert_eq!(
+            facts(&mut reader),
+            Some((false, false)),
+            "a frame that fell back"
         );
     }
 }

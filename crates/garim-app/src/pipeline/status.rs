@@ -187,8 +187,8 @@ impl Status {
 
 /// One `tracing` event per state that changed between `before` and `after`
 /// (what was published, its fallback or whether it stood, the inference
-/// state, the standing
-/// capture error, the loop's end); state names and counts only. Events
+/// state, the standing capture error, the loop's end); state names and
+/// counts only. Events
 /// fire only when one of these states changes, so a state that flips on
 /// every frame logs on every frame; a count alone never logs. None of OBS,
 /// WebRTC, FFmpeg, GStreamer or Chromium writes a normal-level log line for
