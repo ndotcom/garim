@@ -62,10 +62,12 @@ type Points = [Vec3; COUNT];
 
 /// MediaPipe's default camera (`face_geometry_from_landmarks_graph.cc`):
 /// the near plane at 1 cm ...
-const NEAR: f32 = 1.0;
+const NEAR: f32 = garim_core::CAMERA_NEAR_CM;
 /// ... and a vertical field of view of 63 degrees: tan(31.5 degrees) as
-/// MediaPipe computes it in `f32`, so no trigonometry runs here.
-const TAN_HALF_FOV: f32 = 0.612_800_8;
+/// MediaPipe computes it in `f32`, so no trigonometry runs here. Both are
+/// stated once in `garim-core`, where the mask's drawing reads them too
+/// (ADR-0024).
+const TAN_HALF_FOV: f32 = garim_core::CAMERA_TAN_HALF_FOV;
 /// MediaPipe's `kAbsoluteErrorEps` (`procrustes_solver.cc`).
 const EPSILON: f32 = 1e-9;
 /// MediaPipe's `kIsScreenLandmarkListTooCompactThreshold`, in normalised
