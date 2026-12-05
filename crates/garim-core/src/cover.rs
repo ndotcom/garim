@@ -59,7 +59,8 @@ pub enum Slot {
 /// the cover draws its own style over it. The health-mask style's plans
 /// ([`crate::Observed::plan`]) give every region of a `Covered` or `Holding`
 /// plan `Mask` or `Blur`. A cover of the health-mask style draws a `Blur`
-/// region so that no unchanged camera pixel is left inside it, and a `Mask`
+/// region so that every pixel of the region is written from the blur (on a
+/// flat patch the blurred value can equal the camera's), and a `Mask`
 /// region with the mask given for that slot, or blurred; a cover of another
 /// style draws its own cover over every pixel of every region whatever its
 /// choice.

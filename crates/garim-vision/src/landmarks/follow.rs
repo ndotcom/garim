@@ -152,12 +152,14 @@ struct Face {
 /// Per-face landmark state across frames, for at most [`MAX_FOLLOWED`]
 /// faces. Owned by the inference thread.
 ///
-/// What the caller owes: exactly one of [`LandmarkFollower::follow`] (with
-/// that frame's landmark targets, `&[]` when there are none) or
-/// [`LandmarkFollower::clear`] for every processed frame, on every path;
+/// What the caller owes: [`LandmarkFollower::follow`] (with that frame's
+/// landmark targets, `&[]` when there are none), [`LandmarkFollower::clear`],
+/// or `clear` then `follow`, for every processed frame, on every path;
 /// otherwise a face's state outlives a frame in which it had no landmarks.
-/// A frame that skipped captured frames is normal: it only lengthens the
-/// filters' step.
+/// `clear` is idempotent. A second `follow` in one frame is not allowed:
+/// with the same stamp the face's capture time does not advance, so it
+/// restarts the face from its detection. A frame that skipped captured
+/// frames is normal: it only lengthens the filters' step.
 ///
 /// Its `Debug` prints only how many faces it holds.
 pub struct LandmarkFollower {
@@ -246,7 +248,9 @@ impl LandmarkFollower {
     }
 
     /// Forgets every face: for a frame that goes neutral, a restart, or
-    /// any frame for which `follow` is not called. Never fails.
+    /// any frame for which `follow` is not called; a `follow` after it in
+    /// the same frame starts every target from its detection. Idempotent;
+    /// never fails.
     pub fn clear(&mut self) {
         (0..MAX_FOLLOWED).for_each(|slot| self.free(slot));
     }

@@ -4,17 +4,25 @@
 //! the whole-frame blur's strength as the floor).
 //!
 //! One method for every region. The target is `sigma_t = max(0.15 L,
-//! 2.83 x ceil(frame long side / 80))` pixels, where `L` is the longer side
-//! of the region as the cover receives it and the floor is what
-//! [`crate::blur`] gives the whole frame (about 45 px at 720p). The source,
-//! the region grown by `3 sigma_t` on every side and clamped to the frame,
-//! is area-averaged into cells of `ceil(sigma_t / 2.87)` pixels anchored at
-//! the source's own origin; four box passes of radius 2 run there (sqrt(8)
-//! = 2.83 cells, plus about 0.29 cell squared from the area average and the
-//! bilinear step: about 2.87 cells); the result is drawn bilinearly over
-//! the region only. The achieved sigma is so at least `sigma_t` and less
-//! than `sigma_t + 2.87` px, and grows with `L` in steps of 2.87 px, with
-//! no second method and no switch point.
+//! 2.83 x ceil(frame long side / 80))` pixels, with `L` as the next
+//! paragraph says and the floor what [`crate::blur`] gives the whole frame
+//! (about 45 px at 720p). The source, the region grown by `3 sigma_t` on
+//! every side and clamped to the frame, is area-averaged into cells of
+//! `ceil(sigma_t / 2.87)` pixels anchored at the source's own origin; four
+//! box passes of radius 2 run there (sqrt(8) = 2.83 cells, plus about 0.29
+//! cell squared from the area average and the bilinear step: about 2.87
+//! cells); the result is drawn bilinearly over the region only. The
+//! achieved sigma is so at least `sigma_t` and less than `sigma_t + 2.87`
+//! px, and grows with `L` in steps of 2.87 px, with no second method and
+//! no switch point.
+//!
+//! `L` is the longer side of the region as the cover receives it. The
+//! detector's box is clipped to the frame when it is decoded
+//! (`map_to_frame`), and the plan clips the region again, so at a frame
+//! edge the region follows the part of the face's box inside the picture;
+//! the target sigma is never below the floor. Across a frame edge the
+//! clamp leaves about 0.6 of the interior sigma (as [`crate::blur`]
+//! documents), at a corner less in both directions.
 //!
 //! Precedents (`mask-hold-render-design.md`, section 5): deface blurs each
 //! face with a box of half its box scaled by 1.3 (about 0.19 x the face
@@ -29,11 +37,9 @@
 //! data, alpha 0xFF; nothing outside the region is written; the camera
 //! frame is the only thing read, never `out`, so overlapping regions do
 //! not compound and a mask drawn after never is read back. Limits, stated:
-//! across a frame edge the clamp leaves about 0.6 of the interior sigma (as
-//! [`crate::blur`] documents), at a corner less in both directions; a
-//! region whose source is nearly the whole frame costs about one read of
-//! the frame. The blur reduces detail; it is not described as hiding a face
-//! beyond that.
+//! the edge limit stated with `L` above; a region whose source is nearly
+//! the whole frame costs about one read of the frame. The blur reduces
+//! detail; it is not described as hiding a face beyond that.
 //!
 //! Integer arithmetic: a cell's sum is kept in `u64`, normalised to a byte
 //! before the passes (whose sums then fit `u32`, as in [`crate::blur`]).
