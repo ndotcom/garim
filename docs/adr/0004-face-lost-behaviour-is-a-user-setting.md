@@ -129,7 +129,8 @@ neutral frame (amendment of 2026-12-03).
 - 2026-11-30, a face lost among several past the grace period: while another
   face is detected or held, only its remembered region stays covered, under
   every setting and with no time limit, until a face is detected there or the
-  camera is reopened; with nobody detected or held, the rows above apply. A
+  camera is reopened; since the amendment of 2026-12-05, only a face whose track
+  is confirmed is remembered; with nobody detected or held, the rows above apply. A
   new face with no free record gets the neutral frame; no record is dropped.
 - `docs/ui-spec.md` (v3) and `docs/ui-review/` (reviews written under the
   earlier premise).
@@ -174,6 +175,10 @@ did not cover (a person who had just entered and was not yet detected,
 a face at the edge, or part of a face whose head had begun to turn)
 from one frame to as long as the hold lasts. That is why
 the bound exists and why it ends in the solid cover, not in the blur.
+Since the amendment of 2026-12-05, a face lost past the grace period is
+remembered only if its track was confirmed, so a kept frame may also leave
+bare a face that was detected and then not remembered, for as long as the
+hold lasts.
 
 Neither choice asks for confirmation when chosen (only "show as is"
 does): neither sends a bare face on purpose.
@@ -348,9 +353,9 @@ does.
 Not changed: how long a remembered region may live at all, which is a
 question for the cover policy as such.
 
-## Proposed amendment (2026-12-04; NOT approved, not in force): only a confirmed face is remembered
+## Amendment (proposed 2026-12-04, approved by the maintainer on 2026-12-05): only a confirmed face is remembered
 
-This section is a proposal carried by a draft pull request with the code that would implement it. It weakens what this ADR's remembered region covers, so it needs the maintainer's explicit approval (`privacy-invariants.md`); until the line "Approval" at its end quotes that approval with its date, nothing of it may merge, and the rest of this ADR is what holds.
+This amendment weakens what this ADR's remembered region covers, so it needed the maintainer's explicit approval (`privacy-invariants.md`). The line "Approval" at its end quotes it. It is in force from the merge of the code that implements it.
 
 **Decision.** A face lost for longer than the grace period is remembered at its last position only if its track is confirmed. The rest of this ADR stands: every detected face is covered in its frame; a lost face is held and enlarged for the grace period; once no face is detected or held, the user's setting decides the whole frame; errors give the neutral frame.
 
@@ -375,4 +380,6 @@ This section is a proposal carried by a draft pull request with the code that wo
 
 **Precedents, and what is Garim's own.** Three detections: SORT `min_hits` 3 (abewley/sort@2236dff `sort.py` L200, L245), OC-SORT 3 (noahcao/OC_SORT@8462e7e `ocsort.py` L321), DeepSORT `n_init` 3 (nwojke/deep_sort@f08cf1d `tracker.py` L40). A span in time: Frigate confirms after max(fps/2, 2) frames of its detect rate (blakeblackshear/frigate@a0394c1 `config/config.py` L1233), Intel SceneScape after 1.0 s (vendor documentation; source not read). One miss bridged: Norfair's leaky counter (tryolabs/norfair@e517b42 `tracker.py` L498, L543, L628), through which Frigate confirms; SORT, OC-SORT, DeepSORT and ByteTrack are strict. Kept once set: Norfair `tracker.py` L630-631. Garim's own, with no precedent: gating what is remembered rather than what is reported; "two misses in a row", which is not rate-free; the value 0.3 s; and passing confirmation from a remembered face to the track whose detection ends it, which none of SORT, OC-SORT, DeepSORT, ByteTrack, Norfair or Frigate does. It exists because a remembered face that is detected again comes back as a new record, often under a new id, and without it one detection of the user's own lost face would erase its memory: seeded bare frames with / without inheritance, 476 / 686 at 10 fps, 729 / 3,268 at 30, 225 / 298 at 6, 197 / 254 at 5, 114 / 176 at every second frame, 60 / 95 at every third. The closest is narrower: ByteTrack re-activates a lost track matched again inside its buffer, by box overlap (ifzhang/ByteTrack@d1bf019 `byte_tracker.py` L204-220), and DeepSORT matches confirmed tracks up to `max_age` by appearance (`tracker.py` L96-115). Garim departs from both: past the buffer with no time limit, by any overlap with a region 3.2 times the box, to another track id, and by position only. It uses position only, never appearance: no re-identification.
 
-**Approval.** PENDING. (The maintainer's message, quoted with its date, goes here; the pull request does not merge while this line says PENDING.)
+**On the maintainer's own recordings (2026-12-05).** Five clips of the maintainer at their desk, on the product's detector, tracker and policy, this rule against the rule before, frame by frame (in scratch; nothing of them is in the repository): sitting, a hand over the face, turned away, leaving and re-entering (45 s); slow head turns and talking (50 s); 2 to 3 m from the camera (50 s); a printed box with drawn faces held and moved in view (50 s); the first again in dim light (45 s). No second person. In no frame of any clip was a face bare under this rule that the rule before covered. Regions the rule before covered and this rule does not: 17.5 s in the first clip (printed text on a box on a shelf 16.6 s; the back of the head 0.5 s and a second box behind both hands 0.4 s, each with another region still on the head or face), none in the second and third, 32.0 s in the fourth (drawn faces on the box or where the box had been 27.2 s; print and a jacket 4.8 s), 0.2 s in the fifth. Hand over the face, turned away, leaving and re-entering: the output was the same on every frame under both rules, and the face was covered from the first frame it was visible again. Cost 7 was seen with a real prop: on the box, the confirmation passed from detection to detection and regions on print were remembered for up to 24 s, to the end of the clip; the rule before covered the same regions; regions held or remembered on things other than the real face fell from 1,626 to 1,306 region-frames. Cost 8's case needs a second person and was not in these clips.
+
+**Approval.** Approved by the maintainer on 2026-12-05: "다 승인" ("all approved"), in answer to the coordinator's list of what awaited them, whose first item read: "#375의 승인 여부: 찍으신 영상에서 #375 때문에 드러난 얼굴은 0프레임이었습니다" ("whether #375 is approved: in the clips you recorded, no frame showed a face bare because of #375").

@@ -22,6 +22,9 @@ that weakens one needs an ADR and explicit user approval.
   status says that. A face, or part of a face, that the frame did not
   cover stays visible while it is held, which is the stated limit of
   this setting.
+  This includes a face that was detected earlier and, lost past the
+  grace period without its track being confirmed, was not remembered
+  (ADR-0004, amendment of 2026-12-05).
   "Show as is" is the only setting under which a bare face is sent on
   purpose, and the status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the

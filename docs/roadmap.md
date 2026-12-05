@@ -846,6 +846,8 @@ Added to later tasks by the work so far:
   day):
   1. A face lost among several, past the grace period: while another face
      is detected or held, its remembered region stays covered (ADR-0004).
+     Since 2026-12-05, only a face whose track is confirmed is remembered
+     (ADR-0004's amendment of that day).
   2. The allocation-counting harness uses a test-only
      `unsafe impl GlobalAlloc` (`rust.md`).
   3. What `ort` and ONNX Runtime allocate inside a run is excepted from
@@ -913,7 +915,8 @@ Added to later tasks by the work so far:
   caught by a test; the property tests check detected and held faces
   against a ledger the test keeps itself, and a third of their cases
   reach a full table. Costs of the decided rules, as accepted: a
-  remembered patch stays where someone left; with the 64 records full a
+  remembered patch stays where someone left (since 2026-12-05, only a
+  confirmed track's; ADR-0004's amendment); with the 64 records full a
   new face keeps the frame neutral while it stays in the picture. For
   A2: at most one track per id per frame, or the frame is neutral. For
   A3: a region's track may be `None` for a held or remembered face.
