@@ -59,6 +59,8 @@ state-strip-face-lost-as-is = No face found, so the picture is going out as it i
 state-strip-mask-standing = The mask can't be placed right now, so the last picture is being sent as a still
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-blurred = The face isn't masked yet, so it is blurred
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unavailable = The Mask style can't be used, so faces are blurred
 # draft (M6): not yet confirmed by the maintainer
 state-strip-as-is-not-sent = No face found. With the current setting the picture goes out as it is
 # draft (M6): not yet confirmed by the maintainer

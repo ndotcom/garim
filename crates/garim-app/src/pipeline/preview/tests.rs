@@ -13,7 +13,7 @@ use garim_core::{
     compose,
 };
 
-use super::{PreviewImage, PreviewReader, PreviewTap, Shared, lock, pair};
+use super::{MaskHint, PreviewImage, PreviewReader, PreviewTap, Shared, lock, pair};
 
 /// Bounds the one cross-thread wait; reaching it fails the test.
 const GUARD: Duration = Duration::from_secs(5);
@@ -107,7 +107,7 @@ fn with_policy(
 }
 
 fn offer(tap: &mut PreviewTap, value: u8) {
-    with_frame(value, |frame| tap.offer(frame, false));
+    with_frame(value, |frame| tap.offer(frame, MaskHint::NoBlur));
 }
 
 /// The first byte of the picture `take` returns, which says its frame.
@@ -130,7 +130,7 @@ fn a_preview_is_the_output_frame_byte_for_byte() {
         for row in plane.chunks(stride).take(4) {
             expected.extend_from_slice(&row[..6 * 4]);
         }
-        tap.offer(frame, false);
+        tap.offer(frame, MaskHint::NoBlur);
     });
     assert!(!expected.contains(&PADDING));
     let image = reader.take().unwrap();
@@ -143,7 +143,9 @@ fn a_preview_is_the_output_frame_byte_for_byte() {
 fn a_frame_of_another_size_is_skipped() {
     let (mut tap, mut reader) = wanted_pair();
     let other = FrameSize::new(4, 4).unwrap();
-    with_cover(other, &mut Fill(1), |frame| tap.offer(frame, false));
+    with_cover(other, &mut Fill(1), |frame| {
+        tap.offer(frame, MaskHint::NoBlur)
+    });
     assert_eq!(taken(&mut reader), None);
 }
 
@@ -225,7 +227,7 @@ fn a_picture_carries_the_policy_of_its_frame() {
         PolicyOutput::Covered,
     ] {
         with_policy(size(), policy, &mut Fill(1), |frame| {
-            tap.offer(frame, false)
+            tap.offer(frame, MaskHint::NoBlur)
         });
         assert_eq!(reader.take().map(PreviewImage::policy), Some(policy));
     }
@@ -239,23 +241,28 @@ fn a_blank_picture_says_neutral() {
     );
 }
 
-/// The window's facts of a picture copy its two flags, each into its own
-/// field, through `PictureFacts::of` and through `PreviewTexture::show`
-/// (an egui context with no painter is enough for an upload).
+/// The window's facts of a picture copy `stood` and the mask hint, each
+/// into its own field, through `PictureFacts::of` and through
+/// `PreviewTexture::show` (an egui context with no painter is enough for an
+/// upload).
 #[test]
-fn picture_facts_copy_stood_and_blurred_from_the_image() {
+fn picture_facts_copy_stood_and_the_mask_hint_from_the_image() {
     use crate::window::picture::{PictureFacts, PreviewTexture};
     let ctx = egui::Context::default();
-    for (stood, blurred) in [(true, false), (false, true)] {
+    for (stood, mask_hint) in [
+        (true, MaskHint::NoBlur),
+        (false, MaskHint::Blurred),
+        (false, MaskHint::Unavailable),
+    ] {
         let mut image = PreviewImage::blank(size()).unwrap();
         image.policy = PolicyOutput::Covered;
         image.stood = stood;
-        image.blurred = blurred;
+        image.mask_hint = mask_hint;
         let facts = PictureFacts::of(&image);
         let expected = PictureFacts {
             policy: PolicyOutput::Covered,
             stood,
-            blurred,
+            mask_hint,
         };
         assert_eq!(facts, expected);
         let mut texture = PreviewTexture::new();

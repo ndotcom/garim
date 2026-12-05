@@ -32,6 +32,10 @@ pub(super) struct Pair {
     /// `Shared::epoch` when the pair was handed over: a frame from an older
     /// epoch is not sent again.
     pub(super) epoch: u64,
+    /// The landmark stage is closed for this frame (its model cannot be
+    /// used until the style is switched off and on): a hint for the
+    /// window's note only, read by the output thread with the blur it drew.
+    pub(super) masks_unavailable: bool,
 }
 
 /// What [`Slot::put`] gives back.
@@ -184,6 +188,7 @@ mod tests {
                         captured: CaptureTime::from_duration(Duration::ZERO),
                         settings: crate::settings::UserSettings::default().pipeline(false),
                         epoch: 0,
+                        masks_unavailable: false,
                     };
                     inference = slot.put(pair).plan;
                 }

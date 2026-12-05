@@ -38,6 +38,8 @@ state-strip-face-lost-as-is = 얼굴을 못 찾아서 화면이 그대로 나가
 state-strip-mask-standing = 지금은 마스크를 씌울 수 없어서 마지막 화면을 보내고 있어요
 # draft (mask hold): not yet confirmed by the maintainer
 state-strip-mask-blurred = 아직 마스크를 씌우지 못해서 얼굴을 흐리게 가렸어요
+# draft (mask hold): not yet confirmed by the maintainer
+state-strip-mask-unavailable = 마스크 방식을 쓸 수 없어서 얼굴을 흐리게 가렸어요
 state-strip-as-is-not-sent = 얼굴을 못 찾았어요. 지금 설정으로는 화면이 그대로 나가요
 state-strip-as-is-last-sent = 가림이 멈췄어요. 회의 앱에 얼굴이 그대로 보이는 마지막 화면이 남아 있을 수 있어요
 state-strip-stopped = 화면을 보내지 못하고 있어요
