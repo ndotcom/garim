@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Spike S2 (ADR-0006, ADR-0007): YuNet loads and runs in ONNX Runtime on a
-//! synthetic input, and the process keeps one runtime.
+//! synthetic input, and the process keeps one runtime. It also holds one run
+//! of the landmark model through the product's `Landmarker`; CI's telemetry
+//! proof measures the process that runs both (ADR-0007).
 //!
 //! The ONNX Runtime library comes from `scripts/fetch_onnxruntime.py`; its
 //! absolute path is read from `GARIM_ONNXRUNTIME_TEST_LIBRARY`.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use garim_core::test_support::fixed_generation;
+use garim_core::{CaptureTime, FrameBuffer, FrameSize, MESH_POINTS, MeshPoint, PixelFormat};
 use garim_vision::runtime::onnx_runtime;
+use garim_vision::{LandmarkCrop, Landmarker};
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -49,6 +55,13 @@ fn model(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../models/yunet")
         .join(name)
+}
+
+/// The landmark model's file, as the product ships it.
+fn landmark_model() -> TestResult<Vec<u8>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models/face_landmarks_detector/face_landmarks_detector.onnx");
+    Ok(std::fs::read(path)?)
 }
 
 /// A fixed pseudo-random 1x3x640x640 picture with values in `[0, 255]`, as
@@ -110,6 +123,33 @@ fn assert_yunet_outputs(outputs: &Outputs) {
 #[test]
 fn ort_runs_yunet_2023mar() -> TestResult {
     assert_yunet_outputs(&run_ort(&model("face_detection_yunet_2023mar.onnx"))?);
+    Ok(())
+}
+
+/// One landmark run through the product's own path (`Landmarker`: its
+/// session loader, the run options with the output selector and the
+/// preallocated outputs), in the process CI's telemetry proof measures
+/// (ADR-0007). The run itself is the point: the model's value is pinned in
+/// `landmark_model.rs`. The frame is all zero, alpha included, so its value
+/// is not pinned here.
+#[test]
+fn ort_runs_the_landmark_model() -> TestResult {
+    let mut landmarker = Landmarker::new(onnx_runtime(&library_path())?, &landmark_model()?)?;
+    let buffer = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(1280, 720)?)?;
+    let frame = buffer.frame(
+        fixed_generation(1),
+        0,
+        CaptureTime::from_duration(Duration::ZERO),
+    );
+    assert!(frame.plane().0.iter().all(|&byte| byte == 0), "not black");
+    let crop = LandmarkCrop::new([640.0, 360.0], [400.0, 400.0], 0.0).ok_or("crop")?;
+    let mut out = [MeshPoint {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    }; MESH_POINTS];
+    let logit = landmarker.landmarks(&frame, crop, &mut out)?;
+    assert!(logit.is_finite(), "presence logit {logit} is not finite");
     Ok(())
 }
 

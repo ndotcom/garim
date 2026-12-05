@@ -244,12 +244,13 @@ library is missing" test of phase 2, as written above.
 disallowed methods; the gungraun job. Telemetry, on every pull request:
 
 - Windows x64 and ARM64: an ETW trace of the telemetry provider while the
-  `ort` test runs with the switches must hold no row, and the logging
+  `ort` tests, which run the detector's model and the landmark model in one
+  process, run with the switches must hold no row, and the logging
   provider at least one; a control run without the switches must hold at
   least one telemetry row.
 - Linux (x64 and ARM64) and macOS (ARM64): with an emptied environment, a temporary
-  home and cache directory and the network denied, the `ort` test with the
-  switches must leave both directories empty; a control run without the
+  home and cache directory and the network denied, the `ort` tests (the
+  same two, in one process) with the switches must leave both directories empty; a control run without the
   switches must create `deviceid` at the path above (on Linux under
   `$XDG_CACHE_HOME/Microsoft/DeveloperTools/.onnxruntime/`).
 - Windows also checks that the DLL does not contain the upload address. If
