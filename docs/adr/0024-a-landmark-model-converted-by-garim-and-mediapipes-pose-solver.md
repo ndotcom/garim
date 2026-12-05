@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-04
 decision-makers: [maintainer]
 consulted: []
@@ -8,9 +8,11 @@ informed: []
 
 # A face landmark model, converted by Garim from Google's Face Landmarker, and MediaPipe's pose solver ported to Rust
 
-> **Proposed, not accepted.** Nothing this ADR names is built, bundled or
-> copied before the maintainer accepts it together with the two rule
-> sentences under "What the rules need".
+> **Accepted by the maintainer on 2026-12-05** ("다 승인", "all approved",
+> in answer to the coordinator's list of what awaited them, which named this
+> ADR's pull request), together with the rule texts under "What the rules
+> need", which the same change puts into `licensing.md`,
+> `privacy-invariants.md` and ADR-0019.
 
 ## Context and Problem Statement
 
@@ -117,7 +119,7 @@ Chosen option: 1.
   processed frames a second the picture updates less often, by the output
   loop's existing late-frame rule; no landmarks are predicted.
 
-### What the rules need (each for the maintainer's approval with this ADR)
+### What the rules need (approved with this ADR on 2026-12-05)
 
 1. `licensing.md`, model weights: "the file comes from the upstream source
    written in `MANIFEST.toml`, **or was converted by Garim from that source

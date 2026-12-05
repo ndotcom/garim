@@ -29,6 +29,11 @@ that weakens one needs an ADR and explicit user approval.
 - `Neutral`: start-up, device switch, resolution change, wake from sleep
   or any `Err` on the hot path send a neutral frame until the next
   processed frame. An error never falls through to the raw frame.
+  A check on ONE face that fails and leaves that face covered by other
+  means (ADR-0024: a face whose pose cannot be computed gets no mask and
+  is blurred, or the picture stands) is not an `Err` on the hot path in
+  this sense; a failed model run is, and sends the neutral frame
+  (maintainer, 2026-12-05).
   A loop that is late (no processed frame in time, and no error) may
   send a frame that is at most one second old by its capture: either
   again the last frame it already sent, unchanged, or a late frame
@@ -106,6 +111,13 @@ that weakens one needs an ADR and explicit user approval.
   bounded size that is cleared on a new capture generation, freed when
   the track leaves, and never logged or written (maintainer,
   2026-12-01).
+  A second one is the landmark stage's of ADR-0024: per face that is
+  given landmarks, at most two, the crop's centre, size and rotation,
+  the smoothing filter's state for the 478 points, and one on/off bit;
+  bounded, reset when the face has no landmarks in a frame and on a new
+  capture generation, freed with the track, never logged, written,
+  compared with anything or matched across faces or time (maintainer,
+  2026-12-05).
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.

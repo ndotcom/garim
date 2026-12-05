@@ -48,7 +48,11 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
 - A session may download weights and add them under `models/` when all of
   these hold: an accepted ADR names the model; its licence is one this file
   allows (the "never bundle" list above has no exceptions); the file comes
-  from the upstream source written in `MANIFEST.toml`; the same change adds
+  from the upstream source written in `MANIFEST.toml`, or was converted by
+  Garim from that source with the conversion recorded in its
+  `MODEL_CARD.md` (the source's URL, size and SHA-256; the exact command
+  and tool versions; the committed file's SHA-256; ADR-0024, maintainer,
+  2026-12-05); the same change adds
   `LICENSE`, `NOTICE` (if any), `MODEL_CARD.md` and the `MANIFEST.toml`
   entry with the SHA-256. Run
   `.claude/skills/license-check/scripts/check-model-licenses.sh`, and have
