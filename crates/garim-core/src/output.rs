@@ -25,7 +25,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::ops::Range;
 
-use crate::cover::{CoverPlan, CoverRegion};
+use crate::cover::{CoverPlan, CoverRegion, StandRequest};
 use crate::error::{Recovery, Stage, StageError};
 use crate::frame::{Frame, FrameMut};
 use crate::signal::{FaceLostSetting, PolicyConfig, PolicyOutput, WholeFrameFill};
@@ -115,9 +115,33 @@ pub(crate) fn ranges_overlap(a: Range<usize>, b: Range<usize>) -> bool {
 pub struct CoverInput<'a> {
     pub(crate) frame: Frame<'a>,
     pub(crate) plan: &'a CoverPlan,
-    /// Set by [`CoverInput::drew_solid_instead`]. A `Cell` makes the input
-    /// `!Sync`; it lives on the output thread for one `cover` call.
-    solid_instead: Cell<bool>,
+    /// What the cover reported, set by [`CoverInput::drew_solid_instead`]
+    /// and [`CoverInput::stood`]. A `Cell` makes the input `!Sync`; it lives
+    /// on the output thread for one `cover` call.
+    reported: Cell<Reported>,
+}
+
+/// What a cover drew instead of, or as, its plan.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Drawn {
+    /// The plan, as it stands.
+    AsPlanned,
+    /// The solid whole-frame cover instead of a freeze plan's kept frame.
+    SolidInstead,
+    /// A kept frame sent again at the plan's stand request.
+    Stood,
+}
+
+/// The reports one `cover` call made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reported {
+    /// None: the plan was drawn.
+    Nothing,
+    /// One report, possibly made more than once.
+    One(Drawn),
+    /// Two different reports in one draw: neither can be true of every
+    /// pixel, so the frame is refused.
+    Conflict,
 }
 
 impl<'a> CoverInput<'a> {
@@ -126,8 +150,18 @@ impl<'a> CoverInput<'a> {
         CoverInput {
             frame,
             plan,
-            solid_instead: Cell::new(false),
+            reported: Cell::new(Reported::Nothing),
         }
+    }
+
+    /// Records `drawn`; a second, different report is a conflict.
+    fn report(&self, drawn: Drawn) {
+        let next = match self.reported.get() {
+            Reported::Nothing => Reported::One(drawn),
+            Reported::One(earlier) if earlier == drawn => Reported::One(drawn),
+            Reported::One(_) | Reported::Conflict => Reported::Conflict,
+        };
+        self.reported.set(next);
     }
 
     /// Says that the cover drew the solid whole-frame cover over every pixel
@@ -137,12 +171,43 @@ impl<'a> CoverInput<'a> {
     /// the neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
     /// `Retry`). An `Err` from the same call wins over it.
     pub fn drew_solid_instead(&self) {
-        self.solid_instead.set(true);
+        self.report(Drawn::SolidInstead);
+    }
+
+    /// Says that the cover sent again a kept frame at the plan's stand
+    /// request ([`CoverInput::stand`]) instead of drawing the plan.
+    /// [`compose`] honours it only for a `Covered` or `Holding` plan that
+    /// carries a request, sealing the frame with the plan's policy and
+    /// [`OutputFrame::stood`]; under any other plan, or together with
+    /// [`CoverInput::drew_solid_instead`] in the same call, it sends the
+    /// neutral frame with [`Fallback::CoverFailed`] (stage `Render`,
+    /// `Retry`). An `Err` from the same call wins over it.
+    pub fn stood(&self) {
+        self.report(Drawn::Stood);
+    }
+
+    /// The plan's request for the standing picture, if it carries one
+    /// ([`CoverPlan::stand`]).
+    pub fn stand(&self) -> Option<StandRequest> {
+        self.plan.stand()
     }
 
     /// Whether [`CoverInput::drew_solid_instead`] was called.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn reported_solid(&self) -> bool {
-        self.solid_instead.get()
+        matches!(
+            self.reported.get(),
+            Reported::One(Drawn::SolidInstead) | Reported::Conflict
+        )
+    }
+
+    /// What the cover drew, or the error for two different reports.
+    fn drawn(&self) -> Result<Drawn, StageError> {
+        match self.reported.get() {
+            Reported::Nothing => Ok(Drawn::AsPlanned),
+            Reported::One(drawn) => Ok(drawn),
+            Reported::Conflict => Err(COVER_REPORT_REFUSED),
+        }
     }
     /// The input frame.
     pub fn frame(&self) -> Frame<'a> {
@@ -189,6 +254,37 @@ pub trait Cover {
     /// the solid fill, and no pixel of the current camera frame. It calls
     /// [`CoverInput::drew_solid_instead`] only after it has written the
     /// solid fill over every pixel, and under no other plan.
+    ///
+    /// Regions are drawn in the plan's order. Under the health-mask style
+    /// (ADR-0004, amendment of 2026-12-05) each region carries a draw
+    /// choice ([`CoverRegion::draw`]): a `Blur` region keeps no unchanged
+    /// camera pixel inside it and samples the camera picture only; a `Mask`
+    /// region gets the mask given for that slot, or is blurred; a mask is an
+    /// opaque overlay drawn after every blur and writes no camera pixel
+    /// back. A cover of another style draws its own cover over every pixel
+    /// of every region, whatever its choice.
+    ///
+    /// For a plan with a stand request ([`CoverInput::stand`]) a cover may
+    /// send again, instead of drawing, THE LAST frame it composed live that
+    /// fits, and no other: composed from a `Covered` or `Holding` plan of
+    /// this style that carried no request (never the drawn part of a plan
+    /// with a request, never a `FaceNotFound` frame of any setting, never
+    /// `NoPerson`), drawn with every face masked or blurred, kept only after
+    /// the whole draw succeeded, of this capture generation, captured at or
+    /// after the request's `not_before` and at most
+    /// [`FREEZE_BOUND`](crate::FREEZE_BOUND) before this frame. It never
+    /// stands on an older kept frame while a later one fits: after a stand
+    /// on a frame captured at 9 s, live frames to 20 s, and a new lapse at
+    /// 21 s whose `not_before` is still 0, it stands on the 20 s frame, not
+    /// the 9 s one. The frame may be one kept before an output-side event
+    /// (a send error, a detector restart, a stop or a start; ADR-0004's
+    /// amendment of 2026-12-05, rule 9). Having stood it calls
+    /// [`CoverInput::stood`]; with no fitting frame it draws the plan.
+    /// Once it has drawn the plan for a request instead of standing, it
+    /// keeps drawing every following plan that carries a request until a
+    /// plan without one arrives, so the picture never returns to an older
+    /// still after a live frame.
+    ///
     /// [`compose`] cannot check this; each implementation's tests must
     /// (track A3).
     fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError>;
@@ -279,9 +375,12 @@ fn refusal(
 /// cover errs, all of `out` is filled again and the error is recorded as
 /// [`Fallback::CoverFailed`]. A cover that reports the solid fill
 /// ([`CoverInput::drew_solid_instead`]) under a `FaceNotFound(Freeze)` plan
-/// has its frame sealed as `FaceNotFound(WholeFrameCover(Solid))`; under
-/// any other plan the report is treated as that cover error (stage
-/// `Render`, `Retry`). It never copies the source into `out`.
+/// has its frame sealed as `FaceNotFound(WholeFrameCover(Solid))`; a cover
+/// that reports it stood ([`CoverInput::stood`]) under a `Covered` or
+/// `Holding` plan with a stand request has its frame sealed with the plan's
+/// policy and [`OutputFrame::stood`]; any other report, or two different
+/// reports, is treated as that cover error (stage `Render`, `Retry`). It
+/// never copies the source into `out`.
 ///
 /// Called once per input frame. The preview is derived from the returned
 /// frame, never from a second call. A transport sends the slot only after
@@ -297,38 +396,55 @@ pub fn compose<'a>(
 ) -> OutputFrame<'a> {
     let out = out.frame;
     if let Some(reason) = refusal(&input, plan, config, &out) {
-        return sealed::from_filled(out.into_neutral(), PolicyOutput::Neutral, Some(reason));
+        return sealed::from_filled(
+            out.into_neutral(),
+            PolicyOutput::Neutral,
+            Some(reason),
+            false,
+        );
     }
     let mut filled = out.into_neutral();
     let cover_input = CoverInput::new(input, plan);
     let drawn = filled.cover_with(|out| {
         cover.cover(&cover_input, out)?;
-        policy_drawn(plan.policy(), cover_input.reported_solid())
+        policy_drawn(plan.policy(), plan.stand().is_some(), cover_input.drawn()?)
     });
     match drawn {
-        Ok(policy) => sealed::from_filled(filled, policy, None),
+        Ok((policy, stood)) => sealed::from_filled(filled, policy, None, stood),
         Err(error) => {
             let reason = Some(Fallback::CoverFailed(error));
-            sealed::from_filled(filled, PolicyOutput::Neutral, reason)
+            sealed::from_filled(filled, PolicyOutput::Neutral, reason, false)
         }
     }
 }
 
-/// The policy a frame the cover drew is sealed with: the plan's, or, when
-/// the cover reported the solid fill, the solid whole-frame cover for a
-/// freeze plan and an error for any other. The only relabelling is freeze
-/// to solid, so the one state machine still decides every frame.
-fn policy_drawn(planned: PolicyOutput, solid_instead: bool) -> Result<PolicyOutput, StageError> {
+/// The error a report the plan does not allow becomes: the cover drew
+/// something the policy did not decide, so the frame is neutral.
+const COVER_REPORT_REFUSED: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Retry,
+};
+
+/// The policy a frame the cover drew is sealed with, and whether it stood:
+/// the plan's as planned; the solid whole-frame cover for a freeze plan the
+/// cover could not honour; the plan's, standing, for a `Covered` or
+/// `Holding` plan that asked to stand; an error for any other report. The
+/// only relabelling is freeze to solid, so the one state machine still
+/// decides every frame; standing relabels nothing, it sets a flag.
+fn policy_drawn(
+    planned: PolicyOutput,
+    stand: bool,
+    drawn: Drawn,
+) -> Result<(PolicyOutput, bool), StageError> {
     const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
     const SOLID: PolicyOutput =
         PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
-    match (planned, solid_instead) {
-        (_, false) => Ok(planned),
-        (FREEZE, true) => Ok(SOLID),
-        (_, true) => Err(StageError {
-            stage: Stage::Render,
-            recovery: Recovery::Retry,
-        }),
+    let covering = matches!(planned, PolicyOutput::Covered | PolicyOutput::Holding);
+    match (drawn, planned) {
+        (Drawn::AsPlanned, _) => Ok((planned, false)),
+        (Drawn::SolidInstead, FREEZE) => Ok((SOLID, false)),
+        (Drawn::Stood, _) if covering && stand => Ok((planned, true)),
+        (Drawn::SolidInstead | Drawn::Stood, _) => Err(COVER_REPORT_REFUSED),
     }
 }
 
@@ -339,6 +455,7 @@ fn policy_drawn(planned: PolicyOutput, solid_instead: bool) -> Result<PolicyOutp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cover::StandRequest;
     use crate::cover::{CoverPlan, CoverRegion};
     use crate::error::{Recovery, Stage, StageError};
     use crate::frame::{
@@ -347,7 +464,7 @@ mod tests {
     };
     use crate::geometry::PixelRect;
     use crate::signal::{FaceLostSetting, PolicyOutput, WholeFrameFill};
-    use crate::test_support::{FakeCover, fixed_generation};
+    use crate::test_support::{FakeCover, fake_plan, fake_plan_standing, fixed_generation};
     use crate::track::{FaceLandmarks, FaceTrack, LandmarkPoint, Observation, TrackId};
     use proptest::prelude::*;
     use std::time::Duration;
@@ -947,6 +1064,204 @@ mod tests {
                 prop_assert_eq!(sealed, policy);
             }
         }
+    }
+
+    /// The marker cover, which then reports what `reports` lists.
+    struct Standing {
+        solid: bool,
+        stood: bool,
+    }
+
+    impl Cover for Standing {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            FakeCover::marker().cover(input, out)?;
+            if self.solid {
+                input.drew_solid_instead();
+            }
+            if self.stood {
+                input.stood();
+            }
+            Ok(())
+        }
+    }
+
+    /// What `compose` seals for a plan of `policy` with one region, with a
+    /// stand request when `stand`, and the cover `Standing`: the policy,
+    /// the fallback, `stood()`, and whether the marker was kept (else the
+    /// frame must be neutral).
+    fn sealed_standing(
+        policy: PolicyOutput,
+        stand: bool,
+        cover: Standing,
+    ) -> (PolicyOutput, Option<Fallback>, bool, bool) {
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let region = CoverRegion::new(rect(1, 1, 2, 2), None, None).unwrap();
+        let plan = if stand {
+            fake_plan_standing(frame.stamp(), policy, &[region], at(0))
+        } else {
+            fake_plan(frame.stamp(), policy, &[region])
+        };
+        let mut cover = cover;
+        let output = compose(frame, &plan, &config(), &mut cover, lend(&mut f.slot));
+        let marked = !output.is_neutral();
+        if marked {
+            assert_marker(&output);
+        } else {
+            assert_neutral(&output);
+            assert!(!output.stood());
+        }
+        (output.policy(), output.fallback(), output.stood(), marked)
+    }
+
+    const STOOD: Standing = Standing {
+        solid: false,
+        stood: true,
+    };
+    const QUIET: Standing = Standing {
+        solid: false,
+        stood: false,
+    };
+    const BOTH: Standing = Standing {
+        solid: true,
+        stood: true,
+    };
+
+    fn every_policy() -> [PolicyOutput; 9] {
+        use FaceLostSetting::{Freeze, ShowAsIs, StrongBlur, WholeFrameCover};
+        [
+            PolicyOutput::Covered,
+            PolicyOutput::Holding,
+            PolicyOutput::FaceNotFound(StrongBlur),
+            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Solid)),
+            PolicyOutput::FaceNotFound(WholeFrameCover(WholeFrameFill::Image)),
+            PolicyOutput::FaceNotFound(ShowAsIs),
+            PolicyOutput::FaceNotFound(Freeze),
+            PolicyOutput::NoPerson,
+            PolicyOutput::Neutral,
+        ]
+    }
+
+    #[test]
+    fn stood_is_sealed_only_for_a_plan_that_asked_to_stand() {
+        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+            let expected = (policy, None, true, true);
+            assert_eq!(sealed_standing(policy, true, STOOD), expected, "{policy:?}");
+        }
+        for policy in every_policy() {
+            for stand in [false, true] {
+                let (_, _, stood, _) = sealed_standing(policy, stand, STOOD);
+                let asked =
+                    stand && matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding);
+                assert_eq!(stood, asked, "{policy:?}, request {stand}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stand_request_drawn_as_planned_is_sealed_live_and_not_stood() {
+        for policy in [PolicyOutput::Covered, PolicyOutput::Holding] {
+            let expected = (policy, None, false, true);
+            assert_eq!(sealed_standing(policy, true, QUIET), expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn stood_without_a_request_is_neutral() {
+        for policy in every_policy() {
+            let expected = (PolicyOutput::Neutral, Some(CLAIMED), false, false);
+            let expected = if policy == PolicyOutput::Neutral {
+                (
+                    PolicyOutput::Neutral,
+                    Some(Fallback::NeutralPolicy),
+                    false,
+                    false,
+                )
+            } else {
+                expected
+            };
+            assert_eq!(
+                sealed_standing(policy, false, STOOD),
+                expected,
+                "{policy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stood_under_a_request_on_another_policy_is_neutral() {
+        for policy in every_policy() {
+            if matches!(
+                policy,
+                PolicyOutput::Covered | PolicyOutput::Holding | PolicyOutput::Neutral
+            ) {
+                continue;
+            }
+            let expected = (PolicyOutput::Neutral, Some(CLAIMED), false, false);
+            assert_eq!(sealed_standing(policy, true, STOOD), expected, "{policy:?}");
+        }
+    }
+
+    #[test]
+    fn two_different_reports_are_neutral() {
+        let expected = (PolicyOutput::Neutral, Some(CLAIMED), false, false);
+        for (policy, stand) in [
+            (PolicyOutput::Covered, true),
+            (PolicyOutput::Holding, true),
+            (FREEZE, false),
+            (FREEZE, true),
+        ] {
+            let got = sealed_standing(policy, stand, BOTH);
+            assert_eq!(got, expected, "{policy:?}, request {stand}");
+        }
+    }
+
+    #[test]
+    fn begin_clears_a_stand_request() {
+        let f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let mut plan = plan_for(&frame, PolicyOutput::Covered);
+        let request = StandRequest { not_before: at(0) };
+        plan.request_stand(request);
+        assert_eq!(plan.stand(), Some(request));
+        plan.begin(frame.stamp(), PolicyOutput::Covered);
+        assert_eq!(plan.stand(), None);
+    }
+
+    #[test]
+    fn cover_input_exposes_the_plans_stand_request() {
+        let f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let region = CoverRegion::new(rect(1, 1, 2, 2), None, None).unwrap();
+        let standing = fake_plan_standing(frame.stamp(), PolicyOutput::Covered, &[region], at(7));
+        let input = CoverInput::new(frame, &standing);
+        assert_eq!(input.stand(), Some(StandRequest { not_before: at(7) }));
+        let live = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+        assert_eq!(CoverInput::new(frame, &live).stand(), None);
+    }
+
+    #[test]
+    fn compose_with_a_standing_cover_seals_the_plans_policy_and_stood() {
+        let mut f = Fixture::new();
+        let frame = f.input.frame(generation(), 0, at(0));
+        let region = CoverRegion::new(rect(1, 1, 2, 2), None, None).unwrap();
+        let plan = fake_plan_standing(frame.stamp(), PolicyOutput::Holding, &[region], at(0));
+        let mut cover = STOOD;
+        let loan = lend(&mut f.slot);
+        let id = loan.id();
+        let output = compose(frame, &plan, &config(), &mut cover, loan);
+        assert_eq!(
+            (output.policy(), output.stood()),
+            (PolicyOutput::Holding, true)
+        );
+        assert_marker(&output);
+        let published = output.publish(id).unwrap();
+        assert_eq!(
+            (published.policy(), published.stood()),
+            (PolicyOutput::Holding, true)
+        );
+        // The neutral frame never stood.
+        assert!(!OutputFrame::neutral(lend(&mut f.slot)).stood());
     }
 
     #[test]

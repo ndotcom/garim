@@ -20,14 +20,16 @@ mod sequences;
 use garim_core::{
     CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion,
     FaceLostSetting, Fallback, FrameBuffer, FrameSize, OutputLoan, PersonSignal, PixelFormat,
-    PixelPoint, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage, StageError,
-    compose,
+    PixelPoint, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Slot,
+    Stage, StageError, StandRequest, TrackId, compose,
 };
+use sequences::mask_scenarios::{self as mask, Dropping};
 use sequences::scenarios::{self, Arrival, MARGINS, SETTINGS, face, ms, still};
 use sequences::wrong;
 use sequences::{
-    CAMERA, Face, FrameStep, Ledger, MARKER, NEUTRAL, Observed, Outcome, RegionsOnlyCover,
-    STAND_IN, Script, Sequence, Step, jitter, jittered,
+    CAMERA, CLOCK_START_MS, Face, FrameStep, GRACE_MS, Ledger, MARKER, MaskLedger, MaskOutcome,
+    NEUTRAL, Observed, Outcome, PlanSeen, RegionSeen, RegionsOnlyCover, STAND_IN, Script, Sequence,
+    Step, jitter, jittered,
 };
 use std::time::Duration;
 
@@ -1403,4 +1405,722 @@ fn the_crowd_scenarios_still_build() {
         scenarios::crowd_above_the_limit(s, m);
         scenarios::crowd_as_track_error(s, m);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The health-mask style (ADR-0004, amendment of 2026-12-05): its scenarios,
+// judged by the pixel ledger and the mask ledger on every frame.
+
+const FIRST: RegionDraw = RegionDraw::Mask(Slot::First);
+const SECOND: RegionDraw = RegionDraw::Mask(Slot::Second);
+const BLUR: RegionDraw = RegionDraw::Blur;
+
+/// Runs `sequence` with the real policy and expects both ledgers to accept
+/// every frame.
+fn mask_passes(sequence: &Sequence) -> MaskOutcome {
+    let outcome = sequences::run_masked(
+        sequence,
+        &mut CoverPolicy::new(),
+        &mut RegionsOnlyCover::new(),
+    );
+    assert_eq!(outcome.outcome.rejection, None);
+    outcome
+}
+
+/// The times of frames `ks`.
+fn times(ks: std::ops::RangeInclusive<u64>) -> Vec<u64> {
+    ks.map(ms).collect()
+}
+
+/// The plan of frame `k`, which must be live (no stand request).
+fn live_at(outcome: &MaskOutcome, k: u64) -> &PlanSeen {
+    let plan = outcome.plan_at(ms(k));
+    assert_eq!(plan.stand, None, "frame {k} asks to stand");
+    plan
+}
+
+#[test]
+fn unconfirmed_detected_face_is_blurred_never_bare_under_show_as_is() {
+    let outcome =
+        mask_passes(&mask::unconfirmed_detected_face_is_blurred_never_bare_under_show_as_is());
+    for k in 0..10 {
+        assert_eq!(live_at(&outcome, k).draw_of(1), Some(BLUR), "frame {k}");
+    }
+    for k in 10..21 {
+        assert_eq!(live_at(&outcome, k).draw_of(1), Some(FIRST), "frame {k}");
+    }
+    for k in 41..51 {
+        let plan = live_at(&outcome, k);
+        assert_eq!(plan.draw_of(2), Some(BLUR), "frame {k}");
+        assert!(plan.regions.iter().all(|r| r.draw == BLUR), "frame {k}");
+    }
+    assert_eq!(outcome.outcome.residuals, []);
+}
+
+#[test]
+fn no_record_detected_or_held_follows_the_face_lost_setting() {
+    for setting in SETTINGS {
+        let sequence = mask::no_record_detected_or_held_follows_the_face_lost_setting(setting);
+        let outcome = mask_passes(&sequence);
+        let past = outcome
+            .plans
+            .iter()
+            .filter(|p| p.at_ms > CLOCK_START_MS + ms(10) + GRACE_MS);
+        for plan in past {
+            assert_eq!(plan.policy, PolicyOutput::FaceNotFound(setting));
+            assert_eq!(plan.stand, None);
+        }
+    }
+}
+
+#[test]
+fn trusted_faces_masked_others_blurred_live() {
+    let outcome = mask_passes(&mask::trusted_faces_masked_others_blurred_live());
+    assert_eq!(outcome.stands(), Vec::<u64>::new());
+    for k in 0..31 {
+        let plan = live_at(&outcome, k);
+        let draws = [1, 2, 3, 4].map(|track| plan.draw_of(track));
+        assert_eq!(
+            draws,
+            [Some(FIRST), Some(SECOND), Some(BLUR), Some(BLUR)],
+            "frame {k}"
+        );
+    }
+}
+
+#[test]
+fn stand_ends_when_the_face_is_trusted_again_and_the_next_frame_is_live() {
+    let outcome =
+        mask_passes(&mask::stand_ends_when_the_face_is_trusted_again_and_the_next_frame_is_live());
+    assert_eq!(outcome.stands(), times(10..=70));
+    assert_eq!(live_at(&outcome, 71).draw_of(1), Some(FIRST));
+}
+
+#[test]
+fn single_shown_masked_face_stands_on_every_frame_for_60_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live()
+ {
+    let sequence = mask::single_shown_masked_face_stands_on_every_frame_for_60_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live();
+    let outcome = mask_passes(&sequence);
+    let mut expected: Vec<u64> = mask::sixty_seconds(60_297);
+    expected.push(61_100);
+    assert_eq!(outcome.stands(), expected);
+    assert_eq!(outcome.plan_at(60_330).draw_of(1), Some(BLUR));
+    assert_eq!(outcome.plan_at(60_990).draw_of(1), Some(BLUR));
+    assert_eq!(outcome.plan_at(61_033).draw_of(1), Some(FIRST));
+    let request = outcome.plan_at(61_100).stand.unwrap();
+    assert_eq!(
+        request.not_before,
+        CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + 61_033))
+    );
+}
+
+#[test]
+fn two_shown_masked_one_lapses_stands_at_most_1_s_then_live_blurred() {
+    let outcome =
+        mask_passes(&mask::two_shown_masked_one_lapses_stands_at_most_1_s_then_live_blurred());
+    assert_eq!(outcome.stands(), times(10..=39));
+    let plan = live_at(&outcome, 40);
+    assert_eq!(
+        (plan.draw_of(1), plan.draw_of(2)),
+        (Some(BLUR), Some(SECOND))
+    );
+}
+
+#[test]
+fn chained_lapses_never_stand_longer_than_the_bound_since_the_last_live_plan() {
+    let outcome = mask_passes(
+        &mask::chained_lapses_never_stand_longer_than_the_bound_since_the_last_live_plan(),
+    );
+    assert_eq!(outcome.stands(), times(10..=39));
+    for k in 40..51 {
+        let plan = live_at(&outcome, k);
+        assert_eq!(
+            (plan.draw_of(1), plan.draw_of(2)),
+            (Some(BLUR), Some(BLUR)),
+            "frame {k}"
+        );
+    }
+}
+
+#[test]
+fn relapse_inside_a_stand_does_not_restart_the_bound() {
+    let outcome = mask_passes(&mask::relapse_inside_a_stand_does_not_restart_the_bound());
+    assert_eq!(outcome.stands(), times(10..=39));
+    assert_eq!(live_at(&outcome, 40).draw_of(1), Some(BLUR));
+}
+
+#[test]
+fn newcomer_trusted_during_a_long_stand_ends_it_at_once_and_is_masked_with_the_first_blurred() {
+    let sequence = mask::newcomer_trusted_during_a_long_stand_ends_it_at_once_and_is_masked_with_the_first_blurred();
+    let outcome = mask_passes(&sequence);
+    assert_eq!(outcome.stands(), times(10..=99));
+    let plan = live_at(&outcome, 100);
+    assert_eq!(
+        (plan.draw_of(1), plan.draw_of(3)),
+        (Some(BLUR), Some(SECOND))
+    );
+}
+
+#[test]
+fn newcomer_trusted_during_a_short_stand_ends_it_at_1_s() {
+    let outcome = mask_passes(&mask::newcomer_trusted_during_a_short_stand_ends_it_at_1_s());
+    assert_eq!(outcome.stands(), times(10..=39));
+    let plan = live_at(&outcome, 40);
+    assert_eq!(
+        (plan.draw_of(1), plan.draw_of(3)),
+        (Some(BLUR), Some(SECOND))
+    );
+}
+
+#[test]
+fn one_frame_trusted_poster_ends_a_long_stand_at_once() {
+    let outcome = mask_passes(&mask::one_frame_trusted_poster_ends_a_long_stand_at_once());
+    let mut expected = times(10..=99);
+    expected.extend(times(101..=130));
+    assert_eq!(outcome.stands(), expected);
+    let plan = live_at(&outcome, 100);
+    assert_eq!(
+        (plan.draw_of(1), plan.draw_of(9)),
+        (Some(BLUR), Some(SECOND))
+    );
+    let plan = live_at(&outcome, 131);
+    assert!(matches!(plan.draw_of(1), Some(RegionDraw::Mask(_))));
+    assert_eq!(plan.draw_of(9), Some(BLUR));
+}
+
+#[test]
+fn slot_flips_during_a_stand_count_once_and_the_next_live_plan_masks_the_holder() {
+    let outcome = mask_passes(
+        &mask::slot_flips_during_a_stand_count_once_and_the_next_live_plan_masks_the_holder(),
+    );
+    assert_eq!(outcome.stands(), times(10..=39));
+    let plan = live_at(&outcome, 40);
+    assert_eq!(plan.draw_of(1), Some(BLUR));
+    let mut newcomers = [plan.draw_of(2), plan.draw_of(3)];
+    newcomers.sort_by_key(|d| *d == Some(BLUR));
+    assert_eq!(newcomers, [Some(SECOND), Some(BLUR)]);
+}
+
+#[test]
+fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s() {
+    let outcome = mask_passes(&mask::two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s());
+    assert_eq!(outcome.stands(), times(10..=60));
+}
+
+#[test]
+fn never_masked_face_neither_starts_nor_ends_a_stand() {
+    let outcome = mask_passes(&mask::never_masked_face_neither_starts_nor_ends_a_stand());
+    assert_eq!(outcome.stands(), times(20..=50));
+    for k in [5, 6, 45, 46] {
+        assert_eq!(outcome.plan_at(ms(k)).draw_of(9), Some(BLUR), "frame {k}");
+    }
+}
+
+#[test]
+fn colleague_remembered_does_not_stop_later_stands() {
+    let outcome = mask_passes(&mask::colleague_remembered_does_not_stop_later_stands());
+    let mut expected = times(10..=24);
+    expected.extend(times(41..=120));
+    assert_eq!(outcome.stands(), expected);
+}
+
+#[test]
+fn user_lost_past_grace_from_a_stand_follows_the_setting() {
+    let outcome = mask_passes(&mask::user_lost_past_grace_from_a_stand_follows_the_setting());
+    assert_eq!(outcome.stands(), times(10..=34));
+    for k in 35..51 {
+        let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+        assert_eq!(outcome.plan_at(ms(k)).policy, lost, "frame {k}");
+    }
+}
+
+#[test]
+fn user_found_again_after_grace_is_confirmed_by_inheritance_and_blurred_until_trusted() {
+    let sequence =
+        mask::user_found_again_after_grace_is_confirmed_by_inheritance_and_blurred_until_trusted();
+    let outcome = mask_passes(&sequence);
+    for k in 40..50 {
+        assert_eq!(live_at(&outcome, k).draw_of(5), Some(BLUR), "frame {k}");
+    }
+    assert_eq!(live_at(&outcome, 50).draw_of(5), Some(FIRST));
+}
+
+#[test]
+fn id_switch_within_grace_stands_then_live_with_the_new_record() {
+    let outcome =
+        mask_passes(&mask::id_switch_within_grace_stands_then_live_with_the_new_record(false));
+    assert_eq!(outcome.stands(), times(10..=24));
+    assert_eq!(live_at(&outcome, 25).draw_of(2), Some(FIRST));
+    // With a second masked user: no live frame shows the user blurred
+    // between the stand and the mask.
+    let outcome =
+        mask_passes(&mask::id_switch_within_grace_stands_then_live_with_the_new_record(true));
+    assert_eq!(outcome.stands(), times(10..=24));
+    let plan = live_at(&outcome, 25);
+    assert_eq!(
+        (plan.draw_of(2), plan.draw_of(3)),
+        (Some(FIRST), Some(SECOND))
+    );
+    let blurred_live = outcome.plans.iter().filter(|p| p.stand.is_none());
+    assert!(blurred_live.into_iter().all(|p| p.draw_of(2) != Some(BLUR)));
+}
+
+#[test]
+fn id_switch_after_a_stand_older_than_1_s_masks_the_new_record_over_the_old_ones_blur() {
+    let sequence =
+        mask::id_switch_after_a_stand_older_than_1_s_masks_the_new_record_over_the_old_ones_blur();
+    let outcome = mask_passes(&sequence);
+    let plan = live_at(&outcome, 45);
+    assert_eq!(plan.policy, PolicyOutput::Holding);
+    let at = |track: u32, draw: RegionDraw| {
+        let mut regions = plan.regions.iter();
+        regions.position(|r| r.track == Some(TrackId(track)) && r.draw == draw)
+    };
+    let (old, new) = (at(1, BLUR).unwrap(), at(5, FIRST).unwrap());
+    assert!(old < new, "{:?}", plan.regions);
+    assert!(!plan.regions[old].detected);
+}
+
+#[test]
+fn steady_trusted_poster_is_shown_masked_and_makes_the_bound_1_s() {
+    let outcome =
+        mask_passes(&mask::steady_trusted_poster_is_shown_masked_and_makes_the_bound_1_s());
+    assert_eq!(outcome.stands(), times(10..=39));
+    let plan = live_at(&outcome, 40);
+    assert_eq!(
+        (plan.draw_of(1), plan.draw_of(9)),
+        (Some(BLUR), Some(SECOND))
+    );
+}
+
+#[test]
+fn poster_alone_is_blurred_and_the_room_is_shown() {
+    let outcome = mask_passes(&mask::poster_alone_is_blurred_and_the_room_is_shown());
+    for k in 0..31 {
+        let plan = live_at(&outcome, k);
+        assert_eq!(plan.policy, PolicyOutput::Covered);
+        let draws: Vec<_> = plan.regions.iter().map(|r| (r.track, r.draw)).collect();
+        assert_eq!(draws, [(Some(TrackId(9)), BLUR)], "frame {k}");
+    }
+}
+
+#[test]
+fn neutral_cause_inside_a_stand_is_neutral_at_once_ends_it_and_no_still_follows() {
+    for landmark_error in [false, true] {
+        let sequence =
+            mask::neutral_cause_inside_a_stand_is_neutral_at_once_ends_it_and_no_still_follows(
+                landmark_error,
+            );
+        let outcome = mask_passes(&sequence);
+        assert_eq!(outcome.plan_at(ms(15)).policy, PolicyOutput::Neutral);
+        assert_eq!(
+            outcome.stands(),
+            times(10..=14),
+            "landmark error {landmark_error}"
+        );
+        for k in 16..31 {
+            assert_eq!(live_at(&outcome, k).draw_of(1), Some(BLUR), "frame {k}");
+        }
+    }
+}
+
+#[test]
+fn state_dropped_on_capture_silence_generation_reset_and_style_change() {
+    for (dropping, track) in [
+        (Dropping::Silence, 1),
+        (Dropping::NewGeneration, 11),
+        (Dropping::CaptureError, 12),
+        (Dropping::StyleChange, 1),
+    ] {
+        let sequence =
+            mask::state_dropped_on_capture_silence_generation_reset_and_style_change(dropping);
+        let outcome = mask_passes(&sequence);
+        assert_eq!(outcome.stands(), times(10..=12), "{dropping:?}");
+        for k in 16..31 {
+            assert_eq!(
+                live_at(&outcome, k).draw_of(track),
+                Some(BLUR),
+                "{dropping:?}, frame {k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn landmark_model_returns_nothing_face_is_untrusted_blurred_or_standing() {
+    let outcome =
+        mask_passes(&mask::landmark_model_returns_nothing_face_is_untrusted_blurred_or_standing());
+    assert_eq!(outcome.stands(), times(10..=60));
+    for k in 10..61 {
+        let plan = outcome.plan_at(ms(k));
+        assert!(plan.regions.iter().all(|r| r.draw == BLUR), "frame {k}");
+    }
+}
+
+#[test]
+fn a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not_masked_again_stands_to_its_bound_then_blurs()
+ {
+    let sequence = mask::a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not_masked_again_stands_to_its_bound_then_blurs();
+    let outcome = mask_passes(&sequence);
+    assert_eq!(outcome.stands(), mask::sixty_seconds(60_297));
+    let after = outcome
+        .plans
+        .iter()
+        .filter(|p| p.at_ms > CLOCK_START_MS + ms(9));
+    assert!(after.into_iter().all(|p| p.draw_of(1) != Some(FIRST)));
+    assert_eq!(outcome.plan_at(60_330).draw_of(1), Some(BLUR));
+}
+
+#[test]
+fn builder_refuses_more_than_two_ready_faces_in_one_frame() {
+    let mut script = mask::masked("three ready");
+    let three = [0, 1, 2].map(|i| Face::detected(i as u32, i as u32, mask::place(i)).ready());
+    script.frame(0, &three);
+    assert!(matches!(
+        script.build(),
+        Err(sequences::Refusal::TooManyReady { .. })
+    ));
+    let mut script = mask::masked("two ready");
+    script.frame(0, &three[..2]);
+    assert!(script.build().is_ok());
+}
+
+// The suite rejects a wrong policy under the style: each breaks one rule,
+// and a named scenario rejects it.
+
+fn mask_rejection(sequence: &Sequence, policy: &mut dyn sequences::Policy) -> String {
+    let why = rejection(sequence, policy);
+    assert!(why.contains("mask ledger:"), "{why}");
+    why
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_plans_without_the_style() {
+    let sequence = mask::trusted_faces_masked_others_blurred_live();
+    let why = mask_rejection(&sequence, &mut wrong::PlansWithoutTheStyle::default());
+    assert!(why.contains("AsStyle"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_leaves_an_untrusted_face_unblurred() {
+    let sequence = mask::trusted_faces_masked_others_blurred_live();
+    let mut policy = wrong::Rewritten::<wrong::LeavesAnUntrustedFaceUnblurred>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("AsStyle"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_stands_past_the_bound() {
+    let sequence = mask::two_shown_masked_one_lapses_stands_at_most_1_s_then_live_blurred();
+    let mut policy = wrong::Rewritten::<wrong::StandsPastTheBound>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("past its bound of 1000 ms"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_stands_on_a_frame_before_shown_since() {
+    let sequence = mask::stand_ends_when_the_face_is_trusted_again_and_the_next_frame_is_live();
+    let mut policy = wrong::Rewritten::<wrong::StandsOnAFrameBeforeShownSince>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("shown_since"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_stands_for_a_face_never_shown_masked() {
+    let sequence = mask::poster_alone_is_blurred_and_the_room_is_shown();
+    let mut policy = wrong::Rewritten::<wrong::StandsForAFaceNeverShownMasked>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("no lapsing face shown masked"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_ignores_a_trusted_newcomer_in_the_bound() {
+    let sequence = mask::newcomer_trusted_during_a_long_stand_ends_it_at_once_and_is_masked_with_the_first_blurred();
+    let mut policy = wrong::Rewritten::<wrong::IgnoresATrustedNewcomerInTheBound>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("past its bound of 1000 ms"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_stands_after_a_neutral_cause() {
+    let sequence =
+        mask::neutral_cause_inside_a_stand_is_neutral_at_once_ends_it_and_no_still_follows(false);
+    let mut policy = wrong::Rewritten::<wrong::StandsAfterANeutralCause>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("before any live plan"), "{why}");
+}
+
+#[test]
+fn ledger_rejects_a_policy_that_re_trusts_a_refused_face_on_ready_alone() {
+    let sequence = mask::a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not_masked_again_stands_to_its_bound_then_blurs();
+    let mut policy = wrong::Rewritten::<wrong::ReTrustsARefusedFaceOnReadyAlone>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("without ready to start"), "{why}");
+}
+
+// The mask ledger's own tests: each check rejects a hand-made plan and
+// accepts its corrected twin.
+
+/// A region of track `track` at the still face, drawn `draw`.
+fn region_seen(track: u32, detected: bool, draw: RegionDraw) -> RegionSeen {
+    RegionSeen {
+        rect: still(),
+        track: Some(TrackId(track)),
+        detected,
+        draw,
+    }
+}
+
+/// A plan for frame `k` under `policy`, asking to stand on `not_before`
+/// (ms after the start) when given.
+fn plan_seen(k: u64, policy: PolicyOutput, stand: Option<u64>, regions: &[RegionSeen]) -> PlanSeen {
+    let request = |at: u64| StandRequest {
+        not_before: CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + at)),
+    };
+    PlanSeen {
+        at_ms: CLOCK_START_MS + ms(k),
+        policy,
+        stand: stand.map(request),
+        regions: regions.to_vec(),
+    }
+}
+
+fn covered(k: u64, stand: Option<u64>, regions: &[RegionSeen]) -> PlanSeen {
+    plan_seen(k, PolicyOutput::Covered, stand, regions)
+}
+
+/// Judges `plans` against `sequence`'s frames, one plan per frame in
+/// order, every face confirmed when `confirmed`.
+fn judge_plans(sequence: &Sequence, plans: &[PlanSeen], confirmed: bool) -> Result<(), String> {
+    let mut ledger = MaskLedger::new();
+    let frames = sequence.steps.iter().filter_map(|step| match step {
+        Step::Frame(frame) => Some(frame),
+        _ => None,
+    });
+    assert_eq!(frames.clone().count(), plans.len(), "one plan per frame");
+    for (frame, plan) in frames.zip(plans) {
+        ledger.judge(frame, plan, &|_| confirmed)?;
+    }
+    Ok(())
+}
+
+/// Face 1 at the still place on frames 0 to `last`, each made by `face`.
+fn one_face(last: u64, face: impl Fn(u64) -> Face) -> Sequence {
+    let mut script = mask::masked("one_face");
+    for k in 0..=last {
+        script.frame(ms(k), &[face(k)]);
+    }
+    script.build().unwrap()
+}
+
+fn ready_face(_: u64) -> Face {
+    Face::detected(1, 1, still()).ready()
+}
+
+#[test]
+fn mask_ledger_rejects_a_region_without_a_draw_choice_in_a_live_plan() {
+    let sequence = one_face(0, ready_face);
+    let bad = [covered(
+        0,
+        None,
+        &[region_seen(1, true, RegionDraw::AsStyle)],
+    )];
+    assert!(judge_plans(&sequence, &bad, true).is_err_and(|why| why.contains("AsStyle")));
+    let good = [covered(0, None, &[region_seen(1, true, BLUR)])];
+    assert_eq!(judge_plans(&sequence, &good, true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_mask_on_a_face_the_script_did_not_make_ready() {
+    let plans = [covered(0, None, &[region_seen(1, true, FIRST)])];
+    let unready = one_face(0, |_| Face::detected(1, 1, still()));
+    let why = judge_plans(&unready, &plans, true);
+    assert!(why.is_err_and(|why| why.contains("did not make ready")));
+    assert_eq!(judge_plans(&one_face(0, ready_face), &plans, true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_mask_on_a_face_that_cannot_be_confirmed() {
+    let sequence = one_face(0, ready_face);
+    let plans = [covered(0, None, &[region_seen(1, true, FIRST)])];
+    let why = judge_plans(&sequence, &plans, false);
+    assert!(why.is_err_and(|why| why.contains("cannot be confirmed")));
+}
+
+#[test]
+fn mask_ledger_rejects_two_masks_on_one_slot() {
+    let mut script = mask::masked("two_faces");
+    let faces = [1, 2].map(|i| Face::detected(i, i, mask::place(i as usize)).ready());
+    script.frame(0, &faces);
+    let sequence = script.build().unwrap();
+    let both = |second| {
+        [covered(
+            0,
+            None,
+            &[region_seen(1, true, FIRST), region_seen(2, true, second)],
+        )]
+    };
+    let why = judge_plans(&sequence, &both(FIRST), true);
+    assert!(why.is_err_and(|why| why.contains("two masks")));
+    assert_eq!(judge_plans(&sequence, &both(SECOND), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_slot_change_while_shown_masked() {
+    let sequence = one_face(1, ready_face);
+    let plans = |second| {
+        [
+            covered(0, None, &[region_seen(1, true, FIRST)]),
+            covered(1, None, &[region_seen(1, true, second)]),
+        ]
+    };
+    let why = judge_plans(&sequence, &plans(SECOND), true);
+    assert!(why.is_err_and(|why| why.contains("shown masked in slot")));
+    assert_eq!(judge_plans(&sequence, &plans(FIRST), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_stand_past_its_bound() {
+    // Two faces masked at 0; one blurred from 500 ms, standing.
+    let mut script = mask::masked("two_faces_bound");
+    let face = |who: u32| Face::detected(who, who, mask::place(who as usize)).ready();
+    for t in [0, 500, 1000, 1001] {
+        script.frame(t, &[face(1), face(2)]);
+    }
+    let sequence = script.build().unwrap();
+    let request = |t: u64, blurred| PlanSeen {
+        at_ms: CLOCK_START_MS + t,
+        ..covered(
+            0,
+            Some(0),
+            &[region_seen(1, true, blurred), region_seen(2, true, SECOND)],
+        )
+    };
+    let first = PlanSeen {
+        at_ms: CLOCK_START_MS,
+        ..covered(
+            0,
+            None,
+            &[region_seen(1, true, FIRST), region_seen(2, true, SECOND)],
+        )
+    };
+    let past = [
+        first.clone(),
+        request(500, BLUR),
+        request(1000, BLUR),
+        request(1001, BLUR),
+    ];
+    let why = judge_plans(&sequence, &past, true);
+    assert!(why.is_err_and(|why| why.contains("past its bound of 1000 ms")));
+    let within = [
+        first,
+        request(500, BLUR),
+        request(1000, BLUR),
+        PlanSeen {
+            stand: None,
+            ..request(1001, BLUR)
+        },
+    ];
+    assert_eq!(judge_plans(&sequence, &within, true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_not_before_before_a_lapsing_faces_shown_since() {
+    let sequence = one_face(2, ready_face);
+    let plans = |not_before| {
+        [
+            covered(0, None, &[region_seen(1, true, BLUR)]),
+            covered(1, None, &[region_seen(1, true, FIRST)]),
+            covered(2, Some(not_before), &[region_seen(1, true, BLUR)]),
+        ]
+    };
+    let why = judge_plans(&sequence, &plans(ms(1) - 1), true);
+    assert!(why.is_err_and(|why| why.contains("shown_since")));
+    assert_eq!(judge_plans(&sequence, &plans(ms(1)), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_first_request_with_no_lapsing_face() {
+    let sequence = one_face(1, ready_face);
+    let plans = |second| {
+        [
+            covered(0, None, &[region_seen(1, true, FIRST)]),
+            covered(1, Some(0), &[region_seen(1, true, second)]),
+        ]
+    };
+    let why = judge_plans(&sequence, &plans(FIRST), true);
+    assert!(why.is_err_and(|why| why.contains("no lapsing face shown masked")));
+    assert_eq!(judge_plans(&sequence, &plans(BLUR), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_request_before_the_first_live_plan_after_a_neutral_plan() {
+    let sequence = one_face(2, ready_face);
+    let plans = |stand| {
+        [
+            covered(0, None, &[region_seen(1, true, FIRST)]),
+            plan_seen(1, PolicyOutput::Neutral, None, &[]),
+            covered(2, stand, &[region_seen(1, true, BLUR)]),
+        ]
+    };
+    let why = judge_plans(&sequence, &plans(Some(0)), true);
+    assert!(why.is_err_and(|why| why.contains("before any live plan")));
+    assert_eq!(judge_plans(&sequence, &plans(None), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_request_on_a_plan_that_is_not_covered_or_holding() {
+    let sequence = one_face(1, ready_face);
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    let plans = |stand| {
+        [
+            covered(0, None, &[region_seen(1, true, FIRST)]),
+            plan_seen(1, lost, stand, &[]),
+        ]
+    };
+    let why = judge_plans(&sequence, &plans(Some(0)), true);
+    assert!(why.is_err_and(|why| why.contains("a stand request on a")));
+    assert_eq!(judge_plans(&sequence, &plans(None), true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_mask_after_a_blur_without_ready_to_start() {
+    let plans = [
+        covered(0, None, &[region_seen(1, true, FIRST)]),
+        covered(1, None, &[region_seen(1, true, BLUR)]),
+        covered(2, None, &[region_seen(1, true, FIRST)]),
+    ];
+    let keep = one_face(2, |k| {
+        let face = Face::detected(1, 1, still());
+        if k == 2 {
+            face.ready_not_to_start()
+        } else {
+            face.ready()
+        }
+    });
+    let why = judge_plans(&keep, &plans, true);
+    assert!(why.is_err_and(|why| why.contains("without ready to start")));
+    assert_eq!(judge_plans(&one_face(2, ready_face), &plans, true), Ok(()));
+    // A held region drawn blurred is no detection: it does not count.
+    let held = [
+        covered(0, None, &[region_seen(1, true, FIRST)]),
+        covered(1, None, &[region_seen(1, false, BLUR)]),
+        covered(2, None, &[region_seen(1, true, FIRST)]),
+    ];
+    assert_eq!(judge_plans(&keep, &held, true), Ok(()));
+}
+
+#[test]
+fn a_face_the_landmark_stage_returned_nothing_for_is_masked_again_only_when_ready_to_start() {
+    let sequence =
+        mask::a_face_the_landmark_stage_returned_nothing_for_is_masked_again_only_when_ready_to_start();
+    let outcome = mask_passes(&sequence);
+    // Refused on frame 10: it stands to the 1 s bound, then is blurred,
+    // though its mask is `ready` on every frame from 11.
+    assert_eq!(outcome.stands(), times(10..=39));
+    for k in 11..61 {
+        let draw = outcome.plan_at(ms(k)).draw_of(1);
+        assert_eq!(draw, Some(BLUR), "frame {k}");
+    }
+    assert_eq!(live_at(&outcome, 61).draw_of(1), Some(FIRST));
 }

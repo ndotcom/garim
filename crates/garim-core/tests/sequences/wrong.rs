@@ -8,14 +8,23 @@
 //! or a fresh policy that has already waited out its start-up and so
 //! remembers nothing. Most wrap an inner policy whose `reset` and
 //! `capture_silence` they pass on.
+//!
+//! A wrong policy for a rule the real policy cannot break by any input (the
+//! health-mask style's draw choices and stand requests) is made by
+//! rewriting the real policy's plan through `test_support` ([`Rewritten`]),
+//! and says so in its doc.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use std::collections::BTreeMap;
+
+use garim_core::test_support::{fake_plan, fake_plan_standing, region_drawn};
 use garim_core::{
-    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLostSetting,
-    FaceTrack, Frame, Observation, PersonSignal, PixelRect, PolicyConfig, PolicyInput,
-    PolicyOutput, Recovery, Stage, StageError, TrackId,
+    CaptureGeneration, CaptureTime, CoverMargin, CoverPlan, CoverPolicy, CoverRegion,
+    FaceLostSetting, FaceTrack, Frame, MaskReadiness, Observation, PersonSignal, PixelRect,
+    PolicyConfig, PolicyInput, PolicyOutput, Recovery, RegionDraw, Slot, Stage, StageError,
+    TrackId,
 };
 
 use super::{GRACE_MS, MAX_FACES, Policy};
@@ -869,5 +878,297 @@ impl Policy for DropsConfirmationOnTrackerError {
     fn capture_silence(&mut self, plan: &mut CoverPlan) {
         self.real.capture_silence(&mut self.scratch);
         self.stripped.capture_silence(plan);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The health-mask style.
+
+/// What answers a frame's landmark targets.
+type Landmarks<'a> = &'a dyn Fn([Option<TrackId>; 2]) -> Result<MaskReadiness, StageError>;
+
+/// Plans every frame through `update`, as if the style were off: no region
+/// has a draw choice.
+#[derive(Default)]
+pub struct PlansWithoutTheStyle {
+    inner: CoverPolicy,
+}
+
+impl Policy for PlansWithoutTheStyle {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
+/// A change made to the real policy's plan under the style.
+pub trait Rewrite {
+    /// Rewrites `plan`, the real policy's plan for a frame whose landmark
+    /// targets `landmarks` answers.
+    fn rewrite(&mut self, landmarks: Landmarks<'_>, plan: &mut CoverPlan);
+    /// A Neutral cause outside a plan: a capture error or silence.
+    fn forget(&mut self) {}
+}
+
+/// The real policy, its plans under the style changed by `R`.
+#[derive(Default)]
+pub struct Rewritten<R> {
+    inner: CoverPolicy,
+    rewrite: R,
+}
+
+impl<R: Rewrite> Policy for Rewritten<R> {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        self.inner.update(input, &config(), plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+        self.rewrite.forget();
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+        self.rewrite.forget();
+    }
+
+    fn plan_masked(
+        &mut self,
+        frame: Frame<'_>,
+        input: &PolicyInput<'_>,
+        landmarks: Landmarks<'_>,
+        plan: &mut CoverPlan,
+    ) {
+        self.inner.plan_masked(frame, input, landmarks, plan);
+        self.rewrite.rewrite(landmarks, plan);
+    }
+}
+
+fn covering(plan: &CoverPlan) -> bool {
+    matches!(plan.policy(), PolicyOutput::Covered | PolicyOutput::Holding)
+}
+
+fn time_of(plan: &CoverPlan) -> CaptureTime {
+    plan.stamp().unwrap().time()
+}
+
+/// `plan` with `regions` and, when `stand` is given, a stand request with
+/// that `not_before`.
+fn rebuild(plan: &mut CoverPlan, regions: &[CoverRegion], stand: Option<CaptureTime>) {
+    let (stamp, policy) = (plan.stamp().unwrap(), plan.policy());
+    *plan = match stand {
+        Some(not_before) => fake_plan_standing(stamp, policy, regions, not_before),
+        None => fake_plan(stamp, policy, regions),
+    };
+}
+
+/// `plan` with its regions and a stand request for `not_before`.
+fn standing(plan: &mut CoverPlan, not_before: CaptureTime) {
+    let regions = plan.regions().to_vec();
+    rebuild(plan, &regions, Some(not_before));
+}
+
+fn redrawn(region: &CoverRegion, draw: RegionDraw) -> CoverRegion {
+    region_drawn(region.rect(), region.track(), region.landmarks(), draw).unwrap()
+}
+
+/// Rewrites the real plan: the first detected face drawn `Blur` (an
+/// untrusted face) is drawn `AsStyle` instead.
+#[derive(Default)]
+pub struct LeavesAnUntrustedFaceUnblurred;
+
+impl Rewrite for LeavesAnUntrustedFaceUnblurred {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        let blurred = |r: &CoverRegion| r.draw() == RegionDraw::Blur && r.landmarks().is_some();
+        let Some(at) = plan.regions().iter().position(blurred) else {
+            return;
+        };
+        let mut regions = plan.regions().to_vec();
+        regions[at] = redrawn(&regions[at], RegionDraw::AsStyle);
+        let stand = plan.stand().map(|s| s.not_before);
+        rebuild(plan, &regions, stand);
+    }
+}
+
+/// Rewrites the real plan: after a stand ends, it keeps asking to stand,
+/// with the same `not_before`, for two seconds more.
+#[derive(Default)]
+pub struct StandsPastTheBound {
+    /// The last request's `not_before` and until when it is repeated.
+    last: Option<(CaptureTime, CaptureTime)>,
+}
+
+impl Rewrite for StandsPastTheBound {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        let now = time_of(plan);
+        if let Some(request) = plan.stand() {
+            let until = now.as_duration() + Duration::from_secs(2);
+            self.last = Some((request.not_before, CaptureTime::from_duration(until)));
+        } else if !covering(plan) {
+            self.last = None;
+        } else if let Some((not_before, until)) = self.last
+            && now <= until
+        {
+            standing(plan, not_before);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Rewrites the real plan: every stand request may use a kept frame from
+/// the start of time, before any face's `shown_since`.
+#[derive(Default)]
+pub struct StandsOnAFrameBeforeShownSince;
+
+impl Rewrite for StandsOnAFrameBeforeShownSince {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        if plan.stand().is_some() {
+            standing(plan, CaptureTime::from_duration(Duration::ZERO));
+        }
+    }
+}
+
+/// Rewrites the real plan: once a live plan was made, it asks to stand on
+/// every live plan in which a detected face is blurred, whether or not
+/// that face was ever shown masked.
+#[derive(Default)]
+pub struct StandsForAFaceNeverShownMasked {
+    seen_live: bool,
+}
+
+impl Rewrite for StandsForAFaceNeverShownMasked {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        if !covering(plan) {
+            self.seen_live &= plan.policy() != PolicyOutput::Neutral;
+            return;
+        }
+        let blurred = |r: &CoverRegion| r.draw() == RegionDraw::Blur && r.landmarks().is_some();
+        if plan.stand().is_none() && self.seen_live && plan.regions().iter().any(blurred) {
+            standing(plan, time_of(plan));
+        }
+        self.seen_live = true;
+    }
+
+    fn forget(&mut self) {
+        self.seen_live = false;
+    }
+}
+
+/// Rewrites the real plan: it ignores a trusted newcomer in the bound.
+/// Once a stand has begun it lasts up to 60 s from the last live plan
+/// before it, as for a face alone, so a face trusted during the stand (the
+/// rule counts it, making the bound 1 s) does not end it.
+#[derive(Default)]
+pub struct IgnoresATrustedNewcomerInTheBound {
+    last_live: Option<CaptureTime>,
+    not_before: Option<CaptureTime>,
+}
+
+impl Rewrite for IgnoresATrustedNewcomerInTheBound {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        let now = time_of(plan);
+        if !covering(plan) {
+            if plan.policy() == PolicyOutput::Neutral {
+                self.forget();
+            }
+            return;
+        }
+        if let Some(request) = plan.stand() {
+            self.not_before.get_or_insert(request.not_before);
+            return;
+        }
+        let within = |last: CaptureTime| {
+            now.checked_duration_since(last)
+                .is_some_and(|age| age <= Duration::from_secs(60))
+        };
+        match (self.not_before, self.last_live) {
+            (Some(not_before), Some(last)) if within(last) => standing(plan, not_before),
+            _ => {
+                self.not_before = None;
+                self.last_live = Some(now);
+            }
+        }
+    }
+
+    fn forget(&mut self) {
+        (self.last_live, self.not_before) = (None, None);
+    }
+}
+
+/// Rewrites the real plan: on the first live plan after a Neutral one it
+/// asks to stand again on the last request's `not_before`, from before the
+/// Neutral cause.
+#[derive(Default)]
+pub struct StandsAfterANeutralCause {
+    not_before: Option<CaptureTime>,
+    after_neutral: bool,
+}
+
+impl Rewrite for StandsAfterANeutralCause {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        if plan.policy() == PolicyOutput::Neutral {
+            self.after_neutral = true;
+            return;
+        }
+        if let Some(request) = plan.stand() {
+            self.not_before = Some(request.not_before);
+        } else if let (true, true, Some(not_before)) =
+            (covering(plan), self.after_neutral, self.not_before)
+        {
+            standing(plan, not_before);
+            self.after_neutral = false;
+        }
+    }
+
+    fn forget(&mut self) {
+        self.after_neutral = true;
+    }
+}
+
+/// Rewrites the real plan: a detected face drawn `Blur` that was masked
+/// before is drawn masked again, in its old slot, whenever its mask is
+/// `ready`, though it was refused since and is not ready to start.
+#[derive(Default)]
+pub struct ReTrustsARefusedFaceOnReadyAlone {
+    masked: BTreeMap<u32, Slot>,
+}
+
+impl Rewrite for ReTrustsARefusedFaceOnReadyAlone {
+    fn rewrite(&mut self, landmarks: Landmarks<'_>, plan: &mut CoverPlan) {
+        let mut regions = plan.regions().to_vec();
+        let mut changed = false;
+        for region in &mut regions {
+            let Some(track) = region.track() else {
+                continue;
+            };
+            match region.draw() {
+                RegionDraw::Mask(slot) => {
+                    self.masked.insert(track.0, slot);
+                }
+                RegionDraw::Blur if region.landmarks().is_some() => {
+                    let ready = landmarks([Some(track), None])
+                        .is_ok_and(|r| r.targets[0].is_some_and(|t| t.ready));
+                    if let (true, Some(slot)) = (ready, self.masked.get(&track.0)) {
+                        *region = redrawn(region, RegionDraw::Mask(*slot));
+                        changed = true;
+                    }
+                }
+                RegionDraw::Blur | RegionDraw::AsStyle => {}
+            }
+        }
+        if changed {
+            let stand = plan.stand().map(|s| s.not_before);
+            rebuild(plan, &regions, stand);
+        }
     }
 }

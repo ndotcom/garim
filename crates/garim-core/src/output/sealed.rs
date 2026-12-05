@@ -38,13 +38,14 @@ pub struct OutputFrame<'a> {
     frame: NeutralFilled<'a>,
     policy: PolicyOutput,
     fallback: Option<Fallback>,
+    stood: bool,
 }
 
 impl<'a> OutputFrame<'a> {
     /// The neutral frame in `out`: overwrites every byte, padding included.
     /// `policy()` is `Neutral` and `fallback()` is `None`.
     pub fn neutral(out: OutputLoan<'a>) -> OutputFrame<'a> {
-        from_filled(out.frame.into_neutral(), PolicyOutput::Neutral, None)
+        from_filled(out.frame.into_neutral(), PolicyOutput::Neutral, None, false)
     }
 
     /// Pixel format.
@@ -78,6 +79,14 @@ impl<'a> OutputFrame<'a> {
         self.policy == PolicyOutput::Neutral
     }
 
+    /// True when the picture is a kept frame the cover sent again at the
+    /// policy's request ([`CoverPlan::stand`](crate::CoverPlan::stand)), not
+    /// this capture's. `policy()` is then `Covered` or `Holding`; never true
+    /// for a neutral frame.
+    pub fn stood(&self) -> bool {
+        self.stood
+    }
+
     /// Consumes the frame and returns the proof that it may be sent from the
     /// slot `lent`. Fails with [`WrongSlot`], publishing nothing, unless
     /// `lent` is the [`OutputLoan::id`] of the loan the frame was written in.
@@ -91,6 +100,7 @@ impl<'a> OutputFrame<'a> {
             slot,
             policy: self.policy,
             fallback: self.fallback,
+            stood: self.stood,
         })
     }
 }
@@ -102,6 +112,7 @@ impl fmt::Debug for OutputFrame<'_> {
             .field("size", &self.frame.size())
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
+            .field("stood", &self.stood)
             .finish()
     }
 }
@@ -131,6 +142,7 @@ pub struct Published<'a> {
     slot: SlotId,
     policy: PolicyOutput,
     fallback: Option<Fallback>,
+    stood: bool,
 }
 
 impl<'a> Published<'a> {
@@ -154,6 +166,12 @@ impl<'a> Published<'a> {
     pub fn fallback(&self) -> Option<Fallback> {
         self.fallback
     }
+
+    /// Whether the picture is a kept frame sent again, as
+    /// [`OutputFrame::stood`].
+    pub fn stood(&self) -> bool {
+        self.stood
+    }
 }
 
 /// Prints the length, never the bytes, and not the slot's addresses.
@@ -163,20 +181,23 @@ impl fmt::Debug for Published<'_> {
             .field("len", &self.bytes.len())
             .field("policy", &self.policy)
             .field("fallback", &self.fallback)
+            .field("stood", &self.stood)
             .finish()
     }
 }
 
 /// Wraps a view that was neutral-filled, and that a cover may have written
-/// over since, under `policy` and `fallback`.
+/// over since, under `policy`, `fallback` and `stood`.
 pub(super) fn from_filled<'a>(
     filled: NeutralFilled<'a>,
     policy: PolicyOutput,
     fallback: Option<Fallback>,
+    stood: bool,
 ) -> OutputFrame<'a> {
     OutputFrame {
         frame: filled,
         policy,
         fallback,
+        stood,
     }
 }

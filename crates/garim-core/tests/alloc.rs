@@ -14,6 +14,14 @@
 //! `compose` allocates nothing for a `Covered` plan it applies or a
 //! `Neutral` plan it refuses.
 //!
+//! The health-mask style's two phases (`observe`, then `Observed::plan`)
+//! allocate nothing either, over a script through each of their branches:
+//! a fresh hold, a slot given and a mask trusted, a stand begun and held by
+//! its minimum, a live plan after the bound with a face blurred into its
+//! dwell, a candidate rotated, a frame phase one finds neutral, a landmark
+//! error, a dropped token, a plan left with no region, a face-lost frame,
+//! and `update` clearing the hold.
+//!
 //! A small counting allocator local to this test binary (the test-only
 //! exception in `rust.md`) counts the allocations and reallocations made on
 //! this thread while it is armed. Every input is built before counting
@@ -33,9 +41,9 @@ use std::time::Duration;
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
     CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack,
-    Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, Observation, OutputLoan,
-    PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput, Recovery, Stage,
-    StageError, TrackId, WholeFrameFill, compose,
+    Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness,
+    Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
+    PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill, compose,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -400,5 +408,139 @@ fn compose_with_fake_cover_allocates_nothing() {
         ]
     );
     assert_eq!(cover.calls(), 1);
+    assert_eq!(counted, (0, 0), "(allocations, reallocations)");
+}
+
+/// How the landmark side answers one frame of the mask-hold script.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Each target ready (both facts) if its id is one of these.
+    Ready([u32; 2]),
+    /// The landmark model failed.
+    Error,
+    /// The token is dropped without a plan.
+    Dropped,
+}
+
+/// Plans `input` through the two phases, answering as `answer` says;
+/// returns the output and whether the plan asks to stand.
+fn plan_masked(
+    policy: &mut CoverPolicy,
+    plan: &mut CoverPlan,
+    input: &PolicyInput<'_>,
+    answer: Answer,
+) -> (PolicyOutput, bool) {
+    let config = PolicyConfig::default();
+    let token = policy.observe(input, &config, plan);
+    let entry = |listed: Option<TrackId>, ready: [u32; 2]| {
+        listed.map(|track| {
+            let fits = ready.contains(&track.0);
+            LandmarkTarget {
+                track,
+                ready: fits,
+                ready_to_start: fits,
+            }
+        })
+    };
+    let output = match answer {
+        Answer::Ready(ready) => {
+            let [first, second] = token.targets();
+            let targets = [entry(first, ready), entry(second, ready)];
+            token.plan(Ok(MaskReadiness { targets }))
+        }
+        Answer::Error => token.plan(Err(StageError {
+            stage: Stage::Pose,
+            recovery: Recovery::Retry,
+        })),
+        Answer::Dropped => {
+            drop(token);
+            plan.policy()
+        }
+    };
+    (output, plan.stand().is_some())
+}
+
+/// One frame of the mask-hold script: generation, time, tracks, the
+/// landmark answer, and the expected output and stand request.
+type MaskStep<'a> = (u64, u64, &'a [FaceTrack], Answer, (PolicyOutput, bool));
+
+#[test]
+fn mask_hold_observe_and_plan_allocate_nothing() {
+    use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral};
+    let buffer = frame_720p();
+    let stamp = |generation: u64, millis: u64| {
+        buffer
+            .frame(fixed_generation(generation), millis, at(millis))
+            .stamp()
+    };
+    let (a, b, c) = (
+        detected(1, 30, 30),
+        detected(2, 300, 30),
+        detected(3, 600, 30),
+    );
+    let (both, all) = ([a, b], [a, b, c]);
+    let outside = [detected(9, 5000, 5000)];
+    const NONE: [u32; 2] = [0, 0];
+    const LOST: PolicyOutput = FaceNotFound(FaceLostSetting::StrongBlur);
+    // (generation, time, tracks, answer, expected output and request).
+    let script: [MaskStep<'_>; 17] = [
+        // A fresh hold; A and B take the slots and are masked.
+        (7, 0, &both, Answer::Ready([1, 2]), (Covered, false)),
+        // A lapses: a stand begins (1 s bound with two masked).
+        (7, 33, &both, Answer::Ready([2, 0]), (Covered, true)),
+        // A trusted again inside the minimum: the stand holds.
+        (7, 66, &both, Answer::Ready([1, 2]), (Covered, true)),
+        // A lapses again until the bound has passed: live, A blurred.
+        (7, 500, &both, Answer::Ready([2, 0]), (Covered, true)),
+        (7, 1000, &both, Answer::Ready([2, 0]), (Covered, true)),
+        (7, 1033, &both, Answer::Ready([2, 0]), (Covered, false)),
+        // A dwells; a third face is tried for the free slot, not ready.
+        (7, 1066, &all, Answer::Ready([2, 0]), (Covered, false)),
+        // B held while shown masked: the picture stands.
+        (7, 1100, &[c], Answer::Ready(NONE), (Holding, true)),
+        // A landmark error, then a dropped token: both neutral.
+        (7, 1133, &all, Answer::Error, (Neutral, false)),
+        (7, 1166, &all, Answer::Dropped, (Neutral, false)),
+        // Phase one finds the frame neutral (time went back).
+        (7, 10, &all, Answer::Ready([1, 2]), (Neutral, false)),
+        (7, 1200, &all, Answer::Ready([1, 2]), (Covered, false)),
+        // Every face lost past the grace: the face-lost setting.
+        (7, 2000, &[], Answer::Ready(NONE), (LOST, false)),
+        // A new generation whose one face lies wholly outside the frame:
+        // no region, neutral. That face is held (off the frame) after it.
+        (8, 3000, &outside, Answer::Ready([9, 0]), (Neutral, false)),
+        (8, 3033, &both, Answer::Ready([1, 2]), (Holding, false)),
+        (8, 3066, &both, Answer::Ready([2, 0]), (Holding, true)),
+        (8, 3100, &both, Answer::Ready([1, 2]), (Holding, true)),
+    ];
+    let inputs: Vec<_> = script
+        .iter()
+        .map(|(generation, millis, tracks, _, _)| PolicyInput {
+            stamp: stamp(*generation, *millis),
+            inference: Ok(*tracks),
+            person: PersonSignal::Unknown,
+            face_lost: FaceLostSetting::StrongBlur,
+            margin: CoverMargin::Generous,
+        })
+        .collect();
+    let after = PolicyInput {
+        stamp: stamp(8, 3133),
+        ..inputs[0]
+    };
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
+    let mut results = [(Neutral, false); 17];
+    let mut updated = Neutral;
+
+    let counted = allocations_in(|| {
+        for ((input, step), result) in inputs.iter().zip(&script).zip(results.iter_mut()) {
+            *result = plan_masked(&mut policy, &mut plan, input, step.3);
+        }
+        updated = policy.update(&after, &PolicyConfig::default(), &mut plan);
+    });
+
+    let expected: Vec<_> = script.iter().map(|step| step.4).collect();
+    assert_eq!(results.as_slice(), expected.as_slice());
+    assert_eq!((updated, plan.stand()), (Holding, None));
     assert_eq!(counted, (0, 0), "(allocations, reallocations)");
 }

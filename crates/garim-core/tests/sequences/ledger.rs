@@ -51,6 +51,10 @@
 //! required box, and a face whose remembered region a neighbour's detection
 //! ended (the "ended by a neighbour" excuse a scenario declares).
 //!
+//! Under the health-mask style a frame whose landmark model failed must be
+//! neutral too; its detections are recorded, as the policy records them in
+//! its first phase.
+//!
 //! A face is confirmed when its latest detection was reported on a confirmed
 //! track, when it took the confirmation over (its detection lies within the
 //! held reach of a confirmed remembered face's last reported box, itself
@@ -78,7 +82,7 @@ use garim_core::{
 };
 
 use super::builder::{grown, reach};
-use super::{CAMERA, FaceAt, FrameStep, GRACE_MS, MAX_FACES, NEUTRAL};
+use super::{CAMERA, FaceAt, FrameStep, GRACE_MS, Landmarks, MAX_FACES, NEUTRAL};
 
 /// An output frame as the judge sees it.
 pub struct Observed<'a> {
@@ -274,11 +278,27 @@ impl Ledger {
         &self.residuals
     }
 
+    /// Whether the policy may hold `who` confirmed: the ledger knows it as
+    /// confirmed, or one of its detections met a confirmed remembered face
+    /// (from which the policy may have passed confirmation on). The model
+    /// stays one-directional: it never says a face must be confirmed.
+    pub fn may_be_confirmed(&self, who: u32) -> bool {
+        self.seen
+            .get(&who)
+            .is_some_and(|seen| seen.confirmed || seen.met_memory)
+    }
+
     /// Judges the output of `step`, after which the ledger holds `step`'s
     /// detections.
     pub fn judge(&mut self, step: &FrameStep, observed: &Observed<'_>) -> Result<(), String> {
         if let Some(why) = self.admit(step) {
             return must_be_neutral(observed, why);
+        }
+        // Under the health-mask style the landmark model's error makes the
+        // frame neutral after its detections were recorded (ADR-0004: any
+        // error on the hot path sends the neutral frame).
+        if step.mask_hold && step.landmarks == Landmarks::Error {
+            return must_be_neutral(observed, "a landmark model error");
         }
         self.apply_excuses(step);
         let faces = self.classes(step);

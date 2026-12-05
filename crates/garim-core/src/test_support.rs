@@ -6,14 +6,16 @@
 
 use std::time::Duration;
 
-use crate::cover::{CoverPlan, CoverRegion};
+use crate::cover::{CoverPlan, CoverRegion, RegionDraw, StandRequest};
 use crate::error::StageError;
 use crate::frame::{
     CaptureGeneration, Frame, FrameBuffer, FrameMut, FrameStamp, GENERATION_TEST_BIT, PixelFormat,
     plane_geometry,
 };
+use crate::geometry::PixelRect;
 use crate::output::{Cover, CoverInput};
 use crate::signal::{PolicyConfig, PolicyOutput};
+use crate::track::{FaceLandmarks, TrackId};
 
 /// The byte [`FakeCover::marker`] writes. Not the neutral fill and not a
 /// byte the test pictures use, so its presence proves the cover's output was
@@ -222,6 +224,32 @@ pub fn fake_plan(stamp: FrameStamp, policy: PolicyOutput, regions: &[CoverRegion
     plan
 }
 
+/// A region drawn as `draw`, which outside `garim-core` only this function
+/// can make (the policy chooses every draw of its own plans). `None` for an
+/// empty rectangle, as [`CoverRegion::new`].
+pub fn region_drawn(
+    rect: PixelRect,
+    track: Option<TrackId>,
+    landmarks: Option<FaceLandmarks>,
+    draw: RegionDraw,
+) -> Option<CoverRegion> {
+    CoverRegion::new(rect, track, landmarks).map(|region| region.with_draw(draw))
+}
+
+/// As [`fake_plan`], with a stand request for `not_before` set on the plan
+/// whatever its policy and regions: a plan the policy never makes when the
+/// policy is not `Covered` or `Holding` or no region is left. Allocates.
+pub fn fake_plan_standing(
+    stamp: FrameStamp,
+    policy: PolicyOutput,
+    regions: &[CoverRegion],
+    not_before: crate::frame::CaptureTime,
+) -> CoverPlan {
+    let mut plan = fake_plan(stamp, policy, regions);
+    plan.force_stand(StandRequest { not_before });
+    plan
+}
+
 /// A policy configuration with other limits than [`PolicyConfig::default`].
 pub fn policy_config(max_plan_age: Duration, grace_period: Duration) -> PolicyConfig {
     PolicyConfig {
@@ -234,8 +262,6 @@ pub fn policy_config(max_plan_age: Duration, grace_period: Duration) -> PolicyCo
 mod tests {
     use super::*;
     use crate::frame::{CaptureTime, FrameSize};
-    use crate::geometry::PixelRect;
-    use crate::track::TrackId;
 
     fn frame_buffer() -> FrameBuffer {
         FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(6, 4).unwrap()).unwrap()
