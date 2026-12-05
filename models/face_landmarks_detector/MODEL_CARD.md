@@ -33,7 +33,8 @@ below).
 
 This file is **modified**: converted from TFLite to ONNX by Garim (Apache
 License 2.0, section 4(b)). The conversion changes the file format only:
-the graph's operations and its weights are those of Google's file (the
+the computation and its weights are those of Google's file (tf2onnx
+translated and simplified the operations) (the
 float16 weights are stored as float32; see "Parity" below for how closely
 the outputs agree).
 
@@ -58,11 +59,12 @@ The bundle is a zip archive with four members. Garim takes one:
 | `face_blendshapes.tflite` | 955312 | | not shipped, not used (Garim infers no expression) |
 | `geometry_pipeline_metadata_landmarks.binarypb` | 19376 | | not shipped (the pose solver's constants are taken from MediaPipe's source, ADR-0024) |
 
-What Google's file says of itself (the readable strings of its
-`TFLITE_METADATA` buffer, read on 2026-12-05 from the file with the hash
-above; a reading of the strings, not a parse of the buffer): name "Face
-mesh detection model v2", description "Detects 478 face landmarks",
-version "1.0.0", author "MediaPipe". The file holds no licence text, no
+What Google's file says of itself (its `TFLITE_METADATA` buffer, schema
+identifier `M001`, read on 2026-12-05 from the file with the hash above by
+parsing the buffer's `ModelMetadata` table): name "Face mesh detection
+model v2", description "Detects 478 face landmarks", version "1"
+(min_parser_version "1.0.0"), author "MediaPipe"; its `license` and
+`associated_files` fields are absent. The file holds no licence text, no
 copyright line and no other notice (no string in it contains "licen",
 "copyright" or "Apache"). The conversion does not carry this buffer into
 the ONNX file; the author's name is kept here and in `THIRD_PARTY.md`.
