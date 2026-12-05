@@ -58,6 +58,15 @@ The bundle is a zip archive with four members. Garim takes one:
 | `face_blendshapes.tflite` | 955312 | | not shipped, not used (Garim infers no expression) |
 | `geometry_pipeline_metadata_landmarks.binarypb` | 19376 | | not shipped (the pose solver's constants are taken from MediaPipe's source, ADR-0024) |
 
+What Google's file says of itself (the readable strings of its
+`TFLITE_METADATA` buffer, read on 2026-12-05 from the file with the hash
+above; a reading of the strings, not a parse of the buffer): name "Face
+mesh detection model v2", description "Detects 478 face landmarks",
+version "1.0.0", author "MediaPipe". The file holds no licence text, no
+copyright line and no other notice (no string in it contains "licen",
+"copyright" or "Apache"). The conversion does not carry this buffer into
+the ONNX file; the author's name is kept here and in `THIRD_PARTY.md`.
+
 ## How the file was made
 
 In a directory holding the bundle, with Python 3.12.13 and exactly these
