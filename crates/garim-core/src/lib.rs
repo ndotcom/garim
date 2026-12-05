@@ -13,6 +13,7 @@ mod cover;
 mod error;
 mod frame;
 mod geometry;
+mod one_euro;
 mod output;
 mod policy;
 mod pose;
@@ -29,6 +30,7 @@ pub use frame::{
     FrameSize, FrameStamp, PixelFormat,
 };
 pub use geometry::{PixelPoint, PixelRect};
+pub use one_euro::OneEuro;
 pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
 };

@@ -25,6 +25,7 @@ mod track;
 mod yunet;
 
 pub use decode::{Detection, DetectionRule};
+pub use landmarks::follow::{CropSource, Followed, LandmarkFollower, MAX_FOLLOWED};
 pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
 pub use pose::{PoseError, eye_distance_px, face_pose};
 pub use track::{FaceTracker, LOST_TRACK_BUFFER};

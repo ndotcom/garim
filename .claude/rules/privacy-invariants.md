@@ -6,10 +6,16 @@ that weakens one needs an ADR and explicit user approval.
 ## Cover policy (ADR-0004)
 - One state machine (`garim-core`) with states `Covered`, `Holding`,
   `FaceNotFound`, `NoPerson`, `Neutral`.
-- `Covered`: every detected face is covered.
+- `Covered`: every detected face is covered. Under the health-mask
+  style (ADR-0004's amendment of 2026-12-05, approved that day) a found
+  face is covered by its mask (nose, mouth and chin; the eyes stay
+  visible by design), or by a blur over its region, or the picture
+  stands on a frame in which it was masked or blurred.
 - `Holding`: detector miss, landmark `presence` below threshold or tracker
   lost-track buffer running. Keep the cover at the predicted pose and grow
   it by a safety margin for the grace period.
+  Under the health-mask style the enlarged region of a briefly lost
+  face is blurred, not filled; or the picture stands.
 - `FaceNotFound`: a person is still segmented after the grace period. The
   output follows the user's setting: strong blur of the whole frame
   (default); a whole-frame cover (a solid frame, or a picture: a bundled
@@ -25,6 +31,18 @@ that weakens one needs an ADR and explicit user approval.
   This includes a face that was detected earlier and, lost past the
   grace period without its track being confirmed, was not remembered
   (ADR-0004, amendment of 2026-12-05).
+  The standing picture (the health-mask style only; ADR-0004's
+  amendment of 2026-12-05): while a face that was shown masked a moment
+  ago has a mask that cannot be trusted, the output may stand on an
+  earlier frame instead of blurring that face: a frame that was drawn
+  with every face masked or blurred (it may never have been sent), of
+  the same capture generation, for at most 60 seconds when that face is
+  the only masked one and at most 1 second when there are others; after
+  the bound the picture is live again with that face blurred. A found
+  face is never sent bare by this, and this style never blurs the whole
+  frame for a face that is found. The frame that may stand is kept
+  under every face-lost setting while this style is chosen, in memory
+  only, never logged or written.
   "Show as is" is the only setting under which a bare face is sent on
   purpose, and the status line says so while it happens.
 - `NoPerson`: nobody in the picture; the scene passes through with the
@@ -42,7 +60,8 @@ that weakens one needs an ADR and explicit user approval.
   again the last frame it already sent, unchanged, or a late frame
   composed under the plan made for that same frame. It sends nothing by
   this that the cover policy had not decided for that very frame. A
-  frame that shows the kept frame of "the last covered frame held still"
+  frame that shows the kept frame of "the last covered frame held still",
+  or the standing picture of the health-mask style,
   is neither sent again nor sent late beyond the output limit. After an
   error, a panic, a detector restart, a stop, or a start that opens a
   new feed or finds none, nothing is sent again: the next frame sent is
@@ -124,6 +143,11 @@ that weakens one needs an ADR and explicit user approval.
 - The freeze of ADR-0004's amendment keeps one covered output frame in
   memory for re-sending, dropped in another capture generation and
   never logged or written.
+- The hold of the health-mask style (ADR-0004's amendment of
+  2026-12-05) keeps, per tracked face, which mask slot it has, since
+  when it was shown masked, when it was last tried and whether it was
+  refused: bits and times, no geometry, cleared with every Neutral
+  cause.
 
 ## No network, no persistence
 - Only `garim-app`'s updater module may use IP networking (TCP, UDP, DNS,
@@ -145,7 +169,8 @@ that weakens one needs an ADR and explicit user approval.
 ## Review checklist (used by the privacy-reviewer subagent)
 1. Can any path send the raw frame outside the two allowed cases (`NoPerson`;
    `FaceNotFound` with the setting "show as is")? Can the held frame of
-   "the last covered frame held still" ever be a frame that was not sent
+   "the last covered frame held still", or the standing picture of the
+   health-mask style, ever be a frame that was not drawn
    covered, or be older than its bound? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The host

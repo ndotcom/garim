@@ -31,7 +31,9 @@
 //! The One Euro filter (Casiez, Roussel and Vogel, CHI 2012) as MediaPipe
 //! writes it, for one scalar: a low-pass filter whose cutoff rises with the
 //! value's speed, so a still value is smoothed hard and a moving one lags
-//! little (ADR-0015, "Steadiness").
+//! little (ADR-0015, "Steadiness"). Shared by the artwork placement of
+//! `garim-render` and the landmark smoothing of `garim-vision`, which both
+//! use MediaPipe's face-landmark parameters below.
 
 use std::f32::consts::PI;
 
@@ -45,9 +47,11 @@ const BETA: f32 = 80.0;
 const DERIVATE_CUTOFF: f32 = 1.0;
 
 /// One filtered scalar. Made from its first sample, so it is never empty.
-/// No `Debug`: it holds smoothed positions derived from landmarks.
+/// A plain `Copy` value of three numbers: it allocates nothing and is cheap
+/// to keep in a fixed table. No `Debug`: it holds smoothed positions derived
+/// from landmarks, which are never logged.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct OneEuro {
+pub struct OneEuro {
     /// The last filtered value.
     value: f32,
     /// The last raw value, from which the speed is taken.
@@ -58,7 +62,10 @@ pub(crate) struct OneEuro {
 
 impl OneEuro {
     /// A filter whose first sample is `value`, which it returns unchanged.
-    pub(crate) fn start(value: f32) -> OneEuro {
+    /// Never fails; a non-finite `value` gives a filter that is not
+    /// [`OneEuro::is_finite`].
+    #[must_use]
+    pub fn start(value: f32) -> OneEuro {
         OneEuro {
             value,
             raw: value,
@@ -66,8 +73,9 @@ impl OneEuro {
         }
     }
 
-    /// The last filtered value.
-    pub(crate) fn value(self) -> f32 {
+    /// The last filtered value. Never fails.
+    #[must_use]
+    pub fn value(self) -> f32 {
         self.value
     }
 
@@ -76,7 +84,13 @@ impl OneEuro {
     /// multiplied by `scale` (one over the object's size, so a near and a
     /// far face are smoothed alike). May hold a non-finite value when the
     /// inputs are extreme; the caller checks.
-    pub(crate) fn apply(self, value: f32, scale: f32, step: f32) -> OneEuro {
+    ///
+    /// A `step` that is zero, negative or not finite is outside the contract
+    /// and gives a meaningless (possibly non-finite) filter; MediaPipe
+    /// instead returns the raw value for such a timestamp, so a caller that
+    /// cannot rule one out handles it before calling.
+    #[must_use]
+    pub fn apply(self, value: f32, scale: f32, step: f32) -> OneEuro {
         let frequency = 1.0 / step;
         let raw_speed = (value - self.raw) * scale * frequency;
         let speed = low_pass(self.speed, raw_speed, alpha(DERIVATE_CUTOFF, step));
@@ -88,8 +102,9 @@ impl OneEuro {
         }
     }
 
-    /// Whether every number the filter holds is finite.
-    pub(crate) fn is_finite(self) -> bool {
+    /// Whether every number the filter holds is finite. Never fails.
+    #[must_use]
+    pub fn is_finite(self) -> bool {
         self.value.is_finite() && self.raw.is_finite() && self.speed.is_finite()
     }
 }
