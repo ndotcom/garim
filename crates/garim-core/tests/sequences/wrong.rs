@@ -762,3 +762,112 @@ impl Policy for KeepsTheStartUpWindowClosedAfterASilence {
         CoverPolicy::new().reset(plan);
     }
 }
+
+/// `input`'s tracks, each with its confirmation set to `confirmed`.
+fn confirmed_as(input: &PolicyInput<'_>, confirmed: bool) -> Vec<FaceTrack> {
+    let tracks = input.inference.unwrap_or_default();
+    tracks.iter().map(|t| t.with_confirmed(confirmed)).collect()
+}
+
+/// Decides `input` with every track's confirmation set to `confirmed`.
+fn update_confirmed_as(
+    policy: &mut CoverPolicy,
+    input: &PolicyInput<'_>,
+    confirmed: bool,
+    plan: &mut CoverPlan,
+) {
+    let tracks = confirmed_as(input, confirmed);
+    let inference = input.inference.map(|_| tracks.as_slice());
+    let input = PolicyInput {
+        inference,
+        ..*input
+    };
+    policy.update(&input, &config(), plan);
+}
+
+/// Remembers every face lost past the grace period, confirmed or not: every
+/// track reaches the policy confirmed.
+#[derive(Default)]
+pub struct RemembersAnUnconfirmedTrack {
+    inner: CoverPolicy,
+}
+
+impl Policy for RemembersAnUnconfirmedTrack {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        update_confirmed_as(&mut self.inner, input, true, plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
+/// Forgets every face lost past the grace period: every track reaches the
+/// policy unconfirmed.
+#[derive(Default)]
+pub struct ForgetsAConfirmedTrack {
+    inner: CoverPolicy,
+}
+
+impl Policy for ForgetsAConfirmedTrack {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        update_confirmed_as(&mut self.inner, input, false, plan);
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.inner.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.inner.capture_silence(plan);
+    }
+}
+
+/// Loses the confirmation its records took before a tracker error. Two
+/// policies see the same frames: `real` with the tracker's flags, `stripped`
+/// with every flag cleared, deciding into a scratch plan. From the first
+/// tracker error on, `stripped` decides the output and gets the tracker's
+/// flags, so only what it recorded before the error lacks confirmation.
+pub struct DropsConfirmationOnTrackerError {
+    real: CoverPolicy,
+    stripped: CoverPolicy,
+    scratch: CoverPlan,
+    after_error: bool,
+}
+
+impl Default for DropsConfirmationOnTrackerError {
+    fn default() -> Self {
+        DropsConfirmationOnTrackerError {
+            real: CoverPolicy::new(),
+            stripped: CoverPolicy::new(),
+            scratch: CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS),
+            after_error: false,
+        }
+    }
+}
+
+impl Policy for DropsConfirmationOnTrackerError {
+    fn update(&mut self, _: Frame<'_>, input: &PolicyInput<'_>, plan: &mut CoverPlan) {
+        self.after_error |= matches!(input.inference, Err(e) if e.stage == Stage::Track);
+        if self.after_error {
+            self.stripped.update(input, &config(), plan);
+        } else {
+            self.real.update(input, &config(), plan);
+            update_confirmed_as(&mut self.stripped, input, false, &mut self.scratch);
+        }
+    }
+
+    fn reset(&mut self, plan: &mut CoverPlan) {
+        self.real.reset(&mut self.scratch);
+        self.stripped.reset(plan);
+    }
+
+    fn capture_silence(&mut self, plan: &mut CoverPlan) {
+        self.real.capture_silence(&mut self.scratch);
+        self.stripped.capture_silence(plan);
+    }
+}

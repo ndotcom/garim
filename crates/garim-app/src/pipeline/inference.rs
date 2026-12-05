@@ -526,13 +526,16 @@ mod tests {
         }
     }
 
-    /// Face 1 seen at 0 beside face 2, then gone for 1.2 s, longer than the
-    /// tracker's lost-track buffer: the tracker no longer reports it and the
-    /// policy covers its remembered region beside face 2.
+    /// Face 1 seen beside face 2 over a run that confirms it (0 to 300 ms),
+    /// then gone for 1.2 s, longer than the tracker's lost-track buffer: the
+    /// tracker no longer reports it and the policy covers its remembered
+    /// region beside face 2.
     fn bench_with_a_remembered_face() -> Bench {
         let mut bench = Bench::new();
-        bench.frame(0, &[FACE_1, FACE_2]);
-        assert_eq!(bench.frame(1200, &[FACE_2]), PolicyOutput::Covered);
+        for millis in [0, 100, 200, 300] {
+            bench.frame(millis, &[FACE_1, FACE_2]);
+        }
+        assert_eq!(bench.frame(1500, &[FACE_2]), PolicyOutput::Covered);
         assert!(bench.covers(FACE_1), "face 1 is not remembered");
         bench
     }
@@ -542,7 +545,7 @@ mod tests {
     fn remembered_after(error: StageError) -> bool {
         let mut bench = bench_with_a_remembered_face();
         bench.error(error);
-        assert_eq!(bench.frame(1233, &[FACE_2]), PolicyOutput::Covered);
+        assert_eq!(bench.frame(1533, &[FACE_2]), PolicyOutput::Covered);
         bench.covers(FACE_1)
     }
 

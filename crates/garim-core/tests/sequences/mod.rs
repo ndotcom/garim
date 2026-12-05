@@ -13,7 +13,11 @@
 //! counted as residuals and each scenario states how many it expects: a face
 //! never detected beside a detected one is decision 7's known gap (faces the
 //! detector misses, or too small to detect, are not reliably covered; issue
-//! #38, `docs/roadmap.md`).
+//! #38, `docs/roadmap.md`). A face lost past the grace period is required
+//! covered only if its track was confirmed (a run the tracker confirmed, or
+//! confirmation taken over from a confirmed remembered face); the ledger
+//! also checks the opposite direction, that an unconfirmed face kept apart
+//! from every other face is not left covered (see the ledger).
 //!
 //! The margin setting's fidelity (how far each margin reaches) is proven by
 //! the policy's unit tests; under each margin this suite checks only that the
@@ -111,6 +115,11 @@ pub struct FaceAt {
     pub truth: Option<PixelRect>,
     /// The box the detector reported, when it found the face on this frame.
     pub detected: Option<PixelRect>,
+    /// The scripted track id the tracker reports for the face on this frame,
+    /// detected or predicted; `None` with no report.
+    pub track: Option<u32>,
+    /// Whether that track is reported confirmed; `false` with no report.
+    pub confirmed: bool,
 }
 
 /// A built, validated sequence.

@@ -31,10 +31,10 @@
 //! held, `Covered` or `Holding` when one is detected, and otherwise
 //! `NoPerson` under an `Absent` signal or `FaceNotFound` with the frame's
 //! setting. A detected face's box, a held face's last box, and, while any
-//! face is detected or held, a remembered face's last box must hold no
-//! camera pixel. So must a held face's present box while it lies within the
-//! held reach: its last reported box grown by 1.1 times that box's width and
-//! height on each side. The held region is the margin region (at least
+//! face is detected or held, a confirmed remembered face's last box must
+//! hold no camera pixel. So must a held face's present box while it lies
+//! within the held reach: its last reported box grown by 1.1 times that
+//! box's width and height on each side. The held region is the margin region (at least
 //! `Generous`, 0.3 of the box per side) doubled about its centre, edges
 //! rounded outward, which reaches 1.1, 1.1 and 1.5 face sizes beyond the box
 //! for `Snug`, `Generous` and `VeryGenerous` (track A1's decision, also on
@@ -51,10 +51,25 @@
 //! required box, and a face whose remembered region a neighbour's detection
 //! ended (the "ended by a neighbour" excuse a scenario declares).
 //!
+//! A face is confirmed when its latest detection was reported on a confirmed
+//! track, when it took the confirmation over (its detection lies within the
+//! held reach of a confirmed remembered face's last reported box, itself
+//! included: the policy's region of that face always reaches that far, so
+//! the policy must end it and pass the confirmation on), when its previous
+//! detection was confirmed on the same track and the new box lies within
+//! that one's held reach, or when a confirmed prediction of the same track
+//! was reported since. A face whose detection ever met the footprint of a
+//! confirmed remembered face is marked as having met memory: the policy may
+//! have passed confirmation to it where the ledger does not.
+//!
 //! The ledger is more lenient than the policy in one place: it ends a
 //! remembered face on its re-detection anywhere, where the policy keeps the
-//! old region unless the detection lies on it. It is never stricter, so it
-//! cannot fail a policy that follows the decisions.
+//! old region unless the detection lies on it. It is stricter than the
+//! decisions in one direction only: an unconfirmed face lost past the grace
+//! period whose box the builder keeps apart from every other face's
+//! footprint, and that never met a confirmed remembered face, must show
+//! camera pixels under `Covered` and `Holding`. It inherits confirmation
+//! only where the policy must, and is otherwise lenient.
 
 use std::collections::BTreeMap;
 
@@ -62,7 +77,8 @@ use garim_core::{
     FaceLostSetting, FrameSize, OutputFrame, PersonSignal, PixelRect, PolicyOutput, Stage,
 };
 
-use super::{CAMERA, FrameStep, GRACE_MS, MAX_FACES, NEUTRAL};
+use super::builder::{grown, reach};
+use super::{CAMERA, FaceAt, FrameStep, GRACE_MS, MAX_FACES, NEUTRAL};
 
 /// An output frame as the judge sees it.
 pub struct Observed<'a> {
@@ -145,6 +161,20 @@ struct Seen {
     /// Its remembered region was ended by a neighbour's detection, which the
     /// scenario declared.
     excused: bool,
+    /// The track it was last detected on.
+    track: Option<u32>,
+    /// Whether the policy must keep it past the grace period (see the
+    /// module's doc).
+    confirmed: bool,
+    /// A detection of it met the footprint of a confirmed remembered face.
+    met_memory: bool,
+}
+
+impl Seen {
+    /// Lost for longer than the grace period at `now`.
+    fn remembered_at(&self, now: u64) -> bool {
+        now.saturating_sub(self.at_ms) > GRACE_MS
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -260,6 +290,7 @@ impl Ledger {
         }
         check_state(step, observed.policy, detected, held)?;
         check_required_faces(step, observed, &faces, detected || held)?;
+        check_unconfirmed_faces(observed, &faces)?;
         self.check_other_faces(step, observed)
     }
 
@@ -293,19 +324,56 @@ impl Ledger {
             return Some("a frame with more tracks than MAX_FACES");
         }
         let in_window = run.neutral_until.is_some_and(|until| now <= until);
-        for face in &step.faces {
-            if let (Some(truth), Some(reported)) = (face.truth, face.detected) {
-                let seen = Seen {
-                    at_ms: now,
-                    truth,
-                    reported,
-                    excused: false,
-                };
-                self.seen.insert(face.who, seen);
+        // Every new entry is worked out from the entries before this frame,
+        // so a face detected now still counts as remembered for the others.
+        let detected: Vec<(u32, Seen)> = step
+            .faces
+            .iter()
+            .filter_map(|face| Some((face.who, self.detected_entry(face, now)?)))
+            .collect();
+        self.seen.extend(detected);
+        for face in step.faces.iter().filter(|f| f.detected.is_none()) {
+            if let Some(seen) = self.seen.get_mut(&face.who)
+                && face.confirmed
+                && seen.track == face.track
+            {
+                seen.confirmed = true;
             }
         }
         in_window
             .then_some("one grace period after a frame with too many tracks or a tracker error")
+    }
+
+    /// The entry for `face` detected at `now`, or `None` if it is not
+    /// detected.
+    fn detected_entry(&self, face: &FaceAt, now: u64) -> Option<Seen> {
+        let (truth, reported) = (face.truth?, face.detected?);
+        let memories = || {
+            self.seen
+                .values()
+                .filter(|s| s.confirmed && s.remembered_at(now))
+        };
+        let inherited = memories()
+            .filter(|s| !s.excused)
+            .any(|s| held_reach(s.reported).intersection(reported).is_some());
+        let previous = self.seen.get(&face.who);
+        let carried = previous.is_some_and(|p| {
+            p.track.is_some()
+                && p.track == face.track
+                && p.confirmed
+                && held_reach(p.reported).intersection(reported).is_some()
+        });
+        let met_memory = previous.is_some_and(|p| p.met_memory)
+            || memories().any(|s| footprint(s).intersection(reported).is_some());
+        Some(Seen {
+            at_ms: now,
+            truth,
+            reported,
+            excused: false,
+            track: face.track,
+            confirmed: face.confirmed || inherited || carried,
+            met_memory,
+        })
     }
 
     /// A declared face is excused once a neighbour's detection meets its
@@ -415,11 +483,44 @@ fn check_required_faces(
         }
         let required = match class {
             Class::Detected | Class::Held => true,
-            Class::Remembered => someone_covered && !seen.excused,
+            Class::Remembered => someone_covered && !seen.excused && seen.confirmed,
         };
         if required && observed.bare(seen.truth) {
             return Err(format!(
                 "face {who} ({class:?}) is bare at {:?} under {:?}",
+                seen.truth, observed.policy
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The widest a lost face's region may reach: its last true box grown by the
+/// builder's footprint reach.
+fn footprint(seen: &Seen) -> PixelRect {
+    grown(seen.truth, reach(seen.truth))
+}
+
+/// Under `Covered` and `Holding`, an unconfirmed remembered face that never
+/// met a confirmed remembered face and is not excused shows camera pixels:
+/// the policy keeps no region for it, and the builder keeps every other
+/// face's footprint off its box.
+fn check_unconfirmed_faces(
+    observed: &Observed<'_>,
+    faces: &[(u32, Class, Seen)],
+) -> Result<(), String> {
+    if !matches!(
+        observed.policy,
+        PolicyOutput::Covered | PolicyOutput::Holding
+    ) {
+        return Ok(());
+    }
+    for (who, class, seen) in faces {
+        let forgotten =
+            *class == Class::Remembered && !seen.confirmed && !seen.met_memory && !seen.excused;
+        if forgotten && !observed.bare(seen.truth) {
+            return Err(format!(
+                "face {who} (Remembered, unconfirmed) is covered at {:?} under {:?}",
                 seen.truth, observed.policy
             ));
         }

@@ -994,6 +994,8 @@ struct Draw {
     id: u32,
     rect: PixelRect,
     lost_for: Option<u64>,
+    /// The tracker's confirmation of the track.
+    confirmed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1025,11 +1027,13 @@ fn draw() -> impl Strategy<Value = Draw> {
 
 fn draw_with_ids(ids: u32) -> impl Strategy<Value = Draw> {
     let lost = prop_oneof![Just(None), (0..2000_u64).prop_map(Some)];
-    (0..ids, -10..70_i32, -10..55_i32, 0..30_u32, 0..30_u32, lost).prop_map(
-        |(id, x, y, width, height, lost_for)| Draw {
+    let place = (-10..70_i32, -10..55_i32, 0..30_u32, 0..30_u32);
+    (0..ids, place, lost, any::<bool>()).prop_map(
+        |(id, (x, y, width, height), lost_for, confirmed)| Draw {
             id,
             rect: rect(x, y, width, height),
             lost_for,
+            confirmed,
         },
     )
 }
@@ -1082,15 +1086,17 @@ fn table_tracks(batch: u32, count: u32) -> Vec<FaceTrack> {
         .collect()
 }
 
+fn track_of(draw: &Draw) -> FaceTrack {
+    let track = match draw.lost_for {
+        None => seen(draw.id, draw.rect),
+        Some(lost) => predicted(draw.id, draw.rect, lost),
+    };
+    track.with_confirmed(draw.confirmed)
+}
+
 /// The tracks of `draws`, repeated ids included.
 fn all_tracks_of(draws: &[Draw]) -> Vec<FaceTrack> {
-    draws
-        .iter()
-        .map(|d| match d.lost_for {
-            None => seen(d.id, d.rect),
-            Some(lost) => predicted(d.id, d.rect, lost),
-        })
-        .collect()
+    draws.iter().map(track_of).collect()
 }
 
 /// The tracks of `draws`, the first of each id kept.
@@ -1100,10 +1106,7 @@ fn tracks_of(draws: &[Draw]) -> Vec<FaceTrack> {
         if tracks.iter().any(|t| t.id() == TrackId(d.id)) {
             continue;
         }
-        tracks.push(match d.lost_for {
-            None => seen(d.id, d.rect),
-            Some(lost) => predicted(d.id, d.rect, lost),
-        });
+        tracks.push(track_of(d));
     }
     tracks
 }
@@ -1119,6 +1122,12 @@ struct Judged<'a> {
     /// The oracle's last detected box of every face detected within the
     /// grace period.
     held_boxes: &'a [PixelRect],
+    generation: u64,
+    now: u64,
+    margin: CoverMargin,
+    /// Whether the frame's time is not earlier than the last accepted one
+    /// (row T1 refuses it otherwise).
+    in_order: bool,
 }
 
 /// The oracle's bookkeeping, from the input sequence alone: per id, the
@@ -1176,6 +1185,129 @@ impl Oracle {
             .filter(|(id, (t, _))| within(*t) && !detected_now(**id));
         held.map(|(_, (_, r))| *r).collect()
     }
+}
+
+/// One record as the sixth property's oracle sees it.
+#[derive(Clone, Copy, Debug)]
+struct Remembering {
+    /// `None` once a detection of its id elsewhere took the id over.
+    track: Option<u32>,
+    last_box: PixelRect,
+    last_detected: u64,
+    /// A confirmed report of its track came on a frame that was not
+    /// `Neutral`.
+    confirmed: bool,
+    /// The oracle can no longer tell what the policy holds for this record:
+    /// a frame that may or may not have been taken in touched it, or it
+    /// started from a box the policy does not move a record to.
+    excused: bool,
+}
+
+/// The sixth property's oracle: the records the policy must hold, kept per
+/// record as the policy keeps them (a released record keeps its
+/// confirmation and does not follow its old id). It is never stricter than
+/// the policy: it counts a report only on frames whose output is not
+/// `Neutral` (those were surely taken in), excuses a record that a
+/// `Neutral` frame may have changed, and never sees inherited
+/// confirmation. A record is required covered only while it is confirmed,
+/// not excused and lost past the grace period.
+#[derive(Default)]
+struct Memory {
+    generation: u64,
+    records: Vec<Remembering>,
+}
+
+impl Memory {
+    fn frame(&mut self, j: &Judged<'_>) {
+        if j.generation != self.generation {
+            self.generation = j.generation;
+            self.records.clear();
+        }
+        if !j.in_order {
+            return;
+        }
+        let sure = j.output != PolicyOutput::Neutral;
+        let now = j.now;
+        // The policy frees an unconfirmed record lost past the grace on
+        // every frame it takes in, refused for a full table or not.
+        self.records
+            .retain(|r| r.confirmed || !is_lost_record(r, now));
+        if sure {
+            // A remembered record a detection meets is ended.
+            self.records
+                .retain(|r| !(is_lost_record(r, now) && is_met(r, j)));
+            for track in j.tracks {
+                self.take(track, j);
+            }
+        } else {
+            for record in &mut self.records {
+                record.excused |= is_met(record, j) || is_detected_in(record.track, j.tracks);
+            }
+        }
+    }
+
+    /// A report on a frame the policy surely took in.
+    fn take(&mut self, track: &FaceTrack, j: &Judged<'_>) {
+        let id = track.id().0;
+        let at = self.records.iter().position(|r| r.track == Some(id));
+        if !is_detected(track) {
+            if let Some(at) = at {
+                self.records[at].confirmed |= track.confirmed();
+            }
+            return;
+        }
+        let rect = track.rect();
+        let continues = at.filter(|at| {
+            let region = held_region_for(self.records[*at].last_box, None, j.margin);
+            region.intersection(rect).is_some()
+        });
+        if let Some(at) = continues {
+            let record = &mut self.records[at];
+            if rect.width >= 2 && rect.height >= 2 {
+                record.last_box = rect;
+            }
+            record.last_detected = j.now;
+            record.confirmed |= track.confirmed();
+            return;
+        }
+        if let Some(at) = at {
+            self.records[at].track = None;
+        }
+        self.records.push(Remembering {
+            track: Some(id),
+            last_box: rect,
+            last_detected: j.now,
+            confirmed: track.confirmed(),
+            excused: rect.width < 2 || rect.height < 2,
+        });
+    }
+
+    fn required(&self, now: u64) -> impl Iterator<Item = &Remembering> {
+        self.records
+            .iter()
+            .filter(move |r| r.confirmed && !r.excused && is_lost_record(r, now))
+    }
+}
+
+fn is_lost_record(record: &Remembering, now: u64) -> bool {
+    now.saturating_sub(record.last_detected) > GRACE
+}
+
+/// Whether a detected box of the frame meets the record's region, with the
+/// frame's margin and its track's predicted box.
+fn is_met(record: &Remembering, j: &Judged<'_>) -> bool {
+    let predicted = j
+        .tracks
+        .iter()
+        .find(|t| Some(t.id().0) == record.track && !is_detected(t));
+    let region = held_region_for(record.last_box, predicted.map(FaceTrack::rect), j.margin);
+    let mut detected = j.tracks.iter().filter(|t| is_detected(t));
+    detected.any(|t| region.intersection(t.rect()).is_some())
+}
+
+fn is_detected_in(id: Option<u32>, tracks: &[FaceTrack]) -> bool {
+    let mut detected = tracks.iter().filter(|t| is_detected(t));
+    id.is_some_and(|id| detected.any(|t| t.id().0 == id))
 }
 
 /// Runs `events` through a policy on a frame of `size` and calls `check` on
@@ -1243,6 +1375,7 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             assert_eq!(output, PolicyOutput::Neutral);
             continue;
         };
+        let in_order = oracle.last.is_none_or(|last| millis >= last);
         let face_seen_or_held = oracle.frame(millis, &tracks);
         let held_boxes = oracle.held_boxes(millis, &tracks);
         let judged = Judged {
@@ -1252,6 +1385,10 @@ fn run_events(size: FrameSize, events: &[Event], mut check: impl FnMut(&Judged<'
             person,
             face_seen_or_held,
             held_boxes: &held_boxes,
+            generation,
+            now: millis,
+            margin,
+            in_order,
         };
         check(&judged, frame);
     }
@@ -1325,6 +1462,25 @@ proptest! {
                 let Some(last) = held.clamped_to(size) else { continue };
                 let covered = j.plan.regions().iter().any(|r| contains(r.rect(), last));
                 assert!(covered, "held {held:?} not covered under {:?}", j.output);
+            }
+        });
+    }
+
+    #[test]
+    fn a_confirmed_record_lost_past_the_grace_stays_covered_while_a_face_is_detected_or_held(
+        events in events(),
+    ) {
+        let size = table_frame();
+        let mut memory = Memory::default();
+        run_events(size, &events, |j, _| {
+            memory.frame(j);
+            if !matches!(j.output, PolicyOutput::Covered | PolicyOutput::Holding) {
+                return;
+            }
+            for record in memory.required(j.now) {
+                let Some(last) = record.last_box.clamped_to(size) else { continue };
+                let covered = j.plan.regions().iter().any(|r| contains(r.rect(), last));
+                assert!(covered, "{record:?} not covered under {:?}", j.output);
             }
         });
     }
@@ -2021,4 +2177,479 @@ fn reset_after_a_silence_forgets_everything() {
     rig.policy.reset(&mut rig.plan);
     assert!(rig.policy.run.is_none());
     assert!(rig.records().is_empty());
+}
+
+// Only a confirmed track is remembered (ADR-0004, its amendment on
+// confirmed tracks). `seen` and `predicted` build confirmed tracks, as
+// `FaceTrack::new` does; these build the tracker's unconfirmed ones.
+
+fn unconfirmed(id: u32, rect: PixelRect) -> FaceTrack {
+    seen(id, rect).with_confirmed(false)
+}
+
+fn predicted_unconfirmed(id: u32, rect: PixelRect, lost_ms: u64) -> FaceTrack {
+    predicted(id, rect, lost_ms).with_confirmed(false)
+}
+
+/// A steady confirmed face far from every other place in these tests.
+fn steady() -> FaceTrack {
+    seen(2, face_at(450))
+}
+
+/// Whether the plan has a region equal to the remembered region of
+/// `face_box` with no prediction.
+fn has_remembered_region_of(rig: &Rig, face_box: PixelRect) -> bool {
+    let region = clipped(held_region_for(face_box, None, rig.margin));
+    rig.rects().contains(&region)
+}
+
+fn record_tracks(rig: &Rig) -> Vec<Option<TrackId>> {
+    rig.records().iter().map(|(track, _, _)| *track).collect()
+}
+
+/// Face 1 at x = 50 remembered beside the steady face 2, which is detected
+/// on every frame.
+fn rig_with_face_1_remembered_beside_a_steady_face() -> Rig {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50)), steady()]);
+    assert_eq!(rig.step(600, &[steady()]), PolicyOutput::Covered);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
+    rig
+}
+
+#[test]
+fn an_unconfirmed_track_is_not_remembered_after_the_grace_period() {
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(2, face_at(50)), seen(1, face_at(450))]);
+    let output = rig.step(GRACE + 100, &[seen(1, face_at(450))]);
+    assert_eq!(output, PolicyOutput::Covered);
+    let regions: Vec<_> = rig.plan.regions().iter().map(CoverRegion::track).collect();
+    assert_eq!(regions, [Some(TrackId(1))]);
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn an_unconfirmed_track_is_still_held_for_the_grace_period() {
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(1, face_at(100))]);
+    for t in [100, GRACE] {
+        assert_eq!(rig.step(t, &[]), PolicyOutput::Holding, "{t}");
+        assert!(rig.covers(face_at(100)), "{t}");
+    }
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(GRACE + 1, &[]), lost);
+    assert!(rig.records().is_empty());
+}
+
+#[test]
+fn a_confirmed_track_is_remembered() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(2, face_at(50)), seen(1, face_at(450))]);
+    let output = rig.step(GRACE + 100, &[seen(1, face_at(450))]);
+    assert_eq!(output, PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 2);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
+}
+
+/// Face 1 remembered, then detected once as unconfirmed track 5 on its
+/// place at 700 ms, and that track no longer reported at 1300 ms.
+fn rig_after_a_single_redetection() -> Rig {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let once = [unconfirmed(5, face_at(50)), steady()];
+    assert_eq!(rig.step(700, &once), PolicyOutput::Covered);
+    assert_eq!(rig.step(1300, &[steady()]), PolicyOutput::Covered);
+    rig
+}
+
+#[test]
+fn a_single_redetection_of_a_remembered_face_keeps_it_remembered() {
+    let rig = rig_after_a_single_redetection();
+    assert_eq!(rig.rects().len(), 2);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
+}
+
+#[test]
+fn a_face_confirmed_by_inheritance_redetected_under_its_own_id_stays_confirmed() {
+    let mut rig = rig_after_a_single_redetection();
+    // Track 5's own record is remembered; its detection ends it and takes
+    // its confirmation, the id having left the inherited table at 1300.
+    let again = [unconfirmed(5, face_at(50)), steady()];
+    assert_eq!(rig.step(1400, &again), PolicyOutput::Covered);
+    assert_eq!(rig.step(2000, &[steady()]), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 2);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
+}
+
+/// Face 1 remembered; unconfirmed track 3, recorded since 0 ms, walks from
+/// x = 250 into face 1's remembered region at 666 ms and is then predicted
+/// at 1000 ms, within its grace.
+fn rig_with_a_walking_track_that_inherits() -> Rig {
+    let mut rig = Rig::new();
+    rig.step(
+        0,
+        &[seen(1, face_at(50)), steady(), unconfirmed(3, face_at(250))],
+    );
+    rig.step(300, &[steady(), unconfirmed(3, face_at(250))]);
+    for (t, x) in [(600, 250), (633, 180), (666, 120)] {
+        let tracks = [steady(), unconfirmed(3, face_at(x))];
+        assert_eq!(rig.step(t, &tracks), PolicyOutput::Covered, "{t}");
+    }
+    // Track 3 kept its record all along: it walked, it was never new.
+    assert!(record_tracks(&rig).contains(&Some(TrackId(3))));
+    let held = [steady(), predicted_unconfirmed(3, face_at(120), 334)];
+    assert_eq!(rig.step(1000, &held), PolicyOutput::Holding);
+    rig
+}
+
+#[test]
+fn a_tracked_unconfirmed_face_meeting_a_confirmed_remembered_region_inherits() {
+    let mut rig = rig_with_a_walking_track_that_inherits();
+    let lost = [steady(), predicted_unconfirmed(3, face_at(120), 534)];
+    assert_eq!(rig.step(1200, &lost), PolicyOutput::Covered);
+    assert!(rig.covers(face_at(120)));
+    // Past the tracker's 1 s buffer: no longer reported.
+    assert_eq!(rig.step(1700, &[steady()]), PolicyOutput::Covered);
+    assert!(rig.covers(face_at(120)));
+    // The id leaves the table on the first frame past the record's grace,
+    // so only the record's own latch, set by the kept record's updates,
+    // keeps it.
+    let mut rig = rig_with_a_walking_track_that_inherits();
+    assert_eq!(rig.step(1200, &[steady()]), PolicyOutput::Covered);
+    assert!(rig.covers(face_at(120)));
+}
+
+#[test]
+fn a_detection_on_a_held_record_does_not_inherit() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50)), seen(3, face_at(450))]);
+    let inside = [unconfirmed(2, face_at(60)), seen(3, face_at(450))];
+    assert_eq!(rig.step(100, &inside), PolicyOutput::Holding);
+    assert_eq!(
+        rig.step(700, &[seen(3, face_at(450))]),
+        PolicyOutput::Covered
+    );
+    let tracks = record_tracks(&rig);
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    assert!(tracks.contains(&Some(TrackId(1))) && tracks.contains(&Some(TrackId(3))));
+    assert!(!has_remembered_region_of(&rig, face_at(60)));
+}
+
+#[test]
+fn a_false_detection_inside_a_confirmed_remembered_region_inherits_and_is_remembered() {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let false_one = [unconfirmed(9, face_at(80)), steady()];
+    assert_eq!(rig.step(700, &false_one), PolicyOutput::Covered);
+    assert_eq!(rig.step(1300, &[steady()]), PolicyOutput::Covered);
+    assert!(has_remembered_region_of(&rig, face_at(80)));
+    assert!(!has_remembered_region_of(&rig, face_at(50)));
+}
+
+#[test]
+fn two_detections_meeting_one_confirmed_remembered_region_both_inherit() {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let two = [
+        unconfirmed(7, face_at(50)),
+        unconfirmed(8, face_at(70)),
+        steady(),
+    ];
+    assert_eq!(rig.step(700, &two), PolicyOutput::Covered);
+    assert_eq!(rig.step(1300, &[steady()]), PolicyOutput::Covered);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
+    assert!(has_remembered_region_of(&rig, face_at(70)));
+}
+
+#[test]
+fn an_unconfirmed_face_missed_past_the_grace_and_detected_again_under_its_id_is_covered() {
+    let face = face_at(100);
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(1, face)]);
+    let held = [predicted_unconfirmed(1, face, 500)];
+    assert_eq!(rig.step(500, &held), PolicyOutput::Holding);
+    assert_eq!(
+        rig.step(600, &[unconfirmed(1, face)]),
+        PolicyOutput::Covered
+    );
+    assert!(rig.covers(face));
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn a_track_confirmed_by_inheritance_whose_record_was_ended_is_remembered_when_predicted_again() {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let place = face_at(50);
+    assert_eq!(
+        rig.step(700, &[unconfirmed(3, place), steady()]),
+        PolicyOutput::Covered
+    );
+    let lost = [predicted_unconfirmed(3, place, 600), steady()];
+    assert_eq!(rig.step(1300, &lost), PolicyOutput::Covered);
+    // One detection elsewhere inside track 3's remembered region ends that
+    // record; its own held region does not reach face 1's place.
+    let elsewhere = rect(110, 160, 20, 20);
+    let ending = [
+        predicted_unconfirmed(3, place, 633),
+        unconfirmed(4, elsewhere),
+        steady(),
+    ];
+    assert_eq!(rig.step(1333, &ending), PolicyOutput::Covered);
+    assert!(!record_tracks(&rig).contains(&Some(TrackId(3))));
+    let predicted_again = [predicted_unconfirmed(3, place, 666), steady()];
+    assert_eq!(rig.step(1366, &predicted_again), PolicyOutput::Holding);
+    assert!(record_tracks(&rig).contains(&Some(TrackId(3))));
+    assert!(rig.covers(place));
+    // Past the tracker's buffer, no track of these reported.
+    assert_eq!(rig.step(2500, &[steady()]), PolicyOutput::Covered);
+    assert!(rig.covers(place));
+}
+
+/// A 4x4 box in grid cell `cell`, as `grid` places them.
+fn cell(cell: u32) -> PixelRect {
+    let x = i32::try_from(cell % 16 * 40).unwrap();
+    let y = i32::try_from(cell / 16 * 40).unwrap();
+    rect(x, y, 4, 4)
+}
+
+fn inherited_slots_of(rig: &Rig, id: u32) -> usize {
+    let slots = rig.policy.inherited.iter();
+    slots.filter(|slot| **slot == Some(TrackId(id))).count()
+}
+
+/// Confirmed detections with ids `first..first + count` in cells 64 on.
+fn others(first: u32, count: u32) -> Vec<FaceTrack> {
+    (0..count).map(|k| seen(first + k, cell(64 + k))).collect()
+}
+
+#[test]
+fn an_id_that_inherits_twice_takes_one_slot() {
+    const T: u32 = 500;
+    let mut rig = Rig::new();
+    rig.step(0, &grid(0, 32));
+    rig.step(600, &[]);
+    // Track T inherits from the records in cells 0 and 1.
+    rig.step(700, &[unconfirmed(T, cell(0))]);
+    rig.step(733, &[unconfirmed(T, cell(1))]);
+    assert_eq!(inherited_slots_of(&rig, T), 1);
+    // 31 more faces fill the table to 63 records.
+    let mut tracks = vec![unconfirmed(T, cell(1))];
+    tracks.extend(others(200, 31));
+    // T's released record in cell 0 is still held.
+    assert_eq!(rig.step(766, &tracks), PolicyOutput::Holding);
+    assert_eq!(rig.records().len(), 63);
+    // On a frame refused for a full table, T's detection does not end the
+    // record in cell 2.
+    let mut refused = vec![unconfirmed(T, cell(2))];
+    refused.extend(others(200, 29));
+    refused.extend([seen(900, cell(120)), seen(901, cell(121))]);
+    assert_eq!(rig.step(800, &refused), PolicyOutput::Neutral);
+    assert!(
+        rig.records()
+            .iter()
+            .any(|(_, last_box, _)| *last_box == cell(2))
+    );
+    // The next accepted frame ends it and takes it, in the same slot.
+    let mut accepted = vec![unconfirmed(T, cell(2))];
+    accepted.extend(others(200, 31));
+    assert_eq!(rig.step(833, &accepted), PolicyOutput::Neutral);
+    assert!(
+        !rig.records()
+            .iter()
+            .any(|(t, b, _)| *b == cell(2) && *t != Some(TrackId(T)))
+    );
+    assert_eq!(inherited_slots_of(&rig, T), 1);
+    // 31 more tracks inherit, one remembered record each, beside T.
+    let newcomers: Vec<u32> = (0..32).filter(|k| *k != 2).collect();
+    let mut many = vec![predicted_unconfirmed(T, cell(2), 567)];
+    many.extend(newcomers.iter().map(|k| unconfirmed(600 + k, cell(*k))));
+    assert_eq!(rig.step(1400, &many), PolicyOutput::Covered);
+    let ids = newcomers.iter().map(|k| 600 + k).chain([T]);
+    for id in ids {
+        let stale = predicted_unconfirmed(id, cell(0), 600);
+        assert!(rig.policy.confirmed_for_policy(&stale), "{id}");
+    }
+    // None of them reported: every record stays remembered.
+    assert_eq!(
+        rig.step(2000, &[seen(999, cell(150))]),
+        PolicyOutput::Covered
+    );
+    for k in 0..32 {
+        assert!(rig.covers(cell(k)), "cell {k}");
+    }
+}
+
+#[test]
+fn a_frame_refused_for_a_full_table_passes_no_confirmation_on() {
+    let (mut rig, staying) = rig_with_a_full_table();
+    let before = rig.records();
+    // Track 100 inside face 0's remembered region, and one more newcomer:
+    // two new tracks, one slot that face 0's ending would free.
+    let mut refused = staying[..30].to_vec();
+    refused.extend([
+        unconfirmed(100, rect(0, 0, 4, 4)),
+        seen(101, rect(600, 440, 4, 4)),
+    ]);
+    assert_eq!(rig.step(800, &refused), PolicyOutput::Neutral);
+    assert_eq!(rig.records(), before);
+    // Past its grace and the window, track 100 makes no record: a record
+    // would find the table full and refuse the frame.
+    let mut lost = staying.clone();
+    lost.push(predicted_unconfirmed(100, rect(0, 0, 4, 4), 600));
+    assert_eq!(rig.step(1400, &lost), PolicyOutput::Covered);
+    assert!(!record_tracks(&rig).contains(&Some(TrackId(100))));
+    assert!(rig.covers(rect(0, 0, 4, 4)));
+}
+
+#[test]
+fn a_reset_forgets_inherited_confirmation_but_not_the_trackers() {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let tracks = [unconfirmed(3, face_at(50)), seen(4, face_at(250)), steady()];
+    assert_eq!(rig.step(700, &tracks), PolicyOutput::Covered);
+    rig.policy.reset(&mut rig.plan);
+    assert_eq!(rig.step(800, &tracks), PolicyOutput::Covered);
+    let lost = [
+        predicted_unconfirmed(3, face_at(50), 600),
+        predicted(4, face_at(250), 600),
+        steady(),
+    ];
+    assert_eq!(rig.step(1400, &lost), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 2);
+    assert!(rig.covers(face_at(250)));
+    assert!(!rig.covers(face_at(50)));
+}
+
+#[test]
+fn inherited_ids_of_tracks_no_longer_reported_are_dropped() {
+    let place = face_at(50);
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    for i in 0..33 {
+        let t = 600 + 600 * (u64::from(i) + 1);
+        let once = [unconfirmed(10 + i, place), steady()];
+        assert_eq!(rig.step(t, &once), PolicyOutput::Covered, "{i}");
+    }
+    assert_eq!(rig.step(21_000, &[steady()]), PolicyOutput::Covered);
+    assert!(has_remembered_region_of(&rig, place));
+}
+
+#[test]
+fn a_new_generation_forgets_inherited_confirmation() {
+    let mut rig = rig_with_face_1_remembered_beside_a_steady_face();
+    let tracks = [unconfirmed(3, face_at(50)), steady()];
+    assert_eq!(rig.step(700, &tracks), PolicyOutput::Covered);
+    rig.new_generation();
+    assert_eq!(rig.step(800, &tracks), PolicyOutput::Covered);
+    let lost = [predicted_unconfirmed(3, face_at(50), 600), steady()];
+    assert_eq!(rig.step(1400, &lost), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 1);
+    assert!(!record_tracks(&rig).contains(&Some(TrackId(3))));
+}
+
+#[test]
+fn a_confirmed_face_held_through_a_tracker_error_stays_remembered() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50)), seen(2, face_at(450))]);
+    assert_eq!(rig.feed(100, Err(TRACK_ERROR)), PolicyOutput::Neutral);
+    let renamed = [unconfirmed(3, face_at(450))];
+    for t in [133, 400] {
+        assert_eq!(rig.step(t, &renamed), PolicyOutput::Neutral, "{t}");
+    }
+    for t in [700, 1300] {
+        assert_eq!(rig.step(t, &renamed), PolicyOutput::Covered, "{t}");
+        assert!(has_remembered_region_of(&rig, face_at(50)), "{t}");
+    }
+}
+
+#[test]
+fn a_stale_prediction_in_the_frame_its_record_is_freed_makes_no_record() {
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(1, face_at(50)), steady()]);
+    let tracks = [predicted_unconfirmed(1, face_at(50), 600), steady()];
+    assert_eq!(rig.step(600, &tracks), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 1);
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn an_unconfirmed_record_freed_while_its_track_is_within_the_trackers_grace_is_held_again() {
+    // The error frames stand in for any frame the tracker took in and the
+    // policy did not; in the product that is a frame refused for a full
+    // table. The policy's last detection stays at 0 while the tracker's
+    // moves to 400.
+    let segment_error = StageError {
+        stage: Stage::Segment,
+        recovery: Recovery::Retry,
+    };
+    let face = face_at(100);
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(1, face)]);
+    for t in [100, 200, 300, 400] {
+        assert_eq!(rig.feed(t, Err(segment_error)), PolicyOutput::Neutral);
+    }
+    for (t, lost) in [(600, 200), (900, 500)] {
+        let held = [predicted_unconfirmed(1, face, lost)];
+        assert_eq!(rig.step(t, &held), PolicyOutput::Holding, "{t}");
+        assert!(rig.covers(face), "{t}");
+    }
+    let gone = [predicted_unconfirmed(1, face, 501)];
+    let lost = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
+    assert_eq!(rig.step(901, &gone), lost);
+    assert!(rig.records().is_empty());
+}
+
+#[test]
+fn an_unconfirmed_face_detected_again_after_detect_errors_past_the_grace_is_covered() {
+    let detect_error = StageError {
+        stage: Stage::Detect,
+        recovery: Recovery::Retry,
+    };
+    let face = face_at(100);
+    let mut rig = Rig::new();
+    rig.step(0, &[unconfirmed(1, face)]);
+    for t in [100, 300, 500, 700] {
+        assert_eq!(rig.feed(t, Err(detect_error)), PolicyOutput::Neutral);
+    }
+    assert_eq!(
+        rig.step(800, &[unconfirmed(1, face)]),
+        PolicyOutput::Covered
+    );
+    assert!(rig.covers(face));
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn a_forgotten_record_frees_its_slot() {
+    let mut rig = Rig::new();
+    let first: Vec<_> = grid(0, 32)
+        .into_iter()
+        .map(|t| t.with_confirmed(false))
+        .collect();
+    assert_eq!(rig.step(0, &first), PolicyOutput::Covered);
+    assert_eq!(rig.step(400, &grid(32, 32)), PolicyOutput::Holding);
+    assert_eq!(rig.records().len(), 64);
+    let mut with_newcomer = grid(32, 31);
+    let newcomer = rect(600, 440, 4, 4);
+    with_newcomer.push(seen(100, newcomer));
+    let output = rig.step(700, &with_newcomer);
+    assert_ne!(output, PolicyOutput::Neutral);
+    assert!(rig.covers(newcomer));
+}
+
+#[test]
+fn a_new_generation_forgets_confirmation() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50))]);
+    rig.new_generation();
+    let tracks = [unconfirmed(1, face_at(50)), steady()];
+    assert_eq!(rig.step(100, &tracks), PolicyOutput::Covered);
+    assert_eq!(rig.step(700, &[steady()]), PolicyOutput::Covered);
+    assert_eq!(rig.rects().len(), 1);
+}
+
+#[test]
+fn capture_silence_keeps_confirmation() {
+    let mut rig = Rig::new();
+    rig.step(0, &[seen(1, face_at(50))]);
+    rig.policy.capture_silence(&mut rig.plan);
+    let tracks = [unconfirmed(1, face_at(50)), steady()];
+    assert_eq!(rig.step(100, &tracks), PolicyOutput::Covered);
+    assert_eq!(rig.step(700, &[steady()]), PolicyOutput::Covered);
+    assert!(has_remembered_region_of(&rig, face_at(50)));
 }

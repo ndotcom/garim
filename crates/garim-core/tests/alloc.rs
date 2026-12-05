@@ -6,7 +6,10 @@
 //! with a run (once from a tracker error), C1 for too many tracks and for a
 //! repeated id, C2, a fitting frame inside the neutral window, each output
 //! of `decide` (`FaceNotFound` under each face-lost setting), `fill` with
-//! detected, held and remembered regions and its empty-plan fallback, and
+//! detected, held and remembered regions and its empty-plan fallback, an
+//! unconfirmed record freed past its grace with its stale prediction
+//! forgotten, a track that inherits confirmation, the inherited table read
+//! for a prediction and an unreported id dropped from it, and
 //! `capture_silence` and `reset` each of a begun and of a never-begun plan.
 //! `compose` allocates nothing for a `Covered` plan it applies or a
 //! `Neutral` plan it refuses.
@@ -126,6 +129,16 @@ fn detected(id: u32, x: i32, y: i32) -> FaceTrack {
     FaceTrack::new(TrackId(id), rect, 0.9, Observation::Detected(landmarks)).unwrap()
 }
 
+/// A 20x20 face the tracker has not confirmed, predicted `lost_ms` after
+/// its last detection.
+fn predicted_unconfirmed(id: u32, x: i32, y: i32, lost_ms: u64) -> FaceTrack {
+    let rect = detected(id, x, y).rect();
+    let lost_for = Duration::from_millis(lost_ms);
+    let observation = Observation::Predicted { lost_for };
+    let track = FaceTrack::new(TrackId(id), rect, 0.5, observation).unwrap();
+    track.with_confirmed(false)
+}
+
 /// 32 detected 20x20 faces with ids from `first_id`, on an 8x4 grid of
 /// 80 px pitch starting at row `top`. A face's held region reaches at most
 /// 22 px beyond its box under `Generous`, so no face of one grid touches the
@@ -204,6 +217,27 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
     thirty_three.push(detected(200, 1000, 600));
     let repeated = [grid_b[0], grid_b[0]];
     let outside = [detected(300, 5000, 5000)];
+    // Generation 5: unconfirmed track 400 beside confirmed 401, 402 and
+    // 405, every pair far apart.
+    let gen5_start = [
+        detected(400, 30, 30).with_confirmed(false),
+        detected(401, 1000, 600),
+        detected(402, 500, 300),
+        detected(405, 800, 100),
+    ];
+    let gen5_stale = [
+        predicted_unconfirmed(400, 30, 30, 600),
+        detected(401, 1000, 600),
+    ];
+    let gen5_inherit = [
+        detected(403, 500, 300).with_confirmed(false),
+        detected(404, 800, 100).with_confirmed(false),
+        detected(401, 1000, 600),
+    ];
+    let gen5_predicted = [
+        predicted_unconfirmed(403, 500, 300, 33),
+        detected(401, 1000, 600),
+    ];
     // Rows as `CoverPolicy`'s documentation names them, with the default
     // grace period of 500 ms; times in ms.
     let steps = [
@@ -265,15 +299,26 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
         // opened), and its first frame with tracks lies in that window.
         step(stamp(4, 4000), Err(TRACK_ERROR), (Neutral, 0)),
         step(stamp(4, 4033), Ok(&one), (Neutral, 0)),
-        // Past the window: covered, so the silence below has a begun
-        // `Covered` plan to make neutral.
+        // Past the window: covered.
         step(stamp(4, 4600), Ok(&one), (Covered, 1)),
+        // Generation 5: an unconfirmed detection beside confirmed ones.
+        step(stamp(5, 5000), Ok(&gen5_start), (Covered, 4)),
+        // Past the grace: 400's record is freed and its stale prediction
+        // makes none; 402 and 405 are remembered beside detected 401.
+        step(stamp(5, 5600), Ok(&gen5_stale), (Covered, 3)),
+        // 403 and 404 end 402's and 405's records and inherit their
+        // confirmation: two ids go into the table.
+        step(stamp(5, 5633), Ok(&gen5_inherit), (Covered, 3)),
+        // 403 predicted (its id read from the table) and 404 unreported (its
+        // id dropped): both held, so the silence below has a begun
+        // `Holding` plan to make neutral.
+        step(stamp(5, 5666), Ok(&gen5_predicted), (Holding, 3)),
     ];
     let config = PolicyConfig::default();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let mut never_begun = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
-    let mut results = [(Neutral, 0); 22];
+    let mut results = [(Neutral, 0); 26];
     let mut after_silence = (Covered, None, None);
 
     let counted = allocations_in(|| {
@@ -298,7 +343,7 @@ fn policy_update_silence_and_reset_allocate_nothing_after_construction() {
 
     let expected: Vec<_> = steps.iter().map(|step| step.expect).collect();
     assert_eq!(results.as_slice(), expected.as_slice());
-    let begun = Some(stamp(4, 4600));
+    let begun = Some(stamp(5, 5666));
     assert_eq!(after_silence, (Neutral, begun, None), "after the silence");
     assert_eq!(plan.policy(), Neutral, "after reset");
     assert_eq!(plan.stamp(), begun, "after reset");
