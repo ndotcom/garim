@@ -119,6 +119,18 @@ Chosen option: 1.
   repository for the artwork placement of ADR-0015) lives in `garim-core`
   and is public there, so that `garim-vision` and `garim-render` share one
   copy.
+  *Added by the coordinator on 2026-12-06 under the maintainer's delegation
+  of 2026-12-02 (wording to be reviewed by them):* for the same reason the
+  camera this ADR's pose is solved in is stated once in `garim-core` and is
+  public there: its two numbers (the near plane at 1 cm and the tangent of
+  half of the 63-degree vertical field of view, `CAMERA_NEAR_CM` and
+  `CAMERA_TAN_HALF_FOV`) and the projection of a camera-space point to
+  frame pixels (`project`), so that the pose's solver in `garim-vision`
+  and the mask's geometry in `garim-render` read one copy and cannot
+  disagree about where a posed point lands. No number changes: the solver
+  keeps its arithmetic and takes the two constants from there. The
+  63 degrees remain an assumption about the camera, not a measurement of
+  it.
 - **Cost.** 5.0 ms a face on an Apple M1, one thread (the macOS reference
   machine); a 2018-class laptop (the Windows and Linux reference) is not
   measured and is reported when one is. On a machine that cannot keep 30
