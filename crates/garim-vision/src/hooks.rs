@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The detector's pre-processing and decoding without the model, for this
-//! crate's benchmarks and allocation test. Built only with the test-only
+//! The detector's pre-processing and decoding, and the landmark crop,
+//! without the model, for this crate's tests, benchmarks and allocation
+//! test. Built only with the test-only
 //! `test-hooks` feature.
 
 use garim_core::{Frame, FrameSize};
 
+use crate::LandmarkCrop;
 use crate::decode::{MAX_DETECTIONS, OwnedOutputs, PRIORS, SIDE, decode_faces};
 use crate::yunet::{preprocess, scale_for};
 use crate::{Detection, DetectionRule};
@@ -76,4 +78,14 @@ impl Stages {
         .ok()?;
         Some(&self.detections)
     }
+}
+
+/// The number of `f32`s [`landmark_crop`] writes: 256 x 256 pixels, R, G, B.
+pub const LANDMARK_INPUT_LEN: usize = 3 * crate::landmarks::SIDE * crate::landmarks::SIDE;
+
+/// Samples `crop` from `frame` into `input` as `Landmarker::landmarks` does
+/// before its run. False when `input` is not [`LANDMARK_INPUT_LEN`] long or
+/// a row of the frame cannot be read.
+pub fn landmark_crop(frame: &Frame<'_>, crop: LandmarkCrop, input: &mut [f32]) -> bool {
+    crate::landmarks::crop_into(frame, crop, input).is_ok()
 }

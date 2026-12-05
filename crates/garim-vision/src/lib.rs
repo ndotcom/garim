@@ -2,7 +2,9 @@
 //! Face detection, landmarks, tracking and segmentation.
 //!
 //! [`YunetDetector`] finds faces in a frame and [`FaceTracker`] links them
-//! across frames into the tracks the cover policy takes.
+//! across frames into the tracks the cover policy takes. [`Landmarker`]
+//! gives one face's 478 surface points and the model's presence logit from
+//! a crop of the frame.
 //!
 //! Invariants:
 //! - Detects where a face is, never who it is: a detection is a box, a score
@@ -16,10 +18,14 @@
 mod decode;
 #[cfg(feature = "test-hooks")]
 pub mod hooks;
+mod landmarks;
+mod pose;
 pub mod runtime;
 mod track;
 mod yunet;
 
 pub use decode::{Detection, DetectionRule};
+pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
+pub use pose::{PoseError, eye_distance_px, face_pose};
 pub use track::{FaceTracker, LOST_TRACK_BUFFER};
 pub use yunet::{DetectorLoadError, YunetDetector};

@@ -28,7 +28,7 @@ use crate::decode::{
     Candidate, DetectionRule, InferenceError, MAX_DETECTIONS, ModelOutputs, PRIORS, SIDE,
     decode_faces,
 };
-use crate::runtime::OnnxRuntime;
+use crate::runtime::{OnnxRuntime, load_session};
 
 /// The model's one input.
 const INPUT: &str = "input";
@@ -336,16 +336,6 @@ pub(crate) fn scale_for(size: FrameSize) -> Option<u32> {
         .iter()
         .find(|(w, h, _)| (*w, *h) == (size.width(), size.height()))
         .map(|(_, _, s)| *s)
-}
-
-/// A session over the model bytes `model` that runs on the calling thread:
-/// one intra-op thread, no spinning. `commit_from_memory` rather than
-/// `commit_from_memory_directly`: the session must not borrow `model`.
-fn load_session(runtime: &OnnxRuntime, model: &[u8]) -> Result<Session, ort::Error> {
-    Session::builder(runtime.environment())?
-        .with_intra_threads(1)?
-        .with_intra_op_spinning(false)?
-        .commit_from_memory(model)
 }
 
 /// The input tensor and the run options with the twelve outputs

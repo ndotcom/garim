@@ -1606,6 +1606,7 @@ dependencies = [
  "garim-core",
  "garim-vision",
  "ort",
+ "png",
  "proptest",
  "thiserror 2.0.21",
  "tracing",

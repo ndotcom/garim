@@ -75,7 +75,9 @@ Chosen option: 1.
   `THIRD_PARTY.md` row.
 - **The pose** is MediaPipe's weighted orthogonal Procrustes solver
   (`modules/face_geometry/libs/geometry_pipeline.cc`,
-  `procrustes_solver.cc`, same commit, Apache-2.0), ported to Rust in f32 as
+  `procrustes_solver.cc`, cited in the code at commit dd1d0716, the 1.3.0
+  release, where these files are byte-identical to the commit above;
+  Apache-2.0), ported to Rust in f32 as
   the original, with the 33 weighted canonical points and their weights from
   `data/geometry_pipeline_metadata_landmarks.pbtxt` as constants: headers
   kept, `THIRD_PARTY.md` rows. The 3x3 singular value decomposition is
@@ -102,7 +104,7 @@ Chosen option: 1.
   PTAM's tracker. Measured in float32 as specified: no failure in 154,000
   refinements; three steps within 0.68 degrees of ten.
 - **One dev-dependency:** `png = "0.18"` for `garim-vision`'s tests, to read
-  twelve committed synthetic drawings (about 0.5 MB as PNG, about 33 MB as
+  thirteen committed synthetic drawings (about 0.5 MB as PNG, about 33 MB as
   raw images) that the parity test compares with MediaPipe's landmarks. The
   crate is already in the lock through `eframe`; nothing is added to what
   ships.

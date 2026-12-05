@@ -78,6 +78,9 @@ serde_json = "1.0.154"
 proptest = "1"
 insta = "1"
 criterion = "0.8"
+# Decodes the landmark fixtures in garim-vision's tests (ADR-0024); test
+# only, already in the lock through eframe.
+png = "0.18"
 gungraun = "0.20"
 
 [workspace.lints.rust]
