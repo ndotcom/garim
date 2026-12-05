@@ -51,11 +51,18 @@ pub enum Preview {
 /// The policy says what the picture shows: it is copied in the same step as
 /// the rows, so a picture always carries its own frame's policy. A window
 /// labels a picture with it and with nothing else (not the loop's status,
-/// which may already describe a later frame).
+/// which may already describe a later frame). `stood` and `blurred` are
+/// copied in that same step, so they too belong to the picture's own frame.
 pub struct PreviewImage {
     size: FrameSize,
     bytes: Vec<u8>,
     policy: PolicyOutput,
+    /// The frame is a kept frame sent again at the plan's stand request
+    /// (`OutputFrame::stood`).
+    stood: bool,
+    /// The output thread's hint that a face region was drawn as a blur under
+    /// the health-mask style, as [`PreviewTap::offer`] was told.
+    blurred: bool,
     /// [`Shared::generation`] when the copy began.
     generation: u64,
 }
@@ -75,6 +82,8 @@ impl PreviewImage {
             size,
             bytes,
             policy: PolicyOutput::Neutral,
+            stood: false,
+            blurred: false,
             generation: 0,
         })
     }
@@ -83,6 +92,23 @@ impl PreviewImage {
     /// a frame that fell back.
     pub fn policy(&self) -> PolicyOutput {
         self.policy
+    }
+
+    /// Whether the frame this picture was copied from is a kept frame the
+    /// cover sent again at the policy's stand request, not its own capture.
+    /// Copied with the rows, as the policy is; false for a frame that fell
+    /// back and for a blank picture.
+    pub fn stood(&self) -> bool {
+        self.stood
+    }
+
+    /// Whether the output thread said, when it offered the frame, that a
+    /// face region of it was drawn as a blur under the health-mask style
+    /// (not masked yet). A hint read from the plan and the cover's settings,
+    /// not from the pixels; it does not say why the region was blurred.
+    /// False for a stood frame, a frame that fell back, and a blank picture.
+    pub fn blurred(&self) -> bool {
+        self.blurred
     }
 
     /// Dimensions, the loop's frame size.
@@ -187,8 +213,9 @@ impl PreviewTap {
     /// two atomic loads. Never blocks: when the reader holds the slot, the
     /// copy is not handed over and the next frame tries again. Never
     /// allocates, never fails; a frame of another size or format than the
-    /// pair's is skipped.
-    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>) {
+    /// pair's is skipped. `blurred` is the caller's hint for
+    /// [`PreviewImage::blurred`], kept with this frame's copy.
+    pub(super) fn offer(&mut self, frame: &OutputFrame<'_>, blurred: bool) {
         // The generation is read before `wanted`: a `want(false)` that lands
         // after this point leaves the copy with an older generation, which
         // `take` refuses.
@@ -197,6 +224,8 @@ impl PreviewTap {
             return;
         }
         self.own.policy = frame.policy();
+        self.own.stood = frame.stood();
+        self.own.blurred = blurred;
         self.own.generation = generation;
         let mut slot = match self.shared.slot.try_lock() {
             Ok(slot) => slot,

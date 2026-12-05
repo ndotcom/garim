@@ -1957,6 +1957,7 @@ mod tests {
             let status = Status {
                 published: None,
                 fallback: None,
+                published_stood: false,
                 capture: None,
                 capture_standing: None,
                 inference: InferenceState::Running,
@@ -2165,6 +2166,7 @@ mod tests {
             let status = Status {
                 published: None,
                 fallback: None,
+                published_stood: false,
                 capture: Some(garim_core::StageError::capture(CaptureErrorKind::Timeout)),
                 capture_standing: None,
                 inference: InferenceState::Unavailable,
@@ -4349,6 +4351,7 @@ mod tests {
         Status {
             published: None,
             fallback: None,
+            published_stood: false,
             capture: None,
             capture_standing: None,
             inference: crate::pipeline::InferenceState::Running,

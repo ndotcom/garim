@@ -107,7 +107,7 @@ fn with_policy(
 }
 
 fn offer(tap: &mut PreviewTap, value: u8) {
-    with_frame(value, |frame| tap.offer(frame));
+    with_frame(value, |frame| tap.offer(frame, false));
 }
 
 /// The first byte of the picture `take` returns, which says its frame.
@@ -130,7 +130,7 @@ fn a_preview_is_the_output_frame_byte_for_byte() {
         for row in plane.chunks(stride).take(4) {
             expected.extend_from_slice(&row[..6 * 4]);
         }
-        tap.offer(frame);
+        tap.offer(frame, false);
     });
     assert!(!expected.contains(&PADDING));
     let image = reader.take().unwrap();
@@ -143,7 +143,7 @@ fn a_preview_is_the_output_frame_byte_for_byte() {
 fn a_frame_of_another_size_is_skipped() {
     let (mut tap, mut reader) = wanted_pair();
     let other = FrameSize::new(4, 4).unwrap();
-    with_cover(other, &mut Fill(1), |frame| tap.offer(frame));
+    with_cover(other, &mut Fill(1), |frame| tap.offer(frame, false));
     assert_eq!(taken(&mut reader), None);
 }
 
@@ -224,7 +224,9 @@ fn a_picture_carries_the_policy_of_its_frame() {
         PolicyOutput::Neutral,
         PolicyOutput::Covered,
     ] {
-        with_policy(size(), policy, &mut Fill(1), |frame| tap.offer(frame));
+        with_policy(size(), policy, &mut Fill(1), |frame| {
+            tap.offer(frame, false)
+        });
         assert_eq!(reader.take().map(PreviewImage::policy), Some(policy));
     }
 }
