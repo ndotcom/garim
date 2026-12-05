@@ -5,10 +5,11 @@
 //! Invariants: allocation-free per frame (every scratch buffer is made by
 //! [`FrameCover::new`]); a render error is returned as `Err`, which
 //! `garim_core::compose` turns into the neutral frame, never the raw frame
-//! (ADR-0004). Integer arithmetic, and in the artwork path `f32` with IEEE
-//! basic operations and square root only, so the output is the same on
-//! every platform. A mosaic or a blur reduces detail; Garim covers faces with
-//! them and makes no further claim about what they hide.
+//! (ADR-0004). Integer arithmetic, and in the artwork and the mask's
+//! geometry `f32` with IEEE basic operations and square root only, so the
+//! output is the same on every platform. A mosaic or a blur reduces detail;
+//! Garim covers faces with them and makes no further claim about what they
+//! hide.
 
 // Linked now so every CI system builds the dependency tree ADR-0007 and ADR-0008 approved; each line goes when the crate first uses the dependency.
 use thiserror as _;
@@ -17,6 +18,7 @@ mod artwork;
 mod blur;
 mod frame_cover;
 mod kept;
+mod mask_geometry;
 mod mosaic;
 mod placement;
 mod region_blur;

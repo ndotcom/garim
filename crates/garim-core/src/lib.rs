@@ -35,7 +35,9 @@ pub use output::{
     Cover, CoverInput, Fallback, OutputFrame, OutputLoan, Published, SlotId, WrongSlot, compose,
 };
 pub use policy::{CoverPolicy, LandmarkTarget, MaskReadiness, Observed, PolicyInput};
-pub use pose::{FacePose, MESH_POINTS, MeshPoint};
+pub use pose::{
+    CAMERA_NEAR_CM, CAMERA_TAN_HALF_FOV, FacePose, MESH_POINTS, MeshPoint, Projected, project,
+};
 pub use signal::{
     FREEZE_BOUND, FaceLostSetting, PersonSignal, PolicyConfig, PolicyOutput, WholeFrameFill,
 };
