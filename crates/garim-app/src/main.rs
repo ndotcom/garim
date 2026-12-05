@@ -95,9 +95,9 @@ fn take_instance_lock(
 
 /// Opens the window with the user's settings, in the language they stored
 /// (or the system's, by default), and the camera loop's source with the
-/// runtime and the detector's model at `paths` (a development build's
-/// `--onnxruntime` and `--model`; the loop does not load the landmark model
-/// yet) or the installation's; returns 1 when the window could not
+/// runtime and the detector's model that `paths` names (a development
+/// build's `--onnxruntime` and `--model`) or the installation's; returns 1
+/// when the window could not
 /// be opened, after telling the user where `platform::tell_window_failed`
 /// can.
 fn open_window(

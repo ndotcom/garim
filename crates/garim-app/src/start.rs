@@ -13,8 +13,10 @@
 //! `main`'s first actions can be observed from outside (ADR-0007), and
 //! `--onnxruntime <absolute path>` with `--model <path>` (ADR-0019), always
 //! together, and optionally with them `--landmark-model <path>`: with
-//! `--self-check` the self-check loads them, without it the window's camera
-//! loop does. Any other start opens the window, through the opener
+//! `--self-check` the self-check loads all three; without it the window's
+//! camera loop loads the runtime and the detector's model, and the landmark
+//! model's path is carried in `Paths` and read by no one else. Any other
+//! start opens the window, through the opener
 //! `main` passes in, once the one-instance lock `main` also passes in is
 //! taken; no mode here opens a camera itself. A window start or a
 //! reader's start in a process that may not feed the camera
@@ -50,9 +52,10 @@ pub const START_IDS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// No `--self-check`: open the window, whose loop loads the runtime
-    /// and the models from the paths of `--onnxruntime`, `--model` and
-    /// `--landmark-model`, or, without them, from the installation
-    /// (`install::installed`).
+    /// and the detector's model from the paths of `--onnxruntime` and
+    /// `--model`, or, without them, from the installation
+    /// (`install::installed`). The loop does not read the landmark model's
+    /// path; only the self-check does.
     Idle(Option<Paths>),
     /// Load the runtime and build the detector and, when the paths name
     /// one, the landmarker, then exit: from the paths of `--onnxruntime`,
@@ -764,8 +767,11 @@ mod tests {
                 // The self-check did not run: none of its lines was logged.
                 for line in [
                     "self-check failed: no detector",
+                    "self-check failed: no landmarker",
                     "self-check failed: a start-up protection failed",
                     "self-check: runtime loaded and detector ready",
+                    "self-check: landmarker ready",
+                    "self-check: no landmark model was given; not checked",
                 ] {
                     assert!(!text.contains(line), "{text}");
                 }
@@ -894,14 +900,17 @@ mod tests {
         assert_eq!(self_check_exit(Ok(()), &done), ExitCode::SUCCESS);
         assert_eq!(self_check_exit(Ok(()), &failed), ExitCode::from(1));
         for report in [&done, &failed] {
-            for (models, line) in [
-                (detect, "self-check failed: no detector"),
-                (pose, "self-check failed: no landmarker"),
+            let no_detector = "self-check failed: no detector";
+            let no_landmarker = "self-check failed: no landmarker";
+            for (models, line, other) in [
+                (detect, no_detector, no_landmarker),
+                (pose, no_landmarker, no_detector),
             ] {
                 let mut code = None;
                 let text = logged(|| code = Some(self_check_exit(models, report)));
                 assert_eq!(code, Some(ExitCode::from(1)), "{models:?}");
                 assert!(text.contains(line), "{text}");
+                assert!(!text.contains(other), "{text}");
             }
         }
     }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The real detector's factory when ONNX Runtime cannot be loaded: every
 //! frame is neutral, the failure is `Fatal`, and the factory is not called
-//! again; and the landmark factory's failure in the same case. Kept apart from `pipeline_yunet.rs` because these tests need the
-//! runtime never to have loaded in their process; they need no library.
+//! again; and the landmark factory's failure in the same case. Kept apart
+//! from `pipeline_yunet.rs` because these tests need the runtime never to
+//! have loaded in their process; they need no library.
 //! They run at a size the detector accepts, so a runtime loaded by mistake
 //! would show as `FaceNotFound`, not as a size refusal.
 //! With the two telemetry switches unset, every test here fails at the

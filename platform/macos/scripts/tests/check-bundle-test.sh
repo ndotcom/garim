@@ -337,6 +337,17 @@ verdict a_manifest_without_the_landmark_entry_fails 1 \
     "check-bundle: model-once: the manifest's face_landmarks_detector entry has no usable file and sha256" \
     '!yunet entry' '!models/yunet'
 
+# An unusable entry of one model does not stop the check of the next one.
+fresh a_manifest_without_the_yunet_entry_still_checks_the_landmark_model
+printf '[[model]]\nname    = "face_landmarks_detector"\nfile    = "%s"\nsha256  = "%s"\n' \
+    "$landmark_name" "$landmark_hash" >"$tmp/landmark-only-MANIFEST.toml"
+printf 'X' | dd of="$app/Contents/Resources/$landmark_place/$landmark_name" bs=1 seek=0 conv=notrunc 2>/dev/null
+status=0
+out=$("$check" "$app" --manifest "$tmp/landmark-only-MANIFEST.toml" 2>&1) || status=$?
+verdict a_manifest_without_the_yunet_entry_still_checks_the_landmark_model 1 \
+    "the manifest's yunet entry has no usable file and sha256" \
+    "Contents/Resources/$landmark_place/$landmark_name does not have"
+
 fresh a_wrong_identifier_fails
 plutil -replace CFBundleIdentifier -string me.netwalk.other "$app/Contents/Info.plist"
 run_check
