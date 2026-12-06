@@ -596,7 +596,8 @@ fn faults_line(plan: &FaultPlan) -> String {
 /// What the injected faults are, printed only when a fault flag was given.
 const FAULT_CAVEATS: &str = "\
 # a detect or landmark fault is returned in place of the real call, with the product's own error value; a landmark fault fails the first landmark run of its frame; a cover fault is the real cover's own refusal of an output of another size (the product's refused-before-drawing failure; a failure in the middle of a draw is not imitated); each injected panic prints the panic hook's line on standard error
-# after an injected restart the stage waits a capture timeout before it is rebuilt, and after a panic it is rebuilt with a model load; frames meanwhile count in the load check as never reaching the detector, and faults named in that window are asked, not delivered
+# after an injected detect restart the detector waits a capture timeout before it is rebuilt, and after a panic in either stage the detector is rebuilt with a model load; frames meanwhile count in the load check as never reaching the detector, and faults named in that window are asked, not delivered
+# after an injected landmark restart only the landmark stage waits: its frames are still detected and are covered without landmarks
 # a call that fired a fault slept no delay, so a stage's delays slept can be fewer than its calls
 # disturbance: per detect call, per first landmark run of a frame and per cover call one binary search in that stage's fault table, and one atomic swap on a frame it names
 ";
@@ -2227,6 +2228,31 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_never_asked_stays_not_valid_when_a_real_panic_hides_among_injected_errors() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        // Three runs: two injected errors and one real panic.
+        let hidden_panic = Counts {
+            landmark_returned: 2,
+            faults: injected(0, 2, 0),
+            ..counts(0, 3, 2)
+        };
+        assert_eq!(
+            verdict(
+                &rows,
+                1,
+                &hidden_panic,
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default()
+            ),
+            "# NOT VALID: the gate was never asked: every landmark run failed"
+        );
+        assert_eq!(gate_note(&rows, &hidden_panic), None);
+    }
+
+    #[test]
     fn the_gate_never_asked_stays_not_valid_when_a_failure_was_not_injected() {
         let mut run = Run::new();
         run.composed(COVERED, Some(0), 0, 100);
@@ -2251,8 +2277,9 @@ mod tests {
 
     #[test]
     fn the_landmark_warning_names_the_injected_failures() {
+        // Detect panics are not landmark failures: only 2 + 1 count.
         let three = Counts {
-            faults: injected(0, 2, 1),
+            faults: injected(5, 2, 1),
             landmark_returned: 2,
             ..counts(1, 3, 2)
         };
@@ -2296,10 +2323,12 @@ mod tests {
              a cover fault is the real cover's own refusal of an output of another size \
              (the product's refused-before-drawing failure; a failure in the middle of a draw is not imitated); \
              each injected panic prints the panic hook's line on standard error\n",
-            "# after an injected restart the stage waits a capture timeout before it is rebuilt, \
-             and after a panic it is rebuilt with a model load; \
+            "# after an injected detect restart the detector waits a capture timeout before it is rebuilt, \
+             and after a panic in either stage the detector is rebuilt with a model load; \
              frames meanwhile count in the load check as never reaching the detector, \
              and faults named in that window are asked, not delivered\n",
+            "# after an injected landmark restart only the landmark stage waits: \
+             its frames are still detected and are covered without landmarks\n",
             "# a call that fired a fault slept no delay, so a stage's delays slept can be fewer than its calls\n",
             "# disturbance: per detect call, per first landmark run of a frame and per cover call \
              one binary search in that stage's fault table, and one atomic swap on a frame it names\n",

@@ -91,6 +91,12 @@ pub(crate) struct FaultTable<F> {
 impl<F: Copy> FaultTable<F> {
     /// The table of `sorted`, sorted by frame with each frame once.
     pub(crate) fn new(sorted: &[(u16, F)]) -> Self {
+        // `fire` finds a frame by binary search; `args.rs` sorts each list
+        // and refuses a frame named twice.
+        debug_assert!(
+            sorted.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "fault frames must be strictly increasing"
+        );
         let entries = sorted
             .iter()
             .map(|&(frame, fault)| (frame, fault, AtomicBool::new(false)))

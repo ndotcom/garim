@@ -79,9 +79,13 @@
 //! refuse is counted (`refusals failed`) and makes the run not valid. Each
 //! fault fires once; one asked on a frame that never reached its stage is
 //! listed as asked, not delivered. Each injected panic prints the panic
-//! hook's line on standard error. After an injected restart or panic the
-//! stage is rebuilt, and the frames meanwhile count in the load check as
-//! never reaching the detector. A call that fired a fault slept no delay.
+//! hook's line on standard error. After an injected detect restart the
+//! detector waits a capture timeout before it is rebuilt, and after a
+//! panic in either stage the detector is rebuilt with a model load; frames
+//! meanwhile count in the load check as never reaching the detector. After
+//! an injected landmark restart only the landmark stage waits: its frames
+//! are still detected and are covered without landmarks. A call that fired
+//! a fault slept no delay.
 //! An injected fault does not make a run not valid by itself; a run whose
 //! every landmark run failed on purpose gets a `# note:` where the gate
 //! never asked would otherwise make it not valid. The header's `# faults
@@ -215,9 +219,12 @@ of another size (a failure in the middle of a draw is not imitated). Each
 fault fires once, on the first call that reaches its stage on that frame;
 one asked on a frame that never reached its stage is listed as asked, not
 delivered. Each injected panic prints the panic hook's line on standard
-error. After an injected restart or panic the stage is rebuilt, and the
-frames meanwhile count in the load check as never reaching the detector.
-A call that fired a fault slept no delay.
+error. After an injected detect restart the detector waits a capture
+timeout before it is rebuilt, and after a panic in either stage the
+detector is rebuilt with a model load; frames meanwhile count in the load
+check as never reaching the detector. After an injected landmark restart
+only the landmark stage waits: its frames are still detected and are
+covered without landmarks. A call that fired a fault slept no delay.
 A delay is slept in the stage's wrapper before the real call, after the
 frame is marked entered: <delay> + 0..<jitter> ms per call, whole ms, a
 jitter of at most 10000; every landmark run sleeps. The jitter is drawn
@@ -601,9 +608,8 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
             .runs
             .store(run.saturating_add(1), Ordering::Relaxed);
         let index = u16::try_from(self.seen.current.load(Ordering::Relaxed)).ok();
-        // Only the frame's first run: the product makes no later run on a
-        // frame once one failed, so a fault counts once towards the stage's
-        // give-up.
+        // Later runs of a frame skip the table look-up: it is cheap to skip,
+        // and a fault fires once per frame by the table's own rule (`fire`).
         let fault = (run == 0).then(|| self.seen.faults.landmarks.fire(index));
         match fault.flatten() {
             Some(Fault::Panic) => {
@@ -2381,6 +2387,8 @@ mod tests {
         };
         assert_eq!(note((3, 1), (4, 2), injected(1, 1)), Some(note_words(1, 1)));
         assert_eq!(note((2, 1), (2, 1), injected(1, 1)), None);
+        // Each stage subtracts its own injected panics, not the other's.
+        assert_eq!(note((3, 1), (4, 2), injected(1, 0)), Some(note_words(1, 2)));
     }
 
     #[test]
@@ -2792,7 +2800,10 @@ mod tests {
             "in place of the real call",
             "a failure in the middle of a draw is not imitated",
             "panic hook's line on standard error",
+            "After an injected detect restart the detector waits a capture timeout before it is rebuilt",
+            "after a panic in either stage the detector is rebuilt with a model load",
             "never reaching the detector",
+            "After an injected landmark restart only the landmark stage waits: its frames are still detected and are covered without landmarks",
             "slept no delay",
             "<faults>",
         ] {
