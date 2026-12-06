@@ -519,16 +519,6 @@ struct Shared {
     /// looked at a copy know whether it missed one.
     status: Mutex<(Status, u64)>,
     status_changed: Condvar,
-    /// Capture answers of kind `Timeout` handed over since the loop
-    /// started, whatever their recovery, for the log only (`Status` stays
-    /// what the view needs). A silence the backend names otherwise, the
-    /// macOS silence check's `NotFound` or a closed camera's `Other`, is not
-    /// counted here: `Status::capture_standing` shows that. Nor is every
-    /// `Timeout` a period of silence: on a reopen the Windows backend
-    /// advances its session number and puts `capture(Timeout)` in every
-    /// mailbox (`garim-capture`'s `windows/callback.rs`, `advance`), which
-    /// starts a new capture generation, and that one is counted too.
-    capture_timeouts: AtomicU64,
     /// Raised when the inference thread catches a panic and when it ends,
     /// however it ends. Each pair carries the value it was handed over
     /// under; a frame sent from a pair of an older epoch is not sent again,
@@ -552,7 +542,6 @@ impl Shared {
             settings: Mutex::new(settings),
             status: Mutex::new((Status::STARTING, 0)),
             status_changed: Condvar::new(),
-            capture_timeouts: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
             slot,
         };
@@ -599,11 +588,8 @@ impl Shared {
         change(&mut status.0);
         status.1 = status.1.wrapping_add(1);
         let after = status.0;
-        // Read under the lock, so the count belongs to the same moment as
-        // `after` and grows in the order of the writes.
-        let capture_timeouts = self.capture_timeouts.load(Ordering::Relaxed);
         drop(status);
-        status::log_change(&before, &after, capture_timeouts);
+        status::log_change(&before, &after);
         self.status_changed.notify_all();
     }
 }
@@ -652,8 +638,6 @@ fn catch<T>(body: impl FnOnce() -> T) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
     use garim_core::CoverPlan;
 
     use std::time::Duration;
@@ -724,12 +708,12 @@ mod tests {
         assert_eq!(limits(long).hold_bound(), long);
     }
 
-    /// `update_status` hands the counter to the log, not a constant.
+    /// `update_status` hands the status's count to the log, not a constant.
     #[test]
     fn a_status_write_logs_the_capture_timeouts_counted_so_far() {
         let settings = crate::settings::UserSettings::default().pipeline(false);
         let shared = Shared::new(settings, Slot::new([CoverPlan::new(), CoverPlan::new()]));
-        shared.capture_timeouts.fetch_add(3, Ordering::Relaxed);
+        shared.update_status(|status| status.capture_timeouts = 3);
         let text = crate::test_log::captured(|| {
             shared.update_status(|status| status.inference = InferenceState::Running);
         });

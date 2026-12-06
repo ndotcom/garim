@@ -2820,6 +2820,7 @@ mod tests {
             neutral_sent: 0,
             not_sent: 0,
             dropped_pairs: 0,
+            capture_timeouts: 0,
             late: 0,
             composed: None,
             composed_frames: 0,
