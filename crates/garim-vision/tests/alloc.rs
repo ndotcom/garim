@@ -37,10 +37,11 @@ use garim_core::{
     CaptureTime, FaceLandmarks, FaceTrack, FrameStamp, LandmarkPoint, MESH_POINTS, MeshPoint,
     Observation, PixelRect, TrackId,
 };
-use garim_vision::hooks::Stages;
+use garim_vision::hooks::{FaceSpec, Stages, eye_distances, plausible_face};
 use garim_vision::runtime::onnx_runtime;
 use garim_vision::{
     DetectionRule, FaceTracker, Followed, LandmarkCrop, LandmarkFollower, Landmarker, MAX_FOLLOWED,
+    face_pose, five_point_error, yaw_against_ray,
 };
 
 /// Not counting.
@@ -336,6 +337,30 @@ fn landmark_tracking_does_not_allocate_outside_the_run() {
         }
     });
     assert_eq!(around, (0, 0), "the tracking");
+}
+
+/// The gate's two measures, with the pose and the eye distances they read,
+/// on a plausible face:
+/// nothing is allocated (they are on the per-frame path of every face with
+/// landmarks).
+#[test]
+fn the_gates_measures_allocate_nothing() {
+    let size = garim_core::FrameSize::new(1280, 720).unwrap();
+    let spec = FaceSpec {
+        yaw: 25.0,
+        pitch: -10.0,
+        roll: 5.0,
+        centre: [500.0, 300.0],
+        eye_distance: 50.0,
+    };
+    let (points, track) = plausible_face(spec, size).unwrap();
+    let [around, _] = allocations_in(|| {
+        assert!(five_point_error(&track, &points).is_some());
+        assert!(eye_distances(&track, &points).is_some());
+        let pose = face_pose(&points, size).unwrap();
+        assert!(yaw_against_ray(&pose).is_some());
+    });
+    assert_eq!(around, (0, 0), "the gate's measures");
 }
 
 /// What the scripted run answers in a frame of the allocation test.
