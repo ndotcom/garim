@@ -13,6 +13,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use crate::fault::FAULT_WORDS;
 use crate::plan::{Compose, Detected, Detects, MOST_DETECTIONS};
 use crate::rows::{Counts, delivered_at, ms};
 
@@ -46,6 +47,9 @@ pub(crate) struct FrameLine {
     late: Option<Duration>,
     detected: Option<Detected>,
     pub(crate) composed: Composed,
+    /// The bits of the faults that fired on the frame (`fault.rs`); `None`
+    /// when no fault flag was given, and then the column is not printed.
+    faults: Option<u8>,
 }
 
 /// What the frame lines are built from.
@@ -63,6 +67,9 @@ pub(crate) struct FrameFacts<'a> {
     pub(crate) composes: &'a [Compose],
     /// By index into `composes`.
     pub(crate) first_sends: &'a [Option<FirstSend>],
+    /// The bits of the faults that fired, by clip index; `None` when no
+    /// fault flag was given.
+    pub(crate) faults: Option<&'a [u8]>,
 }
 
 /// The frame lines, and the cover calls that belong to none.
@@ -70,6 +77,8 @@ pub(crate) struct Section {
     pub(crate) lines: Vec<FrameLine>,
     /// Calls whose frame did not read, or is outside the replayed frames.
     pub(crate) composes_without_a_frame: u64,
+    /// A fault flag was given: the lines carry the `faults` column.
+    faulted: bool,
 }
 
 /// One line per clip frame from `start_at`; `late` is the delivery against
@@ -91,12 +100,16 @@ pub(crate) fn frame_lines(facts: &FrameFacts<'_>) -> Section {
                 late,
                 detected: facts.detects.of(frame),
                 composed,
+                faults: facts
+                    .faults
+                    .map(|faults| faults.get(frame).copied().unwrap_or(0)),
             }
         })
         .collect();
     Section {
         lines,
         composes_without_a_frame,
+        faulted: facts.faults.is_some(),
     }
 }
 
@@ -125,9 +138,32 @@ fn composed_by_frame(facts: &FrameFacts<'_>) -> (Vec<Composed>, u64) {
     (composed, without)
 }
 
-/// `f`, frame, delivered_ms, late_ms, detected, detections, composed, sent;
-/// tab-separated.
+/// `f`, frame, delivered_ms, late_ms, detected, detections, composed, sent,
+/// and faults when a fault flag was given; tab-separated.
 pub(crate) fn frame_line_text(line: &FrameLine) -> String {
+    let mut text = stage_columns(line);
+    if let Some(bits) = line.faults {
+        text.push('\t');
+        text.push_str(&fault_words(bits));
+    }
+    text
+}
+
+/// The fixed words of the faults in `bits`, comma-joined; `-` for none.
+fn fault_words(bits: u8) -> String {
+    let words: Vec<&str> = FAULT_WORDS
+        .iter()
+        .filter(|(bit, _)| bits & bit != 0)
+        .map(|(_, word)| *word)
+        .collect();
+    if words.is_empty() {
+        return "-".to_owned();
+    }
+    words.join(",")
+}
+
+/// Every column but faults.
+fn stage_columns(line: &FrameLine) -> String {
     let maybe_ms = |at: Option<Duration>| at.map_or("-".to_owned(), ms);
     let (detected, detections) = match line.detected {
         None => ("0", "-".to_owned()),
@@ -154,9 +190,14 @@ pub(crate) fn frame_line_text(line: &FrameLine) -> String {
     )
 }
 
+const FRAME_COLUMNS: &str =
+    "# frame columns: f frame delivered_ms late_ms detected detections composed sent";
+
+/// The note on the faults column, printed when a fault flag was given.
+const FAULTS_NOTE: &str = "# frame notes: faults lists the injected faults that fired on the frame (detect-error, detect-panic, landmark-error, landmark-panic, cover-error), - for none; a fault asked on a frame that never reached its stage did not fire\n";
+
 /// What each column can and cannot say; printed with the section only.
 const FRAME_NOTES: &str = "\
-# frame columns: f frame delivered_ms late_ms detected detections composed sent
 # frame notes: delivered_ms is when the feeder delivered the frame, - when it skipped it or could not read it; late_ms is that against the frame's own target
 # frame notes: detected is 1 when detect returned, 0 when the frame was never put to the detector, err when detect returned an error, panic when it began and did not return; detections is the count detect returned after the detection rule (252+ means 252 or more)
 # frame notes: not detected (0) holds frames replaced at the capture hand-off, dropped at the capture pool, taken by the inference thread with no detector at that time (being built, failed to build, panicked while being built, in back-off after an error, or fatal), frames of another size, and frames on which a landmarker build failed
@@ -167,7 +208,12 @@ const FRAME_NOTES: &str = "\
 
 /// The notes and one line per frame; only with `--frames`.
 pub(crate) fn frame_section(out: &mut String, section: &Section) {
+    out.push_str(FRAME_COLUMNS);
+    out.push_str(if section.faulted { " faults\n" } else { "\n" });
     out.push_str(FRAME_NOTES);
+    if section.faulted {
+        out.push_str(FAULTS_NOTE);
+    }
     for line in &section.lines {
         out.push_str(&frame_line_text(line));
         out.push('\n');
@@ -391,6 +437,8 @@ mod tests {
         detects: Detects,
         composes: Vec<Compose>,
         first_sends: Vec<Option<FirstSend>>,
+        /// The faults that fired, by clip frame; `None` without a fault flag.
+        faults: Option<Vec<u8>>,
     }
 
     impl Fixture {
@@ -405,6 +453,7 @@ mod tests {
                 detects: detects(frames, &[]),
                 composes: Vec::new(),
                 first_sends: Vec::new(),
+                faults: None,
             }
         }
 
@@ -416,6 +465,7 @@ mod tests {
                 detects: &self.detects,
                 composes: &self.composes,
                 first_sends: &self.first_sends,
+                faults: self.faults.as_deref(),
             })
         }
 
@@ -437,6 +487,67 @@ mod tests {
         run.composes = vec![compose(0, Some(0))];
         run.first_sends = vec![sent(3)];
         assert_eq!(run.texts(), ["f\t0\t40.0\t7.0\t1\t2\t0\t3"]);
+    }
+
+    #[test]
+    fn the_frame_line_marks_an_injected_fault_and_lists_it() {
+        use crate::fault::{
+            COVER_ERROR, DETECT_ERROR, DETECT_PANIC, LANDMARK_ERROR, LANDMARK_PANIC,
+        };
+        let mut run = Fixture::new(4);
+        run.detects = detects(
+            4,
+            &[
+                (0, Detected::Error),
+                (1, Detected::Entered),
+                (2, Detected::count(1)),
+                (3, Detected::count(1)),
+            ],
+        );
+        run.composes = vec![compose(0, Some(3))];
+        run.first_sends = vec![Some(FirstSend {
+            send: 2,
+            refilled: true,
+        })];
+        run.faults = Some(vec![
+            DETECT_ERROR,
+            DETECT_PANIC,
+            LANDMARK_ERROR | LANDMARK_PANIC,
+            COVER_ERROR,
+        ]);
+        // `err` and `panic` keep their meaning: no mark of their own.
+        assert_eq!(
+            run.texts(),
+            [
+                "f\t0\t0.0\t0.0\terr\t-\t-\t-\tdetect-error",
+                "f\t1\t10.0\t0.0\tpanic\t-\t-\t-\tdetect-panic",
+                "f\t2\t20.0\t0.0\t1\t1\t-\t-\tlandmark-error,landmark-panic",
+                "f\t3\t30.0\t0.0\t1\t1\t0\t2!\tcover-error",
+            ]
+        );
+        // A frame with no fault, and one beyond the table, read `-`.
+        run.faults = Some(vec![0, 0]);
+        assert!(run.texts().iter().all(|text| text.ends_with("\t-")));
+        let mut section = String::new();
+        frame_section(&mut section, &run.section());
+        let section = section.replace("\r\n", "\n");
+        assert!(section.lines().any(|line| line
+            == "# frame columns: f frame delivered_ms late_ms detected detections composed sent faults"));
+        assert!(
+            section
+                .lines()
+                .any(|line| line.starts_with("# frame notes: faults "))
+        );
+    }
+
+    #[test]
+    fn without_fault_flags_the_frame_line_has_no_faults_column() {
+        let mut run = Fixture::new(1);
+        run.detects = detects(1, &[(0, Detected::Error)]);
+        assert_eq!(run.texts(), ["f\t0\t0.0\t0.0\terr\t-\t-\t-"]);
+        let mut section = String::new();
+        frame_section(&mut section, &run.section());
+        assert!(!section.contains("faults"), "{section}");
     }
 
     #[test]

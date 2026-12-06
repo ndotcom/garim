@@ -20,6 +20,7 @@ use garim_core::{
 
 use crate::args::{Clock, Options};
 use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
+use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
 use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
@@ -558,6 +559,49 @@ fn delays_line(delays: &Delays) -> String {
     )
 }
 
+/// The frames of `faults` that `pick` chooses, comma-joined, `:restart`
+/// shown; `-` for none. The user's own frame numbers.
+fn fault_frames(faults: &[(u16, Fault)], pick: fn(Fault) -> bool) -> String {
+    let words: Vec<String> = faults
+        .iter()
+        .filter(|(_, fault)| pick(*fault))
+        .map(|(frame, fault)| match fault {
+            Fault::Error(Recovery::Restart) => format!("{frame}:restart"),
+            _ => frame.to_string(),
+        })
+        .collect();
+    or_dash(words)
+}
+
+fn or_dash(words: Vec<String>) -> String {
+    if words.is_empty() {
+        return "-".to_owned();
+    }
+    words.join(",")
+}
+
+fn faults_line(plan: &FaultPlan) -> String {
+    let errors = |fault| matches!(fault, Fault::Error(_));
+    let panics = |fault| fault == Fault::Panic;
+    format!(
+        "# faults asked: detect errors {}, detect panics {}, landmark errors {}, landmark panics {}, cover errors {}",
+        fault_frames(&plan.detect, errors),
+        fault_frames(&plan.detect, panics),
+        fault_frames(&plan.landmarks, errors),
+        fault_frames(&plan.landmarks, panics),
+        or_dash(plan.cover.iter().map(u16::to_string).collect())
+    )
+}
+
+/// What the injected faults are, printed only when a fault flag was given.
+const FAULT_CAVEATS: &str = "\
+# a detect or landmark fault is returned in place of the real call, with the product's own error value; a landmark fault fails the first landmark run of its frame; a cover fault is the real cover's own refusal of an output of another size (the product's refused-before-drawing failure; a failure in the middle of a draw is not imitated); each injected panic prints the panic hook's line on standard error
+# after an injected detect restart the detector waits a capture timeout before it is rebuilt, and after a panic in either stage the detector is rebuilt with a model load; frames meanwhile count in the load check as never reaching the detector, and faults named in that window are asked, not delivered
+# after an injected landmark restart only the landmark stage waits: its frames are still detected and are covered without landmarks
+# a call that fired a fault slept no delay, so a stage's delays slept can be fewer than its calls
+# disturbance: per detect call, per first landmark run of a frame and per cover call one binary search in that stage's fault table, and one atomic swap on a frame it names
+";
+
 /// The header: every line starts with `#`. Never a path: a real clip's
 /// path can carry a person's name.
 pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
@@ -587,12 +631,16 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
         ),
         delays_line(&options.delays),
         format!("# end wait: {} ms", ms(facts.end_wait)),
+        faults_line(&options.faults),
         format!("# face lost: {}", setting_word(facts.face_lost)),
         "# mask hold: forced on (development)".to_owned(),
         format!("# build: {}", if facts.debug { "debug" } else { "release" }),
     ];
     for line in lines {
         let _ = writeln!(out, "{line}");
+    }
+    if options.faults.given() {
+        out.push_str(FAULT_CAVEATS);
     }
     out.push_str(CAVEATS);
 }
@@ -635,6 +683,9 @@ pub(crate) struct Counts {
     pub(crate) detect_entered: u64,
     /// Detect calls that returned; the rest panicked.
     pub(crate) detect_returned: u64,
+    /// The injected faults that fired among these, copied once after the
+    /// run; `None` when no fault flag was given.
+    pub(crate) faults: Option<Injected>,
 }
 
 impl Counts {
@@ -650,11 +701,56 @@ impl Counts {
 }
 
 /// Three failures can close the landmark stage; "may", since a failure
-/// after a stable stretch is forgiven.
+/// after a stable stretch is forgiven. With a fault flag given it says how
+/// many of them were injected.
 pub(crate) fn landmark_warning(counts: &Counts) -> Option<String> {
     let failures = counts.landmark_failures();
-    (failures >= 3)
-        .then(|| format!("# WARNING: the landmark stage may have closed ({failures} failures)"))
+    let injected = counts.faults.map_or(String::new(), |faults| {
+        format!(", {} injected", faults.landmark_failures())
+    });
+    (failures >= 3).then(|| {
+        format!("# WARNING: the landmark stage may have closed ({failures} failures{injected})")
+    })
+}
+
+const EVERY_RUN_FAILED: &str = "every landmark run failed";
+
+/// Why the gate was never asked in a run that sent covered or holding
+/// rows; `None` when it was asked or nothing was covered.
+fn gate_never_asked(rows: &[Row], counts: &Counts) -> Option<&'static str> {
+    let covering = rows.iter().any(|row| {
+        matches!(
+            row.policy,
+            Some(PolicyOutput::Covered | PolicyOutput::Holding)
+        )
+    });
+    if !covering || counts.gate_calls > 0 {
+        return None;
+    }
+    Some(if counts.landmark_entered == 0 {
+        "the landmark model never ran"
+    } else if counts.landmark_run_failures() >= counts.landmark_entered {
+        EVERY_RUN_FAILED
+    } else {
+        "the landmark model found no face"
+    })
+}
+
+/// Every landmark run failed, and each failure was an injected one: the
+/// hold not engaging is then what the run measures, not a fault of it.
+fn every_failure_injected(rows: &[Row], counts: &Counts) -> bool {
+    gate_never_asked(rows, counts) == Some(EVERY_RUN_FAILED)
+        && counts
+            .faults
+            .is_some_and(|faults| faults.landmark_failures() == counts.landmark_run_failures())
+}
+
+/// The note that replaces the not-valid reason when every landmark run
+/// failed on purpose.
+pub(crate) fn gate_note(rows: &[Row], counts: &Counts) -> Option<String> {
+    every_failure_injected(rows, counts).then(|| {
+        format!("# note: the gate was never asked: {EVERY_RUN_FAILED}, all of them injected")
+    })
 }
 
 /// The last line: the first reason the run is not valid, or `# valid`.
@@ -684,20 +780,9 @@ pub(crate) fn verdict(
     if feed.delivered == 0 {
         return "# NOT VALID: no frame was delivered".to_owned();
     }
-    let covering = rows.iter().any(|row| {
-        matches!(
-            row.policy,
-            Some(PolicyOutput::Covered | PolicyOutput::Holding)
-        )
-    });
-    if covering && counts.gate_calls == 0 {
-        let cause = if counts.landmark_entered == 0 {
-            "the landmark model never ran"
-        } else if counts.landmark_run_failures() >= counts.landmark_entered {
-            "every landmark run failed"
-        } else {
-            "the landmark model found no face"
-        };
+    if let Some(cause) = gate_never_asked(rows, counts)
+        && !every_failure_injected(rows, counts)
+    {
         return format!("# NOT VALID: the gate was never asked: {cause}");
     }
     plan_verdict(rows, calls)
@@ -712,6 +797,13 @@ pub(crate) fn verdict(
 /// frame must keep the cover's contract.
 fn plan_verdict(rows: &[Row], calls: &Calls) -> Option<String> {
     let count = |test: fn(&Row) -> bool| rows.iter().filter(|row| test(row)).count();
+    // First: such a run's cover-error rows are not what the faults asked.
+    if calls.refusal_failed > 0 {
+        return Some(format!(
+            "# NOT VALID: {} injected cover errors were not refused by the cover",
+            calls.refusal_failed
+        ));
+    }
     if calls.overflow > 0 {
         return Some("# NOT VALID: the compose table overflowed".to_owned());
     }
@@ -797,6 +889,7 @@ pub(crate) struct Totals<'a> {
     pub(crate) first_sends: &'a [Option<FirstSend>],
     /// Frames in the clip.
     pub(crate) clip_frames: usize,
+    pub(crate) faults: &'a FaultReport,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -819,6 +912,7 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     status_totals(out, &run.status);
     counts_totals(out, run);
     slept_totals(out, &run.slept);
+    fault_totals(out, run.faults, run.calls.refusal_failed);
     let unsent_own = own_row_not_sent(run.rows, run.composes, run.first_sends, run.clip_frames);
     plan_totals(out, run.rows, &run.calls, unsent_own);
     frame_totals(out, &run.frames, &run.counts);
@@ -829,6 +923,9 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
         let _ = writeln!(out, "# stopped: {}", error_words(error));
     }
     if let Some(note) = not_returned_note(&run.counts, &run.delays) {
+        let _ = writeln!(out, "{note}");
+    }
+    if let Some(note) = gate_note(run.rows, &run.counts) {
         let _ = writeln!(out, "{note}");
     }
     // The last line before the verdict, where a reader looks first.
@@ -930,6 +1027,32 @@ fn slept_totals(out: &mut String, slept: &SleptByStage) {
     );
 }
 
+/// What each kind of fault asked and fired, the injected cover errors the
+/// cover did not refuse, and the frames asked whose fault never fired
+/// (their stage was not reached on them): the user's own frame numbers.
+fn fault_totals(out: &mut String, faults: &FaultReport, refusal_failed: u64) {
+    let [
+        detect_errors,
+        detect_panics,
+        landmark_errors,
+        landmark_panics,
+        cover_errors,
+    ] = faults
+        .kinds
+        .map(|(asked, fired)| format!("asked {asked} fired {fired}"));
+    let [detect, landmarks, cover] = faults
+        .not_delivered
+        .each_ref()
+        .map(|frames| or_dash(frames.iter().map(u16::to_string).collect()));
+    let _ = writeln!(
+        out,
+        "# faults: detect errors {detect_errors}, detect panics {detect_panics}, \
+         landmark errors {landmark_errors}, landmark panics {landmark_panics}, \
+         cover errors {cover_errors}, refusals failed {refusal_failed}; \
+         asked, not delivered: detect {detect}; landmarks {landmarks}; cover {cover}"
+    );
+}
+
 /// Detect calls and landmark runs begun and not returned when the counts
 /// were read, in a run with any delay asked. The counts cannot tell a call
 /// asleep in a delay from one that panicked, so the note gives both
@@ -940,10 +1063,16 @@ fn not_returned_note(counts: &Counts, delays: &Delays) -> Option<String> {
     if asked.iter().all(|delay| delay.is_zero()) {
         return None;
     }
-    let detect = counts.detect_entered.saturating_sub(counts.detect_returned);
+    // An injected panic that fired is a known panic, not a call asleep.
+    let injected = counts.faults.unwrap_or_default();
+    let detect = counts
+        .detect_entered
+        .saturating_sub(counts.detect_returned)
+        .saturating_sub(injected.detect_panics);
     let landmarks = counts
         .landmark_entered
-        .saturating_sub(counts.landmark_returned);
+        .saturating_sub(counts.landmark_returned)
+        .saturating_sub(injected.landmark_panics);
     (detect > 0 || landmarks > 0).then(|| {
         format!(
             "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
@@ -1039,6 +1168,7 @@ mod tests {
 
     use super::*;
     use crate::delay::Slept;
+    use crate::fault::Faults;
     use crate::plan::{MOST_REGIONS, RegionPlan};
     use crate::tag::{PATTERN, write_mark};
 
@@ -1806,6 +1936,10 @@ mod tests {
     }
 
     fn header_with(delays: Delays, end_wait: Duration) -> String {
+        header_of(delays, end_wait, FaultPlan::default())
+    }
+
+    fn header_of(delays: Delays, end_wait: Duration, faults: FaultPlan) -> String {
         let options = crate::args::Options {
             library: "/lib/onnxruntime.dylib".into(),
             model: "/models/yunet.onnx".into(),
@@ -1818,6 +1952,7 @@ mod tests {
             face_lost: garim_app::settings::FaceLost::Blur,
             frames: false,
             delays,
+            faults,
         };
         let mut text = String::new();
         header(
@@ -1879,6 +2014,366 @@ mod tests {
         ] {
             assert!(text.contains(fact), "{fact}");
         }
+    }
+
+    fn injected(
+        detect_panics: u64,
+        landmark_errors: u64,
+        landmark_panics: u64,
+    ) -> Option<Injected> {
+        Some(Injected {
+            detect_panics,
+            landmark_errors,
+            landmark_panics,
+        })
+    }
+
+    /// Frame 0 composed and sent live with the gate asked, as every run
+    /// below starts; frame 1 is the faulted one.
+    fn faulted_run() -> (Run, Counts) {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let counts = Counts {
+            gate_calls: 1,
+            landmark_entered: 1,
+            landmark_returned: 1,
+            detect_entered: 2,
+            detect_returned: 2,
+            faults: injected(0, 0, 0),
+            ..Counts::default()
+        };
+        (run, counts)
+    }
+
+    fn two_frames(frames: FrameCounts) -> FrameCounts {
+        FrameCounts {
+            delivered: 2,
+            composed: 1,
+            ..frames
+        }
+    }
+
+    fn run_verdict(run: &Run, counts: &Counts, frames: &FrameCounts) -> String {
+        let rows = run.rows();
+        verdict(
+            &rows,
+            rows.len() as u64,
+            counts,
+            &fed(),
+            &run.calls(),
+            frames,
+        )
+    }
+
+    #[test]
+    fn an_injected_detect_error_run_is_valid() {
+        // Detect returned `Err`: no compose, the neutral frame at once.
+        let (mut run, counts) = faulted_run();
+        run.bare(PolicyOutput::Neutral, None, 110);
+        let frames = two_frames(FrameCounts {
+            detect_errors: 1,
+            ..FrameCounts::default()
+        });
+        assert_eq!(run_verdict(&run, &counts, &frames), "# valid");
+    }
+
+    #[test]
+    fn an_injected_detect_panic_run_is_valid() {
+        // Detect began and never returned: the frame reads `Entered`.
+        let (mut run, mut counts) = faulted_run();
+        run.bare(PolicyOutput::Neutral, None, 110);
+        counts.detect_returned = 1;
+        counts.faults = injected(1, 0, 0);
+        let frames = two_frames(FrameCounts {
+            detect_panics: 1,
+            ..FrameCounts::default()
+        });
+        assert_eq!(run_verdict(&run, &counts, &frames), "# valid");
+    }
+
+    #[test]
+    fn an_injected_landmark_error_run_is_valid() {
+        // Detect returned, the first landmark run failed: no compose.
+        let (mut run, mut counts) = faulted_run();
+        run.bare(PolicyOutput::Neutral, None, 110);
+        counts.landmark_entered = 2;
+        counts.landmark_returned = 2;
+        counts.landmark_errors = 1;
+        counts.faults = injected(0, 1, 0);
+        let frames = two_frames(FrameCounts {
+            not_composed: 1,
+            ..FrameCounts::default()
+        });
+        assert_eq!(run_verdict(&run, &counts, &frames), "# valid");
+    }
+
+    #[test]
+    fn an_injected_landmark_panic_run_is_valid() {
+        let (mut run, mut counts) = faulted_run();
+        run.bare(PolicyOutput::Neutral, None, 110);
+        counts.landmark_entered = 2;
+        counts.faults = injected(0, 0, 1);
+        let frames = two_frames(FrameCounts {
+            not_composed: 1,
+            ..FrameCounts::default()
+        });
+        assert_eq!(run_verdict(&run, &counts, &frames), "# valid");
+    }
+
+    #[test]
+    fn an_injected_cover_error_run_is_valid() {
+        // The real cover refused: an inner error, an unmarked neutral
+        // `CoverFailed` row joined by position.
+        let (mut run, counts) = faulted_run();
+        run.entered += 1;
+        run.composes.push(Compose {
+            inner_error: true,
+            ..compose(1, COVERED, Some(1))
+        });
+        let refused = Fallback::CoverFailed(StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Restart,
+        });
+        run.bare(PolicyOutput::Neutral, Some(refused), 110);
+        assert_eq!(run.rows()[1].joined, Joined::Compose(1));
+        let calls = Calls {
+            inner_errors: 1,
+            ..run.calls()
+        };
+        let rows = run.rows();
+        let frames = FrameCounts {
+            delivered: 2,
+            composed: 2,
+            refilled: 1,
+            ..FrameCounts::default()
+        };
+        assert_eq!(
+            verdict(&rows, 2, &counts, &fed(), &calls, &frames),
+            "# valid"
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_failed_is_the_first_join_reason() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let calls = Calls {
+            refusal_failed: 2,
+            overflow: 1,
+            ..run.calls()
+        };
+        let rows = run.rows();
+        assert_eq!(
+            verdict(
+                &rows,
+                1,
+                &counts(1, 1, 0),
+                &fed(),
+                &calls,
+                &FrameCounts::default()
+            ),
+            "# NOT VALID: 2 injected cover errors were not refused by the cover"
+        );
+    }
+
+    #[test]
+    fn the_gate_never_asked_is_a_note_only_when_every_failure_was_injected() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        let all_injected = Counts {
+            faults: injected(0, 2, 1),
+            landmark_returned: 2,
+            ..counts(0, 3, 2)
+        };
+        let check = |counts: &Counts| {
+            verdict(
+                &rows,
+                1,
+                counts,
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default(),
+            )
+        };
+        assert_eq!(check(&all_injected), "# valid");
+        assert_eq!(
+            gate_note(&rows, &all_injected).as_deref(),
+            Some(
+                "# note: the gate was never asked: every landmark run failed, all of them injected"
+            )
+        );
+        // The same failures without a fault flag: not valid, no note.
+        let real = Counts {
+            faults: None,
+            ..all_injected
+        };
+        assert_eq!(
+            check(&real),
+            "# NOT VALID: the gate was never asked: every landmark run failed"
+        );
+        assert_eq!(gate_note(&rows, &real), None);
+        // The landmark model never ran: not valid whatever was asked.
+        let never = Counts {
+            faults: injected(0, 0, 0),
+            ..counts(0, 0, 0)
+        };
+        assert_eq!(
+            check(&never),
+            "# NOT VALID: the gate was never asked: the landmark model never ran"
+        );
+        assert_eq!(gate_note(&rows, &never), None);
+        // A gate that was asked: no note.
+        assert_eq!(gate_note(&rows, &counts(1, 3, 0)), None);
+    }
+
+    #[test]
+    fn the_gate_never_asked_stays_not_valid_when_a_real_panic_hides_among_injected_errors() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        // Three runs: two injected errors and one real panic.
+        let hidden_panic = Counts {
+            landmark_returned: 2,
+            faults: injected(0, 2, 0),
+            ..counts(0, 3, 2)
+        };
+        assert_eq!(
+            verdict(
+                &rows,
+                1,
+                &hidden_panic,
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default()
+            ),
+            "# NOT VALID: the gate was never asked: every landmark run failed"
+        );
+        assert_eq!(gate_note(&rows, &hidden_panic), None);
+    }
+
+    #[test]
+    fn the_gate_never_asked_stays_not_valid_when_a_failure_was_not_injected() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        let one_real = Counts {
+            faults: injected(0, 2, 0),
+            ..counts(0, 3, 3)
+        };
+        assert_eq!(
+            verdict(
+                &rows,
+                1,
+                &one_real,
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default()
+            ),
+            "# NOT VALID: the gate was never asked: every landmark run failed"
+        );
+        assert_eq!(gate_note(&rows, &one_real), None);
+    }
+
+    #[test]
+    fn the_landmark_warning_names_the_injected_failures() {
+        // Detect panics are not landmark failures: only 2 + 1 count.
+        let three = Counts {
+            faults: injected(5, 2, 1),
+            landmark_returned: 2,
+            ..counts(1, 3, 2)
+        };
+        assert_eq!(
+            landmark_warning(&three).as_deref(),
+            Some("# WARNING: the landmark stage may have closed (3 failures, 3 injected)")
+        );
+        let without_flags = Counts {
+            faults: None,
+            ..three
+        };
+        assert_eq!(
+            landmark_warning(&without_flags).as_deref(),
+            Some("# WARNING: the landmark stage may have closed (3 failures)")
+        );
+    }
+
+    #[test]
+    fn the_faults_header_lists_the_frames_asked() {
+        let restart = Fault::Error(Recovery::Restart);
+        let faults = FaultPlan {
+            detect: vec![(30, restart), (31, Fault::Error(Recovery::Retry))],
+            landmarks: vec![(4, Fault::Panic)],
+            cover: vec![2, 9],
+        };
+        let text = header_of(Delays::default(), Duration::ZERO, faults).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("# faults asked:"))
+            .unwrap();
+        assert_eq!(
+            lines[at],
+            "# faults asked: detect errors 30:restart,31, detect panics -, landmark errors -, \
+             landmark panics 4, cover errors 2,9"
+        );
+        assert!(lines[at - 1].starts_with("# end wait:"), "{text}");
+        for caveat in [
+            "# a detect or landmark fault is returned in place of the real call, with the product's own error value; \
+             a landmark fault fails the first landmark run of its frame; \
+             a cover fault is the real cover's own refusal of an output of another size \
+             (the product's refused-before-drawing failure; a failure in the middle of a draw is not imitated); \
+             each injected panic prints the panic hook's line on standard error\n",
+            "# after an injected detect restart the detector waits a capture timeout before it is rebuilt, \
+             and after a panic in either stage the detector is rebuilt with a model load; \
+             frames meanwhile count in the load check as never reaching the detector, \
+             and faults named in that window are asked, not delivered\n",
+            "# after an injected landmark restart only the landmark stage waits: \
+             its frames are still detected and are covered without landmarks\n",
+            "# a call that fired a fault slept no delay, so a stage's delays slept can be fewer than its calls\n",
+            "# disturbance: per detect call, per first landmark run of a frame and per cover call \
+             one binary search in that stage's fault table, and one atomic swap on a frame it names\n",
+        ] {
+            assert!(text.contains(caveat), "{caveat}");
+        }
+        let none = header_text().replace("\r\n", "\n");
+        assert!(none.contains(
+            "\n# faults asked: detect errors -, detect panics -, landmark errors -, landmark panics -, cover errors -\n"
+        ));
+        assert!(!none.contains("in place of the real call"), "{none}");
+        assert!(!none.contains("fired a fault"), "{none}");
+        assert!(!none.contains("fault table"), "{none}");
+    }
+
+    #[test]
+    fn the_faults_totals_list_what_was_not_delivered() {
+        let faults = Faults::new(&FaultPlan {
+            detect: vec![
+                (30, Fault::Error(Recovery::Retry)),
+                (31, Fault::Error(Recovery::Retry)),
+            ],
+            landmarks: vec![(4, Fault::Panic), (7, Fault::Panic)],
+            cover: vec![2],
+        });
+        faults.detect.fire(Some(30));
+        faults.cover.fire(Some(2));
+        let mut text = String::new();
+        fault_totals(&mut text, &faults.report(40), 1);
+        assert_eq!(
+            text,
+            "# faults: detect errors asked 2 fired 1, detect panics asked 0 fired 0, \
+             landmark errors asked 0 fired 0, landmark panics asked 2 fired 0, \
+             cover errors asked 1 fired 1, refusals failed 1; \
+             asked, not delivered: detect 31; landmarks 4,7; cover -\n"
+        );
+        let mut none = String::new();
+        fault_totals(&mut none, &Faults::new(&FaultPlan::default()).report(4), 0);
+        assert_eq!(
+            none,
+            "# faults: detect errors asked 0 fired 0, detect panics asked 0 fired 0, \
+             landmark errors asked 0 fired 0, landmark panics asked 0 fired 0, \
+             cover errors asked 0 fired 0, refusals failed 0; \
+             asked, not delivered: detect -; landmarks -; cover -\n"
+        );
     }
 
     #[test]

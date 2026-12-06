@@ -62,6 +62,38 @@
 //! from panics. Without a delay asked the rows and frame lines are as
 //! without these flags.
 //!
+//! Injected faults (`fault.rs`): `--detect-error-at`, `--detect-panic-at`,
+//! `--landmark-error-at`, `--landmark-panic-at` and `--cover-error-at`, each
+//! a comma-separated list of clip frame numbers; an entry of the two
+//! detect and landmark error flags may end in `:restart` (default
+//! `:retry`). A detect or landmark fault is returned in place of the real
+//! call with the product's own error value (stage `Detect` or `Pose`;
+//! `Retry` as for a failed run, `Restart` as once the model is broken),
+//! after the frame is marked entered, so it goes through the same counts as
+//! a real one; a landmark fault fails the first landmark run of its frame.
+//! A cover fault is the real cover's own refusal of an output of another
+//! size: the wrapper hands it a 1x1 view over the first four bytes of the
+//! output, which it refuses before writing, marking itself so that no later
+//! stand uses a frame kept before the refusal, as a failed draw does; a
+//! failure in the middle of a draw is not imitated. A cover that does not
+//! refuse is counted (`refusals failed`) and makes the run not valid. Each
+//! fault fires once; one asked on a frame that never reached its stage is
+//! listed as asked, not delivered. Each injected panic prints the panic
+//! hook's line on standard error. After an injected detect restart the
+//! detector waits a capture timeout before it is rebuilt, and after a
+//! panic in either stage the detector is rebuilt with a model load; frames
+//! meanwhile count in the load check as never reaching the detector. After
+//! an injected landmark restart only the landmark stage waits: its frames
+//! are still detected and are covered without landmarks. A call that fired
+//! a fault slept no delay.
+//! An injected fault does not make a run not valid by itself; a run whose
+//! every landmark run failed on purpose gets a `# note:` where the gate
+//! never asked would otherwise make it not valid. The header's `# faults
+//! asked:` line and the totals' `# faults:` line are printed always; the
+//! fault caveats, the frame lines' last column `faults` and the count of
+//! injected failures in the landmark warning only when a fault flag was
+//! given. An injected `:restart` is not fatal: the exit status stays 0.
+//!
 //! A held or stood row whose shown frame had no row of its own sent (its
 //! own compose drawn covered and refused as late, or never made) is
 //! counted on the `# plans:` line, with no verdict: the output may hold a
@@ -126,6 +158,7 @@
 
 mod args;
 mod delay;
+mod fault;
 mod frames;
 mod plan;
 mod rows;
@@ -152,13 +185,14 @@ use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
 use garim_capture::{ColourRange, Plane, SourcePicture, SourcePlanes, capture_now};
 use garim_core::{
     CaptureTime, Cover, CoverInput, FaceLostSetting, FaceTrack, Frame, FrameMut, FrameSize,
-    MESH_POINTS, MeshPoint, PolicyConfig, Recovery, StageError,
+    MESH_POINTS, MeshPoint, PixelFormat, PolicyConfig, Recovery, StageError,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, SentObserver};
 use garim_vision::{Detection, DetectionRule, LandmarkCrop};
 
 use args::{HEIGHT, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
+use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
 use plan::{Calls, Composes, DetectTable, Detected, Detects, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
@@ -171,7 +205,26 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--frames] [--detect-delay <ms>] [--detect-jitter <ms>]
          [--landmark-delay <ms>] [--landmark-jitter <ms>]
          [--cover-delay <ms>] [--cover-jitter <ms>] [--seed <u64>]
+         [--detect-error-at <frames>] [--detect-panic-at <frames>]
+         [--landmark-error-at <frames>] [--landmark-panic-at <frames>]
+         [--cover-error-at <frames>]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+<frames> is a comma-separated list of clip frame numbers, each once, from
+--start-at to the clip's end; an entry of --detect-error-at or
+--landmark-error-at may be <frame>:restart (default <frame>:retry). A
+detect or landmark fault is returned in place of the real call, with the
+product's own error value; a landmark fault fails the first landmark run
+of its frame; a cover fault is the real cover's own refusal of an output
+of another size (a failure in the middle of a draw is not imitated). Each
+fault fires once, on the first call that reaches its stage on that frame;
+one asked on a frame that never reached its stage is listed as asked, not
+delivered. Each injected panic prints the panic hook's line on standard
+error. After an injected detect restart the detector waits a capture
+timeout before it is rebuilt, and after a panic in either stage the
+detector is rebuilt with a model load; frames meanwhile count in the load
+check as never reaching the detector. After an injected landmark restart
+only the landmark stage waits: its frames are still detected and are
+covered without landmarks. A call that fired a fault slept no delay.
 A delay is slept in the stage's wrapper before the real call, after the
 frame is marked entered: <delay> + 0..<jitter> ms per call, whole ms, a
 jitter of at most 10000; every landmark run sleeps. The jitter is drawn
@@ -198,10 +251,13 @@ is 1 when the plan asked for a stand; <plans> lists each region as
 With --frames, one line per clip frame from --start-at follows the rows,
 tab-separated, starting with f:
   f <frame> <delivered ms|-> <late ms|-> <detected> <detections|->
-  <composed|-|?> <sent|-|<send>!>
+  <composed|-|?> <sent|-|<send>!> [<faults>]
 <detected> is 1 (detect returned), 0 (never put to the detector), err or
 panic; <composed> is the cover call whose plan was for the frame; <sent>
-is that call's first send, ! when it was refilled neutral.
+is that call's first send, ! when it was refilled neutral; <faults>, only
+when a fault flag was given, lists the injected faults that fired on the
+frame (detect-error, detect-panic, landmark-error, landmark-panic,
+cover-error), - for none.
 Without --frames every line not starting with # is a row.
 Totals and the verdict follow, as # lines.";
 
@@ -309,6 +365,7 @@ impl Counters {
             landmark_failed_builds: load(&self.landmark_failed_builds),
             detect_entered: load(&self.detect_entered),
             detect_returned: load(&self.detect_returned),
+            faults: None,
         }
     }
 }
@@ -360,12 +417,16 @@ struct Seen {
     runs: Arc<AtomicU8>,
     detects: Arc<DetectTable>,
     counters: Arc<Counters>,
+    /// The injected faults; their fired flags survive a rebuild.
+    faults: Arc<Faults>,
 }
 
 /// The real detector, storing the clip index of each frame it is given for
 /// the gate, and what each call did with that frame: four atomic writes
 /// and two counters, no lock, no allocation; and the detect delay, slept
-/// between the frame's "entered" and the real call.
+/// between the frame's "entered" and the real call. A detect fault asked
+/// for the frame fires after "entered", in place of the delay and the real
+/// call.
 struct SeeingDetector<D> {
     inner: D,
     seen: Seen,
@@ -382,6 +443,22 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         // Before the inner call, so a detect that panics leaves its frame
         // marked entered.
         self.seen.detects.enter(index);
+        // After "entered", so an injected fault goes through the same
+        // records as a real one: a panic leaves the frame entered, an error
+        // finishes it as an error and counts the call returned.
+        match self.seen.faults.detect.fire(read) {
+            Some(Fault::Panic) => {
+                // The tool's purpose (`--detect-panic-at`): a panic as the
+                // real detector's would be, caught by the pipeline.
+                panic!("replay_measure: injected detect panic")
+            }
+            Some(Fault::Error(recovery)) => {
+                self.seen.detects.finish(index, Detected::Error);
+                bump(&self.seen.counters.detect_returned, true);
+                return Err(fault::detect_error(recovery));
+            }
+            None => {}
+        }
         // After "entered" and before the real call, so the pipeline gets
         // the result late, as from a slower model, and a call still asleep
         // at the stop reads as begun and not returned.
@@ -414,15 +491,20 @@ fn seeing<D: Detect>(
 
 /// What the cover wrapper shares across rebuilds of the cover: its call
 /// counter, read before it is bumped (the cover runs on the output thread
-/// only), and the table of returned calls.
+/// only), the table of returned calls, the injected faults, and the
+/// injected cover errors the cover did not refuse.
 struct ComposeLog {
     entered: AtomicU64,
     table: Mutex<Composes>,
+    faults: Arc<Faults>,
+    refusal_failed: AtomicU64,
 }
 
 /// The real cover, recording each call's plan and writing the call's
 /// number as the mark into the frame it drew, after sleeping the cover
-/// delay. Generic so its tests can wrap a test cover.
+/// delay. On a frame named for a cover fault it hands the real cover an
+/// output it must refuse instead, with no delay. Generic so its tests can
+/// wrap a test cover.
 struct MarkingCover<C> {
     inner: C,
     log: Arc<ComposeLog>,
@@ -435,6 +517,12 @@ impl<C: Cover> Cover for MarkingCover<C> {
         // begun and never returned.
         let sequence = self.log.entered.fetch_add(1, Ordering::Relaxed);
         let mut compose = plan::compose_of(input, sequence);
+        if self.log.faults.cover.fire(compose.planned).is_some() {
+            compose.inner_error = true;
+            let result = self.refused(input, &mut out);
+            locked(&self.log.table).record(compose);
+            return result;
+        }
         // Before the real cover, and so before the output's late check
         // after the draw (`Fresh` in `pipeline/output.rs`) reads the clock:
         // a slow cover makes the frame turn late while drawn.
@@ -448,6 +536,32 @@ impl<C: Cover> Cover for MarkingCover<C> {
         }
         locked(&self.log.table).record(compose);
         result
+    }
+}
+
+impl<C: Cover> MarkingCover<C> {
+    /// An injected cover error: the real cover is handed a 1x1 view over
+    /// the first four bytes of `out`, which it refuses by its own size
+    /// check before writing anything, and marks itself so that no later
+    /// stand uses a frame kept before it. A cover that does not refuse, or
+    /// a view that cannot be made, is counted (`refusal failed`) and the
+    /// frame still fails, so the pipeline refills it neutral.
+    fn refused(
+        &mut self,
+        input: &CoverInput<'_>,
+        out: &mut FrameMut<'_>,
+    ) -> Result<(), StageError> {
+        let (bytes, _) = out.plane_mut();
+        let view = FrameSize::new(1, 1).ok().zip(bytes.get_mut(..4));
+        let view =
+            view.and_then(|(size, four)| FrameMut::new(PixelFormat::Bgra8, size, (four, 4)).ok());
+        match view.map(|view| self.inner.cover(input, view)) {
+            Some(Err(error)) => Err(error),
+            Some(Ok(())) | None => {
+                self.log.refusal_failed.fetch_add(1, Ordering::Relaxed);
+                Err(fault::REFUSAL_FAILED)
+            }
+        }
     }
 }
 
@@ -468,8 +582,10 @@ fn marking<S, C: Cover>(
 
 /// The real landmarker, counting runs begun, runs returned (the difference
 /// is panics) and errors, so a landmark stage that closed mid-run is seen;
-/// and the landmark delay, slept after "begun" and before the real run.
-/// Generic so its tests can wrap a test landmarker.
+/// and the landmark delay, slept after "begun" and before the real run. A
+/// landmark fault asked for the frame fires on its first run, after
+/// "begun", in place of the delay and the real run. Generic so its tests
+/// can wrap a test landmarker.
 struct CountedLandmarker<L> {
     inner: L,
     seen: Seen,
@@ -491,8 +607,24 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
         self.seen
             .runs
             .store(run.saturating_add(1), Ordering::Relaxed);
-        let index = self.seen.current.load(Ordering::Relaxed);
-        self.delayer.pause(u16::try_from(index).ok(), run);
+        let index = u16::try_from(self.seen.current.load(Ordering::Relaxed)).ok();
+        // Later runs of a frame skip the table look-up: it is cheap to skip,
+        // and a fault fires once per frame by the table's own rule (`fire`).
+        let fault = (run == 0).then(|| self.seen.faults.landmarks.fire(index));
+        match fault.flatten() {
+            Some(Fault::Panic) => {
+                // The tool's purpose (`--landmark-panic-at`): a panic as the
+                // real landmarker's would be, caught by the pipeline.
+                panic!("replay_measure: injected landmark panic")
+            }
+            Some(Fault::Error(recovery)) => {
+                bump(&counters.landmark_returned, true);
+                bump(&counters.landmark_errors, true);
+                return Err(fault::landmark_error(recovery));
+            }
+            None => {}
+        }
+        self.delayer.pause(index, run);
         let result = Landmarks::landmarks(&mut self.inner, frame, crop, out);
         bump(&counters.landmark_returned, true);
         bump(&counters.landmark_errors, result.is_err());
@@ -795,22 +927,32 @@ struct Recorders {
     detect_delay: Delayer,
     landmark_delay: Delayer,
     cover_delay: Delayer,
+    faults: Arc<Faults>,
 }
 
 impl Recorders {
     /// Room for `composes` cover calls, and the verdicts and detect
     /// outcomes of `frames` clip frames; each stage's delay of `delays`,
-    /// slept through `pause`.
-    fn sized(frames: usize, composes: usize, delays: Delays, pause: Pause) -> Recorders {
+    /// slept through `pause`; the fault tables of `plan`.
+    fn sized(
+        frames: usize,
+        composes: usize,
+        delays: Delays,
+        pause: Pause,
+        plan: &FaultPlan,
+    ) -> Recorders {
         let delayer = |delay, stage| {
             let slept = Arc::new(Slept::default());
             Delayer::new(delay, delays.seed, stage, Arc::clone(&pause), slept)
         };
+        let faults = Arc::new(Faults::new(plan));
         Recorders {
             counters: Arc::new(Counters::default()),
             log: Arc::new(ComposeLog {
                 entered: AtomicU64::new(0),
                 table: Mutex::new(Composes::with_capacity(composes)),
+                faults: Arc::clone(&faults),
+                refusal_failed: AtomicU64::new(0),
             }),
             verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
             current: Arc::new(AtomicU32::new(u32::MAX)),
@@ -819,6 +961,7 @@ impl Recorders {
             detect_delay: delayer(delays.detect, delay::Stage::Detect),
             landmark_delay: delayer(delays.landmarks, delay::Stage::Landmarks),
             cover_delay: delayer(delays.cover, delay::Stage::Cover),
+            faults,
         }
     }
 
@@ -829,6 +972,7 @@ impl Recorders {
             runs: Arc::clone(&self.runs),
             detects: Arc::clone(&self.detects),
             counters: Arc::clone(&self.counters),
+            faults: Arc::clone(&self.faults),
         }
     }
 
@@ -844,7 +988,10 @@ impl Recorders {
     /// The tables as they stand, taken out, and the cover calls' counts.
     fn take(&self) -> (Composes, Calls, Verdicts) {
         let composes = std::mem::replace(&mut *locked(&self.log.table), Composes::with_capacity(0));
-        let calls = composes.counts(self.log.entered.load(Ordering::Relaxed));
+        let calls = Calls {
+            refusal_failed: self.log.refusal_failed.load(Ordering::Relaxed),
+            ..composes.counts(self.log.entered.load(Ordering::Relaxed))
+        };
         let verdicts = std::mem::replace(&mut *locked(&self.verdicts), Verdicts::with_frames(0));
         (composes, calls, verdicts)
     }
@@ -965,6 +1112,8 @@ struct Measured {
     targets: Vec<Duration>,
     /// What each stage's delay slept, copied once after the stop.
     slept: SleptByStage,
+    /// What the injected faults did, copied once after the stop.
+    faults: FaultReport,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -982,6 +1131,10 @@ fn frame_part(
         detects: &measured.detects,
         composes: measured.composes.calls(),
         first_sends,
+        faults: measured
+            .faults
+            .given
+            .then_some(measured.faults.by_frame.as_slice()),
     });
     if options.frames {
         frames::frame_section(text, &section);
@@ -1036,6 +1189,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             composes: plans.composes,
             first_sends: &first_sends,
             clip_frames: frames,
+            faults: &measured.faults,
         },
     );
     text
@@ -1108,7 +1262,13 @@ fn measure(
     // cover call is at most one send.
     let capacity = offsets.len() * 2 + 64;
     let pause: Pause = Arc::new(delay::sleep_and_time);
-    let recorders = Recorders::sized(paths.len(), capacity, options.delays, pause);
+    let recorders = Recorders::sized(
+        paths.len(),
+        capacity,
+        options.delays,
+        pause,
+        &options.faults,
+    );
     let started = start(options, artwork, &recorders)?;
     let status = started.pipeline.status_handle();
     let t0 = capture_now();
@@ -1170,7 +1330,11 @@ fn collect(
     // Each read once, together: a detached inference thread may still
     // write the counters and the detect table, and the frame lines, their
     // totals and the counts lines are all built from these copies.
-    let counts = recorders.counters.snapshot();
+    let faults = recorders.faults.report(delivered.len());
+    let counts = Counts {
+        faults: faults.given.then(|| recorders.faults.injected()),
+        ..recorders.counters.snapshot()
+    };
     let detects = recorders.detects.copy();
     let slept = recorders.slept();
     Measured {
@@ -1188,6 +1352,7 @@ fn collect(
         pool_dropped,
         targets: offsets,
         slept,
+        faults,
     }
 }
 
@@ -1196,16 +1361,25 @@ mod tests {
     use std::time::Duration;
 
     use garim_app::pipeline::InferenceState;
-    use garim_core::test_support::{FakeCover, fake_plan, fixed_generation, run_cover};
+    use garim_core::test_support::{
+        FakeCover, fake_plan, fake_plan_standing, fixed_generation, run_cover,
+    };
     use garim_core::{FrameBuffer, PixelFormat, PolicyOutput, Recovery, Stage, StageError};
 
     use super::*;
     use crate::delay::Delay;
+    use crate::fault::Injected;
 
-    /// Recorders with no delay asked: their pause is never called.
+    /// Recorders with no delay and no fault asked: their pause is never
+    /// called.
     fn test_recorders(frames: usize, composes: usize) -> Recorders {
+        faulted_recorders(frames, composes, &FaultPlan::default())
+    }
+
+    /// Recorders with the faults of `plan` and no delay asked.
+    fn faulted_recorders(frames: usize, composes: usize, plan: &FaultPlan) -> Recorders {
         let never: Pause = Arc::new(|_| panic!("no delay was asked"));
-        Recorders::sized(frames, composes, Delays::default(), never)
+        Recorders::sized(frames, composes, Delays::default(), never, plan)
     }
 
     /// A frame of `width` x `height` carrying `index` in its corner tags.
@@ -1421,6 +1595,7 @@ mod tests {
             detects,
             composes: &[],
             first_sends: &[],
+            faults: None,
         });
         frames::frame_line_text(&section.lines[frame])
     }
@@ -1615,8 +1790,16 @@ mod tests {
         fn frame_done(&mut self) {}
     }
 
-    /// One landmark run on `input`.
+    /// One landmark run on `input`, which must succeed.
     fn landmarks_once(landmarker: &mut dyn Landmarks, input: &FrameBuffer) {
+        assert!(landmark_run(landmarker, input).is_ok());
+    }
+
+    /// One landmark run on `input`.
+    fn landmark_run(
+        landmarker: &mut dyn Landmarks,
+        input: &FrameBuffer,
+    ) -> Result<f32, StageError> {
         let frame = input.frame(
             fixed_generation(1),
             0,
@@ -1629,7 +1812,7 @@ mod tests {
             z: 0.0,
         };
         let mut points = [origin; MESH_POINTS];
-        assert!(landmarker.landmarks(&frame, crop, &mut points).is_ok());
+        landmarker.landmarks(&frame, crop, &mut points)
     }
 
     #[test]
@@ -1804,6 +1987,432 @@ mod tests {
         assert_eq!(alone.1, runs);
     }
 
+    fn detect_faults(faults: Vec<(u16, Fault)>) -> FaultPlan {
+        FaultPlan {
+            detect: faults,
+            ..FaultPlan::default()
+        }
+    }
+
+    #[test]
+    fn an_injected_detect_error_returns_the_products_error_without_calling_the_detector_and_finishes_the_frame_as_error()
+     {
+        let restart = Fault::Error(Recovery::Restart);
+        let recorders = faulted_recorders(8, 0, &detect_faults(vec![(5, restart)]));
+        let called = Arc::new(AtomicBool::new(false));
+        let (pause, log) = recording();
+        let mut detector = SeeingDetector {
+            inner: NotingDetector {
+                called: Arc::clone(&called),
+                found: vec![detection()],
+            },
+            seen: recorders.seen(),
+            delayer: delayer(delay_of(50, 0), 0, delay::Stage::Detect, pause),
+        };
+        let expected = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Restart,
+        };
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Err(expected));
+        assert!(!called.load(Ordering::SeqCst), "the real detector ran");
+        assert!(log.lock().unwrap().is_empty(), "a delay was slept");
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.of(5), Some(Detected::Error));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 1));
+        assert_eq!(frame_text(8, 5, &detects), "f\t5\t0.0\t0.0\terr\t-\t-\t-");
+        // The next frame is the real detector's again, delay and all.
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 6)), Ok(1));
+        assert!(called.load(Ordering::SeqCst));
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_injected_detect_panic_panics_after_entered_and_leaves_the_frame_entered() {
+        let recorders = faulted_recorders(8, 0, &detect_faults(vec![(6, Fault::Panic)]));
+        let called = Arc::new(AtomicBool::new(false));
+        let mut detector = SeeingDetector {
+            inner: NotingDetector {
+                called: Arc::clone(&called),
+                found: Vec::new(),
+            },
+            seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
+        };
+        let input = tagged(10, 4, 6);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            detect_once(&mut detector, &input)
+        }));
+        assert!(caught.is_err());
+        assert!(!called.load(Ordering::SeqCst));
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.of(6), Some(Detected::Entered));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 0));
+        assert_eq!(recorders.faults.injected().detect_panics, 1);
+    }
+
+    /// A detector on frames with no face, and a landmarker over
+    /// [`FoundLandmarks`] whose delay is slept through `pause`.
+    fn stages(
+        recorders: &Recorders,
+        pause: Pause,
+    ) -> (
+        SeeingDetector<FixedDetector>,
+        CountedLandmarker<FoundLandmarks>,
+    ) {
+        let detector = SeeingDetector {
+            inner: FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            },
+            seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
+        };
+        let landmarker = CountedLandmarker {
+            inner: FoundLandmarks,
+            seen: recorders.seen(),
+            delayer: delayer(delay_of(30, 0), 3, delay::Stage::Landmarks, pause),
+        };
+        (detector, landmarker)
+    }
+
+    #[test]
+    fn an_injected_landmark_error_counts_entered_returned_and_error_and_fails_only_the_first_run() {
+        let plan = FaultPlan {
+            landmarks: vec![(5, Fault::Error(Recovery::Retry))],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(8, 0, &plan);
+        let (pause, log) = recording();
+        let (mut detector, mut landmarker) = stages(&recorders, pause);
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        let expected = StageError {
+            stage: Stage::Pose,
+            recovery: Recovery::Retry,
+        };
+        assert_eq!(landmark_run(&mut landmarker, &input), Err(expected));
+        assert_eq!(landmark_run(&mut landmarker, &input), Ok(5.0));
+        let counts = recorders.counters.snapshot();
+        assert_eq!(
+            (
+                counts.landmark_entered,
+                counts.landmark_returned,
+                counts.landmark_errors
+            ),
+            (2, 2, 1)
+        );
+        // The faulted run slept nothing; the second run is run 1.
+        let keyed = delay::asked(
+            delay_of(30, 0),
+            3,
+            delay::key(delay::Stage::Landmarks, Some(5), 1),
+        );
+        assert_eq!(*log.lock().unwrap(), [keyed]);
+        assert_eq!(recorders.faults.injected().landmark_errors, 1);
+    }
+
+    #[test]
+    fn an_injected_landmark_panic_is_entered_and_not_returned() {
+        let plan = FaultPlan {
+            landmarks: vec![(5, Fault::Panic)],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(8, 0, &plan);
+        let (pause, log) = recording();
+        let (mut detector, mut landmarker) = stages(&recorders, pause);
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            landmark_run(&mut landmarker, &input)
+        }));
+        assert!(caught.is_err());
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.landmark_entered, counts.landmark_returned), (1, 0));
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(recorders.faults.injected().landmark_panics, 1);
+    }
+
+    /// The real cover as the product builds it, with this tool's settings
+    /// (the mask style, the hold forced on), for frames of `size`, behind
+    /// the wrapper.
+    fn real_cover(
+        size: FrameSize,
+        recorders: &Recorders,
+    ) -> MarkingCover<garim_render::FrameCover> {
+        let artwork = artwork::load().unwrap();
+        let render = settings(FaceLost::Blur, &artwork).render;
+        let mut make = artwork::cover_factory(Ok(artwork), size);
+        marking(
+            move |()| make(render),
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+        )(())
+        .unwrap()
+    }
+
+    /// The output of one cover call on clip frame `index` captured at `ms`
+    /// (one generation), with one face region in the middle; `stand` adds
+    /// a stand request that any frame of the run may honour. Returns what
+    /// the call returned, the clip frame the output's corners show, and the
+    /// output's bytes, filled with 0x5C before the call.
+    fn cover_frame(
+        cover: &mut dyn Cover,
+        index: u16,
+        ms: u64,
+        stand: bool,
+    ) -> (Result<(), StageError>, Option<u16>, Vec<u8>) {
+        let (width, height) = (40, 30);
+        let input = tagged(width, height, index);
+        let at = |ms| CaptureTime::from_duration(Duration::from_millis(ms));
+        let frame = input.frame(fixed_generation(1), u64::from(index), at(ms));
+        let rect = garim_core::PixelRect {
+            x: 10,
+            y: 8,
+            width: 16,
+            height: 12,
+        };
+        let region = garim_core::CoverRegion::new(rect, None, None).unwrap();
+        let plan = if stand {
+            fake_plan_standing(frame.stamp(), PolicyOutput::Covered, &[region], at(0))
+        } else {
+            fake_plan(frame.stamp(), PolicyOutput::Covered, &[region])
+        };
+        let mut out = tagged(width, height, 0);
+        out.frame_mut().plane_mut().0.fill(0x5C);
+        let result = run_cover(cover, frame, &plan, out.frame_mut());
+        let bytes = out.frame_mut().plane_mut().0.to_vec();
+        let shown = match tag::copy_tags(&bytes, width as usize, height as usize)
+            .map(|tags| tag::read_corners(&tags.patterns))
+        {
+            Some(tag::Corners::Index { index, .. }) => Some(index),
+            _ => None,
+        };
+        (result, shown, bytes)
+    }
+
+    #[test]
+    fn a_cover_error_is_returned_by_the_real_cover_and_no_later_stand_uses_a_frame_kept_before_it()
+    {
+        // garim-render pins the rule itself (`tests/covers/stand.rs`:
+        // `no_stand_on_a_kept_frame_from_before_a_render_error`); this test
+        // pins that the injected refusal reaches it through the real cover.
+        let size = FrameSize::new(40, 30).unwrap();
+        // The control: without the fault the set-up really stands, on the
+        // last frame kept.
+        let recorders = test_recorders(0, 8);
+        let mut cover = real_cover(size, &recorders);
+        assert_eq!(cover_frame(&mut cover, 1, 0, false).1, Some(1));
+        assert_eq!(cover_frame(&mut cover, 2, 33, false).1, Some(2));
+        let (result, shown, _) = cover_frame(&mut cover, 3, 66, true);
+        assert_eq!(
+            (result, shown),
+            (Ok(()), Some(2)),
+            "the control did not stand"
+        );
+
+        let plan = FaultPlan {
+            cover: vec![2],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(0, 8, &plan);
+        let mut cover = real_cover(size, &recorders);
+        assert_eq!(cover_frame(&mut cover, 1, 0, false).1, Some(1));
+        let (result, _, bytes) = cover_frame(&mut cover, 2, 33, false);
+        let refused = StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Restart,
+        };
+        assert_eq!(result, Err(refused));
+        assert!(
+            bytes.iter().all(|&byte| byte == 0x5C),
+            "the output was written"
+        );
+        // Drawn live, not stood on frame 1, kept before the refusal.
+        let (result, shown, _) = cover_frame(&mut cover, 3, 66, true);
+        assert_eq!((result, shown), (Ok(()), Some(3)));
+        let (composes, calls, _) = recorders.take();
+        let flags: Vec<(Option<u16>, bool)> = composes
+            .calls()
+            .iter()
+            .map(|call| (call.planned, call.inner_error))
+            .collect();
+        assert_eq!(flags, [(Some(1), false), (Some(2), true), (Some(3), false)]);
+        assert_eq!((calls.inner_errors, calls.refusal_failed), (1, 0));
+    }
+
+    /// A cover that refuses an output of another size than its input, as
+    /// the real cover does, and otherwise draws nothing.
+    struct SizeChecking;
+
+    impl Cover for SizeChecking {
+        fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+            if out.size() != input.frame().size() {
+                return Err(StageError {
+                    stage: Stage::Render,
+                    recovery: Recovery::Restart,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_fault_tables_survive_a_rebuild_of_the_wrappers() {
+        let plan = FaultPlan {
+            detect: vec![
+                (3, Fault::Error(Recovery::Retry)),
+                (4, Fault::Error(Recovery::Retry)),
+            ],
+            cover: vec![1, 2],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(8, 8, &plan);
+        let mut detectors = seeing(
+            || {
+                Ok(NotingDetector {
+                    called: Arc::new(AtomicBool::new(false)),
+                    found: Vec::new(),
+                })
+            },
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+        );
+        assert!(detect_once(&mut detectors().unwrap(), &tagged(10, 4, 3)).is_err());
+        let mut rebuilt = detectors().unwrap();
+        // Fired once: the same frame again is the real detector's.
+        assert_eq!(detect_once(&mut rebuilt, &tagged(10, 4, 3)), Ok(0));
+        assert!(detect_once(&mut rebuilt, &tagged(10, 4, 4)).is_err());
+        let mut covers = marking(
+            |()| Ok(SizeChecking),
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+        );
+        let mut out = tagged(10, 4, 0);
+        assert!(draw_result(&mut covers(()).unwrap(), &tagged(10, 4, 1), &mut out).is_err());
+        let mut rebuilt = covers(()).unwrap();
+        assert!(draw_result(&mut rebuilt, &tagged(10, 4, 1), &mut out).is_ok());
+        assert!(draw_result(&mut rebuilt, &tagged(10, 4, 2), &mut out).is_err());
+        let report = recorders.faults.report(8);
+        assert_eq!(report.kinds[0], (2, 2));
+        assert_eq!(report.kinds[4], (2, 2));
+    }
+
+    /// One call of `cover` on a Covered plan for `input`, into `out`.
+    fn draw_result(
+        cover: &mut dyn Cover,
+        input: &FrameBuffer,
+        out: &mut FrameBuffer,
+    ) -> Result<(), StageError> {
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[]);
+        run_cover(cover, frame, &plan, out.frame_mut())
+    }
+
+    #[test]
+    fn a_cover_that_accepts_the_refused_view_counts_refusal_failed_and_is_not_valid() {
+        let plan = FaultPlan {
+            cover: vec![3],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(0, 8, &plan);
+        let (pause, log) = recording();
+        let mut cover = MarkingCover {
+            inner: FakeCover::writes_nothing(),
+            log: Arc::clone(&recorders.log),
+            delayer: delayer(delay_of(400, 0), 0, delay::Stage::Cover, pause),
+        };
+        let result = draw_result(&mut cover, &tagged(10, 4, 3), &mut tagged(10, 4, 0));
+        let expected = StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        };
+        assert_eq!(result, Err(expected));
+        assert!(log.lock().unwrap().is_empty(), "a delay was slept");
+        let (composes, calls, _) = recorders.take();
+        assert!(composes.calls()[0].inner_error);
+        assert_eq!(
+            (calls.entered, calls.returned, calls.refusal_failed),
+            (1, 1, 1)
+        );
+        let fed = rows::Feed {
+            delivered: 1,
+            ..rows::Feed::default()
+        };
+        let verdict = rows::verdict(
+            &[],
+            0,
+            &Counts::default(),
+            &fed,
+            &calls,
+            &FrameCounts::default(),
+        );
+        assert_eq!(
+            verdict,
+            "# NOT VALID: 1 injected cover errors were not refused by the cover"
+        );
+    }
+
+    #[test]
+    fn the_not_returned_note_leaves_out_injected_panics() {
+        let none = Delay::default();
+        let asked = delays(delay_of(50, 0), none, none);
+        let injected = |detect_panics, landmark_panics| Injected {
+            detect_panics,
+            landmark_errors: 0,
+            landmark_panics,
+        };
+        let note = |detect, landmarks, faults| {
+            let mut options = options(false);
+            options.delays = asked;
+            let mut measured = measured();
+            measured.counts.faults = Some(faults);
+            (
+                measured.counts.detect_entered,
+                measured.counts.detect_returned,
+            ) = detect;
+            (
+                measured.counts.landmark_entered,
+                measured.counts.landmark_returned,
+            ) = landmarks;
+            let text = report(&options, 3, &measured).replace("\r\n", "\n");
+            text.lines()
+                .find(|line| line.starts_with("# note: at the stop"))
+                .map(str::to_owned)
+        };
+        assert_eq!(note((3, 1), (4, 2), injected(1, 1)), Some(note_words(1, 1)));
+        assert_eq!(note((2, 1), (2, 1), injected(1, 1)), None);
+        // Each stage subtracts its own injected panics, not the other's.
+        assert_eq!(note((3, 1), (4, 2), injected(1, 0)), Some(note_words(1, 2)));
+    }
+
+    #[test]
+    fn the_gate_note_is_printed_before_the_load_check() {
+        let mut measured = measured();
+        measured.counts.gate_calls = 0;
+        measured.counts.landmark_errors = 1;
+        measured.counts.faults = Some(Injected {
+            landmark_errors: 1,
+            ..Injected::default()
+        });
+        let text = report(&options(false), 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "# note: the gate was never asked: every landmark run failed, all of them injected",
+                "# load check: fed late by 0.0 ms on average (max 0.0 ms), 1 of 2 delivered frames never reached the detector",
+                "# valid",
+            ],
+            "{text}"
+        );
+    }
+
     #[test]
     fn the_end_wait_grows_with_the_delays_asked() {
         let ms = Duration::from_millis;
@@ -1923,6 +2532,7 @@ mod tests {
             detects: &detects,
             composes: &[],
             first_sends: &[],
+            faults: None,
         });
         let counts = frames::count_frames(&section, &detects, 0);
         assert_eq!(
@@ -1944,6 +2554,7 @@ mod tests {
             face_lost: FaceLost::Blur,
             frames,
             delays: Delays::default(),
+            faults: FaultPlan::default(),
         }
     }
 
@@ -2033,6 +2644,7 @@ mod tests {
             pool_dropped: 0,
             targets: vec![Duration::ZERO, ms(33), ms(66)],
             slept: SleptByStage::default(),
+            faults: FaultReport::default(),
         }
     }
 
@@ -2056,7 +2668,26 @@ mod tests {
 
     #[test]
     fn the_report_without_frames_is_the_report_with_frames_minus_the_frame_section() {
-        let measured = measured();
+        let faulted = FaultPlan {
+            cover: vec![2],
+            ..FaultPlan::default()
+        };
+        for plan in [FaultPlan::default(), faulted] {
+            frames_section_is_all_that_differs(&plan);
+        }
+    }
+
+    /// The report with `plan`'s faults asked (none fired), with and without
+    /// `--frames`.
+    fn frames_section_is_all_that_differs(plan: &FaultPlan) {
+        let mut measured = measured();
+        let faults = Faults::new(plan);
+        measured.faults = faults.report(3);
+        let given = faults.given();
+        let options = |frames| Options {
+            faults: plan.clone(),
+            ..options(frames)
+        };
         let without = report(&options(false), 3, &measured).replace("\r\n", "\n");
         let with = report(&options(true), 3, &measured).replace("\r\n", "\n");
         let in_section = |line: &str| {
@@ -2072,14 +2703,15 @@ mod tests {
             .copied()
             .filter(|line| line.starts_with("f\t"))
             .collect();
-        assert_eq!(
-            frame_lines,
-            [
-                "f\t0\t0.0\t0.0\t1\t1\t0\t0",
-                "f\t1\t33.0\t0.0\t0\t-\t-\t-",
-                "f\t2\t-\t-\t0\t-\t-\t-",
-            ]
-        );
+        let column = if given { "\t-" } else { "" };
+        let expected = [
+            "f\t0\t0.0\t0.0\t1\t1\t0\t0",
+            "f\t1\t33.0\t0.0\t0\t-\t-\t-",
+            "f\t2\t-\t-\t0\t-\t-\t-",
+        ]
+        .map(|line| format!("{line}{column}"));
+        assert_eq!(frame_lines, expected);
+        assert_eq!(with.contains(" sent faults\n"), given, "{with}");
         // After the rows, before the totals.
         let at = |test: &dyn Fn(&str) -> bool| lines.iter().position(|line| test(line));
         let row = at(&|line: &str| line.starts_with("0\t"));
@@ -2152,6 +2784,30 @@ mod tests {
             "the panic counts include calls that had not returned at the stop",
         ] {
             assert!(usage.contains(flag), "{flag}");
+        }
+    }
+
+    #[test]
+    fn the_usage_text_names_the_fault_flags() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "[--detect-error-at <frames>]",
+            "[--detect-panic-at <frames>]",
+            "[--landmark-error-at <frames>]",
+            "[--landmark-panic-at <frames>]",
+            "[--cover-error-at <frames>]",
+            "<frame>:restart",
+            "in place of the real call",
+            "a failure in the middle of a draw is not imitated",
+            "panic hook's line on standard error",
+            "After an injected detect restart the detector waits a capture timeout before it is rebuilt",
+            "after a panic in either stage the detector is rebuilt with a model load",
+            "never reaching the detector",
+            "After an injected landmark restart only the landmark stage waits: its frames are still detected and are covered without landmarks",
+            "slept no delay",
+            "<faults>",
+        ] {
+            assert!(usage.contains(words), "{words}");
         }
     }
 
