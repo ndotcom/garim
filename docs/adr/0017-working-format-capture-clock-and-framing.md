@@ -84,6 +84,57 @@ accepting, on 2026-11-30.
 
 **Note (2026-12-06; not an amendment): the scaling above is not built.** What exists crops and never scales: a camera mode is used only when one side equals the output's (1280x720) and the other is at least as long, and is cropped centred; a camera that offers no such mode (640x480 alone, or 1920x1080 alone) is refused with `FormatNotOffered`, and the window says its picture format cannot be used. The sentence about a 4:3 camera losing a quarter of its height holds for a 4:3 mode 1280 pixels wide and for no other. Whether to scale in the backend as written here, to run the pipeline at other sizes, or to keep refusing is open (issue #433); until it is decided, this paragraph's "scaled once" and "Left to A6" describe an intention, and the code is what the product does.
 
+**Amendment (2026-12-07; accepted by the coordinator under the maintainer's
+delegation of 2026-12-02, to be reviewed by them): a camera mode of another
+size is scaled to the output's, by the system where the system does it
+right.** This settles the question the note above left open (issue #433).
+
+- *Decided.* A camera is not refused for the size of its modes. A mode
+  that needs no scaling is preferred as before, and a camera that works
+  today keeps the mode it has. Otherwise a mode is scaled to 1280x720
+  with the proportions kept and the picture cropped to fill, centred
+  (option (e), unchanged). A smaller mode is enlarged when the camera
+  offers nothing that covers the output.
+- *Who scales.* On macOS the system: the capture output is asked for the
+  output's width and height with the scaling mode "resize, aspect fill".
+  Measured on 2026-12-07 on macOS 26.6.2 with two cameras: from every
+  mode tried (1920x1080, 16:9 and 4:3 modes down to 640x360) the buffers
+  arrived at 1280x720, cropped to fill, in every pixel code the backend
+  reads, at the camera's rate; without the scaling-mode key, or with
+  "fit", the size is silently ignored whenever it would enlarge or change
+  the proportions, while the settings read back still name it. So the
+  backend checks the first delivered buffer, and a camera that ignores
+  the request fails loudly. On Windows the route is decided when its
+  measurement is in (the Source Reader's video processing against
+  Garim's own code). On Linux nothing changes while Linux is paused: a
+  mode that cannot be cropped is still refused.
+- *Considered.* (1) Keep refusing: no comparable project refuses a camera
+  for its size (libwebrtc crops centred and scales,
+  `api/video/i420_buffer.cc`; Chromium on macOS asks the system for
+  aspect fill, `media/capture/video/apple/video_capture_device_avfoundation.mm`).
+  (2) Run the pipeline at the camera's size: the three virtual-camera
+  drivers are fixed at 1280x720 (ADR-0011, ADR-0021, ADR-0022), so a
+  scale would still be needed before the output. (3) Garim's own scaler
+  on every system: more code and more work on the capture thread than
+  the system's own route where that route is verified; kept for a system
+  that has none or does it wrong. (4) Never enlarge, as the W3C capture
+  specification and Blink do ("MUST NOT be upscaled"): a browser can hand
+  a smaller picture on; Garim's drivers cannot, so not enlarging means
+  refusing the camera. (5) Bars: rejected above as (f).
+- *What it costs.* An enlarged face has more pixels and no more detail.
+  The mask-ready gate's floors are counted in the frame's pixels, and a
+  640x480 recording enlarged by 1.5 never met the gate's start test in
+  five runs: under the Mask style the faces of such a camera are mostly
+  blurred, which is the gate refusing what it cannot trust; the other
+  styles cover as usual. Motion-JPEG modes and a 4:3 mode taller than
+  720 lines were not available to measure. The system's cost on macOS
+  was not separable from the probe's own in the measurement; the backend
+  is measured with the request set before it merges, and the number goes
+  into `BUDGETS.md`.
+- *Unchanged.* A picture that arrives in a size the capture cannot use is
+  an error of the capture (`FormatNotOffered`), never a frame sent as it
+  is. No dependency is added.
+
 **Amendment (2026-12-02, accepted by the maintainer): `garim-capture`
 exposes the capture clock and names the default device.** The sentence
 "Any crate that needs 'now' reads that clock itself, in its platform
