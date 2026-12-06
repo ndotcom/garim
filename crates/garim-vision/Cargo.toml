@@ -60,8 +60,8 @@ harness = false
 name = "pose"
 harness = false
 
-# `gate/five_point_error`, `gate/yaw_against_ray`: the mask-ready gate's
-# two measures on one plausible face.
+# `gate/five_point_error`, `gate/yaw_against_ray`, `gate/mask_ready`: the
+# mask-ready gate's two measures, and the whole gate, on one plausible face.
 [[bench]]
 name = "gate"
 harness = false

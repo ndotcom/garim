@@ -26,7 +26,7 @@ mod track;
 mod yunet;
 
 pub use decode::{Detection, DetectionRule};
-pub use gate::{five_point_error, yaw_against_ray};
+pub use gate::{Readiness, five_point_error, mask_ready, yaw_against_ray};
 pub use landmarks::follow::{CropSource, Followed, LandmarkFollower, MAX_FOLLOWED};
 pub use landmarks::{LandmarkCrop, Landmarker, LandmarkerLoadError};
 pub use pose::{PoseError, eye_distance_px, face_pose};

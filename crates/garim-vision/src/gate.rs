@@ -1,9 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The two measures the mask-ready gate is built from (ADR-0004's
-//! amendment, "Decided on 2026-12-05": the stand-in for the trust check
-//! until the mask's outline exists): how far the landmarks' eyes, nose tip
-//! and mouth corners lie from the detector's own five points, and how far
-//! the head is turned against the ray from the camera to the face.
+//! The mask-ready gate ([`mask_ready`]) and the two measures it is built
+//! from (ADR-0004's amendment, "Decided on 2026-12-05": the stand-in for
+//! the trust check until the mask's outline exists): how far the
+//! landmarks' eyes, nose tip and mouth corners lie from the detector's own
+//! five points, and how far the head is turned against the ray from the
+//! camera to the face. The gate adds a size floor on the first measure's
+//! own normaliser and a stricter band for putting a mask on than for
+//! keeping one.
+//!
+//! How the gate behaves where it is weak, as measured on held-out clips
+//! (whether each is an accepted cost is for the mask's own ADR to say):
+//! - A head bowed far forward or thrown far back can pass with the
+//!   landmarks slid off the face: the pose follows the landmarks, so
+//!   neither measure sees it, and the mask can sit on the forehead.
+//! - A sculpted or drawn face that both models take for a face passes, and
+//!   gets a mask; so does a picture with no face that both models take for
+//!   one.
+//! - Where blur, darkness, motion blur or something in front of the face
+//!   hides the nose and mouth, the gate cannot know that the mask covers
+//!   them, and may pass.
+//! - Heavy blur makes it refuse masks that would have been good: the face
+//!   is blurred instead.
+//! - A face cut by the frame's edge may keep a mask and not start one: its
+//!   mouth corners are guessed by both models, which raises the error.
+//! - A still face whose smaller eye distance lies between 16 and 17.94 px
+//!   keeps a mask it has and never starts one.
+//! - It does not test whether the nose and mouth lie inside the mask's
+//!   outline and the eyes outside: that test is added later (ADR-0004's
+//!   amendment).
 //!
 //! What the five-point measure does not see (ADR-0004's amendment, until
 //! ADR-0025 exists). Synthetic misplacements of the landmarks against the
@@ -19,10 +43,11 @@
 //! | a shift of 0.4 eye distances | 0.85-0.99 / 0.19-0.88 |
 //! | a shift of 0.5 eye distances upward | 0.69 / 0.70 |
 //! | the detector and the landmark model agreeing on wrong points (a drawn figure) | not refused by any measure of this kind |
+//! | the two eye lists alone swapped (nose and mouth in place) | reads 0.40 on the synthetic frontal face: kept, not started |
 //!
 //! Refused: scale 0.5 or less or 2 or more, a shift of one eye distance,
-//! in-plane rotation of 90 degrees or more, a mirror image (the tests pin
-//! these). The accepted rows are costs, stated and not asserted.
+//! in-plane rotation of 90 degrees or more, a full mirror image (the tests
+//! pin these). The accepted rows are stated, not asserted.
 //!
 //! Pure functions: no state across frames, no allocation, no lock, no
 //! panic, no logging. The landmarks and the pose are read for this frame
@@ -31,9 +56,164 @@
 #[cfg(test)]
 mod tests;
 
-use garim_core::{FacePose, FaceTrack, MESH_POINTS, MeshPoint, Observation};
+use garim_core::{FacePose, FaceTrack, FrameSize, MESH_POINTS, MeshPoint, Observation};
 
 use crate::pose::MIN_EYE_DISTANCE;
+
+/// Whether a mask placed from this frame's landmarks may stay on a face
+/// (`ready`), and whether it may be put on one (`ready_to_start`, the
+/// stricter: `ready_to_start` implies `ready`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    /// The mask may stay on this face.
+    pub ready: bool,
+    /// The mask may be put on this face.
+    pub ready_to_start: bool,
+}
+
+/// Whether a mask placed from this frame's `landmarks` may stay on the face
+/// of `track`, and whether it may be put on it, in a frame of `size`.
+///
+/// For a face that HAS landmarks this frame (the follower's
+/// `Followed::Landmarks`): presence is the caller's contract. The follower
+/// zeroes the points of a face it did not find, and zeroed points are not
+/// ready.
+///
+/// `ready` needs all of: a detection on the track this frame with a score
+/// of at least 0.6; a pose (`face_pose` succeeds, which needs 12 px
+/// between the eye corners); the smaller of the detector's and the
+/// landmarks' eye distances at least 16 px (the size floor); the
+/// five-point error at most 0.4845; the yaw against the ray at most 55
+/// degrees either way. `ready_to_start` needs `ready` and, stricter: the
+/// pose's eye distance at least 13.5 px, the smaller eye distance at least
+/// 17.94 px, the error at most 0.283 and the yaw at most 48.44 degrees.
+///
+/// A measure that cannot be had, or is not finite, fails its term: every
+/// comparison is written `matches!(m, Some(v) if v.is_finite() && ...)`.
+/// Never an error: a face that is not ready is drawn blurred, which is a
+/// cover, not a hot-path failure. Pure: no state across frames (the same
+/// arguments give the same answer whatever was asked before), no
+/// allocation, no logging, never panics. Costs one `face_pose`.
+pub fn mask_ready(
+    track: &FaceTrack,
+    landmarks: &[MeshPoint; MESH_POINTS],
+    size: FrameSize,
+) -> Readiness {
+    let detected = matches!(track.observation(), Observation::Detected(_));
+    verdict(Measures {
+        score: detected.then_some(track.score()),
+        pose_eye_distance: crate::eye_distance_px(landmarks),
+        smaller_eye_distance: eye_distances(track, landmarks).map(|(d, l)| d.min(l)),
+        error: five_point_error(track, landmarks),
+        yaw: crate::face_pose(landmarks, size)
+            .ok()
+            .and_then(|pose| yaw_against_ray(&pose)),
+    })
+}
+
+/// The five numbers [`mask_ready`] decides on, each `None` where it could
+/// not be had (`score` for a predicted track, `yaw` for a failed pose).
+#[derive(Clone, Copy)]
+pub(crate) struct Measures {
+    /// The detector's score of this frame.
+    pub(crate) score: Option<f32>,
+    /// [`crate::eye_distance_px`]: the pose's eye-corner distance.
+    pub(crate) pose_eye_distance: Option<f32>,
+    /// The smaller of [`eye_distances`]' two: the five-point error's own
+    /// normaliser (n in the rules below).
+    pub(crate) smaller_eye_distance: Option<f32>,
+    /// [`five_point_error`].
+    pub(crate) error: Option<f32>,
+    /// [`yaw_against_ray`], signed.
+    pub(crate) yaw: Option<f32>,
+}
+
+/// The gate's form on its measures: keep = score, pose, n >= `N_FLOOR`,
+/// error <= `FM_KEEP`, |yaw| <= `YAW_KEEP`; start = keep and the stricter
+/// bounds.
+pub(crate) fn verdict(m: Measures) -> Readiness {
+    let yaw = m.yaw.map(f32::abs);
+    let ready = at_least(m.score, SCORE_MIN)
+        && at_least(m.pose_eye_distance, MIN_EYE_DISTANCE)
+        && at_least(m.smaller_eye_distance, N_FLOOR)
+        && at_most(m.error, FM_KEEP)
+        && at_most(yaw, YAW_KEEP);
+    let ready_to_start = ready
+        && at_least(m.pose_eye_distance, EYE_START)
+        && at_least(m.smaller_eye_distance, N_START)
+        && at_most(m.error, FM_START)
+        && at_most(yaw, YAW_START);
+    Readiness {
+        ready,
+        ready_to_start,
+    }
+}
+
+fn at_least(measure: Option<f32>, bound: f32) -> bool {
+    matches!(measure, Some(v) if v.is_finite() && v >= bound)
+}
+
+fn at_most(measure: Option<f32>, bound: f32) -> bool {
+    matches!(measure, Some(v) if v.is_finite() && v <= bound)
+}
+
+// The bounds. Each came from one of the rules of slice S5's measurement
+// (issue #406; summarised in ADR-0004's amendment), named (a) to (g)
+// below, applied to the product's own measures on the in-sample clips. The
+// values of 2026-12-06 are to be recorded in ADR-0004's amendment ("Decided
+// on 2026-12-05"), until the mask's own ADR exists. No bound was chosen by
+// eye.
+
+/// The detector's score a face needs (part of the gate's base from the
+/// first form of the rules; not refitted by them).
+pub(crate) const SCORE_MIN: f32 = 0.6;
+/// Keep: the largest five-point error. Rule (a): the smallest error among
+/// refused frames turned no more than `YAW_KEEP`, less the largest per-size
+/// 95th percentile of the error's frame-to-frame change on still faces at
+/// or above the size floor (pooled over each size's runs). Decided by a
+/// three-quarter face in motion whose nose and mouth ran ahead of the
+/// landmarks.
+pub(crate) const FM_KEEP: f32 = 0.4845;
+/// Start: the largest five-point error. Rule (d): `FM_KEEP` less the
+/// largest peak-to-peak of the error over one still run at or above the
+/// size floor. Decided by a still run of a photographed face held to the
+/// camera, downscaled to 20 px between the eyes.
+pub(crate) const FM_START: f32 = 0.283;
+/// Keep: the largest turn against the ray, in degrees. Rule (b) iterated
+/// with (a) gave 54.61 (an unsure frame turned 61.07 degrees, less the
+/// turn noise of 6.46); the rule's clamp to [55, 65] raised it to 55, so
+/// this value is the clamp's, not the data's.
+pub(crate) const YAW_KEEP: f32 = 55.0;
+/// Start: the largest turn against the ray, in degrees. Rule (d)'s
+/// fallback: `YAW_KEEP` less the largest frame-to-frame change of the yaw
+/// among the slowest fifth of frame pairs turned beyond 45 degrees (no
+/// still turned stretch existed). Decided by one such pair of a turning
+/// face.
+pub(crate) const YAW_START: f32 = 48.44;
+/// Start: the pose's eye-corner distance, in pixels. Not measured by the
+/// rules: the start size of the cover policy's design and ADR-0004
+/// (rule 20), kept beside the size floor. While the floor on the smaller
+/// eye distance is 16 px it cannot bind, unless the pose's eye-corner
+/// distance is much smaller than both eye distances the error reads.
+pub(crate) const EYE_START: f32 = 13.5;
+/// Keep: the smallest of the two eye distances the error divides by, in
+/// pixels (the size floor). Rule (f) gave 15, the smallest downscaled size
+/// at which the start rule held. At 15 and at 16 every other bound is the
+/// same and only the start size differs (19.33 at 15, 17.94 at 16). 16 was
+/// chosen from a held-out measurement on clips of other people, where it
+/// started masks on slightly more frontal faces, and sooner (start share
+/// 0.955 against 0.947), at the cost of 0.4 % against 0.27 % of frontal
+/// frames under the floor; decided by the coordinator under the
+/// maintainer's delegation of 2026-12-06, to be recorded in ADR-0004's
+/// rule 20. Below the floor the detector's five points are too coarse for
+/// the error to tell a right mask from a wrong one.
+pub(crate) const N_FLOOR: f32 = 16.0;
+/// Start: the smallest of the two eye distances, in pixels. Rule (g):
+/// `N_FLOOR` plus the largest peak-to-peak of that distance over whole
+/// still tracks whose median lies within 4 px above the floor. Decided by
+/// a still face downscaled to 20 px whose detector eye points stepped
+/// between frames.
+pub(crate) const N_START: f32 = 17.94;
 
 /// The mesh points whose mean is the subject's right eye (the image's left
 /// for a camera that does not mirror): the corners 33 and 133 and six lid
