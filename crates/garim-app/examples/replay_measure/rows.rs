@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 use std::time::Duration;
 
-use garim_app::pipeline::{Limits, Status};
+use garim_app::pipeline::{Limits, NeutralCause, Status};
 use garim_core::{
     CaptureErrorKind, CaptureTime, FaceLostSetting, Fallback, PolicyOutput, Recovery, Slot, Stage,
     StageError, WholeFrameFill,
@@ -38,6 +38,10 @@ pub(crate) struct Read {
     pub(crate) fallback: Option<Fallback>,
     /// `None` for a frame of another length than the pipeline's size.
     pub(crate) tags: Option<Tags>,
+    /// Why this frame was a neutral frame with no fallback, only when the
+    /// status copy the reader took for it named this very frame
+    /// (`cause_for` in `main.rs`); `None` otherwise, never guessed.
+    pub(crate) cause: Option<NeutralCause>,
 }
 
 impl Read {
@@ -412,7 +416,7 @@ pub(crate) fn ms(duration: Duration) -> String {
 }
 
 /// One row, tab-separated: send, seen_ms, kind, policy, fallback, tag,
-/// age_ms, planned, corners, stand, regions, plans, trailing.
+/// age_ms, planned, corners, stand, regions, plans, cause, trailing.
 pub(crate) fn row_line(
     send: usize,
     record: &Record,
@@ -422,7 +426,7 @@ pub(crate) fn row_line(
 ) -> String {
     let Some(read) = record else {
         return format!(
-            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
+            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
             trailing_word(row)
         );
     };
@@ -437,14 +441,32 @@ pub(crate) fn row_line(
     };
     let [planned, stand, regions, listed] = plan_columns(row.joined, plans);
     format!(
-        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}",
+        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}\t{}",
         ms(read.seen_at),
         kind_word(row.kind),
         policy_word(read.policy),
         fallback_word(read.fallback),
         corners_word(row.corners),
+        read.cause.map_or("-", cause_word),
         trailing_word(row)
     )
+}
+
+/// The word a row and the totals print for a cause. Exhaustive, so a cause
+/// the product adds fails the build here until it has a word.
+pub(crate) fn cause_word(cause: NeutralCause) -> &'static str {
+    match cause {
+        NeutralCause::StartUp => "start-up",
+        NeutralCause::NewFeed => "new-feed",
+        NeutralCause::AfterSendError => "after-send-error",
+        NeutralCause::TooOldAtOutputLimit => "too-old-output-limit",
+        NeutralCause::TooOldAtHoldBound => "too-old-hold-bound",
+        NeutralCause::HoldEnded => "hold-ended",
+        NeutralCause::NoPairInTime => "no-pair-in-time",
+        NeutralCause::CaptureTimeout => "capture-timeout",
+        NeutralCause::CaptureError => "capture-error",
+        NeutralCause::CoverUnavailable => "cover-unavailable",
+    }
 }
 
 /// How many corners read: `-` where the tag is not read, `?` where they
@@ -652,6 +674,7 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
         out.push_str(FAULT_CAVEATS);
     }
     out.push_str(CAVEATS);
+    cause_column_lines(out);
 }
 
 /// What the run does not measure exactly, and what it disturbs.
@@ -665,7 +688,7 @@ const CAVEATS: &str = "\
 # inexact: late at the take is not recorded
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
-# disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
+# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies timing on the ring line covers the ring copy only, and the totals count the extra status copies as cause waits
 # disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call
 # a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
@@ -673,8 +696,6 @@ const CAVEATS: &str = "\
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # a capture timeout makes the policy drop the hold and every face's mask state; a frame with no face detected or held plans neutral for one grace period from the next processed frame; it fires when the next delivery comes more than the capture timeout after the inference thread finished the frame before, and once more for each further capture timeout
 # capture timeouts before the first delivery come from the tool's start, and those after the last delivery from the tool's end wait (the capture stays open), not from the clip
-# a neutral row with no fallback has one of these causes, which the row does not tell apart: start-up; the neutral owed after a new feed or after a send error; a pair too old when taken; the end of a hold at the hold bound; the wait timing out at the output limit; a capture timeout, a capture error, the closed feed; a cover that cannot be built or is in back-off; only a frame that turned late while drawn is named (cover-failed/output/retry)
-# a neutral row the policy planned prints neutral-policy; a plan that compose refused prints its own word; neither is in this list
 # plans column: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
 # detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
@@ -685,8 +706,27 @@ const CAVEATS: &str = "\
 # faces: drawn mask in this row, or drawn mask in the last live row before the stand and still present; this is the policy's count unless a live plan was not sent or a held face lost its track id
 # after send <p> at <ms>: the last live frame sent before the stand (a live row whose plan asked a stand is not one), and its frame's capture time in ms since the run's start; the policy counts its bound from its last live plan, which is this frame or a later one that was not sent, so a stand may run past <p>'s capture time plus the bound, never end before it
 # not before: the stand request's time on the stand's first and last row, in ms since the run's start on the capture clock, <0 before it, - for a plan without a request; the policy moves it on almost every frame of a stand
-# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
+# cause: why a neutral row with no fallback was sent, as the pipeline's status named that very frame: start-up (the loop's first frame), new-feed (owed after a start that opened a new feed), after-send-error (owed after a failed send), too-old-output-limit (a pair older than the output limit when taken, whose plan may show a kept frame or was made under other settings), too-old-hold-bound (any other pair older than the hold bound when taken), hold-ended (the frame sent again reached the hold bound), no-pair-in-time (no pair within the output limit and nothing to send again), capture-timeout (the pair's frame is the capture's timeout), capture-error (any other capture error, the closed feed's included), cover-unavailable (the cover cannot be built or is in back-off); a frame that turned late while drawn has the fallback cover-failed/output/retry and no cause
+# a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints its own word: both have a fallback and no cause
 ";
+
+/// The last header lines: what the cause column promises, which names the
+/// reader's bound, then the column names.
+fn cause_column_lines(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# cause column: a word is exact (the status copy the reader took for that row named that very sent frame); \
+         - on a neutral row with fallback - means the copy no longer held, or after {} copies more did not yet hold, \
+         that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes \
+         come from the final status, not from the reader; with --frames a t line (t, a tab, seen_ms) follows the f \
+         lines for each row named capture-timeout, so the t lines can be fewer than the capture-timeout count when \
+         rows went unnamed",
+        crate::CAUSE_TRIES
+    );
+    out.push_str(
+        "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing\n",
+    );
+}
 
 /// The landmark stage's counters, and the gate's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -910,6 +950,9 @@ pub(crate) struct Totals<'a> {
     /// The ring's own count of records it no longer holds, read or not.
     pub(crate) ring_overwritten: u64,
     pub(crate) copies: Copies,
+    /// Status copies the reader took beyond one per row, waiting for a copy
+    /// that counted the row.
+    pub(crate) cause_waits: u64,
     pub(crate) counts: Counts,
     pub(crate) stopped: Option<StageError>,
     pub(crate) calls: Calls,
@@ -955,6 +998,12 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
         out,
         run.status.capture_timeouts,
         run.feed.timeouts_at_last_delivery,
+    );
+    let causes = NeutralCause::ALL.map(|cause| run.status.neutral_causes.of(cause));
+    let _ = writeln!(
+        out,
+        "{}",
+        neutral_causes_line(causes, run.records, run.cause_waits)
     );
     counts_totals(out, run);
     slept_totals(out, &run.slept);
@@ -1040,6 +1089,38 @@ fn capture_timeouts_totals(out: &mut String, total: u64, at_last_delivery: Optio
         ),
         None => writeln!(out, "# capture timeouts: {total} (no frame delivered)"),
     };
+}
+
+/// The final status's count of each cause (`counts`, in
+/// `NeutralCause::ALL`'s order), then how many of the bare neutral rows
+/// read have a cause word, the reader's extra status copies, and the number
+/// of `t` lines (rows named `capture-timeout`). A bare row is one sent for
+/// the first time, neutral with no fallback: the frames the status counts
+/// by cause, so with no record overwritten the two totals agree.
+pub(crate) fn neutral_causes_line(
+    counts: [u64; 10],
+    records: &[Record],
+    cause_waits: u64,
+) -> String {
+    let words: Vec<String> = NeutralCause::ALL
+        .iter()
+        .zip(counts)
+        .map(|(cause, count)| format!("{} {count}", cause_word(*cause)))
+        .collect();
+    let read = || records.iter().flatten();
+    let bare = read()
+        .filter(|read| {
+            !read.resent && read.policy == PolicyOutput::Neutral && read.fallback.is_none()
+        })
+        .count();
+    let named = read().filter(|read| read.cause.is_some()).count();
+    let timeouts = read()
+        .filter(|read| read.cause == Some(NeutralCause::CaptureTimeout))
+        .count();
+    format!(
+        "# neutral causes: {}; rows named {named} of {bare} bare neutral rows read; cause waits {cause_waits}; t lines {timeouts}",
+        words.join(", ")
+    )
 }
 
 fn counts_totals(out: &mut String, run: &Totals<'_>) {
@@ -1303,6 +1384,7 @@ pub(crate) mod tests {
             policy,
             fallback: None,
             tags: Some(tags),
+            cause: None,
         }
     }
 
@@ -1359,10 +1441,19 @@ pub(crate) mod tests {
             self.records.push(Some(sent));
         }
 
+        /// A bare neutral row whose status copy named `cause`.
+        fn named(&mut self, cause: NeutralCause, seen: u64) {
+            self.bare(PolicyOutput::Neutral, None, seen);
+            if let Some(Some(read)) = self.records.last_mut() {
+                read.cause = Some(cause);
+            }
+        }
+
         pub(crate) fn again(&mut self) {
             let last = self.records.last().cloned().flatten();
             self.records.push(last.map(|read| Read {
                 resent: true,
+                cause: None,
                 ..read
             }));
         }
@@ -1623,7 +1714,113 @@ pub(crate) mod tests {
         assert_eq!((field(&line, 5), field(&line, 6)), ("-", "-"));
         assert_eq!((field(&line, 7), field(&line, 8)), ("1", "-"));
         let line = run.line(0);
-        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 6]);
+        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 7]);
+    }
+
+    #[test]
+    fn cause_word_names_every_cause_once() {
+        let words = NeutralCause::ALL.map(cause_word);
+        assert_eq!(
+            words,
+            [
+                "start-up",
+                "new-feed",
+                "after-send-error",
+                "too-old-output-limit",
+                "too-old-hold-bound",
+                "hold-ended",
+                "no-pair-in-time",
+                "capture-timeout",
+                "capture-error",
+                "cover-unavailable",
+            ]
+        );
+        let mut unique = words.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), NeutralCause::ALL.len());
+    }
+
+    #[test]
+    fn a_row_prints_its_cause_before_trailing() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 90);
+        run.named(NeutralCause::CaptureTimeout, 100);
+        assert_eq!(
+            run.line(1),
+            "1\t100.0\tneutral\tneutral\t-\t-\t-\t-\t-\t-\t-\t-\tcapture-timeout\ttrailing"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_cause_prints_a_dash() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 90);
+        run.bare(PolicyOutput::Neutral, None, 100);
+        run.named(NeutralCause::StartUp, 110);
+        run.again();
+        assert_eq!(field(&run.line(0), 12), "-");
+        assert_eq!(field(&run.line(1), 12), "-");
+        // A frame sent again does not inherit the cause of the frame it
+        // repeats: the status names only the frame it counted.
+        assert_eq!(field(&run.line(3), 12), "-");
+    }
+
+    #[test]
+    fn a_lost_row_has_as_many_columns_as_a_read_row() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 90);
+        run.records.push(None);
+        let (read, lost) = (run.line(0), run.line(1));
+        assert_eq!(read.split('\t').count(), 14);
+        assert_eq!(lost.split('\t').count(), 14);
+        assert_eq!(field(&lost, 12), "-");
+    }
+
+    /// Distinct counts, so the order of the ten shows.
+    const COUNTS: [u64; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+    #[test]
+    fn the_neutral_causes_line_prints_all_ten_in_order_and_the_rows_named() {
+        let mut run = Run::new();
+        run.named(NeutralCause::StartUp, 0);
+        run.composed(COVERED, Some(0), 0, 10);
+        run.named(NeutralCause::CaptureTimeout, 20);
+        run.again();
+        run.bare(PolicyOutput::Neutral, None, 30);
+        run.bare(PolicyOutput::Neutral, Some(Fallback::NeutralPolicy), 40);
+        run.records.push(None);
+        assert_eq!(
+            neutral_causes_line(COUNTS, &run.records, 7),
+            "# neutral causes: start-up 1, new-feed 2, after-send-error 3, too-old-output-limit 4, \
+             too-old-hold-bound 5, hold-ended 6, no-pair-in-time 7, capture-timeout 8, capture-error 9, \
+             cover-unavailable 10; rows named 2 of 3 bare neutral rows read; cause waits 7; t lines 1"
+        );
+    }
+
+    #[test]
+    fn the_bare_rows_read_equal_the_status_total_when_no_row_was_overwritten() {
+        // Three bare neutral frames counted by the status, one of them sent
+        // again (a send again is not counted by cause), one neutral frame
+        // with a fallback (not bare), one live frame.
+        let mut counts = [0; 10];
+        counts[NeutralCause::ALL.len() - 1] = 1;
+        counts[0] = 2;
+        let mut run = Run::new();
+        run.named(NeutralCause::StartUp, 0);
+        run.again();
+        run.composed(COVERED, Some(0), 0, 10);
+        run.bare(PolicyOutput::Neutral, None, 20);
+        run.named(NeutralCause::CoverUnavailable, 30);
+        run.bare(PolicyOutput::Neutral, Some(Fallback::NeutralPolicy), 40);
+        let total: u64 = counts.iter().sum();
+        let line = neutral_causes_line(counts, &run.records, 0);
+        assert!(
+            line.contains(&format!(
+                "; rows named 2 of {total} bare neutral rows read;"
+            )),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1651,7 +1848,7 @@ pub(crate) mod tests {
         assert_eq!(rows[1].kind, Kind::Lost);
         let line = run.line(1);
         assert_eq!(field(&line, 2), "lost");
-        assert_eq!(line.split('\t').count(), 13);
+        assert_eq!(line.split('\t').count(), 14);
         assert_eq!(
             run.verdict(),
             "# NOT VALID: 1 records were overwritten before they were read"
@@ -1787,7 +1984,7 @@ pub(crate) mod tests {
             .record(1, 4, answer(true, true), Some(CropSource::Tracked));
         assert_eq!(
             run.line(0),
-            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-"
+            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-\t-"
         );
         run.verdicts = Verdicts::with_frames(10);
         // A gate call that had no run to pair with has a verdict and no
@@ -2210,7 +2407,7 @@ pub(crate) mod tests {
             .position(|line| line.starts_with("# a capture timeout "))
             .unwrap();
         assert_eq!(
-            lines[at..at + 4],
+            lines[at..at + 2],
             [
                 "# a capture timeout makes the policy drop the hold and every face's mask state; \
                  a frame with no face detected or held plans neutral for one grace period from the next processed frame; \
@@ -2218,15 +2415,41 @@ pub(crate) mod tests {
                  finished the frame before, and once more for each further capture timeout",
                 "# capture timeouts before the first delivery come from the tool's start, and those after the last \
                  delivery from the tool's end wait (the capture stays open), not from the clip",
-                "# a neutral row with no fallback has one of these causes, which the row does not tell apart: \
-                 start-up; the neutral owed after a new feed or after a send error; a pair too old when taken; \
-                 the end of a hold at the hold bound; the wait timing out at the output limit; \
-                 a capture timeout, a capture error, the closed feed; a cover that cannot be built or is in back-off; \
-                 only a frame that turned late while drawn is named (cover-failed/output/retry)",
-                "# a neutral row the policy planned prints neutral-policy; \
-                 a plan that compose refused prints its own word; neither is in this list",
             ]
         );
+        assert!(!text.contains("which the row does not tell apart"));
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("# cause: "))
+            .unwrap();
+        assert_eq!(
+            lines[at..at + 4],
+            [
+                "# cause: why a neutral row with no fallback was sent, as the pipeline's status named that very \
+                 frame: start-up (the loop's first frame), new-feed (owed after a start that opened a new feed), \
+                 after-send-error (owed after a failed send), too-old-output-limit (a pair older than the output \
+                 limit when taken, whose plan may show a kept frame or was made under other settings), \
+                 too-old-hold-bound (any other pair older than the hold bound when taken), hold-ended (the frame \
+                 sent again reached the hold bound), no-pair-in-time (no pair within the output limit and nothing \
+                 to send again), capture-timeout (the pair's frame is the capture's timeout), capture-error (any \
+                 other capture error, the closed feed's included), cover-unavailable (the cover cannot be built or \
+                 is in back-off); a frame that turned late while drawn has the fallback cover-failed/output/retry \
+                 and no cause",
+                "# a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints \
+                 its own word: both have a fallback and no cause",
+                "# cause column: a word is exact (the status copy the reader took for that row named that very \
+                 sent frame); - on a neutral row with fallback - means the copy no longer held, or after 1000 \
+                 copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is \
+                 the only value; the totals' neutral causes come from the final status, not from the reader; with \
+                 --frames a t line (t, a tab, seen_ms) follows the f lines for each row named capture-timeout, so \
+                 the t lines can be fewer than the capture-timeout count when rows went unnamed",
+                "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing",
+            ]
+        );
+        // Every cause word is in the legend.
+        for cause in NeutralCause::ALL {
+            assert!(lines[at].contains(&format!(" {} (", cause_word(cause))));
+        }
     }
 
     #[test]
@@ -2238,7 +2461,8 @@ pub(crate) mod tests {
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
             "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call",
-            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
+            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing\n",
+            "# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies timing on the ring line covers the ring copy only, and the totals count the extra status copies as cause waits\n",
         ] {
             assert!(text.contains(fact), "{fact}");
         }
@@ -2748,6 +2972,7 @@ pub(crate) mod tests {
             "# stand: ",
             "# stands:",
             "# capture timeouts:",
+            "# neutral causes:",
             "# frame totals:",
             "# crops:",
             "# faults:",
