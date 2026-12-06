@@ -17,7 +17,11 @@ use thiserror as _;
 mod artwork;
 mod blur;
 mod frame_cover;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod hooks;
 mod kept;
+mod mask_draw;
 mod mask_geometry;
 mod mosaic;
 mod placement;

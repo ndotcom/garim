@@ -9,6 +9,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The mask's draw on a synthetic mask for this crate's tests, benchmarks
+# and allocation test (`garim_render::hooks`). Only `[dev-dependencies]` may
+# enable it; CI and a convention test in garim-core check.
+test-hooks = []
+
 [dependencies]
 garim-core.workspace = true
 thiserror.workspace = true
@@ -18,6 +24,9 @@ tracing.workspace = true
 # `test-support` for `run_cover`, `fake_plan` and the byte check; only a
 # dev-dependency may enable it (ADR-0007).
 garim-core = { workspace = true, features = ["test-support"] }
+# The crate itself with `test-hooks`, so the mask's tests, the allocation
+# test and the benchmarks run in a plain `cargo nextest run`.
+garim-render = { workspace = true, features = ["test-hooks"] }
 insta.workspace = true
 proptest.workspace = true
 criterion.workspace = true

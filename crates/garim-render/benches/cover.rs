@@ -361,5 +361,53 @@ fn covers(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, covers, mask_hold);
+/// A pose turned by `yaw` (sine, cosine given) at `translation`.
+fn mask_pose((sin, cos): (f32, f32), translation: [f32; 3]) -> garim_core::FacePose {
+    let rotation = [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]];
+    garim_core::FacePose::new(rotation, translation, 1.0).unwrap()
+}
+
+/// The 3D mask's draw (`mask_draw/`) through `hooks::MaskBench`, on the
+/// synthetic mask (4,096 triangles; no drawing of a face) over the
+/// pattern. At 22 cm the synthetic mask covers about the 38,000 pixels of
+/// a near face at 720p; at 8.6 cm about 250,000.
+fn mask_draw(c: &mut Criterion) {
+    let ahead = (0.0, 1.0);
+    let cases = [
+        ("720p_near_face", vec![mask_pose(ahead, [0.0, 0.0, -22.0])]),
+        (
+            "720p_two_near_faces",
+            vec![
+                mask_pose(ahead, [-8.0, 0.0, -22.0]),
+                mask_pose(ahead, [8.0, 0.0, -22.0]),
+            ],
+        ),
+        ("720p_close_face", vec![mask_pose(ahead, [0.0, 0.0, -8.6])]),
+        (
+            "720p_turned_60",
+            vec![mask_pose((0.866_025_4, 0.5), [0.0, 0.0, -22.0])],
+        ),
+    ];
+    let mut group = c.benchmark_group("mask_draw");
+    for (name, poses) in cases {
+        let mut bench = garim_render::hooks::MaskBench::new(size()).unwrap();
+        let mut out = pattern(size());
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(bench.draw(&poses, &mut out.frame_mut()).unwrap()));
+        });
+    }
+    let mut bench = garim_render::hooks::MaskBench::without_cords(size()).unwrap();
+    let mut out = pattern(size());
+    let near = [mask_pose(ahead, [0.0, 0.0, -22.0])];
+    group.bench_function("720p_near_face_no_cords", |b| {
+        b.iter(|| black_box(bench.draw(&near, &mut out.frame_mut()).unwrap()));
+    });
+    let close = [mask_pose(ahead, [0.0, 0.0, -8.6])];
+    group.bench_function("720p_close_face_no_cords", |b| {
+        b.iter(|| black_box(bench.draw(&close, &mut out.frame_mut()).unwrap()));
+    });
+    group.finish();
+}
+
+criterion_group!(benches, covers, mask_hold, mask_draw);
 criterion_main!(benches);

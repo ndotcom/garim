@@ -12,9 +12,12 @@ photograph, drawing or picture of a person is used.
 | Ramps | `tests/covers/strong_blur.rs` | Linear ramps per channel |
 | Benchmark frame | `benches/cover.rs` | The same kind of gradient-xor-hash pattern at 1280x720 |
 | Whole-frame pictures | `cover_picture` in `tests/covers/common.rs`, its callers in `tests/covers/whole_frame.rs`, `failure_modes.rs` and `goldens.rs`; `artwork_with_picture` in `tests/alloc.rs`; `picture` in `benches/cover.rs` | Flat quadrants, grey steps, two-colour blocks, gradients with a grid and a diagonal; no photograph |
+| Synthetic 3D mask | `synthetic` in `src/hooks.rs` (and the same formulas in `tools/mask_emulation.py`); hand-built quads in `src/mask_draw/tests.rs` | A strip of 12 x 6 cm bent about both axes whose end folds back behind itself, four straight cords, and maps made of integer patterns; every position an integer over 2^16 cm. No mesh or map of Garim's real mask, no drawing of a face |
+| Mask emulation exports | `tools/mask_emulation.py` (Python standard library only), written to `mask_emulation/` | `pose0.bgra` to `pose4.bgra`: the synthetic 3D mask drawn at five poses into 64x64 frames over a flat background by an independent emulation (B, G, R and a byte of coverage and cord flags); `poses.txt`: those poses as `f32` bit patterns. Generated; regenerate with the command in the script's header |
 | Synthetic artwork | `two_colour`, `grey_ramp`, `solid` and `picture` in `tests/covers/common.rs`; `artwork` in `tests/alloc.rs` and `benches/cover.rs` | Pictures made of a few flat colours, a diagonal split, grey ramps and gradients, some with a transparent corner or border; no drawing of a face |
 
 The golden images under `tests/snapshots/` (`*.snap.pam`, binary PAM,
 160x90) are the cover's output for the pattern, the synthetic artwork
-and the synthetic whole-frame picture;
+and the synthetic whole-frame picture, and (`mask_drawn_*`) the
+synthetic 3D mask drawn over the pattern;
 they hold no other input.

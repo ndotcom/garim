@@ -418,3 +418,36 @@ fn mask_hold_allocates_nothing() {
     });
     assert_eq!(counted, 0, "the size refusal");
 }
+
+#[test]
+fn mask_draw_allocates_nothing_after_the_scratch_is_built() {
+    // Prepare and draw, one and two masks, turned and partly outside, and
+    // a frame of another size refused; all through `hooks::MaskBench`.
+    let size = FrameSize::new(320, 180).unwrap();
+    let mut bench = garim_render::hooks::MaskBench::new(size).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+    let mut small = FrameBuffer::new(PixelFormat::Bgra8, FrameSize::new(160, 90).unwrap()).unwrap();
+    let frontal = garim_core::FacePose::new(
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [0.0, 0.0, -20.0],
+        1.0,
+    )
+    .unwrap();
+    let turned = garim_core::FacePose::new(
+        [[0.6, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 0.6]],
+        [9.0, 1.0, -25.0],
+        1.0,
+    )
+    .unwrap();
+    let counted = allocations_in(|| {
+        assert!(bench.draw(&[frontal], &mut out.frame_mut()).unwrap() > 0);
+        assert!(
+            bench
+                .draw(&[turned, frontal], &mut out.frame_mut())
+                .unwrap()
+                > 0
+        );
+        assert!(bench.draw(&[frontal], &mut small.frame_mut()).is_err());
+    });
+    assert_eq!(counted, 0);
+}

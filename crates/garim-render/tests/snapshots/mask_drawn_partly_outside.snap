@@ -1,0 +1,6 @@
+---
+source: crates/garim-render/tests/mask_draw.rs
+expression: pam(&mut out)
+extension: pam
+snapshot_kind: binary
+---

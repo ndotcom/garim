@@ -24,12 +24,13 @@
     not(test),
     expect(
         dead_code,
-        reason = "first callers: the mask's rasteriser and the mask-ready gate's inside test"
+        reason = "callers: the mask's draw (`mask_draw`, reached by D5) and the mask-ready gate's inside test"
     )
 )]
 
 use garim_core::{CAMERA_TAN_HALF_FOV, FacePose, FrameSize, PixelPoint, project};
 
+pub(crate) mod raster;
 #[cfg(test)]
 mod tests;
 
@@ -202,13 +203,38 @@ struct Fragment {
 }
 
 /// A non-degenerate triangle ordered so that its doubled area on the grid
-/// is positive (b and c swapped, with their depths, when it was negative).
+/// is positive (b and c swapped, with their depths, when it was negative),
+/// set up once for evaluation at many samples: the inside test and the
+/// depth take the three edge values, which the point query computes per
+/// sample ([`Triangle::edges`]) and the rasteriser steps along a row; both
+/// are the same exact integers, so both paths give the same bits.
+#[derive(Clone, Copy)]
 struct Triangle {
     v: [Snapped; 3],
     area: i64,
+    /// Per edge (b -> c, c -> a, a -> b), the change of its value per grid
+    /// unit in x and in y.
+    step_x: [i64; 3],
+    step_y: [i64; 3],
+    /// Per edge, whether a zero value admits the sample (a top or left
+    /// edge).
+    zero_admits: [bool; 3],
 }
 
 impl Triangle {
+    /// The set-up of `v`, already oriented to positive area.
+    fn new(v: [Snapped; 3]) -> Triangle {
+        let [a, b, c] = v;
+        let edges = [(b, c), (c, a), (a, b)];
+        Triangle {
+            v,
+            area: edge(a, b, grid(c)),
+            step_x: edges.map(|(from, to)| -(i64::from(to.y) - i64::from(from.y))),
+            step_y: edges.map(|(from, to)| i64::from(to.x) - i64::from(from.x)),
+            zero_admits: edges.map(|(from, to)| admits_zero(from, to)),
+        }
+    }
+
     /// The edge values of `s` against b -> c, c -> a and a -> b: the
     /// weights of a, b and c.
     fn edges(&self, s: [i64; 2]) -> [i64; 3] {
@@ -216,19 +242,30 @@ impl Triangle {
         [edge(b, c, s), edge(c, a, s), edge(a, b, s)]
     }
 
-    /// The top-left rule as a comparison: inside when every edge value is
-    /// positive, or zero on a top or left edge.
-    fn contains(&self, s: [i64; 2]) -> bool {
-        let [a, b, c] = self.v;
-        let [wa, wb, wc] = self.edges(s);
-        holds(wa, b, c) && holds(wb, c, a) && holds(wc, a, b)
+    /// The top-left rule as a comparison on the edge values `e` of a
+    /// sample: inside when every edge value is positive, or zero on a top
+    /// or left edge.
+    fn inside(&self, e: [i64; 3]) -> bool {
+        e.iter()
+            .zip(self.zero_admits)
+            .all(|(&e, zero)| e > 0 || (e == 0 && zero))
     }
 
-    /// The screen-space affine depth at `s`, clamped to the vertices'
-    /// depths.
+    /// [`Triangle::inside`] at grid point `s`.
+    fn contains(&self, s: [i64; 2]) -> bool {
+        self.inside(self.edges(s))
+    }
+
+    /// The screen-space affine depth at grid point `s`, clamped to the
+    /// vertices' depths.
     fn depth(&self, s: [i64; 2]) -> f32 {
+        self.depth_from(self.edges(s))
+    }
+
+    /// The depth from the edge values `e` of a sample.
+    fn depth_from(&self, e: [i64; 3]) -> f32 {
         let [a, b, c] = self.v;
-        let [wa, wb, wc] = self.edges(s);
+        let [wa, wb, wc] = e;
         let depth =
             (wa as f32 * a.depth + wb as f32 * b.depth + wc as f32 * c.depth) / self.area as f32;
         let low = a.depth.min(b.depth).min(c.depth);
@@ -256,12 +293,12 @@ fn edge(a: Snapped, b: Snapped, s: [i64; 2]) -> i64 {
     (i64::from(b.x) - ax) * (s[1] - ay) - (i64::from(b.y) - ay) * (s[0] - ax)
 }
 
-/// Whether edge value `e` of the oriented edge `from -> to` admits the
+/// Whether a zero edge value of the oriented edge `from -> to` admits the
 /// sample. With y down and positive area: a top edge is horizontal going
 /// right, a left edge goes up.
-fn holds(e: i64, from: Snapped, to: Snapped) -> bool {
+fn admits_zero(from: Snapped, to: Snapped) -> bool {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
-    e > 0 || (e == 0 && ((dy == 0 && dx > 0) || dy < 0))
+    (dy == 0 && dx > 0) || dy < 0
 }
 
 /// `v` on the 1/256 grid, ties away from zero (`f32::round`; the
@@ -449,11 +486,7 @@ impl<'m, 'b> PosedMask<'m, 'b> {
             Facing::Back => [a, b, c],
             Facing::Degenerate => return None,
         };
-        let [a, b, c] = v;
-        Some(Triangle {
-            v,
-            area: edge(a, b, grid(c)),
-        })
+        Some(Triangle::new(v))
     }
 
     /// For each sample, the nearest fragment over the triangles holding it,
