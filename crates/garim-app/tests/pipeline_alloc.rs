@@ -246,6 +246,28 @@ fn the_loop_allocates_nothing_per_frame_while_a_face_is_masked_and_while_the_pic
     assert_no_allocation_between_readings(&harness);
 }
 
+/// The ready face's first landmark run is on frame 4, so on every counted
+/// frame the real gate runs whole, its pose included, and the face is
+/// masked.
+#[test]
+fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
+    let mut harness = Setup {
+        counter: Some(thread_allocations),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    harness.next();
+    for n in 1..=LAST {
+        harness.send(n, 100 * u64::from(n));
+    }
+    for n in WARM..=LAST {
+        assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "frame {n}");
+        let masked = [RegionDraw::Mask(Slot::First)];
+        assert_eq!(harness.cover.draws(n), masked, "frame {n}");
+    }
+    assert_no_allocation_between_readings(&harness);
+}
+
 /// Both failure branches that do not close fall inside the counted window
 /// (frames `WARM` to 18): frame 6's run fails with `Retry` (counted,
 /// neutral); frames 7 to 16 give landmarks; frame 17, more than 30 s after

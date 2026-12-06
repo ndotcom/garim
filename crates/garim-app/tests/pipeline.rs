@@ -2360,6 +2360,7 @@ impl Detect for Gated {
         }
         let faces = match (self.script)(n) {
             Step::Faces(faces) | Step::Hold(faces) => faces,
+            Step::Detected(_) => unreachable!("the gated scripts give boxes"),
             Step::Fail(error) => return Err(error),
             Step::Panic => panic!("scripted detector panic"),
         };
@@ -5294,4 +5295,105 @@ fn a_stood_frame_is_never_sent_again_behind_a_hung_landmark_run() {
     harness.landmarker.wait_held(1);
     let (sent, resent) = harness.next_resent();
     assert!(!resent && is_neutral(&sent), "{sent:?}");
+}
+
+// The product's gate inside the loop: `GateStep::Real` answers as
+// `garim_vision::mask_ready`, which `MaskReady` gives in the product (its
+// unit test pins that), on frontal faces from `garim_vision`'s generator
+// whose measures `GeneratedFace::generate` asserts before each loop starts.
+// Each frame's face is checked by its own box; the gate's answers are read
+// from its per-frame record and the plans from the cover's probe.
+
+/// Sends the start-up frame and frames 1 to `last`, frame `n` showing
+/// `faces[which(n)]`, each with no bare pixel in that face's box.
+fn sent_covered(
+    harness: &mut Harness,
+    faces: &[&GeneratedFace],
+    which: fn(u32) -> usize,
+    last: u32,
+) {
+    harness.next();
+    for n in 1..=last {
+        let sent = harness.send(n, time_of(n));
+        let face = faces[which(n)].rect;
+        assert!(covered(&sent, n, face), "frame {n}: {sent:?}");
+    }
+}
+
+/// The gate's recorded answers for frames 1 to `last`.
+fn verdicts_through(harness: &Harness, last: u32) -> Vec<Verdict> {
+    (1..=last).map(|n| harness.gate.verdict(n)).collect()
+}
+
+/// The last frame the gate tests below send.
+const REAL_LAST: u32 = 8;
+
+/// Frames before [`FIRST_RUN`] have no landmarks, so the gate is not asked.
+fn not_asked_before_the_first_run(harness: &Harness) {
+    for n in 1..FIRST_RUN {
+        assert_eq!(harness.gate.verdict(n), Verdict::NotAsked, "frame {n}");
+    }
+}
+
+#[test]
+fn the_real_gate_masks_a_plausible_face_and_blurs_one_it_refuses() {
+    let cases = [
+        (&READY_FACE, RegionDraw::Mask(Slot::First)),
+        (&REFUSED_FACE, RegionDraw::Blur),
+    ];
+    for (face, draw) in cases {
+        let faces = [face];
+        let mut harness = real_gate_setup(&faces, |_| 0).start();
+        sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
+        not_asked_before_the_first_run(&harness);
+        for n in FIRST_RUN..=REAL_LAST {
+            assert_eq!(harness.gate.verdict(n), face.verdict, "frame {n}");
+            assert_eq!(harness.cover.draws(n), [draw], "frame {n}");
+        }
+    }
+}
+
+#[test]
+fn the_real_gate_never_starts_a_mask_on_a_face_that_may_only_keep_one() {
+    let faces = [&KEEP_ONLY_FACE];
+    let mut harness = real_gate_setup(&faces, |_| 0).start();
+    sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
+    not_asked_before_the_first_run(&harness);
+    for n in FIRST_RUN..=REAL_LAST {
+        assert_eq!(harness.gate.verdict(n), Verdict::KeepOnly, "frame {n}");
+    }
+    for n in 1..=REAL_LAST {
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+}
+
+/// The face of frame `n` in the test below: the ready face up to its
+/// first landmark run, the keep-only face after.
+fn ready_then_keep_only(n: u32) -> usize {
+    usize::from(n > FIRST_RUN)
+}
+
+/// The gate answers keep-only from the first frame after the change, with
+/// no settling frame: the detector's eye distance, which changes at once
+/// (21 to 17 px, whole pixels), alone puts the face under the start floor
+/// while the landmarks pass the follower's smoothing, and the five-point
+/// error stays inside the keep bound meanwhile.
+#[test]
+fn the_real_gate_keeps_a_mask_through_frames_that_could_not_start_one() {
+    const LAST: u32 = 12;
+    let faces = [&READY_FACE, &KEEP_ONLY_FACE];
+    let mut harness = real_gate_setup(&faces, ready_then_keep_only).start();
+    sent_covered(&mut harness, &faces, ready_then_keep_only, LAST);
+    let verdicts = verdicts_through(&harness, LAST);
+    let mut want = vec![Verdict::NotAsked; FIRST_RUN as usize - 1];
+    want.push(Verdict::ReadyToStart);
+    want.resize(LAST as usize, Verdict::KeepOnly);
+    assert_eq!(verdicts, want);
+    let track = harness.cover.first_track(FIRST_RUN);
+    assert!(track.is_some());
+    for n in FIRST_RUN..=LAST {
+        let masked = [RegionDraw::Mask(Slot::First)];
+        assert_eq!(harness.cover.draws(n), masked, "frame {n}: {verdicts:?}");
+        assert_eq!(harness.cover.first_track(n), track, "frame {n}");
+    }
 }

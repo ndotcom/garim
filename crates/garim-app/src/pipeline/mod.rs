@@ -105,16 +105,7 @@ pub trait Landmarks {
     fn frame_done(&mut self);
 }
 
-/// Whether a face's mask may be shown: a [`MaskGate`]'s answer for one face
-/// in one frame.
-// The app's own type; `garim-vision` has none (issue #406).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Readiness {
-    /// The mask may stay on this face.
-    pub ready: bool,
-    /// The mask may be put on this face (stricter than `ready`).
-    pub ready_to_start: bool,
-}
+pub use garim_vision::Readiness;
 
 /// Decides, for one face that has landmarks in this frame, whether its mask
 /// may be shown. The inference thread calls it once per such face per
@@ -134,17 +125,18 @@ pub trait MaskGate {
     ) -> Readiness;
 }
 
-/// The gate that masks nothing: every face is answered not ready, and so
-/// drawn blurred.
-// The gate the product passes; the mask-ready gate is issue #406.
-pub(crate) struct NotReady;
+/// The product's gate: [`garim_vision::mask_ready`] for the face. Holds
+/// nothing.
+pub(crate) struct MaskReady;
 
-impl MaskGate for NotReady {
-    fn readiness(&self, _: &FaceTrack, _: &[MeshPoint; MESH_POINTS], _: FrameSize) -> Readiness {
-        Readiness {
-            ready: false,
-            ready_to_start: false,
-        }
+impl MaskGate for MaskReady {
+    fn readiness(
+        &self,
+        track: &FaceTrack,
+        points: &[MeshPoint; MESH_POINTS],
+        size: FrameSize,
+    ) -> Readiness {
+        garim_vision::mask_ready(track, points, size)
     }
 }
 
@@ -666,43 +658,41 @@ mod tests {
 
     use std::time::Duration;
 
-    use garim_core::{
-        FaceLandmarks, FaceTrack, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation,
-        PixelRect, TrackId,
-    };
+    use garim_core::FrameSize;
+    use garim_vision::hooks::{FaceSpec, plausible_face};
 
-    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, NotReady, Readiness, Shared, Slot};
+    use super::{HOLD_BOUND, InferenceState, Limits, MaskGate, MaskReady, Readiness, Shared, Slot};
 
+    /// The product's gate gives `mask_ready`'s answer for a face that may
+    /// start a mask, one that may only keep one (which a swap of the two
+    /// facts would turn) and one that may do neither: frontal faces with
+    /// 20.0, 16.2 and 14.0 px between the eyes in a 128x72 frame.
     #[test]
-    fn not_ready_answers_neither_fact() {
-        let centre = LandmarkPoint { x: 16, y: 16 };
-        let landmarks = FaceLandmarks {
-            right_eye: centre,
-            left_eye: centre,
-            nose_tip: centre,
-            mouth_right: centre,
-            mouth_left: centre,
+    fn the_product_gate_answers_as_mask_ready_does() {
+        let size = FrameSize::new(128, 72).unwrap();
+        let verdict = |ready, ready_to_start| Readiness {
+            ready,
+            ready_to_start,
         };
-        let rect = PixelRect {
-            x: 10,
-            y: 10,
-            width: 12,
-            height: 12,
-        };
-        let observation = Observation::Detected(landmarks);
-        let track = FaceTrack::new(TrackId(1), rect, 0.9, observation).unwrap();
-        let point = MeshPoint {
-            x: 16.0,
-            y: 16.0,
-            z: 0.0,
-        };
-        let size = FrameSize::new(64, 48).unwrap();
-        let answer = NotReady.readiness(&track, &[point; MESH_POINTS], size);
-        let neither = Readiness {
-            ready: false,
-            ready_to_start: false,
-        };
-        assert_eq!(answer, neither);
+        let cases = [
+            (20.0, verdict(true, true)),
+            (16.2, verdict(true, false)),
+            (14.0, verdict(false, false)),
+        ];
+        for (eye_distance, want) in cases {
+            let spec = FaceSpec {
+                yaw: 0.0,
+                pitch: 0.0,
+                roll: 0.0,
+                centre: [64.0, 36.0],
+                eye_distance,
+            };
+            let (points, track) = plausible_face(spec, size).unwrap();
+            let expected = garim_vision::mask_ready(&track, &points, size);
+            assert_eq!(expected, want, "{eye_distance} px");
+            let answer = MaskReady.readiness(&track, &points, size);
+            assert_eq!(answer, expected, "{eye_distance} px");
+        }
     }
 
     fn limits(output_limit: Duration) -> Limits {

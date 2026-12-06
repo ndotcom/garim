@@ -30,14 +30,15 @@ use garim_capture::fake::{
 };
 use garim_core::{
     CaptureTime, Cover, CoverInput, CoverMargin, CoverStyle, FaceLandmarks, FaceLostSetting,
-    FaceTrack, Frame, FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, PixelRect,
-    PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
+    FaceTrack, Frame, FrameMut, FrameSize, LandmarkPoint, MESH_POINTS, MeshPoint, Observation,
+    PixelRect, PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
 };
 use garim_render::{
     Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
+use garim_vision::hooks::{FaceSpec, eye_distances, plausible_face};
 use garim_vision::{Detection, LandmarkCrop};
 
 /// Bounds every wait; reaching it fails the test.
@@ -254,6 +255,9 @@ pub enum Step {
     Faces([Option<PixelRect>; 2]),
     /// Wait until released, then return these faces.
     Hold([Option<PixelRect>; 2]),
+    /// Return these detections as they are (a generated face's box, score
+    /// and five points).
+    Detected([Option<Detection>; 2]),
     Fail(StageError),
     Panic,
 }
@@ -299,6 +303,9 @@ pub struct Probe {
     /// Per frame number, each region's draw choice in the plan a scripted
     /// cover was handed ([`draw_code`]; 0: no region).
     draws: [[AtomicU8; 4]; 64],
+    /// Per frame number, the track of the first region of the plan a
+    /// scripted cover was handed, plus one (0: no region or no track).
+    tracks: [AtomicU64; 64],
 }
 
 /// A draw choice as one byte for [`Probe::draws`]; 0 is no region.
@@ -364,6 +371,7 @@ impl Probe {
             current: AtomicU32::new(0),
             stands: std::array::from_fn(|_| AtomicBool::new(false)),
             draws: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU8::new(0))),
+            tracks: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
 
@@ -376,6 +384,9 @@ impl Probe {
             return;
         };
         stand.store(input.stand().is_some(), Ordering::SeqCst);
+        let first = input.regions().first().and_then(|region| region.track());
+        let track = first.map_or(0, |id| u64::from(id.0) + 1);
+        self.tracks[n as usize].store(track, Ordering::SeqCst);
         let mut regions = input.regions().iter();
         for draw in draws {
             let code = regions.next().map_or(0, |region| draw_code(region.draw()));
@@ -396,6 +407,13 @@ impl Probe {
         codes
             .filter_map(|code| draw_of(code.load(Ordering::SeqCst)))
             .collect()
+    }
+
+    /// The track of the first region of frame `n`'s plan a scripted cover
+    /// was handed, if it had one.
+    pub fn first_track(&self, n: u32) -> Option<u32> {
+        let track = self.tracks[n as usize].load(Ordering::SeqCst);
+        track.checked_sub(1).map(|id| id as u32)
     }
 
     /// Records `crop` for frame `n`; past 64 crops nothing more is kept.
@@ -536,6 +554,11 @@ impl Detect for ScriptedDetector {
                 self.probe.hold();
                 faces
             }
+            Step::Detected(detections) => {
+                self.out.clear();
+                self.out.extend(detections.into_iter().flatten());
+                return Ok(&self.out);
+            }
             Step::Fail(error) => return Err(error),
             Step::Panic => panic!("scripted detector panic"),
         };
@@ -590,7 +613,13 @@ pub enum LandmarkStep {
     PanicInFrameDone,
     /// Wait until released, then present.
     Hold,
+    /// Present, with point set `k` of [`Setup::generated`] as it is, not
+    /// placed from the crop.
+    Generated(usize),
 }
+
+/// Point sets made before the loop starts, shared with the landmarker.
+pub type PointSets = Arc<Vec<[MeshPoint; MESH_POINTS]>>;
 
 /// Where the scripted landmarker puts its points, from the centre of the
 /// crop it was handed: so the crop the follower makes from them (centred on
@@ -603,6 +632,8 @@ pub struct ScriptedLandmarker {
     script: Script<LandmarkStep>,
     /// Steps for face A and face B by frame number, in place of `script`.
     faces: Option<Script<[LandmarkStep; 2]>>,
+    /// The point sets [`LandmarkStep::Generated`] names.
+    generated: PointSets,
     probe: Arc<Probe>,
     /// The frame of the last run, for `frame_done`'s step.
     current: Option<u32>,
@@ -681,6 +712,10 @@ impl Landmarks for ScriptedLandmarker {
                 self.probe.hold();
                 5.0
             }
+            LandmarkStep::Generated(k) => {
+                *out = self.generated[k];
+                return Ok(5.0);
+            }
         };
         write_points(crop, out);
         Ok(logit)
@@ -712,7 +747,44 @@ pub enum GateStep {
     Ready,
     /// `ready` alone: a mask already shown stays, none starts.
     Keep,
+    /// `garim_vision::mask_ready`'s answer for the face, as the product's
+    /// gate gives it.
+    Real,
     Panic,
+}
+
+/// What a gate answered, as one byte of [`GateRecord`]'s per-frame record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    NotAsked,
+    NotReady,
+    KeepOnly,
+    ReadyToStart,
+}
+
+impl Verdict {
+    fn of(readiness: Readiness) -> Verdict {
+        match (readiness.ready, readiness.ready_to_start) {
+            (true, true) => Verdict::ReadyToStart,
+            (true, false) => Verdict::KeepOnly,
+            // `ready_to_start` without `ready` is not an answer a gate
+            // gives; it is recorded as a refusal.
+            (false, _) => Verdict::NotReady,
+        }
+    }
+
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u8) -> Verdict {
+        match code {
+            1 => Verdict::NotReady,
+            2 => Verdict::KeepOnly,
+            3 => Verdict::ReadyToStart,
+            _ => Verdict::NotAsked,
+        }
+    }
 }
 
 /// What a [`ScriptedGate`] was asked, in fixed atomic arrays (recording
@@ -727,6 +799,9 @@ pub struct GateRecord {
     /// bits in the low half.
     calls: [AtomicU64; 128],
     count: AtomicUsize,
+    /// Per frame number below 64, the [`Verdict`] of the last answer given
+    /// in that frame; frames from 64 on are not kept.
+    verdicts: [AtomicU8; 64],
 }
 
 impl GateRecord {
@@ -735,7 +810,19 @@ impl GateRecord {
             asked: std::array::from_fn(|_| AtomicU32::new(0)),
             calls: std::array::from_fn(|_| AtomicU64::new(0)),
             count: AtomicUsize::new(0),
+            verdicts: std::array::from_fn(|_| AtomicU8::new(0)),
         })
+    }
+
+    fn answered(&self, n: u32, readiness: Readiness) {
+        if let Some(verdict) = self.verdicts.get(n as usize) {
+            verdict.store(Verdict::of(readiness).code(), Ordering::SeqCst);
+        }
+    }
+
+    /// What the gate last answered in frame `n`.
+    pub fn verdict(&self, n: u32) -> Verdict {
+        Verdict::from_code(self.verdicts[n as usize].load(Ordering::SeqCst))
     }
 
     fn note(&self, n: u32, points: &[MeshPoint; MESH_POINTS]) {
@@ -800,7 +887,7 @@ impl MaskGate for ScriptedGate {
         &self,
         track: &FaceTrack,
         points: &[MeshPoint; MESH_POINTS],
-        _size: FrameSize,
+        size: FrameSize,
     ) -> Readiness {
         let n = self.landmarker.current.load(Ordering::SeqCst);
         self.record.note(n, points);
@@ -809,12 +896,134 @@ impl MaskGate for ScriptedGate {
             GateStep::NotReady => (false, false),
             GateStep::Ready => (true, true),
             GateStep::Keep => (true, false),
+            GateStep::Real => {
+                let answer = garim_vision::mask_ready(track, points, size);
+                (answer.ready, answer.ready_to_start)
+            }
             GateStep::Panic => panic!("scripted gate panic"),
         };
-        Readiness {
+        let answer = Readiness {
             ready,
             ready_to_start,
-        }
+        };
+        self.record.answered(n, answer);
+        answer
+    }
+}
+
+/// A frontal face from `garim_vision`'s generator, centred in the
+/// harness's frame, and what it measures there: its box, the smaller of the
+/// detector's and the landmarks' eye distances (the gate's size floors are
+/// 16 px to keep a mask and 17.94 px to start one; the detector's comes in
+/// whole pixels, so each face stays a pixel or more from both), and the
+/// gate's verdict.
+pub struct GeneratedFace {
+    pub eye_distance: f32,
+    pub rect: PixelRect,
+    pub smaller_eye_distance: f32,
+    pub verdict: Verdict,
+}
+
+/// May start a mask.
+pub const READY_FACE: GeneratedFace = GeneratedFace {
+    eye_distance: 20.0,
+    rect: PixelRect {
+        x: 39,
+        y: 5,
+        width: 50,
+        height: 64,
+    },
+    smaller_eye_distance: 21.0,
+    verdict: Verdict::ReadyToStart,
+};
+
+/// May keep a mask, not start one.
+pub const KEEP_ONLY_FACE: GeneratedFace = GeneratedFace {
+    eye_distance: 16.2,
+    rect: PixelRect {
+        x: 43,
+        y: 10,
+        width: 42,
+        height: 53,
+    },
+    smaller_eye_distance: 17.0,
+    verdict: Verdict::KeepOnly,
+};
+
+/// May neither keep nor start a mask.
+pub const REFUSED_FACE: GeneratedFace = GeneratedFace {
+    eye_distance: 14.0,
+    rect: PixelRect {
+        x: 46,
+        y: 14,
+        width: 36,
+        height: 45,
+    },
+    smaller_eye_distance: 14.0,
+    verdict: Verdict::NotReady,
+};
+
+impl GeneratedFace {
+    /// The face's 478 points and track, after asserting that it measures
+    /// as stated at the harness's frame size, its box not clipped by the
+    /// frame.
+    pub fn generate(&self) -> ([MeshPoint; MESH_POINTS], FaceTrack) {
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [WIDTH as f32 / 2.0, HEIGHT as f32 / 2.0],
+            eye_distance: self.eye_distance,
+        };
+        let (points, track) = plausible_face(spec, size()).expect("a generated face");
+        let at = self.eye_distance;
+        let verdict = Verdict::of(garim_vision::mask_ready(&track, &points, size()));
+        assert_eq!(verdict, self.verdict, "{at} px");
+        let (detector, landmarks) = eye_distances(&track, &points).expect("eye distances");
+        let smaller = detector.min(landmarks);
+        assert!(
+            (smaller - self.smaller_eye_distance).abs() <= 0.05,
+            "{at} px: {smaller}"
+        );
+        let rect = track.rect();
+        assert_eq!(rect, self.rect, "{at} px");
+        let inside = rect.x > 0
+            && rect.y > 0
+            && rect.x + (rect.width as i32) < WIDTH as i32
+            && rect.y + (rect.height as i32) < HEIGHT as i32;
+        assert!(inside, "{at} px: clipped {rect:?}");
+        (points, track)
+    }
+}
+
+/// The detector's step for `track`: its box, score and five points.
+pub fn detected(track: &FaceTrack) -> Step {
+    let Observation::Detected(five) = track.observation() else {
+        panic!("a generated track is detected");
+    };
+    let detection = Detection::new(track.rect(), track.score(), five).expect("a detection");
+    Step::Detected([Some(detection), None])
+}
+
+/// A setup under the mask hold with [`GateStep::Real`] for every face, in
+/// which frame `n` shows `faces[which(n)]`: the detector reports its
+/// detection and the landmarker copies its points. The faces are generated
+/// (and their measures asserted) before the loop starts.
+pub fn real_gate_setup(faces: &[&GeneratedFace], which: fn(u32) -> usize) -> Setup {
+    let (points, steps): (Vec<_>, Vec<_>) = faces
+        .iter()
+        .map(|face| {
+            let (points, track) = face.generate();
+            (points, detected(&track))
+        })
+        .unzip();
+    Setup {
+        detect: script(move |n| steps[which(n)]),
+        landmarks: script(move |n| LandmarkStep::Generated(which(n))),
+        generated: Arc::new(points),
+        verdicts: script(|_| [GateStep::Real; 2]),
+        settings: mask_hold_settings(),
+        ..Setup::default()
     }
 }
 
@@ -920,6 +1129,9 @@ pub struct Setup {
     /// The scripted landmarker's steps for face A and face B per frame
     /// number, in place of `landmarks`, which then goes unused.
     pub face_landmarks: Option<Script<[LandmarkStep; 2]>>,
+    /// The point sets [`LandmarkStep::Generated`] names, made before the
+    /// loop starts.
+    pub generated: PointSets,
     /// The scripted gate's verdicts for face A and face B per frame number.
     pub verdicts: Script<[GateStep; 2]>,
 }
@@ -932,6 +1144,7 @@ impl Default for Setup {
             landmarks: script(|_| LandmarkStep::Present),
             landmarker_builds: script(|_| None),
             face_landmarks: None,
+            generated: Arc::default(),
             verdicts: script(|_| [GateStep::NotReady; 2]),
             detector_builds: script(|_| None),
             cover_builds: script(|_| None),
@@ -1023,7 +1236,11 @@ impl Setup {
         let probe = Probe::new(self.counter);
         let make = landmarker_factory(
             &probe,
-            (Arc::clone(&self.landmarks), self.face_landmarks.clone()),
+            (
+                Arc::clone(&self.landmarks),
+                self.face_landmarks.clone(),
+                Arc::clone(&self.generated),
+            ),
             Arc::clone(&self.landmarker_builds),
         );
         (probe, make)
@@ -1517,7 +1734,11 @@ fn detector_factory(
 
 fn landmarker_factory(
     probe: &Arc<Probe>,
-    (script, faces): (Script<LandmarkStep>, Option<Script<[LandmarkStep; 2]>>),
+    (script, faces, generated): (
+        Script<LandmarkStep>,
+        Option<Script<[LandmarkStep; 2]>>,
+        PointSets,
+    ),
     builds: Script<Option<StageError>>,
 ) -> impl FnMut() -> Result<ScriptedLandmarker, StageError> + Send + use<> {
     let probe = Arc::clone(probe);
@@ -1534,6 +1755,7 @@ fn landmarker_factory(
         Ok(ScriptedLandmarker {
             script: Arc::clone(&script),
             faces: faces.clone(),
+            generated: Arc::clone(&generated),
             probe: Arc::clone(&probe),
             current: None,
         })
