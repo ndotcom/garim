@@ -166,6 +166,15 @@ that weakens one needs an ADR and explicit user approval.
 - Never write frames, crops, masks or landmarks to disk, logs, crash dumps or
   test snapshots of real users. Test fixtures are synthetic or CC0/consented
   images listed in `tests/fixtures/SOURCES.md`.
+  One exception, for development only (maintainer, 2026-12-07: "허용"):
+  a development tool under `examples/`, never packaged, may write the
+  frames it observed sent as files, only when its user names a directory
+  for them on the command line (off unless given; the directory must be
+  empty and outside any git work tree; files are created, never
+  overwritten). Such files can hold the camera picture unchanged (a bare
+  face under "show as is"); they are scratch (`engineering.md`,
+  "Development with a real camera") and never enter the repository. The
+  product itself writes no frame, as before.
 - `tracing` only: no `println!`/`dbg!` in library crates; never log pixels.
 
 ## Review checklist (used by the privacy-reviewer subagent)
