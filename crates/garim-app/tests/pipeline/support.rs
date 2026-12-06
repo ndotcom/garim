@@ -275,6 +275,21 @@ pub enum CoverStep {
     /// Wait until released, then draw.
     Hold,
     Panic,
+    /// Copy the camera picture into the output, then return this error
+    /// without drawing: raw pixels are already in the output when the error
+    /// comes back, the worst case for the rule that an error sends the
+    /// neutral frame.
+    CopyThenFail(StageError),
+}
+
+/// Copies every row of the camera picture `frame` into `out`.
+pub fn copy_camera_rows(frame: &Frame<'_>, out: &mut FrameMut<'_>) {
+    for y in 0..frame.size().height() {
+        if let (Some(from), Some(to)) = (frame.row(y), out.row_mut(y)) {
+            let len = from.len().min(to.len());
+            to[..len].copy_from_slice(&from[..len]);
+        }
+    }
 }
 
 pub type Script<T> = Arc<dyn Fn(u32) -> T + Send + Sync>;
@@ -581,7 +596,7 @@ pub struct ScriptedCover {
 }
 
 impl Cover for ScriptedCover {
-    fn cover(&mut self, input: &CoverInput<'_>, out: FrameMut<'_>) -> Result<(), StageError> {
+    fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
         let n = input.frame().row(0).and_then(frame_number).unwrap_or(0);
         self.probe.record_plan(n, input);
         self.probe.enter(n);
@@ -589,6 +604,10 @@ impl Cover for ScriptedCover {
             CoverStep::Draw => {}
             CoverStep::Hold => self.probe.hold(),
             CoverStep::Panic => panic!("scripted cover panic"),
+            CoverStep::CopyThenFail(error) => {
+                copy_camera_rows(&input.frame(), &mut out);
+                return Err(error);
+            }
         }
         self.inner.cover(input, out)
     }
