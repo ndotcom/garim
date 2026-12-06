@@ -102,16 +102,33 @@ right.** This settles the question the note above left open (issue #433).
   arrived at 1280x720, cropped to fill, in every pixel code the backend
   reads, at the camera's rate; without the scaling-mode key, or with
   "fit", the size is silently ignored whenever it would enlarge or change
-  the proportions, while the settings read back still name it. So the
-  backend checks the first delivered buffer, and a camera that ignores
-  the request fails loudly. On Windows the route is decided when its
-  measurement is in (the Source Reader's video processing against
-  Garim's own code). On Linux nothing changes while Linux is paused: a
+  the proportions, while the settings read back still name it. So
+  each delivered buffer is checked against the output's size, and a
+  camera that ignores the request has every buffer refused: the output
+  stays neutral and the window names the cause, as with every capture
+  error (no such camera has been seen). Apple's headers state limits on
+  enlarging and on changing the proportions for iOS only and are silent
+  for macOS: the behaviour rests on Chromium shipping it and on the
+  measurement. On Windows the Source Reader's video processor (the
+  attribute `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING`) resizes,
+  but into the asked size it fits the picture with bars, which (f)
+  rejects; so the reader is asked for the camera mode's own proportions
+  at a size that covers the output, and the existing centred crop takes
+  1280x720 from it. Measured on 2026-12-07 in the Windows guest on
+  synthetic files, not on a camera: accepted from every size tried,
+  enlarging included, with no bars; after the processor the buffer's own
+  pitch is not its width, and the range of the samples is as asked only
+  when the processor knows the input's range, so the range is asked for
+  and read back, never assumed; a camera's own types are untested until
+  one is attached to the guest. On Linux nothing changes while Linux is paused: a
   mode that cannot be cropped is still refused.
 - *Considered.* (1) Keep refusing: no comparable project refuses a camera
   for its size (libwebrtc crops centred and scales,
   `api/video/i420_buffer.cc`; Chromium on macOS asks the system for
   aspect fill, `media/capture/video/apple/video_capture_device_avfoundation.mm`).
+  They disagree on what to do instead: OBS, FFmpeg and GStreamer accept
+  only a size the camera lists, and WebRTC takes the nearest listed mode
+  and scales it itself.
   (2) Run the pipeline at the camera's size: the three virtual-camera
   drivers are fixed at 1280x720 (ADR-0011, ADR-0021, ADR-0022), so a
   scale would still be needed before the output. (3) Garim's own scaler
