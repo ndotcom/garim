@@ -927,6 +927,18 @@ mod tests {
         ("pipeline/status.rs", "published=?after.published", 1),
         // `Option<Fallback>`: fieldless, or a `StageError`.
         ("pipeline/status.rs", "fallback=?after.fallback", 1),
+        // `Option<NeutralCause>`: fieldless.
+        (
+            "pipeline/status.rs",
+            "neutral_cause=?after.neutral_cause",
+            1,
+        ),
+        // `NeutralCounts`' `[u64; 10]`, on the "loop stopped" line.
+        (
+            "pipeline/status.rs",
+            "neutral_causes=?after.neutral_causes.0",
+            1,
+        ),
         // `Option<StageError>` twice.
         ("pipeline/status.rs", "capture=?after.capture", 1),
         ("pipeline/status.rs", "output=?after.output", 1),

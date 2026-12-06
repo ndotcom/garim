@@ -1282,7 +1282,7 @@ pub fn liveness(status: Option<&Status>, still_for: Duration) -> Liveness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::Timing;
+    use crate::pipeline::{NeutralCounts, Timing};
     use std::collections::HashSet;
 
     const AS_IS: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
@@ -2105,6 +2105,9 @@ mod tests {
                 running: true,
                 sent: 0,
                 neutral_sent: 0,
+                neutral_cause: None,
+                neutral_at: 0,
+                neutral_causes: NeutralCounts::ZERO,
                 not_sent: 3,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
@@ -2315,6 +2318,9 @@ mod tests {
                 running: true,
                 sent: 0,
                 neutral_sent: 0,
+                neutral_cause: None,
+                neutral_at: 0,
+                neutral_causes: NeutralCounts::ZERO,
                 not_sent: 0,
                 dropped_pairs: 0,
                 capture_timeouts: 0,
@@ -4512,6 +4518,9 @@ mod tests {
             running: true,
             sent: 0,
             neutral_sent: 0,
+            neutral_cause: None,
+            neutral_at: 0,
+            neutral_causes: NeutralCounts::ZERO,
             not_sent: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,

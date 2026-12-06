@@ -507,7 +507,7 @@ impl std::fmt::Debug for Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::{Status, Timing};
+    use crate::pipeline::{NeutralCounts, Status, Timing};
     use garim_capture::Access;
     use garim_core::{FaceLostSetting, Recovery};
     use garim_vcam::SessionState;
@@ -527,6 +527,9 @@ mod tests {
             running: true,
             sent: 0,
             neutral_sent: 0,
+            neutral_cause: None,
+            neutral_at: 0,
+            neutral_causes: NeutralCounts::ZERO,
             not_sent: 0,
             dropped_pairs: 0,
             capture_timeouts: 0,

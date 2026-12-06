@@ -66,7 +66,7 @@ use handoff::Slot;
 pub use landmarks::{LandmarkSource, landmark_factory, landmark_factory_or_none};
 use preview::PreviewTap;
 pub use preview::{MaskHint, Preview, PreviewImage, PreviewReader, PreviewStop};
-pub use status::{InferenceState, Status, Timing};
+pub use status::{InferenceState, NeutralCause, NeutralCounts, Status, Timing};
 pub use yunet::{DetectorSource, yunet_factory};
 
 /// What the inference thread runs on each frame. Implemented by

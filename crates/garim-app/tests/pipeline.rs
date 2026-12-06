@@ -20,8 +20,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use garim_app::pipeline::Status;
 use garim_app::pipeline::{Detect, InferenceState, Limits, MaskHint, Pipeline, Preview, Settings};
+use garim_app::pipeline::{NeutralCause, Status};
 use garim_app::platform::{self, LoopThread, RaiseStep, Raised, ThreadClass};
 use garim_app::view_model::{Liveness, STALE_AFTER, StatusClock, liveness};
 use garim_capture::fake::{FakeCapture, open_fake};
@@ -65,6 +65,23 @@ fn start_up_sends_one_neutral_frame_first() {
     assert!(covered(&sent, 1, face_a()), "{sent:?}");
     let status = harness.wait_status(|status| status.sent == 2);
     assert_eq!(status.neutral_sent, 1);
+}
+
+/// The loop's first frame is named for the start-up, although the start
+/// before it opened a new feed, which owes a neutral frame of its own.
+/// `PACED`'s output limit of a minute keeps a second frame from coming.
+#[test]
+fn the_first_frame_is_named_start_up() {
+    let mut harness = Setup::default().start();
+    assert!(is_neutral(&harness.next()));
+    let status = harness.wait_status(|status| status.sent >= 1);
+    assert_eq!(status.sent, 1);
+    assert_eq!(
+        (status.neutral_cause, status.neutral_at),
+        (Some(NeutralCause::StartUp), 0)
+    );
+    assert_eq!(status.neutral_causes.of(NeutralCause::StartUp), 1);
+    assert_eq!(status.neutral_causes.total(), 1);
 }
 
 #[test]
