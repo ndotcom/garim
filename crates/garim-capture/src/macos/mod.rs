@@ -39,6 +39,27 @@
 //! fits it: a camera whose frames would all be refused never counts as
 //! open.
 //!
+//! Only when no listed mode crops to the output does the open take a mode
+//! for the system to scale (`crate::choose::plan_format`, ADR-0017): the
+//! output's video settings then ask for the output's width and height with
+//! `AVVideoScalingModeResizeAspectFill`, and the system delivers buffers at
+//! that size from the chosen mode, cropped to fill (measured on macOS
+//! 26.6.2 in every code the backend reads). The size keys never go without
+//! the mode key, because alone they are silently ignored whenever the size
+//! would enlarge or change aspect ([`video_settings`]). The system would
+//! deliver an odd size if asked, but only the output's size is asked for,
+//! and the hand-off refuses an odd output before the device starts. The
+//! open then checks that the device runs the chosen mode. Under scaling a
+//! buffer keeps the output's size whatever the device does, so the
+//! hand-off starts no new generation for a change on the device's side
+//! (the device lock prevents one; a reopen starts a new generation through
+//! its reset). A camera that ignored the request would have every buffer
+//! refused by the hand-off (`FormatNotOffered` to every receiver, the
+//! neutral frame, until the user acts), with one warning per change of the
+//! buffers' size; no such camera has been seen. A buffer of another size
+//! that still crops would be cropped, warned about, and start a generation
+//! as any change of size does.
+//!
 //! Invariants: `unsafe` stays in this module; no AVFoundation call is made
 //! while the publisher's lock is held; no camera buffer, plane or pixel
 //! leaves the capture queue or is logged; the frame path allocates nothing.
@@ -67,15 +88,17 @@ use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceFormat,
     AVCaptureDeviceInput, AVCaptureDevicePosition, AVCaptureDeviceType,
     AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSession, AVCaptureVideoDataOutput,
-    AVMediaTypeVideo,
+    AVMediaTypeVideo, AVVideoScalingModeKey, AVVideoScalingModeResizeAspectFill,
 };
 use objc2_core_media::{CMTime, CMVideoFormatDescriptionGetDimensions};
-use objc2_core_video::kCVPixelBufferPixelFormatTypeKey;
+use objc2_core_video::{
+    kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 
 use self::access::{OnAnswer, Waiters};
 use self::choose::{
-    FrameDuration, access_for_status, choose_format, permission_for_status, requested_code,
+    FrameDuration, Scaled, access_for_status, permission_for_status, plan_format, requested_code,
 };
 use self::delegate::Shared;
 pub use self::delegate::capture_now;
@@ -482,24 +505,33 @@ fn start_device(
 ) -> Result<([u8; 4], ActiveFormat), StageError> {
     let formats = formats_of(device);
     let described: Vec<DeviceFormat> = formats.iter().map(|(_, format)| format.clone()).collect();
-    let choice = choose_format(&described, request.output_size, request.fps)?;
+    let (choice, scaling) = plan_format(&described, request.output_size, request.fps)?;
     let (format, chosen) = formats
         .get(choice.format)
         .ok_or(capture(CaptureErrorKind::Other))?;
+    let scaled = choose::scaled(scaling, chosen.size, request.output_size);
     let shared = Arc::clone(&parts.shared);
+    // Every start writes it, so a start that needs no scaling clears what
+    // an earlier one asked.
+    shared.set_asked_size(scaled);
     let rate = (choice.rate, request.fps);
-    let requested = start(parts, device, (format, chosen.code), rate, &shared)?;
+    let requested = start(parts, device, (format, chosen.code), rate, scaled, &shared)?;
     let active = read_back(device);
     tracing::info!(
         chosen_size = ?chosen.size,
         chosen_code = ?chosen.code,
+        scaled = scaled.is_some(),
         active_size = ?active.map(|active| active.size),
         active_code = ?active.map(|active| active.code),
         active_min_fps = ?active.map(|active| active.min_fps),
         active_max_fps = ?active.map(|active| active.max_fps),
         "camera started"
     );
-    choose::check_active(active.map(|active| active.size), request.output_size)?;
+    choose::check_active(
+        active.map(|active| active.size),
+        request.output_size,
+        scaled,
+    )?;
     let active = active.ok_or(capture(CaptureErrorKind::FormatNotOffered))?;
     Ok((requested, active))
 }
@@ -508,17 +540,19 @@ fn start_device(
 /// observers before `startRunning` so that a start failure that is posted
 /// reaches the receivers. `startRunning` runs with the configuration
 /// committed and the device still locked, so the session's default preset
-/// cannot replace the chosen format (module doc). Returns the code asked
-/// of the system.
+/// cannot replace the chosen format (module doc). `scaled` is what the
+/// output is asked to deliver when the mode needs scaling. Returns the
+/// code asked of the system.
 fn start(
     parts: &mut SessionParts,
     device: &Retained<AVCaptureDevice>,
     format: (&AVCaptureDeviceFormat, [u8; 4]),
     rate: (usize, NonZeroU32),
+    scaled: Option<Scaled>,
     shared: &Arc<Shared>,
 ) -> Result<[u8; 4], StageError> {
     let configured = objc2::exception::catch(AssertUnwindSafe(|| {
-        configure(parts, device, format, rate, shared)
+        configure(parts, device, format, rate, scaled, shared)
     }));
     let requested = configured.map_err(|_| {
         tracing::warn!("exception while configuring the camera");
@@ -548,6 +582,7 @@ fn configure(
     device: &Retained<AVCaptureDevice>,
     (format, native): (&AVCaptureDeviceFormat, [u8; 4]),
     rate: (usize, NonZeroU32),
+    scaled: Option<Scaled>,
     shared: &Arc<Shared>,
 ) -> Result<[u8; 4], StageError> {
     let session = parts.session.clone();
@@ -561,9 +596,12 @@ fn configure(
     parts.locked_device = Some(device.clone());
     set_format(device, format, rate)?;
     let requested = requested_code(native, &available_codes(&output));
-    // SAFETY: a setter on a live output with a dictionary of the one key
-    // the header allows on macOS.
-    unsafe { output.setVideoSettings(Some(&video_settings(requested))) };
+    let settings = video_settings(requested, scaled)?;
+    // SAFETY: a setter on a live output with a dictionary of NSString keys
+    // and NSNumber or NSString values, as `AVVideoSettings.h` describes
+    // for uncompressed video; a throw is caught by the exception catch
+    // around this function (`start`).
+    unsafe { output.setVideoSettings(Some(&settings)) };
     // SAFETY: the session is inside the configuration begun above.
     unsafe { session.commitConfiguration() };
     parts.configuring = false;
@@ -668,12 +706,37 @@ fn available_codes(output: &AVCaptureVideoDataOutput) -> Vec<[u8; 4]> {
         .collect()
 }
 
-fn video_settings(code: [u8; 4]) -> Retained<NSDictionary<NSString, AnyObject>> {
+/// The output's video settings: the pixel format `code`, and for a mode
+/// that needs scaling also the size to deliver with the aspect-fill
+/// scaling mode. The size keys never go without the mode key: alone they
+/// are silently ignored whenever the size would enlarge or change aspect
+/// (measured on macOS 26.6.2), while the settings read back still show
+/// them. Fails with `capture(Other)` when AVFoundation lacks either of the
+/// scaling mode's constants, before any key is placed.
+fn video_settings(
+    code: [u8; 4],
+    scaled: Option<Scaled>,
+) -> Result<Retained<NSDictionary<NSString, AnyObject>>, StageError> {
     // SAFETY: CoreVideo's constant string.
-    let key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
-    let value = NSNumber::numberWithUnsignedInt(u32::from_be_bytes(code));
-    let value: &AnyObject = &value;
-    NSDictionary::from_slices(&[key], &[value])
+    let code_key: &NSString = unsafe { kCVPixelBufferPixelFormatTypeKey }.as_ref();
+    let code = NSNumber::numberWithUnsignedInt(u32::from_be_bytes(code));
+    let Some(scaled) = scaled else {
+        return Ok(NSDictionary::from_slices(
+            &[code_key],
+            &[&*code as &AnyObject],
+        ));
+    };
+    // SAFETY: AVFoundation's constant strings, set when it loads.
+    let (mode_key, fill) = unsafe { (AVVideoScalingModeKey, AVVideoScalingModeResizeAspectFill) };
+    let mode_key = mode_key.ok_or(capture(CaptureErrorKind::Other))?;
+    let fill = fill.ok_or(capture(CaptureErrorKind::Other))?;
+    // SAFETY: CoreVideo's constant strings.
+    let (width_key, height_key) = unsafe { (kCVPixelBufferWidthKey, kCVPixelBufferHeightKey) };
+    let width = NSNumber::numberWithUnsignedInt(scaled.deliver.width());
+    let height = NSNumber::numberWithUnsignedInt(scaled.deliver.height());
+    let keys: [&NSString; 4] = [code_key, width_key.as_ref(), height_key.as_ref(), mode_key];
+    let values: [&AnyObject; 4] = [&code, &width, &height, fill];
+    Ok(NSDictionary::from_slices(&keys, &values))
 }
 
 /// The device's active format and rate after start, for the open's check

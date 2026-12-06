@@ -32,7 +32,7 @@ use objc2_core_video::{
     kCVImageBufferYCbCrMatrixKey, kCVReturnSuccess,
 };
 
-use super::choose::layout_for_code;
+use super::choose::{Scaled, layout_for_code};
 use super::reopen::{Acted, Find, reopening};
 use crate::convert::{ColourRange, Layout, Matrix, Plane, SourcePicture, SourcePlanes};
 use crate::handoff::Publisher;
@@ -72,6 +72,16 @@ pub(crate) struct Shared {
     pub(crate) out_of_bounds: AtomicU64,
     /// The last buffer's code, big-endian; 0 before the first.
     pub(crate) last_code: AtomicU32,
+    /// The size the system was asked to deliver when the session's mode
+    /// needs scaling, packed by [`pack`]; 0 when nothing was asked. Written
+    /// by every start before its session runs, read on the capture queue.
+    /// `Relaxed` suffices: a session stop drains the capture queue before
+    /// the next start writes it, so no callback of an earlier run reads a
+    /// later value.
+    asked_size: AtomicU64,
+    /// The last delivered size warned about for not being `asked_size`,
+    /// packed the same way; 0 before the first warning.
+    warned_size: AtomicU64,
     /// The last buffer's matrix attachment: 0 none, 1 BT.601, 2 BT.709.
     pub(crate) last_matrix: AtomicU8,
     /// This session's device was reported unplugged (the notification or
@@ -113,6 +123,8 @@ impl Shared {
             unknown_code: AtomicU64::new(0),
             out_of_bounds: AtomicU64::new(0),
             last_code: AtomicU32::new(0),
+            asked_size: AtomicU64::new(0),
+            warned_size: AtomicU64::new(0),
             last_matrix: AtomicU8::new(0),
             disconnected: AtomicBool::new(false),
             serial: AtomicU64::new(0),
@@ -121,6 +133,16 @@ impl Shared {
             last_query: AtomicU64::new(0),
             find,
         }
+    }
+
+    /// Records what the next session asked of the system: the size to
+    /// deliver under `scaled`, or nothing. Called by every start before
+    /// its session runs, so a start without scaling clears an earlier one.
+    pub(crate) fn set_asked_size(&self, scaled: Option<Scaled>) {
+        let asked = scaled.map_or(0, |scaled| {
+            pack(scaled.deliver.width(), scaled.deliver.height())
+        });
+        self.asked_size.store(asked, Relaxed);
     }
 
     /// The publisher's lock. Every write under it is one statement or a
@@ -563,6 +585,32 @@ fn note_code(shared: &Shared, code: u32) -> Option<(Layout, ColourRange)> {
     found
 }
 
+/// A size as one `u64`, `width << 32 | height`; never 0 for a frame size.
+fn pack(width: u32, height: u32) -> u64 {
+    u64::from(width) << 32 | u64::from(height)
+}
+
+/// Under scaling, warns once per change of size when a buffer is not at
+/// the size asked of the system; sizes only. The refusal of such a buffer
+/// is the hand-off's (`Publisher::publish`), not this function's.
+fn note_size(shared: &Shared, width: usize, height: usize) {
+    let asked = shared.asked_size.load(Relaxed);
+    if asked == 0 {
+        return;
+    }
+    let side = |side: usize| u32::try_from(side).unwrap_or(u32::MAX);
+    let got = pack(side(width), side(height));
+    if got != asked && shared.warned_size.swap(got, Relaxed) != got {
+        tracing::warn!(
+            width,
+            height,
+            asked_width = asked >> 32,
+            asked_height = asked & u64::from(u32::MAX),
+            "camera buffer not at the size asked of the system"
+        );
+    }
+}
+
 /// Publishes the picture in `buffer`, which arrived at `time`, or fails
 /// every receiver with `capture(Other)` when its code has no layout or a
 /// plane fails the bound. The publisher's lock is taken only for the
@@ -572,6 +620,11 @@ pub(crate) fn on_pixel_buffer(shared: &Shared, buffer: &CVPixelBuffer, time: Cap
         shared.fail(other());
         return;
     };
+    note_size(
+        shared,
+        CVPixelBufferGetWidth(buffer),
+        CVPixelBufferGetHeight(buffer),
+    );
     let matrix = matrix_of(buffer);
     shared.last_matrix.store(matrix_tag(matrix), Relaxed);
     let locked = LockedPixelBuffer::read_only(buffer);
