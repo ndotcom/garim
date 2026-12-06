@@ -1692,6 +1692,24 @@ mod tests {
         assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtHoldBound));
     }
 
+    /// An ordinary pair made under settings that changed before its take is
+    /// held to the output limit, not the hold bound, and named by it.
+    #[test]
+    fn a_pair_too_old_under_changed_settings_is_named_by_the_output_limit() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        let pair = ordinary(&mut frames);
+        let changed = with_cover(CoverStyle::Emoji, !pair.settings.render.mask_hold);
+        assert_ne!(pair.settings, changed);
+        *lock(&context.shared.settings) = changed;
+        now.store(BETWEEN, Ordering::SeqCst);
+        output.send_pair(&context, &pair);
+        assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtOutputLimit));
+    }
+
     #[test]
     fn the_end_of_a_hold_is_named() {
         let size = FrameSize::new(64, 48).unwrap();

@@ -79,7 +79,8 @@ pub struct Status {
     /// account, not one `compose` refused); `None` for every other sent
     /// frame and before the first. Written in the same update as
     /// `published`, so a copy holds the two together; a frame that was not
-    /// taken (`Dropped`, `NotFeeding`, a send error) changes neither.
+    /// taken (`Dropped`, `NotFeeding`, `NothingToSend`, a send error)
+    /// changes neither.
     pub neutral_cause: Option<NeutralCause>,
     /// The ordinal, among the frames the driver took (frames sent again
     /// included, from 0), of the frame `neutral_cause` names: the value
