@@ -79,6 +79,13 @@ criterion.workspace = true
 name = "preview"
 harness = false
 
+# Replays raw frames through the real pipeline (fake capture, real models
+# and cover, fake virtual camera) and prints what was sent; `test = true`
+# runs its unit tests with the crate's.
+[[example]]
+name = "replay_measure"
+test = true
+
 # `harden`'s tests read the reporting flags through the current-process
 # pseudo-handle.
 [target.'cfg(windows)'.dev-dependencies]
