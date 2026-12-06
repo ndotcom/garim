@@ -28,7 +28,8 @@ pub enum InferenceState {
 /// A copy of the loop's state, read with [`super::Pipeline::status`].
 ///
 /// The fields are written by two threads (`capture`, `capture_standing`,
-/// `inference` and `dropped_pairs` by the inference thread, the rest by the
+/// `inference`, `dropped_pairs` and `capture_timeouts` by the inference
+/// thread, the rest by the
 /// output thread, which also sets `inference` to `Unavailable` when it
 /// waited too long for a plan or its hold ended by age), and a copy may be one
 /// update apart between them; a reader that shows the status reads it again
@@ -80,6 +81,17 @@ pub struct Status {
     /// Frame-and-plan pairs replaced in the mailbox before the output took
     /// them.
     pub dropped_pairs: u64,
+    /// Capture timeouts handed over by the inference thread since the loop
+    /// started, whatever their recovery (a timeout met while the loop is
+    /// stopping is not handed over and not counted). A silence the capture
+    /// names `NotFound` or `Other` is not counted (`capture_standing` shows
+    /// that); on Windows a reopen gives every mailbox a timeout, which is
+    /// counted although it is not a silence. Kept in the status so a reader
+    /// has it in the same copy as `capture` and `dropped_pairs`; the view
+    /// does not show it. Counted in the hand-over's own status write, so the
+    /// output thread can take that pair and write a line of its own before
+    /// the count includes it.
+    pub capture_timeouts: u64,
     /// Pairs older than `Limits::output_limit` when taken (sent inside
     /// `Limits::hold_bound`, or sent as the neutral frame beyond their
     /// limit), and pairs sent as the neutral frame because they turned
@@ -178,6 +190,7 @@ impl Status {
         neutral_sent: 0,
         not_sent: 0,
         dropped_pairs: 0,
+        capture_timeouts: 0,
         late: 0,
         composed: None,
         composed_frames: 0,
@@ -199,21 +212,21 @@ impl Status {
 /// prints its totals at stop.
 ///
 /// Every count is cumulative since the loop started, so two lines can be
-/// subtracted. `capture_timeouts` is read under the status lock with
-/// `after`, so counts grow in the order of the writes; lines of the two
+/// subtracted. Each line prints `after`, a copy taken under the status
+/// lock, so counts grow in the order of the writes; lines of the two
 /// threads may reach the log out of order, so compare counts by their
 /// size, not by line order.
-pub(super) fn log_change(before: &Status, after: &Status, capture_timeouts: u64) {
+pub(super) fn log_change(before: &Status, after: &Status) {
     let output = |status: &Status| (status.published, status.fallback, status.published_stood);
     if output(before) != output(after) {
-        log_output_change(after, capture_timeouts);
+        log_output_change(after);
     }
     if before.inference != after.inference {
         tracing::info!(
             inference = ?after.inference,
             late = after.late,
             dropped_pairs = after.dropped_pairs,
-            capture_timeouts,
+            capture_timeouts = after.capture_timeouts,
             "inference state changed"
         );
     }
@@ -221,14 +234,14 @@ pub(super) fn log_change(before: &Status, after: &Status, capture_timeouts: u64)
         tracing::info!(standing = ?after.capture_standing, "capture changed");
     }
     if before.running && !after.running {
-        log_stop(after, capture_timeouts);
+        log_stop(after);
     }
 }
 
 /// `capture` and `output` are written by other writes than `published`
 /// (`capture` by the other thread), so they may be one update apart from
 /// it; the counts are what to rely on for why a frame went neutral.
-fn log_output_change(after: &Status, capture_timeouts: u64) {
+fn log_output_change(after: &Status) {
     tracing::info!(
         published = ?after.published,
         fallback = ?after.fallback,
@@ -237,7 +250,7 @@ fn log_output_change(after: &Status, capture_timeouts: u64) {
         output = ?after.output,
         late = after.late,
         dropped_pairs = after.dropped_pairs,
-        capture_timeouts,
+        capture_timeouts = after.capture_timeouts,
         gaps = ?after.timing.gaps,
         late_ages = ?after.timing.late_ages,
         late_sends = after.timing.late_sends,
@@ -251,14 +264,14 @@ fn log_output_change(after: &Status, capture_timeouts: u64) {
 /// thread's last hand-over can land after it; the later of the two lines
 /// (this one and the inference state's change to `Stopped`) carries the
 /// final counts.
-fn log_stop(after: &Status, capture_timeouts: u64) {
+fn log_stop(after: &Status) {
     tracing::info!(
         sent = after.sent,
         neutral_sent = after.neutral_sent,
         not_sent = after.not_sent,
         late = after.late,
         dropped_pairs = after.dropped_pairs,
-        capture_timeouts,
+        capture_timeouts = after.capture_timeouts,
         gaps = ?after.timing.gaps,
         late_ages = ?after.timing.late_ages,
         late_sends = after.timing.late_sends,
@@ -300,6 +313,7 @@ mod tests {
             not_sent: 4,
             dropped_pairs: 2,
             late: 1,
+            capture_timeouts: 4,
             composed: Some(PolicyOutput::Covered),
             composed_frames: 14,
             timing: Timing {
@@ -324,8 +338,8 @@ mod tests {
 
     /// The lines `log_change` writes, each from its message on (the time,
     /// the level and the target cut off).
-    fn logged(before: &Status, after: &Status, capture_timeouts: u64) -> Vec<String> {
-        let text = crate::test_log::captured(|| log_change(before, after, capture_timeouts));
+    fn logged(before: &Status, after: &Status) -> Vec<String> {
+        let text = crate::test_log::captured(|| log_change(before, after));
         text.lines()
             .map(|line| {
                 line.split_once("pipeline::status: ")
@@ -346,11 +360,12 @@ mod tests {
             output: Some(SEND_FAILED),
             late: 5,
             dropped_pairs: 6,
+            capture_timeouts: 7,
             timing: COUNTED,
             ..before
         };
         assert_eq!(
-            logged(&before, &after, 7),
+            logged(&before, &after),
             [
                 "output changed published=Some(Neutral) fallback=Some(PlanTooOld) stood=true \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
@@ -370,20 +385,21 @@ mod tests {
         let before = running();
         let stood = Status {
             published_stood: true,
+            capture_timeouts: 7,
             ..before
         };
-        let line = |stood: bool| {
+        let line = |stood: bool, capture_timeouts: u64| {
             format!(
                 "output changed published=Some(Covered) fallback=None stood={stood} \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
-                 late=1 dropped_pairs=2 capture_timeouts=7 \
+                 late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
                  gaps=[1, 0, 0] late_ages=[0, 1, 0] late_sends=1 resent=1 sent_late=1"
             )
         };
-        assert_eq!(logged(&before, &stood, 7), [line(true)]);
-        assert_eq!(logged(&stood, &before, 7), [line(false)]);
-        assert!(logged(&stood, &stood, 7).is_empty());
+        assert_eq!(logged(&before, &stood), [line(true, 7)]);
+        assert_eq!(logged(&stood, &before), [line(false, 4)]);
+        assert!(logged(&stood, &stood).is_empty());
     }
 
     #[test]
@@ -393,10 +409,11 @@ mod tests {
             inference: InferenceState::Unavailable,
             late: 5,
             dropped_pairs: 6,
+            capture_timeouts: 7,
             ..before
         };
         assert_eq!(
-            logged(&before, &after, 7),
+            logged(&before, &after),
             [
                 "inference state changed inference=Unavailable late=5 dropped_pairs=6 capture_timeouts=7"
             ]
@@ -408,20 +425,18 @@ mod tests {
         let before = running();
         let after = Status {
             capture_standing: Some(CaptureErrorKind::NotFound),
+            capture_timeouts: 7,
             ..before
         };
         assert_eq!(
-            logged(&before, &after, 7),
+            logged(&before, &after),
             ["capture changed standing=Some(NotFound)"]
         );
         let cleared = Status {
             capture_standing: None,
             ..after
         };
-        assert_eq!(
-            logged(&after, &cleared, 7),
-            ["capture changed standing=None"]
-        );
+        assert_eq!(logged(&after, &cleared), ["capture changed standing=None"]);
     }
 
     #[test]
@@ -429,18 +444,20 @@ mod tests {
         let before = running();
         let timed_out = Status {
             capture: Some(TIMEOUT),
+            capture_timeouts: 7,
             ..before
         };
         let cleared = Status {
             capture: None,
+            capture_timeouts: 8,
             ..timed_out
         };
-        assert!(logged(&before, &timed_out, 7).is_empty());
-        assert!(logged(&timed_out, &cleared, 8).is_empty());
+        assert!(logged(&before, &timed_out).is_empty());
+        assert!(logged(&timed_out, &cleared).is_empty());
     }
 
-    /// `capture_timeouts` is a parameter, not a field: with equal statuses
-    /// no comparison can see it change, so it never logs alone.
+    /// No count is compared, `capture_timeouts` among them: a count that
+    /// changes alone never logs.
     #[test]
     fn a_count_alone_logs_nothing() {
         let before = running();
@@ -449,9 +466,13 @@ mod tests {
             dropped_pairs: 9,
             ..before
         };
-        assert!(logged(&before, &late, 7).is_empty());
-        assert!(logged(&before, &dropped, 7).is_empty());
-        assert!(logged(&before, &before, 8).is_empty());
+        let timed_out = Status {
+            capture_timeouts: 9,
+            ..before
+        };
+        assert!(logged(&before, &late).is_empty());
+        assert!(logged(&before, &dropped).is_empty());
+        assert!(logged(&before, &timed_out).is_empty());
     }
 
     /// The timing counts change on frames; they ride on the existing lines.
@@ -462,7 +483,7 @@ mod tests {
             timing: COUNTED,
             ..before
         };
-        assert!(logged(&before, &after, 7).is_empty());
+        assert!(logged(&before, &after).is_empty());
     }
 
     #[test]
@@ -487,7 +508,7 @@ mod tests {
             composed_frames: 16,
             ..before
         };
-        assert!(logged(&before, &after, 7).is_empty());
+        assert!(logged(&before, &after).is_empty());
     }
 
     #[test]
@@ -497,7 +518,7 @@ mod tests {
             output: Some(SEND_FAILED),
             ..before
         };
-        assert!(logged(&before, &after, 7).is_empty());
+        assert!(logged(&before, &after).is_empty());
     }
 
     #[test]
@@ -510,11 +531,12 @@ mod tests {
             not_sent: 6,
             late: 7,
             dropped_pairs: 8,
+            capture_timeouts: 9,
             timing: COUNTED,
             ..before
         };
         assert_eq!(
-            logged(&before, &after, 9),
+            logged(&before, &after),
             [
                 "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
                  gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"
@@ -532,10 +554,11 @@ mod tests {
             inference: InferenceState::Stopped,
             late: 5,
             dropped_pairs: 6,
+            capture_timeouts: 7,
             ..before
         };
         assert_eq!(
-            logged(&before, &after, 7),
+            logged(&before, &after),
             ["inference state changed inference=Stopped late=5 dropped_pairs=6 capture_timeouts=7"]
         );
     }

@@ -175,6 +175,29 @@ fn a_capture_timeout_sends_neutral() {
     assert_ne!(status.inference, InferenceState::Unavailable);
 }
 
+/// The status counts the capture timeouts the inference thread handed
+/// over, and the handle still reads the count after the stop. The silent
+/// camera keeps timing out until the loop stops, so the count after the
+/// stop is compared by size, not for equality.
+#[test]
+fn the_status_counts_the_capture_timeouts_handed_over() {
+    let mut harness = Setup {
+        limits: Limits {
+            capture_timeout: Duration::from_millis(50),
+            output_limit: Duration::from_secs(60),
+        },
+        ..Setup::default()
+    }
+    .start();
+    let seen = harness
+        .wait_status(|status| status.capture_timeouts >= 1)
+        .capture_timeouts;
+    let pipeline = harness.pipeline.take().unwrap();
+    let handle = pipeline.status_handle();
+    pipeline.stop();
+    assert!(handle.status().capture_timeouts >= seen);
+}
+
 /// Finds face A once in every frame but frame `crowded`, where it finds
 /// one face more than the tracker takes, so the tracker refuses that frame,
 /// and says on `seen` that it got there.

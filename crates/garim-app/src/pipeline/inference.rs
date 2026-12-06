@@ -284,12 +284,6 @@ fn hand_over(
         Err(_) => (context.clock)(),
     };
     let capture = next.as_ref().err().copied();
-    if capture.is_some_and(|error| error.stage == Stage::Capture(CaptureErrorKind::Timeout)) {
-        context
-            .shared
-            .capture_timeouts
-            .fetch_add(1, Ordering::Relaxed);
-    }
     let standing = standing_after(context, &next);
     let returned = context.shared.slot.put(Pair {
         frame: next,
@@ -300,6 +294,9 @@ fn hand_over(
         masks_unavailable,
     });
     context.shared.update_status(|status| {
+        if capture.is_some_and(|error| error.stage == Stage::Capture(CaptureErrorKind::Timeout)) {
+            status.capture_timeouts += 1;
+        }
         status.capture = capture;
         if let Some(standing) = standing {
             status.capture_standing = standing;
@@ -978,7 +975,7 @@ mod tests {
     }
 
     fn counted(context: &Context) -> u64 {
-        context.shared.capture_timeouts.load(Ordering::Relaxed)
+        lock(&context.shared.status).0.capture_timeouts
     }
 
     fn settings() -> Settings {
