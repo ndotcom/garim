@@ -102,8 +102,9 @@ right.** This settles the question the note above left open (issue #433).
   the output before one that must be enlarged; among covering modes the
   one that keeps more of the picture after the crop. A smaller mode is
   enlarged when no mode that covers the output reaches the asked rate.
-  The mode then runs at the asked rate when it offers it, else at its
-  lowest rate above it, else at its highest. So a camera that offers
+  The mode then runs at the asked rate when it offers it (or at its
+  NTSC counterpart), else at its lowest rate above it, else at its
+  highest. So a camera that offers
   1920x1080 only at 5 frames a second and 640x480 at 30 runs at
   640x480, enlarged; one that offers 1920x1080 only at 60 runs it at
   60. Why rate first: a picture at five frames a second fails its user
@@ -114,7 +115,17 @@ right.** This settles the question the note above left open (issue #433).
   `FindBestCaptureFormat` in `video_capture_device_avfoundation.mm`); here a
   faster mode counts as reaching it (as libwebrtc prefers a rate at or
   above the request, `device_info_impl.cc`, and Firefox adds no penalty
-  above the ideal, `MediaTrackConstraints.h`). No outside project ranks
+  above the ideal, `MediaTrackConstraints.h`); that precedent holds for
+  faster modes only. Counting 29.97 as reaching 30 has no precedent as
+  an equality: projects that test a match keep the two apart (FFmpeg's
+  `avfoundation.m`, Chromium on macOS, OBS's `OBSAVCapture.m`,
+  GStreamer's `avfvideosrc.m`), and projects that rank by distance take
+  29.97 for 30 at a negligible cost (Chromium on Windows, OBS's
+  `win-dshow.cpp`, Blink). With the rate as the first key any distance
+  would put 640x480 at 30 before 1920x1080 at 29.97, so to reach the
+  distance-ranking projects' outcome that pair, and only it (a factor
+  of 1000/1001: 29.9 does not reach 30), counts as equal; the mode
+  still runs at 29.97. No outside project ranks
   the rate before the size among modes that do not match: libwebrtc,
   Firefox and Chromium on Windows (`capability_list_win.cc`) rank the
   size first; rate first is Garim's own choice for the reason given.
