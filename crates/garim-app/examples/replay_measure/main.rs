@@ -13,8 +13,18 @@
 //! policy and fallback it was sent under, the clip frame whose picture it
 //! shows, that frame's age, the clip frame whose plan it was drawn under,
 //! how many corner tags read, whether the plan asked for a stand, its
-//! regions with each track's draw choice and gate verdict, whether it came
-//! after the last live frame), then totals and a verdict. No pixel, no
+//! regions with each track's draw choice (a mask with its slot) and gate
+//! verdict, and where that gate call's landmark crop came from (the
+//! track's box or the face's last landmarks), whether it came after the
+//! last live frame), then totals and a verdict. The crop's source is
+//! recovered by order: the landmark wrapper keeps the current frame's runs
+//! (their crops and whether the face was present) under the gate's lock,
+//! and the gate wrapper pairs its k-th call of the frame with the frame's
+//! k-th present run and compares that run's crop with the product's
+//! detection crop of the track it was asked about (`plan::source_of`). The
+//! crops are kept for the current frame only: the detector wrapper clears
+//! them when it is given the next frame, and they are cleared again before
+//! the tables are handed to the report. No pixel, no
 //! landmark, no point and no box is printed, no path is printed, and no
 //! file is written; a track is a per-run counter, not an identity.
 //!
@@ -31,7 +41,8 @@
 //! no frame, or frame totals that do not add up. To record this the
 //! detector wrapper makes four atomic writes per call (the current index,
 //! the frame's landmark run count, entered, the outcome) and bumps two
-//! counters, into a table made before the run.
+//! counters, into a table made before the run, and takes the gate's lock
+//! once to clear the landmark runs kept for the frame before.
 //!
 //! Slowed stages (`delay.rs`): `--detect-delay`, `--landmark-delay` and
 //! `--cover-delay`, each with an optional `--*-jitter`, in whole
@@ -194,7 +205,7 @@ use args::{HEIGHT, Options, WIDTH};
 use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
 use fault::{Fault, FaultPlan, FaultReport, Faults};
 use frames::{FrameCounts, FrameFacts};
-use plan::{Calls, Composes, DetectTable, Detected, Detects, Verdicts};
+use plan::{Calls, Composes, Crops, DetectTable, Detected, Detects, Runs, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
 
 const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model <YuNet .onnx>
@@ -247,7 +258,17 @@ the clip frame whose plan the cover drew (joined by the mark the example
 writes into each composed frame), - for a send no cover call made, ?
 where it cannot be told; <corners> is how many corner tags read; <stand>
 is 1 when the plan asked for a stand; <plans> lists each region as
-<track|->:<mask|blur|style>[:ready|:keep|:no], +<n> beyond four.
+<track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked],
++<n> beyond four. mask1 and mask2 are the mask slot the region holds, a
+seat given and freed by the policy (for example a loss past grace, a
+track that ends, a face that leaves trust under a live plan, a mask a
+stand plan never sent, every neutral cause, a capture timeout, a new
+generation, a restart); the word mask alone is not printed;
+detection: the landmark run's crop was made from the track's box;
+tracked: from the face's landmarks in the last frame it was followed;
+printed only where the gate was asked, by pairing the frame's present
+landmark runs with its gate calls in order. Both are printed with no
+flag.
 With --frames, one line per clip frame from --start-at follows the rows,
 tab-separated, starting with f:
   f <frame> <delivered ms|-> <late ms|-> <detected> <detections|->
@@ -366,6 +387,7 @@ impl Counters {
             detect_entered: load(&self.detect_entered),
             detect_returned: load(&self.detect_returned),
             faults: None,
+            crops: Crops::default(),
         }
     }
 }
@@ -403,7 +425,9 @@ impl MaskGate for ReplayGate {
         bump(&self.counters.gate_ready, readiness.ready);
         bump(&self.counters.gate_ready_to_start, readiness.ready_to_start);
         let frame = self.current.load(Ordering::Relaxed);
-        locked(&self.verdicts).record(frame, track.id().0, readiness);
+        // Paired with the frame's next present landmark run under the same
+        // lock (`plan::Runs`), so the verdict carries its crop's source.
+        locked(&self.verdicts).gate(frame, track, readiness);
         readiness
     }
 }
@@ -419,6 +443,9 @@ struct Seen {
     counters: Arc<Counters>,
     /// The injected faults; their fired flags survive a rebuild.
     faults: Arc<Faults>,
+    /// The gate's table, which also keeps the current frame's landmark
+    /// runs for the gate to pair with.
+    verdicts: Arc<Mutex<Verdicts>>,
 }
 
 /// The real detector, storing the clip index of each frame it is given for
@@ -439,6 +466,9 @@ impl<D: Detect> Detect for SeeingDetector<D> {
         let index = read.map_or(u32::MAX, u32::from);
         self.seen.current.store(index, Ordering::Relaxed);
         self.seen.runs.store(0, Ordering::Relaxed);
+        // A crop is kept for the current frame only: the last frame's runs
+        // go here, even when this frame makes no landmark run.
+        locked(&self.seen.verdicts).runs = Runs::new();
         bump(&self.seen.counters.detect_entered, true);
         // Before the inner call, so a detect that panics leaves its frame
         // marked entered.
@@ -607,7 +637,8 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
         self.seen
             .runs
             .store(run.saturating_add(1), Ordering::Relaxed);
-        let index = u16::try_from(self.seen.current.load(Ordering::Relaxed)).ok();
+        let current = self.seen.current.load(Ordering::Relaxed);
+        let index = u16::try_from(current).ok();
         // Later runs of a frame skip the table look-up: it is cheap to skip,
         // and a fault fires once per frame by the table's own rule (`fire`).
         let fault = (run == 0).then(|| self.seen.faults.landmarks.fire(index));
@@ -628,6 +659,14 @@ impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
         let result = Landmarks::landmarks(&mut self.inner, frame, crop, out);
         bump(&counters.landmark_returned, true);
         bump(&counters.landmark_errors, result.is_err());
+        // After the run (`LandmarkCrop` is `Copy`), never across it; an
+        // error records nothing, since the product's frame ends there. The
+        // follower's own test of presence, the strict `logit > 0.0`
+        // (`follow_one` in `garim-vision/src/landmarks/follow.rs`), decides
+        // which runs the gate is called for.
+        if let Ok(logit) = result {
+            locked(&self.seen.verdicts).run(current, crop.parts(), logit > 0.0);
+        }
         result
     }
 
@@ -973,6 +1012,7 @@ impl Recorders {
             detects: Arc::clone(&self.detects),
             counters: Arc::clone(&self.counters),
             faults: Arc::clone(&self.faults),
+            verdicts: Arc::clone(&self.verdicts),
         }
     }
 
@@ -992,7 +1032,10 @@ impl Recorders {
             refusal_failed: self.log.refusal_failed.load(Ordering::Relaxed),
             ..composes.counts(self.log.entered.load(Ordering::Relaxed))
         };
-        let verdicts = std::mem::replace(&mut *locked(&self.verdicts), Verdicts::with_frames(0));
+        let mut verdicts =
+            std::mem::replace(&mut *locked(&self.verdicts), Verdicts::with_frames(0));
+        // No crop part is handed on to the report.
+        verdicts.runs = Runs::new();
         (composes, calls, verdicts)
     }
 }
@@ -1333,6 +1376,7 @@ fn collect(
     let faults = recorders.faults.report(delivered.len());
     let counts = Counts {
         faults: faults.given.then(|| recorders.faults.injected()),
+        crops: verdicts.crops,
         ..recorders.counters.snapshot()
     };
     let detects = recorders.detects.copy();
@@ -1365,6 +1409,8 @@ mod tests {
         FakeCover, fake_plan, fake_plan_standing, fixed_generation, run_cover,
     };
     use garim_core::{FrameBuffer, PixelFormat, PolicyOutput, Recovery, Stage, StageError};
+
+    use garim_vision::CropSource;
 
     use super::*;
     use crate::delay::Delay;
@@ -1891,6 +1937,248 @@ mod tests {
             .collect();
         assert_eq!(*log.lock().unwrap(), expected);
         assert_eq!(recorders.runs.load(Ordering::SeqCst), u8::MAX);
+    }
+
+    /// A landmarker whose runs return `results` in order (a present face
+    /// after the last).
+    struct ScriptedLandmarks(std::vec::IntoIter<Result<f32, StageError>>);
+
+    impl Landmarks for ScriptedLandmarks {
+        fn landmarks(
+            &mut self,
+            _: &Frame<'_>,
+            _: LandmarkCrop,
+            _: &mut [MeshPoint; MESH_POINTS],
+        ) -> Result<f32, StageError> {
+            self.0.next().unwrap_or(Ok(1.0))
+        }
+
+        fn frame_done(&mut self) {}
+    }
+
+    /// The detector wrapper over frames with no face, the landmark wrapper
+    /// over a [`ScriptedLandmarks`] of `results`, and the gate wrapper, all
+    /// writing to `recorders`.
+    fn crop_stages(
+        recorders: &Recorders,
+        results: Vec<Result<f32, StageError>>,
+    ) -> (
+        SeeingDetector<FixedDetector>,
+        CountedLandmarker<ScriptedLandmarks>,
+        ReplayGate,
+    ) {
+        let detector = SeeingDetector {
+            inner: FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            },
+            seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
+        };
+        let landmarker = CountedLandmarker {
+            inner: ScriptedLandmarks(results.into_iter()),
+            seen: recorders.seen(),
+            delayer: recorders.landmark_delay.clone(),
+        };
+        let gate = ReplayGate {
+            counters: Arc::clone(&recorders.counters),
+            verdicts: Arc::clone(&recorders.verdicts),
+            current: Arc::clone(&recorders.current),
+        };
+        (detector, landmarker, gate)
+    }
+
+    /// One landmark run on `input` with `crop`.
+    fn run_on(
+        landmarker: &mut dyn Landmarks,
+        input: &FrameBuffer,
+        crop: LandmarkCrop,
+    ) -> Result<f32, StageError> {
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let origin = MeshPoint {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        landmarker.landmarks(&frame, crop, &mut [origin; MESH_POINTS])
+    }
+
+    /// A track detected at `(x, y, w, h)` with both eyes on one pixel, so
+    /// its detection crop is upright and `upright_crop_of` builds it.
+    fn upright_track(id: u32, (x, y, width, height): (i32, i32, u32, u32)) -> FaceTrack {
+        let rect = garim_core::PixelRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let point = garim_core::LandmarkPoint { x: 5, y: 2 };
+        let landmarks = garim_core::FaceLandmarks {
+            right_eye: point,
+            left_eye: point,
+            nose_tip: point,
+            mouth_right: point,
+            mouth_left: point,
+        };
+        let observation = garim_core::Observation::Detected(landmarks);
+        FaceTrack::new(garim_core::TrackId(id), rect, 0.9, observation).unwrap()
+    }
+
+    /// The product's detection crop of an `upright_track` at that box.
+    fn upright_crop_of((x, y, width, height): (i32, i32, u32, u32)) -> LandmarkCrop {
+        let (x, y, width, height) = (x as f32, y as f32, width as f32, height as f32);
+        let centre = [x + 0.5 * width, y + 0.5 * height];
+        LandmarkCrop::new(centre, [1.5 * width, 1.5 * height], 0.0).unwrap()
+    }
+
+    fn ask(gate: &ReplayGate, track: &FaceTrack) {
+        let origin = MeshPoint {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let size = FrameSize::new(10, 4).unwrap();
+        gate.readiness(track, &[origin; MESH_POINTS], size);
+    }
+
+    fn source_in(recorders: &Recorders, frame: u16, track: u32) -> Option<CropSource> {
+        locked(&recorders.verdicts)
+            .of(frame, track)
+            .and_then(|(_, source)| source)
+    }
+
+    #[test]
+    fn the_gate_records_the_source_of_the_run_it_was_asked_about() {
+        let recorders = test_recorders(8, 0);
+        let (mut detector, mut landmarker, gate) = crop_stages(&recorders, Vec::new());
+        let (first, second) = ((2, 3, 10, 20), (30, 1, 8, 8));
+        let (a, b) = (upright_track(1, first), upright_track(2, second));
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        // Track 1's run cropped from its box; track 2's from elsewhere.
+        let tracked = LandmarkCrop::new([31.0, 4.5], [12.0, 12.0], 0.0).unwrap();
+        assert_eq!(
+            run_on(&mut landmarker, &input, upright_crop_of(first)),
+            Ok(1.0)
+        );
+        assert_eq!(run_on(&mut landmarker, &input, tracked), Ok(1.0));
+        ask(&gate, &a);
+        ask(&gate, &b);
+        assert_eq!(source_in(&recorders, 5, 1), Some(CropSource::Detection));
+        assert_eq!(source_in(&recorders, 5, 2), Some(CropSource::Tracked));
+        let crops = locked(&recorders.verdicts).crops;
+        assert_eq!((crops.detection, crops.tracked, crops.unpaired), (1, 1, 0));
+    }
+
+    #[test]
+    fn a_target_that_was_not_present_takes_no_source_and_the_next_gets_its_own() {
+        let recorders = test_recorders(8, 0);
+        // A logit of exactly 0 is not present: the follower's test is the
+        // strict `> 0.0`.
+        let (mut detector, mut landmarker, gate) = crop_stages(&recorders, vec![Ok(0.0), Ok(1.0)]);
+        let second = (30, 1, 8, 8);
+        let b = upright_track(2, second);
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        // Target 1 was not present: no gate call. Its crop is made equal
+        // to track 2's detection crop, so a gate call paired with it would
+        // read `detection`.
+        let tracked = LandmarkCrop::new([31.0, 4.5], [12.0, 12.0], 0.0).unwrap();
+        assert_eq!(
+            run_on(&mut landmarker, &input, upright_crop_of(second)),
+            Ok(0.0)
+        );
+        assert_eq!(run_on(&mut landmarker, &input, tracked), Ok(1.0));
+        ask(&gate, &b);
+        assert_eq!(source_in(&recorders, 5, 2), Some(CropSource::Tracked));
+        assert_eq!(source_in(&recorders, 5, 1), None);
+        let crops = locked(&recorders.verdicts).crops;
+        assert_eq!((crops.detection, crops.tracked, crops.unpaired), (0, 1, 0));
+    }
+
+    #[test]
+    fn the_run_table_is_cleared_when_the_detector_moves_to_a_new_frame() {
+        let recorders = test_recorders(8, 0);
+        let (mut detector, mut landmarker, gate) = crop_stages(&recorders, Vec::new());
+        let shape = (2, 3, 10, 20);
+        let five = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &five), Ok(0));
+        assert_eq!(
+            run_on(&mut landmarker, &five, upright_crop_of(shape)),
+            Ok(1.0)
+        );
+        assert!(!locked(&recorders.verdicts).runs.is_empty());
+        // Frame 6 makes no landmark run: frame 5's crop must not stay.
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 6)), Ok(0));
+        assert!(locked(&recorders.verdicts).runs.is_empty());
+        // A late gate call under frame 5's key finds nothing to pair with.
+        recorders.current.store(5, Ordering::Relaxed);
+        ask(&gate, &upright_track(1, shape));
+        assert_eq!(locked(&recorders.verdicts).crops.unpaired, 1);
+    }
+
+    #[test]
+    fn no_crop_part_is_handed_on_after_the_stop() {
+        let recorders = test_recorders(8, 0);
+        let (mut detector, mut landmarker, _) = crop_stages(&recorders, Vec::new());
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        let crop = upright_crop_of((2, 3, 10, 20));
+        assert_eq!(run_on(&mut landmarker, &input, crop), Ok(1.0));
+        let (_, _, verdicts) = recorders.take();
+        assert!(verdicts.runs.is_empty());
+        assert!(locked(&recorders.verdicts).runs.is_empty());
+    }
+
+    #[test]
+    fn an_injected_or_real_landmark_error_records_no_run() {
+        let plan = FaultPlan {
+            landmarks: vec![(5, Fault::Error(Recovery::Retry))],
+            ..FaultPlan::default()
+        };
+        let recorders = faulted_recorders(8, 0, &plan);
+        let real = StageError {
+            stage: Stage::Pose,
+            recovery: Recovery::Restart,
+        };
+        let (mut detector, mut landmarker, gate) = crop_stages(&recorders, vec![Err(real)]);
+        let shape = (2, 3, 10, 20);
+        let track = upright_track(1, shape);
+        for frame in [5, 6] {
+            // Frame 5's first run is the injected error, frame 6's the
+            // landmarker's own; neither leaves a run for the gate.
+            let input = tagged(10, 4, frame);
+            assert_eq!(detect_once(&mut detector, &input), Ok(0));
+            assert!(run_on(&mut landmarker, &input, upright_crop_of(shape)).is_err());
+            ask(&gate, &track);
+        }
+        assert_eq!(recorders.faults.injected().landmark_errors, 1);
+        let crops = locked(&recorders.verdicts).crops;
+        assert_eq!((crops.detection, crops.tracked, crops.unpaired), (0, 0, 2));
+    }
+
+    #[test]
+    fn a_gate_call_without_a_run_is_unpaired_and_not_valid() {
+        let recorders = test_recorders(8, 0);
+        let (mut detector, _, gate) = crop_stages(&recorders, Vec::new());
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        ask(&gate, &upright_track(1, (2, 3, 10, 20)));
+        assert_eq!(source_in(&recorders, 5, 1), None);
+        let crops = locked(&recorders.verdicts).crops;
+        assert_eq!((crops.unpaired, crops.unrecorded), (1, 0));
+        let mut measured = measured();
+        measured.counts.crops = crops;
+        let text = report(&options(false), 3, &measured);
+        assert!(text.contains("# crops: detection 0, tracked 0, unrecorded 0, unpaired 1\n"));
+        assert_eq!(
+            text.lines().last(),
+            Some("# NOT VALID: 1 gate calls had no landmark run to pair with")
+        );
     }
 
     /// A cover that notes when it was called.
@@ -2768,6 +3056,20 @@ mod tests {
                 .any(|line| line
                     .contains("Without --frames every line not starting with # is a row"))
         );
+    }
+
+    #[test]
+    fn the_usage_text_names_the_slot_and_the_crops_source() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "<track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked]",
+            "mask1 and mask2 are the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart)",
+            "detection: the landmark run's crop was made from the track's box",
+            "tracked: from the face's landmarks in the last frame it was followed",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
+        assert!(!usage.contains("<mask|"));
     }
 
     #[test]
