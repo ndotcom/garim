@@ -111,7 +111,7 @@ right.** This settles the question the note above left open (issue #433).
   face. This differs in one point from the choice among modes that need
   no scaling, which stays as it is: there a mode must offer the asked
   rate itself (as Chromium on macOS asks among exact sizes,
-  `FindBestCaptureFormat` in `video_capture_device_apple.mm`); here a
+  `FindBestCaptureFormat` in `video_capture_device_avfoundation.mm`); here a
   faster mode counts as reaching it (as libwebrtc prefers a rate at or
   above the request, `device_info_impl.cc`, and Firefox adds no penalty
   above the ideal, `MediaTrackConstraints.h`). No outside project ranks
