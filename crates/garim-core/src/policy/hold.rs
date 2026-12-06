@@ -17,7 +17,7 @@
 //!   is never blurred over by a held region beside it.
 //! - A plan that asks to stand is still the complete live plan for its
 //!   frame: a cover that sends no kept frame draws it.
-//! - No stand is asked more than its bound after the last live plan (60 s
+//! - No stand is asked more than its bound after the last live plan (11 s
 //!   with one face shown masked or trusted, 1 s with more), nor before the
 //!   first live plan after a Neutral cause.
 //! - Every Neutral cause (an error from either model, a frame phase one

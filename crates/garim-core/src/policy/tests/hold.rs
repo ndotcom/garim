@@ -270,14 +270,14 @@ fn bound_is_closed_stand_at_exactly_last_live_plus_bound_live_on_the_next_frame(
     m.step(1033, &[a, b], &[(2, Fit::Yes)]);
     assert_eq!(m.stand(), None);
     assert_eq!(m.draws(), [(Some(1), BLUR), (Some(2), SECOND)]);
-    // Alone: 60 s, the face detected every 500 ms and never ready.
+    // Alone: 11 s, the face detected every 500 ms and never ready.
     let mut m = MaskRig::new();
     m.step(0, &[a], &[(1, Fit::Yes)]);
-    for millis in (500..=60_000).step_by(500) {
+    for millis in (500..=11_000).step_by(500) {
         m.step(millis, &[a], &[]);
         assert_eq!(m.stand(), stand_at(0), "at {millis}");
     }
-    m.step(60_033, &[a], &[]);
+    m.step(11_033, &[a], &[]);
     assert_eq!(m.stand(), None);
     assert_eq!(m.draws(), [(Some(1), BLUR)]);
 }

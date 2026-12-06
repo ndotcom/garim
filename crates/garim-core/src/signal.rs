@@ -55,10 +55,15 @@ pub enum FaceLostSetting {
 /// whole-frame cover is drawn (maintainer, 2026-12-02).
 pub const FREEZE_BOUND: Duration = Duration::from_secs(60);
 
-/// The health-mask style's standing picture may last at most this long
+/// The health-mask style's standing picture stands for at most this long
 /// after the last live plan while one face is shown masked or trusted
-/// (ADR-0004, amendment of 2026-12-05, rule 2: the maintainer's value).
-pub(crate) const STAND_ALONE: Duration = Duration::from_secs(60);
+/// (under the setting that holds the last covered frame still, the same
+/// frame may go on being sent up to that setting's own bound, counted from
+/// that frame's capture; ADR-0004). The value is the next whole second
+/// above the longest stand that ended by itself on recordings of ordinary
+/// use (the coordinator under the maintainer's delegation, 2026-12-06;
+/// ADR-0004's amendment, the paragraph of that date).
+pub(crate) const STAND_ALONE: Duration = Duration::from_secs(11);
 /// The same bound while two or more faces are shown masked or trusted
 /// (rule 2: "at most 1 second when there are others").
 pub(crate) const STAND_WITH_OTHERS: Duration = Duration::from_secs(1);

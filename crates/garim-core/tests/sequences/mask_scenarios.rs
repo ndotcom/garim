@@ -8,7 +8,7 @@
 //! `ms(k)` is frame `k`. Most scenarios start with a face masked from frame 0
 //! to frame 9, so the last live plan before a lapse at frame 10 is at
 //! `ms(9)` = 297 ms: a 1 s bound then ends with frame 39 (1287 ms), and the
-//! 60 s bound with the last frame at or before 60 297 ms.
+//! 11 s bound with the last frame at or before 11 297 ms.
 
 use garim_core::{CoverMargin, FaceLostSetting, FrameSize, PixelRect, Recovery, Stage, StageError};
 
@@ -111,27 +111,27 @@ pub fn stand_ends_when_the_face_is_trusted_again_and_the_next_frame_is_live() ->
     script.build().unwrap()
 }
 
-/// The frames of the 60 s scenarios: 33 ms apart to 330 ms, then 100 ms
-/// apart to 60 230 ms, then the bound's last frame (60 297 ms, exactly 60 s
+/// The frames of the 11 s scenarios: 33 ms apart to 330 ms, then 100 ms
+/// apart to 11 230 ms, then the bound's last frame (11 297 ms, exactly 11 s
 /// after the last live plan) and 33 ms apart after it, to `end`.
-pub fn sixty_seconds(end: u64) -> Vec<u64> {
-    let mut times: Vec<u64> = (330..=60_230).step_by(100).collect();
-    times.push(60_297);
-    times.extend((60_330..=end).step_by(33));
+pub fn eleven_seconds(end: u64) -> Vec<u64> {
+    let mut times: Vec<u64> = (330..=11_230).step_by(100).collect();
+    times.push(11_297);
+    times.extend((11_330..=end).step_by(33));
     times
 }
 
-pub fn single_shown_masked_face_stands_on_every_frame_for_60_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live()
+pub fn single_shown_masked_face_stands_on_every_frame_for_11_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live()
 -> Sequence {
-    let mut script = masked("single_shown_masked_face_stands_for_60_s");
+    let mut script = masked("single_shown_masked_face_stands_for_11_s");
     user_masked_until_frame_9(&mut script);
-    for t in sixty_seconds(61_000) {
+    for t in eleven_seconds(12_000) {
         script.frame(t, &[seen(1, 1)]);
     }
-    for t in (61_033..=61_066).step_by(33) {
+    for t in (12_033..=12_066).step_by(33) {
         script.frame(t, &[seen(1, 1).ready()]);
     }
-    script.frame(61_100, &[seen(1, 1)]);
+    script.frame(12_100, &[seen(1, 1)]);
     script.build().unwrap()
 }
 
@@ -224,8 +224,8 @@ pub fn slot_flips_during_a_stand_count_once_and_the_next_live_plan_masks_the_hol
     script.build().unwrap()
 }
 
-pub fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s() -> Sequence {
-    let mut script = masked("two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s");
+pub fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound() -> Sequence {
+    let mut script = masked("two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound");
     two_masked_until_frame_9(&mut script);
     frames(&mut script, 10..61, |_| {
         vec![seen(1, 1), Face::lost(2, 2, None)]
@@ -434,12 +434,12 @@ pub fn landmark_model_returns_nothing_face_is_untrusted_blurred_or_standing() ->
 }
 
 /// The user's mask fits until frame 9; then every 100 ms its check gives
-/// `ready` on every other frame, never `ready_to_start`, for 61 s.
+/// `ready` on every other frame, never `ready_to_start`, for 12 s.
 pub fn a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not_masked_again_stands_to_its_bound_then_blurs()
 -> Sequence {
     let mut script = masked("a_masked_face_hovering_below_ready_to_start_stands_to_its_bound");
     user_masked_until_frame_9(&mut script);
-    for (j, t) in sixty_seconds(61_330).into_iter().enumerate() {
+    for (j, t) in eleven_seconds(12_330).into_iter().enumerate() {
         let face = if j % 2 == 1 {
             seen(1, 1).ready_not_to_start()
         } else {
