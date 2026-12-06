@@ -82,6 +82,8 @@ accepting, on 2026-11-30.
   costs, with a number in `BUDGETS.md`; whether a new dependency is
   needed for it is asked then.
 
+**Note (2026-12-06; not an amendment): the scaling above is not built.** What exists crops and never scales: a camera mode is used only when one side equals the output's (1280x720) and the other is at least as long, and is cropped centred; a camera that offers no such mode (640x480 alone, or 1920x1080 alone) is refused with `FormatNotOffered`, and the window says its picture format cannot be used. The sentence about a 4:3 camera losing a quarter of its height holds for a 4:3 mode 1280 pixels wide and for no other. Whether to scale in the backend as written here, to run the pipeline at other sizes, or to keep refusing is open (issue #433); until it is decided, this paragraph's "scaled once" and "Left to A6" describe an intention, and the code is what the product does.
+
 **Amendment (2026-12-02, accepted by the maintainer): `garim-capture`
 exposes the capture clock and names the default device.** The sentence
 "Any crate that needs 'now' reads that clock itself, in its platform
