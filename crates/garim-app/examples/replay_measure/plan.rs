@@ -280,9 +280,11 @@ impl DetectTable {
     pub(crate) fn enter(&self, index: u32) {
         match self.slot(index) {
             Some(slot) => {
-                let before = slot.swap(ENTERED, Ordering::Relaxed);
-                self.twice
-                    .fetch_add(u64::from(before != 0), Ordering::Relaxed);
+                // A counter is written only on this fault, so an ordinary
+                // call stays at the writes the header names.
+                if slot.swap(ENTERED, Ordering::Relaxed) != 0 {
+                    self.twice.fetch_add(1, Ordering::Relaxed);
+                }
             }
             None => {
                 self.unrecorded.fetch_add(1, Ordering::Relaxed);

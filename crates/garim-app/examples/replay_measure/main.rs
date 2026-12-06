@@ -996,7 +996,27 @@ fn measure(
     let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
     started.pipeline.stop();
     stopped.store(true, Ordering::SeqCst);
-    let mut readings = join(reader, "reader")?;
+    let readings = join(reader, "reader")?;
+    Ok(collect(
+        &recorders,
+        fed,
+        readings,
+        &status,
+        &started.observer,
+        started.face_lost,
+    ))
+}
+
+/// What the run left, once the pipeline has stopped and the reader has
+/// drained: the capture camera is dropped only here, after the last send.
+fn collect(
+    recorders: &Recorders,
+    fed: Fed,
+    mut readings: Readings,
+    status: &StatusHandle,
+    observer: &SentObserver,
+    face_lost: FaceLostSetting,
+) -> Measured {
     let Fed {
         camera,
         delivered,
@@ -1010,24 +1030,26 @@ fn measure(
     let last = status.status();
     readings.stopped_by = keep_fatal(readings.stopped_by, last.inference, last.output);
     let (composes, calls, verdicts) = recorders.take();
-    Ok(Measured {
+    // Each read once, together: a detached inference thread may still
+    // write the counters and the detect table, and the frame lines, their
+    // totals and the counts lines are all built from these copies.
+    let counts = recorders.counters.snapshot();
+    let detects = recorders.detects.copy();
+    Measured {
         readings,
         delivered,
         feed,
         status: last,
-        ring_overwritten: started.observer.overwritten(),
-        face_lost: started.face_lost,
-        counts: recorders.counters.snapshot(),
+        ring_overwritten: observer.overwritten(),
+        face_lost,
+        counts,
         composes,
         calls,
         verdicts,
-        // Once, after the stop: the frame lines and their totals are both
-        // built from this copy, while a detached inference thread may
-        // still write the table.
-        detects: recorders.detects.copy(),
+        detects,
         pool_dropped,
         targets: offsets,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1497,6 +1519,29 @@ mod tests {
         let section = at(&|line: &str| line.starts_with("# frame columns:"));
         let totals = at(&|line: &str| line.starts_with("# sends "));
         assert!(row < section && section < totals, "{with}");
+    }
+
+    #[test]
+    fn the_load_check_is_printed_without_frames_as_the_line_before_the_verdict() {
+        let mut measured = measured();
+        measured.feed.late_sum = Duration::from_millis(6);
+        measured.feed.late_max = Duration::from_millis(4);
+        // A stopped line is printed after the warnings: the load check
+        // still comes after it.
+        measured.readings.stopped_by = Some(StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Fatal,
+        });
+        let expected = "# load check: fed late by 3.0 ms on average (max 4.0 ms), 1 of 2 delivered frames never reached the detector";
+        for frames in [false, true] {
+            let text = report(&options(frames), 3, &measured).replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[lines.len() - 2..], [expected, "# valid"], "{text}");
+            let checks = lines
+                .iter()
+                .filter(|line| line.starts_with("# load check:"));
+            assert_eq!(checks.count(), 1);
+        }
     }
 
     #[test]

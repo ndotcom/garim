@@ -158,7 +158,7 @@ pub(crate) fn frame_line_text(line: &FrameLine) -> String {
 const FRAME_NOTES: &str = "\
 # frame columns: f frame delivered_ms late_ms detected detections composed sent
 # frame notes: delivered_ms is when the feeder delivered the frame, - when it skipped it or could not read it; late_ms is that against the frame's own target
-# frame notes: detected is 1 when detect returned, 0 when the frame was never put to the detector, err when detect returned an error, panic when it began and did not return; detections is the count detect returned after the detection rule (252+ at most)
+# frame notes: detected is 1 when detect returned, 0 when the frame was never put to the detector, err when detect returned an error, panic when it began and did not return; detections is the count detect returned after the detection rule (252+ means 252 or more)
 # frame notes: not detected (0) holds frames replaced at the capture hand-off, dropped at the capture pool, taken by the inference thread with no detector at that time (being built, failed to build, panicked while being built, in back-off after an error, or fatal), frames of another size, and frames on which a landmarker build failed
 # frame notes: detected and not composed holds pairs replaced at the second hand-off, too old when taken, under a forced neutral, the start's own neutral, a cover that could not be built or is in back-off after a failed build, any refusal of compose (a Neutral plan included), pairs planned while the loop was stopping, a panic after detect returned on the inference thread (landmarker, gate, tracker or policy), and a cover call that panicked (the run is then not valid)
 # frame notes: composed is the number of the cover call whose plan was for the frame, ? when two calls name it (not valid); sent is that call's first send, <send>! when its frame was refilled neutral after the cover drew (drawn, not shown); composed counts those too
@@ -189,6 +189,9 @@ pub(crate) struct FrameCounts {
     pub(crate) not_sent_first: u64,
     pub(crate) two_calls: u64,
     pub(crate) without_frame: u64,
+    /// Frames a cover call names on which no detect returned; the
+    /// pipeline composes only pairs whose detect returned.
+    pub(crate) composed_without_detect: u64,
     pub(crate) pool_dropped: u64,
     pub(crate) unrecorded: u64,
     pub(crate) twice: u64,
@@ -209,14 +212,20 @@ impl FrameCounts {
         self.delivered += u64::from(delivered);
         let class = match line.detected {
             // A frame never delivered was never meant to reach the detector.
-            None if delivered => &mut self.not_detected,
-            None => return,
-            Some(Detected::Entered) => &mut self.detect_panics,
-            Some(Detected::Error) => &mut self.detect_errors,
-            Some(Detected::Count(_)) if line.composed == Composed::No => &mut self.not_composed,
-            Some(Detected::Count(_)) => &mut self.composed,
+            None if delivered => Some(&mut self.not_detected),
+            None => None,
+            Some(Detected::Entered) => Some(&mut self.detect_panics),
+            Some(Detected::Error) => Some(&mut self.detect_errors),
+            Some(Detected::Count(_)) if line.composed == Composed::No => {
+                Some(&mut self.not_composed)
+            }
+            Some(Detected::Count(_)) => Some(&mut self.composed),
         };
-        *class += 1;
+        if let Some(class) = class {
+            *class += 1;
+        }
+        let returned = matches!(line.detected, Some(Detected::Count(_)));
+        self.composed_without_detect += u64::from(line.composed != Composed::No && !returned);
         match line.composed {
             Composed::Call { sent: None, .. } => self.not_sent_first += 1,
             Composed::Call {
@@ -249,7 +258,8 @@ pub(crate) fn frame_totals(out: &mut String, frames: &FrameCounts, counts: &Coun
         out,
         "# frame totals: delivered {}, not detected {}, detect panics {}, detect errors {}, \
          detected and not composed {}, composed {}, unaccounted {}; composed and refilled neutral {}, \
-         composed and not sent first {}, frames with two cover calls {}, composes without a frame {}; \
+         composed and not sent first {}, frames with two cover calls {}, composes without a frame {}, \
+         composed without a returned detect {}; \
          dropped at the capture pool {}; detect calls begun {} returned {}, unrecorded {}, recorded twice {}",
         frames.delivered,
         frames.not_detected,
@@ -262,12 +272,27 @@ pub(crate) fn frame_totals(out: &mut String, frames: &FrameCounts, counts: &Coun
         frames.not_sent_first,
         frames.two_calls,
         frames.without_frame,
+        frames.composed_without_detect,
         frames.pool_dropped,
         counts.detect_entered,
         counts.detect_returned,
         frames.unrecorded,
         frames.twice
     );
+}
+
+/// The load check: how late the feeder delivered (`late_mean`,
+/// `late_max`) and how many delivered frames never reached the detector.
+/// Numbers only: a run is read against the load it ran under, and the
+/// line passes no judgement on it.
+pub(crate) fn load_check(late_mean: Duration, late_max: Duration, frames: &FrameCounts) -> String {
+    format!(
+        "# load check: fed late by {} ms on average (max {} ms), {} of {} delivered frames never reached the detector",
+        ms(late_mean),
+        ms(late_max),
+        frames.not_detected,
+        frames.delivered
+    )
 }
 
 /// The first reason the frame records cannot be trusted. A detect that
@@ -296,6 +321,12 @@ pub(crate) fn frame_verdict(frames: &FrameCounts) -> Option<String> {
         return Some(format!(
             "# NOT VALID: {} cover calls name no frame",
             frames.without_frame
+        ));
+    }
+    if frames.composed_without_detect > 0 {
+        return Some(format!(
+            "# NOT VALID: {} composed frames have no returned detect",
+            frames.composed_without_detect
         ));
     }
     (frames.unaccounted() != 0).then(|| "# NOT VALID: the frame totals do not add up".to_owned())
@@ -578,10 +609,47 @@ mod tests {
             text,
             "# frame totals: delivered 6, not detected 1, detect panics 1, detect errors 1, \
              detected and not composed 1, composed 2, unaccounted 0; composed and refilled neutral 1, \
-             composed and not sent first 1, frames with two cover calls 0, composes without a frame 0; \
+             composed and not sent first 1, frames with two cover calls 0, composes without a frame 0, \
+             composed without a returned detect 0; \
              dropped at the capture pool 3; detect calls begun 5 returned 4, unrecorded 0, recorded twice 0\n"
         );
         assert_eq!(frame_verdict(&run.counts(3)), None);
+    }
+
+    #[test]
+    fn a_composed_frame_that_detect_did_not_return_on_is_not_valid() {
+        let mut run = Fixture::new(1);
+        run.composes = vec![compose(0, Some(0))];
+        run.first_sends = vec![sent(0)];
+        let counts = run.counts(0);
+        assert_eq!(counts.composed_without_detect, 1);
+        assert_eq!(
+            frame_verdict(&counts).as_deref(),
+            Some("# NOT VALID: 1 composed frames have no returned detect")
+        );
+        let mut text = String::new();
+        frame_totals(&mut text, &counts, &Counts::default());
+        assert!(
+            text.contains(", composed without a returned detect 1;"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_load_check_prints_the_feeds_lateness_and_the_frames_never_detected() {
+        let counts = every_kind().counts(0);
+        assert_eq!(
+            load_check(ms(3) + Duration::from_micros(500), ms(12), &counts),
+            "# load check: fed late by 3.5 ms on average (max 12.0 ms), 1 of 6 delivered frames never reached the detector"
+        );
+    }
+
+    #[test]
+    fn the_notes_say_that_252_plus_means_252_or_more() {
+        assert!(FRAME_NOTES.contains("(252+ means 252 or more)"));
+        let mut run = Fixture::new(1);
+        run.detects = detects(1, &[(0, Detected::count(252))]);
+        assert_eq!(run.texts(), ["f\t0\t0.0\t0.0\t1\t252+\t-\t-"]);
     }
 
     #[test]
@@ -601,9 +669,12 @@ mod tests {
             + counts.not_composed
             + counts.composed;
         assert_eq!((counts.delivered, classes, counts.unaccounted()), (6, 6, 0));
-        // A frame the feeder never delivered that reached the detector.
+        // A frame the feeder never delivered that reached the detector; no
+        // cover call, so only the remainder can say it.
         let mut stray = every_kind();
         stray.detects = detects(7, &[(2, Detected::count(0))]);
+        stray.composes = Vec::new();
+        stray.first_sends = Vec::new();
         let counts = stray.counts(0);
         assert_eq!(counts.unaccounted(), -1);
         assert_eq!(

@@ -19,7 +19,7 @@ use garim_core::{
 };
 
 use crate::args::{Clock, Options};
-use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict};
+use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
 use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
 
@@ -574,6 +574,7 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
 
 /// What the run does not measure exactly, and what it disturbs.
 const CAVEATS: &str = "\
+# a run is a statement about the pipeline under the machine's load at that time: read the load check before the rows
 # the feed starts at once after the pipeline's start: the first delivered frames may be dropped while the models are built
 # frames are delivered as BGRA: the product's capture converts from the camera's format on the capture thread, not timed here
 # each frame carries its clip index in its four corners, three pixels each, 12 pixels in all (the tag), a small change the detector sees
@@ -729,6 +730,16 @@ pub(crate) struct Feed {
     pub(crate) unreadable: u64,
 }
 
+impl Feed {
+    /// The mean lateness of the deliveries; zero when none was made.
+    fn late_mean(&self) -> Duration {
+        u32::try_from(self.delivered)
+            .ok()
+            .and_then(|n| self.late_sum.checked_div(n))
+            .unwrap_or_default()
+    }
+}
+
 /// What the reader measured of its own disturbance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Copies {
@@ -779,6 +790,12 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     if let Some(error) = run.stopped {
         let _ = writeln!(out, "# stopped: {}", error_words(error));
     }
+    // The last line before the verdict, where a reader looks first.
+    let _ = writeln!(
+        out,
+        "{}",
+        load_check(run.feed.late_mean(), run.feed.late_max, &run.frames)
+    );
     let _ = writeln!(
         out,
         "{}",
@@ -794,10 +811,7 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
 }
 
 fn feed_totals(out: &mut String, feed: &Feed) {
-    let mean = u32::try_from(feed.delivered)
-        .ok()
-        .and_then(|n| feed.late_sum.checked_div(n))
-        .unwrap_or_default();
+    let mean = feed.late_mean();
     let _ = writeln!(
         out,
         "# feed: delivered {}, skipped {}, unreadable {}, late max {} ms, late mean {} ms, late over a frame period {}",
@@ -1572,6 +1586,7 @@ mod tests {
             "# inexact: seen_ms is when the reader saw the send",
             "# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen\n",
             "# trailing: sent after the last live row; a stand that ends the clip is marked trailing too",
+            "# a run is a statement about the pipeline under the machine's load at that time: read the load check before the rows\n",
         ] {
             assert!(text.contains(fact), "{fact}");
         }
