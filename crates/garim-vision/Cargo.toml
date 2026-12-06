@@ -44,6 +44,13 @@ test = true
 name = "track_replay"
 test = true
 
+# Prints the mask-ready gate's measures per frame and face over raw frames,
+# with the product's detector, tracker, follower and pose; `test = true`
+# runs its unit tests with the crate's.
+[[example]]
+name = "gate_dump"
+test = true
+
 [[bench]]
 name = "vision"
 harness = false
@@ -51,6 +58,12 @@ harness = false
 # `pose/face_pose`: the head pose from one face's landmarks.
 [[bench]]
 name = "pose"
+harness = false
+
+# `gate/five_point_error`, `gate/yaw_against_ray`, `gate/mask_ready`: the
+# mask-ready gate's two measures, and the whole gate, on one plausible face.
+[[bench]]
+name = "gate"
 harness = false
 
 # `landmarks/crop_256`: the landmark crop alone; `landmarks/run`: one whole
