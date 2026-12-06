@@ -58,7 +58,7 @@ uoctl = "1.0.1"
 zune-jpeg = "=0.5.15"
 # Provisional renderer; track A4's design confirms it. Never `default_fonts`.
 eframe = { version = "0.37", default-features = false, features = ["glow", "x11", "wayland", "accesskit"] }
-egui = { version = "0.37", default-features = false }
+egui = { version = "0.38", default-features = false }
 tray-icon = { version = "0.28", default-features = false }
 fluent-bundle = "0.16"
 # The system language and its negotiation against the shipped locales
