@@ -1041,6 +1041,9 @@ mod tests {
         let not_found = StageError::capture(CaptureErrorKind::NotFound);
         plan = hand_over(&context, Err(not_found), plan, None, settings(), false);
         assert_eq!(counted(&context), 2);
+        let other = StageError::capture(CaptureErrorKind::Other);
+        plan = hand_over(&context, Err(other), plan, None, settings(), false);
+        assert_eq!(counted(&context), 2);
 
         let capture = FakeCapture::new();
         let (mut camera, mut receivers) = open_fake(&capture, size, NonZeroU8::MIN).unwrap();
