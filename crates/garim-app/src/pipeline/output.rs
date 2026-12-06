@@ -30,17 +30,17 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use garim_capture::output_for;
+use garim_capture::{PooledFrame, output_for};
 use garim_core::{
-    CaptureTime, Cover, CoverInput, CoverStyle, FaceLostSetting, Fallback, FrameMut, OutputFrame,
-    PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
+    CaptureErrorKind, CaptureTime, Cover, CoverInput, CoverStyle, FaceLostSetting, Fallback,
+    FrameMut, OutputFrame, PolicyOutput, Published, Recovery, RegionDraw, Stage, StageError,
 };
 use garim_render::RenderSettings;
 use garim_vcam::{SendOutcome, SessionState, Signals, VirtualCamera};
 
 use super::handoff::Pair;
 use super::preview::{MaskHint, PreviewTap};
-use super::status::{InferenceState, Timing};
+use super::status::{InferenceState, NeutralCause, Timing};
 use super::{Context, Limits, Settings, catch};
 
 /// What a sent frame was published as, read from its proof.
@@ -213,10 +213,31 @@ fn may_hold(
 /// the draw, so a request the cover draws live is held to the output limit
 /// too, as a freeze drawn solid is.
 fn age_limit(limits: &Limits, pair: &Pair, current: Settings) -> Duration {
-    if pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current {
+    if held_to_output_limit(pair, current) {
         limits.output_limit
     } else {
         limits.hold_bound()
+    }
+}
+
+/// Whether [`age_limit`] holds `pair` to the output limit rather than the
+/// bound. A pair too old is named by this branch, not by comparing the two
+/// durations, which are equal when the output limit is a second or more.
+fn held_to_output_limit(pair: &Pair, current: Settings) -> bool {
+    pair.plan.policy() == FROZEN || pair.plan.stand().is_some() || pair.settings != current
+}
+
+/// The name of every bare neutral frame sent for a pair whose frame is a
+/// capture error, whichever branch sends it (an owed neutral frame, a cover
+/// that cannot be built, or the composed frame): the capture's answer is
+/// what a reader of the status needs to know first. `None` for a frame.
+fn capture_cause(frame: &Result<PooledFrame, StageError>) -> Option<NeutralCause> {
+    match frame {
+        Ok(_) => None,
+        Err(error) if error.stage == Stage::Capture(CaptureErrorKind::Timeout) => {
+            Some(NeutralCause::CaptureTimeout)
+        }
+        Err(_) => Some(NeutralCause::CaptureError),
     }
 }
 
@@ -354,6 +375,8 @@ struct Taken {
     late: bool,
     /// The pair's plan was made under the settings current when taken.
     current: bool,
+    /// The pair's frame is a capture error: its name ([`capture_cause`]).
+    capture: Option<NeutralCause>,
 }
 
 /// The counts one send adds to the status besides the outcome's own.
@@ -417,7 +440,7 @@ pub(super) fn run<V, C, F>(
     };
     let mut output = Output::new(camera, make_cover, preview);
     output.start(context);
-    output.send_neutral(context);
+    output.send_neutral(context, NeutralCause::StartUp);
     let limit = context.limits.output_limit;
     let refresh = context.limits.refresh();
     // Real time waited since the last attempt, counted from the waits
@@ -506,7 +529,7 @@ where
         match timeout {
             Timeout::Limit => {
                 self.start(context);
-                self.send_neutral(context);
+                self.send_neutral(context, NeutralCause::NoPairInTime);
                 context
                     .shared
                     .update_status(|status| status.inference = InferenceState::Unavailable);
@@ -594,7 +617,7 @@ where
         }
         let now = (context.clock)();
         if too_old(now, held.captured, context.limits.hold_bound()) {
-            self.send_neutral(context);
+            self.send_neutral(context, NeutralCause::HoldEnded);
             shared.update_status(|status| status.inference = InferenceState::Unavailable);
             return true;
         }
@@ -649,6 +672,7 @@ where
         // A capture error or a neutral plan goes out neutral at once,
         // whatever its age.
         let immediate = pair.frame.is_err() || pair.plan.policy() == PolicyOutput::Neutral;
+        let capture = capture_cause(&pair.frame);
         let limit = age_limit(&context.limits, pair, current);
         let late_at_take = too_old(now, pair.captured, context.limits.output_limit);
         if !immediate && too_old(now, pair.captured, limit) {
@@ -657,17 +681,30 @@ where
                 status.late += 1;
                 status.timing.late_ages[Timing::bucket(age)] += 1;
             });
-            self.send_neutral(context);
+            let cause = if held_to_output_limit(pair, current) {
+                NeutralCause::TooOldAtOutputLimit
+            } else {
+                NeutralCause::TooOldAtHoldBound
+            };
+            self.send_neutral(context, cause);
             return;
         }
         if self.force_neutral || self.neutral_after_start {
-            self.send_neutral(context);
+            // Both can be set (a send of the owed frame failed): the send
+            // error is the newer fact.
+            let owed = if self.force_neutral {
+                NeutralCause::AfterSendError
+            } else {
+                NeutralCause::NewFeed
+            };
+            self.send_neutral(context, capture.unwrap_or(owed));
             return;
         }
         let taken = Taken {
             now,
             late: late_at_take && !immediate,
             current: pair.settings == current,
+            capture,
         };
         match self.compose_and_send(context, pair, current.render, now, limit) {
             Some(Ok((result, seen))) => self.note_sent(context, pair, taken, result, seen),
@@ -675,7 +712,7 @@ where
                 context
                     .shared
                     .update_status(|status| status.output = Some(error));
-                self.send_neutral(context);
+                self.send_neutral(context, capture.unwrap_or(NeutralCause::CoverUnavailable));
             }
             None => {
                 tracing::warn!("the cover panicked; it is built again for the next frame");
@@ -753,7 +790,8 @@ where
                 .then(|| Timing::bucket(taken.now.checked_duration_since(pair.captured))),
             sent_late: taken.late && sent && !turned_late,
         };
-        self.record(context, result, seen, true, counts);
+        // A composed frame is a bare neutral one only for a capture error.
+        self.record(context, result, seen, true, counts, taken.capture);
         if sent_pair {
             self.last_pair = Some(pair.captured);
         }
@@ -784,7 +822,9 @@ where
         }
     }
 
-    fn send_neutral(&mut self, context: &Context) {
+    /// Sends the neutral frame, named `cause` in the status if the driver
+    /// takes it.
+    fn send_neutral(&mut self, context: &Context, cause: NeutralCause) {
         self.held = None;
         let now = (context.clock)();
         note_attempt(&mut self.last_attempt, now, context.limits.output_limit);
@@ -800,13 +840,15 @@ where
             seen = Some(Seen::of(&proof));
             Some(proof)
         });
-        self.record(context, result, seen, false, Counts::default());
+        self.record(context, result, seen, false, Counts::default(), Some(cause));
     }
 
     /// Counts the outcome, and what was composed whatever the outcome. An
     /// output error is cleared only by a sent frame that was composed from a
     /// pair, not by the neutral frame sent because of it, so the report
-    /// outlives its own fallback.
+    /// outlives its own fallback. `cause` names the frame if the driver
+    /// took it and it is neutral with no fallback; any other frame taken
+    /// clears the name, so it always describes `published`.
     fn record(
         &mut self,
         context: &Context,
@@ -814,6 +856,7 @@ where
         seen: Option<Seen>,
         composed: bool,
         counts: Counts,
+        cause: Option<NeutralCause>,
     ) {
         self.force_neutral = result.is_err();
         if result == Ok(SendOutcome::Sent) {
@@ -839,6 +882,13 @@ where
                         status.fallback = seen.fallback;
                         status.published_stood = seen.stood;
                         status.neutral_sent += u64::from(seen.policy == PolicyOutput::Neutral);
+                        let bare = seen.policy == PolicyOutput::Neutral && seen.fallback.is_none();
+                        status.neutral_cause = cause.filter(|_| bare);
+                        if let Some(cause) = status.neutral_cause {
+                            // Before `sent` counts this frame: its ordinal.
+                            status.neutral_at = status.sent;
+                            status.neutral_causes.count(cause);
+                        }
                     }
                     status.sent += 1;
                     if composed {
@@ -871,6 +921,7 @@ mod tests {
         Recovery, RegionDraw, Stage, StageError, WholeFrameFill,
     };
     use garim_render::{FrameCover, RenderSettings};
+    use garim_vcam::VirtualCamera as _;
     use garim_vcam::fake::FakeCamera;
 
     use super::{
@@ -879,6 +930,7 @@ mod tests {
     };
     use crate::pipeline::handoff::{Pair, Slot};
     use crate::pipeline::preview::{self, MaskHint, PreviewReader, PreviewTap};
+    use crate::pipeline::status::{NeutralCause, Status};
     use crate::pipeline::{Context, Limits, Settings, Shared, lock};
 
     const SEND_FAILED: StageError = StageError {
@@ -1038,7 +1090,7 @@ mod tests {
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
         let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None);
         output.start(&context);
-        output.send_neutral(&context);
+        output.send_neutral(&context, NeutralCause::StartUp);
         assert!(!output.force_neutral && !output.neutral_after_start);
         // The neutral frame left the transport something to send again; a
         // held record that may be sent again points at it.
@@ -1066,7 +1118,7 @@ mod tests {
         let no_cover = |_| -> Result<FrameCover, StageError> { Err(SEND_FAILED) };
         let mut output = Output::new(FakeCamera::new(size).unwrap(), no_cover, None);
         output.start(&context);
-        output.send_neutral(&context);
+        output.send_neutral(&context, NeutralCause::StartUp);
         output.held = Some(Held { epoch: 0, ..held() });
         output
             .camera
@@ -1110,7 +1162,7 @@ mod tests {
         let cover = |_| -> Result<NoDraw, StageError> { Ok(NoDraw) };
         let mut output = Output::new(FakeCamera::new(size).unwrap(), cover, None);
         output.start(&context);
-        output.send_neutral(&context);
+        output.send_neutral(&context, NeutralCause::StartUp);
         let pair = Pair {
             frame: Err(StageError::capture(CaptureErrorKind::Timeout)),
             plan: CoverPlan::new(),
@@ -1233,10 +1285,11 @@ mod tests {
         preview: Option<PreviewTap>,
     ) -> Output<FakeCamera, C, impl FnMut(RenderSettings) -> Result<C, StageError>> {
         let make = move |_| Ok(cover());
-        let camera = FakeCamera::new(context.size).unwrap();
+        // The ring lets a test read each sent frame's policy and fallback.
+        let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
         let mut output = Output::new(camera, make, preview);
         output.start(context);
-        output.send_neutral(context);
+        output.send_neutral(context, NeutralCause::StartUp);
         output
     }
 
@@ -1257,7 +1310,7 @@ mod tests {
         );
         assert_eq!(output.held, None);
         assert_eq!(lock(&context.shared.status).0.timing.resent, 0);
-        output.send_neutral(&context);
+        output.send_neutral(&context, NeutralCause::NoPairInTime);
         assert!(
             !lock(&context.shared.status).0.published_stood,
             "the neutral frame sent after it did not stand"
@@ -1464,7 +1517,7 @@ mod tests {
         assert_eq!(facts(&mut reader), Some((true, NO_BLUR)), "a stood frame");
         send(&mut output, mask, &blur_pair(&mut frames, false));
         assert_eq!(facts(&mut reader), Some((false, blurred)));
-        output.send_neutral(&context);
+        output.send_neutral(&context, NeutralCause::NoPairInTime);
         let neutral = facts(&mut reader);
         assert_eq!(neutral, Some((false, NO_BLUR)), "the neutral frame");
         let (tap, mut reader) = wanted(size);
@@ -1477,5 +1530,496 @@ mod tests {
         );
         let fell_back = facts(&mut reader);
         assert_eq!(fell_back, Some((false, NO_BLUR)), "a frame that fell back");
+    }
+
+    const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
+    const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
+    /// A cover build that fails without `Fatal`: the cover is in back-off.
+    const BUILD_FAILED: StageError = StageError {
+        stage: Stage::Render,
+        recovery: Recovery::Retry,
+    };
+
+    fn status_of(context: &Context) -> Status {
+        lock(&context.shared.status).0
+    }
+
+    fn cause_of(context: &Context) -> Option<NeutralCause> {
+        status_of(context).neutral_cause
+    }
+
+    /// A pair whose frame is the capture's `error`.
+    fn error_pair(error: StageError) -> Pair {
+        Pair {
+            frame: Err(error),
+            plan: CoverPlan::new(),
+            captured: at(0),
+            settings: settings(),
+            epoch: 0,
+            masks_unavailable: false,
+        }
+    }
+
+    /// An ordinary pair (one face, no stand request) captured at 0 ms.
+    fn ordinary(frames: &mut Frames) -> Pair {
+        pair_of(frames, RegionDraw::AsStyle, false)
+    }
+
+    /// A pair of a frame captured at 0 ms whose plan is `policy` with no
+    /// region.
+    fn planned(frames: &mut Frames, policy: PolicyOutput) -> Pair {
+        let pair = ordinary(frames);
+        let stamp = pair.plan.stamp().unwrap();
+        Pair {
+            plan: fake_plan(stamp, policy, &[]),
+            ..pair
+        }
+    }
+
+    /// The output for `context` whose every cover build fails with
+    /// `BUILD_FAILED`, after its start-up neutral frame.
+    fn without_cover(
+        context: &Context,
+    ) -> Output<FakeCamera, NoDraw, impl FnMut(RenderSettings) -> Result<NoDraw, StageError>> {
+        let make = |_| Err(BUILD_FAILED);
+        let camera = FakeCamera::new(context.size).unwrap().with_ring(64);
+        let mut output = Output::new(camera, make, None);
+        output.start(context);
+        output.send_neutral(context, NeutralCause::StartUp);
+        output
+    }
+
+    /// Owes the neutral frame after a send error: a pair whose send fails.
+    fn fail_a_send<C: Cover, F>(output: &mut Output<FakeCamera, C, F>, context: &Context)
+    where
+        F: FnMut(RenderSettings) -> Result<C, StageError>,
+    {
+        let mut frames = Frames::new(context.size);
+        output.camera.fail_next_send(SEND_FAILED);
+        output.send_pair(context, &ordinary(&mut frames));
+        assert!(output.force_neutral);
+    }
+
+    /// A neutral frame owed after a start that opened a new feed: the feed
+    /// stops and the next start opens it again.
+    #[test]
+    fn the_neutral_owed_after_a_new_feed_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        output.camera.stop();
+        output.start(&context);
+        assert!(output.neutral_after_start);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::NewFeed));
+    }
+
+    #[test]
+    fn the_neutral_owed_after_a_send_error_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        fail_a_send(&mut output, &context);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::AfterSendError));
+        // After a failed send again.
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert!(output.held.is_some());
+        output.camera.fail_next_send(SEND_FAILED);
+        assert!(output.refresh_tick(&context));
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::AfterSendError));
+    }
+
+    /// Between the output limit (100 ms) and the hold bound (1 s).
+    const BETWEEN: u64 = 150;
+
+    #[test]
+    fn a_stand_or_freeze_pair_too_old_is_named_by_the_output_limit() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        let stand = pair_of(&mut frames, RegionDraw::AsStyle, true);
+        let freeze = planned(
+            &mut frames,
+            PolicyOutput::FaceNotFound(FaceLostSetting::Freeze),
+        );
+        now.store(BETWEEN, Ordering::SeqCst);
+        for pair in [stand, freeze] {
+            output.send_neutral(&context, NeutralCause::NoPairInTime);
+            output.send_pair(&context, &pair);
+            assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtOutputLimit));
+        }
+    }
+
+    #[test]
+    fn an_ordinary_pair_too_old_is_named_by_the_hold_bound() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        let pair = ordinary(&mut frames);
+        now.store(1500, Ordering::SeqCst);
+        output.send_pair(&context, &pair);
+        assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtHoldBound));
+    }
+
+    /// With an output limit of a second the two limits are equal: only the
+    /// branch that chose the limit tells the two names apart.
+    #[test]
+    fn a_pair_too_old_is_named_by_the_branch_even_when_hold_bound_equals_output_limit() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = Context {
+            limits: Limits {
+                capture_timeout: ms(50),
+                output_limit: ms(1000),
+            },
+            ..context_reading(size, &now)
+        };
+        assert_eq!(context.limits.hold_bound(), context.limits.output_limit);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        let stand = pair_of(&mut frames, RegionDraw::AsStyle, true);
+        let live = ordinary(&mut frames);
+        now.store(1500, Ordering::SeqCst);
+        output.send_pair(&context, &stand);
+        assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtOutputLimit));
+        output.send_pair(&context, &live);
+        assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtHoldBound));
+    }
+
+    #[test]
+    fn the_end_of_a_hold_is_named() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert!(output.held.is_some());
+        now.store(1500, Ordering::SeqCst);
+        assert!(output.refresh_tick(&context));
+        assert_eq!(cause_of(&context), Some(NeutralCause::HoldEnded));
+    }
+
+    #[test]
+    fn no_pair_in_time_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        output.after_wait(&context, Timeout::Limit);
+        assert_eq!(cause_of(&context), Some(NeutralCause::NoPairInTime));
+    }
+
+    #[test]
+    fn a_capture_timeout_pair_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        output.send_pair(&context, &error_pair(TIMEOUT));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureTimeout));
+    }
+
+    #[test]
+    fn a_capture_error_pair_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        output.send_pair(&context, &error_pair(NOT_FOUND));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureError));
+    }
+
+    #[test]
+    fn a_cover_that_cannot_be_built_is_named() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = without_cover(&context);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CoverUnavailable));
+    }
+
+    /// The start-up neutral frame is dropped while the start answered `Ok`:
+    /// the neutral frame stays owed and the next pair's is the new feed's.
+    #[test]
+    fn the_start_up_neutral_not_delivered_makes_the_next_new_feed() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let camera = FakeCamera::new(context.size).unwrap();
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None);
+        output.camera.set_room(false);
+        output.start(&context);
+        output.send_neutral(&context, NeutralCause::StartUp);
+        assert!(output.neutral_after_start);
+        assert_eq!(cause_of(&context), None);
+        output.camera.set_room(true);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::NewFeed));
+    }
+
+    #[test]
+    fn the_limit_names_no_pair_in_time_although_its_start_opened_a_feed() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        output.camera.stop();
+        output.after_wait(&context, Timeout::Limit);
+        assert!(!output.neutral_after_start, "the owed frame was this one");
+        assert_eq!(cause_of(&context), Some(NeutralCause::NoPairInTime));
+    }
+
+    /// The refresh's own start opens a new feed and sends nothing; the
+    /// neutral frame at the limit after it is the limit's.
+    #[test]
+    fn a_refresh_whose_start_opened_a_feed_leaves_the_limit_to_name_no_pair_in_time() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        output.camera.stop();
+        let sent = status_of(&context).sent;
+        assert!(!output.refresh_tick(&context), "nothing sent");
+        assert_eq!(status_of(&context).sent, sent);
+        assert_eq!(cause_of(&context), None, "the pair's frame stands");
+        output.after_wait(&context, Timeout::Limit);
+        assert_eq!(cause_of(&context), Some(NeutralCause::NoPairInTime));
+    }
+
+    #[test]
+    fn a_pair_too_old_under_an_owed_neutral_is_named_too_old() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        let pair = ordinary(&mut frames);
+        fail_a_send(&mut output, &context);
+        now.store(1500, Ordering::SeqCst);
+        output.send_pair(&context, &pair);
+        assert_eq!(cause_of(&context), Some(NeutralCause::TooOldAtHoldBound));
+    }
+
+    /// The start-up neutral frame is dropped (a new feed owed), then the
+    /// owed frame's own send fails (a send error owed too).
+    #[test]
+    fn both_owed_flags_name_after_send_error() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let camera = FakeCamera::new(context.size).unwrap();
+        let mut output = Output::new(camera, |_| Ok(NoDraw), None);
+        output.camera.set_room(false);
+        output.start(&context);
+        output.send_neutral(&context, NeutralCause::StartUp);
+        output.camera.set_room(true);
+        let mut frames = Frames::new(context.size);
+        output.camera.fail_next_send(SEND_FAILED);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert!(output.force_neutral && output.neutral_after_start);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert_eq!(cause_of(&context), Some(NeutralCause::AfterSendError));
+    }
+
+    #[test]
+    fn a_capture_timeout_pair_under_an_owed_neutral_is_named_capture_timeout() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        fail_a_send(&mut output, &context);
+        output.send_pair(&context, &error_pair(TIMEOUT));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureTimeout));
+    }
+
+    #[test]
+    fn a_capture_timeout_pair_with_the_cover_in_backoff_is_named_capture_timeout() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = without_cover(&context);
+        output.send_pair(&context, &error_pair(TIMEOUT));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureTimeout));
+    }
+
+    #[test]
+    fn a_capture_error_pair_under_an_owed_neutral_or_with_the_cover_unavailable_is_named_capture_error()
+     {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        fail_a_send(&mut output, &context);
+        output.send_pair(&context, &error_pair(NOT_FOUND));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureError));
+        let context = self::context(FrameSize::new(64, 48).unwrap());
+        let mut output = without_cover(&context);
+        output.send_pair(&context, &error_pair(NOT_FOUND));
+        assert_eq!(cause_of(&context), Some(NeutralCause::CaptureError));
+    }
+
+    /// The cover is asked for before the plan is looked at: a neutral plan
+    /// met while the cover is in back-off leaves as a bare neutral frame.
+    #[test]
+    fn a_policy_neutral_pair_with_the_cover_unavailable_is_named_cover_unavailable() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = without_cover(&context);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &planned(&mut frames, PolicyOutput::Neutral));
+        let status = status_of(&context);
+        assert_eq!(status.fallback, None);
+        assert_eq!(status.neutral_cause, Some(NeutralCause::CoverUnavailable));
+    }
+
+    #[test]
+    fn a_policy_neutral_pair_under_an_owed_neutral_is_named_by_the_owed_cause() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        fail_a_send(&mut output, &context);
+        output.send_pair(&context, &planned(&mut frames, PolicyOutput::Neutral));
+        let status = status_of(&context);
+        assert_eq!(status.fallback, None);
+        assert_eq!(status.neutral_cause, Some(NeutralCause::AfterSendError));
+    }
+
+    /// A covered frame, a neutral plan's frame (`NeutralPolicy`) and a
+    /// cover-failed frame each clear the cause; the counts stay.
+    #[test]
+    fn the_cause_is_cleared_by_any_other_sent_frame() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        let pairs = [
+            ordinary(&mut frames),
+            planned(&mut frames, PolicyOutput::Neutral),
+        ];
+        for pair in &pairs {
+            output.after_wait(&context, Timeout::Limit);
+            assert_eq!(cause_of(&context), Some(NeutralCause::NoPairInTime));
+            output.send_pair(&context, pair);
+            assert_eq!(cause_of(&context), None, "{:?}", status_of(&context));
+        }
+        let mut failing = started(&context, || FailsToDraw, None);
+        failing.after_wait(&context, Timeout::Limit);
+        failing.send_pair(&context, &ordinary(&mut frames));
+        let status = status_of(&context);
+        assert!(matches!(status.fallback, Some(Fallback::CoverFailed(_))));
+        assert_eq!(status.neutral_cause, None);
+        assert_eq!(status.neutral_causes.of(NeutralCause::NoPairInTime), 3);
+    }
+
+    /// Dropped and failed neutral frames leave the cause, its ordinal and
+    /// the counts as the last frame taken left them.
+    #[test]
+    fn a_neutral_frame_that_was_not_delivered_is_neither_named_nor_counted() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let before = status_of(&context);
+        assert_eq!(before.neutral_cause, Some(NeutralCause::StartUp));
+        output.camera.set_room(false);
+        output.after_wait(&context, Timeout::Limit);
+        output.camera.set_room(true);
+        output.camera.fail_next_send(SEND_FAILED);
+        output.after_wait(&context, Timeout::Limit);
+        let after = status_of(&context);
+        assert_eq!(after.not_sent, before.not_sent + 1);
+        assert_eq!(after.output, Some(SEND_FAILED));
+        assert_eq!(
+            (after.neutral_cause, after.neutral_at, after.neutral_causes),
+            (
+                before.neutral_cause,
+                before.neutral_at,
+                before.neutral_causes
+            )
+        );
+    }
+
+    /// The start-up frame is frame 0, a pair's frame 1, its send again 2,
+    /// and the neutral frame at the limit 3.
+    #[test]
+    fn neutral_at_is_the_ordinal_of_the_frame_among_sent_frames() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        assert_eq!(status_of(&context).neutral_at, 0);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        assert!(output.refresh_tick(&context));
+        assert_eq!(status_of(&context).timing.resent, 1);
+        output.after_wait(&context, Timeout::Limit);
+        let status = status_of(&context);
+        assert_eq!((status.neutral_at, status.sent), (3, 4));
+        assert_eq!(status.neutral_cause, Some(NeutralCause::NoPairInTime));
+    }
+
+    /// A run through several causes, frames that are not bare neutral, and
+    /// frames not taken; the fake camera's record of each sent frame's
+    /// policy and fallback is the oracle.
+    #[test]
+    fn the_per_cause_counts_add_up_to_the_bare_neutral_frames_sent() {
+        let size = FrameSize::new(64, 48).unwrap();
+        let now = Arc::new(AtomicU64::new(0));
+        let context = context_reading(size, &now);
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        output.after_wait(&context, Timeout::Limit);
+        output.send_pair(&context, &error_pair(TIMEOUT));
+        output.send_pair(&context, &error_pair(NOT_FOUND));
+        output.send_pair(&context, &planned(&mut frames, PolicyOutput::Neutral));
+        output.camera.set_room(false);
+        output.after_wait(&context, Timeout::Limit);
+        output.camera.set_room(true);
+        fail_a_send(&mut output, &context);
+        output.send_pair(&context, &ordinary(&mut frames));
+        output.send_pair(&context, &error_pair(TIMEOUT));
+        let late = ordinary(&mut frames);
+        now.store(1500, Ordering::SeqCst);
+        output.send_pair(&context, &late);
+
+        let status = status_of(&context);
+        let observer = output.camera.observer();
+        assert_eq!(observer.sent(), status.sent);
+        let records: Vec<_> = (0..status.sent)
+            .map(|n| observer.record(n).unwrap())
+            .collect();
+        let neutral = |fallback: bool| {
+            records
+                .iter()
+                .filter(|sent| {
+                    sent.policy == PolicyOutput::Neutral && sent.fallback.is_some() == fallback
+                })
+                .count() as u64
+        };
+        let counts = status.neutral_causes;
+        assert_eq!(counts.total(), neutral(false));
+        assert_eq!(counts.total(), status.neutral_sent - neutral(true));
+        let expected = [
+            (NeutralCause::StartUp, 1),
+            (NeutralCause::NoPairInTime, 1),
+            (NeutralCause::CaptureTimeout, 2),
+            (NeutralCause::CaptureError, 1),
+            (NeutralCause::AfterSendError, 1),
+            (NeutralCause::TooOldAtHoldBound, 1),
+        ];
+        for cause in NeutralCause::ALL {
+            let wanted = expected
+                .iter()
+                .find(|(named, _)| *named == cause)
+                .map_or(0, |(_, n)| *n);
+            assert_eq!(counts.of(cause), wanted, "{cause:?}");
+        }
+    }
+
+    /// A camera gone: its timeout hook answers a standing error after each
+    /// capture timeout, so error pairs alternate with the wait's limit, and
+    /// the cause alternates with them. Only the change to neutral logs.
+    #[test]
+    fn a_camera_gone_with_its_hook_error_logs_no_line_per_frame() {
+        let context = context(FrameSize::new(64, 48).unwrap());
+        let mut output = started(&context, || NoDraw, None);
+        let mut frames = Frames::new(context.size);
+        output.send_pair(&context, &ordinary(&mut frames));
+        let text = crate::test_log::captured(|| {
+            for _ in 0..5 {
+                output.send_pair(&context, &error_pair(NOT_FOUND));
+                output.after_wait(&context, Timeout::Limit);
+            }
+        });
+        let changes = text.matches("output changed").count();
+        assert_eq!(changes, 1, "{text}");
+        let counts = status_of(&context).neutral_causes;
+        assert_eq!(counts.of(NeutralCause::CaptureError), 5);
+        assert_eq!(counts.of(NeutralCause::NoPairInTime), 5);
     }
 }

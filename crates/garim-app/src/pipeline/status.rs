@@ -74,6 +74,27 @@ pub struct Status {
     pub sent: u64,
     /// Of those, neutral frames.
     pub neutral_sent: u64,
+    /// Why the frame `published` describes is neutral, when it is a neutral
+    /// frame with no `fallback` (one the output thread sent on its own
+    /// account, not one `compose` refused); `None` for every other sent
+    /// frame and before the first. Written in the same update as
+    /// `published`, so a copy holds the two together; a frame that was not
+    /// taken (`Dropped`, `NotFeeding`, a send error) changes neither.
+    pub neutral_cause: Option<NeutralCause>,
+    /// The ordinal, among the frames the driver took (frames sent again
+    /// included, from 0), of the frame `neutral_cause` names: the value
+    /// `sent` had before that frame. Meaningful only while `neutral_cause`
+    /// is `Some`. A reader that holds the n-th sent frame and a copy with
+    /// `sent > n` knows that frame's cause exactly when the copy has
+    /// `neutral_cause == Some(_)` and `neutral_at == n`; any other copy
+    /// says nothing about frame n.
+    pub neutral_at: u64,
+    /// The neutral frames with no `fallback` the driver took, by cause,
+    /// counted with `neutral_cause`; their total is the number of sent
+    /// frames whose policy is `Neutral` and whose fallback is `None`. A
+    /// neutral frame that was not taken is not counted, as `neutral_sent`
+    /// does not count it.
+    pub neutral_causes: NeutralCounts,
     /// Frames composed but not taken (`Dropped`, `NotFeeding`,
     /// `NothingToSend`); a frame sent again that was not taken is not
     /// counted.
@@ -126,6 +147,92 @@ pub struct Status {
     pub transport_start: Option<StageError>,
     /// How late the output thread runs, for the log.
     pub timing: Timing,
+}
+
+/// Why the output thread sent a neutral frame that carries no fallback. A
+/// neutral frame with a fallback names its own reason there (the policy's
+/// neutral plan, a cover that failed while drawing). A name without a
+/// payload, as WebRTC's `qualityLimitationReason` is; counted per cause in
+/// [`NeutralCounts`], as WebRTC keeps a record per reason and OBS a counter
+/// per cause of a lost frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeutralCause {
+    /// The first frame of a loop, sent before any pair (the start that
+    /// opened the feed owes it too; this is the name it gets).
+    StartUp,
+    /// Owed after a start that opened a new feed: the first frame the
+    /// driver takes from it is neutral.
+    NewFeed,
+    /// Owed after a send, or a send again, that failed.
+    AfterSendError,
+    /// A pair older than the output limit when taken, held to that limit:
+    /// its plan may show a kept frame (the freeze, a stand request) or was
+    /// made under other settings than those current.
+    TooOldAtOutputLimit,
+    /// Any other pair older than the hold bound when taken.
+    TooOldAtHoldBound,
+    /// The frame being sent again reached the hold bound by its capture.
+    HoldEnded,
+    /// No pair came within the output limit and no frame could be sent
+    /// again.
+    NoPairInTime,
+    /// The pair's frame is the capture's timeout. A pair whose frame is a
+    /// capture error is named by it whichever reason sent its neutral frame.
+    CaptureTimeout,
+    /// The pair's frame is any other capture error, the closed feed's
+    /// included.
+    CaptureError,
+    /// The cover could not be built: its build failed, is in back-off, or
+    /// failed for good under these settings.
+    CoverUnavailable,
+}
+
+impl NeutralCause {
+    /// Every cause, in the order [`NeutralCounts`] keeps them and the log
+    /// prints them.
+    pub const ALL: [NeutralCause; 10] = [
+        NeutralCause::StartUp,
+        NeutralCause::NewFeed,
+        NeutralCause::AfterSendError,
+        NeutralCause::TooOldAtOutputLimit,
+        NeutralCause::TooOldAtHoldBound,
+        NeutralCause::HoldEnded,
+        NeutralCause::NoPairInTime,
+        NeutralCause::CaptureTimeout,
+        NeutralCause::CaptureError,
+        NeutralCause::CoverUnavailable,
+    ];
+
+    /// Its place in [`NeutralCause::ALL`]: the declaration order, which
+    /// `ALL` follows (tested).
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Neutral frames with no fallback the driver took, one count per
+/// [`NeutralCause`], in the order of [`NeutralCause::ALL`]. Counts only
+/// grow while a loop runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeutralCounts([u64; 10]);
+
+impl NeutralCounts {
+    /// No count yet: what a loop starts with.
+    pub const ZERO: NeutralCounts = NeutralCounts([0; 10]);
+
+    /// The count of `cause`.
+    pub fn of(&self, cause: NeutralCause) -> u64 {
+        self.0[cause.index()]
+    }
+
+    /// The sum over every cause.
+    pub fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    pub(super) fn count(&mut self, cause: NeutralCause) {
+        self.0[cause.index()] += 1;
+    }
 }
 
 /// Counts for the log of how late the loop runs; kept by the output thread.
@@ -188,6 +295,9 @@ impl Status {
         running: true,
         sent: 0,
         neutral_sent: 0,
+        neutral_cause: None,
+        neutral_at: 0,
+        neutral_causes: NeutralCounts::ZERO,
         not_sent: 0,
         dropped_pairs: 0,
         capture_timeouts: 0,
@@ -210,6 +320,13 @@ impl Status {
 /// the state-change events, as GStreamer's quality-of-service messages
 /// carry running totals, and on one summary when the loop stops, as OBS
 /// prints its totals at stop.
+///
+/// The cause of a bare neutral frame is printed on the output line but is
+/// not one of the states compared: with a camera gone the cause alternates
+/// on every frame (the capture's error, then the wait's limit) while the
+/// output stays neutral. So the line names the cause of the first neutral
+/// frame of a stretch, the stop line the counts by cause, and the status
+/// each frame's.
 ///
 /// Every count is cumulative since the loop started, so two lines can be
 /// subtracted. Each line prints `after`, a copy taken under the status
@@ -245,6 +362,7 @@ fn log_output_change(after: &Status) {
     tracing::info!(
         published = ?after.published,
         fallback = ?after.fallback,
+        neutral_cause = ?after.neutral_cause,
         stood = after.published_stood,
         capture = ?after.capture,
         output = ?after.output,
@@ -268,6 +386,8 @@ fn log_stop(after: &Status) {
     tracing::info!(
         sent = after.sent,
         neutral_sent = after.neutral_sent,
+        // In `NeutralCause::ALL`'s order.
+        neutral_causes = ?after.neutral_causes.0,
         not_sent = after.not_sent,
         late = after.late,
         dropped_pairs = after.dropped_pairs,
@@ -287,7 +407,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{InferenceState, Status, Timing, log_change};
+    use super::{InferenceState, NeutralCause, NeutralCounts, Status, Timing, log_change};
 
     const TIMEOUT: StageError = StageError::capture(CaptureErrorKind::Timeout);
     const NOT_FOUND: StageError = StageError::capture(CaptureErrorKind::NotFound);
@@ -367,7 +487,8 @@ mod tests {
         assert_eq!(
             logged(&before, &after),
             [
-                "output changed published=Some(Neutral) fallback=Some(PlanTooOld) stood=true \
+                "output changed published=Some(Neutral) fallback=Some(PlanTooOld) \
+                 neutral_cause=None stood=true \
                  capture=Some(StageError { stage: Capture(Timeout), recovery: Retry }) \
                  output=Some(StageError { stage: Output, recovery: Retry }) \
                  late=5 dropped_pairs=6 capture_timeouts=7 \
@@ -390,7 +511,8 @@ mod tests {
         };
         let line = |stood: bool, capture_timeouts: u64| {
             format!(
-                "output changed published=Some(Covered) fallback=None stood={stood} \
+                "output changed published=Some(Covered) fallback=None neutral_cause=None \
+                 stood={stood} \
                  capture=Some(StageError {{ stage: Capture(NotFound), recovery: WaitForDevice }}) \
                  output=Some(StageError {{ stage: Render, recovery: Restart }}) \
                  late=1 dropped_pairs=2 capture_timeouts={capture_timeouts} \
@@ -470,9 +592,106 @@ mod tests {
             capture_timeouts: 9,
             ..before
         };
+        let by_cause = Status {
+            neutral_causes: counts(),
+            neutral_at: 9,
+            ..before
+        };
         assert!(logged(&before, &late).is_empty());
         assert!(logged(&before, &dropped).is_empty());
         assert!(logged(&before, &timed_out).is_empty());
+        assert!(logged(&before, &by_cause).is_empty());
+    }
+
+    /// Counts that differ by cause: cause k (in `ALL`'s order) counted
+    /// k + 1 times.
+    fn counts() -> NeutralCounts {
+        let mut counts = NeutralCounts::ZERO;
+        for (k, cause) in NeutralCause::ALL.into_iter().enumerate() {
+            for _ in 0..=k {
+                counts.count(cause);
+            }
+        }
+        counts
+    }
+
+    /// `running()` after a bare neutral frame named `cause`, sent as the
+    /// frame numbered `at`.
+    fn neutral(cause: NeutralCause, at: u64) -> Status {
+        Status {
+            published: Some(PolicyOutput::Neutral),
+            neutral_cause: Some(cause),
+            neutral_at: at,
+            ..running()
+        }
+    }
+
+    #[test]
+    fn neutral_cause_all_is_in_declaration_order_and_counts_by_it() {
+        for (k, cause) in NeutralCause::ALL.into_iter().enumerate() {
+            assert_eq!(cause.index(), k, "{cause:?}");
+            assert_eq!(counts().of(cause), k as u64 + 1, "{cause:?}");
+        }
+        assert_eq!(counts().total(), 55);
+        assert_eq!(NeutralCounts::ZERO.total(), 0);
+    }
+
+    /// The cause is printed on the line an output change writes for its
+    /// own reasons.
+    #[test]
+    fn an_output_change_names_the_neutral_cause() {
+        let before = running();
+        let after = neutral(NeutralCause::NoPairInTime, 10);
+        let lines = logged(&before, &after);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "output changed published=Some(Neutral) fallback=None \
+                 neutral_cause=Some(NoPairInTime) stood=false "
+            ),
+            "{lines:?}"
+        );
+    }
+
+    /// A camera gone alternates two causes on every frame; the cause is not
+    /// part of what makes the output line, so that writes nothing.
+    #[test]
+    fn a_change_of_cause_alone_logs_nothing() {
+        let before = neutral(NeutralCause::CaptureError, 10);
+        let after = neutral(NeutralCause::NoPairInTime, 11);
+        assert!(logged(&before, &after).is_empty());
+        assert!(logged(&after, &before).is_empty());
+    }
+
+    #[test]
+    fn a_run_of_neutral_frames_with_one_cause_logs_nothing() {
+        let before = neutral(NeutralCause::CaptureTimeout, 10);
+        let mut counted = before.neutral_causes;
+        counted.count(NeutralCause::CaptureTimeout);
+        let after = Status {
+            neutral_at: 11,
+            neutral_causes: counted,
+            sent: 12,
+            neutral_sent: 4,
+            ..before
+        };
+        assert!(logged(&before, &after).is_empty());
+    }
+
+    #[test]
+    fn the_stop_line_carries_the_counts_by_cause() {
+        let before = running();
+        let after = Status {
+            running: false,
+            neutral_causes: counts(),
+            ..before
+        };
+        let lines = logged(&before, &after);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(" neutral_causes=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] "),
+            "{lines:?}"
+        );
     }
 
     /// The timing counts change on frames; they ride on the existing lines.
@@ -537,10 +756,9 @@ mod tests {
         };
         assert_eq!(
             logged(&before, &after),
-            [
-                "loop stopped sent=11 neutral_sent=5 not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
-                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"
-            ]
+            ["loop stopped sent=11 neutral_sent=5 \
+                 neutral_causes=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0] not_sent=6 late=7 dropped_pairs=8 capture_timeouts=9 \
+                 gaps=[2, 3, 4] late_ages=[5, 6, 7] late_sends=8 resent=9 sent_late=10"]
         );
     }
 
