@@ -6,10 +6,11 @@
 use std::time::Duration;
 
 use garim_app::settings::FaceLost;
-use garim_core::FrameSize;
+use garim_core::{FrameSize, Recovery};
 
 use crate::Failure;
 use crate::delay::{Delay, Delays, MOST_JITTER};
+use crate::fault::{Fault, FaultPlan};
 
 /// The pipeline's frame size, as `WIDTH` and `HEIGHT` in
 /// `crates/garim-app/src/source.rs` fix it. The capture crops and never
@@ -47,6 +48,8 @@ pub(crate) struct Options {
     pub(crate) frames: bool,
     /// The delays slept in the wrappers; all zero unless asked.
     pub(crate) delays: Delays,
+    /// The faults injected in the wrappers; empty unless asked.
+    pub(crate) faults: FaultPlan,
 }
 
 /// The words of the delay flags, before they are checked.
@@ -88,6 +91,124 @@ impl DelayWords {
             seed,
         })
     }
+}
+
+/// The words of the fault flags, before they are checked.
+#[derive(Default)]
+struct FaultWords {
+    detect_errors: Option<String>,
+    detect_panics: Option<String>,
+    landmark_errors: Option<String>,
+    landmark_panics: Option<String>,
+    cover_errors: Option<String>,
+}
+
+impl FaultWords {
+    /// The slot of `flag`, if it is a fault flag.
+    fn slot(&mut self, flag: &str) -> Option<&mut Option<String>> {
+        Some(match flag {
+            "--detect-error-at" => &mut self.detect_errors,
+            "--detect-panic-at" => &mut self.detect_panics,
+            "--landmark-error-at" => &mut self.landmark_errors,
+            "--landmark-panic-at" => &mut self.landmark_panics,
+            "--cover-error-at" => &mut self.cover_errors,
+            _ => return None,
+        })
+    }
+
+    fn plan(self) -> Result<FaultPlan, String> {
+        let cover = fault_list(self.cover_errors, "--cover-error-at", false)?;
+        Ok(FaultPlan {
+            detect: stage_faults(self.detect_errors, self.detect_panics, "--detect")?,
+            landmarks: stage_faults(self.landmark_errors, self.landmark_panics, "--landmark")?,
+            cover: cover.into_iter().map(|(frame, _)| frame).collect(),
+        })
+    }
+}
+
+/// One stage's errors and panics, sorted by frame; a frame named by both
+/// is refused, since one call cannot both return and panic.
+fn stage_faults(
+    errors: Option<String>,
+    panics: Option<String>,
+    stage: &str,
+) -> Result<Vec<(u16, Fault)>, String> {
+    let errors = fault_list(errors, &format!("{stage}-error-at"), true)?;
+    let panics = fault_list(panics, &format!("{stage}-panic-at"), false)?;
+    let mut faults: Vec<(u16, Fault)> = errors
+        .into_iter()
+        .map(|(frame, recovery)| (frame, Fault::Error(recovery)))
+        .chain(panics.into_iter().map(|(frame, _)| (frame, Fault::Panic)))
+        .collect();
+    faults.sort_unstable_by_key(|&(frame, _)| frame);
+    if let Some(pair) = faults.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!(
+            "frame {} is named by both {stage}-error-at and {stage}-panic-at",
+            pair[0].0
+        ));
+    }
+    Ok(faults)
+}
+
+/// A comma-separated list of clip frame numbers, sorted, each once; with
+/// `recoveries`, an entry may end in `:retry` (the default) or `:restart`.
+fn fault_list(
+    word: Option<String>,
+    flag: &str,
+    recoveries: bool,
+) -> Result<Vec<(u16, Recovery)>, String> {
+    let Some(word) = word else {
+        return Ok(Vec::new());
+    };
+    let mut faults = word
+        .split(',')
+        .map(|entry| fault_entry(entry, flag, recoveries))
+        .collect::<Result<Vec<_>, _>>()?;
+    faults.sort_unstable_by_key(|&(frame, _)| frame);
+    if let Some(pair) = faults.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!("{flag} names frame {} twice", pair[0].0));
+    }
+    Ok(faults)
+}
+
+/// `<frame>`, or with `recoveries` `<frame>:retry` or `<frame>:restart`.
+fn fault_entry(entry: &str, flag: &str, recoveries: bool) -> Result<(u16, Recovery), String> {
+    let (frame, recovery) = match entry.split_once(':') {
+        None => (entry, Recovery::Retry),
+        Some((frame, "retry")) if recoveries => (frame, Recovery::Retry),
+        Some((frame, "restart")) if recoveries => (frame, Recovery::Restart),
+        Some(_) if recoveries => {
+            return Err(format!(
+                "{flag}: an entry is <frame>, <frame>:retry or <frame>:restart, not {entry:?}"
+            ));
+        }
+        Some(_) => return Err(format!("{flag}: an entry is a frame number, not {entry:?}")),
+    };
+    let frame = frame
+        .parse()
+        .map_err(|_| format!("{flag}: {frame:?} is not a frame number"))?;
+    Ok((frame, recovery))
+}
+
+/// Every fault names a replayed frame: at or after `start_at`, before the
+/// clip's end.
+pub(crate) fn check_faults(plan: &FaultPlan, frames: usize, start_at: usize) -> Result<(), String> {
+    let named = plan
+        .detect
+        .iter()
+        .chain(&plan.landmarks)
+        .map(|&(frame, _)| frame)
+        .chain(plan.cover.iter().copied());
+    for frame in named {
+        let at = usize::from(frame);
+        if at >= frames || at < start_at {
+            return Err(format!(
+                "a fault names frame {frame}, outside the replayed frames {start_at} to {}",
+                frames.saturating_sub(1)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whole milliseconds that fit 32 bits.
@@ -136,6 +257,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut paths = Vec::new();
     let mut frame_section = false;
     let mut delay_words = DelayWords::default();
+    let mut fault_words = FaultWords::default();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let slot = match word.as_str() {
@@ -155,7 +277,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" => &mut list,
             "--start-at" => &mut start_at,
             "--face-lost" => &mut face_lost,
-            word => match delay_words.slot(word) {
+            word => match delay_words.slot(word).or(fault_words.slot(word)) {
                 Some(slot) => slot,
                 None if word.starts_with("--") => {
                     return Err(format!("unknown option {word:?}"));
@@ -185,6 +307,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         face_lost: face_lost.map_or(Ok(FaceLost::Blur), |word| parse_face_lost(&word))?,
         frames: frame_section,
         delays: delay_words.delays()?,
+        faults: fault_words.plan()?,
     })
 }
 
@@ -291,6 +414,7 @@ pub(crate) fn paths_and_times(options: &Options) -> Result<(Vec<String>, Vec<Dur
     };
     let times = durations(&times, paths.len())?;
     check_clip(paths.len(), options.start_at).map_err(Failure::Usage)?;
+    check_faults(&options.faults, paths.len(), options.start_at).map_err(Failure::Usage)?;
     paths.iter().try_for_each(|path| frame_file(path))?;
     Ok((paths, times))
 }
@@ -430,6 +554,104 @@ mod tests {
         assert_eq!(options.delays.seed, 0);
         let line = format!("{MODELS} --size 1280x720 --fps 30 --seed 18446744073709551615 a");
         assert_eq!(parse_args(&args(&line)).unwrap().delays.seed, u64::MAX);
+    }
+
+    fn faults_of(flags: &str) -> Result<FaultPlan, String> {
+        parse_args(&args(&format!(
+            "{MODELS} --size 1280x720 --fps 30 {flags} a"
+        )))
+        .map(|options| options.faults)
+    }
+
+    #[test]
+    fn the_fault_lists_parse_sorted_with_their_recoveries() {
+        let plan = faults_of(
+            "--detect-error-at 31,30:restart,90:retry --detect-panic-at 7 \
+             --landmark-error-at 4:restart --landmark-panic-at 5,3 --cover-error-at 30,2",
+        )
+        .unwrap();
+        let error = |recovery| Fault::Error(recovery);
+        assert_eq!(
+            plan,
+            FaultPlan {
+                detect: vec![
+                    (7, Fault::Panic),
+                    (30, error(Recovery::Restart)),
+                    (31, error(Recovery::Retry)),
+                    (90, error(Recovery::Retry)),
+                ],
+                landmarks: vec![
+                    (3, Fault::Panic),
+                    (4, error(Recovery::Restart)),
+                    (5, Fault::Panic),
+                ],
+                cover: vec![2, 30],
+            }
+        );
+        // One frame named by several stages is allowed.
+        let plan =
+            faults_of("--detect-error-at 3 --landmark-panic-at 3 --cover-error-at 3").unwrap();
+        assert_eq!(
+            (plan.detect.len(), plan.landmarks.len(), plan.cover),
+            (1, 1, vec![3])
+        );
+        assert_eq!(faults_of("").unwrap(), FaultPlan::default());
+    }
+
+    #[test]
+    fn a_frame_named_twice_or_an_empty_entry_is_refused() {
+        for refused in [
+            "--detect-error-at 3,3",
+            "--cover-error-at 3,4,3",
+            "--landmark-panic-at 3,,4",
+            "--detect-panic-at ,3",
+            "--detect-panic-at 3,",
+            "--cover-error-at x",
+            "--cover-error-at 65536",
+            "--cover-error-at -1",
+            "--detect-error-at 3:fatal",
+            "--detect-error-at 3:restart:restart",
+            "--detect-error-at 3 --detect-error-at 4",
+        ] {
+            assert!(faults_of(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_error_and_a_panic_of_one_stage_on_one_frame_are_refused() {
+        assert!(faults_of("--detect-error-at 3 --detect-panic-at 3").is_err());
+        assert!(faults_of("--landmark-error-at 3:restart --landmark-panic-at 3").is_err());
+        assert!(faults_of("--detect-error-at 3 --detect-panic-at 4").is_ok());
+    }
+
+    #[test]
+    fn restart_is_refused_for_panics_and_for_the_cover() {
+        for refused in [
+            "--detect-panic-at 3:restart",
+            "--landmark-panic-at 3:restart",
+            "--cover-error-at 3:restart",
+            "--cover-error-at 3:retry",
+        ] {
+            assert!(faults_of(refused).is_err(), "{refused}");
+        }
+        assert!(faults_of("--landmark-error-at 3:restart").is_ok());
+    }
+
+    #[test]
+    fn a_fault_beyond_the_clip_or_before_the_start_is_refused() {
+        let plan = faults_of("--detect-panic-at 2 --cover-error-at 9").unwrap();
+        assert!(check_faults(&plan, 10, 2).is_ok());
+        assert!(
+            check_faults(&plan, 9, 0).is_err(),
+            "frame 9 of a 9-frame clip"
+        );
+        assert!(
+            check_faults(&plan, 10, 3).is_err(),
+            "frame 2 before --start-at 3"
+        );
+        let landmarks = faults_of("--landmark-error-at 12").unwrap();
+        assert!(check_faults(&landmarks, 12, 0).is_err());
+        assert!(check_faults(&FaultPlan::default(), 1, 0).is_ok());
     }
 
     #[test]

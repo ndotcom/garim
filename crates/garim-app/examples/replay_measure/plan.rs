@@ -154,6 +154,7 @@ impl Composes {
             returned: self.returned,
             inner_errors: self.inner_errors,
             overflow: self.overflow,
+            refusal_failed: 0,
         }
     }
 }
@@ -165,6 +166,8 @@ pub(crate) struct Calls {
     pub(crate) returned: u64,
     pub(crate) inner_errors: u64,
     pub(crate) overflow: u64,
+    /// Injected cover errors the real cover did not refuse (`fault.rs`).
+    pub(crate) refusal_failed: u64,
 }
 
 /// The gate's verdicts, by the capture frame they were asked in: at most
