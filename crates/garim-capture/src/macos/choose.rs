@@ -10,7 +10,7 @@ use garim_core::{CaptureErrorKind, FrameSize, StageError};
 use objc2_av_foundation::AVAuthorizationStatus;
 
 use crate::capture::{Access, Device, DeviceFormat, DeviceId, RateRange};
-use crate::choose::{Choice, RATE_EPSILON};
+use crate::choose::{Choice, RATE_EPSILON, Scaling};
 use crate::convert::{ColourRange, Layout, centred_crop};
 
 /// Garim Camera's device id (`platform/macos/CameraExtension/CameraIdentity.swift`,
@@ -63,14 +63,39 @@ fn rank(code: [u8; 4]) -> Option<u8> {
     }
 }
 
-/// The shared [`crate::choose::choose_format`] with this backend's ranking
-/// of AVFoundation codes.
-pub(crate) fn choose_format(
+/// The shared [`crate::choose::plan_format`] with this backend's ranking
+/// of AVFoundation codes: a mode that crops to `output` when one is
+/// listed, else a mode for the system to scale. Fails as that function
+/// does, with `capture(FormatNotOffered)`.
+pub(crate) fn plan_format(
     formats: &[DeviceFormat],
     output: FrameSize,
     fps: NonZeroU32,
-) -> Result<Choice, StageError> {
-    crate::choose::choose_format(formats, output, fps, rank)
+) -> Result<(Choice, Scaling), StageError> {
+    crate::choose::plan_format(formats, output, fps, rank)
+}
+
+/// What a start asks of the system, and checks afterwards, when the chosen
+/// mode needs scaling.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Scaled {
+    /// The size the video data output is asked to deliver: the capture's
+    /// output size.
+    pub(crate) deliver: FrameSize,
+    /// The chosen mode's size, which the device must then be running.
+    pub(crate) from: FrameSize,
+}
+
+/// `None` for a mode that crops to `output`; for `Scaling::BySystem`, the
+/// output's size to ask for and the `chosen` mode's size to check.
+pub(crate) fn scaled(scaling: Scaling, chosen: FrameSize, output: FrameSize) -> Option<Scaled> {
+    match scaling {
+        Scaling::None => None,
+        Scaling::BySystem => Some(Scaled {
+            deliver: output,
+            from: chosen,
+        }),
+    }
 }
 
 /// The frame duration to fix the chosen range at, set as both the minimum
@@ -108,14 +133,27 @@ pub(crate) fn frame_duration(range: RateRange, fps: NonZeroU32) -> FrameDuration
     }
 }
 
-/// The open's verdict on the format the device runs in once started: it
-/// must crop to the output as the hand-off does (`convert::centred_crop`),
-/// or every buffer would be refused. `active` is `None` when the active
-/// format cannot be described. Fails with `capture(FormatNotOffered)`
-/// (`Restart`). The code is not compared: buffers arrive in the code the
-/// output's settings ask for, whatever the device format's own code.
-pub(crate) fn check_active(active: Option<FrameSize>, output: FrameSize) -> Result<(), StageError> {
-    let fits = active.is_some_and(|size| centred_crop(size, output).is_some());
+/// The open's verdict on the format the device runs in once started.
+/// Without `scaled` it must crop to the output as the hand-off does
+/// (`convert::centred_crop`), or every buffer would be refused. With
+/// `scaled` it must be the mode chosen to scale from: the system was asked
+/// for the output's size from that mode, and the active format's own size
+/// says nothing of the buffers' size, so no crop fit can be asked of it;
+/// whether a buffer then fits the output is checked per buffer by the
+/// hand-off, which refuses one that does not. `active` is `None` when the
+/// active format cannot be described. Fails with
+/// `capture(FormatNotOffered)` (`Restart`). The code is not compared:
+/// buffers arrive in the code the output's settings ask for, whatever the
+/// device format's own code.
+pub(crate) fn check_active(
+    active: Option<FrameSize>,
+    output: FrameSize,
+    scaled: Option<Scaled>,
+) -> Result<(), StageError> {
+    let fits = match scaled {
+        None => active.is_some_and(|size| centred_crop(size, output).is_some()),
+        Some(scaled) => active == Some(scaled.from),
+    };
     if fits {
         Ok(())
     } else {
@@ -212,7 +250,157 @@ mod tests {
     }
 
     fn choose(formats: &[DeviceFormat], fps: u32) -> Result<Choice, StageError> {
-        choose_format(formats, size(1280, 720), NonZeroU32::new(fps).unwrap())
+        plan_format(formats, size(1280, 720), NonZeroU32::new(fps).unwrap())
+            .map(|(choice, _)| choice)
+    }
+
+    const ALL: &[f64] = &[30.0, 24.0, 20.0, 15.0, 10.0, 7.5, 5.0];
+    const SIXTY: &[f64] = &[60.0, 30.0, 24.0, 20.0, 15.0, 10.0, 7.5, 5.0];
+    const FROM_24: &[f64] = &[24.0, 20.0, 15.0, 10.0, 7.5, 5.0];
+    const FROM_15: &[f64] = &[15.0, 10.0, 7.5, 5.0];
+    const FROM_10: &[f64] = &[10.0, 7.5, 5.0];
+    const FROM_7_5: &[f64] = &[7.5, 5.0];
+    const ONLY_5: &[f64] = &[5.0];
+
+    /// A measured USB camera's list, in its order: size, code, and its
+    /// rate ranges, each of one rate.
+    const MEASURED: [(u32, u32, &[u8; 4], &[f64]); 33] = [
+        (160, 90, b"yuvs", ALL),
+        (160, 90, b"420v", ALL),
+        (160, 120, b"yuvs", ALL),
+        (160, 120, b"420v", ALL),
+        (176, 144, b"yuvs", ALL),
+        (176, 144, b"420v", ALL),
+        (320, 180, b"yuvs", ALL),
+        (320, 180, b"420v", ALL),
+        (320, 240, b"yuvs", ALL),
+        (320, 240, b"420v", ALL),
+        (352, 288, b"yuvs", ALL),
+        (352, 288, b"420v", ALL),
+        (432, 240, b"yuvs", ALL),
+        (432, 240, b"420v", ALL),
+        (640, 360, b"420v", ALL),
+        (640, 480, b"yuvs", ALL),
+        (640, 480, b"420v", ALL),
+        (800, 448, b"yuvs", ALL),
+        (800, 448, b"420v", ALL),
+        (800, 600, b"420v", ALL),
+        (800, 600, b"yuvs", FROM_24),
+        (864, 480, b"420v", ALL),
+        (864, 480, b"yuvs", FROM_24),
+        (960, 720, b"420v", ALL),
+        (960, 720, b"yuvs", FROM_15),
+        (1024, 576, b"420v", ALL),
+        (1024, 576, b"yuvs", FROM_15),
+        (1280, 720, b"420v", SIXTY),
+        (1280, 720, b"yuvs", FROM_10),
+        (1600, 896, b"420v", ALL),
+        (1600, 896, b"yuvs", FROM_7_5),
+        (1920, 1080, b"420v", ALL),
+        (1920, 1080, b"yuvs", ONLY_5),
+    ];
+
+    fn measured(keep: impl Fn(u32, u32) -> bool) -> Vec<DeviceFormat> {
+        MEASURED
+            .iter()
+            .filter(|&&(width, height, _, _)| keep(width, height))
+            .map(|&(width, height, code, rates)| {
+                let ranges: Vec<(f64, f64)> = rates.iter().map(|&rate| (rate, rate)).collect();
+                format(width, height, code, &ranges)
+            })
+            .collect()
+    }
+
+    fn fps30() -> NonZeroU32 {
+        NonZeroU32::new(30).unwrap()
+    }
+
+    #[test]
+    fn external_a_list_without_croppable_modes_picks_1080p_420v() {
+        let formats = measured(|width, height| (width, height) != (1280, 720));
+        assert_eq!(formats.len(), 31);
+        assert_eq!(
+            plan_format(&formats, size(1280, 720), fps30()),
+            Ok((
+                Choice {
+                    format: 29,
+                    rate: 0
+                },
+                Scaling::BySystem
+            ))
+        );
+    }
+
+    #[test]
+    fn the_full_measured_list_asked_for_1024x768_scales_from_1080p() {
+        let formats = measured(|_, _| true);
+        assert_eq!(
+            plan_format(&formats, size(1024, 768), fps30()),
+            Ok((
+                Choice {
+                    format: 31,
+                    rate: 0
+                },
+                Scaling::BySystem
+            ))
+        );
+    }
+
+    #[test]
+    fn a_mode_that_crops_asks_nothing_of_the_system() {
+        assert_eq!(
+            scaled(Scaling::None, size(1280, 960), size(1280, 720)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_scaled_mode_asks_for_the_output_and_checks_the_mode() {
+        assert_eq!(
+            scaled(Scaling::BySystem, size(1920, 1080), size(1280, 720)),
+            Some(Scaled {
+                deliver: size(1280, 720),
+                from: size(1920, 1080),
+            })
+        );
+    }
+
+    /// Asked for 1280x720 from 1920x1080: the two sizes differ, so a wrong
+    /// field read inside `check_active` fails these tests.
+    fn from_1080p() -> Option<Scaled> {
+        Some(Scaled {
+            deliver: size(1280, 720),
+            from: size(1920, 1080),
+        })
+    }
+
+    #[test]
+    fn a_scaled_camera_running_its_chosen_mode_opens() {
+        assert_eq!(
+            check_active(Some(size(1920, 1080)), size(1280, 720), from_1080p()),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_scaled_camera_running_another_mode_fails_the_open() {
+        // 1280x720 would crop to the output, but the system was asked to
+        // scale from 1920x1080: buffers would not be what was asked.
+        for active in [size(1280, 720), size(640, 480)] {
+            assert_eq!(
+                check_active(Some(active), size(1280, 720), from_1080p()),
+                Err(StageError::capture(CaptureErrorKind::FormatNotOffered)),
+                "{active:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scaled_camera_whose_active_format_cannot_be_read_fails_the_open() {
+        assert_eq!(
+            check_active(None, size(1280, 720), from_1080p()),
+            Err(StageError::capture(CaptureErrorKind::FormatNotOffered))
+        );
     }
 
     fn chosen(format: usize, rate: usize) -> Result<Choice, StageError> {
@@ -386,7 +574,7 @@ mod tests {
         // without the device lock: a crop keeps one side whole, so it fails.
         for active in [size(1920, 1080), size(640, 480), size(1282, 721)] {
             assert_eq!(
-                check_active(Some(active), size(1280, 720)),
+                check_active(Some(active), size(1280, 720), None),
                 Err(StageError::capture(CaptureErrorKind::FormatNotOffered)),
                 "{active:?}"
             );
@@ -395,17 +583,23 @@ mod tests {
 
     #[test]
     fn a_camera_running_in_a_croppable_size_opens() {
-        assert_eq!(check_active(Some(size(1280, 960)), size(1280, 720)), Ok(()));
+        assert_eq!(
+            check_active(Some(size(1280, 960)), size(1280, 720), None),
+            Ok(())
+        );
     }
 
     #[test]
     fn the_chosen_size_opens() {
-        assert_eq!(check_active(Some(size(640, 480)), size(640, 480)), Ok(()));
+        assert_eq!(
+            check_active(Some(size(640, 480)), size(640, 480), None),
+            Ok(())
+        );
     }
 
     #[test]
     fn an_active_format_that_cannot_be_read_fails_the_open() {
-        let error = check_active(None, size(1280, 720)).unwrap_err();
+        let error = check_active(None, size(1280, 720), None).unwrap_err();
         assert_eq!(
             error,
             StageError::capture(CaptureErrorKind::FormatNotOffered)
