@@ -42,6 +42,8 @@ pub(crate) struct Options {
     /// The clip frame delivered first.
     pub(crate) start_at: usize,
     pub(crate) face_lost: FaceLost,
+    /// `--frames`: print the frame section after the rows.
+    pub(crate) frames: bool,
 }
 
 /// Stores `value` in `slot`, refusing a flag given twice.
@@ -65,9 +67,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     ] = [const { None }; 7];
     let [mut start_at, mut face_lost] = [const { None }; 2];
     let mut paths = Vec::new();
+    let mut frame_section = false;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let slot = match word.as_str() {
+            // The one flag without a value: the word after it is read anew.
+            "--frames" => {
+                if std::mem::replace(&mut frame_section, true) {
+                    return Err("--frames is given twice".to_owned());
+                }
+                continue;
+            }
             "--onnxruntime" => &mut library,
             "--model" => &mut model,
             "--landmarks" => &mut landmarks,
@@ -100,6 +110,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         paths,
         start_at: start_at.map_or(Ok(0), |word| parse_start_at(&word))?,
         face_lost: face_lost.map_or(Ok(FaceLost::Blur), |word| parse_face_lost(&word))?,
+        frames: frame_section,
     })
 }
 
@@ -272,6 +283,20 @@ mod tests {
             let line = format!("{MODELS} --size 1280x720 --fps 30 {refused} a");
             assert!(parse_args(&args(&line)).is_err(), "{line}");
         }
+    }
+
+    #[test]
+    fn the_frames_flag_takes_no_value_and_is_refused_twice() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        assert!(!parse_args(&args(&format!("{base} a"))).unwrap().frames);
+        // The word after --frames is a frame path, not its value.
+        let options = parse_args(&args(&format!("{base} --frames a"))).unwrap();
+        assert!(options.frames);
+        assert_eq!(options.paths, ["a"]);
+        let options = parse_args(&args(&format!("{base} a --frames"))).unwrap();
+        assert!(options.frames);
+        let twice = parse_args(&args(&format!("{base} --frames --frames a")));
+        assert_eq!(twice, Err("--frames is given twice".to_owned()));
     }
 
     #[test]

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the wrappers record on the pipeline's threads, and the join of
 //! those records to the sent rows. Pure: the tables are made before the
-//! run, written by fixed-size records, and read only once it is over.
+//! run, written by fixed-size records, and read only once it is over. The
+//! detector's table ([`DetectTable`]) is one atomic byte per clip frame.
 //!
 //! Each call of the cover is a [`Compose`], numbered in call order; the
 //! number is the mark the cover wrapper writes into the frame it drew
@@ -16,6 +17,8 @@
 //! undecodable run a meaning only when it is unambiguous, and the current
 //! `test/pc/e2e/analyzer/video/default_video_quality_analyzer.cc` marks
 //! the ids queued between two rendered ids by order alone.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use garim_app::pipeline::Readiness;
 use garim_core::{CoverInput, Fallback, Frame, PolicyOutput, RegionDraw};
@@ -201,6 +204,128 @@ impl Verdicts {
             .flatten()
             .find(|(asked, _)| *asked == track)
             .map(|(_, readiness)| *readiness)
+    }
+}
+
+/// What `detect` did with one clip frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Detected {
+    /// Begun and never returned: the detector panicked.
+    Entered,
+    Error,
+    /// The detections it returned, at most [`MOST_DETECTIONS`].
+    Count(u8),
+}
+
+/// A slot's codes: 0 never put to the detector, then these, then
+/// `FIRST_COUNT + n` for `n` detections.
+const ENTERED: u8 = 1;
+const ERROR: u8 = 2;
+const FIRST_COUNT: u8 = 3;
+
+/// The detections a slot can count; more are counted as this many.
+pub(crate) const MOST_DETECTIONS: u8 = u8::MAX - FIRST_COUNT;
+
+impl Detected {
+    /// `found` detections, saturating at [`MOST_DETECTIONS`].
+    pub(crate) fn count(found: usize) -> Detected {
+        Detected::Count(u8::try_from(found).map_or(MOST_DETECTIONS, |n| n.min(MOST_DETECTIONS)))
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Detected::Entered => ENTERED,
+            Detected::Error => ERROR,
+            Detected::Count(n) => FIRST_COUNT + n.min(MOST_DETECTIONS),
+        }
+    }
+
+    fn of_code(code: u8) -> Option<Detected> {
+        match code {
+            0 => None,
+            ENTERED => Some(Detected::Entered),
+            ERROR => Some(Detected::Error),
+            n => Some(Detected::Count(n - FIRST_COUNT)),
+        }
+    }
+}
+
+/// What the detector wrapper writes on the inference thread, by clip
+/// index: one atomic slot per frame, sized to the clip before the run, so
+/// a call takes no lock and allocates nothing. A detached inference thread
+/// may still write after the stop; [`DetectTable::copy`] is taken once.
+pub(crate) struct DetectTable {
+    slots: Vec<AtomicU8>,
+    /// Calls on a frame whose index did not read or has no slot.
+    unrecorded: AtomicU64,
+    /// Calls on a frame whose slot was already written.
+    twice: AtomicU64,
+}
+
+impl DetectTable {
+    pub(crate) fn with_frames(frames: usize) -> DetectTable {
+        DetectTable {
+            slots: (0..frames).map(|_| AtomicU8::new(0)).collect(),
+            unrecorded: AtomicU64::new(0),
+            twice: AtomicU64::new(0),
+        }
+    }
+
+    fn slot(&self, index: u32) -> Option<&AtomicU8> {
+        self.slots.get(usize::try_from(index).ok()?)
+    }
+
+    /// Before the inner call on frame `index` (`u32::MAX`: unreadable): a
+    /// call that never returns leaves its frame [`Detected::Entered`].
+    pub(crate) fn enter(&self, index: u32) {
+        match self.slot(index) {
+            Some(slot) => {
+                // A counter is written only on this fault, so an ordinary
+                // call stays at the writes the header names.
+                if slot.swap(ENTERED, Ordering::Relaxed) != 0 {
+                    self.twice.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                self.unrecorded.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// After the inner call returned; a frame without a slot was counted
+    /// by [`DetectTable::enter`].
+    pub(crate) fn finish(&self, index: u32, outcome: Detected) {
+        if let Some(slot) = self.slot(index) {
+            slot.store(outcome.code(), Ordering::Relaxed);
+        }
+    }
+
+    /// A plain copy, for the report.
+    pub(crate) fn copy(&self) -> Detects {
+        Detects {
+            frames: self
+                .slots
+                .iter()
+                .map(|slot| Detected::of_code(slot.load(Ordering::Relaxed)))
+                .collect(),
+            unrecorded: self.unrecorded.load(Ordering::Relaxed),
+            twice: self.twice.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The detect table, copied once after the stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Detects {
+    frames: Vec<Option<Detected>>,
+    pub(crate) unrecorded: u64,
+    pub(crate) twice: u64,
+}
+
+impl Detects {
+    /// What `detect` did with clip frame `frame`; `None`: never put to it.
+    pub(crate) fn of(&self, frame: usize) -> Option<Detected> {
+        self.frames.get(frame).copied().flatten()
     }
 }
 
@@ -457,6 +582,58 @@ mod tests {
         });
         let counts = wide.counts(2);
         assert_eq!((counts.overflow, counts.inner_errors), (1, 1));
+    }
+
+    #[test]
+    fn the_detect_table_keeps_each_outcome_by_its_frame() {
+        let table = DetectTable::with_frames(4);
+        table.enter(1);
+        table.finish(1, Detected::count(2));
+        table.enter(2);
+        table.finish(2, Detected::Error);
+        table.enter(3);
+        let detects = table.copy();
+        assert_eq!(detects.of(0), None);
+        assert_eq!(detects.of(1), Some(Detected::Count(2)));
+        assert_eq!(detects.of(2), Some(Detected::Error));
+        assert_eq!(detects.of(3), Some(Detected::Entered));
+        assert_eq!(detects.of(4), None);
+        assert_eq!((detects.unrecorded, detects.twice), (0, 0));
+    }
+
+    #[test]
+    fn a_detect_outside_the_table_or_unreadable_is_unrecorded() {
+        let table = DetectTable::with_frames(2);
+        table.enter(u32::MAX);
+        table.finish(u32::MAX, Detected::count(1));
+        table.enter(2);
+        table.finish(2, Detected::count(1));
+        let detects = table.copy();
+        assert_eq!((detects.unrecorded, detects.twice), (2, 0));
+        assert_eq!((detects.of(0), detects.of(1)), (None, None));
+    }
+
+    #[test]
+    fn a_frame_put_to_the_detector_twice_is_counted() {
+        let table = DetectTable::with_frames(2);
+        table.enter(1);
+        table.finish(1, Detected::count(0));
+        table.enter(1);
+        table.finish(1, Detected::count(1));
+        let detects = table.copy();
+        assert_eq!(detects.twice, 1);
+        assert_eq!(detects.of(1), Some(Detected::Count(1)));
+    }
+
+    #[test]
+    fn a_detection_count_saturates_at_the_slots_top() {
+        assert_eq!(Detected::count(251), Detected::Count(251));
+        assert_eq!(Detected::count(252), Detected::Count(MOST_DETECTIONS));
+        assert_eq!(Detected::count(100_000), Detected::Count(MOST_DETECTIONS));
+        let table = DetectTable::with_frames(1);
+        table.enter(0);
+        table.finish(0, Detected::count(9_999));
+        assert_eq!(table.copy().of(0), Some(Detected::Count(252)));
     }
 
     #[test]

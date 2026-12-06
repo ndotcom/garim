@@ -18,6 +18,21 @@
 //! landmark, no point and no box is printed, no path is printed, and no
 //! file is written; a track is a per-run counter, not an identity.
 //!
+//! With `--frames`, a frame section follows the rows (`frames.rs`): one
+//! line per clip frame from `--start-at`, each starting with `f` and a
+//! tab, saying when the feeder delivered it and how late, whether `detect`
+//! returned on it (and how many detections: a count, never a box), errored
+//! or panicked, which cover call's plan was for it and that call's first
+//! send. Without `--frames`, every line that does not start with `#` is a
+//! sent row. A `# frame totals:` line is always printed: it partitions the
+//! delivered frames by how far each got, with the capture pool's drops;
+//! the verdict also fails a run whose detect calls were not recorded or
+//! recorded twice, a frame with two cover calls, a cover call that names
+//! no frame, or frame totals that do not add up. To record this the
+//! detector wrapper makes three atomic writes per call (the current index,
+//! entered, the outcome) and bumps two counters, into a table made before
+//! the run.
+//!
 //! Which capture frame a sent frame shows is read from a tag: the clip
 //! frame's index, written into the three pixels at each of the four corners
 //! of each frame before it is delivered (`tag.rs`), read back only under
@@ -76,6 +91,7 @@
 //! (a fatal error of the inference or the output side seen during it).
 
 mod args;
+mod frames;
 mod plan;
 mod rows;
 mod tag;
@@ -107,7 +123,8 @@ use garim_vcam::fake::{FakeCamera as VirtualCamera, SentObserver};
 use garim_vision::{Detection, DetectionRule, LandmarkCrop, Landmarker};
 
 use args::{HEIGHT, Options, WIDTH};
-use plan::{Calls, Composes, Verdicts};
+use frames::{FrameCounts, FrameFacts};
+use plan::{Calls, Composes, DetectTable, Detected, Detects, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
 
 const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model <YuNet .onnx>
@@ -115,6 +132,7 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          (--fps <f64> | --times <file, one time in seconds per frame>)
          (<frame path>... | --list <file, one frame path per line>)
          [--start-at <clip frame index>] [--face-lost blur|freeze|cover|show]
+         [--frames]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
@@ -127,6 +145,14 @@ writes into each composed frame), - for a send no cover call made, ?
 where it cannot be told; <corners> is how many corner tags read; <stand>
 is 1 when the plan asked for a stand; <plans> lists each region as
 <track|->:<mask|blur|style>[:ready|:keep|:no], +<n> beyond four.
+With --frames, one line per clip frame from --start-at follows the rows,
+tab-separated, starting with f:
+  f <frame> <delivered ms|-> <late ms|-> <detected> <detections|->
+  <composed|-|?> <sent|-|<send>!>
+<detected> is 1 (detect returned), 0 (never put to the detector), err or
+panic; <composed> is the cover call whose plan was for the frame; <sent>
+is that call's first send, ! when it was refilled neutral.
+Without --frames every line not starting with # is a row.
 Totals and the verdict follow, as # lines.";
 
 /// The product's two limits, as `LIMITS` in `crates/garim-app/src/source.rs`
@@ -189,10 +215,12 @@ impl Failure {
     }
 }
 
-/// Counters shared with the gate and the landmark wrappers: fixed atomics,
-/// nothing recorded per frame.
+/// Counters shared with the detector, gate and landmark wrappers: fixed
+/// atomics, nothing recorded per frame.
 #[derive(Default)]
 struct Counters {
+    detect_entered: AtomicU64,
+    detect_returned: AtomicU64,
     gate_calls: AtomicU64,
     gate_ready: AtomicU64,
     gate_ready_to_start: AtomicU64,
@@ -219,6 +247,8 @@ impl Counters {
             landmark_errors: load(&self.landmark_errors),
             landmark_builds: load(&self.landmark_builds),
             landmark_failed_builds: load(&self.landmark_failed_builds),
+            detect_entered: load(&self.detect_entered),
+            detect_returned: load(&self.detect_returned),
         }
     }
 }
@@ -261,30 +291,50 @@ impl MaskGate for ReplayGate {
     }
 }
 
+/// What the detector wrapper shares across rebuilds of the detector.
+#[derive(Clone)]
+struct Seen {
+    current: Current,
+    detects: Arc<DetectTable>,
+    counters: Arc<Counters>,
+}
+
 /// The real detector, storing the clip index of each frame it is given for
-/// the gate.
+/// the gate, and what each call did with that frame: three atomic writes
+/// and two counters, no lock, no allocation.
 struct SeeingDetector<D> {
     inner: D,
-    current: Current,
+    seen: Seen,
 }
 
 impl<D: Detect> Detect for SeeingDetector<D> {
     fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
         let index = plan::index_of(frame).map_or(u32::MAX, u32::from);
-        self.current.store(index, Ordering::Relaxed);
-        self.inner.detect(frame)
+        self.seen.current.store(index, Ordering::Relaxed);
+        bump(&self.seen.counters.detect_entered, true);
+        // Before the inner call, so a detect that panics leaves its frame
+        // marked entered.
+        self.seen.detects.enter(index);
+        let result = self.inner.detect(frame);
+        let outcome = match &result {
+            Ok(found) => Detected::count(found.len()),
+            Err(_) => Detected::Error,
+        };
+        self.seen.detects.finish(index, outcome);
+        bump(&self.seen.counters.detect_returned, true);
+        result
     }
 }
 
 /// `make`, each detector it builds wrapped.
 fn seeing<D: Detect>(
     mut make: impl FnMut() -> Result<D, StageError> + Send + 'static,
-    current: Current,
+    seen: Seen,
 ) -> impl FnMut() -> Result<SeeingDetector<D>, StageError> + Send + 'static {
     move || {
         make().map(|inner| SeeingDetector {
             inner,
-            current: Arc::clone(&current),
+            seen: seen.clone(),
         })
     }
 }
@@ -486,11 +536,12 @@ struct Feeder {
 /// What the feeder hands back: the capture camera (dropping it earlier
 /// would close the mailbox and turn the last sends into capture errors),
 /// each clip frame's delivery time (nanoseconds since `t0` + 1, 0 never
-/// delivered), and its measures.
+/// delivered), its measures, and the targets it delivered against.
 struct Fed {
     camera: CaptureCamera,
     delivered: Vec<u64>,
     feed: Feed,
+    offsets: Vec<Duration>,
 }
 
 impl Feeder {
@@ -525,6 +576,7 @@ impl Feeder {
             camera: self.camera,
             delivered,
             feed,
+            offsets: self.offsets,
         }
     }
 
@@ -642,11 +694,12 @@ struct Recorders {
     log: Arc<ComposeLog>,
     verdicts: Arc<Mutex<Verdicts>>,
     current: Current,
+    detects: Arc<DetectTable>,
 }
 
 impl Recorders {
-    /// Room for `composes` cover calls and the verdicts of `frames` clip
-    /// frames.
+    /// Room for `composes` cover calls, and the verdicts and detect
+    /// outcomes of `frames` clip frames.
     fn sized(frames: usize, composes: usize) -> Recorders {
         Recorders {
             counters: Arc::new(Counters::default()),
@@ -656,6 +709,16 @@ impl Recorders {
             }),
             verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
             current: Arc::new(AtomicU32::new(u32::MAX)),
+            detects: Arc::new(DetectTable::with_frames(frames)),
+        }
+    }
+
+    /// What the detector wrapper writes to.
+    fn seen(&self) -> Seen {
+        Seen {
+            current: Arc::clone(&self.current),
+            detects: Arc::clone(&self.detects),
+            counters: Arc::clone(&self.counters),
         }
     }
 
@@ -710,7 +773,7 @@ fn start(
         receiver,
         size,
         move || Ok(virtual_camera),
-        seeing(yunet_factory(detector), Arc::clone(&recorders.current)),
+        seeing(yunet_factory(detector), recorders.seen()),
         counted_landmarks(landmarks, Arc::clone(&recorders.counters)),
         gate,
         marking(
@@ -766,9 +829,40 @@ struct Measured {
     composes: Composes,
     calls: Calls,
     verdicts: Verdicts,
+    /// The detect table, copied once after the stop.
+    detects: Detects,
+    /// Pictures the capture pool dropped (every slot held).
+    pool_dropped: u64,
+    /// Each replayed frame's target after the start frame's.
+    targets: Vec<Duration>,
 }
 
-/// The header, the rows and the totals, as one text written after the run.
+/// The frame lines and their totals; the lines are printed only with
+/// `--frames`, the totals always.
+fn frame_part(
+    text: &mut String,
+    options: &Options,
+    measured: &Measured,
+    rows: &[rows::Row],
+) -> FrameCounts {
+    let composes = measured.composes.calls();
+    let first_sends = rows::first_sends(rows, composes.len());
+    let section = frames::frame_lines(&FrameFacts {
+        start_at: options.start_at,
+        delivered: &measured.delivered,
+        targets: &measured.targets,
+        detects: &measured.detects,
+        composes,
+        first_sends: &first_sends,
+    });
+    if options.frames {
+        frames::frame_section(text, &section);
+    }
+    frames::count_frames(&section, &measured.detects, measured.pool_dropped)
+}
+
+/// The header, the rows, the frame section with `--frames`, and the
+/// totals, as one text written after the run.
 fn report(options: &Options, frames: usize, measured: &Measured) -> String {
     let mut text = String::new();
     rows::header(
@@ -793,6 +887,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
         text.push_str(&line);
         text.push('\n');
     }
+    let frame_counts = frame_part(&mut text, options, measured, &rows);
     rows::totals(
         &mut text,
         &Totals {
@@ -805,6 +900,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             stopped: measured.readings.stopped_by,
             calls: measured.calls,
             verdicts_unrecorded: measured.verdicts.unrecorded,
+            frames: frame_counts,
         },
     );
     text
@@ -900,30 +996,60 @@ fn measure(
     let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
     started.pipeline.stop();
     stopped.store(true, Ordering::SeqCst);
-    let mut readings = join(reader, "reader")?;
+    let readings = join(reader, "reader")?;
+    Ok(collect(
+        &recorders,
+        fed,
+        readings,
+        &status,
+        &started.observer,
+        started.face_lost,
+    ))
+}
+
+/// What the run left, once the pipeline has stopped and the reader has
+/// drained: the capture camera is dropped only here, after the last send.
+fn collect(
+    recorders: &Recorders,
+    fed: Fed,
+    mut readings: Readings,
+    status: &StatusHandle,
+    observer: &SentObserver,
+    face_lost: FaceLostSetting,
+) -> Measured {
     let Fed {
         camera,
         delivered,
         feed,
+        offsets,
     } = fed;
+    let pool_dropped = camera.dropped_frames();
     drop(camera);
     // A fatal error that came after the last row the reader read is in the
     // final status only; one copy serves both the verdict and the totals.
     let last = status.status();
     readings.stopped_by = keep_fatal(readings.stopped_by, last.inference, last.output);
     let (composes, calls, verdicts) = recorders.take();
-    Ok(Measured {
+    // Each read once, together: a detached inference thread may still
+    // write the counters and the detect table, and the frame lines, their
+    // totals and the counts lines are all built from these copies.
+    let counts = recorders.counters.snapshot();
+    let detects = recorders.detects.copy();
+    Measured {
         readings,
         delivered,
         feed,
         status: last,
-        ring_overwritten: started.observer.overwritten(),
-        face_lost: started.face_lost,
-        counts: recorders.counters.snapshot(),
+        ring_overwritten: observer.overwritten(),
+        face_lost,
+        counts,
         composes,
         calls,
         verdicts,
-    })
+        detects,
+        pool_dropped,
+        targets: offsets,
+    }
 }
 
 #[cfg(test)]
@@ -1074,6 +1200,364 @@ mod tests {
         assert_eq!(
             (call.policy, call.stand_asked, call.regions),
             (PolicyOutput::Covered, false, 0)
+        );
+    }
+
+    /// A detection the detector could have returned; its place does not
+    /// matter to the wrapper.
+    fn detection() -> Detection {
+        let point = garim_core::LandmarkPoint { x: 5, y: 2 };
+        let landmarks = garim_core::FaceLandmarks {
+            right_eye: point,
+            left_eye: point,
+            nose_tip: point,
+            mouth_right: point,
+            mouth_left: point,
+        };
+        let rect = garim_core::PixelRect {
+            x: 1,
+            y: 1,
+            width: 4,
+            height: 2,
+        };
+        Detection::new(rect, 0.9, landmarks).unwrap()
+    }
+
+    /// A detector returning detections built before the call, or an error.
+    struct FixedDetector {
+        found: Vec<Detection>,
+        fail: Option<StageError>,
+    }
+
+    impl Detect for FixedDetector {
+        fn detect(&mut self, _: &Frame<'_>) -> Result<&[Detection], StageError> {
+            match self.fail {
+                Some(error) => Err(error),
+                None => Ok(&self.found),
+            }
+        }
+    }
+
+    /// A detector that panics, as a detector with a bug would.
+    struct PanickingDetector;
+
+    impl Detect for PanickingDetector {
+        fn detect(&mut self, _: &Frame<'_>) -> Result<&[Detection], StageError> {
+            panic!("the inner detector panicked");
+        }
+    }
+
+    /// One detect call on `input`; the number of detections it returned.
+    fn detect_once(detector: &mut dyn Detect, input: &FrameBuffer) -> Result<usize, StageError> {
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        detector.detect(&frame).map(<[Detection]>::len)
+    }
+
+    /// The frame line of `frame` in a clip of `frames`, each delivered at 0
+    /// and composed by no call, from `detects`.
+    fn frame_text(frames: usize, frame: usize, detects: &Detects) -> String {
+        let section = frames::frame_lines(&frames::FrameFacts {
+            start_at: 0,
+            delivered: &vec![1; frames],
+            targets: &vec![Duration::ZERO; frames],
+            detects,
+            composes: &[],
+            first_sends: &[],
+        });
+        frames::frame_line_text(&section.lines[frame])
+    }
+
+    #[test]
+    fn the_detector_wrapper_records_the_count_after_the_inner_call() {
+        let recorders = Recorders::sized(8, 0);
+        let make = || {
+            Ok(FixedDetector {
+                found: vec![detection(), detection()],
+                fail: None,
+            })
+        };
+        let mut detector = seeing(make, recorders.seen())().unwrap();
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Ok(2));
+        let detects = recorders.detects.copy();
+        for frame in 0..8 {
+            let expected = (frame == 5).then_some(Detected::Count(2));
+            assert_eq!(detects.of(frame), expected, "frame {frame}");
+        }
+        assert_eq!((detects.unrecorded, detects.twice), (0, 0));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 1));
+        assert_eq!(recorders.current.load(Ordering::Relaxed), 5);
+        assert_eq!(frame_text(8, 5, &detects), "f\t5\t0.0\t0.0\t1\t2\t-\t-");
+    }
+
+    #[test]
+    fn the_detector_wrapper_records_an_error() {
+        let error = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Retry,
+        };
+        let recorders = Recorders::sized(8, 0);
+        let mut detector = SeeingDetector {
+            inner: FixedDetector {
+                found: vec![detection()],
+                fail: Some(error),
+            },
+            seen: recorders.seen(),
+        };
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 3)), Err(error));
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.of(3), Some(Detected::Error));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 1));
+        assert_eq!(frame_text(8, 3, &detects), "f\t3\t0.0\t0.0\terr\t-\t-\t-");
+    }
+
+    #[test]
+    fn a_panic_in_detect_is_entered_and_not_returned() {
+        let recorders = Recorders::sized(8, 0);
+        let mut detector = SeeingDetector {
+            inner: PanickingDetector,
+            seen: recorders.seen(),
+        };
+        let input = tagged(10, 4, 6);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            detect_once(&mut detector, &input)
+        }));
+        assert!(caught.is_err());
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.of(6), Some(Detected::Entered));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 0));
+        assert_eq!(frame_text(8, 6, &detects), "f\t6\t0.0\t0.0\tpanic\t-\t-\t-");
+    }
+
+    #[test]
+    fn a_detect_on_a_frame_without_a_readable_index_is_counted_unrecorded() {
+        let recorders = Recorders::sized(8, 0);
+        let mut detector = SeeingDetector {
+            inner: FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            },
+            seen: recorders.seen(),
+        };
+        let size = FrameSize::new(10, 4).unwrap();
+        let untagged = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        assert_eq!(detect_once(&mut detector, &untagged), Ok(0));
+        let detects = recorders.detects.copy();
+        assert_eq!(detects.unrecorded, 1);
+        assert!((0..8).all(|frame| detects.of(frame).is_none()));
+        let section = frames::frame_lines(&frames::FrameFacts {
+            start_at: 0,
+            delivered: &[1; 8],
+            targets: &[Duration::ZERO; 8],
+            detects: &detects,
+            composes: &[],
+            first_sends: &[],
+        });
+        let counts = frames::count_frames(&section, &detects, 0);
+        assert_eq!(
+            frames::frame_verdict(&counts).as_deref(),
+            Some("# NOT VALID: 1 detect calls were not recorded")
+        );
+    }
+
+    fn options(frames: bool) -> Options {
+        Options {
+            library: "l".into(),
+            model: "m".into(),
+            landmarks: "k".into(),
+            size: FrameSize::new(WIDTH, HEIGHT).unwrap(),
+            clock: args::Clock::Fps(30.0),
+            paths: vec!["a".into(); 3],
+            list: None,
+            start_at: 0,
+            face_lost: FaceLost::Blur,
+            frames,
+        }
+    }
+
+    /// What the reader keeps of a sent frame showing `index`, marked `mark`.
+    fn sent_tags(index: u16, mark: u16) -> tag::Tags {
+        let (width, height) = (10, 3);
+        let mut bytes = vec![0x40; width * height * 4];
+        tag::write_tags(&mut bytes, width, height, index);
+        tag::write_mark(&mut bytes, mark);
+        tag::copy_tags(&bytes, width, height).unwrap()
+    }
+
+    fn status(sent: u64) -> Status {
+        Status {
+            published: None,
+            fallback: None,
+            published_stood: false,
+            capture: None,
+            capture_standing: None,
+            inference: InferenceState::Running,
+            output: None,
+            running: false,
+            sent,
+            neutral_sent: 0,
+            not_sent: 0,
+            dropped_pairs: 0,
+            late: 0,
+            composed: None,
+            composed_frames: 0,
+            transport_start: None,
+            timing: garim_app::pipeline::Timing::ZERO,
+        }
+    }
+
+    /// A three-frame clip: frame 0 delivered at 0, detected once and
+    /// composed by call 0, sent live as send 0; frame 1 delivered at 33 ms
+    /// and never detected; frame 2 skipped by the feeder.
+    fn measured() -> Measured {
+        let ms = Duration::from_millis;
+        let read = rows::Read {
+            seen_at: ms(50),
+            resent: false,
+            policy: PolicyOutput::Covered,
+            fallback: None,
+            tags: Some(sent_tags(0, 0)),
+        };
+        let mut composes = Composes::with_capacity(4);
+        composes.record(plan::Compose {
+            sequence: 0,
+            planned: Some(0),
+            policy: PolicyOutput::Covered,
+            stand_asked: false,
+            regions: 0,
+            listed: [None; plan::MOST_REGIONS],
+            inner_error: false,
+        });
+        let calls = composes.counts(1);
+        let table = plan::DetectTable::with_frames(3);
+        table.enter(0);
+        table.finish(0, Detected::count(1));
+        Measured {
+            readings: Readings {
+                records: vec![Some(read)],
+                copies: Copies::default(),
+                stopped_by: None,
+            },
+            delivered: vec![1, 33_000_001, 0],
+            feed: rows::Feed {
+                delivered: 2,
+                ..rows::Feed::default()
+            },
+            status: status(1),
+            ring_overwritten: 0,
+            counts: Counts {
+                gate_calls: 1,
+                landmark_entered: 1,
+                landmark_returned: 1,
+                detect_entered: 1,
+                detect_returned: 1,
+                ..Counts::default()
+            },
+            face_lost: FaceLostSetting::StrongBlur,
+            composes,
+            calls,
+            verdicts: Verdicts::with_frames(3),
+            detects: table.copy(),
+            pool_dropped: 0,
+            targets: vec![Duration::ZERO, ms(33), ms(66)],
+        }
+    }
+
+    #[test]
+    fn without_the_frames_flag_the_output_has_no_frame_line() {
+        let text = report(&options(false), 3, &measured()).replace("\r\n", "\n");
+        let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(
+            body,
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-"]
+        );
+        assert!(!text.contains("# frame columns:"));
+        let totals: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("# frame totals: "))
+            .collect();
+        assert_eq!(totals.len(), 1);
+        assert!(totals[0].starts_with("# frame totals: delivered 2, not detected 1,"));
+        assert_eq!(text.lines().last(), Some("# valid"));
+    }
+
+    #[test]
+    fn the_report_without_frames_is_the_report_with_frames_minus_the_frame_section() {
+        let measured = measured();
+        let without = report(&options(false), 3, &measured).replace("\r\n", "\n");
+        let with = report(&options(true), 3, &measured).replace("\r\n", "\n");
+        let in_section = |line: &str| {
+            line.starts_with("f\t")
+                || line.starts_with("# frame columns:")
+                || line.starts_with("# frame notes:")
+        };
+        let rest: Vec<&str> = with.lines().filter(|line| !in_section(line)).collect();
+        assert_eq!(rest, without.lines().collect::<Vec<_>>());
+        let lines: Vec<&str> = with.lines().collect();
+        let frame_lines: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("f\t"))
+            .collect();
+        assert_eq!(
+            frame_lines,
+            [
+                "f\t0\t0.0\t0.0\t1\t1\t0\t0",
+                "f\t1\t33.0\t0.0\t0\t-\t-\t-",
+                "f\t2\t-\t-\t0\t-\t-\t-",
+            ]
+        );
+        // After the rows, before the totals.
+        let at = |test: &dyn Fn(&str) -> bool| lines.iter().position(|line| test(line));
+        let row = at(&|line: &str| line.starts_with("0\t"));
+        let section = at(&|line: &str| line.starts_with("# frame columns:"));
+        let totals = at(&|line: &str| line.starts_with("# sends "));
+        assert!(row < section && section < totals, "{with}");
+    }
+
+    #[test]
+    fn the_load_check_is_printed_without_frames_as_the_line_before_the_verdict() {
+        let mut measured = measured();
+        measured.feed.late_sum = Duration::from_millis(6);
+        measured.feed.late_max = Duration::from_millis(4);
+        // A stopped line is printed after the warnings: the load check
+        // still comes after it.
+        measured.readings.stopped_by = Some(StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Fatal,
+        });
+        let expected = "# load check: fed late by 3.0 ms on average (max 4.0 ms), 1 of 2 delivered frames never reached the detector";
+        for frames in [false, true] {
+            let text = report(&options(frames), 3, &measured).replace("\r\n", "\n");
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[lines.len() - 2..], [expected, "# valid"], "{text}");
+            let checks = lines
+                .iter()
+                .filter(|line| line.starts_with("# load check:"));
+            assert_eq!(checks.count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_usage_text_names_the_frame_section() {
+        let usage = USAGE.replace("\r\n", "\n");
+        let lines: Vec<&str> = usage.lines().collect();
+        assert!(lines.iter().any(|line| line.contains("[--frames]")));
+        assert!(lines.iter().any(|line| {
+            line.trim_start()
+                .starts_with("f <frame> <delivered ms|-> <late ms|-> <detected> <detections|->")
+        }));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("Without --frames every line not starting with # is a row"))
         );
     }
 
