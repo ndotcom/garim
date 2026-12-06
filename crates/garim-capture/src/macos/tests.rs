@@ -1036,6 +1036,40 @@ fn the_wrong_size_warning_comes_once_per_change_of_size() {
 }
 
 #[test]
+fn a_new_start_warns_again_about_the_same_wrong_size() {
+    let (shared, _receivers, _) = scaled_shared(1);
+    let wrong = nv12_at(size(96, 54));
+    let ((), warnings) = count_warnings(|| {
+        on_pixel_buffer(&shared, &wrong.buffer, at(1));
+        shared.set_asked_size(Some(Scaled {
+            deliver: size(64, 36),
+            from: size(96, 54),
+        }));
+        on_pixel_buffer(&shared, &wrong.buffer, at(2));
+    });
+    assert_eq!(warnings, 2);
+}
+
+/// The publish half is a guard (the hand-off crops a size that fits and
+/// starts a generation on a change of size, with or without this change);
+/// the warning half is this change's.
+#[test]
+fn a_croppable_wrong_size_under_scaling_is_published_cropped_and_warned() {
+    let (shared, mut receivers, published) = scaled_shared(1);
+    let taller = nv12_at(size(64, 48));
+    let ((), warnings) = count_warnings(|| on_pixel_buffer(&shared, &taller.buffer, at(1)));
+    assert_eq!(warnings, 1);
+    assert_eq!(published.load(Ordering::Relaxed), 1);
+    let first = receivers[0].next_frame(Duration::ZERO).unwrap();
+    assert_eq!(first.frame().size(), size(64, 36));
+    let first = first.stamp();
+    let right = nv12_at(size(64, 36));
+    on_pixel_buffer(&shared, &right.buffer, at(2));
+    let second = receivers[0].next_frame(Duration::ZERO).unwrap().stamp();
+    assert_ne!(second.generation(), first.generation());
+}
+
+#[test]
 fn clearing_the_asked_size_stops_the_size_warning() {
     let (shared, mut receivers, _) = scaled_shared(1);
     shared.set_asked_size(None);
@@ -1083,7 +1117,9 @@ fn a_wrong_sized_buffer_without_scaling_is_refused_without_the_size_warning() {
     }
 }
 
-/// Rust allocations only, as in `frame_path_does_not_allocate`.
+/// Rust allocations only, as in `frame_path_does_not_allocate`. A guard:
+/// it passes on the frame path without the size check too, and pins that
+/// the check adds no allocation.
 #[test]
 fn a_scaled_frame_path_does_not_allocate() {
     let (shared, mut receivers, _) = scaled_shared(2);

@@ -56,7 +56,7 @@
 //! its reset). A camera that ignored the request would have every buffer
 //! refused by the hand-off (`FormatNotOffered` to every receiver, the
 //! neutral frame, until the user acts), with one warning per change of the
-//! buffers' size; no such camera has been seen. A buffer of another size
+//! buffers' size and again after each start; no such camera has been seen. A buffer of another size
 //! that still crops would be cropped, warned about, and start a generation
 //! as any change of size does.
 //!

@@ -75,12 +75,15 @@ pub(crate) struct Shared {
     /// The size the system was asked to deliver when the session's mode
     /// needs scaling, packed by [`pack`]; 0 when nothing was asked. Written
     /// by every start before its session runs, read on the capture queue.
-    /// `Relaxed` suffices: a session stop drains the capture queue before
-    /// the next start writes it, so no callback of an earlier run reads a
-    /// later value.
+    /// `Relaxed` suffices in both directions: a session stop drains the
+    /// capture queue before the next start writes it, so no callback of an
+    /// earlier run reads a later value; and the write happens before the
+    /// output's delegate is set and before `startRunning`, whose hand-over
+    /// to the capture queue orders it before any callback of the new
+    /// session.
     asked_size: AtomicU64,
     /// The last delivered size warned about for not being `asked_size`,
-    /// packed the same way; 0 before the first warning.
+    /// packed the same way; 0 before the first warning of a session.
     warned_size: AtomicU64,
     /// The last buffer's matrix attachment: 0 none, 1 BT.601, 2 BT.709.
     pub(crate) last_matrix: AtomicU8,
@@ -138,11 +141,15 @@ impl Shared {
     /// Records what the next session asked of the system: the size to
     /// deliver under `scaled`, or nothing. Called by every start before
     /// its session runs, so a start without scaling clears an earlier one.
+    /// Also forgets the size last warned about, so each session warns
+    /// again about a wrong size: that warning is the log's one clue to a
+    /// camera that ignores the request, and a reopen must not hide it.
     pub(crate) fn set_asked_size(&self, scaled: Option<Scaled>) {
         let asked = scaled.map_or(0, |scaled| {
             pack(scaled.deliver.width(), scaled.deliver.height())
         });
         self.asked_size.store(asked, Relaxed);
+        self.warned_size.store(0, Relaxed);
     }
 
     /// The publisher's lock. Every write under it is one statement or a
