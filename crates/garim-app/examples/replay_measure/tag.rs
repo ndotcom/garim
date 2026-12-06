@@ -59,12 +59,6 @@ fn read(pattern: &[u8; PATTERN]) -> Option<u16> {
     (*pattern == pixels(value)).then_some(value)
 }
 
-/// Whether the three pixels are the same: the solid fill (a real pattern
-/// never is, its middle pixel is inverted).
-fn uniform(pattern: &[u8; PATTERN]) -> bool {
-    pattern[..4] == pattern[4..8] && pattern[..4] == pattern[8..]
-}
-
 /// Byte offsets of the four corner tags in a frame of `width` x `height`,
 /// stride 4 x width: top left, top right, bottom left, bottom right.
 pub(crate) fn corners(width: usize, height: usize) -> [usize; 4] {
@@ -102,17 +96,12 @@ pub(crate) enum Corners {
     Index { index: u16, readable: u8 },
     /// Two readable corners carry different indices.
     Disagree,
-    /// No corner reads, and they are not all uniform.
+    /// No corner reads.
     Unreadable,
-    /// All four are each three equal pixels: the solid fill.
-    Uniform,
 }
 
 /// The index the readable corners agree on; see [`Corners`].
 pub(crate) fn read_corners(patterns: &[[u8; PATTERN]; 4]) -> Corners {
-    if patterns.iter().all(uniform) {
-        return Corners::Uniform;
-    }
     let mut agreed: Option<(u16, u8)> = None;
     for index in patterns.iter().filter_map(read) {
         agreed = match agreed {
@@ -137,11 +126,18 @@ pub(crate) fn row_patterns(first: &[u8], last: &[u8]) -> Option<[[u8; PATTERN]; 
 }
 
 /// What the reader keeps of a sent frame's pixels: the four corner tags
-/// and the mark, never the rest of the picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// and the mark, never the rest of the picture. Its `Debug` prints no
+/// byte, so a formatted row never carries pixels of a sent frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Tags {
     pub(crate) patterns: [[u8; PATTERN]; 4],
     pub(crate) mark: [u8; PATTERN],
+}
+
+impl std::fmt::Debug for Tags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tags").finish_non_exhaustive()
+    }
 }
 
 /// The tags of a sent frame of `width` x `height`, stride 4 x width;
@@ -202,8 +198,6 @@ mod tests {
             pixel.copy_from_slice(&pattern[..4]);
         }
         assert_eq!(read(&flat), None);
-        assert!(uniform(&flat));
-        assert!(!uniform(&pattern));
     }
 
     #[test]
@@ -259,8 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn four_uniform_corners_are_uniform_and_three_with_one_tag_are_not() {
-        assert_eq!(read_corners(&[SMOOTH; 4]), Corners::Uniform);
+    fn four_uniform_corners_are_unreadable_and_three_with_one_tag_read() {
+        assert_eq!(read_corners(&[SMOOTH; 4]), Corners::Unreadable);
         let three = [SMOOTH, SMOOTH, tagged(2), SMOOTH];
         assert_eq!(
             read_corners(&three),
@@ -305,6 +299,14 @@ mod tests {
         frame[(height - 1) * width * 4] ^= 1;
         let tags = copy_tags(&frame, width, height).unwrap();
         assert_eq!(read(&tags.patterns[2]), None);
+    }
+
+    #[test]
+    fn the_tags_debug_prints_no_byte_of_the_frame() {
+        let mut frame = vec![0xC5; 10 * 3 * 4];
+        write_tags(&mut frame, 10, 3, 21);
+        let tags = copy_tags(&frame, 10, 3).unwrap();
+        assert_eq!(format!("{tags:?}"), "Tags { .. }");
     }
 
     #[test]

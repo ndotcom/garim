@@ -119,7 +119,7 @@ Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
   <planned> <corners> <stand> <regions> <plans> <trailing|->
-<kind> is live, stood, again, kept, solid, whole, neutral, lost or ?;
+<kind> is live, stood, again, kept, whole, neutral, lost or ?;
 <tag> is the clip frame shown (read from four corner tags), - where the
 policy keeps no camera picture, ? where it cannot be read; <planned> is
 the clip frame whose plan the cover drew (joined by the mark the example
@@ -307,6 +307,8 @@ struct MarkingCover<C> {
 
 impl<C: Cover> Cover for MarkingCover<C> {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+        // Bumped before the inner call, so a call that panics is counted
+        // begun and never returned.
         let sequence = self.log.entered.fetch_add(1, Ordering::Relaxed);
         let mut compose = plan::compose_of(input, sequence);
         let result = self.inner.cover(input, out.reborrow());
@@ -1006,6 +1008,54 @@ mod tests {
             (calls.entered, calls.returned, calls.inner_errors),
             (1, 1, 1)
         );
+    }
+
+    /// A cover that panics, as a cover with a bug would.
+    struct Panicking;
+
+    impl Cover for Panicking {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            panic!("the inner cover panicked");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_inner_cover_is_entered_and_not_returned() {
+        let input = tagged(10, 4, 3);
+        let mut out = tagged(10, 4, 0);
+        let recorders = Recorders::sized(0, 8);
+        let mut cover = MarkingCover {
+            inner: Panicking,
+            log: Arc::clone(&recorders.log),
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            draw(&mut cover, &input, &mut out)
+        }));
+        assert!(caught.is_err());
+        let (composes, calls, _) = recorders.take();
+        assert!(composes.calls().is_empty());
+        assert_eq!((calls.entered, calls.returned), (1, 0));
+    }
+
+    #[test]
+    fn a_call_number_past_sixteen_bits_writes_no_mark_and_counts_an_overflow() {
+        let (width, height) = (10, 4);
+        let input = tagged(width, height, 3);
+        let mut out = tagged(width, height, 0);
+        let recorders = Recorders::sized(0, 8);
+        recorders.log.entered.store(65_536, Ordering::Relaxed);
+        let mut cover = MarkingCover {
+            inner: FakeCover::marker(),
+            log: Arc::clone(&recorders.log),
+        };
+        let bytes = draw(&mut cover, &input, &mut out);
+        assert!(
+            bytes[tag::MARK_AT..tag::MARK_AT + tag::PATTERN]
+                .chunks(4)
+                .all(|pixel| pixel == [0x5A, 0x5A, 0x5A, 0xFF])
+        );
+        let (_, calls, _) = recorders.take();
+        assert_eq!(calls.overflow, 1);
     }
 
     #[test]

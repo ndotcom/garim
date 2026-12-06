@@ -77,7 +77,7 @@ pub(crate) fn index_of(frame: &Frame<'_>) -> Option<u16> {
     let patterns = tag::row_patterns(frame.row(0)?, frame.row(last)?)?;
     match tag::read_corners(&patterns) {
         Corners::Index { index, .. } => Some(index),
-        Corners::Disagree | Corners::Unreadable | Corners::Uniform => None,
+        Corners::Disagree | Corners::Unreadable => None,
     }
 }
 
@@ -257,7 +257,8 @@ pub(crate) fn join(rows: &[Option<RowFacts>], composes: &[Compose], entered: u64
                 // A resend repeats an earlier frame's mark: no new call.
                 if !facts.resent {
                     place(&mut joined, &mut pending, next..mark, composes);
-                    next = mark + 1;
+                    // A stray lower mark must not rewind the count.
+                    next = next.max(mark + 1);
                 }
             }
             // A frame sent again whose original had no mark.
@@ -399,6 +400,14 @@ mod tests {
         assert_eq!(joined, expected);
         let after = join(&[marked(0), failed()], &table(0..2), 2);
         assert_eq!(after, [Joined::Compose(0), Joined::Compose(1)]);
+    }
+
+    #[test]
+    fn a_mark_lower_than_an_earlier_one_does_not_rewind_the_count() {
+        // After mark 3, a stray mark 1 must not make calls 2 and 3 look
+        // unaccounted: the one unmarked row after it is call 4.
+        let joined = join(&[marked(3), marked(1), failed()], &table(0..5), 5);
+        assert_eq!(joined[2], Joined::Compose(4));
     }
 
     #[test]

@@ -71,9 +71,8 @@ pub(crate) enum Kind {
     Stood,
     /// The freeze's held frame.
     Kept,
-    /// The freeze's solid fill.
-    Solid,
-    /// A whole-frame blur or cover.
+    /// A whole-frame blur or cover, the freeze's solid fallback included
+    /// (the output seals it as the whole-frame cover).
     Whole,
     /// A frame whose tag, mark or plan cannot be read, or that shows a
     /// frame its policy does not allow.
@@ -103,11 +102,14 @@ pub(crate) struct Row {
     pub(crate) joined: Joined,
     /// The joined compose's plan carried a stand request.
     pub(crate) stand_asked: Option<bool>,
-    /// #427's order rule (a covered frame whose tag is at most the highest
-    /// live tag so far is stood) labels this composed row otherwise.
+    /// The order rule (a covered frame whose tag is at most the highest live
+    /// tag so far is stood) labels this composed row otherwise.
     pub(crate) order_differs: bool,
     /// A freeze row showing the very frame its plan was for.
     pub(crate) held_own: bool,
+    /// Sent under another policy than its cover call's plan, beyond the two
+    /// relabellings the output allows.
+    pub(crate) policy_differs: bool,
     /// The sent frame was not of the pipeline's length.
     pub(crate) unreadable_frame: bool,
 }
@@ -124,6 +126,7 @@ impl Row {
             stand_asked: None,
             order_differs: false,
             held_own: false,
+            policy_differs: false,
             unreadable_frame: false,
         }
     }
@@ -198,7 +201,7 @@ fn row_of(
         Joined::None | Joined::Unknown => None,
     };
     let planned = compose.map(|compose| compose.planned);
-    let kind = kind_of(read, corners, tag, planned);
+    let kind = kind_of(read, tag, planned);
     let by_order = if read.resent {
         None
     } else {
@@ -211,8 +214,7 @@ fn row_of(
         && matches!((tag, planned), (Tag::Index(shown), Some(Some(planned))) if shown == planned);
     Row {
         kind,
-        // The solid fill holds no camera pixel.
-        tag: if kind == Kind::Solid { Tag::None } else { tag },
+        tag,
         policy: Some(read.policy),
         trailing: false,
         corners,
@@ -222,16 +224,31 @@ fn row_of(
             && marked
             && by_order.is_some_and(|stood| stood != (kind == Kind::Stood)),
         held_own,
+        policy_differs: compose.is_some_and(|compose| policy_differs(read, compose.policy)),
         unreadable_frame: read.tags.is_none(),
     }
 }
 
 const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+const SOLID_COVER: PolicyOutput =
+    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
 
-/// The kind, from what the frame shows (`tag`, `corners`) against the
-/// frame its plan was for (`planned`: `None` when no compose is joined,
-/// `Some(None)` when the plan's frame did not read).
-fn kind_of(read: &Read, corners: Option<Corners>, tag: Tag, planned: Option<Option<u16>>) -> Kind {
+/// Whether `read` was sent under another policy than its cover call's
+/// plan (`planned`), beyond what `garim_core::compose` relabels: a frame
+/// refilled neutral after the cover ran (`CoverFailed`), and a freeze the
+/// cover could not honour, sealed as the solid whole-frame cover. Any other
+/// difference means the row was joined to the wrong call.
+fn policy_differs(read: &Read, planned: PolicyOutput) -> bool {
+    let refilled = read.policy == PolicyOutput::Neutral
+        && matches!(read.fallback, Some(Fallback::CoverFailed(_)));
+    let solid_fallback = planned == FREEZE && read.policy == SOLID_COVER;
+    read.policy != planned && !refilled && !solid_fallback
+}
+
+/// The kind, from what the frame shows (`tag`) against the frame its plan
+/// was for (`planned`: `None` when no compose is joined, `Some(None)` when
+/// the plan's frame did not read).
+fn kind_of(read: &Read, tag: Tag, planned: Option<Option<u16>>) -> Kind {
     if read.tags.is_none() {
         return Kind::Unknown;
     }
@@ -243,9 +260,6 @@ fn kind_of(read: &Read, corners: Option<Corners>, tag: Tag, planned: Option<Opti
     }
     if !keeps_tag(read.policy) {
         return Kind::Whole;
-    }
-    if read.policy == FREEZE && corners == Some(Corners::Uniform) {
-        return Kind::Solid;
     }
     let (Tag::Index(shown), Some(Some(planned))) = (tag, planned) else {
         return Kind::Unknown;
@@ -261,9 +275,9 @@ fn kind_of(read: &Read, corners: Option<Corners>, tag: Tag, planned: Option<Opti
     }
 }
 
-/// #427's rule, kept as the cross-check: a covered frame is stood when its
-/// tag is at most the highest tag sent live before it. `None` where the
-/// rule says nothing (no tag, the freeze, a policy that keeps none).
+/// The order rule, kept as the cross-check: a covered frame whose tag is at
+/// most the highest live tag so far is stood. `None` where the rule says
+/// nothing (no tag, the freeze, a policy that keeps none).
 fn stood_by_order(policy: PolicyOutput, tag: Tag, highest_live: &mut Option<u16>) -> Option<bool> {
     let Tag::Index(index) = tag else {
         return None;
@@ -287,7 +301,6 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Live => "live",
         Kind::Stood => "stood",
         Kind::Kept => "kept",
-        Kind::Solid => "solid",
         Kind::Whole => "whole",
         Kind::Unknown => "?",
     }
@@ -414,7 +427,7 @@ fn corners_word(corners: Option<Corners>) -> String {
     match corners {
         None => "-".to_owned(),
         Some(Corners::Index { readable, .. }) => readable.to_string(),
-        Some(Corners::Uniform | Corners::Unreadable) => "0".to_owned(),
+        Some(Corners::Unreadable) => "0".to_owned(),
         Some(Corners::Disagree) => "?".to_owned(),
     }
 }
@@ -546,7 +559,7 @@ const CAVEATS: &str = "\
 # exact for composed rows: planned, stood (unless all four corners are covered: kind ?)
 # inexact: late at the take is not recorded
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
-# inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live (status late bounds the first)
+# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
 # disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect one atomic store; per gate call one short lock
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
@@ -636,8 +649,9 @@ pub(crate) fn verdict(
 
 /// The reasons the join of rows to cover calls cannot be trusted. Every
 /// cover call that returned must be one composed row (a call whose frame
-/// was not sent, or a call that panicked, breaks the count), and a held or
-/// stood frame must keep the cover's contract.
+/// was not sent, or a call that panicked, breaks the count), each row must
+/// be sent under its call's policy (`policy_differs`), and a held or stood
+/// frame must keep the cover's contract.
 fn plan_verdict(rows: &[Row], calls: &Calls) -> Option<String> {
     let count = |test: fn(&Row) -> bool| rows.iter().filter(|row| test(row)).count();
     if calls.overflow > 0 {
@@ -654,6 +668,12 @@ fn plan_verdict(rows: &[Row], calls: &Calls) -> Option<String> {
     if unmarked > 0 {
         return Some(format!(
             "# NOT VALID: {unmarked} composed rows carry no readable mark"
+        ));
+    }
+    let differs = count(|row| row.policy_differs);
+    if differs > 0 {
+        return Some(format!(
+            "# NOT VALID: {differs} rows were sent under another policy than their cover call's"
         ));
     }
     if count(|row| row.held_own) > 0 {
@@ -707,13 +727,12 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let count = |kind: Kind| run.rows.iter().filter(|row| row.kind == kind).count();
     let _ = writeln!(
         out,
-        "# sends {}: again {}, live {}, stood {}, kept {}, solid {}, neutral {}, whole {}, lost {}, ? {}",
+        "# sends {}: again {}, live {}, stood {}, kept {}, neutral {}, whole {}, lost {}, ? {}",
         run.rows.len(),
         count(Kind::Again),
         count(Kind::Live),
         count(Kind::Stood),
         count(Kind::Kept),
-        count(Kind::Solid),
         count(Kind::Neutral),
         count(Kind::Whole),
         count(Kind::Lost),
@@ -806,7 +825,7 @@ fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls) {
     let read = |n: u8| {
         count(&|row| match row.corners {
             Some(Corners::Index { readable, .. }) => readable == n,
-            Some(Corners::Uniform | Corners::Unreadable) => n == 0,
+            Some(Corners::Unreadable) => n == 0,
             None | Some(Corners::Disagree) => false,
         })
     };
@@ -834,9 +853,10 @@ fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls) {
     };
     let _ = writeln!(
         out,
-        "# plans: composed rows {}, unmarked {}, stand asked and drawn live {}, stood without a stand asked {}, order rule differs {}",
+        "# plans: composed rows {}, unmarked {}, policy differs {}, stand asked and drawn live {}, stood without a stand asked {}, order rule differs {}",
         count(&Row::composed),
         count(&|row| row.joined == Joined::Unknown),
+        count(&|row| row.policy_differs),
         count(&|row| covering(row) && row.kind == Kind::Live && row.stand_asked == Some(true)),
         count(&stood_unasked),
         count(&|row| row.order_differs)
@@ -1021,14 +1041,70 @@ mod tests {
         run.composed(COVERED, Some(1), 1, 110);
         run.composed(HOLDING, Some(1), 2, 120);
         run.composed(FREEZE, Some(1), 3, 130);
+        // Sealed as Freeze, four uniform corners are not a solid fill (that
+        // is sealed as the whole-frame cover): a held frame whose tag does
+        // not read.
         run.composed(FREEZE, None, 4, 140);
         assert_eq!(
             run.kinds(),
-            [Kind::Live, Kind::Live, Kind::Stood, Kind::Kept, Kind::Solid]
+            [
+                Kind::Live,
+                Kind::Live,
+                Kind::Stood,
+                Kind::Kept,
+                Kind::Unknown
+            ]
         );
         let line = run.line(2);
         assert_eq!((field(&line, 5), field(&line, 7)), ("1", "2"));
-        assert_eq!(run.rows()[4].tag, Tag::None);
+        assert_eq!(run.rows()[4].tag, Tag::Unknown);
+    }
+
+    #[test]
+    fn the_freezes_solid_fallback_is_a_whole_frame_row() {
+        let mut run = Run::new();
+        run.composed(SOLID_COVER, None, 4, 140);
+        run.composes[0].policy = FREEZE;
+        assert_eq!(run.kinds(), [Kind::Whole]);
+        assert_eq!(field(&run.line(0), 3), "face-not-found/cover-solid");
+        assert_eq!(run.verdict(), "# valid");
+    }
+
+    #[test]
+    fn a_row_sent_under_another_policy_than_its_cover_calls_is_not_valid() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(HOLDING, Some(1), 1, 110);
+        run.composes[1].policy = COVERED;
+        run.again();
+        let differs: Vec<bool> = run.rows().iter().map(|row| row.policy_differs).collect();
+        // The resend is compared with its original's call too.
+        assert_eq!(differs, [false, true, true]);
+        assert_eq!(
+            run.verdict(),
+            "# NOT VALID: 2 rows were sent under another policy than their cover call's"
+        );
+        let mut text = String::new();
+        plan_totals(&mut text, &run.rows(), &run.calls());
+        assert!(text.contains("policy differs 2"), "{text}");
+    }
+
+    #[test]
+    fn the_order_rule_agrees_with_the_mark_on_an_ordinary_stand() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
+        run.composed(COVERED, Some(2), 2, 120);
+        run.composed(HOLDING, Some(0), 3, 130);
+        run.composes[3].stand_asked = true;
+        run.composed(COVERED, Some(4), 4, 140);
+        let rows = run.rows();
+        let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [Kind::Live, Kind::Live, Kind::Live, Kind::Stood, Kind::Live]
+        );
+        assert!(rows.iter().all(|row| !row.order_differs));
     }
 
     #[test]
@@ -1287,8 +1363,7 @@ mod tests {
     }
 
     #[test]
-    fn sends_not_delivered_a_cover_that_did_not_return_an_overflow_and_unmarked_rows_are_each_not_valid()
-     {
+    fn each_reason_the_join_cannot_be_trusted_makes_the_run_not_valid() {
         let mut run = Run::new();
         run.composed(COVERED, Some(0), 0, 100);
         run.composed(COVERED, Some(1), 1, 110);
@@ -1389,13 +1464,14 @@ mod tests {
         for fact in [
             "# inexact: late at the take is not recorded",
             "# inexact: seen_ms is when the reader saw the send",
-            "# inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live",
+            "# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen\n",
             "# trailing: sent after the last live row; a stand that ends the clip is marked trailing too",
         ] {
             assert!(text.contains(fact), "{fact}");
         }
         assert!(!text.contains("stood is inferred from the tag"));
         assert!(!text.contains("can read solid"));
+        assert!(!text.contains("sent as the late neutral frame"));
         assert!(text.contains("mask hold: forced on (development)"));
         assert!(!text.contains('/'), "{text}");
         assert!(!text.contains("person-name"));
