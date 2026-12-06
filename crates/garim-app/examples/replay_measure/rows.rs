@@ -14,15 +14,16 @@ use std::time::Duration;
 
 use garim_app::pipeline::{Limits, Status};
 use garim_core::{
-    CaptureErrorKind, FaceLostSetting, Fallback, PolicyOutput, Recovery, Stage, StageError,
+    CaptureErrorKind, FaceLostSetting, Fallback, PolicyOutput, Recovery, Slot, Stage, StageError,
     WholeFrameFill,
 };
+use garim_vision::CropSource;
 
 use crate::args::{Clock, Options};
 use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
 use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
-use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
+use crate::plan::{Calls, Compose, Crops, Draw, Joined, RowFacts, Verdicts, join};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
 
 /// What the reader kept of one sent frame it could read: the record's
@@ -477,11 +478,12 @@ fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
     ]
 }
 
-/// One `<track|->:<mask|blur|style>[:ready|:keep|:no]` per listed region,
-/// comma-joined, then `+<n>` for regions beyond those listed; `none` for a
-/// plan without regions. The verdict word is the gate's answer for that
-/// track in the planned frame: `ready` it may be put on, `keep` it may only
-/// stay, `no` neither.
+/// One `<track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked]`
+/// per listed region, comma-joined, then `+<n>` for regions beyond those
+/// listed; `none` for a plan without regions. The verdict word is the
+/// gate's answer for that track in the planned frame: `ready` it may be put
+/// on, `keep` it may only stay, `no` neither; the last word is where that
+/// gate call's landmark crop came from, when it was paired with a run.
 fn plans_text(compose: &Compose, verdicts: &Verdicts) -> String {
     if compose.regions == 0 {
         return "none".to_owned();
@@ -498,7 +500,8 @@ fn plans_text(compose: &Compose, verdicts: &Verdicts) -> String {
             None => write!(text, "-"),
         };
         text.push_str(match region.draw {
-            Draw::Mask => ":mask",
+            Draw::Mask(Slot::First) => ":mask1",
+            Draw::Mask(Slot::Second) => ":mask2",
             Draw::Blur => ":blur",
             Draw::AsStyle => ":style",
         });
@@ -506,11 +509,16 @@ fn plans_text(compose: &Compose, verdicts: &Verdicts) -> String {
             .planned
             .zip(region.track)
             .and_then(|(frame, track)| verdicts.of(frame, track));
-        if let Some(readiness) = verdict {
+        if let Some((readiness, source)) = verdict {
             text.push_str(match (readiness.ready_to_start, readiness.ready) {
                 (true, _) => ":ready",
                 (false, true) => ":keep",
                 (false, false) => ":no",
+            });
+            text.push_str(match source {
+                Some(CropSource::Detection) => ":detection",
+                Some(CropSource::Tracked) => ":tracked",
+                None => "",
             });
         }
     }
@@ -657,12 +665,15 @@ const CAVEATS: &str = "\
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
-# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters; per gate call one short lock; a stage with no delay asked adds one branch per call
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call
 # a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
 # the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
-# plans: <track|->:<mask|blur|style>[:ready|:keep|:no] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
+# plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
+# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (a loss past grace, a face that leaves trust under a live plan, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
+# detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
+# the slot and the crop's source are printed with no flag: mask1 or mask2 stands where the word mask stood, and the source is a last word on a region whose track the gate was asked about; nothing else in a row changed with them
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
 ";
 
@@ -686,6 +697,8 @@ pub(crate) struct Counts {
     /// The injected faults that fired among these, copied once after the
     /// run; `None` when no fault flag was given.
     pub(crate) faults: Option<Injected>,
+    /// The gate calls' crop sources, copied once after the run.
+    pub(crate) crops: Crops,
 }
 
 impl Counts {
@@ -784,6 +797,14 @@ pub(crate) fn verdict(
         && !every_failure_injected(rows, counts)
     {
         return format!("# NOT VALID: the gate was never asked: {cause}");
+    }
+    // The crops' sources rest on the order of runs and gate calls; a call
+    // with no run to pair with says that order did not hold.
+    if counts.crops.unpaired > 0 {
+        return format!(
+            "# NOT VALID: {} gate calls had no landmark run to pair with",
+            counts.crops.unpaired
+        );
     }
     plan_verdict(rows, calls)
         .or_else(|| frame_verdict(frames))
@@ -992,6 +1013,7 @@ fn counts_totals(out: &mut String, run: &Totals<'_>) {
         "# gate: asked {}, ready {}, ready_to_start {}, verdicts unrecorded {}",
         counts.gate_calls, counts.gate_ready, counts.gate_ready_to_start, run.verdicts_unrecorded
     );
+    crops_totals(out, &counts.crops);
     let _ = writeln!(
         out,
         "# landmarks: runs {}, returned {}, errors {}, builds {}, failed builds {}",
@@ -1000,6 +1022,14 @@ fn counts_totals(out: &mut String, run: &Totals<'_>) {
         counts.landmark_errors,
         counts.landmark_builds,
         counts.landmark_failed_builds
+    );
+}
+
+fn crops_totals(out: &mut String, crops: &Crops) {
+    let _ = writeln!(
+        out,
+        "# crops: detection {}, tracked {}, unrecorded {}, unpaired {}",
+        crops.detection, crops.tracked, crops.unrecorded, crops.unpaired
     );
 }
 
@@ -1164,7 +1194,8 @@ fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls, unsent_own: usize)
 #[cfg(test)]
 mod tests {
     use garim_app::pipeline::Readiness;
-    use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
+    use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Slot, Stage, StageError};
+    use garim_vision::CropSource;
 
     use super::*;
     use crate::delay::Slept;
@@ -1661,10 +1692,10 @@ mod tests {
             stand_asked: true,
             regions: 5,
             listed: [
-                region(Some(3), Draw::Mask),
+                region(Some(3), Draw::Mask(Slot::First)),
                 region(None, Draw::Blur),
                 region(Some(4), Draw::AsStyle),
-                region(Some(5), Draw::Mask),
+                region(Some(5), Draw::Mask(Slot::Second)),
             ],
             ..run.composes[0]
         };
@@ -1672,17 +1703,22 @@ mod tests {
             ready,
             ready_to_start,
         };
-        run.verdicts.record(2, 3, answer(true, true));
-        run.verdicts.record(2, 5, answer(false, false));
+        run.verdicts
+            .record(2, 3, answer(true, true), Some(CropSource::Detection));
+        run.verdicts
+            .record(2, 5, answer(false, false), Some(CropSource::Tracked));
         // A verdict in another frame than the planned one is not printed.
-        run.verdicts.record(1, 4, answer(true, true));
+        run.verdicts
+            .record(1, 4, answer(true, true), Some(CropSource::Tracked));
         assert_eq!(
             run.line(0),
-            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask:ready,-:blur,4:style,5:mask:no,+1\t-"
+            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-"
         );
         run.verdicts = Verdicts::with_frames(10);
-        run.verdicts.record(2, 4, answer(true, false));
-        assert!(run.line(0).contains("4:style:keep"));
+        // A gate call that had no run to pair with has a verdict and no
+        // source.
+        run.verdicts.record(2, 4, answer(true, false), None);
+        assert!(run.line(0).contains(",4:style:keep,"));
         run.composes[0].regions = 0;
         run.composes[0].listed = [None; MOST_REGIONS];
         assert_eq!(field(&run.line(0), 11), "none");
@@ -1695,8 +1731,8 @@ mod tests {
         let region = |track, draw| Some(RegionPlan { track, draw });
         run.composes[0].regions = 3;
         run.composes[0].listed = [
-            region(Some(7), Draw::Mask),
-            region(Some(8), Draw::Mask),
+            region(Some(7), Draw::Mask(Slot::First)),
+            region(Some(8), Draw::Mask(Slot::Second)),
             region(None, Draw::Blur),
             None,
         ];
@@ -1704,10 +1740,93 @@ mod tests {
             ready,
             ready_to_start,
         };
-        run.verdicts.record(1, 8, answer(false, false));
-        run.verdicts.record(1, 7, answer(true, true));
-        run.verdicts.record(0, 9, answer(true, true));
-        assert_eq!(field(&run.line(0), 11), "7:mask:ready,8:mask:no,-:blur");
+        let tracked = Some(CropSource::Tracked);
+        run.verdicts.record(1, 8, answer(false, false), tracked);
+        run.verdicts
+            .record(1, 7, answer(true, true), Some(CropSource::Detection));
+        run.verdicts.record(0, 9, answer(true, true), tracked);
+        assert_eq!(
+            field(&run.line(0), 11),
+            "7:mask1:ready:detection,8:mask2:no:tracked,-:blur"
+        );
+    }
+
+    #[test]
+    fn a_masked_region_prints_its_slot() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(1), 1, 100);
+        let region = |track, draw| Some(RegionPlan { track, draw });
+        run.composes[0].regions = 2;
+        run.composes[0].listed = [
+            region(Some(2), Draw::Mask(Slot::Second)),
+            region(Some(1), Draw::Mask(Slot::First)),
+            None,
+            None,
+        ];
+        // No gate call: no verdict and no source, the slot alone.
+        assert_eq!(field(&run.line(0), 11), "2:mask2,1:mask1");
+    }
+
+    #[test]
+    fn the_crops_totals_line_prints_each_count() {
+        let mut out = String::new();
+        crops_totals(
+            &mut out,
+            &Crops {
+                detection: 4,
+                tracked: 30,
+                unrecorded: 2,
+                unpaired: 1,
+            },
+        );
+        assert_eq!(
+            out,
+            "# crops: detection 4, tracked 30, unrecorded 2, unpaired 1\n"
+        );
+    }
+
+    #[test]
+    fn a_gate_call_without_a_run_to_pair_with_makes_the_run_not_valid() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let unpaired = Counts {
+            crops: Crops {
+                unpaired: 2,
+                ..Crops::default()
+            },
+            ..counts(1, 1, 0)
+        };
+        let verdict_of = |counts: &Counts| {
+            verdict(
+                &run.rows(),
+                1,
+                counts,
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default(),
+            )
+        };
+        assert_eq!(
+            verdict_of(&unpaired),
+            "# NOT VALID: 2 gate calls had no landmark run to pair with"
+        );
+        assert_eq!(verdict_of(&counts(1, 1, 0)), "# valid");
+    }
+
+    #[test]
+    fn the_header_explains_the_slot_and_the_crops_source() {
+        let text = header_text();
+        for fact in [
+            "# plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region",
+            "# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (a loss past grace, a face that leaves trust under a live plan, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed",
+            "# detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed",
+            "printed only where the gate was asked",
+            "pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order",
+            "printed with no flag",
+        ] {
+            assert!(text.contains(fact), "{fact}");
+        }
+        assert!(!text.contains("<mask|"));
     }
 
     #[test]
@@ -2009,7 +2128,7 @@ mod tests {
             "in its four corners, three pixels each, 12 pixels in all (the tag)",
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
-            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters; per gate call one short lock; a stage with no delay asked adds one branch per call",
+            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call",
             "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
         ] {
             assert!(text.contains(fact), "{fact}");

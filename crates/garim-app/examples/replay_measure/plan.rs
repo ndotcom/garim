@@ -21,7 +21,10 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use garim_app::pipeline::Readiness;
-use garim_core::{CoverInput, Fallback, Frame, PolicyOutput, RegionDraw};
+use garim_core::{
+    CoverInput, FaceTrack, Fallback, Frame, Observation, PolicyOutput, RegionDraw, Slot,
+};
+use garim_vision::{CropSource, MAX_FOLLOWED};
 
 use crate::tag::{self, Corners};
 
@@ -32,11 +35,11 @@ pub(crate) const MOST_REGIONS: usize = 4;
 /// follows at most two faces' landmarks.
 const MOST_VERDICTS: usize = 2;
 
-/// How the plan asked a region to be drawn.
+/// How the plan asked a region to be drawn; a mask with the slot it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Draw {
     AsStyle,
-    Mask,
+    Mask(Slot),
     Blur,
 }
 
@@ -69,7 +72,7 @@ pub(crate) struct Compose {
 fn draw_of(draw: RegionDraw) -> Draw {
     match draw {
         RegionDraw::AsStyle => Draw::AsStyle,
-        RegionDraw::Mask(_) => Draw::Mask,
+        RegionDraw::Mask(slot) => Draw::Mask(slot),
         RegionDraw::Blur => Draw::Blur,
     }
 }
@@ -170,13 +173,161 @@ pub(crate) struct Calls {
     pub(crate) refusal_failed: u64,
 }
 
+/// What `LandmarkCrop::parts()` returns (public under `garim-vision`'s
+/// `test-hooks`): the centre, the size and the unit vector of the crop's
+/// x-axis, in frame pixels. Kept in memory for one frame, never printed.
+pub(crate) type CropParts = ([f32; 2], [f32; 2], [f32; 2]);
+
+/// One landmark run of a frame: its crop and whether the model said
+/// present.
+#[derive(Clone, Copy)]
+struct Run {
+    parts: CropParts,
+    present: bool,
+}
+
+/// The landmark runs of ONE frame, keyed to it by the clip index the
+/// detector wrapper stored: runs of another frame are never paired, so a
+/// frame whose gate was never called (a panic after its runs) cannot lend
+/// its runs to the next one. The product makes at most one run per target
+/// and at most [`MAX_FOLLOWED`] targets a frame, in the targets' order, and
+/// calls the gate afterwards in the same order for exactly the runs whose
+/// presence logit was above 0 (`follow_targets` in
+/// `garim-vision/src/landmarks/follow.rs`, `answers` in
+/// `garim-app/src/pipeline/inference.rs`): so the k-th present run of a
+/// frame is its k-th gate call.
+pub(crate) struct Runs {
+    frame: u32,
+    runs: [Option<Run>; MAX_FOLLOWED],
+    /// The next run a gate call may pair with.
+    next: usize,
+}
+
+/// Prints no crop part: a crop is where a face is.
+impl std::fmt::Debug for Runs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runs").finish_non_exhaustive()
+    }
+}
+
+impl Runs {
+    /// A table for no frame (`u32::MAX` is the unreadable index, never
+    /// stored).
+    pub(crate) fn new() -> Runs {
+        Runs {
+            frame: u32::MAX,
+            runs: [None; MAX_FOLLOWED],
+            next: 0,
+        }
+    }
+
+    /// Keeps a run of `frame`, clearing a table kept for another frame
+    /// first; `false` when the frame already has [`MAX_FOLLOWED`] runs.
+    pub(crate) fn record(&mut self, frame: u32, parts: CropParts, present: bool) -> bool {
+        if self.frame != frame {
+            *self = Runs {
+                frame,
+                ..Runs::new()
+            };
+        }
+        let Some(free) = self.runs.iter_mut().find(|run| run.is_none()) else {
+            return false;
+        };
+        *free = Some(Run { parts, present });
+        true
+    }
+
+    /// The crop of the next present run of `frame` not yet paired, in the
+    /// order the runs were made; `None` when the table is another frame's
+    /// or has none left.
+    pub(crate) fn pair(&mut self, frame: u32) -> Option<CropParts> {
+        if self.frame != frame {
+            return None;
+        }
+        let rest = self.runs.get(self.next..)?;
+        let (at, run) = rest
+            .iter()
+            .enumerate()
+            .find_map(|(at, run)| run.filter(|run| run.present).map(|run| (at, run)))?;
+        self.next += at + 1;
+        Some(run.parts)
+    }
+}
+
+/// The parts of the crop `detection_crop` (`garim-vision/src/landmarks/follow.rs`)
+/// makes for `track`: the same `f32` expressions in the same order, then
+/// what `LandmarkCrop::from_vector` (`garim-vision/src/landmarks.rs`) does
+/// with the eye line, so the numbers are bit for bit the product's (Rust
+/// fuses no multiply-add). `None` where the product makes no detection
+/// crop; the range checks of `LandmarkCrop::new` are left out, since a crop
+/// they refuse is never run and so never compared.
+fn detection_parts(track: &FaceTrack) -> Option<CropParts> {
+    let Observation::Detected(landmarks) = track.observation() else {
+        return None;
+    };
+    let rect = track.rect();
+    let (x, y) = (rect.x as f32, rect.y as f32);
+    let (width, height) = (rect.width as f32, rect.height as f32);
+    let centre = [x + 0.5 * width, y + 0.5 * height];
+    let (right, left) = (landmarks.right_eye, landmarks.left_eye);
+    let eyes = [
+        left.x as f32 - right.x as f32,
+        left.y as f32 - right.y as f32,
+    ];
+    let apart = eyes[0] * eyes[0] + eyes[1] * eyes[1] >= 1.0;
+    let [x, y] = if apart { eyes } else { [1.0, 0.0] };
+    let length = (x * x + y * y).sqrt();
+    if !(length.is_finite() && length >= 1e-6) {
+        return None;
+    }
+    let size = [CROP_SCALE * width, CROP_SCALE * height];
+    Some((centre, size, [x / length, y / length]))
+}
+
+/// The product's `CROP_SCALE` in `follow.rs` (private there).
+const CROP_SCALE: f32 = 1.5;
+
+/// Where a run's crop came from: `Detection` exactly when its parts equal
+/// the detection crop of `track`, the track the gate was asked about after
+/// that run. A tracked crop equal bit for bit to the detection crop cannot
+/// arise from the product's own arithmetic except by construction in a
+/// test.
+pub(crate) fn source_of(parts: CropParts, track: &FaceTrack) -> CropSource {
+    if detection_parts(track) == Some(parts) {
+        CropSource::Detection
+    } else {
+        CropSource::Tracked
+    }
+}
+
+/// The crops' sources the gate recorded, as counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Crops {
+    pub(crate) detection: u64,
+    pub(crate) tracked: u64,
+    /// Gate calls on a frame whose index did not read, and runs beyond
+    /// [`MAX_FOLLOWED`] in a frame.
+    pub(crate) unrecorded: u64,
+    /// Gate calls with no present run of their frame left to pair with:
+    /// the order the pairing rests on did not hold.
+    pub(crate) unpaired: u64,
+}
+
+/// One gate call: the track, its verdict, and its crop's source (`None`:
+/// no run to pair with).
+type Verdict = (u32, Readiness, Option<CropSource>);
+
 /// The gate's verdicts, by the capture frame they were asked in: at most
-/// two tracks each, in a table sized to the clip before the run.
+/// two tracks each, in a table sized to the clip before the run; with the
+/// current frame's landmark runs, which give each verdict its crop's
+/// source. One table behind one lock, written by the inference thread.
 #[derive(Debug)]
 pub(crate) struct Verdicts {
-    frames: Vec<[Option<(u32, Readiness)>; MOST_VERDICTS]>,
+    frames: Vec<[Option<Verdict>; MOST_VERDICTS]>,
     /// Verdicts with no room or no readable frame index.
     pub(crate) unrecorded: u64,
+    pub(crate) runs: Runs,
+    pub(crate) crops: Crops,
 }
 
 impl Verdicts {
@@ -184,29 +335,63 @@ impl Verdicts {
         Verdicts {
             frames: vec![[None; MOST_VERDICTS]; frames],
             unrecorded: 0,
+            runs: Runs::new(),
+            crops: Crops::default(),
         }
     }
 
-    /// Keeps `track`'s verdict in `frame` if there is room.
-    pub(crate) fn record(&mut self, frame: u32, track: u32, readiness: Readiness) {
+    /// Keeps `track`'s verdict and crop source in `frame` if there is room.
+    pub(crate) fn record(
+        &mut self,
+        frame: u32,
+        track: u32,
+        readiness: Readiness,
+        source: Option<CropSource>,
+    ) {
         let free = usize::try_from(frame)
             .ok()
             .and_then(|frame| self.frames.get_mut(frame))
             .and_then(|slots| slots.iter_mut().find(|slot| slot.is_none()));
         match free {
-            Some(slot) => *slot = Some((track, readiness)),
+            Some(slot) => *slot = Some((track, readiness, source)),
             None => self.unrecorded += 1,
         }
     }
 
-    /// `track`'s verdict in `frame`, if the gate was asked.
-    pub(crate) fn of(&self, frame: u16, track: u32) -> Option<Readiness> {
+    /// `track`'s verdict and crop source in `frame`, if the gate was asked.
+    pub(crate) fn of(&self, frame: u16, track: u32) -> Option<(Readiness, Option<CropSource>)> {
         self.frames
             .get(usize::from(frame))?
             .iter()
             .flatten()
-            .find(|(asked, _)| *asked == track)
-            .map(|(_, readiness)| *readiness)
+            .find(|(asked, _, _)| *asked == track)
+            .map(|(_, readiness, source)| (*readiness, *source))
+    }
+
+    /// A landmark run of `frame` that returned; the unreadable index keeps
+    /// nothing (its gate calls are counted unrecorded).
+    pub(crate) fn run(&mut self, frame: u32, parts: CropParts, present: bool) {
+        if frame != u32::MAX && !self.runs.record(frame, parts, present) {
+            self.crops.unrecorded += 1;
+        }
+    }
+
+    /// A gate call on `frame` about `track`: paired with the frame's next
+    /// present run, its source counted and kept with the verdict.
+    pub(crate) fn gate(&mut self, frame: u32, track: &FaceTrack, readiness: Readiness) {
+        let source = if frame == u32::MAX {
+            self.crops.unrecorded += 1;
+            None
+        } else {
+            self.runs.pair(frame).map(|parts| source_of(parts, track))
+        };
+        match source {
+            Some(CropSource::Detection) => self.crops.detection += 1,
+            Some(CropSource::Tracked) => self.crops.tracked += 1,
+            None if frame != u32::MAX => self.crops.unpaired += 1,
+            None => {}
+        }
+        self.record(frame, track.id().0, readiness, source);
     }
 }
 
@@ -429,7 +614,12 @@ fn place(
 
 #[cfg(test)]
 mod tests {
-    use garim_core::{FaceLostSetting, Recovery, Stage, StageError};
+    use garim_core::test_support::fixed_generation;
+    use garim_core::{
+        CaptureTime, FaceLandmarks, FaceLostSetting, FrameBuffer, FrameSize, LandmarkPoint,
+        MESH_POINTS, MeshPoint, PixelFormat, PixelRect, Recovery, Stage, StageError, TrackId,
+    };
+    use garim_vision::{Followed, LandmarkCrop, LandmarkFollower, MAX_FOLLOWED};
 
     use super::*;
 
@@ -639,20 +829,234 @@ mod tests {
         assert_eq!(table.copy().of(0), Some(Detected::Count(252)));
     }
 
+    const READY: Readiness = Readiness {
+        ready: true,
+        ready_to_start: false,
+    };
+
     #[test]
     fn verdicts_keep_two_tracks_per_frame_and_count_the_rest() {
-        let ready = Readiness {
-            ready: true,
-            ready_to_start: false,
-        };
         let mut verdicts = Verdicts::with_frames(3);
-        verdicts.record(1, 7, ready);
-        verdicts.record(1, 8, ready);
-        verdicts.record(1, 9, ready);
-        verdicts.record(u32::MAX, 7, ready);
-        assert_eq!(verdicts.of(1, 8), Some(ready));
+        verdicts.record(1, 7, READY, None);
+        verdicts.record(1, 8, READY, Some(CropSource::Tracked));
+        verdicts.record(1, 9, READY, None);
+        verdicts.record(u32::MAX, 7, READY, None);
+        assert_eq!(verdicts.of(1, 8), Some((READY, Some(CropSource::Tracked))));
+        assert_eq!(verdicts.of(1, 7), Some((READY, None)));
         assert_eq!(verdicts.of(1, 9), None);
         assert_eq!(verdicts.of(0, 7), None);
         assert_eq!(verdicts.unrecorded, 2);
+    }
+
+    #[test]
+    fn draw_of_keeps_the_slot() {
+        assert_eq!(
+            draw_of(RegionDraw::Mask(Slot::Second)),
+            Draw::Mask(Slot::Second)
+        );
+        assert_eq!(
+            draw_of(RegionDraw::Mask(Slot::First)),
+            Draw::Mask(Slot::First)
+        );
+    }
+
+    fn point(x: i32, y: i32) -> LandmarkPoint {
+        LandmarkPoint { x, y }
+    }
+
+    /// A track detected in its frame at `rect`, its eyes at `right` and
+    /// `left` (the other three points do not matter to the crop).
+    fn detected(id: u32, rect: PixelRect, right: LandmarkPoint, left: LandmarkPoint) -> FaceTrack {
+        let landmarks = FaceLandmarks {
+            right_eye: right,
+            left_eye: left,
+            nose_tip: right,
+            mouth_right: right,
+            mouth_left: left,
+        };
+        FaceTrack::new(TrackId(id), rect, 0.9, Observation::Detected(landmarks)).unwrap()
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> PixelRect {
+        PixelRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Crop parts that are not a detection crop of any track used here.
+    fn other_parts(n: f32) -> CropParts {
+        ([n, n], [10.0, 10.0], [1.0, 0.0])
+    }
+
+    #[test]
+    fn a_crop_of_the_tracks_box_is_detection_and_any_other_is_tracked() {
+        // Eyes on one pixel: the product's crop is then upright, which a
+        // crop built here with `LandmarkCrop::new` can equal.
+        let track = detected(1, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
+        let parts = LandmarkCrop::new([7.0, 13.0], [15.0, 30.0], 0.0)
+            .unwrap()
+            .parts();
+        assert_eq!(source_of(parts, &track), CropSource::Detection);
+        let ([x, y], size, turn) = parts;
+        let one_ulp_off = ([f32::from_bits(x.to_bits() + 1), y], size, turn);
+        assert_eq!(source_of(one_ulp_off, &track), CropSource::Tracked);
+        assert_eq!(source_of(other_parts(7.0), &track), CropSource::Tracked);
+        let predicted = FaceTrack::new(
+            TrackId(1),
+            rect(2, 3, 10, 20),
+            0.9,
+            Observation::Predicted {
+                lost_for: std::time::Duration::from_millis(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(source_of(parts, &predicted), CropSource::Tracked);
+    }
+
+    /// The landmark points a run writes: a 30-wide grid, so the follower's
+    /// next crop is valid (points 33 and 263 lie apart).
+    fn grid(points: &mut [MeshPoint; MESH_POINTS]) {
+        for (i, point) in points.iter_mut().enumerate() {
+            *point = MeshPoint {
+                x: 100.0 + (i % 30) as f32,
+                y: 100.0 + (i / 30) as f32,
+                z: 0.0,
+            };
+        }
+    }
+
+    #[test]
+    fn the_mirror_matches_the_followers_own_crops() {
+        // Tilted eyes and an odd box: the product's crop is turned by the
+        // eye line, so a mirror that leaves out any step disagrees.
+        let track = detected(4, rect(-3, 7, 33, 41), point(10, 20), point(40, 31));
+        let size = FrameSize::new(64, 64).unwrap();
+        let buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let mut follower = LandmarkFollower::new();
+        let zero = MeshPoint {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut out = [[zero; MESH_POINTS]; MAX_FOLLOWED];
+        let mut crops = Vec::new();
+        let mut followed = Vec::new();
+        for (n, ms) in [(1, 0), (2, 33)] {
+            let time = CaptureTime::from_duration(std::time::Duration::from_millis(ms));
+            let stamp = buffer.frame(fixed_generation(1), n, time).stamp();
+            let run = |crop: LandmarkCrop, points: &mut [MeshPoint; MESH_POINTS]| {
+                crops.push(crop.parts());
+                grid(points);
+                Ok(1.0)
+            };
+            let results = follower.follow(stamp, &[&track], run, &mut out).unwrap();
+            followed.push(results[0]);
+        }
+        let landmarks = |source| Some(Followed::Landmarks(source));
+        assert_eq!(
+            followed,
+            [
+                landmarks(CropSource::Detection),
+                landmarks(CropSource::Tracked)
+            ]
+        );
+        assert_eq!(crops.len(), 2);
+        assert_eq!(source_of(crops[0], &track), CropSource::Detection);
+        assert_eq!(source_of(crops[1], &track), CropSource::Tracked);
+    }
+
+    #[test]
+    fn the_pairing_skips_a_run_that_was_not_present() {
+        let mut runs = Runs::new();
+        runs.record(5, other_parts(1.0), false);
+        runs.record(5, other_parts(2.0), true);
+        assert_eq!(runs.pair(5), Some(other_parts(2.0)));
+        assert_eq!(runs.pair(5), None);
+    }
+
+    #[test]
+    fn two_present_runs_pair_in_order() {
+        let mut runs = Runs::new();
+        runs.record(5, other_parts(1.0), true);
+        runs.record(5, other_parts(2.0), true);
+        assert_eq!(runs.pair(5), Some(other_parts(1.0)));
+        assert_eq!(runs.pair(5), Some(other_parts(2.0)));
+        assert_eq!(runs.pair(5), None);
+    }
+
+    #[test]
+    fn runs_of_an_earlier_frame_are_not_paired_with_this_frames_gate_calls() {
+        // Frame 5's runs were recorded and its gate never called (a panic
+        // after the run): frame 6's gate call must not take them.
+        let mut verdicts = Verdicts::with_frames(8);
+        verdicts.run(5, other_parts(1.0), true);
+        let track = detected(3, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
+        verdicts.gate(6, &track, READY);
+        assert_eq!(verdicts.of(6, 3), Some((READY, None)));
+        assert_eq!(
+            verdicts.crops,
+            Crops {
+                unpaired: 1,
+                ..Crops::default()
+            }
+        );
+        // A run of frame 6 then starts frame 6's table afresh.
+        verdicts.run(6, other_parts(2.0), true);
+        verdicts.gate(6, &track, READY);
+        assert_eq!(verdicts.crops.tracked, 1);
+    }
+
+    #[test]
+    fn a_third_run_is_unrecorded() {
+        let mut verdicts = Verdicts::with_frames(8);
+        for n in 0..3 {
+            verdicts.run(5, other_parts(n as f32), true);
+        }
+        assert_eq!(verdicts.crops.unrecorded, 1);
+        assert_eq!(verdicts.runs.pair(5), Some(other_parts(0.0)));
+        assert_eq!(verdicts.runs.pair(5), Some(other_parts(1.0)));
+        assert_eq!(verdicts.runs.pair(5), None);
+    }
+
+    #[test]
+    fn an_unreadable_index_is_unrecorded_not_unpaired() {
+        let mut verdicts = Verdicts::with_frames(8);
+        verdicts.run(u32::MAX, other_parts(1.0), true);
+        let track = detected(3, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
+        verdicts.gate(u32::MAX, &track, READY);
+        assert_eq!(
+            verdicts.crops,
+            Crops {
+                unrecorded: 1,
+                ..Crops::default()
+            }
+        );
+        // The run of the unreadable frame was not stored either.
+        assert_eq!(verdicts.runs.pair(u32::MAX), None);
+    }
+
+    #[test]
+    fn the_gate_counts_each_source_it_pairs() {
+        let mut verdicts = Verdicts::with_frames(8);
+        let track = detected(3, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
+        let detection = LandmarkCrop::new([7.0, 13.0], [15.0, 30.0], 0.0)
+            .unwrap()
+            .parts();
+        verdicts.run(2, detection, true);
+        verdicts.gate(2, &track, READY);
+        assert_eq!(
+            verdicts.of(2, 3),
+            Some((READY, Some(CropSource::Detection)))
+        );
+        assert_eq!(
+            verdicts.crops,
+            Crops {
+                detection: 1,
+                ..Crops::default()
+            }
+        );
     }
 }
