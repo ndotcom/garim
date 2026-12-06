@@ -114,8 +114,25 @@
 //! with the capture still open, and those before the first from the start,
 //! not from the clip; the first counted after may have ended just before
 //! the read. A capture timeout makes the policy drop the hold and every
-//! face's mask state. The header lists the causes a neutral row with no
+//! face's mask state, and a frame with no face after it plans neutral for
+//! one grace period. The header lists the causes a neutral row with no
 //! fallback can have, which the row does not tell apart.
+//!
+//! The totals always print a `# stands:` line after the frame totals and
+//! before the warnings, the notes and the load check, then one `# stand:` line per stand that sent a kept frame: consecutive
+//! stood rows that show one kept frame (grouped by the kept frame alone,
+//! since the policy moves a stand's `not_before` on almost every frame),
+//! skipping `again` and `lost` rows; any other row ends it. Each line gives
+//! its sends, its duration by `seen_ms`, the kept frame, its rows, the faces
+//! the stand is about in its first and last plan, the stand request's
+//! `not_before` on its first and last row (ms since the run's start on the
+//! capture clock, `<0` before it), the last live row before it with its
+//! frame's capture time, and the row after it (its kind, policy, stand flag
+//! and plans), from which why it ended is read, not proven. The cover
+//! wrapper keeps each plan's stand request (`Copy`) in the record it
+//! already writes. The `# stands:` line also counts live rows whose plan
+//! asked a stand (a stand drawn throughout has no line) and `?` rows whose
+//! plan asked one (each ends a stand's line).
 //!
 //! A held or stood row whose shown frame had no row of its own sent (its
 //! own compose drawn covered and refused as late, or never made) is
@@ -294,7 +311,15 @@ cover-error), - for none.
 Without --frames every line not starting with # is a row.
 Totals and the verdict follow, as # lines. The # capture timeouts: line
 gives the pipeline's count and how many came after the last delivery
-(from the tool's end wait, not from the clip).";
+(from the tool's end wait, not from the clip). Before the load check,
+# stands: <count>, stand rows drawn live <n>, stand rows whose kept frame
+did not read <n>, then per stand that sent a kept frame (consecutive stood
+rows on one kept frame; again and lost rows skipped, any other row ends it):
+  # stand: sends <a>-<b>, <ms> ms, kept frame <k>, rows <n>,
+  faces <f>..<l>, not before <first>..<last> ms, after send <p> at <ms>;
+  then send <c>: <kind> <policy> stand <0|1|-> <plans>
+(or then end of run; after send - when no live row came before). The
+row after a stand is evidence of why it ended, not proof.";
 
 /// The product's two limits, as `LIMITS` in `crates/garim-app/src/source.rs`
 /// sets them (private there, and marked provisional): a change there is
@@ -1179,6 +1204,8 @@ struct Measured {
     slept: SleptByStage,
     /// What the injected faults did, copied once after the stop.
     faults: FaultReport,
+    /// The run's start on the capture clock, for a stand request's time.
+    t0: CaptureTime,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -1255,6 +1282,10 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             first_sends: &first_sends,
             clip_frames: frames,
             faults: &measured.faults,
+            records,
+            delivered: &measured.delivered,
+            verdicts: &measured.verdicts,
+            t0: measured.t0,
         },
     );
     text
@@ -1367,6 +1398,7 @@ fn measure(
         &status,
         &started.observer,
         started.face_lost,
+        t0,
     ))
 }
 
@@ -1379,6 +1411,7 @@ fn collect(
     status: &StatusHandle,
     observer: &SentObserver,
     face_lost: FaceLostSetting,
+    t0: CaptureTime,
 ) -> Measured {
     let Fed {
         camera,
@@ -1420,6 +1453,7 @@ fn collect(
         targets: offsets,
         slept,
         faults,
+        t0,
     }
 }
 
@@ -1595,8 +1629,8 @@ mod tests {
         let call = composes.calls()[0];
         assert_eq!(call.planned, Some(517));
         assert_eq!(
-            (call.policy, call.stand_asked, call.regions),
-            (PolicyOutput::Covered, false, 0)
+            (call.policy, call.stand, call.regions),
+            (PolicyOutput::Covered, None, 0)
         );
     }
 
@@ -2918,7 +2952,7 @@ mod tests {
             sequence: 0,
             planned: Some(0),
             policy: PolicyOutput::Covered,
-            stand_asked: false,
+            stand: None,
             regions: 0,
             listed: [None; plan::MOST_REGIONS],
             inner_error: false,
@@ -2958,6 +2992,7 @@ mod tests {
             targets: vec![Duration::ZERO, ms(33), ms(66)],
             slept: SleptByStage::default(),
             faults: FaultReport::default(),
+            t0: CaptureTime::from_duration(Duration::ZERO),
         }
     }
 
@@ -3006,6 +3041,24 @@ mod tests {
             line_after_status(&measured),
             "# capture timeouts: 5 (0 after the last delivery; the first of them may have ended just before it)"
         );
+    }
+
+    #[test]
+    fn the_stand_lines_come_before_the_load_check_which_stays_last_before_the_verdict() {
+        let text = report(&options(false), 3, &measured()).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let stands = lines
+            .iter()
+            .position(|line| line.starts_with("# stands: "))
+            .unwrap();
+        assert_eq!(
+            lines[stands],
+            "# stands: 0, stand rows drawn live 0, stand rows whose kept frame did not read 0"
+        );
+        let n = lines.len();
+        assert!(lines[n - 2].starts_with("# load check: "), "{text}");
+        assert!(stands < n - 2);
+        assert_eq!(lines[n - 1], "# valid");
     }
 
     #[test]
