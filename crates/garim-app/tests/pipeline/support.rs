@@ -904,6 +904,10 @@ pub struct Setup {
     /// With `On`, the harness holds the reader and wants pictures from the
     /// start.
     pub preview: Preview,
+    /// With `Preview::On`, the harness takes the reader but does not ask for
+    /// pictures, and lets the loop send before anything asks: for the one
+    /// test that shows why the harness asks before the loop can send.
+    pub preview_wanted_late: bool,
     /// Receives `("output", class)` from the camera factory on the output
     /// thread, and `("inference", class)` from the detector factory's first
     /// build on the inference thread. Read by [`Setup::start`] and its
@@ -942,6 +946,7 @@ impl Default for Setup {
             clock_panics_at: None,
             inference_clock_panics: Arc::new(AtomicBool::new(false)),
             preview: Preview::Off,
+            preview_wanted_late: false,
             thread_report: None,
         }
     }
@@ -957,7 +962,8 @@ pub struct Harness {
     pub landmarker: Arc<Probe>,
     /// What the scripted gate was asked.
     pub gate: Arc<GateRecord>,
-    /// The preview's reader, wanting pictures, for `Preview::On`.
+    /// The preview's reader for `Preview::On`, wanting pictures from before
+    /// the first frame sent unless [`Setup::preview_wanted_late`] was set.
     pub preview: Option<PreviewReader>,
     size: FrameSize,
     clock: Arc<AtomicU64>,
@@ -1099,7 +1105,18 @@ impl Setup {
             make_detector()
         };
         let make_camera = camera_factory(self.camera_fails, virtual_camera);
+        // The output thread calls the camera factory first, and sends the
+        // start-up neutral frame right after it. With the preview on, the
+        // factory waits until the harness has asked for pictures, so that
+        // frame has one. The wait is bounded: if `Pipeline::start` fails
+        // after spawning the output thread, its drop joins that thread while
+        // the sender is still held here. `start_loop` does not come here.
+        let (release, gate) = mpsc::channel::<()>();
+        let gated = self.preview == Preview::On;
         let make_camera = move || {
+            if gated {
+                let _ = gate.recv_timeout(GUARD);
+            }
             if let Some(report) = output_report {
                 let _ = report.send(("output", platform::current_thread_class()));
             }
@@ -1122,9 +1139,11 @@ impl Setup {
         )
         .unwrap();
         let preview = pipeline.take_preview();
-        if let Some(reader) = &preview {
+        if let Some(reader) = preview.as_ref().filter(|_| !self.preview_wanted_late) {
             reader.want(true);
         }
+        let _ = release.send(());
+        drop(release);
         Harness {
             capture: Some(camera),
             pipeline: Some(pipeline),
