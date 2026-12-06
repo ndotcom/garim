@@ -15,8 +15,9 @@
 //! how many corner tags read, whether the plan asked for a stand, its
 //! regions with each track's draw choice (a mask with its slot) and gate
 //! verdict, and where that gate call's landmark crop came from (the
-//! track's box or the face's last landmarks), whether it came after the
-//! last live frame), then totals and a verdict. The crop's source is
+//! track's box or the face's last landmarks), why a neutral frame with no
+//! fallback was sent, whether it came after the last live frame), then
+//! totals and a verdict. The crop's source is
 //! recovered by order: the landmark wrapper keeps the current frame's runs
 //! (their crops and whether the face was present) under the gate's lock,
 //! and the gate wrapper pairs its k-th call of the frame with the frame's
@@ -115,9 +116,22 @@
 //! not from the clip; the first counted after may have ended just before
 //! the read. A capture timeout makes the policy drop the hold and every
 //! face's mask state, and a frame with no face detected or held plans
-//! neutral for one grace period from the next processed frame. The header
-//! lists the causes a neutral row with no fallback can have, which the row
-//! does not tell apart.
+//! neutral for one grace period from the next processed frame.
+//!
+//! Why a neutral frame with no fallback was sent is the pipeline's own
+//! word (`Status::neutral_cause`), printed in the row's `cause` column,
+//! before `trailing`, and explained in the header's legend. The reader,
+//! right after it sees a send and takes its time, copies the status, and
+//! copies it again with a yield between while the copy has not counted
+//! that send, at most `CAUSE_TRIES` times more (`copy_for_row`); the word
+//! is printed only when that copy names that very send (`cause_for`), and
+//! `-` otherwise: exact or absent, never guessed. A `# neutral causes:`
+//! line after `# capture timeouts:` gives the final status's count of each
+//! cause, how many of the bare neutral rows read were named, the extra
+//! status copies (`cause waits`) and how many rows were named
+//! `capture-timeout` (`capture-timeout rows named`). With `--frames`, each
+//! of those rows also gets a `t` line (`t`, a tab, the row's `seen_ms`)
+//! after the frame lines, in row order.
 //!
 //! The totals always print a `# stands:` line after the frame totals and
 //! before the warnings, the notes and the load check (`stands.rs`), then
@@ -222,8 +236,9 @@ use std::time::{Duration, Instant};
 use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
-    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate, Pipeline,
-    Preview, Readiness, Settings, Status, StatusHandle, landmark_factory, yunet_factory,
+    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate,
+    NeutralCause, Pipeline, Preview, Readiness, Settings, Status, StatusHandle, landmark_factory,
+    yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
@@ -284,8 +299,11 @@ last wait grows by twice the longest delays a frame can sleep; the panic
 counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
-  <planned> <corners> <stand> <regions> <plans> <trailing|->
+  <planned> <corners> <stand> <regions> <plans> <cause> <trailing|->
 <kind> is live, stood, again, kept, whole, neutral, lost or ?;
+<cause> is why a neutral frame with no fallback was sent, as the
+pipeline's status named that very frame (the header's legend), - where
+the reader's status copy did not name it, and on every other row;
 <tag> is the clip frame shown (read from four corner tags), - where the
 policy keeps no camera picture, ? where it cannot be read; <planned> is
 the clip frame whose plan the cover drew (joined by the mark the example
@@ -312,11 +330,14 @@ panic; <composed> is the cover call whose plan was for the frame; <sent>
 is that call's first send, ! when it was refilled neutral; <faults>, only
 when a fault flag was given, lists the injected faults that fired on the
 frame (detect-error, detect-panic, landmark-error, landmark-panic,
-cover-error), - for none.
+cover-error), - for none. Then one line per row named capture-timeout:
+  t <seen ms>
 Without --frames every line not starting with # is a row.
 Totals and the verdict follow, as # lines. The # capture timeouts: line
 gives the pipeline's count and how many came after the last delivery
-(from the tool's end wait, not from the clip). Before the load check,
+(from the tool's end wait, not from the clip). The # neutral causes:
+line gives the count of each cause, the bare neutral rows named, the
+extra status copies and the capture-timeout rows named. Before the load check,
 # stands: <count>, stand rows whose kept frame did not read <n>, then
 per stand that sent a kept frame (consecutive stood
 rows on one kept frame; again and lost rows skipped, any other row ends it):
@@ -959,6 +980,38 @@ struct Readings {
     records: Vec<Record>,
     copies: Copies,
     stopped_by: Option<StageError>,
+    /// Status copies taken beyond one per row ([`copy_for_row`]).
+    cause_waits: u64,
+}
+
+/// How many more status copies the reader takes for one row while the copy
+/// has not counted it. The output thread counts a send just after the fake
+/// camera took the frame, so a copy is short of it for microseconds at
+/// most; the bound keeps a stalled output thread from holding the reader.
+const CAUSE_TRIES: u32 = 1000;
+
+/// The status copy that serves row `n`: `copy` is taken again, with a yield
+/// between, while it has not counted the row (`sent <= n`) and tries
+/// remain. Returns the last copy and how many copies were taken beyond the
+/// first. Bounded by tries, not by a clock, so it is tested without one.
+fn copy_for_row(n: u64, mut copy: impl FnMut() -> Status, tries: u32) -> (Status, u64) {
+    let mut status = copy();
+    let mut extra = 0;
+    while status.sent <= n && extra < u64::from(tries) {
+        thread::yield_now();
+        status = copy();
+        extra += 1;
+    }
+    (status, extra)
+}
+
+/// Row `n`'s cause, only when `status` counted that row and names it as
+/// the frame its cause belongs to (`Status::neutral_at`); a later frame
+/// can have replaced the cause, and then nothing is said of row `n`.
+fn cause_for(n: u64, status: &Status) -> Option<NeutralCause> {
+    status
+        .neutral_cause
+        .filter(|_| status.sent > n && status.neutral_at == n)
 }
 
 impl Reader {
@@ -967,6 +1020,7 @@ impl Reader {
             records: Vec::with_capacity(self.capacity),
             copies: Copies::default(),
             stopped_by: None,
+            cause_waits: 0,
         };
         let mut n = 0;
         loop {
@@ -976,9 +1030,14 @@ impl Reader {
                 }
                 continue;
             }
-            let record = self.take(n, &mut readings.copies);
+            // The time first, so the wait for the status never delays a
+            // row's time; the status before the frame, whose copy is long
+            // enough for a next send to replace the cause.
+            let seen_at = since(self.t0);
+            let (status, extra) = copy_for_row(n, || self.status.status(), CAUSE_TRIES);
+            readings.cause_waits += extra;
+            let record = self.take(n, seen_at, cause_for(n, &status), &mut readings.copies);
             readings.records.push(record);
-            let status = self.status.status();
             readings.stopped_by = keep_fatal(readings.stopped_by, status.inference, status.output);
             n += 1;
         }
@@ -987,8 +1046,13 @@ impl Reader {
     /// Send `n`, or `None` when the ring overwrote it before this read.
     /// The copy `record` makes is timed: it holds the lock the output
     /// thread sends under, so its length is this tool's disturbance.
-    fn take(&self, n: u64, copies: &mut Copies) -> Record {
-        let seen_at = since(self.t0);
+    fn take(
+        &self,
+        n: u64,
+        seen_at: Duration,
+        cause: Option<NeutralCause>,
+        copies: &mut Copies,
+    ) -> Record {
         let resent = self.observer.was_resent(n)?;
         let began = Instant::now();
         let sent = self.observer.record(n);
@@ -1002,6 +1066,7 @@ impl Reader {
             policy: sent.policy,
             fallback: sent.fallback,
             tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
+            cause,
         })
     }
 }
@@ -1235,8 +1300,22 @@ fn frame_part(
     });
     if options.frames {
         frames::frame_section(text, &section);
+        timeout_lines(text, &measured.readings.records);
     }
     frames::count_frames(&section, &measured.detects, measured.pool_dropped)
+}
+
+/// One `t<TAB><seen_ms>` line per row named `capture-timeout`, in row
+/// order. Built from the rows, not the frame lines: a timeout belongs to no
+/// clip frame.
+fn timeout_lines(text: &mut String, records: &[Record]) {
+    for read in records.iter().flatten() {
+        if read.cause == Some(NeutralCause::CaptureTimeout) {
+            text.push_str("t\t");
+            text.push_str(&rows::ms(read.seen_at));
+            text.push('\n');
+        }
+    }
 }
 
 /// The header, the rows, the frame section with `--frames`, and the
@@ -1276,6 +1355,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             status: measured.status,
             ring_overwritten: measured.ring_overwritten,
             copies: measured.readings.copies,
+            cause_waits: measured.readings.cause_waits,
             counts: measured.counts,
             stopped: measured.readings.stopped_by,
             calls: measured.calls,
@@ -2986,6 +3066,7 @@ mod tests {
             policy: PolicyOutput::Covered,
             fallback: None,
             tags: Some(sent_tags(0, 0)),
+            cause: None,
         };
         let mut composes = Composes::with_capacity(4);
         composes.record(plan::Compose {
@@ -3006,6 +3087,7 @@ mod tests {
                 records: vec![Some(read)],
                 copies: Copies::default(),
                 stopped_by: None,
+                cause_waits: 0,
             },
             delivered: vec![1, 33_000_001, 0],
             feed: rows::Feed {
@@ -3042,7 +3124,7 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             body,
-            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-"]
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-"]
         );
         assert!(!text.contains("# frame columns:"));
         let totals: Vec<&str> = text
@@ -3112,6 +3194,109 @@ mod tests {
         );
     }
 
+    fn naming(sent: u64, cause: Option<NeutralCause>, at: u64) -> Status {
+        Status {
+            neutral_cause: cause,
+            neutral_at: at,
+            ..status(sent)
+        }
+    }
+
+    #[test]
+    fn the_cause_is_taken_only_when_the_copy_names_this_very_row() {
+        let timeout = Some(NeutralCause::CaptureTimeout);
+        // The copy has not counted row 4 yet.
+        assert_eq!(cause_for(4, &naming(4, timeout, 4)), None);
+        // It names an earlier frame.
+        assert_eq!(cause_for(4, &naming(5, timeout, 3)), None);
+        // Row 4 was not a bare neutral frame.
+        assert_eq!(cause_for(4, &naming(5, None, 4)), None);
+        // A later frame was counted after row 4, and the cause is still 4's.
+        assert_eq!(cause_for(4, &naming(6, timeout, 4)), timeout);
+    }
+
+    #[test]
+    fn the_copy_is_taken_again_until_it_counts_the_row() {
+        let timeout = Some(NeutralCause::CaptureTimeout);
+        let mut script = [
+            naming(3, None, 0),
+            naming(3, None, 0),
+            naming(4, timeout, 3),
+        ]
+        .into_iter();
+        let mut taken = 0;
+        let (copy, extra) = copy_for_row(
+            3,
+            || {
+                taken += 1;
+                script.next().unwrap()
+            },
+            10,
+        );
+        assert_eq!((taken, extra), (3, 2));
+        assert_eq!(cause_for(3, &copy), timeout);
+    }
+
+    #[test]
+    fn the_copy_gives_up_after_its_tries() {
+        let mut taken = 0;
+        let (copy, extra) = copy_for_row(
+            3,
+            || {
+                taken += 1;
+                naming(3, Some(NeutralCause::StartUp), 3)
+            },
+            5,
+        );
+        assert_eq!((taken, extra), (6, 5));
+        assert_eq!(cause_for(3, &copy), None);
+    }
+
+    fn sent_with(cause: Option<NeutralCause>, seen: Duration) -> Record {
+        Some(rows::Read {
+            seen_at: seen,
+            resent: false,
+            policy: PolicyOutput::Neutral,
+            fallback: None,
+            tags: Some(sent_tags(0, 0)),
+            cause,
+        })
+    }
+
+    #[test]
+    fn the_t_lines_are_the_capture_timeout_rows() {
+        let us = Duration::from_micros;
+        let timeout = Some(NeutralCause::CaptureTimeout);
+        let records = [
+            sent_with(Some(NeutralCause::StartUp), us(0)),
+            sent_with(timeout, us(100_000)),
+            None,
+            sent_with(None, us(150_000)),
+            sent_with(Some(NeutralCause::CaptureError), us(200_000)),
+            sent_with(timeout, us(233_440)),
+        ];
+        let mut text = String::new();
+        timeout_lines(&mut text, &records);
+        assert_eq!(text, "t\t100.0\nt\t233.4\n");
+    }
+
+    #[test]
+    fn the_t_lines_follow_the_f_lines_only_with_the_frames_flag() {
+        let mut measured = measured();
+        measured.readings.records[0] = sent_with(
+            Some(NeutralCause::CaptureTimeout),
+            Duration::from_millis(50),
+        );
+        let with = report(&options(true), 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = with.lines().collect();
+        let last_f = lines.iter().rposition(|line| line.starts_with("f\t"));
+        let t = lines.iter().position(|line| line.starts_with("t\t"));
+        assert_eq!(t, last_f.map(|at| at + 1), "{with}");
+        assert_eq!(lines[t.unwrap()], "t\t50.0");
+        let without = report(&options(false), 3, &measured).replace("\r\n", "\n");
+        assert!(!without.lines().any(|line| line.starts_with("t\t")));
+    }
+
     #[test]
     fn the_report_without_frames_is_the_report_with_frames_minus_the_frame_section() {
         let faulted = FaultPlan {
@@ -3138,6 +3323,7 @@ mod tests {
         let with = report(&options(true), 3, &measured).replace("\r\n", "\n");
         let in_section = |line: &str| {
             line.starts_with("f\t")
+                || line.starts_with("t\t")
                 || line.starts_with("# frame columns:")
                 || line.starts_with("# frame notes:")
         };
