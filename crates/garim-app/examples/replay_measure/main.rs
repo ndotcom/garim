@@ -11,14 +11,27 @@
 //! fixed words only, to standard output, once the run is over: a header,
 //! one row per sent frame (its index, when the reader saw it, its kind, the
 //! policy and fallback it was sent under, the clip frame whose picture it
-//! shows, that frame's age, whether it came after the last live frame),
-//! then totals and a verdict. No pixel, no landmark and no point is
-//! printed, no path is printed, and no file is written.
+//! shows, that frame's age, the clip frame whose plan it was drawn under,
+//! how many corner tags read, whether the plan asked for a stand, its
+//! regions with each track's draw choice and gate verdict, whether it came
+//! after the last live frame), then totals and a verdict. No pixel, no
+//! landmark, no point and no box is printed, no path is printed, and no
+//! file is written; a track is a per-run counter, not an identity.
 //!
 //! Which capture frame a sent frame shows is read from a tag: the clip
-//! frame's index, written into the first three pixels of each frame before
-//! it is delivered (`tag.rs`), read back only under the policies that keep
-//! the camera picture at the corner.
+//! frame's index, written into the three pixels at each of the four corners
+//! of each frame before it is delivered (`tag.rs`), read back only under
+//! the policies that keep the camera picture; one readable corner is
+//! enough, and corners that disagree read `?`. Which cover call drew it is
+//! read from a mark: the example wraps the product's cover, the detector
+//! and the gate (`MarkingCover`, `SeeingDetector`, `ReplayGate`), records
+//! each cover call's plan in a table made before the run (`plan.rs`), and
+//! writes the call's number into pixels 3 to 5 of the first row after the
+//! real cover drew. A row is joined to its call by that mark, so the frame
+//! its plan was for (`planned`) and whether it stood (it shows another
+//! frame than `planned`) are exact for composed rows, unless all four
+//! corners are covered. The mark changes output pixels only, in frames that
+//! go to the fake camera and the preview, which nothing reads here.
 //!
 //! The tool forces the health-mask hold on (`RenderSettings::mask_hold`)
 //! in its own settings and nowhere else; the product's switch is not this
@@ -63,6 +76,7 @@
 //! (a fatal error of the inference or the output side seen during it).
 
 mod args;
+mod plan;
 mod rows;
 mod tag;
 
@@ -71,29 +85,30 @@ use std::io::{self, Read as _, Write};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
-    DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate, Pipeline, Preview,
-    Readiness, Settings, Status, StatusHandle, landmark_factory, yunet_factory,
+    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate, Pipeline,
+    Preview, Readiness, Settings, Status, StatusHandle, landmark_factory, yunet_factory,
 };
 use garim_app::settings::{FaceLost, UserSettings};
 use garim_capture::fake::{FakeCamera as CaptureCamera, FakeCapture, open_fake};
 use garim_capture::{ColourRange, Plane, SourcePicture, SourcePlanes, capture_now};
 use garim_core::{
-    CaptureTime, FaceLostSetting, FaceTrack, Frame, FrameSize, MESH_POINTS, MeshPoint,
-    PolicyConfig, Recovery, StageError,
+    CaptureTime, Cover, CoverInput, FaceLostSetting, FaceTrack, Frame, FrameMut, FrameSize,
+    MESH_POINTS, MeshPoint, PolicyConfig, Recovery, StageError,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, SentObserver};
-use garim_vision::{DetectionRule, LandmarkCrop, Landmarker};
+use garim_vision::{Detection, DetectionRule, LandmarkCrop, Landmarker};
 
 use args::{HEIGHT, Options, WIDTH};
-use rows::{CORNER, Copies, Counts, Feed, Header, Read, Record, Totals, error_words};
+use plan::{Calls, Composes, Verdicts};
+use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
 
 const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model <YuNet .onnx>
          --landmarks <face landmarks .onnx> --size 1280x720
@@ -102,10 +117,17 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          [--start-at <clip frame index>] [--face-lost blur|freeze|cover|show]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
 Header lines start with #. One line per sent frame, tab-separated:
-  <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms> <trailing|->
-<kind> is live, stood, again, kept, solid, whole, neutral, lost or ?;
-<tag> is the clip frame shown, - where the policy keeps no camera picture,
-? where it cannot be read. Totals and the verdict follow, as # lines.";
+  <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
+  <planned> <corners> <stand> <regions> <plans> <trailing|->
+<kind> is live, stood, again, kept, whole, neutral, lost or ?;
+<tag> is the clip frame shown (read from four corner tags), - where the
+policy keeps no camera picture, ? where it cannot be read; <planned> is
+the clip frame whose plan the cover drew (joined by the mark the example
+writes into each composed frame), - for a send no cover call made, ?
+where it cannot be told; <corners> is how many corner tags read; <stand>
+is 1 when the plan asked for a stand; <plans> lists each region as
+<track|->:<mask|blur|style>[:ready|:keep|:no], +<n> beyond four.
+Totals and the verdict follow, as # lines.";
 
 /// The product's two limits, as `LIMITS` in `crates/garim-app/src/source.rs`
 /// sets them (private there, and marked provisional): a change there is
@@ -201,9 +223,26 @@ impl Counters {
     }
 }
 
+/// Takes `mutex` for one short write; a poisoned table is still written,
+/// since a panic elsewhere must not hide what was recorded.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The clip index of the frame the inference thread is on, as the
+/// detector wrapper last read it (`u32::MAX`: unreadable). Detect comes
+/// first on every frame that can reach the gate, on the same thread.
+type Current = Arc<AtomicU32>;
+
 /// The product's gate (its `MaskReady` is crate-private), counting its
-/// calls and answers.
-struct ReplayGate(Arc<Counters>);
+/// calls and answers and keeping each answer by the frame it was asked in.
+/// A detached inference thread may still write the table after the stop;
+/// it is behind its mutex, and read once the run is over.
+struct ReplayGate {
+    counters: Arc<Counters>,
+    verdicts: Arc<Mutex<Verdicts>>,
+    current: Current,
+}
 
 impl MaskGate for ReplayGate {
     fn readiness(
@@ -213,10 +252,87 @@ impl MaskGate for ReplayGate {
         size: FrameSize,
     ) -> Readiness {
         let readiness = garim_vision::mask_ready(track, points, size);
-        bump(&self.0.gate_calls, true);
-        bump(&self.0.gate_ready, readiness.ready);
-        bump(&self.0.gate_ready_to_start, readiness.ready_to_start);
+        bump(&self.counters.gate_calls, true);
+        bump(&self.counters.gate_ready, readiness.ready);
+        bump(&self.counters.gate_ready_to_start, readiness.ready_to_start);
+        let frame = self.current.load(Ordering::Relaxed);
+        locked(&self.verdicts).record(frame, track.id().0, readiness);
         readiness
+    }
+}
+
+/// The real detector, storing the clip index of each frame it is given for
+/// the gate.
+struct SeeingDetector<D> {
+    inner: D,
+    current: Current,
+}
+
+impl<D: Detect> Detect for SeeingDetector<D> {
+    fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
+        let index = plan::index_of(frame).map_or(u32::MAX, u32::from);
+        self.current.store(index, Ordering::Relaxed);
+        self.inner.detect(frame)
+    }
+}
+
+/// `make`, each detector it builds wrapped.
+fn seeing<D: Detect>(
+    mut make: impl FnMut() -> Result<D, StageError> + Send + 'static,
+    current: Current,
+) -> impl FnMut() -> Result<SeeingDetector<D>, StageError> + Send + 'static {
+    move || {
+        make().map(|inner| SeeingDetector {
+            inner,
+            current: Arc::clone(&current),
+        })
+    }
+}
+
+/// What the cover wrapper shares across rebuilds of the cover: its call
+/// counter, read before it is bumped (the cover runs on the output thread
+/// only), and the table of returned calls.
+struct ComposeLog {
+    entered: AtomicU64,
+    table: Mutex<Composes>,
+}
+
+/// The real cover, recording each call's plan and writing the call's
+/// number as the mark into the frame it drew. Generic so its tests can
+/// wrap a test cover.
+struct MarkingCover<C> {
+    inner: C,
+    log: Arc<ComposeLog>,
+}
+
+impl<C: Cover> Cover for MarkingCover<C> {
+    fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
+        // Bumped before the inner call, so a call that panics is counted
+        // begun and never returned.
+        let sequence = self.log.entered.fetch_add(1, Ordering::Relaxed);
+        let mut compose = plan::compose_of(input, sequence);
+        let result = self.inner.cover(input, out.reborrow());
+        compose.inner_error = result.is_err();
+        // After the inner call, so a frame the cover keeps for a stand or a
+        // freeze never carries this call's mark.
+        if let (Ok(()), Ok(mark), Some(row0)) = (&result, u16::try_from(sequence), out.row_mut(0)) {
+            tag::write_mark(row0, mark);
+        }
+        locked(&self.log.table).record(compose);
+        result
+    }
+}
+
+/// `make`, each cover it builds wrapped.
+fn marking<S, C: Cover>(
+    mut make: impl FnMut(S) -> Result<C, StageError> + Send + 'static,
+    log: Arc<ComposeLog>,
+) -> impl FnMut(S) -> Result<MarkingCover<C>, StageError> + Send + 'static {
+    move |settings| {
+        make(settings).map(|inner| MarkingCover {
+            inner,
+            log: Arc::clone(&log),
+        })
     }
 }
 
@@ -395,7 +511,7 @@ impl Feeder {
                 .is_some_and(|path| read_frame(path, &mut pixels).is_ok());
             match u16::try_from(index) {
                 Ok(tag) if readable => {
-                    tag::write(&mut pixels, tag);
+                    tag::write_tags(&mut pixels, WIDTH as usize, HEIGHT as usize, tag);
                     let target = self.offsets[chosen];
                     let at = self.deliver(&pixels, target);
                     let late = at.saturating_sub(target);
@@ -456,8 +572,8 @@ fn record_delivery(
 }
 
 /// Reads each sent frame's record from the fake camera's ring while the
-/// run goes on, keeping the small fields and the tag's bytes and dropping
-/// the picture at once.
+/// run goes on, keeping the small fields and the bytes of the four corner
+/// tags and the mark, and dropping the picture at once.
 struct Reader {
     observer: SentObserver,
     status: StatusHandle,
@@ -509,15 +625,46 @@ impl Reader {
         copies.sum += took;
         copies.max = copies.max.max(took);
         let sent = sent?;
-        let mut corner = [0; CORNER];
-        corner.copy_from_slice(sent.bytes.get(..CORNER)?);
         Some(Read {
             seen_at,
             resent,
             policy: sent.policy,
             fallback: sent.fallback,
-            corner,
+            tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
         })
+    }
+}
+
+/// What the wrappers write during the run: counters, and tables reserved
+/// before it, so the pipeline's threads never make them grow.
+struct Recorders {
+    counters: Arc<Counters>,
+    log: Arc<ComposeLog>,
+    verdicts: Arc<Mutex<Verdicts>>,
+    current: Current,
+}
+
+impl Recorders {
+    /// Room for `composes` cover calls and the verdicts of `frames` clip
+    /// frames.
+    fn sized(frames: usize, composes: usize) -> Recorders {
+        Recorders {
+            counters: Arc::new(Counters::default()),
+            log: Arc::new(ComposeLog {
+                entered: AtomicU64::new(0),
+                table: Mutex::new(Composes::with_capacity(composes)),
+            }),
+            verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
+            current: Arc::new(AtomicU32::new(u32::MAX)),
+        }
+    }
+
+    /// The tables as they stand, taken out, and the cover calls' counts.
+    fn take(&self) -> (Composes, Calls, Verdicts) {
+        let composes = std::mem::replace(&mut *locked(&self.log.table), Composes::with_capacity(0));
+        let calls = composes.counts(self.log.entered.load(Ordering::Relaxed));
+        let verdicts = std::mem::replace(&mut *locked(&self.verdicts), Verdicts::with_frames(0));
+        (composes, calls, verdicts)
     }
 }
 
@@ -526,13 +673,16 @@ struct Started {
     pipeline: Pipeline,
     camera: CaptureCamera,
     observer: SentObserver,
-    counters: Arc<Counters>,
     face_lost: FaceLostSetting,
 }
 
 /// Opens the fake capture and the fake virtual camera and starts the
-/// pipeline with the real models and cover.
-fn start(options: &Options, artwork: BundledArtwork) -> Result<Started, Failure> {
+/// pipeline with the real models and cover, each behind its wrapper.
+fn start(
+    options: &Options,
+    artwork: BundledArtwork,
+    recorders: &Recorders,
+) -> Result<Started, Failure> {
     let size = options.size;
     let (detector, landmarks) = sources(options);
     let settings = settings(options.face_lost, &artwork);
@@ -551,15 +701,22 @@ fn start(options: &Options, artwork: BundledArtwork) -> Result<Started, Failure>
         .map_err(|_| Failure::Setup("the fake virtual camera could not be made".to_owned()))?
         .with_ring(RING);
     let observer = virtual_camera.observer();
-    let counters = Arc::new(Counters::default());
+    let gate = ReplayGate {
+        counters: Arc::clone(&recorders.counters),
+        verdicts: Arc::clone(&recorders.verdicts),
+        current: Arc::clone(&recorders.current),
+    };
     let pipeline = Pipeline::start(
         receiver,
         size,
         move || Ok(virtual_camera),
-        yunet_factory(detector),
-        counted_landmarks(landmarks, Arc::clone(&counters)),
-        ReplayGate(Arc::clone(&counters)),
-        artwork::cover_factory(Ok(artwork), size),
+        seeing(yunet_factory(detector), Arc::clone(&recorders.current)),
+        counted_landmarks(landmarks, Arc::clone(&recorders.counters)),
+        gate,
+        marking(
+            artwork::cover_factory(Ok(artwork), size),
+            Arc::clone(&recorders.log),
+        ),
         settings,
         LIMITS,
         PolicyConfig::default(),
@@ -576,7 +733,6 @@ fn start(options: &Options, artwork: BundledArtwork) -> Result<Started, Failure>
         pipeline,
         camera,
         observer,
-        counters,
         face_lost: settings.face_lost,
     })
 }
@@ -607,6 +763,9 @@ struct Measured {
     counts: Counts,
     /// The face-lost setting as the product's mapping resolved it.
     face_lost: FaceLostSetting,
+    composes: Composes,
+    calls: Calls,
+    verdicts: Verdicts,
 }
 
 /// The header, the rows and the totals, as one text written after the run.
@@ -623,9 +782,15 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
         },
     );
     let records = &measured.readings.records;
-    let rows = rows::classify(records, &measured.delivered);
+    let plans = Plans {
+        composes: measured.composes.calls(),
+        verdicts: &measured.verdicts,
+        calls: measured.calls,
+    };
+    let rows = rows::classify(records, &measured.delivered, &plans);
     for (send, (record, row)) in records.iter().zip(&rows).enumerate() {
-        text.push_str(&rows::row_line(send, record, row, &measured.delivered));
+        let line = rows::row_line(send, record, row, &measured.delivered, &plans);
+        text.push_str(&line);
         text.push('\n');
     }
     rows::totals(
@@ -638,6 +803,8 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             copies: measured.readings.copies,
             counts: measured.counts,
             stopped: measured.readings.stopped_by,
+            calls: measured.calls,
+            verdicts_unrecorded: measured.verdicts.unrecorded,
         },
     );
     text
@@ -706,7 +873,11 @@ fn measure(
             error_words(error)
         ))
     })?;
-    let started = start(options, artwork)?;
+    // Sends outnumber frames only by the neutral and repeated ones; each
+    // cover call is at most one send.
+    let capacity = offsets.len() * 2 + 64;
+    let recorders = Recorders::sized(paths.len(), capacity);
+    let started = start(options, artwork, &recorders)?;
     let status = started.pipeline.status_handle();
     let t0 = capture_now();
     let stopped = Arc::new(AtomicBool::new(false));
@@ -715,7 +886,7 @@ fn measure(
         status: status.clone(),
         t0,
         stopped: Arc::clone(&stopped),
-        capacity: offsets.len() * 2 + 64,
+        capacity,
     };
     let reader = spawn("replay-reader", move || reader.run())?;
     let feeder = Feeder {
@@ -740,6 +911,7 @@ fn measure(
     // final status only; one copy serves both the verdict and the totals.
     let last = status.status();
     readings.stopped_by = keep_fatal(readings.stopped_by, last.inference, last.output);
+    let (composes, calls, verdicts) = recorders.take();
     Ok(Measured {
         readings,
         delivered,
@@ -747,7 +919,10 @@ fn measure(
         status: last,
         ring_overwritten: started.observer.overwritten(),
         face_lost: started.face_lost,
-        counts: started.counters.snapshot(),
+        counts: recorders.counters.snapshot(),
+        composes,
+        calls,
+        verdicts,
     })
 }
 
@@ -756,9 +931,151 @@ mod tests {
     use std::time::Duration;
 
     use garim_app::pipeline::InferenceState;
-    use garim_core::{Recovery, Stage, StageError};
+    use garim_core::test_support::{FakeCover, fake_plan, fixed_generation, run_cover};
+    use garim_core::{FrameBuffer, PixelFormat, PolicyOutput, Recovery, Stage, StageError};
 
     use super::*;
+
+    /// A frame of `width` x `height` carrying `index` in its corner tags.
+    fn tagged(width: u32, height: u32, index: u16) -> FrameBuffer {
+        let size = FrameSize::new(width, height).unwrap();
+        let mut buffer = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
+        let mut view = buffer.frame_mut();
+        tag::write_tags(view.plane_mut().0, width as usize, height as usize, index);
+        buffer
+    }
+
+    /// One call of `cover` on a Covered plan for `input`, into `out`
+    /// filled with zeros first; returns what it wrote.
+    fn draw(cover: &mut dyn Cover, input: &FrameBuffer, out: &mut FrameBuffer) -> Vec<u8> {
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[]);
+        out.frame_mut().plane_mut().0.fill(0);
+        let _ = run_cover(cover, frame, &plan, out.frame_mut());
+        out.frame_mut().plane_mut().0.to_vec()
+    }
+
+    #[test]
+    fn the_wrapper_marks_after_the_inner_cover_with_its_call_index() {
+        let (width, height) = (10, 4);
+        let input = tagged(width, height, 3);
+        let mut out = tagged(width, height, 0);
+        let recorders = Recorders::sized(0, 8);
+        let mut cover =
+            marking(|()| Ok(FakeCover::marker()), Arc::clone(&recorders.log))(()).unwrap();
+        for sequence in 0..2 {
+            let bytes = draw(&mut cover, &input, &mut out);
+            let tags = tag::copy_tags(&bytes, width as usize, height as usize).unwrap();
+            assert_eq!(tag::read_mark(&tags.mark), Some(sequence));
+            assert!(tags.mark.chunks(4).all(|pixel| pixel[3] == 0xFF));
+            // The corners are the inner cover's own pixels.
+            for pattern in tags.patterns {
+                assert!(
+                    pattern
+                        .chunks(4)
+                        .all(|pixel| pixel == [0x5A, 0x5A, 0x5A, 0xFF])
+                );
+            }
+        }
+        let (composes, calls, _) = recorders.take();
+        let sequences: Vec<u64> = composes.calls().iter().map(|call| call.sequence).collect();
+        assert_eq!(sequences, [0, 1]);
+        assert_eq!((calls.entered, calls.returned), (2, 2));
+    }
+
+    #[test]
+    fn the_wrapper_writes_no_mark_on_an_inner_error_and_records_it() {
+        let error = StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        };
+        let input = tagged(10, 4, 3);
+        let mut out = tagged(10, 4, 0);
+        let recorders = Recorders::sized(0, 8);
+        let mut cover = MarkingCover {
+            inner: FakeCover::failing(error),
+            log: Arc::clone(&recorders.log),
+        };
+        let bytes = draw(&mut cover, &input, &mut out);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        let (composes, calls, _) = recorders.take();
+        assert!(composes.calls()[0].inner_error);
+        assert_eq!(
+            (calls.entered, calls.returned, calls.inner_errors),
+            (1, 1, 1)
+        );
+    }
+
+    /// A cover that panics, as a cover with a bug would.
+    struct Panicking;
+
+    impl Cover for Panicking {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            panic!("the inner cover panicked");
+        }
+    }
+
+    #[test]
+    fn a_panic_in_the_inner_cover_is_entered_and_not_returned() {
+        let input = tagged(10, 4, 3);
+        let mut out = tagged(10, 4, 0);
+        let recorders = Recorders::sized(0, 8);
+        let mut cover = MarkingCover {
+            inner: Panicking,
+            log: Arc::clone(&recorders.log),
+        };
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            draw(&mut cover, &input, &mut out)
+        }));
+        assert!(caught.is_err());
+        let (composes, calls, _) = recorders.take();
+        assert!(composes.calls().is_empty());
+        assert_eq!((calls.entered, calls.returned), (1, 0));
+    }
+
+    #[test]
+    fn a_call_number_past_sixteen_bits_writes_no_mark_and_counts_an_overflow() {
+        let (width, height) = (10, 4);
+        let input = tagged(width, height, 3);
+        let mut out = tagged(width, height, 0);
+        let recorders = Recorders::sized(0, 8);
+        recorders.log.entered.store(65_536, Ordering::Relaxed);
+        let mut cover = MarkingCover {
+            inner: FakeCover::marker(),
+            log: Arc::clone(&recorders.log),
+        };
+        let bytes = draw(&mut cover, &input, &mut out);
+        assert!(
+            bytes[tag::MARK_AT..tag::MARK_AT + tag::PATTERN]
+                .chunks(4)
+                .all(|pixel| pixel == [0x5A, 0x5A, 0x5A, 0xFF])
+        );
+        let (_, calls, _) = recorders.take();
+        assert_eq!(calls.overflow, 1);
+    }
+
+    #[test]
+    fn planned_is_read_from_the_input_corners_on_a_non_square_frame() {
+        let input = tagged(6, 4, 517);
+        let mut out = tagged(6, 4, 0);
+        let recorders = Recorders::sized(0, 8);
+        let mut cover = MarkingCover {
+            inner: FakeCover::marker(),
+            log: Arc::clone(&recorders.log),
+        };
+        draw(&mut cover, &input, &mut out);
+        let (composes, _, _) = recorders.take();
+        let call = composes.calls()[0];
+        assert_eq!(call.planned, Some(517));
+        assert_eq!(
+            (call.policy, call.stand_asked, call.regions),
+            (PolicyOutput::Covered, false, 0)
+        );
+    }
 
     #[test]
     fn the_feeder_delivers_the_newest_due_frame_and_counts_the_skipped() {

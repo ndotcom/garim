@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What is printed: the header, one row per sent frame, the totals and the
-//! verdict, from what the reader and the feeder recorded. Pure: no clock,
-//! no file.
+//! verdict, from what the reader, the feeder and the wrappers recorded.
+//! Pure: no clock, no file.
 //!
 //! Standard output carries numbers and fixed words only: no path, no pixel
-//! value, no landmark, no point. The tag's bytes are read here and only the
-//! index they carry is printed.
+//! value, no landmark, no point, no box. The tags' and the mark's bytes are
+//! read here and only the numbers they carry are printed; a track is a
+//! per-run counter, printed as `detector_dump --track` prints it.
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -17,11 +18,11 @@ use garim_core::{
 };
 
 use crate::args::{Clock, Options};
-pub(crate) use crate::tag::CORNER;
-use crate::tag::{keeps_tag, read as read_tag, uniform_corner};
+use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
+use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
 
 /// What the reader kept of one sent frame it could read: the record's
-/// small fields and the tag's bytes, never the picture.
+/// small fields and the tags' bytes, never the picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Read {
     /// When the reader saw the send, since the run's start.
@@ -29,14 +30,34 @@ pub(crate) struct Read {
     pub(crate) resent: bool,
     pub(crate) policy: PolicyOutput,
     pub(crate) fallback: Option<Fallback>,
-    pub(crate) corner: [u8; CORNER],
+    /// `None` for a frame of another length than the pipeline's size.
+    pub(crate) tags: Option<Tags>,
+}
+
+impl Read {
+    fn facts(&self) -> RowFacts {
+        RowFacts {
+            resent: self.resent,
+            policy: self.policy,
+            fallback: self.fallback,
+            mark: self.tags.and_then(|tags| read_mark(&tags.mark)),
+        }
+    }
 }
 
 /// One send, in order; `None` when the ring overwrote it before the reader
 /// read it.
 pub(crate) type Record = Option<Read>;
 
-/// What a sent frame was, as far as its record and tag tell.
+/// What the wrappers recorded during the run.
+pub(crate) struct Plans<'a> {
+    /// The cover calls that returned, in call order.
+    pub(crate) composes: &'a [Compose],
+    pub(crate) verdicts: &'a Verdicts,
+    pub(crate) calls: Calls,
+}
+
+/// What a sent frame was, as far as its record, tags and mark tell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Sent again by the output thread.
@@ -44,24 +65,24 @@ pub(crate) enum Kind {
     /// Overwritten in the ring before it was read.
     Lost,
     Neutral,
-    /// A capture frame shown for the first time.
+    /// The capture frame its plan was made for.
     Live,
-    /// A covered or held frame showing a frame already sent live.
+    /// A covered or held frame showing another capture frame than its plan's.
     Stood,
     /// The freeze's held frame.
     Kept,
-    /// The freeze's solid fill.
-    Solid,
-    /// A whole-frame blur or cover.
+    /// A whole-frame blur or cover, the freeze's solid fallback included
+    /// (the output seals it as the whole-frame cover).
     Whole,
-    /// A tag-keeping frame whose tag cannot be read.
+    /// A frame whose tag, mark or plan cannot be read, or that shows a
+    /// frame its policy does not allow.
     Unknown,
 }
 
 /// The capture frame a sent frame shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Tag {
-    /// The policy keeps no camera picture at the corner.
+    /// The policy keeps no camera picture at the corners.
     None,
     /// The policy keeps it, but no delivered frame's tag is there.
     Unknown,
@@ -76,6 +97,44 @@ pub(crate) struct Row {
     pub(crate) policy: Option<PolicyOutput>,
     /// Sent after the last live row.
     pub(crate) trailing: bool,
+    /// What the corners said, for a policy that keeps the tag.
+    pub(crate) corners: Option<Corners>,
+    pub(crate) joined: Joined,
+    /// The joined compose's plan carried a stand request.
+    pub(crate) stand_asked: Option<bool>,
+    /// The order rule (a covered frame whose tag is at most the highest live
+    /// tag so far is stood) labels this composed row otherwise.
+    pub(crate) order_differs: bool,
+    /// A freeze row showing the very frame its plan was for.
+    pub(crate) held_own: bool,
+    /// Sent under another policy than its cover call's plan, beyond the two
+    /// relabellings the output allows.
+    pub(crate) policy_differs: bool,
+    /// The sent frame was not of the pipeline's length.
+    pub(crate) unreadable_frame: bool,
+}
+
+impl Row {
+    fn lost() -> Row {
+        Row {
+            kind: Kind::Lost,
+            tag: Tag::None,
+            policy: None,
+            trailing: false,
+            corners: None,
+            joined: Joined::None,
+            stand_asked: None,
+            order_differs: false,
+            held_own: false,
+            policy_differs: false,
+            unreadable_frame: false,
+        }
+    }
+
+    /// A send a cover call made, sent for the first time.
+    fn composed(&self) -> bool {
+        self.kind != Kind::Again && self.joined != Joined::None
+    }
 }
 
 /// When frame `index` was delivered, since the run's start; `delivered`
@@ -85,14 +144,14 @@ pub(crate) fn delivered_at(delivered: &[u64], index: usize) -> Option<Duration> 
     (stored != 0).then(|| Duration::from_nanos(stored - 1))
 }
 
-/// The tag of `read`: only for policies that keep it, and only an index
-/// delivered before the reader saw the send.
-fn tag_of(read: &Read, delivered: &[u64]) -> Tag {
+/// The tag a frame sent under `policy` shows: only for policies that keep
+/// it, and only an index delivered before the reader saw the send.
+fn tag_of(read: &Read, corners: Option<Corners>, delivered: &[u64]) -> Tag {
     if !keeps_tag(read.policy) {
         return Tag::None;
     }
-    match read_tag(&read.corner) {
-        Some(index)
+    match corners {
+        Some(Corners::Index { index, .. })
             if delivered_at(delivered, usize::from(index)).is_some_and(|at| at <= read.seen_at) =>
         {
             Tag::Index(index)
@@ -101,29 +160,20 @@ fn tag_of(read: &Read, delivered: &[u64]) -> Tag {
     }
 }
 
-/// Every row's kind, tag and trailing mark, in send order.
-pub(crate) fn classify(records: &[Record], delivered: &[u64]) -> Vec<Row> {
+/// Every row's kind, tag, plan and trailing mark, in send order.
+pub(crate) fn classify(records: &[Record], delivered: &[u64], plans: &Plans<'_>) -> Vec<Row> {
+    let facts: Vec<Option<RowFacts>> = records
+        .iter()
+        .map(|record| record.as_ref().map(Read::facts))
+        .collect();
+    let joined = join(&facts, plans.composes, plans.calls.entered);
     let mut highest_live: Option<u16> = None;
     let mut rows: Vec<Row> = records
         .iter()
-        .map(|record| match record {
-            None => Row {
-                kind: Kind::Lost,
-                tag: Tag::None,
-                policy: None,
-                trailing: false,
-            },
-            Some(read) => {
-                let tag = tag_of(read, delivered);
-                let kind = kind_of(read, tag, &mut highest_live);
-                Row {
-                    kind,
-                    // The solid fill holds no camera pixel.
-                    tag: if kind == Kind::Solid { Tag::None } else { tag },
-                    policy: Some(read.policy),
-                    trailing: false,
-                }
-            }
+        .zip(joined)
+        .map(|(record, joined)| match record {
+            None => Row::lost(),
+            Some(read) => row_of(read, joined, delivered, plans.composes, &mut highest_live),
         })
         .collect();
     if let Some(last_live) = rows.iter().rposition(|row| row.kind == Kind::Live) {
@@ -134,12 +184,74 @@ pub(crate) fn classify(records: &[Record], delivered: &[u64]) -> Vec<Row> {
     rows
 }
 
-/// A stood frame is told from a live one by its tag alone: a stand shows
-/// the kept frame, already sent live, so its tag is at most the highest
-/// live tag so far (and is never sent again: the output thread's
-/// `may_hold`).
-fn kind_of(read: &Read, tag: Tag, highest_live: &mut Option<u16>) -> Kind {
-    let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+fn row_of(
+    read: &Read,
+    joined: Joined,
+    delivered: &[u64],
+    composes: &[Compose],
+    highest_live: &mut Option<u16>,
+) -> Row {
+    let corners = read
+        .tags
+        .filter(|_| keeps_tag(read.policy))
+        .map(|tags| read_corners(&tags.patterns));
+    let tag = tag_of(read, corners, delivered);
+    let compose = match joined {
+        Joined::Compose(index) => composes.get(index),
+        Joined::None | Joined::Unknown => None,
+    };
+    let planned = compose.map(|compose| compose.planned);
+    let kind = kind_of(read, tag, planned);
+    let by_order = if read.resent {
+        None
+    } else {
+        stood_by_order(read.policy, tag, highest_live)
+    };
+    let covering = matches!(read.policy, PolicyOutput::Covered | PolicyOutput::Holding);
+    let marked = matches!(kind, Kind::Live | Kind::Stood);
+    let held_own = read.policy == FREEZE
+        && !read.resent
+        && matches!((tag, planned), (Tag::Index(shown), Some(Some(planned))) if shown == planned);
+    Row {
+        kind,
+        tag,
+        policy: Some(read.policy),
+        trailing: false,
+        corners,
+        joined,
+        stand_asked: compose.map(|compose| compose.stand_asked),
+        order_differs: covering
+            && marked
+            && by_order.is_some_and(|stood| stood != (kind == Kind::Stood)),
+        held_own,
+        policy_differs: compose.is_some_and(|compose| policy_differs(read, compose.policy)),
+        unreadable_frame: read.tags.is_none(),
+    }
+}
+
+const FREEZE: PolicyOutput = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
+const SOLID_COVER: PolicyOutput =
+    PolicyOutput::FaceNotFound(FaceLostSetting::WholeFrameCover(WholeFrameFill::Solid));
+
+/// Whether `read` was sent under another policy than its cover call's
+/// plan (`planned`), beyond what `garim_core::compose` relabels: a frame
+/// refilled neutral after the cover ran (`CoverFailed`), and a freeze the
+/// cover could not honour, sealed as the solid whole-frame cover. Any other
+/// difference means the row was joined to the wrong call.
+fn policy_differs(read: &Read, planned: PolicyOutput) -> bool {
+    let refilled = read.policy == PolicyOutput::Neutral
+        && matches!(read.fallback, Some(Fallback::CoverFailed(_)));
+    let solid_fallback = planned == FREEZE && read.policy == SOLID_COVER;
+    read.policy != planned && !refilled && !solid_fallback
+}
+
+/// The kind, from what the frame shows (`tag`) against the frame its plan
+/// was for (`planned`: `None` when no compose is joined, `Some(None)` when
+/// the plan's frame did not read).
+fn kind_of(read: &Read, tag: Tag, planned: Option<Option<u16>>) -> Kind {
+    if read.tags.is_none() {
+        return Kind::Unknown;
+    }
     if read.resent {
         return Kind::Again;
     }
@@ -149,21 +261,36 @@ fn kind_of(read: &Read, tag: Tag, highest_live: &mut Option<u16>) -> Kind {
     if !keeps_tag(read.policy) {
         return Kind::Whole;
     }
-    if read.policy == freeze && uniform_corner(&read.corner) {
-        return Kind::Solid;
-    }
-    let Tag::Index(index) = tag else {
+    let (Tag::Index(shown), Some(Some(planned))) = (tag, planned) else {
         return Kind::Unknown;
     };
-    let covering = matches!(read.policy, PolicyOutput::Covered | PolicyOutput::Holding);
-    if read.policy == freeze {
-        Kind::Kept
-    } else if covering && highest_live.is_some_and(|highest| index <= highest) {
-        Kind::Stood
-    } else {
-        *highest_live = Some(highest_live.map_or(index, |highest| highest.max(index)));
-        Kind::Live
+    match read.policy {
+        // A held frame is an earlier frame; its own frame would break the
+        // cover's contract, and is counted.
+        FREEZE if shown != planned => Kind::Kept,
+        FREEZE => Kind::Unknown,
+        PolicyOutput::Covered | PolicyOutput::Holding if shown != planned => Kind::Stood,
+        _ if shown == planned => Kind::Live,
+        _ => Kind::Unknown,
     }
+}
+
+/// The order rule, kept as the cross-check: a covered frame whose tag is at
+/// most the highest live tag so far is stood. `None` where the rule says
+/// nothing (no tag, the freeze, a policy that keeps none).
+fn stood_by_order(policy: PolicyOutput, tag: Tag, highest_live: &mut Option<u16>) -> Option<bool> {
+    let Tag::Index(index) = tag else {
+        return None;
+    };
+    if !keeps_tag(policy) || policy == FREEZE {
+        return None;
+    }
+    let covering = matches!(policy, PolicyOutput::Covered | PolicyOutput::Holding);
+    if covering && highest_live.is_some_and(|highest| index <= highest) {
+        return Some(true);
+    }
+    *highest_live = Some(highest_live.map_or(index, |highest| highest.max(index)));
+    Some(false)
 }
 
 fn kind_word(kind: Kind) -> &'static str {
@@ -174,7 +301,6 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Live => "live",
         Kind::Stood => "stood",
         Kind::Kept => "kept",
-        Kind::Solid => "solid",
         Kind::Whole => "whole",
         Kind::Unknown => "?",
     }
@@ -260,10 +386,19 @@ fn ms(duration: Duration) -> String {
 }
 
 /// One row, tab-separated: send, seen_ms, kind, policy, fallback, tag,
-/// age_ms, trailing.
-pub(crate) fn row_line(send: usize, record: &Record, row: &Row, delivered: &[u64]) -> String {
+/// age_ms, planned, corners, stand, regions, plans, trailing.
+pub(crate) fn row_line(
+    send: usize,
+    record: &Record,
+    row: &Row,
+    delivered: &[u64],
+    plans: &Plans<'_>,
+) -> String {
     let Some(read) = record else {
-        return format!("{send}\t-\tlost\t-\t-\t-\t-\t{}", trailing_word(row));
+        return format!(
+            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
+            trailing_word(row)
+        );
     };
     let (tag, age) = match row.tag {
         Tag::None => ("-".to_owned(), "-".to_owned()),
@@ -274,14 +409,92 @@ pub(crate) fn row_line(send: usize, record: &Record, row: &Row, delivered: &[u64
                 .map_or("-".to_owned(), |at| ms(read.seen_at.saturating_sub(at))),
         ),
     };
+    let [planned, stand, regions, listed] = plan_columns(row.joined, plans);
     format!(
-        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{}",
+        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}",
         ms(read.seen_at),
         kind_word(row.kind),
         policy_word(read.policy),
         fallback_word(read.fallback),
+        corners_word(row.corners),
         trailing_word(row)
     )
+}
+
+/// How many corners read: `-` where the tag is not read, `?` where they
+/// disagree.
+fn corners_word(corners: Option<Corners>) -> String {
+    match corners {
+        None => "-".to_owned(),
+        Some(Corners::Index { readable, .. }) => readable.to_string(),
+        Some(Corners::Unreadable) => "0".to_owned(),
+        Some(Corners::Disagree) => "?".to_owned(),
+    }
+}
+
+/// planned, stand, regions and plans: `-` for a send no cover call made,
+/// `?` for one whose call cannot be told.
+fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
+    let compose = match joined {
+        Joined::None => return ["-"; 4].map(str::to_owned),
+        Joined::Unknown => None,
+        Joined::Compose(index) => plans.composes.get(index),
+    };
+    let Some(compose) = compose else {
+        return ["?"; 4].map(str::to_owned);
+    };
+    [
+        compose
+            .planned
+            .map_or("?".to_owned(), |index| index.to_string()),
+        if compose.stand_asked { "1" } else { "0" }.to_owned(),
+        compose.regions.to_string(),
+        plans_text(compose, plans.verdicts),
+    ]
+}
+
+/// One `<track|->:<mask|blur|style>[:ready|:keep|:no]` per listed region,
+/// comma-joined, then `+<n>` for regions beyond those listed; `none` for a
+/// plan without regions. The verdict word is the gate's answer for that
+/// track in the planned frame: `ready` it may be put on, `keep` it may only
+/// stay, `no` neither.
+fn plans_text(compose: &Compose, verdicts: &Verdicts) -> String {
+    if compose.regions == 0 {
+        return "none".to_owned();
+    }
+    let mut text = String::new();
+    let mut listed = 0;
+    for region in compose.listed.iter().flatten() {
+        if listed > 0 {
+            text.push(',');
+        }
+        listed += 1;
+        let _ = match region.track {
+            Some(track) => write!(text, "{track}"),
+            None => write!(text, "-"),
+        };
+        text.push_str(match region.draw {
+            Draw::Mask => ":mask",
+            Draw::Blur => ":blur",
+            Draw::AsStyle => ":style",
+        });
+        let verdict = compose
+            .planned
+            .zip(region.track)
+            .and_then(|(frame, track)| verdicts.of(frame, track));
+        if let Some(readiness) = verdict {
+            text.push_str(match (readiness.ready_to_start, readiness.ready) {
+                (true, _) => ":ready",
+                (false, true) => ":keep",
+                (false, false) => ":no",
+            });
+        }
+    }
+    let beyond = u32::from(compose.regions).saturating_sub(listed);
+    if beyond > 0 {
+        let _ = write!(text, ",+{beyond}");
+    }
+    text
 }
 
 fn trailing_word(row: &Row) -> &'static str {
@@ -341,15 +554,17 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
 const CAVEATS: &str = "\
 # the feed starts at once after the pipeline's start: the first delivered frames may be dropped while the models are built
 # frames are delivered as BGRA: the product's capture converts from the camera's format on the capture thread, not timed here
-# each frame carries its clip index in its first three pixels (the tag), a small change the detector sees
-# inexact: stood is inferred from the tag
+# each frame carries its clip index in its four corners, three pixels each, 12 pixels in all (the tag), a small change the detector sees
+# each composed frame carries its cover call's number in pixels 3 to 5 of its first row (the mark), written after the cover drew; the preview picture would show it, nothing reads the preview here
+# exact for composed rows: planned, stood (unless all four corners are covered: kind ?)
 # inexact: late at the take is not recorded
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
-# inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live (status late bounds the first)
-# inexact: a held frame whose corner a region blurred can read solid
+# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect one atomic store; per gate call one short lock
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
-# columns: send seen_ms kind policy fallback tag age_ms trailing
+# plans: <track|->:<mask|blur|style>[:ready|:keep|:no] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
+# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
 ";
 
 /// The landmark stage's counters, and the gate's.
@@ -388,7 +603,13 @@ pub(crate) fn landmark_warning(counts: &Counts) -> Option<String> {
 }
 
 /// The last line: the first reason the run is not valid, or `# valid`.
-pub(crate) fn verdict(rows: &[Row], sent: u64, counts: &Counts, feed: &Feed) -> String {
+pub(crate) fn verdict(
+    rows: &[Row],
+    sent: u64,
+    counts: &Counts,
+    feed: &Feed,
+    calls: &Calls,
+) -> String {
     let lost = rows.iter().filter(|row| row.kind == Kind::Lost).count();
     if lost > 0 {
         return format!("# NOT VALID: {lost} records were overwritten before they were read");
@@ -423,7 +644,47 @@ pub(crate) fn verdict(rows: &[Row], sent: u64, counts: &Counts, feed: &Feed) -> 
         };
         return format!("# NOT VALID: the gate was never asked: {cause}");
     }
-    "# valid".to_owned()
+    plan_verdict(rows, calls).unwrap_or_else(|| "# valid".to_owned())
+}
+
+/// The reasons the join of rows to cover calls cannot be trusted. Every
+/// cover call that returned must be one composed row (a call whose frame
+/// was not sent, or a call that panicked, breaks the count), each row must
+/// be sent under its call's policy (`policy_differs`), and a held or stood
+/// frame must keep the cover's contract.
+fn plan_verdict(rows: &[Row], calls: &Calls) -> Option<String> {
+    let count = |test: fn(&Row) -> bool| rows.iter().filter(|row| test(row)).count();
+    if calls.overflow > 0 {
+        return Some("# NOT VALID: the compose table overflowed".to_owned());
+    }
+    let composed = count(Row::composed) as u64;
+    if composed != calls.returned || calls.returned != calls.entered {
+        return Some(format!(
+            "# NOT VALID: {composed} composed rows for {} cover calls ({} begun)",
+            calls.returned, calls.entered
+        ));
+    }
+    let unmarked = count(|row| row.joined == Joined::Unknown);
+    if unmarked > 0 {
+        return Some(format!(
+            "# NOT VALID: {unmarked} composed rows carry no readable mark"
+        ));
+    }
+    let differs = count(|row| row.policy_differs);
+    if differs > 0 {
+        return Some(format!(
+            "# NOT VALID: {differs} rows were sent under another policy than their cover call's"
+        ));
+    }
+    if count(|row| row.held_own) > 0 {
+        return Some("# NOT VALID: a held frame shows its own capture frame".to_owned());
+    }
+    let unasked = count(stood_unasked);
+    (unasked > 0).then(|| format!("# NOT VALID: {unasked} rows stood without a stand asked"))
+}
+
+fn stood_unasked(row: &Row) -> bool {
+    row.kind == Kind::Stood && row.stand_asked == Some(false)
 }
 
 /// What the feeder measured.
@@ -456,6 +717,9 @@ pub(crate) struct Totals<'a> {
     pub(crate) copies: Copies,
     pub(crate) counts: Counts,
     pub(crate) stopped: Option<StageError>,
+    pub(crate) calls: Calls,
+    /// Gate verdicts the table had no room for.
+    pub(crate) verdicts_unrecorded: u64,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -463,13 +727,12 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let count = |kind: Kind| run.rows.iter().filter(|row| row.kind == kind).count();
     let _ = writeln!(
         out,
-        "# sends {}: again {}, live {}, stood {}, kept {}, solid {}, neutral {}, whole {}, lost {}, ? {}",
+        "# sends {}: again {}, live {}, stood {}, kept {}, neutral {}, whole {}, lost {}, ? {}",
         run.rows.len(),
         count(Kind::Again),
         count(Kind::Live),
         count(Kind::Stood),
         count(Kind::Kept),
-        count(Kind::Solid),
         count(Kind::Neutral),
         count(Kind::Whole),
         count(Kind::Lost),
@@ -478,6 +741,7 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     feed_totals(out, &run.feed);
     status_totals(out, &run.status);
     counts_totals(out, run);
+    plan_totals(out, run.rows, &run.calls);
     if let Some(warning) = landmark_warning(&run.counts) {
         let _ = writeln!(out, "{warning}");
     }
@@ -487,7 +751,13 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let _ = writeln!(
         out,
         "{}",
-        verdict(run.rows, run.status.sent, &run.counts, &run.feed)
+        verdict(
+            run.rows,
+            run.status.sent,
+            &run.counts,
+            &run.feed,
+            &run.calls
+        )
     );
 }
 
@@ -535,8 +805,8 @@ fn counts_totals(out: &mut String, run: &Totals<'_>) {
     );
     let _ = writeln!(
         out,
-        "# gate: asked {}, ready {}, ready_to_start {}",
-        counts.gate_calls, counts.gate_ready, counts.gate_ready_to_start
+        "# gate: asked {}, ready {}, ready_to_start {}, verdicts unrecorded {}",
+        counts.gate_calls, counts.gate_ready, counts.gate_ready_to_start, run.verdicts_unrecorded
     );
     let _ = writeln!(
         out,
@@ -549,11 +819,58 @@ fn counts_totals(out: &mut String, run: &Totals<'_>) {
     );
 }
 
+/// The corners, the cover calls, and the plans against what was shown.
+fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls) {
+    let count = |test: &dyn Fn(&Row) -> bool| rows.iter().filter(|row| test(row)).count();
+    let read = |n: u8| {
+        count(&|row| match row.corners {
+            Some(Corners::Index { readable, .. }) => readable == n,
+            Some(Corners::Unreadable) => n == 0,
+            None | Some(Corners::Disagree) => false,
+        })
+    };
+    let _ = writeln!(
+        out,
+        "# corners read: 4 {}, 3 {}, 2 {}, 1 {}, 0 {}, disagree {}, unreadable frames {}",
+        read(4),
+        read(3),
+        read(2),
+        read(1),
+        read(0),
+        count(&|row| row.corners == Some(Corners::Disagree)),
+        count(&|row| row.unreadable_frame)
+    );
+    let _ = writeln!(
+        out,
+        "# cover calls: begun {}, returned {}, inner errors {}, overflow {}",
+        calls.entered, calls.returned, calls.inner_errors, calls.overflow
+    );
+    let covering = |row: &Row| {
+        matches!(
+            row.policy,
+            Some(PolicyOutput::Covered | PolicyOutput::Holding)
+        )
+    };
+    let _ = writeln!(
+        out,
+        "# plans: composed rows {}, unmarked {}, policy differs {}, stand asked and drawn live {}, stood without a stand asked {}, order rule differs {}",
+        count(&Row::composed),
+        count(&|row| row.joined == Joined::Unknown),
+        count(&|row| row.policy_differs),
+        count(&|row| covering(row) && row.kind == Kind::Live && row.stand_asked == Some(true)),
+        count(&stood_unasked),
+        count(&|row| row.order_differs)
+    );
+}
+
 #[cfg(test)]
 mod tests {
+    use garim_app::pipeline::Readiness;
     use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
 
     use super::*;
+    use crate::plan::{MOST_REGIONS, RegionPlan};
+    use crate::tag::{PATTERN, write_mark};
 
     const COVERED: PolicyOutput = PolicyOutput::Covered;
     const HOLDING: PolicyOutput = PolicyOutput::Holding;
@@ -563,32 +880,131 @@ mod tests {
         (0..frames).map(|i| i * 10_000_000 + 1).collect()
     }
 
-    fn sent(policy: PolicyOutput, tag: Option<u16>, seen_ms: u64) -> Record {
-        let mut corner = [0x80; CORNER];
+    /// Tags whose four corners carry `tag` (uniform where `None`) and
+    /// whose mark carries `mark`.
+    fn tags(tag: Option<u16>, mark: Option<u16>) -> Tags {
+        let mut corner = [0x80; PATTERN];
         if let Some(tag) = tag {
-            crate::tag::write(&mut corner, tag);
+            crate::tag::write_tags(&mut corner, 3, 1, tag);
         }
-        Some(Read {
+        let mut row = [0x80; 2 * PATTERN];
+        if let Some(mark) = mark {
+            write_mark(&mut row, mark);
+        }
+        Tags {
+            patterns: [corner; 4],
+            mark: *row[PATTERN..].first_chunk().unwrap(),
+        }
+    }
+
+    fn read(policy: PolicyOutput, tags: Tags, seen_ms: u64) -> Read {
+        Read {
             seen_at: Duration::from_millis(seen_ms),
             resent: false,
             policy,
             fallback: None,
-            corner,
-        })
+            tags: Some(tags),
+        }
     }
 
-    fn again(record: Record) -> Record {
-        record.map(|read| Read {
-            resent: true,
-            ..read
-        })
+    fn compose(sequence: u64, policy: PolicyOutput, planned: Option<u16>) -> Compose {
+        Compose {
+            sequence,
+            planned,
+            policy,
+            stand_asked: false,
+            regions: 0,
+            listed: [None; MOST_REGIONS],
+            inner_error: false,
+        }
     }
 
-    fn kinds(records: &[Record]) -> Vec<Kind> {
-        classify(records, &table(10))
-            .iter()
-            .map(|row| row.kind)
-            .collect()
+    /// Sent records and the cover calls behind them, built in order.
+    struct Run {
+        records: Vec<Record>,
+        composes: Vec<Compose>,
+        verdicts: Verdicts,
+        entered: u64,
+    }
+
+    impl Run {
+        fn new() -> Run {
+            Run {
+                records: Vec::new(),
+                composes: Vec::new(),
+                verdicts: Verdicts::with_frames(10),
+                entered: 0,
+            }
+        }
+
+        /// A composed row showing `tag`, planned for `planned`.
+        fn composed(&mut self, policy: PolicyOutput, tag: Option<u16>, planned: u16, seen: u64) {
+            let sequence = self.entered;
+            self.entered += 1;
+            self.composes.push(compose(sequence, policy, Some(planned)));
+            let mark = u16::try_from(sequence).ok();
+            self.records.push(Some(read(policy, tags(tag, mark), seen)));
+        }
+
+        /// A row no cover call made.
+        fn bare(&mut self, policy: PolicyOutput, fallback: Option<Fallback>, seen: u64) {
+            let mut sent = read(policy, tags(None, None), seen);
+            sent.fallback = fallback;
+            self.records.push(Some(sent));
+        }
+
+        fn again(&mut self) {
+            let last = self.records.last().cloned().flatten();
+            self.records.push(last.map(|read| Read {
+                resent: true,
+                ..read
+            }));
+        }
+
+        fn plans(&self) -> Plans<'_> {
+            Plans {
+                composes: &self.composes,
+                verdicts: &self.verdicts,
+                calls: self.calls(),
+            }
+        }
+
+        fn calls(&self) -> Calls {
+            Calls {
+                entered: self.entered,
+                returned: self.composes.len() as u64,
+                ..Calls::default()
+            }
+        }
+
+        fn rows(&self) -> Vec<Row> {
+            classify(&self.records, &table(10), &self.plans())
+        }
+
+        fn kinds(&self) -> Vec<Kind> {
+            self.rows().iter().map(|row| row.kind).collect()
+        }
+
+        fn line(&self, send: usize) -> String {
+            let rows = self.rows();
+            row_line(
+                send,
+                &self.records[send],
+                &rows[send],
+                &table(10),
+                &self.plans(),
+            )
+        }
+
+        fn verdict(&self) -> String {
+            verdict(
+                &self.rows(),
+                self.records.len() as u64,
+                &counts(1, 1, 0),
+                &fed(),
+                &self.calls(),
+            )
+        }
     }
 
     fn counts(gate_calls: u64, entered: u64, errors: u64) -> Counts {
@@ -611,169 +1027,400 @@ mod tests {
 
     #[test]
     fn a_frame_sent_again_is_again() {
-        let live = sent(COVERED, Some(0), 100);
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.again();
+        assert_eq!(run.kinds(), [Kind::Live, Kind::Again]);
+        assert_eq!(run.rows()[1].joined, Joined::Compose(0));
+    }
+
+    #[test]
+    fn a_row_is_stood_when_it_shows_another_frame_than_its_plans() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
+        run.composed(HOLDING, Some(1), 2, 120);
+        run.composed(FREEZE, Some(1), 3, 130);
+        // Sealed as Freeze, four uniform corners are not a solid fill (that
+        // is sealed as the whole-frame cover): a held frame whose tag does
+        // not read.
+        run.composed(FREEZE, None, 4, 140);
         assert_eq!(
-            kinds(&[live.clone(), again(live)]),
-            [Kind::Live, Kind::Again]
+            run.kinds(),
+            [
+                Kind::Live,
+                Kind::Live,
+                Kind::Stood,
+                Kind::Kept,
+                Kind::Unknown
+            ]
         );
+        let line = run.line(2);
+        assert_eq!((field(&line, 5), field(&line, 7)), ("1", "2"));
+        assert_eq!(run.rows()[4].tag, Tag::Unknown);
     }
 
     #[test]
-    fn a_stand_right_after_its_kept_frame_is_stood() {
-        let records = [
-            sent(COVERED, Some(0), 100),
-            sent(COVERED, Some(1), 110),
-            sent(HOLDING, Some(1), 120),
-        ];
-        assert_eq!(kinds(&records), [Kind::Live, Kind::Live, Kind::Stood]);
+    fn the_freezes_solid_fallback_is_a_whole_frame_row() {
+        let mut run = Run::new();
+        run.composed(SOLID_COVER, None, 4, 140);
+        run.composes[0].policy = FREEZE;
+        assert_eq!(run.kinds(), [Kind::Whole]);
+        assert_eq!(field(&run.line(0), 3), "face-not-found/cover-solid");
+        assert_eq!(run.verdict(), "# valid");
     }
 
     #[test]
-    fn a_stand_on_an_older_kept_frame_is_stood() {
-        let records = [
-            sent(COVERED, Some(0), 100),
-            sent(COVERED, Some(1), 110),
-            sent(COVERED, Some(2), 120),
-            sent(HOLDING, Some(0), 130),
-        ];
-        assert_eq!(kinds(&records)[3], Kind::Stood);
+    fn a_row_sent_under_another_policy_than_its_cover_calls_is_not_valid() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(HOLDING, Some(1), 1, 110);
+        run.composes[1].policy = COVERED;
+        run.again();
+        let differs: Vec<bool> = run.rows().iter().map(|row| row.policy_differs).collect();
+        // The resend is compared with its original's call too.
+        assert_eq!(differs, [false, true, true]);
+        assert_eq!(
+            run.verdict(),
+            "# NOT VALID: 2 rows were sent under another policy than their cover call's"
+        );
+        let mut text = String::new();
+        plan_totals(&mut text, &run.rows(), &run.calls());
+        assert!(text.contains("policy differs 2"), "{text}");
+    }
+
+    #[test]
+    fn the_order_rule_agrees_with_the_mark_on_an_ordinary_stand() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
+        run.composed(COVERED, Some(2), 2, 120);
+        run.composed(HOLDING, Some(0), 3, 130);
+        run.composes[3].stand_asked = true;
+        run.composed(COVERED, Some(4), 4, 140);
+        let rows = run.rows();
+        let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [Kind::Live, Kind::Live, Kind::Live, Kind::Stood, Kind::Live]
+        );
+        assert!(rows.iter().all(|row| !row.order_differs));
     }
 
     #[test]
     fn rising_tags_are_live() {
-        let records = [
-            sent(COVERED, Some(0), 100),
-            sent(HOLDING, Some(1), 110),
-            sent(PolicyOutput::NoPerson, Some(2), 120),
-            sent(COVERED, Some(4), 130),
-        ];
-        assert_eq!(kinds(&records), [Kind::Live; 4]);
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(HOLDING, Some(1), 1, 110);
+        run.composed(PolicyOutput::NoPerson, Some(2), 2, 120);
+        run.composed(COVERED, Some(4), 4, 130);
+        assert_eq!(run.kinds(), [Kind::Live; 4]);
+    }
+
+    #[test]
+    fn a_no_person_row_showing_another_frame_is_unknown() {
+        let mut run = Run::new();
+        run.composed(PolicyOutput::NoPerson, Some(2), 3, 120);
+        let show = PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs);
+        run.composed(show, Some(3), 4, 130);
+        assert_eq!(run.kinds(), [Kind::Unknown; 2]);
+    }
+
+    #[test]
+    fn a_held_frame_showing_its_own_capture_frame_is_not_valid() {
+        let mut run = Run::new();
+        run.composed(FREEZE, Some(3), 3, 130);
+        assert_eq!(run.kinds(), [Kind::Unknown]);
+        assert_eq!(
+            run.verdict(),
+            "# NOT VALID: a held frame shows its own capture frame"
+        );
+    }
+
+    #[test]
+    fn a_cover_failed_compose_is_a_neutral_row_never_live() {
+        let failed = Fallback::CoverFailed(StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        });
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        // Call 1 drew, then its frame was refilled neutral: no mark.
+        run.entered += 1;
+        run.composes.push(compose(1, COVERED, Some(1)));
+        run.bare(PolicyOutput::Neutral, Some(failed), 110);
+        run.composed(COVERED, Some(2), 2, 120);
+        let rows = run.rows();
+        assert_eq!(rows[1].kind, Kind::Neutral);
+        assert_eq!(rows[1].joined, Joined::Compose(1));
+        let line = run.line(1);
+        assert_eq!((field(&line, 2), field(&line, 7)), ("neutral", "1"));
+        assert_eq!(run.verdict(), "# valid");
     }
 
     #[test]
     fn a_neutral_and_a_whole_frame_row_have_no_tag() {
         let blur = PolicyOutput::FaceNotFound(FaceLostSetting::StrongBlur);
-        let records = [
-            sent(PolicyOutput::Neutral, Some(0), 100),
-            sent(blur, Some(1), 110),
-        ];
-        let rows = classify(&records, &table(10));
+        let mut run = Run::new();
+        run.bare(PolicyOutput::Neutral, None, 100);
+        run.composed(blur, Some(1), 1, 110);
+        let rows = run.rows();
         assert_eq!(rows[0].kind, Kind::Neutral);
         assert_eq!(rows[1].kind, Kind::Whole);
         assert!(rows.iter().all(|row| row.tag == Tag::None));
-        let line = row_line(1, &records[1], &rows[1], &table(10));
-        assert_eq!(field(&line, 5), "-");
-        assert_eq!(field(&line, 6), "-");
-    }
-
-    #[test]
-    fn a_freeze_row_with_a_uniform_corner_is_solid() {
-        let freeze = PolicyOutput::FaceNotFound(FaceLostSetting::Freeze);
-        let records = [sent(freeze, None, 100), sent(freeze, Some(3), 110)];
-        let rows = classify(&records, &table(10));
-        assert_eq!((rows[0].kind, rows[0].tag), (Kind::Solid, Tag::None));
-        assert_eq!((rows[1].kind, rows[1].tag), (Kind::Kept, Tag::Index(3)));
+        let line = run.line(1);
+        assert_eq!((field(&line, 5), field(&line, 6)), ("-", "-"));
+        assert_eq!((field(&line, 7), field(&line, 8)), ("1", "-"));
+        let line = run.line(0);
+        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 6]);
     }
 
     #[test]
     fn a_tag_of_an_undelivered_or_skipped_index_is_unknown() {
         let mut delivered = table(10);
         delivered[5] = 0;
-        let records = [
-            sent(COVERED, Some(5), 100),
-            sent(COVERED, Some(99), 110),
-            sent(COVERED, None, 120),
-        ];
-        let rows = classify(&records, &delivered);
+        let mut run = Run::new();
+        run.composed(COVERED, Some(5), 5, 100);
+        run.composed(COVERED, Some(99), 99, 110);
+        run.composed(COVERED, None, 1, 120);
+        let rows = classify(&run.records, &delivered, &run.plans());
         for row in &rows {
             assert_eq!((row.kind, row.tag), (Kind::Unknown, Tag::Unknown));
         }
-        assert_eq!(
-            field(&row_line(0, &records[0], &rows[0], &delivered), 5),
-            "?"
-        );
+        let line = row_line(0, &run.records[0], &rows[0], &delivered, &run.plans());
+        assert_eq!(field(&line, 5), "?");
     }
 
     #[test]
     fn an_overwritten_record_is_lost_and_the_run_is_not_valid() {
-        let records = [sent(COVERED, Some(0), 100), None];
-        let rows = classify(&records, &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.records.push(None);
+        let rows = run.rows();
         assert_eq!(rows[1].kind, Kind::Lost);
+        let line = run.line(1);
+        assert_eq!(field(&line, 2), "lost");
+        assert_eq!(line.split('\t').count(), 13);
         assert_eq!(
-            field(&row_line(1, &records[1], &rows[1], &table(10)), 2),
-            "lost"
-        );
-        assert_eq!(
-            verdict(&rows, 2, &counts(1, 1, 0), &fed()),
+            run.verdict(),
             "# NOT VALID: 1 records were overwritten before they were read"
         );
     }
 
     #[test]
     fn an_unreadable_frame_or_no_delivery_makes_the_run_not_valid() {
-        let rows = classify(&[sent(COVERED, Some(0), 100)], &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
         let unreadable = Feed {
             unreadable: 2,
             ..fed()
         };
+        let rows = run.rows();
         assert_eq!(
-            verdict(&rows, 1, &counts(1, 1, 0), &unreadable),
+            verdict(&rows, 1, &counts(1, 1, 0), &unreadable, &run.calls()),
             "# NOT VALID: 2 frame files could not be read during the run"
         );
-        let rows = classify(&[sent(PolicyOutput::Neutral, None, 100)], &table(10));
+        let mut run = Run::new();
+        run.bare(PolicyOutput::Neutral, None, 100);
+        let rows = run.rows();
+        let none = Calls::default();
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0), &Feed::default()),
+            verdict(&rows, 1, &counts(0, 0, 0), &Feed::default(), &none),
             "# NOT VALID: no frame was delivered"
         );
-        assert_eq!(verdict(&rows, 1, &counts(0, 0, 0), &fed()), "# valid");
+        assert_eq!(
+            verdict(&rows, 1, &counts(0, 0, 0), &fed(), &none),
+            "# valid"
+        );
+    }
+
+    #[test]
+    fn a_frame_of_another_length_is_unknown_and_counted() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        if let Some(Some(read)) = run.records.last_mut() {
+            read.tags = None;
+        }
+        let rows = run.rows();
+        assert_eq!(rows[0].kind, Kind::Unknown);
+        assert!(rows[0].unreadable_frame);
     }
 
     #[test]
     fn a_tag_delivered_after_the_send_was_seen_is_unknown() {
-        let early = [sent(COVERED, Some(5), 40)];
-        let rows = classify(&early, &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(5), 5, 40);
+        let rows = run.rows();
         assert_eq!((rows[0].kind, rows[0].tag), (Kind::Unknown, Tag::Unknown));
-        let at_delivery = [sent(COVERED, Some(5), 50)];
-        assert_eq!(classify(&at_delivery, &table(10))[0].tag, Tag::Index(5));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(5), 5, 50);
+        assert_eq!(run.rows()[0].tag, Tag::Index(5));
     }
 
     #[test]
     fn the_age_is_seen_minus_the_shown_frames_delivery() {
-        let records = [sent(COVERED, Some(2), 35)];
-        let rows = classify(&records, &table(10));
-        let line = row_line(0, &records[0], &rows[0], &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(2), 2, 35);
+        let line = run.line(0);
         assert_eq!(field(&line, 1), "35.0");
         assert_eq!(field(&line, 6), "15.0");
     }
 
     #[test]
     fn rows_after_the_last_live_row_are_trailing() {
-        let records = [
-            sent(COVERED, Some(0), 100),
-            sent(COVERED, Some(1), 110),
-            sent(PolicyOutput::Neutral, None, 120),
-            again(sent(COVERED, Some(1), 130)),
-        ];
-        let trailing: Vec<bool> = classify(&records, &table(10))
-            .iter()
-            .map(|row| row.trailing)
-            .collect();
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
+        run.bare(PolicyOutput::Neutral, None, 120);
+        run.again();
+        let trailing: Vec<bool> = run.rows().iter().map(|row| row.trailing).collect();
         assert_eq!(trailing, [false, false, true, true]);
     }
 
     #[test]
     fn the_last_frames_own_live_row_is_not_trailing() {
-        let records = [sent(COVERED, Some(0), 100), sent(COVERED, Some(9), 200)];
-        let rows = classify(&records, &table(10));
-        assert!(rows.iter().all(|row| !row.trailing));
-        assert_eq!(
-            field(&row_line(1, &records[1], &rows[1], &table(10)), 7),
-            "-"
-        );
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(9), 9, 200);
+        assert!(run.rows().iter().all(|row| !row.trailing));
+        assert_eq!(field(&run.line(1), 12), "-");
     }
 
     #[test]
-    fn the_header_names_the_inexact_facts_and_no_path() {
+    fn a_row_prints_its_plan_exactly() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(2), 2, 100);
+        let region = |track, draw| Some(RegionPlan { track, draw });
+        run.composes[0] = Compose {
+            stand_asked: true,
+            regions: 5,
+            listed: [
+                region(Some(3), Draw::Mask),
+                region(None, Draw::Blur),
+                region(Some(4), Draw::AsStyle),
+                region(Some(5), Draw::Mask),
+            ],
+            ..run.composes[0]
+        };
+        let answer = |ready, ready_to_start| Readiness {
+            ready,
+            ready_to_start,
+        };
+        run.verdicts.record(2, 3, answer(true, true));
+        run.verdicts.record(2, 5, answer(false, false));
+        // A verdict in another frame than the planned one is not printed.
+        run.verdicts.record(1, 4, answer(true, true));
+        assert_eq!(
+            run.line(0),
+            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask:ready,-:blur,4:style,5:mask:no,+1\t-"
+        );
+        run.verdicts = Verdicts::with_frames(10);
+        run.verdicts.record(2, 4, answer(true, false));
+        assert!(run.line(0).contains("4:style:keep"));
+        run.composes[0].regions = 0;
+        run.composes[0].listed = [None; MOST_REGIONS];
+        assert_eq!(field(&run.line(0), 11), "none");
+    }
+
+    #[test]
+    fn a_two_face_row_puts_each_verdict_on_its_own_track() {
+        let mut run = Run::new();
+        run.composed(HOLDING, Some(1), 1, 100);
+        let region = |track, draw| Some(RegionPlan { track, draw });
+        run.composes[0].regions = 3;
+        run.composes[0].listed = [
+            region(Some(7), Draw::Mask),
+            region(Some(8), Draw::Mask),
+            region(None, Draw::Blur),
+            None,
+        ];
+        let answer = |ready, ready_to_start| Readiness {
+            ready,
+            ready_to_start,
+        };
+        run.verdicts.record(1, 8, answer(false, false));
+        run.verdicts.record(1, 7, answer(true, true));
+        run.verdicts.record(0, 9, answer(true, true));
+        assert_eq!(field(&run.line(0), 11), "7:mask:ready,8:mask:no,-:blur");
+    }
+
+    #[test]
+    fn the_order_rule_and_the_mark_rule_are_compared_in_the_totals() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        // Stood by the mark (planned 2, shows 1); live by the order rule
+        // (1 is above the highest live tag, 0).
+        run.composed(COVERED, Some(1), 2, 120);
+        run.composes[1].stand_asked = true;
+        let rows = run.rows();
+        assert_eq!(rows[1].kind, Kind::Stood);
+        assert!(rows[1].order_differs);
+        let mut text = String::new();
+        plan_totals(&mut text, &rows, &run.calls());
+        assert!(text.contains("order rule differs 1"), "{text}");
+        assert!(text.contains("# corners read: 4 2, 3 0"), "{text}");
+        assert_eq!(run.verdict(), "# valid");
+    }
+
+    #[test]
+    fn each_reason_the_join_cannot_be_trusted_makes_the_run_not_valid() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
+        let check = |run: &Run, calls: Calls, expected: &str| {
+            let rows = run.rows();
+            assert_eq!(
+                verdict(&rows, rows.len() as u64, &counts(1, 1, 0), &fed(), &calls),
+                expected
+            );
+        };
+        // A composed frame that was never sent (status not_sent).
+        let not_sent = Calls {
+            entered: 3,
+            returned: 3,
+            ..run.calls()
+        };
+        check(
+            &run,
+            not_sent,
+            "# NOT VALID: 2 composed rows for 3 cover calls (3 begun)",
+        );
+        // A cover call that panicked.
+        let panicked = Calls {
+            entered: 3,
+            ..run.calls()
+        };
+        check(
+            &run,
+            panicked,
+            "# NOT VALID: 2 composed rows for 2 cover calls (3 begun)",
+        );
+        let overflow = Calls {
+            overflow: 1,
+            ..run.calls()
+        };
+        check(&run, overflow, "# NOT VALID: the compose table overflowed");
+        let mut unmarked = Run::new();
+        unmarked.composed(COVERED, Some(0), 0, 100);
+        if let Some(Some(read)) = unmarked.records.last_mut() {
+            read.tags = Some(tags(Some(0), None));
+        }
+        check(
+            &unmarked,
+            unmarked.calls(),
+            "# NOT VALID: 1 composed rows carry no readable mark",
+        );
+        let mut unasked = Run::new();
+        unasked.composed(COVERED, Some(0), 0, 100);
+        unasked.composed(COVERED, Some(0), 1, 110);
+        check(
+            &unasked,
+            unasked.calls(),
+            "# NOT VALID: 1 rows stood without a stand asked",
+        );
+    }
+
+    fn header_text() -> String {
         let options = crate::args::Options {
             library: "/lib/onnxruntime.dylib".into(),
             model: "/models/yunet.onnx".into(),
@@ -796,6 +1443,12 @@ mod tests {
                 debug: true,
             },
         );
+        text
+    }
+
+    #[test]
+    fn the_header_names_the_inexact_facts_and_no_path() {
+        let text = header_text();
         assert!(text.lines().all(|line| line.starts_with('#')));
         assert!(
             text.lines()
@@ -807,32 +1460,52 @@ mod tests {
             .lines()
             .filter(|line| line.starts_with("# inexact:"))
             .count();
-        assert_eq!(inexact, 5);
+        assert_eq!(inexact, 3);
         for fact in [
-            "# inexact: stood is inferred from the tag",
             "# inexact: late at the take is not recorded",
             "# inexact: seen_ms is when the reader saw the send",
-            "# inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live",
-            "# inexact: a held frame whose corner a region blurred can read solid",
+            "# inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen\n",
             "# trailing: sent after the last live row; a stand that ends the clip is marked trailing too",
         ] {
             assert!(text.contains(fact), "{fact}");
         }
+        assert!(!text.contains("stood is inferred from the tag"));
+        assert!(!text.contains("can read solid"));
+        assert!(!text.contains("sent as the late neutral frame"));
         assert!(text.contains("mask hold: forced on (development)"));
         assert!(!text.contains('/'), "{text}");
         assert!(!text.contains("person-name"));
     }
 
     #[test]
+    fn the_header_says_what_is_exact_and_names_the_mark() {
+        let text = header_text();
+        for fact in [
+            "# exact for composed rows: planned, stood (unless all four corners are covered: kind ?)",
+            "in its four corners, three pixels each, 12 pixels in all (the tag)",
+            "in pixels 3 to 5 of its first row (the mark)",
+            "the preview picture would show it",
+            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect one atomic store; per gate call one short lock",
+            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
+        ] {
+            assert!(text.contains(fact), "{fact}");
+        }
+    }
+
+    #[test]
     fn a_run_whose_gate_was_never_asked_is_not_valid() {
-        let rows = classify(&[sent(COVERED, Some(0), 100)], &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        let calls = run.calls();
         let never = "# NOT VALID: the gate was never asked";
+        let verdict_of = |counts: &Counts| verdict(&rows, 1, counts, &fed(), &calls);
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0), &fed()),
+            verdict_of(&counts(0, 0, 0)),
             format!("{never}: the landmark model never ran")
         );
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 5, 5), &fed()),
+            verdict_of(&counts(0, 5, 5)),
             format!("{never}: every landmark run failed")
         );
         let panicked = Counts {
@@ -840,25 +1513,30 @@ mod tests {
             ..counts(0, 5, 0)
         };
         assert_eq!(
-            verdict(&rows, 1, &panicked, &fed()),
+            verdict_of(&panicked),
             format!("{never}: every landmark run failed")
         );
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 5, 0), &fed()),
+            verdict_of(&counts(0, 5, 0)),
             format!("{never}: the landmark model found no face")
         );
-        assert_eq!(verdict(&rows, 1, &counts(1, 5, 0), &fed()), "# valid");
-        let whole = sent(PolicyOutput::Neutral, None, 100);
-        let rows = classify(&[whole], &table(10));
-        assert_eq!(verdict(&rows, 1, &counts(0, 0, 0), &fed()), "# valid");
+        assert_eq!(verdict_of(&counts(1, 5, 0)), "# valid");
+        let mut neutral = Run::new();
+        neutral.bare(PolicyOutput::Neutral, None, 100);
+        let rows = neutral.rows();
+        assert_eq!(
+            verdict(&rows, 1, &counts(0, 0, 0), &fed(), &neutral.calls()),
+            "# valid"
+        );
     }
 
     #[test]
     fn rows_fewer_than_the_status_sent_count_make_the_run_not_valid() {
-        let records = [sent(COVERED, Some(0), 100), sent(COVERED, Some(1), 110)];
-        let rows = classify(&records, &table(10));
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        run.composed(COVERED, Some(1), 1, 110);
         assert_eq!(
-            verdict(&rows, 3, &counts(1, 1, 0), &fed()),
+            verdict(&run.rows(), 3, &counts(1, 1, 0), &fed(), &run.calls()),
             "# NOT VALID: 2 rows for 3 sends"
         );
     }
