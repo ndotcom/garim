@@ -415,7 +415,7 @@ mod tests {
             sequence,
             planned,
             policy: PolicyOutput::Covered,
-            stand_asked: false,
+            stand: None,
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,

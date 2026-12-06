@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use garim_app::pipeline::Readiness;
 use garim_core::{
     CoverInput, FaceTrack, Fallback, Frame, Observation, PolicyOutput, RegionDraw, Slot,
+    StandRequest,
 };
 use garim_vision::{CropSource, MAX_FOLLOWED};
 
@@ -60,8 +61,9 @@ pub(crate) struct Compose {
     /// not read.
     pub(crate) planned: Option<u16>,
     pub(crate) policy: PolicyOutput,
-    /// The plan carried a stand request.
-    pub(crate) stand_asked: bool,
+    /// The plan's stand request, if it carried one: `Copy`, kept in the
+    /// record as the cover was handed it, on the capture clock.
+    pub(crate) stand: Option<StandRequest>,
     /// Every region of the plan, saturating.
     pub(crate) regions: u8,
     pub(crate) listed: [Option<RegionPlan>; MOST_REGIONS],
@@ -102,7 +104,7 @@ pub(crate) fn compose_of(input: &CoverInput<'_>, sequence: u64) -> Compose {
         sequence,
         planned: index_of(&input.frame()),
         policy: input.policy(),
-        stand_asked: input.stand().is_some(),
+        stand: input.stand(),
         regions: u8::try_from(regions.len()).unwrap_or(u8::MAX),
         listed,
         inner_error: false,
@@ -643,7 +645,7 @@ mod tests {
             sequence,
             planned: u16::try_from(sequence).ok(),
             policy: COVERED,
-            stand_asked: false,
+            stand: None,
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,

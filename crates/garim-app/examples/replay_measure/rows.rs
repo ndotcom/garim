@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use garim_app::pipeline::{Limits, Status};
 use garim_core::{
-    CaptureErrorKind, FaceLostSetting, Fallback, PolicyOutput, Recovery, Slot, Stage, StageError,
-    WholeFrameFill,
+    CaptureErrorKind, CaptureTime, FaceLostSetting, Fallback, PolicyOutput, Recovery, Slot, Stage,
+    StageError, WholeFrameFill,
 };
 use garim_vision::CropSource;
 
@@ -24,6 +24,7 @@ use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
 use crate::fault::{Fault, FaultPlan, FaultReport, Injected};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
 use crate::plan::{Calls, Compose, Crops, Draw, Joined, RowFacts, Verdicts, join};
+use crate::stands::{StandFacts, stand_totals};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
 
 /// What the reader kept of one sent frame it could read: the record's
@@ -244,7 +245,7 @@ fn row_of(
         trailing: false,
         corners,
         joined,
-        stand_asked: compose.map(|compose| compose.stand_asked),
+        stand_asked: compose.map(|compose| compose.stand.is_some()),
         order_differs: covering
             && marked
             && by_order.is_some_and(|stood| stood != (kind == Kind::Stood)),
@@ -318,7 +319,7 @@ fn stood_by_order(policy: PolicyOutput, tag: Tag, highest_live: &mut Option<u16>
     Some(false)
 }
 
-fn kind_word(kind: Kind) -> &'static str {
+pub(crate) fn kind_word(kind: Kind) -> &'static str {
     match kind {
         Kind::Again => "again",
         Kind::Lost => "lost",
@@ -459,7 +460,7 @@ fn corners_word(corners: Option<Corners>) -> String {
 
 /// planned, stand, regions and plans: `-` for a send no cover call made,
 /// `?` for one whose call cannot be told.
-fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
+pub(crate) fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
     let compose = match joined {
         Joined::None => return ["-"; 4].map(str::to_owned),
         Joined::Unknown => None,
@@ -472,7 +473,7 @@ fn plan_columns(joined: Joined, plans: &Plans<'_>) -> [String; 4] {
         compose
             .planned
             .map_or("?".to_owned(), |index| index.to_string()),
-        if compose.stand_asked { "1" } else { "0" }.to_owned(),
+        if compose.stand.is_some() { "1" } else { "0" }.to_owned(),
         compose.regions.to_string(),
         plans_text(compose, plans.verdicts),
     ]
@@ -670,14 +671,20 @@ const CAVEATS: &str = "\
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
 # the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
-# a capture timeout makes the policy drop the hold and every face's mask state; it fires when the next delivery comes more than the capture timeout after the inference thread finished the frame before, and once more for each further capture timeout
+# a capture timeout makes the policy drop the hold and every face's mask state; a frame with no face detected or held plans neutral for one grace period from the next processed frame; it fires when the next delivery comes more than the capture timeout after the inference thread finished the frame before, and once more for each further capture timeout
 # capture timeouts before the first delivery come from the tool's start, and those after the last delivery from the tool's end wait (the capture stays open), not from the clip
 # a neutral row with no fallback has one of these causes, which the row does not tell apart: start-up; the neutral owed after a new feed or after a send error; a pair too old when taken; the end of a hold at the hold bound; the wait timing out at the output limit; a capture timeout, a capture error, the closed feed; a cover that cannot be built or is in back-off; only a frame that turned late while drawn is named (cover-failed/output/retry)
 # a neutral row the policy planned prints neutral-policy; a plan that compose refused prints its own word; neither is in this list
-# plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
+# plans column: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
 # detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
 # the slot and the crop's source are printed with no flag: mask1 or mask2 stands where the word mask stood, and the source is a last word on a region whose track the gate was asked about; nothing else in a row changed with them
+# stand lines: one line per stand that sent a kept frame: consecutive stood rows that show one kept frame, again and lost rows skipped; a lost row is skipped, so it can hide the row that ended a stand; any other row ends the line, a neutral row too even when the policy stands on; a ? row whose plan asked a stand ends it and is counted (stand rows whose kept frame did not read); a stand drawn from start to finish has no line (its rows are counted on the plans line as stand asked and drawn live)
+# why a stand ended is read from the row after it, not proven: trust back (the face masked again with a ready verdict) ends a stand only after the minimum stand of 300 ms from its first frame; the bound is counted from the last live frame before the stand, 11 s while one face is masked or trusted and 1 s with more; a track is gone only past its grace; a neutral cause, a capture timeout, face-not-found and no-person also end a stand; two stands with no live row sent between them read as one line
+# then send <c>: that row's kind, policy, stand flag and plans; a live row with stand 1 after a stand: the kept frame no longer fitted and the policy's stand goes on, drawn (the cover, once it draws a request plan, draws every request plan until a live one arrives)
+# faces: drawn mask in this row, or drawn mask in the last live row before the stand and still present; this is the policy's count unless a live plan was not sent or a held face lost its track id
+# after send <p> at <ms>: the last live frame sent before the stand (a live row whose plan asked a stand is not one), and its frame's capture time in ms since the run's start; the policy counts its bound from its last live plan, which is this frame or a later one that was not sent, so a stand may run past <p>'s capture time plus the bound, never end before it
+# not before: the stand request's time on the stand's first and last row, in ms since the run's start on the capture clock, <0 before it, - for a plan without a request; the policy moves it on almost every frame of a stand
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
 ";
 
@@ -918,6 +925,12 @@ pub(crate) struct Totals<'a> {
     /// Frames in the clip.
     pub(crate) clip_frames: usize,
     pub(crate) faults: &'a FaultReport,
+    /// What the stand lines read beside the rows and the cover calls.
+    pub(crate) records: &'a [Record],
+    pub(crate) delivered: &'a [u64],
+    pub(crate) verdicts: &'a Verdicts,
+    /// The run's start on the capture clock.
+    pub(crate) t0: CaptureTime,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -949,6 +962,8 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     let unsent_own = own_row_not_sent(run.rows, run.composes, run.first_sends, run.clip_frames);
     plan_totals(out, run.rows, &run.calls, unsent_own);
     frame_totals(out, &run.frames, &run.counts);
+    // Before the warnings and notes, which stay just above the load check.
+    run_stands(out, run);
     if let Some(warning) = landmark_warning(&run.counts) {
         let _ = writeln!(out, "{warning}");
     }
@@ -1219,10 +1234,31 @@ fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls, unsent_own: usize)
     );
 }
 
+/// The stand lines of a run's totals (`stands.rs`).
+fn run_stands(out: &mut String, run: &Totals<'_>) {
+    let plans = Plans {
+        composes: run.composes,
+        verdicts: run.verdicts,
+        calls: run.calls,
+    };
+    stand_totals(
+        out,
+        &StandFacts {
+            rows: run.rows,
+            records: run.records,
+            delivered: run.delivered,
+            plans: &plans,
+            t0: run.t0,
+        },
+    );
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use garim_app::pipeline::Readiness;
-    use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Slot, Stage, StageError};
+    use garim_core::{
+        FaceLostSetting, PolicyOutput, Recovery, Slot, Stage, StageError, StandRequest,
+    };
     use garim_vision::CropSource;
 
     use super::*;
@@ -1233,9 +1269,13 @@ mod tests {
 
     const COVERED: PolicyOutput = PolicyOutput::Covered;
     const HOLDING: PolicyOutput = PolicyOutput::Holding;
+    /// A stand request whose time does not matter to the test.
+    const ASKED: Option<StandRequest> = Some(StandRequest {
+        not_before: CaptureTime::from_duration(Duration::ZERO),
+    });
 
     /// Frame `i` delivered at `i` x 10 ms after the run's start.
-    fn table(frames: u64) -> Vec<u64> {
+    pub(crate) fn table(frames: u64) -> Vec<u64> {
         (0..frames).map(|i| i * 10_000_000 + 1).collect()
     }
 
@@ -1271,23 +1311,24 @@ mod tests {
             sequence,
             planned,
             policy,
-            stand_asked: false,
+            stand: None,
             regions: 0,
             listed: [None; MOST_REGIONS],
             inner_error: false,
         }
     }
 
-    /// Sent records and the cover calls behind them, built in order.
-    struct Run {
-        records: Vec<Record>,
-        composes: Vec<Compose>,
+    /// Sent records and the cover calls behind them, built in order; the
+    /// stand tests (`stands.rs`) build on it too.
+    pub(crate) struct Run {
+        pub(crate) records: Vec<Record>,
+        pub(crate) composes: Vec<Compose>,
         verdicts: Verdicts,
         entered: u64,
     }
 
     impl Run {
-        fn new() -> Run {
+        pub(crate) fn new() -> Run {
             Run {
                 records: Vec::new(),
                 composes: Vec::new(),
@@ -1297,7 +1338,13 @@ mod tests {
         }
 
         /// A composed row showing `tag`, planned for `planned`.
-        fn composed(&mut self, policy: PolicyOutput, tag: Option<u16>, planned: u16, seen: u64) {
+        pub(crate) fn composed(
+            &mut self,
+            policy: PolicyOutput,
+            tag: Option<u16>,
+            planned: u16,
+            seen: u64,
+        ) {
             let sequence = self.entered;
             self.entered += 1;
             self.composes.push(compose(sequence, policy, Some(planned)));
@@ -1306,13 +1353,13 @@ mod tests {
         }
 
         /// A row no cover call made.
-        fn bare(&mut self, policy: PolicyOutput, fallback: Option<Fallback>, seen: u64) {
+        pub(crate) fn bare(&mut self, policy: PolicyOutput, fallback: Option<Fallback>, seen: u64) {
             let mut sent = read(policy, tags(None, None), seen);
             sent.fallback = fallback;
             self.records.push(Some(sent));
         }
 
-        fn again(&mut self) {
+        pub(crate) fn again(&mut self) {
             let last = self.records.last().cloned().flatten();
             self.records.push(last.map(|read| Read {
                 resent: true,
@@ -1320,7 +1367,7 @@ mod tests {
             }));
         }
 
-        fn plans(&self) -> Plans<'_> {
+        pub(crate) fn plans(&self) -> Plans<'_> {
             Plans {
                 composes: &self.composes,
                 verdicts: &self.verdicts,
@@ -1336,7 +1383,7 @@ mod tests {
             }
         }
 
-        fn rows(&self) -> Vec<Row> {
+        pub(crate) fn rows(&self) -> Vec<Row> {
             classify(&self.records, &table(10), &self.plans())
         }
 
@@ -1500,7 +1547,7 @@ mod tests {
         run.composed(COVERED, Some(1), 1, 110);
         run.composed(COVERED, Some(2), 2, 120);
         run.composed(HOLDING, Some(0), 3, 130);
-        run.composes[3].stand_asked = true;
+        run.composes[3].stand = ASKED;
         run.composed(COVERED, Some(4), 4, 140);
         let rows = run.rows();
         let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
@@ -1717,7 +1764,7 @@ mod tests {
         run.composed(COVERED, Some(2), 2, 100);
         let region = |track, draw| Some(RegionPlan { track, draw });
         run.composes[0] = Compose {
-            stand_asked: true,
+            stand: ASKED,
             regions: 5,
             listed: [
                 region(Some(3), Draw::Mask(Slot::First)),
@@ -1845,7 +1892,7 @@ mod tests {
     fn the_header_explains_the_slot_and_the_crops_source() {
         let text = header_text();
         for fact in [
-            "# plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region",
+            "# plans column: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region",
             "# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed",
             "# detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed",
             "printed only where the gate was asked",
@@ -1864,7 +1911,7 @@ mod tests {
         // Stood by the mark (planned 2, shows 1); live by the order rule
         // (1 is above the highest live tag, 0).
         run.composed(COVERED, Some(1), 2, 120);
-        run.composes[1].stand_asked = true;
+        run.composes[1].stand = ASKED;
         let rows = run.rows();
         assert_eq!(rows[1].kind, Kind::Stood);
         assert!(rows[1].order_differs);
@@ -1954,12 +2001,12 @@ mod tests {
         run.bare(PolicyOutput::Neutral, Some(failed), 110);
         // A stand showing frame 1, whose own row was not sent: counted.
         run.composed(HOLDING, Some(1), 2, 120);
-        run.composes[2].stand_asked = true;
+        run.composes[2].stand = ASKED;
         // A freeze showing frame 5, which no cover call drew: counted.
         run.composed(FREEZE, Some(5), 3, 130);
         // A stand showing frame 0, whose own row was sent live: not counted.
         run.composed(HOLDING, Some(0), 4, 140);
-        run.composes[4].stand_asked = true;
+        run.composes[4].stand = ASKED;
         let rows = run.rows();
         let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
         assert_eq!(
@@ -2001,7 +2048,7 @@ mod tests {
         // Frame 1's own row was sent, but its four corners were covered.
         run.composed(COVERED, None, 1, 110);
         run.composed(HOLDING, Some(1), 2, 120);
-        run.composes[1].stand_asked = true;
+        run.composes[1].stand = ASKED;
         let rows = run.rows();
         assert_eq!((rows[0].kind, rows[1].kind), (Kind::Unknown, Kind::Stood));
         let first = first_sends(&rows, run.composes.len());
@@ -2166,6 +2213,7 @@ mod tests {
             lines[at..at + 4],
             [
                 "# a capture timeout makes the policy drop the hold and every face's mask state; \
+                 a frame with no face detected or held plans neutral for one grace period from the next processed frame; \
                  it fires when the next delivery comes more than the capture timeout after the inference thread \
                  finished the frame before, and once more for each further capture timeout",
                 "# capture timeouts before the first delivery come from the tool's start, and those after the last \
@@ -2646,6 +2694,80 @@ mod tests {
             policy_word(PolicyOutput::FaceNotFound(FaceLostSetting::ShowAsIs)),
             "face-not-found/show-as-is"
         );
+    }
+
+    #[test]
+    fn the_header_explains_the_stand_lines() {
+        let text = header_text().replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("# stand lines: one line"))
+            .unwrap();
+        assert_eq!(
+            lines[at..at + 6],
+            [
+                "# stand lines: one line per stand that sent a kept frame: consecutive stood rows that show one kept \
+                 frame, again and lost rows skipped; a lost row is skipped, so it can hide the row that ended a stand; \
+                 any other row ends the line, a neutral row too even when the policy stands on; a ? row whose plan \
+                 asked a stand ends it and is counted (stand rows whose kept frame did not read); a stand drawn from \
+                 start to finish has no line (its rows are counted on the plans line as stand asked and drawn live)",
+                "# why a stand ended is read from the row after it, not proven: trust back (the face masked again \
+                 with a ready verdict) ends a stand only after the minimum stand of 300 ms from its first frame; \
+                 the bound is counted from the last live frame before the stand, 11 s while one face is masked or \
+                 trusted and 1 s with more; a track is gone only past its grace; a neutral cause, a capture timeout, \
+                 face-not-found and no-person also end a stand; two stands with no live row sent between them read \
+                 as one line",
+                "# then send <c>: that row's kind, policy, stand flag and plans; a live row with stand 1 after a \
+                 stand: the kept frame no longer fitted and the policy's stand goes on, drawn (the cover, once it \
+                 draws a request plan, draws every request plan until a live one arrives)",
+                "# faces: drawn mask in this row, or drawn mask in the last live row before the stand and still \
+                 present; this is the policy's count unless a live plan was not sent or a held face lost its track id",
+                "# after send <p> at <ms>: the last live frame sent before the stand (a live row whose plan asked a \
+                 stand is not one), and its frame's capture time in ms since the run's start; the policy counts its bound from its last live plan, which is this \
+                 frame or a later one that was not sent, so a stand may run past <p>'s capture time plus the bound, \
+                 never end before it",
+                "# not before: the stand request's time on the stand's first and last row, in ms since the run's \
+                 start on the capture clock, <0 before it, - for a plan without a request; the policy moves it on \
+                 almost every frame of a stand",
+            ]
+        );
+    }
+
+    #[test]
+    fn no_header_line_begins_with_a_totals_prefix() {
+        // A reader keyed on a totals line's prefix must not take a header
+        // line for it; with a fault asked the fault caveats are in too.
+        let faults = FaultPlan {
+            cover: vec![5],
+            ..FaultPlan::default()
+        };
+        let text = header_of(Delays::default(), crate::LIMITS.output_limit, faults);
+        let text = text.replace("\r\n", "\n");
+        let prefixes = [
+            "# stand: ",
+            "# stands:",
+            "# capture timeouts:",
+            "# frame totals:",
+            "# crops:",
+            "# faults:",
+            "# plans:",
+            "# gate:",
+            "# landmarks:",
+            "# ring:",
+            "# status:",
+            "# feed:",
+            "# sends ",
+            "# delays slept:",
+            "# load check:",
+            "# corners read:",
+            "# cover calls:",
+        ];
+        for line in text.lines() {
+            for prefix in prefixes {
+                assert!(!line.starts_with(prefix), "{line}");
+            }
+        }
     }
 
     fn field(line: &str, index: usize) -> &str {
