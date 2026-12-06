@@ -688,7 +688,7 @@ const CAVEATS: &str = "\
 # inexact: late at the take is not recorded
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
-# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies timing on the ring line covers the ring copy only, and the totals count the extra status copies as cause waits
+# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies sum and max on the # ring: line time the frame copy only, and the # neutral causes: line counts the extra status copies as cause waits
 # disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call
 # a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
@@ -716,11 +716,11 @@ fn cause_column_lines(out: &mut String) {
     let _ = writeln!(
         out,
         "# cause column: a word is exact (the status copy the reader took for that row named that very sent frame); \
-         - on a neutral row with fallback - means the copy no longer held, or after {} copies more did not yet hold, \
+         - on a neutral row with no fallback means the copy no longer held, or after {} copies more did not yet hold, \
          that row's cause: unknown, never guessed; on every other row - is the only value; the totals' neutral causes \
-         come from the final status, not from the reader; with --frames a t line (t, a tab, seen_ms) follows the f \
-         lines for each row named capture-timeout, so the t lines can be fewer than the capture-timeout count when \
-         rows went unnamed",
+         come from the final status, not from the reader; the totals' capture-timeout rows named can be fewer than \
+         the capture-timeout count when rows went unnamed; with --frames each of them also gets a t line (t, a tab, \
+         seen_ms) after the f lines",
         crate::CAUSE_TRIES
     );
     out.push_str(
@@ -1093,8 +1093,8 @@ fn capture_timeouts_totals(out: &mut String, total: u64, at_last_delivery: Optio
 
 /// The final status's count of each cause (`counts`, in
 /// `NeutralCause::ALL`'s order), then how many of the bare neutral rows
-/// read have a cause word, the reader's extra status copies, and the number
-/// of `t` lines (rows named `capture-timeout`). A bare row is one sent for
+/// read have a cause word, the reader's extra status copies, and how many
+/// rows are named `capture-timeout` (each gets a `t` line under `--frames`). A bare row is one sent for
 /// the first time, neutral with no fallback: the frames the status counts
 /// by cause, so with no record overwritten the two totals agree.
 pub(crate) fn neutral_causes_line(
@@ -1118,7 +1118,7 @@ pub(crate) fn neutral_causes_line(
         .filter(|read| read.cause == Some(NeutralCause::CaptureTimeout))
         .count();
     format!(
-        "# neutral causes: {}; rows named {named} of {bare} bare neutral rows read; cause waits {cause_waits}; t lines {timeouts}",
+        "# neutral causes: {}; rows named {named} of {bare} bare neutral rows read; cause waits {cause_waits}; capture-timeout rows named {timeouts}",
         words.join(", ")
     )
 }
@@ -1794,7 +1794,7 @@ pub(crate) mod tests {
             neutral_causes_line(COUNTS, &run.records, 7),
             "# neutral causes: start-up 1, new-feed 2, after-send-error 3, too-old-output-limit 4, \
              too-old-hold-bound 5, hold-ended 6, no-pair-in-time 7, capture-timeout 8, capture-error 9, \
-             cover-unavailable 10; rows named 2 of 3 bare neutral rows read; cause waits 7; t lines 1"
+             cover-unavailable 10; rows named 2 of 3 bare neutral rows read; cause waits 7; capture-timeout rows named 1"
         );
     }
 
@@ -2438,11 +2438,11 @@ pub(crate) mod tests {
                 "# a neutral row the policy planned prints neutral-policy, and a plan that compose refused prints \
                  its own word: both have a fallback and no cause",
                 "# cause column: a word is exact (the status copy the reader took for that row named that very \
-                 sent frame); - on a neutral row with fallback - means the copy no longer held, or after 1000 \
+                 sent frame); - on a neutral row with no fallback means the copy no longer held, or after 1000 \
                  copies more did not yet hold, that row's cause: unknown, never guessed; on every other row - is \
-                 the only value; the totals' neutral causes come from the final status, not from the reader; with \
-                 --frames a t line (t, a tab, seen_ms) follows the f lines for each row named capture-timeout, so \
-                 the t lines can be fewer than the capture-timeout count when rows went unnamed",
+                 the only value; the totals' neutral causes come from the final status, not from the reader; the \
+                 totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went \
+                 unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines",
                 "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing",
             ]
         );
@@ -2462,7 +2462,7 @@ pub(crate) mod tests {
             "the preview picture would show it",
             "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call",
             "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing\n",
-            "# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies timing on the ring line covers the ring copy only, and the totals count the extra status copies as cause waits\n",
+            "# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies sum and max on the # ring: line time the frame copy only, and the # neutral causes: line counts the extra status copies as cause waits\n",
         ] {
             assert!(text.contains(fact), "{fact}");
         }

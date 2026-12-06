@@ -128,9 +128,10 @@
 //! `-` otherwise: exact or absent, never guessed. A `# neutral causes:`
 //! line after `# capture timeouts:` gives the final status's count of each
 //! cause, how many of the bare neutral rows read were named, the extra
-//! status copies (`cause waits`) and the number of `t` lines. With
-//! `--frames`, a `t` line (`t`, a tab, the row's `seen_ms`) follows the
-//! frame lines for each row named `capture-timeout`, in row order.
+//! status copies (`cause waits`) and how many rows were named
+//! `capture-timeout` (`capture-timeout rows named`). With `--frames`, each
+//! of those rows also gets a `t` line (`t`, a tab, the row's `seen_ms`)
+//! after the frame lines, in row order.
 //!
 //! The totals always print a `# stands:` line after the frame totals and
 //! before the warnings, the notes and the load check (`stands.rs`), then
@@ -336,7 +337,7 @@ Totals and the verdict follow, as # lines. The # capture timeouts: line
 gives the pipeline's count and how many came after the last delivery
 (from the tool's end wait, not from the clip). The # neutral causes:
 line gives the count of each cause, the bare neutral rows named, the
-extra status copies and the t lines. Before the load check,
+extra status copies and the capture-timeout rows named. Before the load check,
 # stands: <count>, stand rows whose kept frame did not read <n>, then
 per stand that sent a kept frame (consecutive stood
 rows on one kept frame; again and lost rows skipped, any other row ends it):
