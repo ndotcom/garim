@@ -2413,12 +2413,7 @@ impl Cover for WritesThenPanics {
         if frame.row(0).and_then(frame_number) != Some(self.on) {
             return self.inner.cover(input, out);
         }
-        for y in 0..HEIGHT {
-            if let (Some(from), Some(to)) = (frame.row(y), out.row_mut(y)) {
-                let len = from.len().min(to.len());
-                to[..len].copy_from_slice(&from[..len]);
-            }
-        }
+        copy_camera_rows(&frame, &mut out);
         panic!("scripted cover panic after writing the picture");
     }
 }
@@ -2915,6 +2910,93 @@ fn nothing_is_held_after_a_cover_panic() {
     assert!(is_neutral(&sent), "{sent:?}");
     assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
     assert!(!harness.next_resent().1, "a frame was sent again");
+    harness.detector.wait_held(3);
+    harness.detector.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(3));
+    assert!(covered(&sent, 3, face_a()), "{sent:?}");
+}
+
+/// What a draw of the cover returns in these tests. Only `Retry` is pinned:
+/// what a draw's `Restart` should do to the cover is not decided.
+const DRAW_FAILED: StageError = StageError {
+    stage: Stage::Render,
+    recovery: Recovery::Retry,
+};
+
+#[test]
+fn a_cover_that_fails_after_copying_the_camera_picture_sends_the_neutral_frame() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 3 {
+                CoverStep::CopyThenFail(DRAW_FAILED)
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..Setup::default()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    for n in 1..=2 {
+        let sent = harness.send(n, 100 * u64::from(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+    }
+    let builds = harness.cover.builds();
+    // The cover wrote frame 3's camera picture into the output before it
+    // failed: none of it may go out. The tag and pixel checks overlap
+    // `is_neutral` on purpose, so each part of the rule fails by name.
+    let sent = harness.send(3, 300);
+    assert_eq!(sent.fallback, Some(Fallback::CoverFailed(DRAW_FAILED)));
+    assert_ne!(frame_number(&sent.bytes), Some(3), "{sent:?}");
+    assert_eq!(bare_pixels(&sent, 3, whole_frame()), 0);
+    assert!(is_neutral(&sent), "{sent:?}");
+    let sent = harness.send(4, 400);
+    assert!(covered(&sent, 4, face_a()), "{sent:?}");
+    // A draw error keeps the cover, unlike a panic.
+    assert_eq!(harness.cover.builds(), builds);
+}
+
+/// The neutral frame a draw error sends is not held: the output thread sends
+/// nothing again from it, and the next frame at the output limit is the
+/// neutral frame composed anew. The rule is guarded twice in the output
+/// thread (where a sent frame is noted, and where a hold is allowed), so
+/// this test fails only when both guards are gone.
+#[test]
+fn nothing_is_held_after_a_cover_error() {
+    let mut harness = Setup {
+        detect: script(held_frames),
+        cover: script(|n| {
+            if n == 2 {
+                CoverStep::CopyThenFail(DRAW_FAILED)
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        limits: WATCHDOG,
+        ..Setup::default()
+    }
+    .start();
+    hold_frame_one(&mut harness);
+    harness.deliver(3, 20);
+    harness.detector.release();
+    // Frame 1 may be sent again until frame 2 is composed; frame 2's
+    // picture, which the cover wrote before it failed, never is.
+    let mut composed = None;
+    for _ in 0..40 {
+        let (sent, resent) = harness.next_resent();
+        if !resent {
+            composed = Some(sent);
+            break;
+        }
+        assert_eq!(frame_number(&sent.bytes), Some(1), "{sent:?}");
+    }
+    let sent = composed.expect("frame 1 was still sent again");
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.fallback, Some(Fallback::CoverFailed(DRAW_FAILED)));
+    assert_eq!(bare_pixels(&sent, 2, whole_frame()), 0);
+    let (sent, resent) = harness.next_resent();
+    assert!(!resent, "a frame was sent again");
+    assert!(is_neutral(&sent), "{sent:?}");
     harness.detector.wait_held(3);
     harness.detector.release();
     let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(3));
