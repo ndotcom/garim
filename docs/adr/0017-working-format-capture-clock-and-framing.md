@@ -95,26 +95,33 @@ right.** This settles the question the note above left open (issue #433).
   with the proportions kept and the picture cropped to fill, centred
   (option (e), unchanged).
 - *Which mode, among those that need scaling.* The frame rate comes
-  first, as it does in the choice among modes that need none: among
-  modes that reach the asked rate, one that covers the output is taken
-  before one that must be enlarged, and among covering modes the one
-  that keeps more of the picture after the crop; a smaller mode is
+  first. A mode's rate is counted as its best rate, but only up to the
+  asked rate, and a mode reaches the asked rate when its best rate is at
+  least that rate (its NTSC counterpart counts: 29.97 for 30). The mode
+  with the higher counted rate is taken; among equals, one that covers
+  the output before one that must be enlarged; among covering modes the
+  one that keeps more of the picture after the crop. A smaller mode is
   enlarged when no mode that covers the output reaches the asked rate.
-  When no mode reaches the asked rate, the mode whose best rate comes
-  nearest to it from below is taken first (29.97 before 5), then
-  covering as above. Why rate first: the two choices then agree, and a
-  picture at five frames a second fails its user in front of others
-  more surely than a soft one; neither uncovers a face. So a camera
-  that offers 1920x1080 only at 5 frames a second and 640x480 at 30
-  runs at 640x480, enlarged. The precedents rank the size first
-  (libwebrtc's `device_info_impl.cc`, Firefox's
-  `MediaTrackConstraints.h`, Chromium on Windows'
-  `capability_list_win.cc`); the rate-first order is that of Garim's
-  own chooser, which follows Chromium on macOS (`FindBestCaptureFormat`
-  in `video_capture_device_apple.mm`). Blink's constraint code and
-  Firefox would take 1440x1080 before 1920x1080 for a plain 1280x720
-  request (an aspect term only when the page asks for one); Garim takes
-  1920x1080, because it always crops to 16:9.
+  The mode then runs at the asked rate when it offers it, else at its
+  lowest rate above it, else at its highest. So a camera that offers
+  1920x1080 only at 5 frames a second and 640x480 at 30 runs at
+  640x480, enlarged; one that offers 1920x1080 only at 60 runs it at
+  60. Why rate first: a picture at five frames a second fails its user
+  in front of others more surely than a soft one; neither uncovers a
+  face. This differs in one point from the choice among modes that need
+  no scaling, which stays as it is: there a mode must offer the asked
+  rate itself (as Chromium on macOS asks among exact sizes,
+  `FindBestCaptureFormat` in `video_capture_device_apple.mm`); here a
+  faster mode counts as reaching it (as libwebrtc prefers a rate at or
+  above the request, `device_info_impl.cc`, and Firefox adds no penalty
+  above the ideal, `MediaTrackConstraints.h`). No outside project ranks
+  the rate before the size among modes that do not match: libwebrtc,
+  Firefox and Chromium on Windows (`capability_list_win.cc`) rank the
+  size first; rate first is Garim's own choice for the reason given.
+  Blink's constraint code and Firefox would take 1440x1080 before
+  1920x1080 for a plain 1280x720 request (an aspect term only when the
+  page asks for one); Garim takes 1920x1080, because it always crops to
+  16:9.
 - *Who scales.* On macOS the system: the capture output is asked for the
   output's width and height with the scaling mode "resize, aspect fill".
   Measured on 2026-12-07 on macOS 26.6.2 with two cameras: from every
