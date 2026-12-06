@@ -184,7 +184,10 @@ right.** This settles the question the note above left open (issue #433).
   styles cover as usual. The camera most likely to reach this path offers 1920x1080 as
   Motion-JPEG at 30 and uncompressed only at a low rate; rate first
   then takes the Motion-JPEG mode, decoded and scaled by the system,
-  which no camera at hand could show. Motion-JPEG modes and a 4:3 mode taller than
+  which no camera at hand could show. The system's scaling was measured on
+  macOS 26.6.2 only, and Garim runs from macOS 14: on an earlier system
+  that ignored the request every buffer would be refused, and no frame
+  sent as it is. Motion-JPEG modes and a 4:3 mode taller than
   720 lines were not available to measure. The system's cost on macOS
   was not separable from the probe's own in the measurement; the backend
   is measured with the request set before it merges, and the number goes

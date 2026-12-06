@@ -195,3 +195,30 @@ done
 Criterion stores `track_update/max_faces` under
 `target/criterion/track_update_max_faces/`. Record the machine, the load
 averages before and after, the date and the commit with every new figure.
+
+## A camera mode scaled by the system (macOS; measured by hand, not a bench row)
+
+ADR-0017's amendment of 2026-12-07 lets the macOS backend ask the system to
+scale a camera mode that does not crop to the output. No criterion bench can
+measure it (it needs a camera), so this is a measurement with real cameras,
+kept here because the amendment asked for a number: the backend's example
+tool opening a camera for 301 frames, three interleaved runs per case, process
+CPU by `/usr/bin/time -l` (it includes listing, opening and closing the
+device), on the development Mac on 2026-12-07 with no other build running.
+
+| Case | Device mode | Process CPU per frame (median) | Median interval |
+| --- | --- | --- | --- |
+| built-in camera, 1280x720 (as before) | 1280x720 | 7.11 ms | 33.33 ms |
+| USB camera, 1280x720 (as before) | 1280x720 | 8.80 ms | 33.01 ms |
+| built-in, output 960x540, scaled by the system | 1280x720 | 7.51 ms | 33.35 ms |
+| USB, output 960x540, cropped as before | 960x720 | 8.34 ms | 32.98 ms |
+| USB, output 1024x768, scaled from 1920x1080 with another aspect | 1920x1080 | 9.77 ms | 33.06 ms |
+| built-in, output 1280x960, enlarged | 1280x720 | 8.17 ms | 33.33 ms |
+
+Every run delivered its frames at the camera's rate with no refused buffer.
+The differences lie inside the run-to-run spread (the built-in 1280x720 runs
+alone span 4.09 to 7.48 ms): the scaled path keeps the rate and costs at
+most a few percent of a frame interval; three runs cannot rank the paths
+more finely. The camera daemons' own CPU did not change with scaling. No
+budget is set. Not measured: Motion-JPEG modes, 4K modes, the GPU's share,
+macOS 14 and 15, the Windows route.
