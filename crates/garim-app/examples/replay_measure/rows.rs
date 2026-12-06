@@ -610,9 +610,9 @@ const CAVEATS: &str = "\
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
 # disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters; per gate call one short lock; a stage with no delay asked adds one branch per call
-# a delay is slept in the wrapper before the real call, after the frame is marked entered; a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
+# a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
-# the panic counts include calls that had not returned at the stop
+# the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # plans: <track|->:<mask|blur|style>[:ready|:keep|:no] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
@@ -930,27 +930,25 @@ fn slept_totals(out: &mut String, slept: &SleptByStage) {
     );
 }
 
-/// Detect calls and landmark runs still asleep in a delay when the counts
-/// were read: begun and not returned, of a stage whose delay was asked.
-/// Such a call reads as a panic in the counts and on its frame line.
+/// Detect calls and landmark runs begun and not returned when the counts
+/// were read, in a run with any delay asked. The counts cannot tell a call
+/// asleep in a delay from one that panicked, so the note gives both
+/// stages' real differences and names both causes; each reads as a panic
+/// in the counts and on its frame line.
 fn not_returned_note(counts: &Counts, delays: &Delays) -> Option<String> {
-    let open = |asked: Delay, entered: u64, returned: u64| {
-        if asked.is_zero() {
-            0
-        } else {
-            entered.saturating_sub(returned)
-        }
-    };
-    let detect = open(delays.detect, counts.detect_entered, counts.detect_returned);
-    let landmarks = open(
-        delays.landmarks,
-        counts.landmark_entered,
-        counts.landmark_returned,
-    );
+    let asked = [delays.detect, delays.landmarks, delays.cover];
+    if asked.iter().all(|delay| delay.is_zero()) {
+        return None;
+    }
+    let detect = counts.detect_entered.saturating_sub(counts.detect_returned);
+    let landmarks = counts
+        .landmark_entered
+        .saturating_sub(counts.landmark_returned);
     (detect > 0 || landmarks > 0).then(|| {
         format!(
             "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
-             (asleep in a delay; they read as panics in the counts, which are read once and can lag a detached call by one)"
+             (asleep in a delay or panicked; they read as panics in the counts; \
+             the counts are read once and can lag a detached call by one)"
         )
     })
 }
@@ -1708,6 +1706,10 @@ mod tests {
             "{text}"
         );
         assert_eq!(run.verdict(), "# valid");
+        // A tag at or beyond the clip's frame count has no call of its own
+        // in the table: counted, even frame 0 whose own row was sent live.
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 1), 2);
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 0), 3);
         // A cover call for the shown frame that made no row counts too.
         let mut first = first;
         first[1] = None;
@@ -1788,10 +1790,12 @@ mod tests {
         ));
         for caveat in [
             "# a delay is slept in the wrapper before the real call, after the frame is marked entered; \
+             its jitter 0..<j> ms includes <j> (inclusive); \
              a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile\n",
             "# a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, \
              one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's\n",
-            "# the panic counts include calls that had not returned at the stop\n",
+            "# the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; \
+             a call shorter than the stop's own wait for the inference thread returns before the counts are read)\n",
         ] {
             assert!(text.contains(caveat), "{caveat}");
         }

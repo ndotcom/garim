@@ -37,8 +37,9 @@
 //! `--cover-delay`, each with an optional `--*-jitter`, in whole
 //! milliseconds. A delay is slept in the stage's wrapper before the real
 //! call, after the frame is marked entered, so the pipeline gets the
-//! result late as from a slower model: `<delay> + 0..<jitter> ms` per call
-//! (every landmark run: two targets sleep twice), the jitter drawn from
+//! result late as from a slower model: `<delay> + 0..<jitter> ms` per call,
+//! `<jitter>` included (every landmark run: two targets sleep twice), the
+//! jitter drawn from
 //! SplitMix64 keyed by stage, clip frame and run of that frame under
 //! `--seed` (default 0), so a frame's jitter does not depend on which
 //! frames ran before it. The header prints the delays asked, the seed and
@@ -54,8 +55,12 @@
 //! the longest delays one frame can sleep, so no call is still asleep at
 //! the stop in a run that keeps up; one that is reads as a panic in the
 //! counts and on its frame line (the panic counts include calls that had
-//! not returned at the stop), and a `# note:` line says how many. Without
-//! a delay asked the rows and frame lines are as without these flags.
+//! not returned at the stop; a call shorter than the stop's own wait for
+//! the inference thread returns before the counts are read). When any
+//! delay was asked, a `# note:` line gives how many detect calls and
+//! landmark runs had not returned, which the counts cannot tell apart
+//! from panics. Without a delay asked the rows and frame lines are as
+//! without these flags.
 //!
 //! A held or stood row whose shown frame had no row of its own sent (its
 //! own compose drawn covered and refused as late, or never made) is
@@ -1530,6 +1535,8 @@ mod tests {
         entered: u64,
         returned: u64,
         current: u32,
+        /// The shared landmark run count, reset for the new frame.
+        runs: u8,
         inner_called: bool,
         asked: Duration,
     }
@@ -1549,6 +1556,7 @@ mod tests {
                 Arc::clone(&called),
                 Arc::clone(&seen_at_pause),
             );
+            let runs = Arc::clone(&recorders.runs);
             Arc::new(move |asked| {
                 let counts = counters.snapshot();
                 log.lock().unwrap().push(AtPause {
@@ -1556,6 +1564,7 @@ mod tests {
                     entered: counts.detect_entered,
                     returned: counts.detect_returned,
                     current: current.load(Ordering::SeqCst),
+                    runs: runs.load(Ordering::SeqCst),
                     inner_called: called.load(Ordering::SeqCst),
                     asked,
                 });
@@ -1571,12 +1580,15 @@ mod tests {
             seen: recorders.seen(),
             delayer: delayer(delay, 7, delay::Stage::Detect, pause),
         };
+        // Left over from an earlier frame's landmark runs.
+        recorders.runs.store(7, Ordering::SeqCst);
         assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Ok(1));
         let expected = AtPause {
             slot: Some(Detected::Entered),
             entered: 1,
             returned: 0,
             current: 5,
+            runs: 0,
             inner_called: false,
             asked: delay::asked(delay, 7, delay::key(delay::Stage::Detect, Some(5), 0)),
         };
@@ -1665,6 +1677,37 @@ mod tests {
             (counts.landmark_builds, counts.landmark_failed_builds),
             (1, 0)
         );
+    }
+
+    #[test]
+    fn the_landmark_run_count_saturates_at_255() {
+        let recorders = test_recorders(8, 0);
+        let (pause, log) = recording();
+        let delay = delay_of(30, 20);
+        let mut detector = SeeingDetector {
+            inner: FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            },
+            seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
+        };
+        let mut landmarker = CountedLandmarker {
+            inner: FoundLandmarks,
+            seen: recorders.seen(),
+            delayer: delayer(delay, 3, delay::Stage::Landmarks, pause),
+        };
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        for _ in 0..300 {
+            landmarks_once(&mut landmarker, &input);
+        }
+        let keyed = |run| delay::asked(delay, 3, delay::key(delay::Stage::Landmarks, Some(5), run));
+        let expected: Vec<Duration> = (0..300_u32)
+            .map(|run| keyed(u8::try_from(run).unwrap_or(u8::MAX)))
+            .collect();
+        assert_eq!(*log.lock().unwrap(), expected);
+        assert_eq!(recorders.runs.load(Ordering::SeqCst), u8::MAX);
     }
 
     /// A cover that notes when it was called.
@@ -1775,47 +1818,85 @@ mod tests {
         assert_eq!(end_wait(&LIMITS, &delays), ms(1573));
     }
 
+    /// The not-returned note of a report with `delays` asked and `detect`
+    /// and `landmarks` (entered, returned); checked to be at most one line,
+    /// just before the load check.
+    fn note_of(delays: Delays, detect: (u64, u64), landmarks: (u64, u64)) -> Option<String> {
+        let mut options = options(false);
+        options.delays = delays;
+        let mut measured = measured();
+        (
+            measured.counts.detect_entered,
+            measured.counts.detect_returned,
+        ) = detect;
+        (
+            measured.counts.landmark_entered,
+            measured.counts.landmark_returned,
+        ) = landmarks;
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let notes: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("# note: at the stop"))
+            .collect();
+        assert!(notes.len() <= 1, "{text}");
+        if let Some(&line) = notes.first() {
+            assert_eq!(lines[lines.len() - 3], line, "{text}");
+        }
+        notes.first().map(|line| (*line).to_owned())
+    }
+
+    fn note_words(detect: u64, landmarks: u64) -> String {
+        format!(
+            "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
+             (asleep in a delay or panicked; they read as panics in the counts; \
+             the counts are read once and can lag a detached call by one)"
+        )
+    }
+
+    fn delays(detect: Delay, landmarks: Delay, cover: Delay) -> Delays {
+        Delays {
+            detect,
+            landmarks,
+            cover,
+            seed: 0,
+        }
+    }
+
     #[test]
     fn calls_not_returned_at_the_stop_are_noted_when_delays_were_asked() {
-        let note = |detect: Delay, landmarks: Delay| {
-            let mut options = options(false);
-            options.delays.detect = detect;
-            options.delays.landmarks = landmarks;
-            let mut measured = measured();
-            measured.counts.detect_entered = 3;
-            measured.counts.landmark_entered = 4;
-            measured.counts.landmark_returned = 3;
-            let text = report(&options, 3, &measured).replace("\r\n", "\n");
-            let lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let notes: Vec<&String> = lines
-                .iter()
-                .filter(|line| line.starts_with("# note: at the stop"))
-                .collect();
-            assert!(notes.len() <= 1, "{text}");
-            if let Some(&line) = notes.first() {
-                // Before the load check.
-                assert_eq!(lines[lines.len() - 3], *line, "{text}");
-            }
-            notes.first().map(|line| (*line).clone())
-        };
-        let words = |detect, landmarks| {
-            format!(
-                "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
-                 (asleep in a delay; they read as panics in the counts, which are read once and can lag a detached call by one)"
-            )
-        };
         let none = Delay::default();
-        assert_eq!(note(none, none), None);
-        assert_eq!(note(delay_of(50, 0), none), Some(words(2, 0)));
-        assert_eq!(note(none, delay_of(0, 5)), Some(words(0, 1)));
-        assert_eq!(note(delay_of(1, 0), delay_of(1, 0)), Some(words(2, 1)));
+        let open = ((3, 1), (4, 3));
+        let note = |asked: Delays| note_of(asked, open.0, open.1);
+        assert_eq!(note(Delays::default()), None);
+        let detect = delays(delay_of(50, 0), none, none);
+        assert_eq!(note(detect), Some(note_words(2, 1)));
+        let cover = delays(none, none, delay_of(400, 0));
+        assert_eq!(note(cover), Some(note_words(2, 1)));
         // A delay asked whose calls all returned notes nothing.
-        let mut measured = measured();
-        measured.counts.landmark_entered = 1;
-        let mut options = options(false);
-        options.delays.cover = delay_of(400, 0);
-        let text = report(&options, 3, &measured);
-        assert!(!text.contains("# note: at the stop"), "{text}");
+        assert_eq!(note_of(cover, (1, 1), (1, 1)), None);
+    }
+
+    #[test]
+    fn a_panicked_call_in_a_delayed_run_is_noted_as_asleep_or_panicked() {
+        let none = Delay::default();
+        let asked = delays(delay_of(50, 0), none, none);
+        assert_eq!(note_of(asked, (2, 1), (1, 1)), Some(note_words(1, 0)));
+    }
+
+    #[test]
+    fn the_note_gives_each_stages_real_count_whatever_delay_was_asked() {
+        let none = Delay::default();
+        let landmarks_only = delays(none, delay_of(0, 5), none);
+        assert_eq!(
+            note_of(landmarks_only, (2, 1), (1, 1)),
+            Some(note_words(1, 0))
+        );
+        let detect_only = delays(delay_of(50, 0), none, none);
+        assert_eq!(note_of(detect_only, (1, 1), (4, 2)), Some(note_words(0, 2)));
+        // No delay asked: a panic is only a panic, and no note is printed.
+        assert_eq!(note_of(Delays::default(), (2, 1), (4, 2)), None);
     }
 
     #[test]

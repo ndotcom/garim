@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Delays slept on purpose in the wrappers, so a run can show what the
 //! product sends when inference or the cover is slow. A stage's delay is
-//! `base + 0..jitter`; the jitter of one call is drawn from a keyed
+//! `base + 0..=jitter`; the jitter of one call is drawn from a keyed
 //! generator, so frame N's k-th call of a stage gets the same jitter under
 //! one seed whichever frames reached the stage and however often a wrapper
 //! was rebuilt. Pure except [`sleep_and_time`], the real pause; the tests
@@ -180,9 +180,14 @@ pub(crate) struct SleptTotals {
 }
 
 impl SleptTotals {
+    /// The mean of what was slept, `None` when no call was recorded.
+    /// Divided in nanoseconds as `u128`, so any call count has a mean.
     pub(crate) fn mean(&self) -> Option<Duration> {
-        let calls = u32::try_from(self.calls).ok().filter(|&calls| calls > 0)?;
-        self.sum.checked_div(calls)
+        let calls = u128::from(self.calls);
+        let nanos = self.sum.as_nanos().checked_div(calls)?;
+        Some(Duration::from_nanos(
+            u64::try_from(nanos).unwrap_or(u64::MAX),
+        ))
     }
 }
 
@@ -404,6 +409,19 @@ mod tests {
         assert_eq!(totals.min, Some(Duration::from_millis(10)));
         assert_eq!(totals.max, Duration::from_millis(50));
         assert_eq!(totals.mean(), Some(Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn a_mean_exists_for_any_call_count() {
+        let many = SleptTotals {
+            calls: u64::from(u32::MAX) + 1,
+            sum: Duration::from_secs(u64::from(u32::MAX) + 1),
+            min: Some(Duration::from_secs(1)),
+            max: Duration::from_secs(1),
+        };
+        assert_eq!(many.mean(), Some(Duration::from_secs(1)));
+        let none = SleptTotals::default();
+        assert_eq!(none.mean(), None);
     }
 
     #[test]
