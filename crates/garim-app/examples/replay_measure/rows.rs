@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What is printed: the header, one row per sent frame, the totals and the
 //! verdict, from what the reader, the feeder and the wrappers recorded.
-//! Pure: no clock, no file.
+//! The frame section and the frame totals are built in `frames.rs`. Pure:
+//! no clock, no file.
 //!
 //! Standard output carries numbers and fixed words only: no path, no pixel
 //! value, no landmark, no point, no box. The tags' and the mark's bytes are
@@ -18,6 +19,7 @@ use garim_core::{
 };
 
 use crate::args::{Clock, Options};
+use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict};
 use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
 
@@ -135,6 +137,26 @@ impl Row {
     fn composed(&self) -> bool {
         self.kind != Kind::Again && self.joined != Joined::None
     }
+}
+
+/// For each cover call (by index into the compose table, `composes` of
+/// them), the first row it made: a composed row not sent again. A call
+/// with no such row has none.
+pub(crate) fn first_sends(rows: &[Row], composes: usize) -> Vec<Option<FirstSend>> {
+    let mut first = vec![None; composes];
+    for (send, row) in rows.iter().enumerate() {
+        let Joined::Compose(index) = row.joined else {
+            continue;
+        };
+        let slot = first.get_mut(index).filter(|slot| slot.is_none());
+        if let (true, Some(slot)) = (row.composed(), slot) {
+            // A neutral row with a cover call is one refilled after the
+            // cover drew (`RowFacts::has_compose`).
+            let refilled = row.policy == Some(PolicyOutput::Neutral);
+            *slot = Some(FirstSend { send, refilled });
+        }
+    }
+    first
 }
 
 /// When frame `index` was delivered, since the run's start; `delivered`
@@ -381,7 +403,7 @@ pub(crate) fn error_words(error: StageError) -> String {
 }
 
 /// Milliseconds with one decimal.
-fn ms(duration: Duration) -> String {
+pub(crate) fn ms(duration: Duration) -> String {
     format!("{:.1}", duration.as_secs_f64() * 1e3)
 }
 
@@ -561,7 +583,7 @@ const CAVEATS: &str = "\
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
-# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect one atomic store; per gate call one short lock
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect three atomic writes (the current index, entered, the outcome) and two counters; per gate call one short lock
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # plans: <track|->:<mask|blur|style>[:ready|:keep|:no] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
@@ -580,6 +602,10 @@ pub(crate) struct Counts {
     pub(crate) landmark_errors: u64,
     pub(crate) landmark_builds: u64,
     pub(crate) landmark_failed_builds: u64,
+    /// Detect calls begun.
+    pub(crate) detect_entered: u64,
+    /// Detect calls that returned; the rest panicked.
+    pub(crate) detect_returned: u64,
 }
 
 impl Counts {
@@ -609,6 +635,7 @@ pub(crate) fn verdict(
     counts: &Counts,
     feed: &Feed,
     calls: &Calls,
+    frames: &FrameCounts,
 ) -> String {
     let lost = rows.iter().filter(|row| row.kind == Kind::Lost).count();
     if lost > 0 {
@@ -644,7 +671,9 @@ pub(crate) fn verdict(
         };
         return format!("# NOT VALID: the gate was never asked: {cause}");
     }
-    plan_verdict(rows, calls).unwrap_or_else(|| "# valid".to_owned())
+    plan_verdict(rows, calls)
+        .or_else(|| frame_verdict(frames))
+        .unwrap_or_else(|| "# valid".to_owned())
 }
 
 /// The reasons the join of rows to cover calls cannot be trusted. Every
@@ -720,6 +749,7 @@ pub(crate) struct Totals<'a> {
     pub(crate) calls: Calls,
     /// Gate verdicts the table had no room for.
     pub(crate) verdicts_unrecorded: u64,
+    pub(crate) frames: FrameCounts,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -742,6 +772,7 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     status_totals(out, &run.status);
     counts_totals(out, run);
     plan_totals(out, run.rows, &run.calls);
+    frame_totals(out, &run.frames, &run.counts);
     if let Some(warning) = landmark_warning(&run.counts) {
         let _ = writeln!(out, "{warning}");
     }
@@ -756,7 +787,8 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
             run.status.sent,
             &run.counts,
             &run.feed,
-            &run.calls
+            &run.calls,
+            &run.frames
         )
     );
 }
@@ -1003,8 +1035,53 @@ mod tests {
                 &counts(1, 1, 0),
                 &fed(),
                 &self.calls(),
+                &FrameCounts::default(),
             )
         }
+    }
+
+    #[test]
+    fn the_first_send_of_a_call_is_its_first_non_resent_row() {
+        let failed = Fallback::CoverFailed(StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        });
+        let mut run = Run::new();
+        run.bare(PolicyOutput::Neutral, None, 90);
+        run.composed(COVERED, Some(0), 0, 100);
+        run.again();
+        // Call 1 drew, then its frame was refilled neutral.
+        run.entered += 1;
+        run.composes.push(compose(1, COVERED, Some(1)));
+        run.bare(PolicyOutput::Neutral, Some(failed), 110);
+        run.composed(COVERED, Some(2), 2, 120);
+        let first = first_sends(&run.rows(), run.composes.len());
+        let expected = [(1, false), (3, true), (4, false)]
+            .map(|(send, refilled)| Some(FirstSend { send, refilled }));
+        assert_eq!(first, expected);
+        // A call with no row has no first send.
+        assert_eq!(first_sends(&run.rows()[..2], 3)[1..], [None, None]);
+    }
+
+    #[test]
+    fn a_frame_reason_is_named_only_after_the_join_reasons() {
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        let rows = run.rows();
+        let unrecorded = FrameCounts {
+            unrecorded: 2,
+            ..FrameCounts::default()
+        };
+        let check = |calls: Calls| verdict(&rows, 1, &counts(1, 1, 0), &fed(), &calls, &unrecorded);
+        assert_eq!(
+            check(run.calls()),
+            "# NOT VALID: 2 detect calls were not recorded"
+        );
+        let overflow = Calls {
+            overflow: 1,
+            ..run.calls()
+        };
+        assert_eq!(check(overflow), "# NOT VALID: the compose table overflowed");
     }
 
     fn counts(gate_calls: u64, entered: u64, errors: u64) -> Counts {
@@ -1217,7 +1294,14 @@ mod tests {
         };
         let rows = run.rows();
         assert_eq!(
-            verdict(&rows, 1, &counts(1, 1, 0), &unreadable, &run.calls()),
+            verdict(
+                &rows,
+                1,
+                &counts(1, 1, 0),
+                &unreadable,
+                &run.calls(),
+                &FrameCounts::default()
+            ),
             "# NOT VALID: 2 frame files could not be read during the run"
         );
         let mut run = Run::new();
@@ -1225,11 +1309,25 @@ mod tests {
         let rows = run.rows();
         let none = Calls::default();
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0), &Feed::default(), &none),
+            verdict(
+                &rows,
+                1,
+                &counts(0, 0, 0),
+                &Feed::default(),
+                &none,
+                &FrameCounts::default()
+            ),
             "# NOT VALID: no frame was delivered"
         );
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0), &fed(), &none),
+            verdict(
+                &rows,
+                1,
+                &counts(0, 0, 0),
+                &fed(),
+                &none,
+                &FrameCounts::default()
+            ),
             "# valid"
         );
     }
@@ -1370,7 +1468,14 @@ mod tests {
         let check = |run: &Run, calls: Calls, expected: &str| {
             let rows = run.rows();
             assert_eq!(
-                verdict(&rows, rows.len() as u64, &counts(1, 1, 0), &fed(), &calls),
+                verdict(
+                    &rows,
+                    rows.len() as u64,
+                    &counts(1, 1, 0),
+                    &fed(),
+                    &calls,
+                    &FrameCounts::default()
+                ),
                 expected
             );
         };
@@ -1431,6 +1536,7 @@ mod tests {
             list: Some("/clips/person-name/list.txt".into()),
             start_at: 4,
             face_lost: garim_app::settings::FaceLost::Blur,
+            frames: false,
         };
         let mut text = String::new();
         header(
@@ -1485,7 +1591,7 @@ mod tests {
             "in its four corners, three pixels each, 12 pixels in all (the tag)",
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
-            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect one atomic store; per gate call one short lock",
+            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect three atomic writes (the current index, entered, the outcome) and two counters; per gate call one short lock",
             "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
         ] {
             assert!(text.contains(fact), "{fact}");
@@ -1499,7 +1605,8 @@ mod tests {
         let rows = run.rows();
         let calls = run.calls();
         let never = "# NOT VALID: the gate was never asked";
-        let verdict_of = |counts: &Counts| verdict(&rows, 1, counts, &fed(), &calls);
+        let verdict_of =
+            |counts: &Counts| verdict(&rows, 1, counts, &fed(), &calls, &FrameCounts::default());
         assert_eq!(
             verdict_of(&counts(0, 0, 0)),
             format!("{never}: the landmark model never ran")
@@ -1525,7 +1632,14 @@ mod tests {
         neutral.bare(PolicyOutput::Neutral, None, 100);
         let rows = neutral.rows();
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0), &fed(), &neutral.calls()),
+            verdict(
+                &rows,
+                1,
+                &counts(0, 0, 0),
+                &fed(),
+                &neutral.calls(),
+                &FrameCounts::default()
+            ),
             "# valid"
         );
     }
@@ -1536,7 +1650,14 @@ mod tests {
         run.composed(COVERED, Some(0), 0, 100);
         run.composed(COVERED, Some(1), 1, 110);
         assert_eq!(
-            verdict(&run.rows(), 3, &counts(1, 1, 0), &fed(), &run.calls()),
+            verdict(
+                &run.rows(),
+                3,
+                &counts(1, 1, 0),
+                &fed(),
+                &run.calls(),
+                &FrameCounts::default()
+            ),
             "# NOT VALID: 2 rows for 3 sends"
         );
     }
