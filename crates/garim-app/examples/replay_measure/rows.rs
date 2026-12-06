@@ -348,6 +348,7 @@ const CAVEATS: &str = "\
 # inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live (status late bounds the first)
 # inexact: a held frame whose corner a region blurred can read solid
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
+# trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # columns: send seen_ms kind policy fallback tag age_ms trailing
 ";
 
@@ -367,9 +368,14 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    fn landmark_failures(&self) -> u64 {
+    /// Runs that ended in an error or a panic (begun, never returned).
+    fn landmark_run_failures(&self) -> u64 {
         let panics = self.landmark_entered.saturating_sub(self.landmark_returned);
-        self.landmark_errors + panics + self.landmark_failed_builds
+        self.landmark_errors + panics
+    }
+
+    fn landmark_failures(&self) -> u64 {
+        self.landmark_run_failures() + self.landmark_failed_builds
     }
 }
 
@@ -382,13 +388,24 @@ pub(crate) fn landmark_warning(counts: &Counts) -> Option<String> {
 }
 
 /// The last line: the first reason the run is not valid, or `# valid`.
-pub(crate) fn verdict(rows: &[Row], sent: u64, counts: &Counts) -> String {
+pub(crate) fn verdict(rows: &[Row], sent: u64, counts: &Counts, feed: &Feed) -> String {
     let lost = rows.iter().filter(|row| row.kind == Kind::Lost).count();
     if lost > 0 {
         return format!("# NOT VALID: {lost} records were overwritten before they were read");
     }
     if rows.len() as u64 != sent {
         return format!("# NOT VALID: {} rows for {sent} sends", rows.len());
+    }
+    // A run that skipped frames it could not read, or delivered none,
+    // replayed another clip than the one named.
+    if feed.unreadable > 0 {
+        return format!(
+            "# NOT VALID: {} frame files could not be read during the run",
+            feed.unreadable
+        );
+    }
+    if feed.delivered == 0 {
+        return "# NOT VALID: no frame was delivered".to_owned();
     }
     let covering = rows.iter().any(|row| {
         matches!(
@@ -399,7 +416,7 @@ pub(crate) fn verdict(rows: &[Row], sent: u64, counts: &Counts) -> String {
     if covering && counts.gate_calls == 0 {
         let cause = if counts.landmark_entered == 0 {
             "the landmark model never ran"
-        } else if counts.landmark_errors >= counts.landmark_entered {
+        } else if counts.landmark_run_failures() >= counts.landmark_entered {
             "every landmark run failed"
         } else {
             "the landmark model found no face"
@@ -467,7 +484,11 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     if let Some(error) = run.stopped {
         let _ = writeln!(out, "# stopped: {}", error_words(error));
     }
-    let _ = writeln!(out, "{}", verdict(run.rows, run.status.sent, &run.counts));
+    let _ = writeln!(
+        out,
+        "{}",
+        verdict(run.rows, run.status.sent, &run.counts, &run.feed)
+    );
 }
 
 fn feed_totals(out: &mut String, feed: &Feed) {
@@ -580,6 +601,14 @@ mod tests {
         }
     }
 
+    /// A feed that delivered every frame of a ten-frame clip.
+    fn fed() -> Feed {
+        Feed {
+            delivered: 10,
+            ..Feed::default()
+        }
+    }
+
     #[test]
     fn a_frame_sent_again_is_again() {
         let live = sent(COVERED, Some(0), 100);
@@ -675,9 +704,37 @@ mod tests {
             "lost"
         );
         assert_eq!(
-            verdict(&rows, 2, &counts(1, 1, 0)),
+            verdict(&rows, 2, &counts(1, 1, 0), &fed()),
             "# NOT VALID: 1 records were overwritten before they were read"
         );
+    }
+
+    #[test]
+    fn an_unreadable_frame_or_no_delivery_makes_the_run_not_valid() {
+        let rows = classify(&[sent(COVERED, Some(0), 100)], &table(10));
+        let unreadable = Feed {
+            unreadable: 2,
+            ..fed()
+        };
+        assert_eq!(
+            verdict(&rows, 1, &counts(1, 1, 0), &unreadable),
+            "# NOT VALID: 2 frame files could not be read during the run"
+        );
+        let rows = classify(&[sent(PolicyOutput::Neutral, None, 100)], &table(10));
+        assert_eq!(
+            verdict(&rows, 1, &counts(0, 0, 0), &Feed::default()),
+            "# NOT VALID: no frame was delivered"
+        );
+        assert_eq!(verdict(&rows, 1, &counts(0, 0, 0), &fed()), "# valid");
+    }
+
+    #[test]
+    fn a_tag_delivered_after_the_send_was_seen_is_unknown() {
+        let early = [sent(COVERED, Some(5), 40)];
+        let rows = classify(&early, &table(10));
+        assert_eq!((rows[0].kind, rows[0].tag), (Kind::Unknown, Tag::Unknown));
+        let at_delivery = [sent(COVERED, Some(5), 50)];
+        assert_eq!(classify(&at_delivery, &table(10))[0].tag, Tag::Index(5));
     }
 
     #[test]
@@ -690,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_after_the_last_delivery_are_trailing() {
+    fn rows_after_the_last_live_row_are_trailing() {
         let records = [
             sent(COVERED, Some(0), 100),
             sent(COVERED, Some(1), 110),
@@ -716,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_names_the_three_inexact_facts_and_no_path() {
+    fn the_header_names_the_inexact_facts_and_no_path() {
         let options = crate::args::Options {
             library: "/lib/onnxruntime.dylib".into(),
             model: "/models/yunet.onnx".into(),
@@ -746,10 +803,18 @@ mod tests {
                 .unwrap()
                 .starts_with("# WARNING: a debug build")
         );
+        let inexact = text
+            .lines()
+            .filter(|line| line.starts_with("# inexact:"))
+            .count();
+        assert_eq!(inexact, 5);
         for fact in [
-            "stood is inferred from the tag",
-            "late at the take is not recorded",
-            "seen_ms is when the reader saw the send",
+            "# inexact: stood is inferred from the tag",
+            "# inexact: late at the take is not recorded",
+            "# inexact: seen_ms is when the reader saw the send",
+            "# inexact: a stand whose kept frame's own live row was sent as the late neutral frame, or overwritten, reads live",
+            "# inexact: a held frame whose corner a region blurred can read solid",
+            "# trailing: sent after the last live row; a stand that ends the clip is marked trailing too",
         ] {
             assert!(text.contains(fact), "{fact}");
         }
@@ -763,21 +828,29 @@ mod tests {
         let rows = classify(&[sent(COVERED, Some(0), 100)], &table(10));
         let never = "# NOT VALID: the gate was never asked";
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 0, 0)),
+            verdict(&rows, 1, &counts(0, 0, 0), &fed()),
             format!("{never}: the landmark model never ran")
         );
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 5, 5)),
+            verdict(&rows, 1, &counts(0, 5, 5), &fed()),
+            format!("{never}: every landmark run failed")
+        );
+        let panicked = Counts {
+            landmark_returned: 0,
+            ..counts(0, 5, 0)
+        };
+        assert_eq!(
+            verdict(&rows, 1, &panicked, &fed()),
             format!("{never}: every landmark run failed")
         );
         assert_eq!(
-            verdict(&rows, 1, &counts(0, 5, 0)),
+            verdict(&rows, 1, &counts(0, 5, 0), &fed()),
             format!("{never}: the landmark model found no face")
         );
-        assert_eq!(verdict(&rows, 1, &counts(1, 5, 0)), "# valid");
+        assert_eq!(verdict(&rows, 1, &counts(1, 5, 0), &fed()), "# valid");
         let whole = sent(PolicyOutput::Neutral, None, 100);
         let rows = classify(&[whole], &table(10));
-        assert_eq!(verdict(&rows, 1, &counts(0, 0, 0)), "# valid");
+        assert_eq!(verdict(&rows, 1, &counts(0, 0, 0), &fed()), "# valid");
     }
 
     #[test]
@@ -785,7 +858,7 @@ mod tests {
         let records = [sent(COVERED, Some(0), 100), sent(COVERED, Some(1), 110)];
         let rows = classify(&records, &table(10));
         assert_eq!(
-            verdict(&rows, 3, &counts(1, 1, 0)),
+            verdict(&rows, 3, &counts(1, 1, 0), &fed()),
             "# NOT VALID: 2 rows for 3 sends"
         );
     }

@@ -325,8 +325,11 @@ fn due(elapsed: Duration, offsets: &[Duration], next: usize) -> (usize, usize) {
     (newest, newest - next)
 }
 
-/// The last fatal error seen of the inference or the output side, newest
-/// first: what ends the run with exit 5.
+/// The fatal error to keep after one status copy: what ends the run with
+/// exit 5. A fatal error in this copy replaces `kept`; when the copy holds
+/// a fatal inference error (`InferenceState::Failed`) and a fatal output
+/// error both, the inference error is kept; a copy with neither keeps
+/// `kept`. Errors whose recovery is not `Fatal` are ignored.
 fn keep_fatal(
     kept: Option<StageError>,
     inference: InferenceState,
@@ -726,18 +729,22 @@ fn measure(
     let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
     started.pipeline.stop();
     stopped.store(true, Ordering::SeqCst);
-    let readings = join(reader, "reader")?;
+    let mut readings = join(reader, "reader")?;
     let Fed {
         camera,
         delivered,
         feed,
     } = fed;
     drop(camera);
+    // A fatal error that came after the last row the reader read is in the
+    // final status only; one copy serves both the verdict and the totals.
+    let last = status.status();
+    readings.stopped_by = keep_fatal(readings.stopped_by, last.inference, last.output);
     Ok(Measured {
         readings,
         delivered,
         feed,
-        status: status.status(),
+        status: last,
         ring_overwritten: started.observer.overwritten(),
         face_lost: started.face_lost,
         counts: started.counters.snapshot(),
@@ -767,7 +774,7 @@ mod tests {
     #[test]
     fn a_fatal_inference_state_seen_during_the_run_gives_exit_5() {
         let fatal = StageError {
-            stage: Stage::Pose,
+            stage: Stage::Detect,
             recovery: Recovery::Fatal,
         };
         let retry = StageError {
@@ -787,5 +794,25 @@ mod tests {
         assert_eq!(Failure::Stopped(fatal).exit_status(), 5);
         let only_retries = keep_fatal(None, InferenceState::Failed(retry), Some(retry));
         assert_eq!(only_retries, None);
+    }
+
+    #[test]
+    fn the_newest_fatal_error_is_kept_and_inference_wins_over_output() {
+        let detect = StageError {
+            stage: Stage::Detect,
+            recovery: Recovery::Fatal,
+        };
+        let output = StageError {
+            stage: Stage::Output,
+            ..detect
+        };
+        let pose = StageError {
+            stage: Stage::Pose,
+            ..detect
+        };
+        let newer = keep_fatal(Some(detect), InferenceState::Running, Some(output));
+        assert_eq!(newer, Some(output));
+        let both = keep_fatal(Some(detect), InferenceState::Failed(pose), Some(output));
+        assert_eq!(both, Some(pose));
     }
 }
