@@ -9,6 +9,7 @@ use garim_app::settings::FaceLost;
 use garim_core::FrameSize;
 
 use crate::Failure;
+use crate::delay::{Delay, Delays, MOST_JITTER};
 
 /// The pipeline's frame size, as `WIDTH` and `HEIGHT` in
 /// `crates/garim-app/src/source.rs` fix it. The capture crops and never
@@ -44,6 +45,72 @@ pub(crate) struct Options {
     pub(crate) face_lost: FaceLost,
     /// `--frames`: print the frame section after the rows.
     pub(crate) frames: bool,
+    /// The delays slept in the wrappers; all zero unless asked.
+    pub(crate) delays: Delays,
+}
+
+/// The words of the delay flags, before they are checked.
+#[derive(Default)]
+struct DelayWords {
+    detect: Option<String>,
+    detect_jitter: Option<String>,
+    landmarks: Option<String>,
+    landmarks_jitter: Option<String>,
+    cover: Option<String>,
+    cover_jitter: Option<String>,
+    seed: Option<String>,
+}
+
+impl DelayWords {
+    /// The slot of `flag`, if it is a delay flag.
+    fn slot(&mut self, flag: &str) -> Option<&mut Option<String>> {
+        Some(match flag {
+            "--detect-delay" => &mut self.detect,
+            "--detect-jitter" => &mut self.detect_jitter,
+            "--landmark-delay" => &mut self.landmarks,
+            "--landmark-jitter" => &mut self.landmarks_jitter,
+            "--cover-delay" => &mut self.cover,
+            "--cover-jitter" => &mut self.cover_jitter,
+            "--seed" => &mut self.seed,
+            _ => return None,
+        })
+    }
+
+    fn delays(self) -> Result<Delays, String> {
+        let seed = self.seed.map_or(Ok(0), |word| {
+            word.parse()
+                .map_err(|_| format!("--seed must be a whole number, not {word:?}"))
+        })?;
+        Ok(Delays {
+            detect: delay(self.detect, self.detect_jitter, "--detect")?,
+            landmarks: delay(self.landmarks, self.landmarks_jitter, "--landmark")?,
+            cover: delay(self.cover, self.cover_jitter, "--cover")?,
+            seed,
+        })
+    }
+}
+
+/// Whole milliseconds that fit 32 bits.
+fn millis(word: Option<String>, flag: &str) -> Result<Duration, String> {
+    word.map_or(Ok(Duration::ZERO), |word| {
+        word.parse::<u32>()
+            .map(|ms| Duration::from_millis(u64::from(ms)))
+            .map_err(|_| format!("{flag} must be whole milliseconds, not {word:?}"))
+    })
+}
+
+/// One stage's delay and jitter; a jitter above [`MOST_JITTER`] is refused,
+/// so the bias of its draw stays below 2^-40 (`delay.rs`).
+fn delay(base: Option<String>, jitter: Option<String>, stage: &str) -> Result<Delay, String> {
+    let jitter_flag = format!("{stage}-jitter");
+    let jitter = millis(jitter, &jitter_flag)?;
+    if jitter > MOST_JITTER {
+        return Err(format!("{jitter_flag} must be at most 10000 ms"));
+    }
+    Ok(Delay {
+        base: millis(base, &format!("{stage}-delay"))?,
+        jitter,
+    })
 }
 
 /// Stores `value` in `slot`, refusing a flag given twice.
@@ -68,6 +135,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
     let [mut start_at, mut face_lost] = [const { None }; 2];
     let mut paths = Vec::new();
     let mut frame_section = false;
+    let mut delay_words = DelayWords::default();
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let slot = match word.as_str() {
@@ -87,12 +155,17 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" => &mut list,
             "--start-at" => &mut start_at,
             "--face-lost" => &mut face_lost,
-            flag if flag.starts_with("--") => return Err(format!("unknown option {flag:?}")),
-            path => {
-                check_frame_path(path)?;
-                paths.push(path.to_owned());
-                continue;
-            }
+            word => match delay_words.slot(word) {
+                Some(slot) => slot,
+                None if word.starts_with("--") => {
+                    return Err(format!("unknown option {word:?}"));
+                }
+                None => {
+                    check_frame_path(word)?;
+                    paths.push(word.to_owned());
+                    continue;
+                }
+            },
         };
         let value = words
             .next()
@@ -111,6 +184,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         start_at: start_at.map_or(Ok(0), |word| parse_start_at(&word))?,
         face_lost: face_lost.map_or(Ok(FaceLost::Blur), |word| parse_face_lost(&word))?,
         frames: frame_section,
+        delays: delay_words.delays()?,
     })
 }
 
@@ -297,6 +371,65 @@ mod tests {
         assert!(options.frames);
         let twice = parse_args(&args(&format!("{base} --frames --frames a")));
         assert_eq!(twice, Err("--frames is given twice".to_owned()));
+    }
+
+    #[test]
+    fn the_delay_flags_parse_in_milliseconds() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        let line = format!(
+            "{base} --detect-delay 50 --detect-jitter 40 --landmark-delay 30 \
+             --landmark-jitter 0 --cover-delay 400 --cover-jitter 10000 --seed 7 a"
+        );
+        let delays = parse_args(&args(&line)).unwrap().delays;
+        let ms = Duration::from_millis;
+        let delay = |base, jitter| Delay {
+            base: ms(base),
+            jitter: ms(jitter),
+        };
+        assert_eq!(
+            delays,
+            Delays {
+                detect: delay(50, 40),
+                landmarks: delay(30, 0),
+                cover: delay(400, 10_000),
+                seed: 7,
+            }
+        );
+        // A jitter without a delay is a delay of 0 plus the jitter.
+        let delays = parse_args(&args(&format!("{base} --landmark-jitter 5 a")))
+            .unwrap()
+            .delays;
+        assert_eq!(delays.landmarks, delay(0, 5));
+        for refused in [
+            "--detect-delay -1",
+            "--detect-delay 1.5",
+            "--cover-delay 4294967296",
+            "--seed x",
+            "--detect-delay 1 --detect-delay 2",
+            "--seed 1 --seed 1",
+        ] {
+            let line = format!("{base} {refused} a");
+            assert!(parse_args(&args(&line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_jitter_above_ten_seconds_is_refused() {
+        let base = format!("{MODELS} --size 1280x720 --fps 30");
+        for flag in ["--detect-jitter", "--landmark-jitter", "--cover-jitter"] {
+            assert!(parse_args(&args(&format!("{base} {flag} 10000 a"))).is_ok());
+            let line = format!("{base} {flag} 10001 a");
+            assert!(parse_args(&args(&line)).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_seed_defaults_to_zero() {
+        let options = parse_args(&args(&format!("{MODELS} --size 1280x720 --fps 30 a"))).unwrap();
+        assert_eq!(options.delays, Delays::default());
+        assert_eq!(options.delays.seed, 0);
+        let line = format!("{MODELS} --size 1280x720 --fps 30 --seed 18446744073709551615 a");
+        assert_eq!(parse_args(&args(&line)).unwrap().delays.seed, u64::MAX);
     }
 
     #[test]

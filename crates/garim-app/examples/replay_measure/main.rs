@@ -29,9 +29,43 @@
 //! the verdict also fails a run whose detect calls were not recorded or
 //! recorded twice, a frame with two cover calls, a cover call that names
 //! no frame, or frame totals that do not add up. To record this the
-//! detector wrapper makes three atomic writes per call (the current index,
-//! entered, the outcome) and bumps two counters, into a table made before
-//! the run.
+//! detector wrapper makes four atomic writes per call (the current index,
+//! the frame's landmark run count, entered, the outcome) and bumps two
+//! counters, into a table made before the run.
+//!
+//! Slowed stages (`delay.rs`): `--detect-delay`, `--landmark-delay` and
+//! `--cover-delay`, each with an optional `--*-jitter`, in whole
+//! milliseconds. A delay is slept in the stage's wrapper before the real
+//! call, after the frame is marked entered, so the pipeline gets the
+//! result late as from a slower model: `<delay> + 0..<jitter> ms` per call,
+//! `<jitter>` included (every landmark run: two targets sleep twice), the
+//! jitter drawn from
+//! SplitMix64 keyed by stage, clip frame and run of that frame under
+//! `--seed` (default 0), so a frame's jitter does not depend on which
+//! frames ran before it. The header prints the delays asked, the seed and
+//! the generator; the totals print what each stage really slept (min,
+//! mean, max). The capture fake has one slot: a frame held through a delay
+//! makes the pool drop the frames that arrive meanwhile (`dropped at the
+//! capture pool`), as a slow model does in the product, and the load check
+//! counts them among the frames that never reached the detector. A cover
+//! delay makes a frame late against its plan's age limit (the output limit
+//! for a stand or freeze plan, one second otherwise: `age_limit` in
+//! `pipeline/output.rs`); the cover runs on the output thread, which sends
+//! nothing again while it sleeps. The feeder's last wait grows by twice
+//! the longest delays one frame can sleep, so no call is still asleep at
+//! the stop in a run that keeps up; one that is reads as a panic in the
+//! counts and on its frame line (the panic counts include calls that had
+//! not returned at the stop; a call shorter than the stop's own wait for
+//! the inference thread returns before the counts are read). When any
+//! delay was asked, a `# note:` line gives how many detect calls and
+//! landmark runs had not returned, which the counts cannot tell apart
+//! from panics. Without a delay asked the rows and frame lines are as
+//! without these flags.
+//!
+//! A held or stood row whose shown frame had no row of its own sent (its
+//! own compose drawn covered and refused as late, or never made) is
+//! counted on the `# plans:` line, with no verdict: the output may hold a
+//! frame it drew and did not send.
 //!
 //! Which capture frame a sent frame shows is read from a tag: the clip
 //! frame's index, written into the three pixels at each of the four corners
@@ -91,6 +125,7 @@
 //! (a fatal error of the inference or the output side seen during it).
 
 mod args;
+mod delay;
 mod frames;
 mod plan;
 mod rows;
@@ -101,7 +136,7 @@ use std::io::{self, Read as _, Write};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -120,9 +155,10 @@ use garim_core::{
     MESH_POINTS, MeshPoint, PolicyConfig, Recovery, StageError,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, SentObserver};
-use garim_vision::{Detection, DetectionRule, LandmarkCrop, Landmarker};
+use garim_vision::{Detection, DetectionRule, LandmarkCrop};
 
 use args::{HEIGHT, Options, WIDTH};
+use delay::{Delayer, Delays, Pause, Slept, SleptByStage};
 use frames::{FrameCounts, FrameFacts};
 use plan::{Calls, Composes, DetectTable, Detected, Detects, Verdicts};
 use rows::{Copies, Counts, Feed, Header, Plans, Read, Record, Totals, error_words};
@@ -132,8 +168,22 @@ const USAGE: &str = "usage: replay_measure --onnxruntime <absolute path> --model
          (--fps <f64> | --times <file, one time in seconds per frame>)
          (<frame path>... | --list <file, one frame path per line>)
          [--start-at <clip frame index>] [--face-lost blur|freeze|cover|show]
-         [--frames]
+         [--frames] [--detect-delay <ms>] [--detect-jitter <ms>]
+         [--landmark-delay <ms>] [--landmark-jitter <ms>]
+         [--cover-delay <ms>] [--cover-jitter <ms>] [--seed <u64>]
 Frames are raw BGRA, 1280x720, stride 4 x width. Run with --release.
+A delay is slept in the stage's wrapper before the real call, after the
+frame is marked entered: <delay> + 0..<jitter> ms per call, whole ms, a
+jitter of at most 10000; every landmark run sleeps. The jitter is drawn
+from splitmix64 keyed by stage, clip frame and run under --seed (default
+0). The capture fake has one slot: a frame held through a delay makes the
+pool drop the frames that arrive meanwhile (dropped at the capture pool),
+counted by the load check among the frames that never reached the
+detector. A cover delay makes a frame late against its plan's age limit
+(the output limit for a stand or freeze plan, one second otherwise); the
+output thread sends nothing again while the cover sleeps. The feeder's
+last wait grows by twice the longest delays a frame can sleep; the panic
+counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
   <planned> <corners> <stand> <regions> <plans> <trailing|->
@@ -175,6 +225,16 @@ const READER_GUARD: Duration = Duration::from_millis(50);
 /// What the feeder waits beyond the output limit after its last frame, so
 /// the sends that frame leads to are in the rows.
 const END_MARGIN: Duration = Duration::from_millis(100);
+
+/// What the feeder waits after its last frame: the output limit, the
+/// margin, and the longest delays two frames can sleep (one frame may wait
+/// in the mailbox behind the one in the stages; each frame makes one
+/// detect, up to two landmark runs and one cover call), so no call is
+/// still asleep at the stop in a run that keeps up.
+fn end_wait(limits: &Limits, delays: &Delays) -> Duration {
+    let inference = delays.detect.most() + delays.landmarks.most() * 2;
+    limits.output_limit + END_MARGIN + inference * 2 + delays.cover.most() * 2
+}
 
 const FRAME_BYTES: usize = WIDTH as usize * HEIGHT as usize * 4;
 
@@ -291,30 +351,41 @@ impl MaskGate for ReplayGate {
     }
 }
 
-/// What the detector wrapper shares across rebuilds of the detector.
+/// What the detector and landmark wrappers share across rebuilds.
 #[derive(Clone)]
 struct Seen {
     current: Current,
+    /// The landmark runs made on the current frame, saturating: the key of
+    /// a landmark run's jitter.
+    runs: Arc<AtomicU8>,
     detects: Arc<DetectTable>,
     counters: Arc<Counters>,
 }
 
 /// The real detector, storing the clip index of each frame it is given for
-/// the gate, and what each call did with that frame: three atomic writes
-/// and two counters, no lock, no allocation.
+/// the gate, and what each call did with that frame: four atomic writes
+/// and two counters, no lock, no allocation; and the detect delay, slept
+/// between the frame's "entered" and the real call.
 struct SeeingDetector<D> {
     inner: D,
     seen: Seen,
+    delayer: Delayer,
 }
 
 impl<D: Detect> Detect for SeeingDetector<D> {
     fn detect(&mut self, frame: &Frame<'_>) -> Result<&[Detection], StageError> {
-        let index = plan::index_of(frame).map_or(u32::MAX, u32::from);
+        let read = plan::index_of(frame);
+        let index = read.map_or(u32::MAX, u32::from);
         self.seen.current.store(index, Ordering::Relaxed);
+        self.seen.runs.store(0, Ordering::Relaxed);
         bump(&self.seen.counters.detect_entered, true);
         // Before the inner call, so a detect that panics leaves its frame
         // marked entered.
         self.seen.detects.enter(index);
+        // After "entered" and before the real call, so the pipeline gets
+        // the result late, as from a slower model, and a call still asleep
+        // at the stop reads as begun and not returned.
+        self.delayer.pause(read, 0);
         let result = self.inner.detect(frame);
         let outcome = match &result {
             Ok(found) => Detected::count(found.len()),
@@ -330,11 +401,13 @@ impl<D: Detect> Detect for SeeingDetector<D> {
 fn seeing<D: Detect>(
     mut make: impl FnMut() -> Result<D, StageError> + Send + 'static,
     seen: Seen,
+    delayer: Delayer,
 ) -> impl FnMut() -> Result<SeeingDetector<D>, StageError> + Send + 'static {
     move || {
         make().map(|inner| SeeingDetector {
             inner,
             seen: seen.clone(),
+            delayer: delayer.clone(),
         })
     }
 }
@@ -348,11 +421,12 @@ struct ComposeLog {
 }
 
 /// The real cover, recording each call's plan and writing the call's
-/// number as the mark into the frame it drew. Generic so its tests can
-/// wrap a test cover.
+/// number as the mark into the frame it drew, after sleeping the cover
+/// delay. Generic so its tests can wrap a test cover.
 struct MarkingCover<C> {
     inner: C,
     log: Arc<ComposeLog>,
+    delayer: Delayer,
 }
 
 impl<C: Cover> Cover for MarkingCover<C> {
@@ -361,6 +435,10 @@ impl<C: Cover> Cover for MarkingCover<C> {
         // begun and never returned.
         let sequence = self.log.entered.fetch_add(1, Ordering::Relaxed);
         let mut compose = plan::compose_of(input, sequence);
+        // Before the real cover, and so before the output's late check
+        // after the draw (`Fresh` in `pipeline/output.rs`) reads the clock:
+        // a slow cover makes the frame turn late while drawn.
+        self.delayer.pause(compose.planned, 0);
         let result = self.inner.cover(input, out.reborrow());
         compose.inner_error = result.is_err();
         // After the inner call, so a frame the cover keeps for a stand or a
@@ -377,33 +455,47 @@ impl<C: Cover> Cover for MarkingCover<C> {
 fn marking<S, C: Cover>(
     mut make: impl FnMut(S) -> Result<C, StageError> + Send + 'static,
     log: Arc<ComposeLog>,
+    delayer: Delayer,
 ) -> impl FnMut(S) -> Result<MarkingCover<C>, StageError> + Send + 'static {
     move |settings| {
         make(settings).map(|inner| MarkingCover {
             inner,
             log: Arc::clone(&log),
+            delayer: delayer.clone(),
         })
     }
 }
 
 /// The real landmarker, counting runs begun, runs returned (the difference
-/// is panics) and errors, so a landmark stage that closed mid-run is seen.
-struct CountedLandmarker {
-    inner: Landmarker,
-    counters: Arc<Counters>,
+/// is panics) and errors, so a landmark stage that closed mid-run is seen;
+/// and the landmark delay, slept after "begun" and before the real run.
+/// Generic so its tests can wrap a test landmarker.
+struct CountedLandmarker<L> {
+    inner: L,
+    seen: Seen,
+    delayer: Delayer,
 }
 
-impl Landmarks for CountedLandmarker {
+impl<L: Landmarks> Landmarks for CountedLandmarker<L> {
     fn landmarks(
         &mut self,
         frame: &Frame<'_>,
         crop: LandmarkCrop,
         out: &mut [MeshPoint; MESH_POINTS],
     ) -> Result<f32, StageError> {
-        bump(&self.counters.landmark_entered, true);
+        let counters = &self.seen.counters;
+        bump(&counters.landmark_entered, true);
+        // Only the inference thread writes the run count, so a load and a
+        // store do not race; they saturate where a `fetch_add` would wrap.
+        let run = self.seen.runs.load(Ordering::Relaxed);
+        self.seen
+            .runs
+            .store(run.saturating_add(1), Ordering::Relaxed);
+        let index = self.seen.current.load(Ordering::Relaxed);
+        self.delayer.pause(u16::try_from(index).ok(), run);
         let result = Landmarks::landmarks(&mut self.inner, frame, crop, out);
-        bump(&self.counters.landmark_returned, true);
-        bump(&self.counters.landmark_errors, result.is_err());
+        bump(&counters.landmark_returned, true);
+        bump(&counters.landmark_errors, result.is_err());
         result
     }
 
@@ -412,19 +504,21 @@ impl Landmarks for CountedLandmarker {
     }
 }
 
-/// `landmark_factory`, counting builds and failed builds.
-fn counted_landmarks(
-    source: LandmarkSource,
-    counters: Arc<Counters>,
-) -> impl FnMut() -> Result<CountedLandmarker, StageError> + Send + 'static {
-    let mut make = landmark_factory(source);
+/// `make`, counting builds and failed builds, each landmarker it builds
+/// wrapped.
+fn counted<L: Landmarks>(
+    mut make: impl FnMut() -> Result<L, StageError> + Send + 'static,
+    seen: Seen,
+    delayer: Delayer,
+) -> impl FnMut() -> Result<CountedLandmarker<L>, StageError> + Send + 'static {
     move || {
         let built = make();
-        bump(&counters.landmark_builds, true);
-        bump(&counters.landmark_failed_builds, built.is_err());
+        bump(&seen.counters.landmark_builds, true);
+        bump(&seen.counters.landmark_failed_builds, built.is_err());
         built.map(|inner| CountedLandmarker {
             inner,
-            counters: Arc::clone(&counters),
+            seen: seen.clone(),
+            delayer: delayer.clone(),
         })
     }
 }
@@ -531,6 +625,8 @@ struct Feeder {
     offsets: Vec<Duration>,
     size: FrameSize,
     t0: CaptureTime,
+    /// What it waits after its last frame ([`end_wait`]).
+    end_wait: Duration,
 }
 
 /// What the feeder hands back: the capture camera (dropping it earlier
@@ -571,7 +667,7 @@ impl Feeder {
                 _ => feed.unreadable += 1,
             }
         }
-        thread::sleep(LIMITS.output_limit + END_MARGIN);
+        thread::sleep(self.end_wait);
         Fed {
             camera: self.camera,
             delivered,
@@ -694,13 +790,22 @@ struct Recorders {
     log: Arc<ComposeLog>,
     verdicts: Arc<Mutex<Verdicts>>,
     current: Current,
+    runs: Arc<AtomicU8>,
     detects: Arc<DetectTable>,
+    detect_delay: Delayer,
+    landmark_delay: Delayer,
+    cover_delay: Delayer,
 }
 
 impl Recorders {
     /// Room for `composes` cover calls, and the verdicts and detect
-    /// outcomes of `frames` clip frames.
-    fn sized(frames: usize, composes: usize) -> Recorders {
+    /// outcomes of `frames` clip frames; each stage's delay of `delays`,
+    /// slept through `pause`.
+    fn sized(frames: usize, composes: usize, delays: Delays, pause: Pause) -> Recorders {
+        let delayer = |delay, stage| {
+            let slept = Arc::new(Slept::default());
+            Delayer::new(delay, delays.seed, stage, Arc::clone(&pause), slept)
+        };
         Recorders {
             counters: Arc::new(Counters::default()),
             log: Arc::new(ComposeLog {
@@ -709,16 +814,30 @@ impl Recorders {
             }),
             verdicts: Arc::new(Mutex::new(Verdicts::with_frames(frames))),
             current: Arc::new(AtomicU32::new(u32::MAX)),
+            runs: Arc::new(AtomicU8::new(0)),
             detects: Arc::new(DetectTable::with_frames(frames)),
+            detect_delay: delayer(delays.detect, delay::Stage::Detect),
+            landmark_delay: delayer(delays.landmarks, delay::Stage::Landmarks),
+            cover_delay: delayer(delays.cover, delay::Stage::Cover),
         }
     }
 
-    /// What the detector wrapper writes to.
+    /// What the detector and landmark wrappers write to.
     fn seen(&self) -> Seen {
         Seen {
             current: Arc::clone(&self.current),
+            runs: Arc::clone(&self.runs),
             detects: Arc::clone(&self.detects),
             counters: Arc::clone(&self.counters),
+        }
+    }
+
+    /// What each stage has slept so far.
+    fn slept(&self) -> SleptByStage {
+        SleptByStage {
+            detect: self.detect_delay.totals(),
+            landmarks: self.landmark_delay.totals(),
+            cover: self.cover_delay.totals(),
         }
     }
 
@@ -773,12 +892,21 @@ fn start(
         receiver,
         size,
         move || Ok(virtual_camera),
-        seeing(yunet_factory(detector), recorders.seen()),
-        counted_landmarks(landmarks, Arc::clone(&recorders.counters)),
+        seeing(
+            yunet_factory(detector),
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+        ),
+        counted(
+            landmark_factory(landmarks),
+            recorders.seen(),
+            recorders.landmark_delay.clone(),
+        ),
         gate,
         marking(
             artwork::cover_factory(Ok(artwork), size),
             Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
         ),
         settings,
         LIMITS,
@@ -835,6 +963,8 @@ struct Measured {
     pool_dropped: u64,
     /// Each replayed frame's target after the start frame's.
     targets: Vec<Duration>,
+    /// What each stage's delay slept, copied once after the stop.
+    slept: SleptByStage,
 }
 
 /// The frame lines and their totals; the lines are printed only with
@@ -843,17 +973,15 @@ fn frame_part(
     text: &mut String,
     options: &Options,
     measured: &Measured,
-    rows: &[rows::Row],
+    first_sends: &[Option<frames::FirstSend>],
 ) -> FrameCounts {
-    let composes = measured.composes.calls();
-    let first_sends = rows::first_sends(rows, composes.len());
     let section = frames::frame_lines(&FrameFacts {
         start_at: options.start_at,
         delivered: &measured.delivered,
         targets: &measured.targets,
         detects: &measured.detects,
-        composes,
-        first_sends: &first_sends,
+        composes: measured.composes.calls(),
+        first_sends,
     });
     if options.frames {
         frames::frame_section(text, &section);
@@ -871,6 +999,7 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             options,
             frames,
             limits: LIMITS,
+            end_wait: end_wait(&LIMITS, &options.delays),
             face_lost: measured.face_lost,
             debug: cfg!(debug_assertions),
         },
@@ -887,7 +1016,8 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
         text.push_str(&line);
         text.push('\n');
     }
-    let frame_counts = frame_part(&mut text, options, measured, &rows);
+    let first_sends = rows::first_sends(&rows, plans.composes.len());
+    let frame_counts = frame_part(&mut text, options, measured, &first_sends);
     rows::totals(
         &mut text,
         &Totals {
@@ -901,6 +1031,11 @@ fn report(options: &Options, frames: usize, measured: &Measured) -> String {
             calls: measured.calls,
             verdicts_unrecorded: measured.verdicts.unrecorded,
             frames: frame_counts,
+            delays: options.delays,
+            slept: measured.slept,
+            composes: plans.composes,
+            first_sends: &first_sends,
+            clip_frames: frames,
         },
     );
     text
@@ -972,7 +1107,8 @@ fn measure(
     // Sends outnumber frames only by the neutral and repeated ones; each
     // cover call is at most one send.
     let capacity = offsets.len() * 2 + 64;
-    let recorders = Recorders::sized(paths.len(), capacity);
+    let pause: Pause = Arc::new(delay::sleep_and_time);
+    let recorders = Recorders::sized(paths.len(), capacity, options.delays, pause);
     let started = start(options, artwork, &recorders)?;
     let status = started.pipeline.status_handle();
     let t0 = capture_now();
@@ -992,6 +1128,7 @@ fn measure(
         offsets,
         size: options.size,
         t0,
+        end_wait: end_wait(&LIMITS, &options.delays),
     };
     let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
     started.pipeline.stop();
@@ -1035,6 +1172,7 @@ fn collect(
     // totals and the counts lines are all built from these copies.
     let counts = recorders.counters.snapshot();
     let detects = recorders.detects.copy();
+    let slept = recorders.slept();
     Measured {
         readings,
         delivered,
@@ -1049,6 +1187,7 @@ fn collect(
         detects,
         pool_dropped,
         targets: offsets,
+        slept,
     }
 }
 
@@ -1061,6 +1200,13 @@ mod tests {
     use garim_core::{FrameBuffer, PixelFormat, PolicyOutput, Recovery, Stage, StageError};
 
     use super::*;
+    use crate::delay::Delay;
+
+    /// Recorders with no delay asked: their pause is never called.
+    fn test_recorders(frames: usize, composes: usize) -> Recorders {
+        let never: Pause = Arc::new(|_| panic!("no delay was asked"));
+        Recorders::sized(frames, composes, Delays::default(), never)
+    }
 
     /// A frame of `width` x `height` carrying `index` in its corner tags.
     fn tagged(width: u32, height: u32, index: u16) -> FrameBuffer {
@@ -1090,9 +1236,13 @@ mod tests {
         let (width, height) = (10, 4);
         let input = tagged(width, height, 3);
         let mut out = tagged(width, height, 0);
-        let recorders = Recorders::sized(0, 8);
-        let mut cover =
-            marking(|()| Ok(FakeCover::marker()), Arc::clone(&recorders.log))(()).unwrap();
+        let recorders = test_recorders(0, 8);
+        let mut cover = marking(
+            |()| Ok(FakeCover::marker()),
+            Arc::clone(&recorders.log),
+            recorders.cover_delay.clone(),
+        )(())
+        .unwrap();
         for sequence in 0..2 {
             let bytes = draw(&mut cover, &input, &mut out);
             let tags = tag::copy_tags(&bytes, width as usize, height as usize).unwrap();
@@ -1121,10 +1271,11 @@ mod tests {
         };
         let input = tagged(10, 4, 3);
         let mut out = tagged(10, 4, 0);
-        let recorders = Recorders::sized(0, 8);
+        let recorders = test_recorders(0, 8);
         let mut cover = MarkingCover {
             inner: FakeCover::failing(error),
             log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
         };
         let bytes = draw(&mut cover, &input, &mut out);
         assert!(bytes.iter().all(|&byte| byte == 0));
@@ -1149,10 +1300,11 @@ mod tests {
     fn a_panic_in_the_inner_cover_is_entered_and_not_returned() {
         let input = tagged(10, 4, 3);
         let mut out = tagged(10, 4, 0);
-        let recorders = Recorders::sized(0, 8);
+        let recorders = test_recorders(0, 8);
         let mut cover = MarkingCover {
             inner: Panicking,
             log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
         };
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             draw(&mut cover, &input, &mut out)
@@ -1168,11 +1320,12 @@ mod tests {
         let (width, height) = (10, 4);
         let input = tagged(width, height, 3);
         let mut out = tagged(width, height, 0);
-        let recorders = Recorders::sized(0, 8);
+        let recorders = test_recorders(0, 8);
         recorders.log.entered.store(65_536, Ordering::Relaxed);
         let mut cover = MarkingCover {
             inner: FakeCover::marker(),
             log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
         };
         let bytes = draw(&mut cover, &input, &mut out);
         assert!(
@@ -1188,10 +1341,11 @@ mod tests {
     fn planned_is_read_from_the_input_corners_on_a_non_square_frame() {
         let input = tagged(6, 4, 517);
         let mut out = tagged(6, 4, 0);
-        let recorders = Recorders::sized(0, 8);
+        let recorders = test_recorders(0, 8);
         let mut cover = MarkingCover {
             inner: FakeCover::marker(),
             log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
         };
         draw(&mut cover, &input, &mut out);
         let (composes, _, _) = recorders.take();
@@ -1273,14 +1427,15 @@ mod tests {
 
     #[test]
     fn the_detector_wrapper_records_the_count_after_the_inner_call() {
-        let recorders = Recorders::sized(8, 0);
+        let recorders = test_recorders(8, 0);
         let make = || {
             Ok(FixedDetector {
                 found: vec![detection(), detection()],
                 fail: None,
             })
         };
-        let mut detector = seeing(make, recorders.seen())().unwrap();
+        let mut detector =
+            seeing(make, recorders.seen(), recorders.detect_delay.clone())().unwrap();
         assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Ok(2));
         let detects = recorders.detects.copy();
         for frame in 0..8 {
@@ -1300,13 +1455,14 @@ mod tests {
             stage: Stage::Detect,
             recovery: Recovery::Retry,
         };
-        let recorders = Recorders::sized(8, 0);
+        let recorders = test_recorders(8, 0);
         let mut detector = SeeingDetector {
             inner: FixedDetector {
                 found: vec![detection()],
                 fail: Some(error),
             },
             seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
         };
         assert_eq!(detect_once(&mut detector, &tagged(10, 4, 3)), Err(error));
         let detects = recorders.detects.copy();
@@ -1318,10 +1474,11 @@ mod tests {
 
     #[test]
     fn a_panic_in_detect_is_entered_and_not_returned() {
-        let recorders = Recorders::sized(8, 0);
+        let recorders = test_recorders(8, 0);
         let mut detector = SeeingDetector {
             inner: PanickingDetector,
             seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
         };
         let input = tagged(10, 4, 6);
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1335,15 +1492,423 @@ mod tests {
         assert_eq!(frame_text(8, 6, &detects), "f\t6\t0.0\t0.0\tpanic\t-\t-\t-");
     }
 
+    /// A pause that sleeps nothing: it records each duration asked and
+    /// reports it as slept.
+    fn recording() -> (Pause, Arc<Mutex<Vec<Duration>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&log);
+        let pause: Pause = Arc::new(move |asked| {
+            kept.lock().unwrap().push(asked);
+            asked
+        });
+        (pause, log)
+    }
+
+    fn delay_of(base_ms: u64, jitter_ms: u64) -> Delay {
+        Delay {
+            base: Duration::from_millis(base_ms),
+            jitter: Duration::from_millis(jitter_ms),
+        }
+    }
+
+    fn delayer(delay: Delay, seed: u64, stage: delay::Stage, pause: Pause) -> Delayer {
+        Delayer::new(delay, seed, stage, pause, Arc::new(Slept::default()))
+    }
+
+    /// A detector that notes it was called and finds one face.
+    struct NotingDetector {
+        called: Arc<AtomicBool>,
+        found: Vec<Detection>,
+    }
+
+    impl Detect for NotingDetector {
+        fn detect(&mut self, _: &Frame<'_>) -> Result<&[Detection], StageError> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(&self.found)
+        }
+    }
+
+    /// What the detect wrapper had recorded when its pause was called.
+    #[derive(Debug, PartialEq)]
+    struct AtPause {
+        slot: Option<Detected>,
+        entered: u64,
+        returned: u64,
+        current: u32,
+        /// The shared landmark run count, reset for the new frame.
+        runs: u8,
+        inner_called: bool,
+        asked: Duration,
+    }
+
     #[test]
-    fn a_detect_on_a_frame_without_a_readable_index_is_counted_unrecorded() {
-        let recorders = Recorders::sized(8, 0);
+    fn the_detect_delay_is_slept_after_entered_and_before_the_real_call() {
+        let recorders = test_recorders(8, 0);
+        let called = Arc::new(AtomicBool::new(false));
+        let seen_at_pause = Arc::new(Mutex::new(Vec::new()));
+        let pause: Pause = {
+            let (detects, counters) = (
+                Arc::clone(&recorders.detects),
+                Arc::clone(&recorders.counters),
+            );
+            let (current, called, log) = (
+                Arc::clone(&recorders.current),
+                Arc::clone(&called),
+                Arc::clone(&seen_at_pause),
+            );
+            let runs = Arc::clone(&recorders.runs);
+            Arc::new(move |asked| {
+                let counts = counters.snapshot();
+                log.lock().unwrap().push(AtPause {
+                    slot: detects.copy().of(5),
+                    entered: counts.detect_entered,
+                    returned: counts.detect_returned,
+                    current: current.load(Ordering::SeqCst),
+                    runs: runs.load(Ordering::SeqCst),
+                    inner_called: called.load(Ordering::SeqCst),
+                    asked,
+                });
+                asked
+            })
+        };
+        let delay = delay_of(50, 40);
+        let mut detector = SeeingDetector {
+            inner: NotingDetector {
+                called: Arc::clone(&called),
+                found: vec![detection()],
+            },
+            seen: recorders.seen(),
+            delayer: delayer(delay, 7, delay::Stage::Detect, pause),
+        };
+        // Left over from an earlier frame's landmark runs.
+        recorders.runs.store(7, Ordering::SeqCst);
+        assert_eq!(detect_once(&mut detector, &tagged(10, 4, 5)), Ok(1));
+        let expected = AtPause {
+            slot: Some(Detected::Entered),
+            entered: 1,
+            returned: 0,
+            current: 5,
+            runs: 0,
+            inner_called: false,
+            asked: delay::asked(delay, 7, delay::key(delay::Stage::Detect, Some(5), 0)),
+        };
+        assert_eq!(*seen_at_pause.lock().unwrap(), [expected]);
+        assert_eq!(recorders.detects.copy().of(5), Some(Detected::Count(1)));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.detect_entered, counts.detect_returned), (1, 1));
+        assert_eq!(detector.delayer.totals().calls, 1);
+    }
+
+    /// A landmarker that finds a face on every run.
+    struct FoundLandmarks;
+
+    impl Landmarks for FoundLandmarks {
+        fn landmarks(
+            &mut self,
+            _: &Frame<'_>,
+            _: LandmarkCrop,
+            _: &mut [MeshPoint; MESH_POINTS],
+        ) -> Result<f32, StageError> {
+            Ok(5.0)
+        }
+
+        fn frame_done(&mut self) {}
+    }
+
+    /// One landmark run on `input`.
+    fn landmarks_once(landmarker: &mut dyn Landmarks, input: &FrameBuffer) {
+        let frame = input.frame(
+            fixed_generation(1),
+            0,
+            CaptureTime::from_duration(Duration::ZERO),
+        );
+        let crop = LandmarkCrop::new([5.0, 2.0], [4.0, 4.0], 0.0).unwrap();
+        let origin = MeshPoint {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        };
+        let mut points = [origin; MESH_POINTS];
+        assert!(landmarker.landmarks(&frame, crop, &mut points).is_ok());
+    }
+
+    #[test]
+    fn the_landmark_delay_is_keyed_by_the_run_of_the_frame() {
+        let recorders = test_recorders(8, 0);
+        let (pause, log) = recording();
+        let delay = delay_of(30, 20);
+        let mut detector = seeing(
+            || {
+                Ok(FixedDetector {
+                    found: Vec::new(),
+                    fail: None,
+                })
+            },
+            recorders.seen(),
+            recorders.detect_delay.clone(),
+        )()
+        .unwrap();
+        let mut landmarker = counted(
+            || Ok(FoundLandmarks),
+            recorders.seen(),
+            delayer(delay, 3, delay::Stage::Landmarks, pause),
+        )()
+        .unwrap();
+        for (frame, runs) in [(5, 2), (6, 1)] {
+            let input = tagged(10, 4, frame);
+            assert_eq!(detect_once(&mut detector, &input), Ok(0));
+            for _ in 0..runs {
+                landmarks_once(&mut landmarker, &input);
+            }
+        }
+        let keyed = |frame, run| {
+            delay::asked(
+                delay,
+                3,
+                delay::key(delay::Stage::Landmarks, Some(frame), run),
+            )
+        };
+        let asked = log.lock().unwrap().clone();
+        assert_eq!(asked, [keyed(5, 0), keyed(5, 1), keyed(6, 0)]);
+        assert_ne!(asked[0], asked[1]);
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.landmark_entered, counts.landmark_returned), (3, 3));
+        assert_eq!(
+            (counts.landmark_builds, counts.landmark_failed_builds),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn the_landmark_run_count_saturates_at_255() {
+        let recorders = test_recorders(8, 0);
+        let (pause, log) = recording();
+        let delay = delay_of(30, 20);
         let mut detector = SeeingDetector {
             inner: FixedDetector {
                 found: Vec::new(),
                 fail: None,
             },
             seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
+        };
+        let mut landmarker = CountedLandmarker {
+            inner: FoundLandmarks,
+            seen: recorders.seen(),
+            delayer: delayer(delay, 3, delay::Stage::Landmarks, pause),
+        };
+        let input = tagged(10, 4, 5);
+        assert_eq!(detect_once(&mut detector, &input), Ok(0));
+        for _ in 0..300 {
+            landmarks_once(&mut landmarker, &input);
+        }
+        let keyed = |run| delay::asked(delay, 3, delay::key(delay::Stage::Landmarks, Some(5), run));
+        let expected: Vec<Duration> = (0..300_u32)
+            .map(|run| keyed(u8::try_from(run).unwrap_or(u8::MAX)))
+            .collect();
+        assert_eq!(*log.lock().unwrap(), expected);
+        assert_eq!(recorders.runs.load(Ordering::SeqCst), u8::MAX);
+    }
+
+    /// A cover that notes when it was called.
+    struct NotingCover {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Cover for NotingCover {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            self.events.lock().unwrap().push("cover");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_cover_delay_is_slept_before_the_real_cover() {
+        let recorders = test_recorders(0, 8);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let asked_log = Arc::new(Mutex::new(Vec::new()));
+        let pause: Pause = {
+            let (events, asked_log, log) = (
+                Arc::clone(&events),
+                Arc::clone(&asked_log),
+                Arc::clone(&recorders.log),
+            );
+            Arc::new(move |asked| {
+                // Begun, not yet recorded as returned.
+                assert_eq!(log.entered.load(Ordering::SeqCst), 1);
+                assert!(locked(&log.table).calls().is_empty());
+                events.lock().unwrap().push("pause");
+                asked_log.lock().unwrap().push(asked);
+                asked
+            })
+        };
+        let delay = delay_of(400, 30);
+        let inner_events = Arc::clone(&events);
+        let mut cover = marking(
+            move |()| {
+                Ok(NotingCover {
+                    events: Arc::clone(&inner_events),
+                })
+            },
+            Arc::clone(&recorders.log),
+            delayer(delay, 9, delay::Stage::Cover, pause),
+        )(())
+        .unwrap();
+        draw(&mut cover, &tagged(10, 4, 3), &mut tagged(10, 4, 0));
+        assert_eq!(*events.lock().unwrap(), ["pause", "cover"]);
+        let keyed = delay::asked(delay, 9, delay::key(delay::Stage::Cover, Some(3), 0));
+        assert_eq!(*asked_log.lock().unwrap(), [keyed]);
+        let (composes, calls, _) = recorders.take();
+        assert_eq!(composes.calls()[0].planned, Some(3));
+        assert_eq!((calls.entered, calls.returned), (1, 1));
+    }
+
+    #[test]
+    fn the_jitter_of_a_frame_is_the_same_whichever_frames_ran_and_after_a_rebuild() {
+        // What frame 7's detect and its two landmark runs ask, after `before`.
+        let asked_for_seven = |before: &[u16]| {
+            let recorders = test_recorders(16, 0);
+            let (detect_pause, detect_log) = recording();
+            let (landmark_pause, landmark_log) = recording();
+            let found = || {
+                Ok(FixedDetector {
+                    found: Vec::new(),
+                    fail: None,
+                })
+            };
+            let detect_delay = delayer(delay_of(10, 50), 42, delay::Stage::Detect, detect_pause);
+            let landmark_delay =
+                delayer(delay_of(5, 25), 42, delay::Stage::Landmarks, landmark_pause);
+            let mut detectors = seeing(found, recorders.seen(), detect_delay);
+            let mut landmarkers = counted(|| Ok(FoundLandmarks), recorders.seen(), landmark_delay);
+            for &frame in before.iter().chain(&[7]) {
+                // A rebuild before every frame, as after a panic.
+                let (mut detector, mut landmarker) = (detectors().unwrap(), landmarkers().unwrap());
+                let input = tagged(10, 4, frame);
+                assert_eq!(detect_once(&mut detector, &input), Ok(0));
+                landmarks_once(&mut landmarker, &input);
+                landmarks_once(&mut landmarker, &input);
+            }
+            let detect = *detect_log.lock().unwrap().last().unwrap();
+            let landmarks = landmark_log.lock().unwrap();
+            (detect, landmarks[landmarks.len() - 2..].to_vec())
+        };
+        let alone = asked_for_seven(&[]);
+        assert_eq!(asked_for_seven(&[1, 2]), alone);
+        assert_eq!(asked_for_seven(&[3, 9, 11]), alone);
+        // Frame 7's own keys, not a position in a stream.
+        let keyed = |delay, stage, run| delay::asked(delay, 42, delay::key(stage, Some(7), run));
+        assert_eq!(alone.0, keyed(delay_of(10, 50), delay::Stage::Detect, 0));
+        let landmarks = delay_of(5, 25);
+        let runs = [0, 1].map(|run| keyed(landmarks, delay::Stage::Landmarks, run));
+        assert_eq!(alone.1, runs);
+    }
+
+    #[test]
+    fn the_end_wait_grows_with_the_delays_asked() {
+        let ms = Duration::from_millis;
+        assert_eq!(end_wait(&LIMITS, &Delays::default()), ms(433));
+        let delays = Delays {
+            detect: delay_of(50, 40),
+            landmarks: delay_of(30, 10),
+            cover: delay_of(400, 0),
+            seed: 7,
+        };
+        // 333 + 100 + 2 x (90 + 2 x 40) + 2 x 400.
+        assert_eq!(end_wait(&LIMITS, &delays), ms(1573));
+    }
+
+    /// The not-returned note of a report with `delays` asked and `detect`
+    /// and `landmarks` (entered, returned); checked to be at most one line,
+    /// just before the load check.
+    fn note_of(delays: Delays, detect: (u64, u64), landmarks: (u64, u64)) -> Option<String> {
+        let mut options = options(false);
+        options.delays = delays;
+        let mut measured = measured();
+        (
+            measured.counts.detect_entered,
+            measured.counts.detect_returned,
+        ) = detect;
+        (
+            measured.counts.landmark_entered,
+            measured.counts.landmark_returned,
+        ) = landmarks;
+        let text = report(&options, 3, &measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let notes: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|line| line.starts_with("# note: at the stop"))
+            .collect();
+        assert!(notes.len() <= 1, "{text}");
+        if let Some(&line) = notes.first() {
+            assert_eq!(lines[lines.len() - 3], line, "{text}");
+        }
+        notes.first().map(|line| (*line).to_owned())
+    }
+
+    fn note_words(detect: u64, landmarks: u64) -> String {
+        format!(
+            "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
+             (asleep in a delay or panicked; they read as panics in the counts; \
+             the counts are read once and can lag a detached call by one)"
+        )
+    }
+
+    fn delays(detect: Delay, landmarks: Delay, cover: Delay) -> Delays {
+        Delays {
+            detect,
+            landmarks,
+            cover,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn calls_not_returned_at_the_stop_are_noted_when_delays_were_asked() {
+        let none = Delay::default();
+        let open = ((3, 1), (4, 3));
+        let note = |asked: Delays| note_of(asked, open.0, open.1);
+        assert_eq!(note(Delays::default()), None);
+        let detect = delays(delay_of(50, 0), none, none);
+        assert_eq!(note(detect), Some(note_words(2, 1)));
+        let cover = delays(none, none, delay_of(400, 0));
+        assert_eq!(note(cover), Some(note_words(2, 1)));
+        // A delay asked whose calls all returned notes nothing.
+        assert_eq!(note_of(cover, (1, 1), (1, 1)), None);
+    }
+
+    #[test]
+    fn a_panicked_call_in_a_delayed_run_is_noted_as_asleep_or_panicked() {
+        let none = Delay::default();
+        let asked = delays(delay_of(50, 0), none, none);
+        assert_eq!(note_of(asked, (2, 1), (1, 1)), Some(note_words(1, 0)));
+    }
+
+    #[test]
+    fn the_note_gives_each_stages_real_count_whatever_delay_was_asked() {
+        let none = Delay::default();
+        let landmarks_only = delays(none, delay_of(0, 5), none);
+        assert_eq!(
+            note_of(landmarks_only, (2, 1), (1, 1)),
+            Some(note_words(1, 0))
+        );
+        let detect_only = delays(delay_of(50, 0), none, none);
+        assert_eq!(note_of(detect_only, (1, 1), (4, 2)), Some(note_words(0, 2)));
+        // No delay asked: a panic is only a panic, and no note is printed.
+        assert_eq!(note_of(Delays::default(), (2, 1), (4, 2)), None);
+    }
+
+    #[test]
+    fn a_detect_on_a_frame_without_a_readable_index_is_counted_unrecorded() {
+        let recorders = test_recorders(8, 0);
+        let mut detector = SeeingDetector {
+            inner: FixedDetector {
+                found: Vec::new(),
+                fail: None,
+            },
+            seen: recorders.seen(),
+            delayer: recorders.detect_delay.clone(),
         };
         let size = FrameSize::new(10, 4).unwrap();
         let untagged = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
@@ -1378,6 +1943,7 @@ mod tests {
             start_at: 0,
             face_lost: FaceLost::Blur,
             frames,
+            delays: Delays::default(),
         }
     }
 
@@ -1466,6 +2032,7 @@ mod tests {
             detects: table.copy(),
             pool_dropped: 0,
             targets: vec![Duration::ZERO, ms(33), ms(66)],
+            slept: SleptByStage::default(),
         }
     }
 
@@ -1532,15 +2099,24 @@ mod tests {
             stage: Stage::Detect,
             recovery: Recovery::Fatal,
         });
+        // A detect call asleep in a delay at the stop prints its note,
+        // which also comes before the load check.
+        measured.counts.detect_entered = 2;
         let expected = "# load check: fed late by 3.0 ms on average (max 4.0 ms), 1 of 2 delivered frames never reached the detector";
-        for frames in [false, true] {
-            let text = report(&options(frames), 3, &measured).replace("\r\n", "\n");
+        for (frames, delayed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut options = options(frames);
+            if delayed {
+                options.delays.detect.base = Duration::from_millis(50);
+            }
+            let text = report(&options, 3, &measured).replace("\r\n", "\n");
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines[lines.len() - 2..], [expected, "# valid"], "{text}");
             let checks = lines
                 .iter()
                 .filter(|line| line.starts_with("# load check:"));
             assert_eq!(checks.count(), 1);
+            let noted = lines[lines.len() - 3].starts_with("# note: at the stop 1 detect calls");
+            assert_eq!(noted, delayed, "{text}");
         }
     }
 
@@ -1559,6 +2135,24 @@ mod tests {
                 .any(|line| line
                     .contains("Without --frames every line not starting with # is a row"))
         );
+    }
+
+    #[test]
+    fn the_usage_text_names_the_delay_flags() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for flag in [
+            "--detect-delay <ms>",
+            "--detect-jitter <ms>",
+            "--landmark-delay <ms>",
+            "--landmark-jitter <ms>",
+            "--cover-delay <ms>",
+            "--cover-jitter <ms>",
+            "--seed <u64>",
+            "<delay> + 0..<jitter> ms",
+            "the panic counts include calls that had not returned at the stop",
+        ] {
+            assert!(usage.contains(flag), "{flag}");
+        }
     }
 
     #[test]

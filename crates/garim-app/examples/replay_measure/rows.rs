@@ -19,6 +19,7 @@ use garim_core::{
 };
 
 use crate::args::{Clock, Options};
+use crate::delay::{Delay, Delays, SleptByStage, SleptTotals};
 use crate::frames::{FirstSend, FrameCounts, frame_totals, frame_verdict, load_check};
 use crate::plan::{Calls, Compose, Draw, Joined, RowFacts, Verdicts, join};
 use crate::tag::{Corners, Tags, keeps_tag, read_corners, read_mark};
@@ -529,10 +530,32 @@ pub(crate) struct Header<'a> {
     /// Frames in the clip.
     pub(crate) frames: usize,
     pub(crate) limits: Limits,
+    /// What the feeder waits after its last frame.
+    pub(crate) end_wait: Duration,
     /// The face-lost setting as the product's mapping resolved it.
     pub(crate) face_lost: FaceLostSetting,
     /// Whether the build has debug assertions.
     pub(crate) debug: bool,
+}
+
+/// One stage's delay as `<base> ms + 0..<jitter> ms`: whole milliseconds,
+/// as they were asked.
+fn delay_words(delay: Delay) -> String {
+    format!(
+        "{} ms + 0..{} ms",
+        delay.base.as_millis(),
+        delay.jitter.as_millis()
+    )
+}
+
+fn delays_line(delays: &Delays) -> String {
+    format!(
+        "# delays asked: detect {}, landmarks {}, cover {}; seed {}; generator splitmix64 keyed by stage, frame and run",
+        delay_words(delays.detect),
+        delay_words(delays.landmarks),
+        delay_words(delays.cover),
+        delays.seed
+    )
 }
 
 /// The header: every line starts with `#`. Never a path: a real clip's
@@ -562,6 +585,8 @@ pub(crate) fn header(out: &mut String, facts: &Header<'_>) {
             ms(facts.limits.capture_timeout),
             ms(facts.limits.output_limit)
         ),
+        delays_line(&options.delays),
+        format!("# end wait: {} ms", ms(facts.end_wait)),
         format!("# face lost: {}", setting_word(facts.face_lost)),
         "# mask hold: forced on (development)".to_owned(),
         format!("# build: {}", if facts.debug { "debug" } else { "release" }),
@@ -584,7 +609,10 @@ const CAVEATS: &str = "\
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
-# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect three atomic writes (the current index, entered, the outcome) and two counters; per gate call one short lock
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters; per gate call one short lock; a stage with no delay asked adds one branch per call
+# a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
+# a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
+# the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # plans: <track|->:<mask|blur|style>[:ready|:keep|:no] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
@@ -761,6 +789,14 @@ pub(crate) struct Totals<'a> {
     /// Gate verdicts the table had no room for.
     pub(crate) verdicts_unrecorded: u64,
     pub(crate) frames: FrameCounts,
+    pub(crate) delays: Delays,
+    pub(crate) slept: SleptByStage,
+    /// The cover calls that returned, in call order.
+    pub(crate) composes: &'a [Compose],
+    /// By index into `composes` ([`first_sends`]).
+    pub(crate) first_sends: &'a [Option<FirstSend>],
+    /// Frames in the clip.
+    pub(crate) clip_frames: usize,
 }
 
 /// The totals, the warnings, and the verdict as the last line.
@@ -782,13 +818,18 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     feed_totals(out, &run.feed);
     status_totals(out, &run.status);
     counts_totals(out, run);
-    plan_totals(out, run.rows, &run.calls);
+    slept_totals(out, &run.slept);
+    let unsent_own = own_row_not_sent(run.rows, run.composes, run.first_sends, run.clip_frames);
+    plan_totals(out, run.rows, &run.calls, unsent_own);
     frame_totals(out, &run.frames, &run.counts);
     if let Some(warning) = landmark_warning(&run.counts) {
         let _ = writeln!(out, "{warning}");
     }
     if let Some(error) = run.stopped {
         let _ = writeln!(out, "# stopped: {}", error_words(error));
+    }
+    if let Some(note) = not_returned_note(&run.counts, &run.delays) {
+        let _ = writeln!(out, "{note}");
     }
     // The last line before the verdict, where a reader looks first.
     let _ = writeln!(
@@ -865,8 +906,90 @@ fn counts_totals(out: &mut String, run: &Totals<'_>) {
     );
 }
 
-/// The corners, the cover calls, and the plans against what was shown.
-fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls) {
+/// What each stage's delay slept: calls, then min, mean and max (`-` for
+/// a stage with no call).
+fn slept_totals(out: &mut String, slept: &SleptByStage) {
+    let stage = |totals: &SleptTotals| {
+        let or_dash =
+            |value: Option<Duration>| value.map_or("-".to_owned(), |at| format!("{} ms", ms(at)));
+        let max = (totals.calls > 0).then_some(totals.max);
+        format!(
+            "{} calls, min {}, mean {}, max {}",
+            totals.calls,
+            or_dash(totals.min),
+            or_dash(totals.mean()),
+            or_dash(max)
+        )
+    };
+    let _ = writeln!(
+        out,
+        "# delays slept: detect {}; landmarks {}; cover {}",
+        stage(&slept.detect),
+        stage(&slept.landmarks),
+        stage(&slept.cover)
+    );
+}
+
+/// Detect calls and landmark runs begun and not returned when the counts
+/// were read, in a run with any delay asked. The counts cannot tell a call
+/// asleep in a delay from one that panicked, so the note gives both
+/// stages' real differences and names both causes; each reads as a panic
+/// in the counts and on its frame line.
+fn not_returned_note(counts: &Counts, delays: &Delays) -> Option<String> {
+    let asked = [delays.detect, delays.landmarks, delays.cover];
+    if asked.iter().all(|delay| delay.is_zero()) {
+        return None;
+    }
+    let detect = counts.detect_entered.saturating_sub(counts.detect_returned);
+    let landmarks = counts
+        .landmark_entered
+        .saturating_sub(counts.landmark_returned);
+    (detect > 0 || landmarks > 0).then(|| {
+        format!(
+            "# note: at the stop {detect} detect calls and {landmarks} landmark runs had not returned \
+             (asleep in a delay or panicked; they read as panics in the counts; \
+             the counts are read once and can lag a detached call by one)"
+        )
+    })
+}
+
+/// Rows of kind `kept` or `stood` whose shown frame K had no row of its
+/// own sent: no cover call was planned for K, or the first send of the
+/// call planned for K was refilled neutral (drawn covered, then refused as
+/// late), or that call made no row. The call is found by its `planned`,
+/// read from the capture input before any draw, so a frame whose own row
+/// was sent but read `?` is not counted. No verdict: the output may hold a
+/// frame it drew and did not send (ADR-0004's amendment of 2026-12-05).
+pub(crate) fn own_row_not_sent(
+    rows: &[Row],
+    composes: &[Compose],
+    first_sends: &[Option<FirstSend>],
+    frames: usize,
+) -> usize {
+    // The first call planned for each clip frame.
+    let mut call_of = vec![None; frames];
+    for (index, compose) in composes.iter().enumerate() {
+        let slot = compose
+            .planned
+            .and_then(|frame| call_of.get_mut(usize::from(frame)));
+        if let Some(slot @ None) = slot {
+            *slot = Some(index);
+        }
+    }
+    let own_sent = |frame: u16| {
+        let call = call_of.get(usize::from(frame)).copied().flatten();
+        let first = call.and_then(|call| first_sends.get(call).copied().flatten());
+        first.is_some_and(|first| !first.refilled)
+    };
+    rows.iter()
+        .filter(|row| matches!(row.kind, Kind::Kept | Kind::Stood))
+        .filter(|row| matches!(row.tag, Tag::Index(frame) if !own_sent(frame)))
+        .count()
+}
+
+/// The corners, the cover calls, and the plans against what was shown;
+/// `unsent_own` is [`own_row_not_sent`].
+fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls, unsent_own: usize) {
     let count = |test: &dyn Fn(&Row) -> bool| rows.iter().filter(|row| test(row)).count();
     let read = |n: u8| {
         count(&|row| match row.corners {
@@ -899,7 +1022,7 @@ fn plan_totals(out: &mut String, rows: &[Row], calls: &Calls) {
     };
     let _ = writeln!(
         out,
-        "# plans: composed rows {}, unmarked {}, policy differs {}, stand asked and drawn live {}, stood without a stand asked {}, order rule differs {}",
+        "# plans: composed rows {}, unmarked {}, policy differs {}, stand asked and drawn live {}, stood without a stand asked {}, order rule differs {}, held or stood frames that show a frame whose own row was not sent {unsent_own}",
         count(&Row::composed),
         count(&|row| row.joined == Joined::Unknown),
         count(&|row| row.policy_differs),
@@ -915,6 +1038,7 @@ mod tests {
     use garim_core::{FaceLostSetting, PolicyOutput, Recovery, Stage, StageError};
 
     use super::*;
+    use crate::delay::Slept;
     use crate::plan::{MOST_REGIONS, RegionPlan};
     use crate::tag::{PATTERN, write_mark};
 
@@ -1176,7 +1300,7 @@ mod tests {
             "# NOT VALID: 2 rows were sent under another policy than their cover call's"
         );
         let mut text = String::new();
-        plan_totals(&mut text, &run.rows(), &run.calls());
+        plan_totals(&mut text, &run.rows(), &run.calls(), 0);
         assert!(text.contains("policy differs 2"), "{text}");
     }
 
@@ -1468,7 +1592,7 @@ mod tests {
         assert_eq!(rows[1].kind, Kind::Stood);
         assert!(rows[1].order_differs);
         let mut text = String::new();
-        plan_totals(&mut text, &rows, &run.calls());
+        plan_totals(&mut text, &rows, &run.calls(), 0);
         assert!(text.contains("order rule differs 1"), "{text}");
         assert!(text.contains("# corners read: 4 2, 3 0"), "{text}");
         assert_eq!(run.verdict(), "# valid");
@@ -1539,7 +1663,149 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_held_or_stood_frame_whose_own_row_was_not_sent_is_counted_and_stays_valid() {
+        let failed = Fallback::CoverFailed(StageError {
+            stage: Stage::Render,
+            recovery: Recovery::Retry,
+        });
+        let mut run = Run::new();
+        run.composed(COVERED, Some(0), 0, 100);
+        // Call 1, for frame 1, drew and was refilled neutral as late.
+        run.entered += 1;
+        run.composes.push(compose(1, COVERED, Some(1)));
+        run.bare(PolicyOutput::Neutral, Some(failed), 110);
+        // A stand showing frame 1, whose own row was not sent: counted.
+        run.composed(HOLDING, Some(1), 2, 120);
+        run.composes[2].stand_asked = true;
+        // A freeze showing frame 5, which no cover call drew: counted.
+        run.composed(FREEZE, Some(5), 3, 130);
+        // A stand showing frame 0, whose own row was sent live: not counted.
+        run.composed(HOLDING, Some(0), 4, 140);
+        run.composes[4].stand_asked = true;
+        let rows = run.rows();
+        let kinds: Vec<Kind> = rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                Kind::Live,
+                Kind::Neutral,
+                Kind::Stood,
+                Kind::Kept,
+                Kind::Stood
+            ]
+        );
+        let first = first_sends(&rows, run.composes.len());
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 10), 2);
+        let mut text = String::new();
+        plan_totals(&mut text, &rows, &run.calls(), 2);
+        assert!(
+            text.ends_with(
+                ", held or stood frames that show a frame whose own row was not sent 2\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(run.verdict(), "# valid");
+        // A tag at or beyond the clip's frame count has no call of its own
+        // in the table: counted, even frame 0 whose own row was sent live.
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 1), 2);
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 0), 3);
+        // A cover call for the shown frame that made no row counts too.
+        let mut first = first;
+        first[1] = None;
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 10), 2);
+        first[0] = None;
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 10), 3);
+    }
+
+    #[test]
+    fn a_stood_frame_whose_own_row_read_unknown_is_not_counted() {
+        let mut run = Run::new();
+        // Frame 1's own row was sent, but its four corners were covered.
+        run.composed(COVERED, None, 1, 110);
+        run.composed(HOLDING, Some(1), 2, 120);
+        run.composes[1].stand_asked = true;
+        let rows = run.rows();
+        assert_eq!((rows[0].kind, rows[1].kind), (Kind::Unknown, Kind::Stood));
+        let first = first_sends(&rows, run.composes.len());
+        assert_eq!(own_row_not_sent(&rows, &run.composes, &first, 10), 0);
+    }
+
+    #[test]
+    fn the_delays_slept_line_prints_each_stage() {
+        let record = |durations: &[Duration]| {
+            let slept = Slept::default();
+            durations
+                .iter()
+                .for_each(|&slept_for| slept.record(slept_for));
+            slept.snapshot()
+        };
+        let ms = Duration::from_millis;
+        let slept = SleptByStage {
+            detect: record(&[ms(30), ms(10), ms(50)]),
+            landmarks: record(&[]),
+            cover: record(&[ms(400) + Duration::from_micros(500)]),
+        };
+        let mut text = String::new();
+        slept_totals(&mut text, &slept);
+        assert_eq!(
+            text,
+            "# delays slept: detect 3 calls, min 10.0 ms, mean 30.0 ms, max 50.0 ms; \
+             landmarks 0 calls, min -, mean -, max -; \
+             cover 1 calls, min 400.5 ms, mean 400.5 ms, max 400.5 ms\n"
+        );
+    }
+
+    #[test]
+    fn the_header_prints_the_delays_asked_and_the_end_wait() {
+        let ms = Duration::from_millis;
+        let delay = |base, jitter| Delay {
+            base: ms(base),
+            jitter: ms(jitter),
+        };
+        let delays = Delays {
+            detect: delay(50, 40),
+            landmarks: delay(30, 0),
+            cover: delay(400, 10_000),
+            seed: 7,
+        };
+        let text = header_with(delays, ms(1573)).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let limits = lines
+            .iter()
+            .position(|line| line.starts_with("# limits:"))
+            .unwrap();
+        assert_eq!(
+            lines[limits + 1..limits + 3],
+            [
+                "# delays asked: detect 50 ms + 0..40 ms, landmarks 30 ms + 0..0 ms, cover 400 ms + 0..10000 ms; \
+                 seed 7; generator splitmix64 keyed by stage, frame and run",
+                "# end wait: 1573.0 ms",
+            ]
+        );
+        let none = header_with(Delays::default(), ms(433));
+        assert!(none.contains(
+            "# delays asked: detect 0 ms + 0..0 ms, landmarks 0 ms + 0..0 ms, cover 0 ms + 0..0 ms; \
+             seed 0; generator splitmix64 keyed by stage, frame and run\n# end wait: 433.0 ms\n"
+        ));
+        for caveat in [
+            "# a delay is slept in the wrapper before the real call, after the frame is marked entered; \
+             its jitter 0..<j> ms includes <j> (inclusive); \
+             a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile\n",
+            "# a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, \
+             one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's\n",
+            "# the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; \
+             a call shorter than the stop's own wait for the inference thread returns before the counts are read)\n",
+        ] {
+            assert!(text.contains(caveat), "{caveat}");
+        }
+    }
+
     fn header_text() -> String {
+        header_with(crate::delay::Delays::default(), crate::LIMITS.output_limit)
+    }
+
+    fn header_with(delays: Delays, end_wait: Duration) -> String {
         let options = crate::args::Options {
             library: "/lib/onnxruntime.dylib".into(),
             model: "/models/yunet.onnx".into(),
@@ -1551,6 +1817,7 @@ mod tests {
             start_at: 4,
             face_lost: garim_app::settings::FaceLost::Blur,
             frames: false,
+            delays,
         };
         let mut text = String::new();
         header(
@@ -1559,6 +1826,7 @@ mod tests {
                 options: &options,
                 frames: 12,
                 limits: crate::LIMITS,
+                end_wait,
                 face_lost: FaceLostSetting::StrongBlur,
                 debug: true,
             },
@@ -1606,7 +1874,7 @@ mod tests {
             "in its four corners, three pixels each, 12 pixels in all (the tag)",
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
-            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect three atomic writes (the current index, entered, the outcome) and two counters; per gate call one short lock",
+            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters; per gate call one short lock; a stage with no delay asked adds one branch per call",
             "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
         ] {
             assert!(text.contains(fact), "{fact}");
