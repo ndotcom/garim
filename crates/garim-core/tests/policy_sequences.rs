@@ -1497,20 +1497,20 @@ fn stand_ends_when_the_face_is_trusted_again_and_the_next_frame_is_live() {
 }
 
 #[test]
-fn single_shown_masked_face_stands_on_every_frame_for_60_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live()
+fn single_shown_masked_face_stands_on_every_frame_for_11_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live()
  {
-    let sequence = mask::single_shown_masked_face_stands_on_every_frame_for_60_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live();
+    let sequence = mask::single_shown_masked_face_stands_on_every_frame_for_11_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live();
     let outcome = mask_passes(&sequence);
-    let mut expected: Vec<u64> = mask::sixty_seconds(60_297);
-    expected.push(61_100);
+    let mut expected: Vec<u64> = mask::eleven_seconds(11_297);
+    expected.push(12_100);
     assert_eq!(outcome.stands(), expected);
-    assert_eq!(outcome.plan_at(60_330).draw_of(1), Some(BLUR));
-    assert_eq!(outcome.plan_at(60_990).draw_of(1), Some(BLUR));
-    assert_eq!(outcome.plan_at(61_033).draw_of(1), Some(FIRST));
-    let request = outcome.plan_at(61_100).stand.unwrap();
+    assert_eq!(outcome.plan_at(11_330).draw_of(1), Some(BLUR));
+    assert_eq!(outcome.plan_at(11_990).draw_of(1), Some(BLUR));
+    assert_eq!(outcome.plan_at(12_033).draw_of(1), Some(FIRST));
+    let request = outcome.plan_at(12_100).stand.unwrap();
     assert_eq!(
         request.not_before,
-        CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + 61_033))
+        CaptureTime::from_duration(Duration::from_millis(CLOCK_START_MS + 12_033))
     );
 }
 
@@ -1602,8 +1602,9 @@ fn slot_flips_during_a_stand_count_once_and_the_next_live_plan_masks_the_holder(
 }
 
 #[test]
-fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s() {
-    let outcome = mask_passes(&mask::two_shown_masked_one_ends_mid_stand_the_bound_becomes_60_s());
+fn two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound() {
+    let outcome =
+        mask_passes(&mask::two_shown_masked_one_ends_mid_stand_the_bound_becomes_the_lone_bound());
     assert_eq!(outcome.stands(), times(10..=60));
 }
 
@@ -1762,13 +1763,13 @@ fn a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not
  {
     let sequence = mask::a_masked_face_hovering_below_ready_to_start_stands_once_then_blurs_and_is_not_masked_again_stands_to_its_bound_then_blurs();
     let outcome = mask_passes(&sequence);
-    assert_eq!(outcome.stands(), mask::sixty_seconds(60_297));
+    assert_eq!(outcome.stands(), mask::eleven_seconds(11_297));
     let after = outcome
         .plans
         .iter()
         .filter(|p| p.at_ms > CLOCK_START_MS + ms(9));
     assert!(after.into_iter().all(|p| p.draw_of(1) != Some(FIRST)));
-    assert_eq!(outcome.plan_at(60_330).draw_of(1), Some(BLUR));
+    assert_eq!(outcome.plan_at(11_330).draw_of(1), Some(BLUR));
 }
 
 #[test]
@@ -1815,6 +1816,14 @@ fn the_suite_rejects_a_policy_that_stands_past_the_bound() {
     let mut policy = wrong::Rewritten::<wrong::StandsPastTheBound>::default();
     let why = mask_rejection(&sequence, &mut policy);
     assert!(why.contains("past its bound of 1000 ms"), "{why}");
+}
+
+#[test]
+fn the_suite_rejects_a_policy_that_stands_a_lone_face_past_its_bound() {
+    let sequence = mask::single_shown_masked_face_stands_on_every_frame_for_11_s_then_live_blurred_on_the_first_frame_after_and_never_again_until_masked_live();
+    let mut policy = wrong::Rewritten::<wrong::StandsALoneFacePastItsBound>::default();
+    let why = mask_rejection(&sequence, &mut policy);
+    assert!(why.contains("past its bound of 11000 ms"), "{why}");
 }
 
 #[test]
@@ -2022,6 +2031,37 @@ fn mask_ledger_rejects_a_stand_past_its_bound() {
         },
     ];
     assert_eq!(judge_plans(&sequence, &within, true), Ok(()));
+}
+
+#[test]
+fn mask_ledger_rejects_a_lone_faces_stand_past_its_bound() {
+    // One face masked at 0, then detected every 500 ms (within the grace
+    // period) and blurred, standing, to 11 000 ms; then once at 11 001 ms.
+    let standing: Vec<u64> = (500..=11_000).step_by(500).collect();
+    let sequence = {
+        let mut script = mask::masked("one_face_bound");
+        for t in [0].iter().chain(&standing).chain(&[11_001]) {
+            script.frame(*t, &[ready_face(0)]);
+        }
+        script.build().unwrap()
+    };
+    let request = |t: u64| PlanSeen {
+        at_ms: CLOCK_START_MS + t,
+        ..covered(0, Some(0), &[region_seen(1, true, BLUR)])
+    };
+    let plans = |last: PlanSeen| {
+        let mut plans = vec![covered(0, None, &[region_seen(1, true, FIRST)])];
+        plans.extend(standing.iter().map(|t| request(*t)));
+        plans.push(last);
+        plans
+    };
+    let why = judge_plans(&sequence, &plans(request(11_001)), true).unwrap_err();
+    assert!(why.contains("past its bound of 11000 ms"), "{why}");
+    let live = PlanSeen {
+        stand: None,
+        ..request(11_001)
+    };
+    assert_eq!(judge_plans(&sequence, &plans(live), true), Ok(()));
 }
 
 #[test]

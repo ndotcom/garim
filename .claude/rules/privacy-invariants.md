@@ -36,8 +36,10 @@ that weakens one needs an ADR and explicit user approval.
   ago has a mask that cannot be trusted, the output may stand on an
   earlier frame instead of blurring that face: a frame that was drawn
   with every face masked or blurred (it may never have been sent), of
-  the same capture generation, for at most 60 seconds when that face is
-  the only masked one and at most 1 second when there are others; after
+  the same capture generation, for at most 11 seconds when that face is
+  the only masked one (60 until 2026-12-06; changed on the maintainer's
+  word of that day: "응 고쳐도 됨") and at most 1 second when there are
+  others; after
   the bound the picture is live again with that face blurred. A found
   face is never sent bare by this, and this style never blurs the whole
   frame for a face that is found. The frame that may stand is kept

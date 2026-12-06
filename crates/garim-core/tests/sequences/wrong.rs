@@ -1065,7 +1065,7 @@ impl Rewrite for StandsForAFaceNeverShownMasked {
 }
 
 /// Rewrites the real plan: it ignores a trusted newcomer in the bound.
-/// Once a stand has begun it lasts up to 60 s from the last live plan
+/// Once a stand has begun it lasts up to 11 s from the last live plan
 /// before it, as for a face alone, so a face trusted during the stand (the
 /// rule counts it, making the bound 1 s) does not end it.
 #[derive(Default)]
@@ -1076,6 +1076,18 @@ pub struct IgnoresATrustedNewcomerInTheBound {
 
 impl Rewrite for IgnoresATrustedNewcomerInTheBound {
     fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        self.stand_up_to(Duration::from_secs(11), plan);
+    }
+
+    fn forget(&mut self) {
+        (self.last_live, self.not_before) = (None, None);
+    }
+}
+
+impl IgnoresATrustedNewcomerInTheBound {
+    /// Once a stand has begun, asks to stand on every covering plan up to
+    /// `bound` after the last live plan before it, whatever the faces.
+    fn stand_up_to(&mut self, bound: Duration, plan: &mut CoverPlan) {
         let now = time_of(plan);
         if !covering(plan) {
             if plan.policy() == PolicyOutput::Neutral {
@@ -1089,7 +1101,7 @@ impl Rewrite for IgnoresATrustedNewcomerInTheBound {
         }
         let within = |last: CaptureTime| {
             now.checked_duration_since(last)
-                .is_some_and(|age| age <= Duration::from_secs(60))
+                .is_some_and(|age| age <= bound)
         };
         match (self.not_before, self.last_live) {
             (Some(not_before), Some(last)) if within(last) => standing(plan, not_before),
@@ -1099,9 +1111,20 @@ impl Rewrite for IgnoresATrustedNewcomerInTheBound {
             }
         }
     }
+}
+
+/// Rewrites the real plan: a lone face's stand lasts up to 60 s from the
+/// last live plan before it instead of its bound of 11 s.
+#[derive(Default)]
+pub struct StandsALoneFacePastItsBound(IgnoresATrustedNewcomerInTheBound);
+
+impl Rewrite for StandsALoneFacePastItsBound {
+    fn rewrite(&mut self, _: Landmarks<'_>, plan: &mut CoverPlan) {
+        self.0.stand_up_to(Duration::from_secs(60), plan);
+    }
 
     fn forget(&mut self) {
-        (self.last_live, self.not_before) = (None, None);
+        self.0.forget();
     }
 }
 

@@ -25,7 +25,7 @@
 //!   `Neutral` plan (or the start, or a style change) and the next live
 //!   plan; the first request of a run needs a face shown masked that is not
 //!   masked now (lapsing); no request later than its bound after the last
-//!   live plan: 60 s while one face is shown masked or masked now, 1 s while
+//!   live plan: 11 s while one face is shown masked or masked now, 1 s while
 //!   two or more are; and `not_before` at or after every lapsing face's
 //!   `shown_since`.
 //!
@@ -265,7 +265,7 @@ impl MaskLedger {
             .collect::<BTreeSet<_>>();
         let bound = match counted.len() {
             0 => return Err("a stand request with no face shown masked or masked now".into()),
-            1 => 60_000,
+            1 => 11_000,
             _ => 1_000,
         };
         if now - last_live > bound {
