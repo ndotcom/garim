@@ -5349,6 +5349,7 @@ fn the_real_gate_masks_a_plausible_face_and_blurs_one_it_refuses() {
         for n in FIRST_RUN..=REAL_LAST {
             assert_eq!(harness.gate.verdict(n), face.verdict, "frame {n}");
             assert_eq!(harness.cover.draws(n), [draw], "frame {n}");
+            assert!(!harness.cover.stand_requested(n), "frame {n}");
         }
     }
 }
@@ -5361,6 +5362,7 @@ fn the_real_gate_never_starts_a_mask_on_a_face_that_may_only_keep_one() {
     not_asked_before_the_first_run(&harness);
     for n in FIRST_RUN..=REAL_LAST {
         assert_eq!(harness.gate.verdict(n), Verdict::KeepOnly, "frame {n}");
+        assert!(!harness.cover.stand_requested(n), "frame {n}");
     }
     for n in 1..=REAL_LAST {
         assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
@@ -5395,5 +5397,6 @@ fn the_real_gate_keeps_a_mask_through_frames_that_could_not_start_one() {
         let masked = [RegionDraw::Mask(Slot::First)];
         assert_eq!(harness.cover.draws(n), masked, "frame {n}: {verdicts:?}");
         assert_eq!(harness.cover.first_track(n), track, "frame {n}");
+        assert!(!harness.cover.stand_requested(n), "frame {n}");
     }
 }
