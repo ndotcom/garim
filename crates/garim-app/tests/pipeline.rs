@@ -2923,6 +2923,9 @@ const DRAW_FAILED: StageError = StageError {
     recovery: Recovery::Retry,
 };
 
+/// A draw that returns an error after the camera picture is already in the
+/// output sends the neutral frame for that frame, with no camera pixel, and
+/// keeps the cover for the next frame. Only a `Retry` error is pinned.
 #[test]
 fn a_cover_that_fails_after_copying_the_camera_picture_sends_the_neutral_frame() {
     let mut harness = Setup {
@@ -2956,9 +2959,39 @@ fn a_cover_that_fails_after_copying_the_camera_picture_sends_the_neutral_frame()
     assert_eq!(harness.cover.builds(), builds);
 }
 
+/// The window never shows the camera picture a failed draw left in the
+/// output: its preview is the neutral frame that was sent.
+#[test]
+fn the_preview_of_a_cover_error_is_the_neutral_frame() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n == 2 {
+                CoverStep::CopyThenFail(DRAW_FAILED)
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..previewed()
+    }
+    .start();
+    harness.next();
+    let sent = harness.send(1, 0);
+    assert!(covered(&sent, 1, face_a()), "{sent:?}");
+    assert!(harness.take_preview().is_some());
+    let sent = harness.send(2, 100);
+    assert_eq!(sent.fallback, Some(Fallback::CoverFailed(DRAW_FAILED)));
+    // The preview is checked before the sent frame's bytes, so a camera
+    // pixel that reaches both fails on the preview's own assertion.
+    let shown = preview_of(&mut harness, PolicyOutput::Neutral);
+    assert_eq!(bare_pixels(&shown, 2, whole_frame()), 0);
+    assert!(is_neutral(&shown));
+    assert_eq!(shown.bytes, sent.bytes);
+    assert!(is_neutral(&sent), "{sent:?}");
+}
+
 /// The neutral frame a draw error sends is not held: the output thread sends
-/// nothing again from it, and the next frame at the output limit is the
-/// neutral frame composed anew. The rule is guarded twice in the output
+/// nothing again from it, and the next frame is the neutral frame composed
+/// anew. The rule is guarded twice in the output
 /// thread (where a sent frame is noted, and where a hold is allowed), so
 /// this test fails only when both guards are gone.
 #[test]
