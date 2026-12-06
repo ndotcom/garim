@@ -497,7 +497,7 @@ where
             camera_maker(self.make_camera.clone(), size, Arc::clone(&slot)),
             yunet_factory(detector),
             landmark_factory_or_none(self.landmarks.clone()),
-            pipeline::NotReady,
+            pipeline::MaskReady,
             cover_factory(self.artwork.clone(), size),
             settings,
             self.limits,
