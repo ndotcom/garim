@@ -93,8 +93,28 @@ right.** This settles the question the note above left open (issue #433).
   that needs no scaling is preferred as before, and a camera that works
   today keeps the mode it has. Otherwise a mode is scaled to 1280x720
   with the proportions kept and the picture cropped to fill, centred
-  (option (e), unchanged). A smaller mode is enlarged when the camera
-  offers nothing that covers the output.
+  (option (e), unchanged).
+- *Which mode, among those that need scaling.* The frame rate comes
+  first, as it does in the choice among modes that need none: among
+  modes that reach the asked rate, one that covers the output is taken
+  before one that must be enlarged, and among covering modes the one
+  that keeps more of the picture after the crop; a smaller mode is
+  enlarged when no mode that covers the output reaches the asked rate.
+  When no mode reaches the asked rate, the mode whose best rate comes
+  nearest to it from below is taken first (29.97 before 5), then
+  covering as above. Why rate first: the two choices then agree, and a
+  picture at five frames a second fails its user in front of others
+  more surely than a soft one; neither uncovers a face. So a camera
+  that offers 1920x1080 only at 5 frames a second and 640x480 at 30
+  runs at 640x480, enlarged. The precedents rank the size first
+  (libwebrtc's `device_info_impl.cc`, Firefox's
+  `MediaTrackConstraints.h`, Chromium on Windows'
+  `capability_list_win.cc`); the rate-first order is that of Garim's
+  own chooser, which follows Chromium on macOS (`FindBestCaptureFormat`
+  in `video_capture_device_apple.mm`). Blink's constraint code and
+  Firefox would take 1440x1080 before 1920x1080 for a plain 1280x720
+  request (an aspect term only when the page asks for one); Garim takes
+  1920x1080, because it always crops to 16:9.
 - *Who scales.* On macOS the system: the capture output is asked for the
   output's width and height with the scaling mode "resize, aspect fill".
   Measured on 2026-12-07 on macOS 26.6.2 with two cameras: from every
@@ -143,7 +163,10 @@ right.** This settles the question the note above left open (issue #433).
   640x480 recording enlarged by 1.5 never met the gate's start test in
   five runs: under the Mask style the faces of such a camera are mostly
   blurred, which is the gate refusing what it cannot trust; the other
-  styles cover as usual. Motion-JPEG modes and a 4:3 mode taller than
+  styles cover as usual. The camera most likely to reach this path offers 1920x1080 as
+  Motion-JPEG at 30 and uncompressed only at a low rate; rate first
+  then takes the Motion-JPEG mode, decoded and scaled by the system,
+  which no camera at hand could show. Motion-JPEG modes and a 4:3 mode taller than
   720 lines were not available to measure. The system's cost on macOS
   was not separable from the probe's own in the measurement; the backend
   is measured with the request set before it merges, and the number goes
