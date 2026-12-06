@@ -1782,6 +1782,35 @@ fn preview_of(harness: &mut Harness, policy: PolicyOutput) -> Sent {
     as_sent(image, policy)
 }
 
+// Under the default `PACED` limits: no watchdog frame comes within the
+// guard, so the first sent frame is the start-up neutral frame.
+#[test]
+fn a_previewed_harness_has_the_start_up_frames_picture() {
+    let mut harness = previewed().start();
+    assert!(is_neutral(&harness.next()));
+    let image = harness
+        .take_preview()
+        .expect("no picture of the start-up frame");
+    assert_eq!(image.policy(), PolicyOutput::Neutral);
+}
+
+// Under the default `PACED` limits, as above. Why the harness asks for
+// pictures before the loop can send: a frame sent before `want(true)` has
+// no picture.
+#[test]
+fn a_preview_wanted_after_the_start_up_frame_has_no_picture_of_it() {
+    let mut harness = Setup {
+        preview_wanted_late: true,
+        ..previewed()
+    }
+    .start();
+    assert!(is_neutral(&harness.next()));
+    assert!(harness.take_preview().is_none());
+    harness.preview.as_ref().unwrap().want(true);
+    harness.send(1, 0);
+    assert!(harness.take_preview().is_some());
+}
+
 #[test]
 fn the_preview_shows_the_covered_frame() {
     let mut harness = previewed().start();
