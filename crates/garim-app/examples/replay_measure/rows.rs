@@ -665,13 +665,13 @@ const CAVEATS: &str = "\
 # inexact: seen_ms is when the reader saw the send; a reader that falls behind gives several rows one time
 # inexact: the order rule (cross-check only) reads a stand as live when its kept frame's own live row was not seen
 # disturbance: the reader copies each sent frame once under the fake camera's lock and takes the status lock once per row
-# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call
+# disturbance: per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call
 # a delay is slept in the wrapper before the real call, after the frame is marked entered; its jitter 0..<j> ms includes <j> (inclusive); a frame held through a delay makes the one-slot capture pool drop the frames that arrive meanwhile
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
 # the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
 # plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
-# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (a loss past grace, a face that leaves trust under a live plan, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
+# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
 # detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
 # the slot and the crop's source are printed with no flag: mask1 or mask2 stands where the word mask stood, and the source is a last word on a region whose track the gate was asked about; nothing else in a row changed with them
 # columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing
@@ -1818,7 +1818,7 @@ mod tests {
         let text = header_text();
         for fact in [
             "# plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region",
-            "# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (a loss past grace, a face that leaves trust under a live plan, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed",
+            "# mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed",
             "# detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed",
             "printed only where the gate was asked",
             "pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order",
@@ -2128,7 +2128,7 @@ mod tests {
             "in its four corners, three pixels each, 12 pixels in all (the tag)",
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
-            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome) and two counters; per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call",
+            "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock; a stage with no delay asked adds one branch per call",
             "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans trailing",
         ] {
             assert!(text.contains(fact), "{fact}");

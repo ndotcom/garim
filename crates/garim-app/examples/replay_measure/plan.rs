@@ -175,7 +175,9 @@ pub(crate) struct Calls {
 
 /// What `LandmarkCrop::parts()` returns (public under `garim-vision`'s
 /// `test-hooks`): the centre, the size and the unit vector of the crop's
-/// x-axis, in frame pixels. Kept in memory for one frame, never printed.
+/// x-axis, in frame pixels. Kept in memory for the current frame only
+/// (cleared when the detector wrapper is given the next frame, and before
+/// the tables reach the report), never printed.
 pub(crate) type CropParts = ([f32; 2], [f32; 2], [f32; 2]);
 
 /// One landmark run of a frame: its crop and whether the model said
@@ -235,6 +237,13 @@ impl Runs {
         };
         *free = Some(Run { parts, present });
         true
+    }
+
+    /// Whether no run is kept, for the tests that the crops do not outlive
+    /// their frame.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.runs.iter().all(Option::is_none)
     }
 
     /// The crop of the next present run of `frame` not yet paired, in the
