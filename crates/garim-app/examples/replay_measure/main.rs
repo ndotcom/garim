@@ -105,6 +105,18 @@
 //! injected failures in the landmark warning only when a fault flag was
 //! given. An injected `:restart` is not fatal: the exit status stays 0.
 //!
+//! The totals always print a `# capture timeouts:` line after the
+//! `# status:` line: the pipeline's count (`Status::capture_timeouts`)
+//! from the status copy taken after the stop, and how many of them came
+//! after the feeder's last delivery, read once from the status after its
+//! delivery loop and before its end wait (`no frame delivered` when it
+//! delivered none). Those after the last delivery come from the end wait,
+//! with the capture still open, and those before the first from the start,
+//! not from the clip; the first counted after may have ended just before
+//! the read. A capture timeout makes the policy drop the hold and every
+//! face's mask state. The header lists the causes a neutral row with no
+//! fallback can have, which the row does not tell apart.
+//!
 //! A held or stood row whose shown frame had no row of its own sent (its
 //! own compose drawn covered and refused as late, or never made) is
 //! counted on the `# plans:` line, with no verdict: the output may hold a
@@ -280,7 +292,9 @@ when a fault flag was given, lists the injected faults that fired on the
 frame (detect-error, detect-panic, landmark-error, landmark-panic,
 cover-error), - for none.
 Without --frames every line not starting with # is a row.
-Totals and the verdict follow, as # lines.";
+Totals and the verdict follow, as # lines. The # capture timeouts: line
+gives the pipeline's count and how many came after the last delivery
+(from the tool's end wait, not from the clip).";
 
 /// The product's two limits, as `LIMITS` in `crates/garim-app/src/source.rs`
 /// sets them (private there, and marked provisional): a change there is
@@ -798,6 +812,8 @@ struct Feeder {
     t0: CaptureTime,
     /// What it waits after its last frame ([`end_wait`]).
     end_wait: Duration,
+    /// Read once after the last delivery, for the capture timeouts.
+    status: StatusHandle,
 }
 
 /// What the feeder hands back: the capture camera (dropping it earlier
@@ -838,6 +854,12 @@ impl Feeder {
                 _ => feed.unreadable += 1,
             }
         }
+        // Read once here, not per delivery, so the loop takes no extra
+        // lock; the timeouts counted after this read come from the end
+        // wait. Unreadable files after the last delivery widen the window
+        // before the read only by their failed reads.
+        feed.timeouts_at_last_delivery =
+            (feed.delivered > 0).then(|| self.status.status().capture_timeouts);
         thread::sleep(self.end_wait);
         Fed {
             camera: self.camera,
@@ -1332,6 +1354,7 @@ fn measure(
         size: options.size,
         t0,
         end_wait: end_wait(&LIMITS, &options.delays),
+        status: status.clone(),
     };
     let fed = join(spawn("replay-feeder", move || feeder.run())?, "feeder")?;
     started.pipeline.stop();
@@ -2913,6 +2936,7 @@ mod tests {
             delivered: vec![1, 33_000_001, 0],
             feed: rows::Feed {
                 delivered: 2,
+                timeouts_at_last_delivery: Some(0),
                 ..rows::Feed::default()
             },
             status: status(1),
@@ -2953,6 +2977,46 @@ mod tests {
         assert_eq!(totals.len(), 1);
         assert!(totals[0].starts_with("# frame totals: delivered 2, not detected 1,"));
         assert_eq!(text.lines().last(), Some("# valid"));
+    }
+
+    /// The line after `# status:` in the report of `measured`.
+    fn line_after_status(measured: &Measured) -> String {
+        let text = report(&options(false), 3, measured).replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("# status: "))
+            .unwrap();
+        lines[at + 1].to_owned()
+    }
+
+    #[test]
+    fn the_capture_timeouts_line_prints_the_total_and_the_count_after_the_last_delivery() {
+        let mut measured = measured();
+        measured.status.capture_timeouts = 5;
+        measured.feed.timeouts_at_last_delivery = Some(2);
+        assert_eq!(
+            line_after_status(&measured),
+            "# capture timeouts: 5 (3 after the last delivery; the first of them may have ended just before it)"
+        );
+        // A later read cannot exceed the final one; were it to, nothing
+        // underflows.
+        measured.feed.timeouts_at_last_delivery = Some(7);
+        assert_eq!(
+            line_after_status(&measured),
+            "# capture timeouts: 5 (0 after the last delivery; the first of them may have ended just before it)"
+        );
+    }
+
+    #[test]
+    fn the_capture_timeouts_line_says_when_no_frame_was_delivered() {
+        let mut measured = measured();
+        measured.status.capture_timeouts = 4;
+        measured.feed.timeouts_at_last_delivery = None;
+        assert_eq!(
+            line_after_status(&measured),
+            "# capture timeouts: 4 (no frame delivered)"
+        );
     }
 
     #[test]

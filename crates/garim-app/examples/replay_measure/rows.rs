@@ -670,6 +670,10 @@ const CAVEATS: &str = "\
 # a cover delay makes a frame late against its plan's age limit (the output limit for a stand or freeze plan, one second otherwise); while the cover sleeps the output thread sends nothing again, so gaps in the rows are then the output thread's
 # the panic counts include calls that had not returned at the stop (asleep in a delay or panicked; a call shorter than the stop's own wait for the inference thread returns before the counts are read)
 # trailing: sent after the last live row; a stand that ends the clip is marked trailing too
+# a capture timeout makes the policy drop the hold and every face's mask state; it fires when the next delivery comes more than the capture timeout after the inference thread finished the frame before, and once more for each further capture timeout
+# capture timeouts before the first delivery come from the tool's start, and those after the last delivery from the tool's end wait (the capture stays open), not from the clip
+# a neutral row with no fallback has one of these causes, which the row does not tell apart: start-up; the neutral owed after a new feed or after a send error; a pair too old when taken; the end of a hold at the hold bound; the wait timing out at the output limit; a capture timeout, a capture error, the closed feed; a cover that cannot be built or is in back-off; only a frame that turned late while drawn is named (cover-failed/output/retry)
+# a neutral row the policy planned prints neutral-policy; a plan that compose refused prints its own word; neither is in this list
 # plans: <track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked] per region, +<n> beyond four, none for no region; ready may be put on, keep may only stay, no neither (the gate in the planned frame)
 # mask1, mask2: the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart); the word mask alone is not printed
 # detection: the landmark run's crop for that track in the planned frame was made from the track's box; tracked: from the face's landmarks in the last frame it was followed; printed only where the gate was asked, found by pairing the frame's landmark runs whose presence logit was above 0, in order, with its gate calls, in order (a gate call with nothing to pair with makes the run not valid)
@@ -869,6 +873,9 @@ pub(crate) struct Feed {
     pub(crate) late_over_period: u64,
     /// Frame files that could not be read during the run (not delivered).
     pub(crate) unreadable: u64,
+    /// The pipeline's capture timeouts as read once after the delivery
+    /// loop, before the end wait; `None` when no frame was delivered.
+    pub(crate) timeouts_at_last_delivery: Option<u64>,
 }
 
 impl Feed {
@@ -931,6 +938,11 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
     );
     feed_totals(out, &run.feed);
     status_totals(out, &run.status);
+    capture_timeouts_totals(
+        out,
+        run.status.capture_timeouts,
+        run.feed.timeouts_at_last_delivery,
+    );
     counts_totals(out, run);
     slept_totals(out, &run.slept);
     fault_totals(out, run.faults, run.calls.refusal_failed);
@@ -997,6 +1009,22 @@ fn status_totals(out: &mut String, status: &Status) {
         status.timing.sent_late,
         status.timing.late_sends
     );
+}
+
+/// The final count of capture timeouts and how many came after the
+/// feeder's read at its last delivery: those come from the tool's end
+/// wait, not from the clip. The read is taken after the last delivery
+/// returned, so a timeout that fired just before it may still be counted
+/// after it. Saturating: the final copy is taken later than the read.
+fn capture_timeouts_totals(out: &mut String, total: u64, at_last_delivery: Option<u64>) {
+    let _ = match at_last_delivery {
+        Some(read) => writeln!(
+            out,
+            "# capture timeouts: {total} ({} after the last delivery; the first of them may have ended just before it)",
+            total.saturating_sub(read)
+        ),
+        None => writeln!(out, "# capture timeouts: {total} (no frame delivered)"),
+    };
 }
 
 fn counts_totals(out: &mut String, run: &Totals<'_>) {
@@ -2116,8 +2144,41 @@ mod tests {
         assert!(!text.contains("can read solid"));
         assert!(!text.contains("sent as the late neutral frame"));
         assert!(text.contains("mask hold: forced on (development)"));
-        assert!(!text.contains('/'), "{text}");
+        // No path: the only `/` are those of the one fallback token the
+        // causes caveat quotes.
+        assert_eq!(text.matches("cover-failed/output/retry").count(), 1);
+        assert!(
+            !text.replace("cover-failed/output/retry", "").contains('/'),
+            "{text}"
+        );
         assert!(!text.contains("person-name"));
+    }
+
+    #[test]
+    fn the_header_lists_the_causes_a_bare_neutral_row_can_have() {
+        let text = header_text().replace("\r\n", "\n");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("# a capture timeout "))
+            .unwrap();
+        assert_eq!(
+            lines[at..at + 4],
+            [
+                "# a capture timeout makes the policy drop the hold and every face's mask state; \
+                 it fires when the next delivery comes more than the capture timeout after the inference thread \
+                 finished the frame before, and once more for each further capture timeout",
+                "# capture timeouts before the first delivery come from the tool's start, and those after the last \
+                 delivery from the tool's end wait (the capture stays open), not from the clip",
+                "# a neutral row with no fallback has one of these causes, which the row does not tell apart: \
+                 start-up; the neutral owed after a new feed or after a send error; a pair too old when taken; \
+                 the end of a hold at the hold bound; the wait timing out at the output limit; \
+                 a capture timeout, a capture error, the closed feed; a cover that cannot be built or is in back-off; \
+                 only a frame that turned late while drawn is named (cover-failed/output/retry)",
+                "# a neutral row the policy planned prints neutral-policy; \
+                 a plan that compose refused prints its own word; neither is in this list",
+            ]
+        );
     }
 
     #[test]
