@@ -114,25 +114,29 @@
 //! with the capture still open, and those before the first from the start,
 //! not from the clip; the first counted after may have ended just before
 //! the read. A capture timeout makes the policy drop the hold and every
-//! face's mask state, and a frame with no face after it plans neutral for
-//! one grace period. The header lists the causes a neutral row with no
-//! fallback can have, which the row does not tell apart.
+//! face's mask state, and a frame with no face detected or held plans
+//! neutral for one grace period from the next processed frame. The header
+//! lists the causes a neutral row with no fallback can have, which the row
+//! does not tell apart.
 //!
 //! The totals always print a `# stands:` line after the frame totals and
-//! before the warnings, the notes and the load check, then one `# stand:` line per stand that sent a kept frame: consecutive
+//! before the warnings, the notes and the load check (`stands.rs`), then
+//! one `# stand:` line per stand that sent a kept frame: consecutive
 //! stood rows that show one kept frame (grouped by the kept frame alone,
 //! since the policy moves a stand's `not_before` on almost every frame),
 //! skipping `again` and `lost` rows; any other row ends it. Each line gives
 //! its sends, its duration by `seen_ms`, the kept frame, its rows, the faces
 //! the stand is about in its first and last plan, the stand request's
 //! `not_before` on its first and last row (ms since the run's start on the
-//! capture clock, `<0` before it), the last live row before it with its
-//! frame's capture time, and the row after it (its kind, policy, stand flag
-//! and plans), from which why it ended is read, not proven. The cover
-//! wrapper keeps each plan's stand request (`Copy`) in the record it
-//! already writes. The `# stands:` line also counts live rows whose plan
-//! asked a stand (a stand drawn throughout has no line) and `?` rows whose
-//! plan asked one (each ends a stand's line).
+//! capture clock, `<0` before it, `-` for a plan without a request), the
+//! last live row before it whose plan asked no stand, with its frame's
+//! capture time, and the row after it (its kind, policy, stand flag and
+//! plans), from which why it ended is read, not proven. The cover wrapper
+//! keeps each plan's stand request (`Copy`) in the record it already
+//! writes. The `# stands:` line also counts the `?` rows whose plan asked
+//! a stand (each ends a stand's line); a stand drawn throughout has no line,
+//! and its rows are counted on the `# plans:` line (`stand asked and drawn
+//! live`).
 //!
 //! A held or stood row whose shown frame had no row of its own sent (its
 //! own compose drawn covered and refused as late, or never made) is
@@ -202,6 +206,7 @@ mod fault;
 mod frames;
 mod plan;
 mod rows;
+mod stands;
 mod tag;
 
 use std::fs::File;
@@ -312,8 +317,8 @@ Without --frames every line not starting with # is a row.
 Totals and the verdict follow, as # lines. The # capture timeouts: line
 gives the pipeline's count and how many came after the last delivery
 (from the tool's end wait, not from the clip). Before the load check,
-# stands: <count>, stand rows drawn live <n>, stand rows whose kept frame
-did not read <n>, then per stand that sent a kept frame (consecutive stood
+# stands: <count>, stand rows whose kept frame did not read <n>, then
+per stand that sent a kept frame (consecutive stood
 rows on one kept frame; again and lost rows skipped, any other row ends it):
   # stand: sends <a>-<b>, <ms> ms, kept frame <k>, rows <n>,
   faces <f>..<l>, not before <first>..<last> ms, after send <p> at <ms>;
@@ -1631,6 +1636,38 @@ mod tests {
         assert_eq!(
             (call.policy, call.stand, call.regions),
             (PolicyOutput::Covered, None, 0)
+        );
+    }
+
+    #[test]
+    fn the_wrapper_copies_the_plans_stand_request_into_the_compose_record() {
+        let (width, height) = (40, 30);
+        let input = tagged(width, height, 2);
+        let mut out = tagged(width, height, 0);
+        let recorders = test_recorders(0, 8);
+        let mut cover = MarkingCover {
+            inner: FakeCover::marker(),
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+        };
+        let at = |ms| CaptureTime::from_duration(Duration::from_millis(ms));
+        let frame = input.frame(fixed_generation(1), 2, at(40));
+        let rect = garim_core::PixelRect {
+            x: 10,
+            y: 8,
+            width: 16,
+            height: 12,
+        };
+        let region = garim_core::CoverRegion::new(rect, None, None).unwrap();
+        let standing = fake_plan_standing(frame.stamp(), PolicyOutput::Holding, &[region], at(7));
+        let _ = run_cover(&mut cover, frame, &standing, out.frame_mut());
+        let plain = fake_plan(frame.stamp(), PolicyOutput::Holding, &[region]);
+        let _ = run_cover(&mut cover, frame, &plain, out.frame_mut());
+        let (composes, _, _) = recorders.take();
+        let stands: Vec<_> = composes.calls().iter().map(|call| call.stand).collect();
+        assert_eq!(
+            stands,
+            [Some(garim_core::StandRequest { not_before: at(7) }), None]
         );
     }
 
@@ -3053,7 +3090,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             lines[stands],
-            "# stands: 0, stand rows drawn live 0, stand rows whose kept frame did not read 0"
+            "# stands: 0, stand rows whose kept frame did not read 0"
         );
         let n = lines.len();
         assert!(lines[n - 2].starts_with("# load check: "), "{text}");
