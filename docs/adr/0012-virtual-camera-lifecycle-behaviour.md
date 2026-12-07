@@ -749,9 +749,10 @@ Entered by the coordinator on 2026-12-08 while the macOS lane's design
 red team is still open; a later change of substance amends this again.
 The wording is to be reviewed by the maintainer.
 
-- **The read at launch.** A host started with a window reads the camera
-  extension's state at launch. The read raises no prompt and is bounded
-  at 5 s.
+- **The read at launch.** A host started with a window from an
+  installed bundle in `/Applications` reads the camera extension's state
+  at launch; a host started from anywhere else submits nothing to the
+  system. The read raises no prompt and is bounded at 5 s.
 - **Who submits the activation request.** The host submits it without a
   click only when a switched-on copy of the extension exists and the
   host runs from `/Applications`: that is the update path, as OBS,
@@ -759,7 +760,9 @@ The wording is to be reviewed by the maintainer.
   the user's button, as VCam and ldenoue do. A start without a window
   never submits it.
 - **No device call before the answer.** Until the read and the request
-  have answered (bounded at 5 s for the read and 5 s for the request;
+  have answered (bounded at 5 s for the read and 5 s for the request's first answer;
+  a request that has answered "needs the user's approval" stays alive
+  until its last answer, however long the user takes;
   the answers measured on macOS 26.6.2 came within 0.14 s), the loop's
   source makes no Core Media I/O or AVFoundation device call, so the
   process's first look at the devices meets the device the request left
