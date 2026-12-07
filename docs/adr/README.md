@@ -31,3 +31,4 @@ the `/adr` skill.
 | [0023](0023-the-loop-composes-and-previews-where-no-virtual-camera-is-fed.md) | Where no virtual camera is being fed, the loop still composes and previews | accepted |
 | [0024](0024-a-landmark-model-converted-by-garim-and-mediapipes-pose-solver.md) | A face landmark model converted by Garim from Google's Face Landmarker, and MediaPipe's pose solver ported to Rust | accepted |
 | [0025](0025-the-health-mask-is-a-rigid-3d-mesh-placed-by-the-heads-pose.md) | The health mask is a rigid 3D mesh derived from MediaPipe's canonical face, placed by the head's pose and drawn on the CPU | accepted |
+| [0026](0026-opt-in-update-check.md) | A manual update check that only tells: one signed file from GitHub Releases, and the releases page opened by the user | proposed |
