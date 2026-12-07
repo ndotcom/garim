@@ -373,8 +373,15 @@ under the maintainer's delegation; wording to be reviewed by them):
   sentence is shown at every launch until it is closed; on Windows an
   application that reads while Garim's window is hidden is not seen, so
   the guide ends only with the window open.
-- In step 2 the loop is not held back: an application that reads Garim
-  Camera starts it as always.
+- The window itself asks for no loop while step 1 or 2 is shown (no
+  camera runs behind a view without a picture; in step 1 this keeps the
+  system's prompt behind the button). An application that reads Garim
+  Camera starts the loop as always.
+- In 0.1.0 step 1 shows the mask glyph large in place of the
+  illustration, and step 2 shows the path to the switch in words (fixed
+  sentences per macOS version) in place of a drawn picture. While the
+  extension's state is still being read the window shows no setup view
+  and holds the "Garim Camera missing" row back as "starting".
 - "Where do I choose?" comes with Help: its page on choosing the camera
   also says which camera to choose in a browser.
 - Nothing in the app installs Garim Camera, so the setup view runs no
