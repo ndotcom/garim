@@ -596,3 +596,259 @@ fn test_only_features_are_not_enabled_by_a_normal_dependency()
     }
     Ok(())
 }
+
+/// The crates whose product sources the pose rule is checked over.
+const POSE_RULE_CRATES: [&str; 6] = [
+    "garim-core",
+    "garim-vision",
+    "garim-render",
+    "garim-app",
+    "garim-vcam",
+    "garim-capture",
+];
+
+/// The files, relative to `crates/`, that may read a pose's translation:
+/// the pose itself, placing the mask's vertices and cords, and the gate's
+/// turn of its own pose (ADR-0025; the D5 hand-off design, section 3).
+const TRANSLATION_READERS: [&str; 4] = [
+    "garim-core/src/pose.rs",
+    "garim-render/src/mask_geometry.rs",
+    "garim-render/src/mask_draw.rs",
+    "garim-vision/src/gate.rs",
+];
+
+/// The comparison and ordering tokens a line naming a plan's mask pose may
+/// not hold. The ordering operators carry their spaces, as rustfmt writes
+/// them, so `-> Option<FacePose>`, generics and `=>` do not match.
+const COMPARING: [&str; 18] = [
+    "==",
+    "!=",
+    ".eq(",
+    ".ne(",
+    ".cmp(",
+    "partial_cmp",
+    "total_cmp",
+    ".max(",
+    ".min(",
+    "sort",
+    " < ",
+    " > ",
+    " <= ",
+    " >= ",
+    ".lt(",
+    ".gt(",
+    ".le(",
+    ".ge(",
+];
+
+/// Whether a source file, by its path relative to `crates/`, is treated as
+/// test code: a `tests` module file or directory, or a `test_*` module
+/// (`test_support`, `test_log`).
+// ponytail: by file name, not by the `#[cfg(test)] mod x;` that declares
+// it. A test-only module named otherwise is checked as product code (it can
+// only add findings). A product file named `tests*` or `test_*` WOULD be
+// skipped: today the only such file outside `#[cfg(test)]` is
+// `garim-core/src/test_support.rs`, built only with the `test-support`
+// feature, which no normal dependency enables (checked above).
+fn is_test_module_file(path: &str) -> bool {
+    path.split('/')
+        .map(|part| part.strip_suffix(".rs").unwrap_or(part))
+        .any(|part| part == "tests" || part.starts_with("test_"))
+}
+
+/// `text`'s lines that are product code: comment lines dropped, and every
+/// item under a `#[cfg(test)]` attribute (a module, a function, a `mod x;`
+/// line) skipped by brace matching. Line endings are normalised, so a
+/// checkout with CRLF reads as one with LF.
+fn product_lines(text: &str) -> Vec<String> {
+    let text = text.replace("\r\n", "\n");
+    let mut kept = Vec::new();
+    let (mut skipping, mut depth, mut opened) = (false, 0_i64, false);
+    for line in text.lines() {
+        let code = line.trim();
+        if code.starts_with("//") {
+            continue;
+        }
+        if !skipping {
+            if code == "#[cfg(test)]" {
+                (skipping, depth, opened) = (true, 0, false);
+            } else {
+                kept.push(code.to_owned());
+            }
+            continue;
+        }
+        if code.starts_with("#[") && !opened {
+            continue;
+        }
+        let opens = i64::try_from(code.matches('{').count()).unwrap_or(i64::MAX);
+        let closes = i64::try_from(code.matches('}').count()).unwrap_or(i64::MAX);
+        depth += opens - closes;
+        opened |= opens > 0;
+        if (opened && depth <= 0) || (!opened && code.ends_with(';')) {
+            skipping = false;
+        }
+    }
+    kept
+}
+
+/// The lines of `text`, a product source at `path` (relative to
+/// `crates/`), that break the pose rule (privacy-invariants, "No
+/// recognition, no templates": a pose is never compared; ADR-0025 s.2-3):
+/// (a) a line naming `mask_pose` or `mask_poses` that compares or orders;
+/// (b) `translation_cm()` outside [`TRANSLATION_READERS`]; (c) a
+/// `fn depth(` in `garim-render/src/mask_draw.rs`, where a depth read from
+/// the pose would order masks by it.
+///
+/// Its limits, plainly: it reads one line at a time, by text. It cannot
+/// follow a pose into a variable of another name (`let p =
+/// input.mask_pose(s);` then `p == q` on the next line passes), nor a
+/// comparison split over lines, nor one hidden behind a helper function.
+/// It is a net for slips, not a proof; review is the proof.
+fn pose_rule_violations(path: &str, text: &str) -> Vec<String> {
+    let reads_translation = TRANSLATION_READERS.contains(&path);
+    let mut found = Vec::new();
+    for line in product_lines(text) {
+        let compares = line.contains("mask_pose") && COMPARING.iter().any(|t| line.contains(t));
+        let translation = !reads_translation && line.contains("translation_cm()");
+        let depth = path == "garim-render/src/mask_draw.rs" && line.contains("fn depth(");
+        if compares || translation || depth {
+            found.push(format!("{path}: {line}"));
+        }
+    }
+    found
+}
+
+/// The pose rule over the product sources of every crate a pose could
+/// reach, with self-tests of each pattern. A net for slips, not a proof:
+/// see [`pose_rule_violations`] for what it cannot see.
+#[test]
+fn no_product_code_compares_or_orders_by_a_pose() -> Result<(), Box<dyn std::error::Error>> {
+    // Each pattern is caught on a planted line, with LF and with CRLF.
+    let planted = [
+        (
+            "garim-render/src/frame_cover.rs",
+            "if input.mask_pose(slot) == other {",
+        ),
+        (
+            "garim-render/src/frame_cover.rs",
+            "let a = mask_poses(&plan).ne(&b);",
+        ),
+        (
+            "garim-app/src/pipeline/output.rs",
+            "slots.sort_by_key(|s| input.mask_pose(*s));",
+        ),
+        (
+            "garim-core/src/output.rs",
+            "let far = a.mask_pose(First).partial_cmp(&b);",
+        ),
+        (
+            "garim-render/src/frame_cover.rs",
+            "let z = pose.translation_cm()[2];",
+        ),
+        (
+            "garim-render/src/mask_draw.rs",
+            "    pub(crate) fn depth(&self) -> f32 {",
+        ),
+    ];
+    // Every comparing or ordering token, each on a line of its own, so a
+    // token dropped from `COMPARING` fails here. The list is written out,
+    // not read from `COMPARING`.
+    let tokens = [
+        "==",
+        "!=",
+        ".eq(",
+        ".ne(",
+        ".cmp(",
+        "partial_cmp",
+        "total_cmp",
+        ".max(",
+        ".min(",
+        "sort",
+        " < ",
+        " > ",
+        " <= ",
+        " >= ",
+        ".lt(",
+        ".gt(",
+        ".le(",
+        ".ge(",
+    ];
+    for token in tokens {
+        for name in ["input.mask_pose(s)", "mask_poses(&plan)"] {
+            let line = format!("let x = {name}{token}y;");
+            let found = pose_rule_violations("garim-render/src/frame_cover.rs", &line);
+            assert_eq!(found.len(), 1, "{line:?}");
+        }
+    }
+    // A signature, generics and a match arm do not count as ordering.
+    let typed = "pub fn mask_pose(&self, slot: Slot) -> Option<FacePose> {
+                 let p: [Option<FacePose>; 2] = mask_poses(&plan);
+                 Some(_) => input.mask_pose(slot),
+";
+    assert!(pose_rule_violations("garim-core/src/output.rs", typed).is_empty());
+    for (path, line) in planted {
+        for ending in ["\n", "\r\n"] {
+            let text = format!("fn a() {{{ending}{line}{ending}}}{ending}");
+            assert_eq!(
+                pose_rule_violations(path, &text).len(),
+                1,
+                "{path}: {line:?}"
+            );
+        }
+    }
+    // Allowed: the named readers, test items, comments, and a line that
+    // names a pose without comparing it.
+    let allowed = "fn a() {\n    let t = pose.translation_cm();\n}\n";
+    assert!(pose_rule_violations("garim-vision/src/gate.rs", allowed).is_empty());
+    let tests = "fn a() {}\n#[cfg(test)]\n#[expect(clippy::x, reason = \"y\")]\nmod tests {\n    \
+                 fn b() {\n        assert!(input.mask_pose(First) == None);\n    }\n}\n\
+                 #[cfg(test)]\nmod more;\nfn c() { let z = pose.translation_cm(); }\n";
+    assert_eq!(
+        pose_rule_violations("garim-render/src/x.rs", tests),
+        ["garim-render/src/x.rs: fn c() { let z = pose.translation_cm(); }"]
+    );
+    let quiet = "// if a.mask_pose(First) == b { pose.translation_cm() }\n\
+                 let pose = input.mask_pose(slot);\n";
+    assert!(pose_rule_violations("garim-render/src/x.rs", quiet).is_empty());
+    assert!(is_test_module_file("garim-app/src/window/test_support.rs"));
+    assert!(is_test_module_file("garim-core/src/policy/tests/hold.rs"));
+    assert!(!is_test_module_file("garim-render/src/frame_cover.rs"));
+
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut checked = Vec::new();
+    let mut found = Vec::new();
+    for name in POSE_RULE_CRATES {
+        let mut files = Vec::new();
+        rust_files(&crates.join(name).join("src"), &[], &mut files)?;
+        for file in files {
+            let path = file
+                .strip_prefix(&crates)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_test_module_file(&path) {
+                continue;
+            }
+            found.extend(pose_rule_violations(
+                &path,
+                &std::fs::read_to_string(&file)?,
+            ));
+            checked.push(path);
+        }
+    }
+    // The walk must reach the files the rule is about.
+    for path in [
+        "garim-core/src/cover.rs",
+        "garim-core/src/output.rs",
+        "garim-vision/src/gate.rs",
+    ] {
+        assert!(
+            checked.iter().any(|p| p == path),
+            "the walk did not find {path}"
+        );
+    }
+    assert!(
+        found.is_empty(),
+        "a pose compared, ordered or read: {found:?}"
+    );
+    Ok(())
+}

@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::frame::{CaptureTime, FrameStamp};
 use crate::geometry::PixelRect;
+use crate::pose::FacePose;
 use crate::signal::PolicyOutput;
 use crate::track::{FaceLandmarks, TrackId};
 
@@ -206,6 +207,11 @@ pub struct CoverPlan {
     regions: Vec<CoverRegion>,
     stamp: Option<FrameStamp>,
     stand: Option<StandRequest>,
+    /// The pose of each slot's trusted face, by slot (index 0 for
+    /// [`Slot::First`]); stored only beside a `Mask` region pushed into this
+    /// plan (privacy-invariants, "No recognition, no templates"). Never
+    /// printed, compared or kept past `begin`.
+    mask_poses: [Option<FacePose>; 2],
 }
 
 impl CoverPlan {
@@ -223,11 +229,13 @@ impl CoverPlan {
             regions: Vec::with_capacity(regions),
             stamp: None,
             stand: None,
+            mask_poses: [None; 2],
         }
     }
 
     /// Starts the plan for the frame `stamp` came from, under `policy`.
-    /// Clears the regions, keeping their capacity, and the stand request.
+    /// Clears the regions, keeping their capacity, the stand request and the
+    /// mask poses.
     ///
     /// Regions are in the stamped frame's pixel space, so a plan computed on
     /// a downscaled inference picture is stamped from, and expressed in, the
@@ -237,6 +245,40 @@ impl CoverPlan {
         self.stamp = Some(stamp);
         self.policy = policy;
         self.stand = None;
+        self.mask_poses = [None; 2];
+    }
+
+    /// Stores `pose` as `slot`'s mask pose. Only the policy stores one, and
+    /// only beside that slot's `Mask` region it has just pushed.
+    pub(crate) fn set_mask_pose(&mut self, slot: Slot, pose: FacePose) {
+        *self.mask_pose_mut(slot) = Some(pose);
+    }
+
+    /// `slot`'s mask pose, whatever frame the caller is drawing; the check
+    /// that it is this plan's frame is [`crate::CoverInput::mask_pose`]'s.
+    pub(crate) fn mask_pose(&self, slot: Slot) -> Option<FacePose> {
+        let [first, second] = self.mask_poses;
+        match slot {
+            Slot::First => first,
+            Slot::Second => second,
+        }
+    }
+
+    fn mask_pose_mut(&mut self, slot: Slot) -> &mut Option<FacePose> {
+        let [first, second] = &mut self.mask_poses;
+        match slot {
+            Slot::First => first,
+            Slot::Second => second,
+        }
+    }
+
+    /// Forgets the plan's mask poses and nothing else: the policy, regions,
+    /// stamp and stand request stay. The output loop calls it before a plan
+    /// whose frame was drawn is shelved, and on a plan returned unused, so
+    /// that a pose lives only in a plan whose frame is still to be drawn
+    /// (ADR-0025, section 2). Never fails, allocates nothing.
+    pub fn clear_mask_poses(&mut self) {
+        self.mask_poses = [None; 2];
     }
 
     /// Asks for the standing picture on this plan. Only the policy asks, and
@@ -421,6 +463,74 @@ mod tests {
             assert!(plan.push(region(rect(0, 0, 2, 2))));
             plan.request_stand(request);
             assert_eq!(plan.stand(), Some(request), "{policy:?}");
+        }
+    }
+
+    /// A pose whose every number is written out, so `Debug` output can be
+    /// searched for it.
+    fn pose() -> FacePose {
+        let about_z = [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]];
+        FacePose::new(about_z, [12.5, 37.25, -61.75], 1.875).unwrap()
+    }
+
+    /// A covering plan with one `Mask` region per slot and a pose for each.
+    fn masked_plan() -> CoverPlan {
+        let mut plan = CoverPlan::new();
+        plan.begin(stamp(), PolicyOutput::Covered);
+        for (x, slot) in [(0, Slot::First), (3, Slot::Second)] {
+            assert!(plan.push(region(rect(x, 0, 2, 2)).with_draw(RegionDraw::Mask(slot))));
+            plan.set_mask_pose(slot, pose());
+        }
+        plan
+    }
+
+    fn has_poses(plan: &CoverPlan) -> [bool; 2] {
+        [Slot::First, Slot::Second].map(|slot| plan.mask_pose(slot).is_some())
+    }
+
+    #[test]
+    fn begin_clears_the_mask_poses() {
+        let mut plan = masked_plan();
+        assert_eq!(has_poses(&plan), [true, true]);
+        plan.begin(stamp(), PolicyOutput::Covered);
+        assert_eq!(has_poses(&plan), [false, false]);
+    }
+
+    #[test]
+    fn clear_mask_poses_clears_only_the_poses() {
+        let mut plan = masked_plan();
+        let request = StandRequest {
+            not_before: CaptureTime::from_duration(Duration::ZERO),
+        };
+        plan.request_stand(request);
+        let before = (
+            plan.policy(),
+            plan.stamp(),
+            plan.stand(),
+            plan.regions().len(),
+        );
+        plan.clear_mask_poses();
+        assert_eq!(has_poses(&plan), [false, false]);
+        let after = (
+            plan.policy(),
+            plan.stamp(),
+            plan.stand(),
+            plan.regions().len(),
+        );
+        assert_eq!(after, before);
+        let draws: Vec<_> = plan.regions().iter().map(CoverRegion::draw).collect();
+        let masks = [
+            RegionDraw::Mask(Slot::First),
+            RegionDraw::Mask(Slot::Second),
+        ];
+        assert_eq!(draws, masks);
+    }
+
+    #[test]
+    fn cover_plan_debug_prints_no_pose() {
+        let printed = format!("{:?} {:#?}", masked_plan(), masked_plan());
+        for number in ["12.5", "37.25", "61.75", "1.875", "0.6", "0.8", "FacePose"] {
+            assert!(!printed.contains(number), "{number} in {printed}");
         }
     }
 

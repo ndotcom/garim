@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use crate::cover::{CoverPlan, CoverRegion, RegionDraw, StandRequest};
+use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::StageError;
 use crate::frame::{
     CaptureGeneration, Frame, FrameBuffer, FrameMut, FrameStamp, GENERATION_TEST_BIT, PixelFormat,
@@ -14,6 +14,7 @@ use crate::frame::{
 };
 use crate::geometry::PixelRect;
 use crate::output::{Cover, CoverInput};
+use crate::pose::FacePose;
 use crate::signal::{PolicyConfig, PolicyOutput};
 use crate::track::{FaceLandmarks, TrackId};
 
@@ -248,6 +249,19 @@ pub fn fake_plan_standing(
     let mut plan = fake_plan(stamp, policy, regions);
     plan.force_stand(StandRequest { not_before });
     plan
+}
+
+/// Stores `pose` as `slot`'s mask pose in `plan`, whatever its regions:
+/// a plan the policy never makes when `plan` has no `Mask` region of that
+/// slot. Outside `garim-core` only this function stores a pose.
+pub fn set_mask_pose(plan: &mut CoverPlan, slot: Slot, pose: FacePose) {
+    plan.set_mask_pose(slot, pose);
+}
+
+/// The mask poses `plan` holds, by slot (index 0 for [`Slot::First`]),
+/// whatever frame it is drawn for; for tests that check a pose was cleared.
+pub fn mask_poses(plan: &CoverPlan) -> [Option<FacePose>; 2] {
+    [plan.mask_pose(Slot::First), plan.mask_pose(Slot::Second)]
 }
 
 /// A policy configuration with other limits than [`PolicyConfig::default`].
