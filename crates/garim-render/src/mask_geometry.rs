@@ -23,6 +23,7 @@
 
 use garim_core::{CAMERA_TAN_HALF_FOV, FacePose, FrameSize, PixelPoint, project};
 
+pub(crate) mod raster;
 mod shape;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,20 @@ const MAX_SIDE: u32 = 1 << 22;
 /// A snapped coordinate's magnitude stays below this (2^22 pixels), so
 /// every difference fits 31 bits and every edge-function product 62.
 const GRID_LIMIT: f32 = (1u32 << 30) as f32;
+
+// Every edge value fits `i64`, the raster's stepped ones too: an edge value
+// is the cross product (b - a) x (s - a), twice the area of the triangle
+// (a, b, s). The vertices lie below GRID_LIMIT (2^30) in magnitude on the
+// grid; every sample the raster or the query evaluates, centres stepped to
+// a row's end included, lies from -96 (a sub-sample's reach) to
+// MAX_SIDE x 256 + 96. All three corners then lie in a square of side
+// 2^30 + MAX_SIDE x 256 + 96 = 2^31 + 96, and a triangle in a square of
+// side L has at most L^2 / 2 of area: |edge| <= L^2 < 2^63.
+const _: () = {
+    let side = (1_i64 << 30) + MAX_SIDE as i64 * 256 + 96;
+    assert!(GRID_LIMIT == (1_u64 << 30) as f32);
+    assert!(side.checked_mul(side).is_some());
+};
 
 /// A rigid triangle mesh in the canonical face frame, in centimetres;
 /// triangles counter-clockwise seen from the front.
@@ -198,13 +213,38 @@ struct Fragment {
 }
 
 /// A non-degenerate triangle ordered so that its doubled area on the grid
-/// is positive (b and c swapped, with their depths, when it was negative).
+/// is positive (b and c swapped, with their depths, when it was negative),
+/// set up once for evaluation at many samples: the inside test and the
+/// depth take the three edge values, which the point query computes per
+/// sample ([`Triangle::edges`]) and the rasteriser steps along a row; both
+/// are the same exact integers, so both paths give the same bits.
+#[derive(Clone, Copy)]
 struct Triangle {
     v: [Snapped; 3],
     area: i64,
+    /// Per edge (b -> c, c -> a, a -> b), the change of its value per grid
+    /// unit in x and in y.
+    step_x: [i64; 3],
+    step_y: [i64; 3],
+    /// Per edge, whether a zero value admits the sample (a top or left
+    /// edge).
+    zero_admits: [bool; 3],
 }
 
 impl Triangle {
+    /// The set-up of `v`, already oriented to positive area.
+    fn new(v: [Snapped; 3]) -> Triangle {
+        let [a, b, c] = v;
+        let edges = [(b, c), (c, a), (a, b)];
+        Triangle {
+            v,
+            area: edge(a, b, grid(c)),
+            step_x: edges.map(|(from, to)| -(i64::from(to.y) - i64::from(from.y))),
+            step_y: edges.map(|(from, to)| i64::from(to.x) - i64::from(from.x)),
+            zero_admits: edges.map(|(from, to)| admits_zero(from, to)),
+        }
+    }
+
     /// The edge values of `s` against b -> c, c -> a and a -> b: the
     /// weights of a, b and c.
     fn edges(&self, s: [i64; 2]) -> [i64; 3] {
@@ -212,19 +252,30 @@ impl Triangle {
         [edge(b, c, s), edge(c, a, s), edge(a, b, s)]
     }
 
-    /// The top-left rule as a comparison: inside when every edge value is
-    /// positive, or zero on a top or left edge.
-    fn contains(&self, s: [i64; 2]) -> bool {
-        let [a, b, c] = self.v;
-        let [wa, wb, wc] = self.edges(s);
-        holds(wa, b, c) && holds(wb, c, a) && holds(wc, a, b)
+    /// The top-left rule as a comparison on the edge values `e` of a
+    /// sample: inside when every edge value is positive, or zero on a top
+    /// or left edge.
+    fn inside(&self, e: [i64; 3]) -> bool {
+        e.iter()
+            .zip(self.zero_admits)
+            .all(|(&e, zero)| e > 0 || (e == 0 && zero))
     }
 
-    /// The screen-space affine depth at `s`, clamped to the vertices'
-    /// depths.
+    /// [`Triangle::inside`] at grid point `s`.
+    fn contains(&self, s: [i64; 2]) -> bool {
+        self.inside(self.edges(s))
+    }
+
+    /// The screen-space affine depth at grid point `s`, clamped to the
+    /// vertices' depths.
     fn depth(&self, s: [i64; 2]) -> f32 {
+        self.depth_from(self.edges(s))
+    }
+
+    /// The depth from the edge values `e` of a sample.
+    fn depth_from(&self, e: [i64; 3]) -> f32 {
         let [a, b, c] = self.v;
-        let [wa, wb, wc] = self.edges(s);
+        let [wa, wb, wc] = e;
         let depth =
             (wa as f32 * a.depth + wb as f32 * b.depth + wc as f32 * c.depth) / self.area as f32;
         let low = a.depth.min(b.depth).min(c.depth);
@@ -252,12 +303,12 @@ fn edge(a: Snapped, b: Snapped, s: [i64; 2]) -> i64 {
     (i64::from(b.x) - ax) * (s[1] - ay) - (i64::from(b.y) - ay) * (s[0] - ax)
 }
 
-/// Whether edge value `e` of the oriented edge `from -> to` admits the
+/// Whether a zero edge value of the oriented edge `from -> to` admits the
 /// sample. With y down and positive area: a top edge is horizontal going
 /// right, a left edge goes up.
-fn holds(e: i64, from: Snapped, to: Snapped) -> bool {
+fn admits_zero(from: Snapped, to: Snapped) -> bool {
     let (dx, dy) = (to.x - from.x, to.y - from.y);
-    e > 0 || (e == 0 && ((dy == 0 && dx > 0) || dy < 0))
+    (dy == 0 && dx > 0) || dy < 0
 }
 
 /// `v` on the 1/256 grid, ties away from zero (`f32::round`; the
@@ -453,11 +504,7 @@ impl<'m, 'b> PosedMask<'m, 'b> {
             Facing::Back => [a, b, c],
             Facing::Degenerate => return None,
         };
-        let [a, b, c] = v;
-        Some(Triangle {
-            v,
-            area: edge(a, b, grid(c)),
-        })
+        Some(Triangle::new(v))
     }
 
     /// For each sample, the nearest fragment over the triangles holding it,
@@ -487,6 +534,47 @@ impl<'m, 'b> PosedMask<'m, 'b> {
                 }
             }
         }
+    }
+
+    /// For each grid sample, `nearest_fragments`' answer (triangle, depth,
+    /// facing) and whether the back-face rule draws it, for tests that
+    /// compare the raster with the point query sample by sample. The
+    /// triangle's index, which `Fragment` does not carry, comes from the
+    /// same walk (index order, strictly nearer replaces); its depth and
+    /// facing are checked against `nearest_fragments`' own.
+    #[cfg(test)]
+    pub(crate) fn reference_at(
+        &self,
+        samples: &[[i64; 2]],
+    ) -> Vec<Option<(usize, f32, Facing, bool)>> {
+        let mut nearest = vec![None; samples.len()];
+        self.nearest_fragments(samples, &mut nearest);
+        let mut indexed: Vec<Option<(usize, f32)>> = vec![None; samples.len()];
+        let low = [0, 1].map(|i| samples.iter().map(|s| s[i]).min().unwrap_or(0));
+        let high = [0, 1].map(|i| samples.iter().map(|s| s[i]).max().unwrap_or(0));
+        for t in 0..self.facing.len() {
+            let Some(triangle) = self.triangle(t).filter(|tri| tri.meets(low, high)) else {
+                continue;
+            };
+            for (&s, best) in samples.iter().zip(indexed.iter_mut()) {
+                if triangle.contains(s) {
+                    let depth = triangle.depth(s);
+                    if best.is_none_or(|(_, b)| depth < b) {
+                        *best = Some((t, depth));
+                    }
+                }
+            }
+        }
+        samples
+            .iter()
+            .zip(nearest)
+            .zip(indexed)
+            .map(|((&s, f), i)| {
+                assert_eq!(f.map(|f| f.depth.to_bits()), i.map(|i| i.1.to_bits()));
+                let (f, (t, _)) = f.zip(i)?;
+                Some((t, f.depth, f.facing, self.drawn(s, Some(f))))
+            })
+            .collect()
     }
 
     /// The back-face rule: a Front fragment is drawn; a Back one only when

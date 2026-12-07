@@ -8,23 +8,36 @@
 //! their SHA-256 together with the generator's, so an edit to either side
 //! alone fails.
 
-// #452 MUST REMOVE this `expect` when the draw reads the arrays (else `unfulfilled_lint_expectations` fails the lint).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the draw's data; first reader: the rasteriser, #452"
-    )
-)]
 #[rustfmt::skip]
 mod mesh;
+
+use crate::mask_draw::{MaskAsset, MaskMaps, VertexData};
 
 // The mask's shape for the trust test and the drawing (`MaskShape::dental()`).
 pub(crate) use mesh::{HEAD_PROXY_CENTRE, HEAD_PROXY_RADII, POSITIONS, TRIANGLES};
 
+/// The mesh with the data the drawing shades it with, all compiled in.
+/// `None` only if the asset fails `MaskMaps::new`'s or `MaskAsset::new`'s
+/// checks, which this module's tests exclude.
+pub(crate) fn asset() -> Option<MaskAsset<'static>> {
+    let maps = MaskMaps::new(
+        (mesh::MAP_SIZE[0], mesh::MAP_SIZE[1]),
+        maps::DETAIL,
+        maps::HORIZON,
+        maps::ALBEDO,
+        mesh::ALBEDO_RANGE,
+    )?;
+    let vertices = VertexData {
+        normals: &mesh::NORMALS,
+        tangents: &mesh::TANGENTS,
+        map_coords: &maps::MAP_COORDS,
+        occlusion: &mesh::OCCLUSION,
+    };
+    MaskAsset::new(&POSITIONS, &TRIANGLES, vertices, &mesh::CORDS, maps)
+}
+
 /// The three maps, row-major, row 0 the sheet's TOP (the largest v of the
 /// flat sheet; the generator writes uv.y = (V0 - v) / texel / height).
-#[cfg(test)] // #452 removes the cfg when the draw reads them; until then only tests do
 pub(crate) mod maps {
     use super::mesh::{MAP_SIZE, UVS, VERTEX_COUNT};
 

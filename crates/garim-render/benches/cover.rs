@@ -2,8 +2,9 @@
 //! One criterion group for the render stage: `FrameCover::cover` at 1280x720
 //! for each state and style that costs differently. Synthetic frames only
 //! (`tests/fixtures/SOURCES.md`); the cover is called through
-//! `test_support::run_cover`, without `compose`'s neutral pre-fill. A second
-//! group, `gate`, times the mask's trust test.
+//! `test_support::run_cover`, without `compose`'s neutral pre-fill. The
+//! group `mask_draw` times the 3D mask's draw (synthetic and dental), and
+//! `gate` the mask's trust test.
 
 #![expect(
     clippy::unwrap_used,
@@ -23,7 +24,7 @@ use garim_core::{
     LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MaskShape,
     MaskTestPoints, MosaicSize, RenderSettings,
 };
 
@@ -362,8 +363,102 @@ fn covers(c: &mut Criterion) {
     }
 }
 
+/// A pose turned by `yaw` (sine, cosine given) at `translation`.
+fn mask_pose((sin, cos): (f32, f32), translation: [f32; 3]) -> garim_core::FacePose {
+    let rotation = [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]];
+    garim_core::FacePose::new(rotation, translation, 1.0).unwrap()
+}
+
+/// The 3D mask's draw (`mask_draw/`) through `hooks::MaskBench`, on the
+/// synthetic mask (4,096 triangles; no drawing of a face) over the
+/// pattern. At 22 cm the synthetic mask covers about the 38,000 pixels of
+/// a near face at 720p; at 8.6 cm about 250,000.
+fn mask_draw(c: &mut Criterion) {
+    let ahead = (0.0, 1.0);
+    let cases = [
+        ("720p_near_face", vec![mask_pose(ahead, [0.0, 0.0, -22.0])]),
+        (
+            "720p_two_near_faces",
+            vec![
+                mask_pose(ahead, [-8.0, 0.0, -22.0]),
+                mask_pose(ahead, [8.0, 0.0, -22.0]),
+            ],
+        ),
+        ("720p_close_face", vec![mask_pose(ahead, [0.0, 0.0, -8.6])]),
+        (
+            "720p_turned_60",
+            vec![mask_pose((0.866_025_4, 0.5), [0.0, 0.0, -22.0])],
+        ),
+    ];
+    let mut group = c.benchmark_group("mask_draw");
+    for (name, poses) in cases {
+        let mut bench = garim_render::hooks::MaskBench::new(size()).unwrap();
+        let mut out = pattern(size());
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(bench.draw(&poses, &mut out.frame_mut()).unwrap()));
+        });
+    }
+    let mut bench = garim_render::hooks::MaskBench::without_cords(size()).unwrap();
+    let mut out = pattern(size());
+    let near = [mask_pose(ahead, [0.0, 0.0, -22.0])];
+    group.bench_function("720p_near_face_no_cords", |b| {
+        b.iter(|| black_box(bench.draw(&near, &mut out.frame_mut()).unwrap()));
+    });
+    let close = [mask_pose(ahead, [0.0, 0.0, -8.6])];
+    group.bench_function("720p_close_face_no_cords", |b| {
+        b.iter(|| black_box(bench.draw(&close, &mut out.frame_mut()).unwrap()));
+    });
+    for (name, poses) in dental_cases() {
+        let mut bench = garim_render::hooks::MaskBench::dental(size()).unwrap();
+        let mut out = pattern(size());
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(bench.draw(&poses, &mut out.frame_mut()).unwrap()));
+        });
+    }
+    group.finish();
+}
+
+/// Distances (cm, the canonical origin's) of the dental rows: at 36.5 cm
+/// the dental mask draws about 38,000 fully covered pixels at 720p (35 cm:
+/// 41,422; 38 cm: 34,489), at 16 cm 244,648; measured with
+/// `hooks::MaskBench::dental`. `mask_draw` tests pose the same values.
+const NEAR_CM: f32 = 36.5;
+const CLOSE_CM: f32 = 16.0;
+/// Half the distance between the two near faces (cm).
+const TWO_APART_CM: f32 = 11.0;
+
+/// The `mask_draw/720p_*_dental` rows: the dental mask (2,415 vertices,
+/// 4,624 triangles, cords on) at the distances that give about the same
+/// pixels as the synthetic rows (near face about 38,000 fully covered
+/// pixels, close face about 250,000); the two near faces side by side.
+fn dental_cases() -> [(&'static str, Vec<garim_core::FacePose>); 4] {
+    let ahead = (0.0, 1.0);
+    [
+        (
+            "720p_near_face_dental",
+            vec![mask_pose(ahead, [0.0, 0.0, -NEAR_CM])],
+        ),
+        (
+            "720p_two_near_faces_dental",
+            vec![
+                mask_pose(ahead, [-TWO_APART_CM, 0.0, -NEAR_CM]),
+                mask_pose(ahead, [TWO_APART_CM, 0.0, -NEAR_CM]),
+            ],
+        ),
+        (
+            "720p_close_face_dental",
+            vec![mask_pose(ahead, [0.0, 0.0, -CLOSE_CM])],
+        ),
+        (
+            "720p_turned_60_dental",
+            vec![mask_pose((0.866_025_4, 0.5), [0.0, 0.0, -NEAR_CM])],
+        ),
+    ]
+}
+
 /// The trust test's three points for a face placed at `translation` (cm,
-/// no turn): the canonical nose and mouth corners, projected.
+/// no turn): MediaPipe's canonical nose tip and mouth corners (vertices 1,
+/// 61 and 291), projected.
 fn face_at(translation: [f32; 3]) -> (garim_core::FacePose, MaskTestPoints) {
     let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let pose = garim_core::FacePose::new(identity, translation, 1.0).unwrap();
@@ -373,21 +468,19 @@ fn face_at(translation: [f32; 3]) -> (garim_core::FacePose, MaskTestPoints) {
         [projected.x(), projected.y()]
     };
     let points = MaskTestPoints {
-        nose_tip: at([0.0, 1.0, 0.0]),
-        mouth_right: at([-2.0, -2.0, 0.0]),
-        mouth_left: at([2.0, -2.0, 0.0]),
+        nose_tip: at([0.0, -1.126_865, 7.475_604]),
+        mouth_right: at([-2.456_206, -4.342_621, 4.283_884]),
+        mouth_left: at([2.456_206, -4.342_621, 4.283_884]),
     };
     (pose, points)
 }
 
 /// `gate/mask_inside_two_faces`: the mask's trust test (`MaskShape::covers`)
-/// on two faces at 720p, both passing, with the synthetic bent grid of the
-/// dental mesh's size (`hooks::bent_grid_shape`) until the mask's
-/// rasteriser adds rows on the real mesh. The group is named after the gate it belongs to; `garim-vision`'s
-/// bench has a group of the same name; criterion keeps the two apart by the
-/// function's name.
+/// on two faces at 720p, both passing, with the dental shape. The group is
+/// named after the gate it belongs to; `garim-vision`'s bench has a group
+/// of the same name; criterion keeps the two apart by the function's name.
 fn gate(c: &mut Criterion) {
-    let shape = garim_render::hooks::bent_grid_shape().unwrap();
+    let shape = MaskShape::dental().unwrap();
     let faces = [face_at([-15.0, 0.0, -60.0]), face_at([15.0, 0.0, -60.0])];
     for (pose, points) in &faces {
         assert!(shape.covers(pose, size(), points), "a face must pass");
@@ -402,5 +495,5 @@ fn gate(c: &mut Criterion) {
         });
 }
 
-criterion_group!(benches, covers, mask_hold, gate);
+criterion_group!(benches, covers, mask_hold, mask_draw, gate);
 criterion_main!(benches);

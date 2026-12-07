@@ -1524,14 +1524,36 @@ proptest! {
 // --- the trust test (MaskShape::covers) ---
 
 /// A shape over meshes leaked for the test's lifetime (a shape holds
-/// `'static` slices, as the compiled asset's are).
+/// `'static` slices, as the compiled asset's are), with flat drawing data
+/// the trust test does not read: no cords and 2 x 2 blank maps.
 fn leaked_shape(
     positions: Vec<[f32; 3]>,
     triangles: Vec<[u16; 3]>,
     proxy: HeadProxy,
 ) -> Option<MaskShape> {
-    let mesh = MaskMesh::new(Vec::leak(positions), Vec::leak(triangles))?;
-    MaskShape::new(mesh, proxy)
+    use crate::mask_draw::{MaskAsset, MaskMaps, VertexData};
+    let n = positions.len();
+    let maps = MaskMaps::new(
+        (2, 2),
+        Vec::leak(vec![[128, 128, 255, 0]; 4]),
+        Vec::leak(vec![[0; 4]; 4]),
+        Vec::leak(vec![0; 4]),
+        [1.0, 1.0],
+    )?;
+    let vertices = VertexData {
+        normals: Vec::leak(vec![[0.0, 0.0, 1.0]; n]),
+        tangents: Vec::leak(vec![[1.0, 0.0, 0.0]; n]),
+        map_coords: Vec::leak(vec![[0.5, 0.5]; n]),
+        occlusion: Vec::leak(vec![1.0; n]),
+    };
+    let asset = MaskAsset::new(
+        Vec::leak(positions),
+        Vec::leak(triangles),
+        vertices,
+        &[],
+        maps,
+    )?;
+    MaskShape::new(asset, proxy)
 }
 
 /// The quad scaled to a 10 cm square, wound as `triangles`.
