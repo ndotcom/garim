@@ -35,6 +35,7 @@ use std::time::Duration;
 use crate::cover::{CoverPlan, CoverRegion, RegionDraw, Slot, StandRequest};
 use crate::error::StageError;
 use crate::frame::{CaptureTime, FrameStamp};
+use crate::pose::FacePose;
 use crate::signal::{
     BLUR_DWELL, MINIMUM_STAND, PolicyConfig, PolicyOutput, STAND_ALONE, STAND_WITH_OTHERS,
 };
@@ -442,15 +443,32 @@ impl Observed<'_, '_> {
         self.targets
     }
 
+    /// Phase two with no pose: [`Observed::plan_with_poses`] with
+    /// `[None; 2]`, so every `Mask` region is planned without a pose and a
+    /// cover of the style blurs it.
+    pub fn plan(self, landmarks: Result<MaskReadiness, StageError>) -> PolicyOutput {
+        self.plan_with_poses(landmarks, [None; 2])
+    }
+
     /// Phase two: plans this frame from the landmark results and returns
-    /// its policy, which equals the plan's. With `Err` (a landmark run
+    /// its policy, which equals the plan's. `poses` holds, by slot (index 0
+    /// for [`Slot::First`]), the pose fitted to that slot's landmarks; a
+    /// pose is stored in the plan only beside that slot's `Mask` region
+    /// when the region was pushed (a face trusted in the slot, its region
+    /// not wholly outside the frame), and is read back only through
+    /// [`crate::CoverInput::mask_pose`]. A pose for a slot whose face is
+    /// not trusted, or with no `Mask` region, is dropped. With `Err` (a landmark run
     /// failed or timed out), or when phase one found the frame neutral, the
     /// plan is `Neutral` and the hold is forgotten. Otherwise the plan is
     /// the one `update` would decide, every region of a `Covered` or
     /// `Holding` plan drawn `Mask` or `Blur`, with a stand request when the
     /// rules call for one. Consumes the token. Never panics; allocates
     /// nothing with a plan of [`CoverPolicy::MAX_REGIONS`] capacity.
-    pub fn plan(mut self, landmarks: Result<MaskReadiness, StageError>) -> PolicyOutput {
+    pub fn plan_with_poses(
+        mut self,
+        landmarks: Result<MaskReadiness, StageError>,
+        poses: [Option<FacePose>; 2],
+    ) -> PolicyOutput {
         let (stamp, targets) = (self.input.stamp, self.targets);
         let output = match (landmarks, self.neutral, self.input.inference) {
             (Ok(readiness), false, Ok(tracks)) => {
@@ -460,6 +478,7 @@ impl Observed<'_, '_> {
                     grace: self.config.grace_period(),
                     entries: matched(targets, readiness),
                     targets,
+                    poses,
                 };
                 self.policy.plan_masked(&frame, self.plan)
             }
@@ -491,6 +510,8 @@ struct Frame<'f> {
     entries: [Option<LandmarkTarget>; 2],
     /// The tracks phase one listed, per slot.
     targets: [Option<TrackId>; 2],
+    /// The pose fitted to each slot's landmarks, per slot.
+    poses: [Option<FacePose>; 2],
 }
 
 impl Frame<'_> {
@@ -639,7 +660,8 @@ impl CoverPolicy {
 
     /// Begins `plan` under `base` and pushes the regions: first every
     /// `Blur` (each detected face not trusted, each held or remembered
-    /// record), then every `Mask` (each trusted face), so a mask is drawn
+    /// record), then every `Mask` (each trusted face, with its slot's pose
+    /// when one was given and the region was kept), so a mask is drawn
     /// over any blurred region it overlaps. A plan left with no region, or
     /// with a region that has no draw choice, is `Neutral`.
     fn fill_masked(
@@ -669,7 +691,14 @@ impl CoverPolicy {
             if let Some(slot) = self.trusted_slot(track, trusted) {
                 let rect = cover_region_for(track.rect(), margin);
                 let region = CoverRegion::new(rect, Some(track.id()), Some(landmarks));
-                push(plan, region.map(|r| r.with_draw(RegionDraw::Mask(slot))));
+                // A pose only beside a region the plan kept: one clipped
+                // wholly away stores none (ADR-0025, section 2).
+                if let Some(region) = region
+                    && plan.push(region.with_draw(RegionDraw::Mask(slot)))
+                    && let Some(pose) = at_slot(frame.poses, slot)
+                {
+                    plan.set_mask_pose(slot, pose);
+                }
             }
         }
         checked_live(plan, frame.input.stamp, base)

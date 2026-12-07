@@ -16,10 +16,10 @@ use criterion::measurement::WallTime;
 use criterion::{BenchmarkGroup, Criterion, criterion_group, criterion_main};
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack,
-    FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness, Observation,
-    OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput, PolicyOutput,
-    TrackId, compose,
+    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose,
+    FaceTrack, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness,
+    Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
+    PolicyOutput, TrackId, compose,
 };
 
 fn at(millis: u64) -> CaptureTime {
@@ -118,12 +118,13 @@ fn full_table(group: &mut BenchmarkGroup<'_, WallTime>, buffer: &FrameBuffer) {
 }
 
 /// The health-mask style's two phases for one frame, every listed target
-/// answered ready.
+/// answered ready, `poses` given to phase two by slot.
 fn observe_and_plan(
     policy: &mut CoverPolicy,
     input: &PolicyInput<'_>,
     config: &PolicyConfig,
     plan: &mut CoverPlan,
+    poses: [Option<FacePose>; 2],
 ) -> PolicyOutput {
     let token = policy.observe(input, config, plan);
     let ready = |listed: Option<TrackId>| {
@@ -134,29 +135,35 @@ fn observe_and_plan(
         })
     };
     let [first, second] = token.targets();
-    token.plan(Ok(MaskReadiness {
-        targets: [ready(first), ready(second)],
-    }))
+    let targets = [ready(first), ready(second)];
+    token.plan_with_poses(Ok(MaskReadiness { targets }), poses)
 }
 
 /// Steady state under the health-mask style: two faces masked, detected
-/// again on frames with equal stamps.
-fn mask_hold(group: &mut BenchmarkGroup<'_, WallTime>, buffer: &FrameBuffer) {
+/// again on frames with equal stamps; `poses` given to phase two, so with
+/// a pose for each slot both are stored in the plan.
+fn mask_hold(
+    group: &mut BenchmarkGroup<'_, WallTime>,
+    buffer: &FrameBuffer,
+    name: &str,
+    poses: [Option<FacePose>; 2],
+) {
     let stamp = buffer.frame(fixed_generation(1), 0, at(0)).stamp();
     let tracks = grid(2, 1, 30);
     let config = PolicyConfig::default();
     let mut policy = CoverPolicy::new();
     let mut plan = CoverPlan::with_capacity(CoverPolicy::MAX_REGIONS);
     let frame = input(stamp, &tracks);
-    let output = observe_and_plan(&mut policy, &frame, &config, &mut plan);
+    let output = observe_and_plan(&mut policy, &frame, &config, &mut plan, poses);
     assert_eq!(output, PolicyOutput::Covered);
-    group.bench_function("mask_hold_2", |b| {
+    group.bench_function(name, |b| {
         b.iter(|| {
             black_box(observe_and_plan(
                 &mut policy,
                 black_box(&frame),
                 &config,
                 &mut plan,
+                black_box(poses),
             ))
         })
     });
@@ -169,7 +176,10 @@ fn policy_update(c: &mut Criterion) {
         steady(&mut group, &buffer, faces);
     }
     full_table(&mut group, &buffer);
-    mask_hold(&mut group, &buffer);
+    mask_hold(&mut group, &buffer, "mask_hold_2", [None; 2]);
+    let about_z = [[0.6, -0.8, 0.0], [0.8, 0.6, 0.0], [0.0, 0.0, 1.0]];
+    let pose = FacePose::new(about_z, [0.0, 0.0, -50.0], 1.0).unwrap();
+    mask_hold(&mut group, &buffer, "mask_hold_2_posed", [Some(pose); 2]);
     group.finish();
 }
 

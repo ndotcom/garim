@@ -40,10 +40,10 @@ use std::time::Duration;
 
 use garim_core::test_support::{FakeCover, fixed_generation};
 use garim_core::{
-    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FaceTrack,
-    Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget, MaskReadiness,
-    Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig, PolicyInput,
-    PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill, compose,
+    CaptureTime, CoverMargin, CoverPlan, CoverPolicy, FaceLandmarks, FaceLostSetting, FacePose,
+    FaceTrack, Fallback, FrameBuffer, FrameSize, FrameStamp, LandmarkPoint, LandmarkTarget,
+    MaskReadiness, Observation, OutputLoan, PersonSignal, PixelFormat, PixelRect, PolicyConfig,
+    PolicyInput, PolicyOutput, Recovery, Stage, StageError, TrackId, WholeFrameFill, compose,
 };
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -429,6 +429,7 @@ fn plan_masked(
     plan: &mut CoverPlan,
     input: &PolicyInput<'_>,
     answer: Answer,
+    poses: [Option<FacePose>; 2],
 ) -> (PolicyOutput, bool) {
     let config = PolicyConfig::default();
     let token = policy.observe(input, &config, plan);
@@ -446,12 +447,15 @@ fn plan_masked(
         Answer::Ready(ready) => {
             let [first, second] = token.targets();
             let targets = [entry(first, ready), entry(second, ready)];
-            token.plan(Ok(MaskReadiness { targets }))
+            token.plan_with_poses(Ok(MaskReadiness { targets }), poses)
         }
-        Answer::Error => token.plan(Err(StageError {
-            stage: Stage::Pose,
-            recovery: Recovery::Retry,
-        })),
+        Answer::Error => token.plan_with_poses(
+            Err(StageError {
+                stage: Stage::Pose,
+                recovery: Recovery::Retry,
+            }),
+            poses,
+        ),
         Answer::Dropped => {
             drop(token);
             plan.policy()
@@ -466,6 +470,21 @@ type MaskStep<'a> = (u64, u64, &'a [FaceTrack], Answer, (PolicyOutput, bool));
 
 #[test]
 fn mask_hold_observe_and_plan_allocate_nothing() {
+    assert_the_mask_script_allocates_nothing([None; 2]);
+}
+
+/// As `mask_hold_observe_and_plan_allocate_nothing`, with a pose given for
+/// each slot, so the masked frames store poses in the plan.
+#[test]
+fn observe_and_plan_with_poses_allocate_nothing() {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pose = FacePose::new(identity, [0.0, 0.0, -50.0], 1.0).unwrap();
+    assert_the_mask_script_allocates_nothing([Some(pose); 2]);
+}
+
+/// Runs the mask-hold script through both phases, giving `poses` to every
+/// frame's phase two, and asserts that nothing allocates.
+fn assert_the_mask_script_allocates_nothing(poses: [Option<FacePose>; 2]) {
     use PolicyOutput::{Covered, FaceNotFound, Holding, Neutral};
     let buffer = frame_720p();
     let stamp = |generation: u64, millis: u64| {
@@ -534,7 +553,7 @@ fn mask_hold_observe_and_plan_allocate_nothing() {
 
     let counted = allocations_in(|| {
         for ((input, step), result) in inputs.iter().zip(&script).zip(results.iter_mut()) {
-            *result = plan_masked(&mut policy, &mut plan, input, step.3);
+            *result = plan_masked(&mut policy, &mut plan, input, step.3, poses);
         }
         updated = policy.update(&after, &PolicyConfig::default(), &mut plan);
     });

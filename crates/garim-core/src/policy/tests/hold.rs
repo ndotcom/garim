@@ -6,7 +6,8 @@
 use super::*;
 use crate::cover::{RegionDraw, Slot, StandRequest};
 use crate::policy::hold::{Shown, StandRun};
-use crate::test_support::policy_config;
+use crate::pose::FacePose;
+use crate::test_support::{mask_poses, policy_config, set_mask_pose};
 
 const FIRST: RegionDraw = RegionDraw::Mask(Slot::First);
 const SECOND: RegionDraw = RegionDraw::Mask(Slot::Second);
@@ -82,6 +83,8 @@ struct MaskRig {
     rig: Rig,
     config: PolicyConfig,
     targets: [Option<TrackId>; 2],
+    /// The poses `run_at` gives phase two, by slot.
+    poses: [Option<FacePose>; 2],
 }
 
 impl MaskRig {
@@ -99,6 +102,7 @@ impl MaskRig {
             rig: Rig::new(),
             config,
             targets: [None; 2],
+            poses: [None; 2],
         }
     }
 
@@ -140,7 +144,7 @@ impl MaskRig {
             .policy
             .observe(&input, &self.config, &mut self.rig.plan);
         let targets = token.targets();
-        let output = token.plan(answer(targets));
+        let output = token.plan_with_poses(answer(targets), self.poses);
         self.targets = targets;
         assert_eq!(output, self.rig.plan.policy());
         assert_eq!(self.rig.plan.stamp(), Some(stamp));
@@ -1668,4 +1672,164 @@ fn a_stand_run_records_its_minimum_and_not_before() {
         not_before: at(0),
     };
     assert_eq!(m.hold().and_then(|h| h.stand), Some(expected));
+}
+
+// ---------------------------------------------------------------------------
+// The mask poses (ADR-0025, section 2): stored only beside a pushed `Mask`
+// region of their slot, cleared with every plan begun.
+
+/// A pose told apart from others by its `scale`.
+fn pose(scale: f32) -> FacePose {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    FacePose::new(identity, [0.0, 0.0, -50.0], scale).unwrap()
+}
+
+/// The `scale` of each slot's pose in the plan, by slot.
+fn pose_scales(m: &MaskRig) -> [Option<f32>; 2] {
+    mask_poses(&m.rig.plan).map(|pose| pose.map(|p| p.scale()))
+}
+
+const POSED: [Option<f32>; 2] = [Some(1.0), Some(2.0)];
+const NO_POSE: [Option<f32>; 2] = [None, None];
+
+/// A rig whose phase two is given a pose for each slot, scaled 1 and 2.
+fn posed_rig() -> MaskRig {
+    let mut m = MaskRig::new();
+    m.poses = [Some(pose(1.0)), Some(pose(2.0))];
+    m
+}
+
+/// A rig that has planned A and B masked, with both poses stored.
+fn rig_with_two_poses() -> (MaskRig, [FaceTrack; 2]) {
+    let (a, b) = (face(1, 40), face(2, 200));
+    let mut m = posed_rig();
+    m.step(0, &[a, b], &[(1, Fit::Yes), (2, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), FIRST), (Some(2), SECOND)]);
+    assert_eq!(pose_scales(&m), POSED);
+    (m, [a, b])
+}
+
+#[test]
+fn a_pose_is_stored_only_beside_its_slots_mask_region() {
+    let (mut m, [a, b]) = rig_with_two_poses();
+    // A lapses (blurred, the picture stands); B stays masked: only the
+    // second slot's pose is stored.
+    m.step(33, &[a, b], &[(2, Fit::Yes)]);
+    assert_eq!(m.draws(), [(Some(1), BLUR), (Some(2), SECOND)]);
+    assert_eq!(pose_scales(&m), [None, Some(2.0)]);
+}
+
+#[test]
+fn a_plan_without_a_masked_face_holds_no_pose() {
+    let a = face(1, 40);
+    let mut m = posed_rig();
+    assert_eq!(m.step(0, &[a], &[]), PolicyOutput::Covered);
+    assert_eq!(m.draws(), [(Some(1), BLUR)]);
+    assert_eq!(pose_scales(&m), NO_POSE);
+}
+
+#[test]
+fn a_pose_is_not_stored_for_a_mask_region_outside_the_frame() {
+    // B is trusted in a slot, but its region lies wholly outside the frame,
+    // so no `Mask` region is pushed for it; A, inside, is not ready.
+    let (b, a) = (face(2, WIDTH as i32 + 100), face(1, 40));
+    let mut m = posed_rig();
+    let output = m.step(0, &[b, a], &[(2, Fit::Yes)]);
+    assert!(m.mask(2).slot.is_some());
+    assert_eq!(output, PolicyOutput::Covered);
+    assert_eq!(m.draws(), [(Some(1), BLUR)]);
+    assert_eq!(pose_scales(&m), NO_POSE);
+}
+
+#[test]
+fn a_neutral_plan_holds_no_pose() {
+    // A landmark error.
+    let (mut m, [a, b]) = rig_with_two_poses();
+    m.run_at(at(33), Ok(&[a, b]), |_| Err(pose_error()));
+    assert_eq!(pose_scales(&m), NO_POSE);
+    // A frame phase one finds neutral (capture time went back).
+    let (mut m, tracks) = rig_with_two_poses();
+    let both = [(1, Fit::Yes), (2, Fit::Yes)];
+    m.step(33, &tracks, &both);
+    assert_eq!(pose_scales(&m), POSED);
+    assert_eq!(m.step(10, &tracks, &both), PolicyOutput::Neutral);
+    assert_eq!(pose_scales(&m), NO_POSE);
+    // A token dropped without a plan, each way.
+    for how in [
+        Dropped::AtOnce,
+        Dropped::ByAnEarlyReturn,
+        Dropped::AfterTargets,
+    ] {
+        let (mut m, tracks) = rig_with_two_poses();
+        observe_and_drop(&mut m, 33, &tracks, how);
+        assert_eq!(pose_scales(&m), NO_POSE, "{how:?}");
+    }
+}
+
+#[test]
+fn reset_and_capture_silence_clear_the_poses() {
+    let (mut m, _) = rig_with_two_poses();
+    m.rig.policy.reset(&mut m.rig.plan);
+    assert_eq!(pose_scales(&m), NO_POSE);
+    let (mut m, _) = rig_with_two_poses();
+    m.rig.policy.capture_silence(&mut m.rig.plan);
+    assert_eq!(pose_scales(&m), NO_POSE);
+}
+
+#[test]
+fn reset_and_capture_silence_clear_the_poses_of_a_plan_never_begun() {
+    let mut policy = CoverPolicy::new();
+    let mut plan = CoverPlan::new();
+    set_mask_pose(&mut plan, Slot::First, pose(1.0));
+    policy.reset(&mut plan);
+    assert_eq!(mask_poses(&plan).map(|p| p.is_some()), [false, false]);
+    set_mask_pose(&mut plan, Slot::Second, pose(2.0));
+    policy.capture_silence(&mut plan);
+    assert_eq!(mask_poses(&plan).map(|p| p.is_some()), [false, false]);
+    assert_eq!(plan.stamp(), None);
+}
+
+#[test]
+fn a_new_generation_plan_holds_no_pose_of_the_last() {
+    let (mut m, tracks) = rig_with_two_poses();
+    m.rig.new_generation();
+    m.poses = [None; 2];
+    let output = m.step(33, &tracks, &[(1, Fit::Yes), (2, Fit::Yes)]);
+    assert_eq!(output, PolicyOutput::Covered);
+    assert_eq!(m.draws(), [(Some(1), FIRST), (Some(2), SECOND)]);
+    assert_eq!(pose_scales(&m), NO_POSE);
+}
+
+#[test]
+fn plan_with_poses_swaps_nothing() {
+    // The same frames planned with and without poses give the same plans,
+    // and each pose lands at the slot it was given for, whichever face
+    // holds it.
+    let (a, b) = (square(1, 40, 40), square(2, 200, 80));
+    let mut posed = posed_rig();
+    let mut bare = MaskRig::new();
+    let script: [(u64, &[(u32, Fit)]); 4] = [
+        (0, &[(1, Fit::Yes), (2, Fit::Yes)]),
+        (33, &[(1, Fit::Yes)]),
+        (66, &[(1, Fit::Yes), (2, Fit::Yes)]),
+        (1500, &[(1, Fit::Yes), (2, Fit::Yes)]),
+    ];
+    for (millis, fits) in script {
+        let output = posed.step(millis, &[a, b], fits);
+        assert_eq!(output, bare.step(millis, &[a, b], fits), "at {millis}");
+        assert_eq!(posed.draws(), bare.draws(), "at {millis}");
+        assert_eq!(posed.rig.rects(), bare.rig.rects(), "at {millis}");
+        assert_eq!(posed.stand(), bare.stand(), "at {millis}");
+        assert_eq!(pose_scales(&bare), NO_POSE, "at {millis}");
+        let expected = [FIRST, SECOND].map(|slot| {
+            let masked = posed.draws().iter().any(|(_, draw)| *draw == slot);
+            let scale = if slot == FIRST { 1.0 } else { 2.0 };
+            masked.then_some(scale)
+        });
+        assert_eq!(pose_scales(&posed), expected, "at {millis}");
+        if millis == 0 {
+            // B, the larger, takes the first slot and the first pose.
+            assert_eq!(posed.draw_of(2), Some(FIRST));
+        }
+    }
 }
