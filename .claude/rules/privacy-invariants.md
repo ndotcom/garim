@@ -14,7 +14,7 @@ that weakens one needs an ADR and explicit user approval.
   inner corners of the eyes, more often at a raised chin), or by a blur
   over its region, or the
   picture stands on a frame in which it was masked or blurred. One limit
-  of this style was accepted by the maintainer on 2026-12-08 ("멈춰도
+  of this style was accepted by the maintainer on 2026-12-07 ("멈춰도
   괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can
   leave the nose uncovered. Such a frame is drawn so; it may stand for up
   to 11 seconds when that face is the only masked one and 1 second
