@@ -35,7 +35,7 @@
 //!   whether the detector's nose point and two mouth-corner points of this
 //!   frame each lie in a pixel that the mask, placed by the pose fitted to
 //!   the landmarks, covers fully. Neither gate checks the eyes (the
-//!   maintainer, 2026-12-08); what the trust test does not see is listed on
+//!   maintainer, 2026-12-07); what the trust test does not see is listed on
 //!   `MaskShape::covers`.
 //!
 //! What the five-point measure does not see (ADR-0004's amendment;
