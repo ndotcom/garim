@@ -50,15 +50,19 @@ paths:
   call with the "open" verb through `windows-sys`, with the COM
   initialise and uninitialise calls around it, on a short-lived thread
   of its own, for an address from a closed list of constants in the
-  binary (the camera-privacy settings page, the homepage, `mailto:` the
-  e-mail address) and never one built from input or read from a file
-  (issue #220); and the same module may tell the user that the window
-  cannot be opened: one `MessageBoxW` call through `windows-sys`, on the
-  main thread, once, when the drawing surface cannot be made, with a
-  title and a text that are fixed strings from the translations (nothing
-  is formatted into them), after which the process exits as it did
-  (issue #262); and only after two read-only calls have said that the
-  process's window station is visible (`GetProcessWindowStation`, then
+  binary (the camera-privacy settings page, the System Settings pane of
+  the camera extension's switch, the homepage, `mailto:` the e-mail
+  address, the GitHub releases page
+  `https://github.com/ndotcom/garim/releases/latest`; the second and the
+  last added on the maintainer's word of 2026-12-08, "응", ADR-0007) and
+  never one built from input or read from a file (issue #220); and the
+  same module may tell the user that the window cannot be opened: one
+  `MessageBoxW` call through `windows-sys`, on the main thread, once,
+  when the drawing surface cannot be made, with a title and a text that
+  are fixed strings from the translations (nothing is formatted into
+  them), after which the process exits as it did (issue #262); and only
+  after two read-only calls have said that the process's window station
+  is visible (`GetProcessWindowStation`, then
   `GetUserObjectInformationW` with `UOI_FLAGS`, the bit `WSF_VISIBLE`):
   when the query fails or the bit is clear no box is shown, so a process
   with no desktop anyone sees (a service session, an SSH log-in) never
