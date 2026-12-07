@@ -40,8 +40,10 @@
 //!   which every draw overwrites before reading: after a call, a refused
 //!   one too, the [`MaskSlot`] holds the posed and snapped vertices, the
 //!   camera-space positions (from which the pose could be recovered), the
-//!   turned normals and tangents, the cords and the set-up triangles until
-//!   it is next prepared or cleared ([`MaskSlot::clear`], which the frame
+//!   turned normals and tangents, the cords and the set-up triangles, and
+//!   the [`MaskStrip`] holds each sub-sample's camera-space depth and
+//!   triangle of the last band drawn, until they are next written or
+//!   cleared ([`MaskSlot::clear`], [`MaskStrip::clear`], which the frame
 //!   cover calls on a new capture generation and when it is told to forget
 //!   poses; ADR-0025).
 
@@ -305,13 +307,13 @@ impl MaskSlot {
         self.set_up.fill(SetUp::default());
     }
 
-    /// Whether every buffer this module can compare holds the value `new`
-    /// made it with. The snapped vertices and the set-up triangles have no
-    /// equality outside `mask_geometry`, so they are not compared.
+    /// Whether every buffer holds the value `new` made it with.
     #[cfg(test)]
     pub(crate) fn is_clear(&self) -> bool {
         let zero = |v: &[[f32; 3]]| v.iter().flatten().all(|c| c.to_bits() == 0);
-        self.facing.iter().all(|f| *f == Facing::default())
+        self.vertices.iter().all(Snapped::is_default)
+            && self.set_up.iter().all(SetUp::is_default)
+            && self.facing.iter().all(|f| *f == Facing::default())
             && zero(&self.normals)
             && zero(&self.tangents)
             && zero(&self.camera)
@@ -327,6 +329,20 @@ pub(crate) struct MaskStrip {
 }
 
 impl MaskStrip {
+    /// Writes every sample back to [`Sample::NONE`], the value `new` made
+    /// it with, so no depth or triangle of a drawn mask stays. `size` is the
+    /// frame size the strip was built for, not drawn from a pose, and
+    /// stays. Allocates nothing.
+    pub(crate) fn clear(&mut self) {
+        self.samples.fill(Sample::NONE);
+    }
+
+    /// Whether every sample is [`Sample::NONE`], the value `new` made.
+    #[cfg(test)]
+    pub(crate) fn is_clear(&self) -> bool {
+        self.samples.iter().all(|s| s.is_none())
+    }
+
     /// `None` when the strip's size overflows.
     pub(crate) fn new(size: FrameSize) -> Option<Self> {
         let width = usize::try_from(size.width()).ok()?;

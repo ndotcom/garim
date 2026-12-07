@@ -527,7 +527,7 @@ fn masked_plan(
 #[test]
 fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
     use garim_core::Cover;
-    use garim_render::hooks::sliver_shape;
+    use garim_render::hooks::{sliver_shape, too_much_work_shape};
     let size = FrameSize::new(320, 180).unwrap();
     let camera = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
     let mut out = FrameBuffer::new(PixelFormat::Bgra8, size).unwrap();
@@ -610,4 +610,22 @@ fn frame_cover_with_two_masks_allocates_nothing_per_frame() {
         slivers.forget_mask_poses();
     });
     assert_eq!(counted, 0, "the redraw");
+    // Refused masks, each drawn as its region's blur: outside the frame
+    // and behind the camera on the dental shape, and the work cap on
+    // `hooks::too_much_work_shape`.
+    let outside = masked_plan(first, &[(left, Slot::First, at(500.0, 1.0, -40.0))], &[]);
+    let behind = masked_plan(first, &[(left, Slot::First, at(0.0, 1.0, 10.0))], &[]);
+    let mut too_much = FrameCover::new(size, hold, artwork())
+        .unwrap()
+        .with_mask(too_much_work_shape())
+        .unwrap();
+    let capped = masked_plan(first, &[(left, Slot::First, at(0.0, 1.0, -20.0))], &[]);
+    let counted = allocations_in(|| {
+        run_cover(&mut cover, first, &outside, out.frame_mut()).unwrap();
+        run_cover(&mut cover, first, &behind, out.frame_mut()).unwrap();
+        cover.forget_mask_poses();
+        run_cover(&mut too_much, first, &capped, out.frame_mut()).unwrap();
+        too_much.forget_mask_poses();
+    });
+    assert_eq!(counted, 0, "the refused masks");
 }

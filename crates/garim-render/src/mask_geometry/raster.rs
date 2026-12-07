@@ -71,6 +71,13 @@ impl Sample {
         Sample { depth, triangle }
     }
 
+    /// Whether it is [`Sample::NONE`] bit for bit, for the tests that a
+    /// cleared strip keeps nothing.
+    #[cfg(test)]
+    pub(crate) fn is_none(self) -> bool {
+        self.depth.to_bits() == 0 && self.triangle == u32::MAX
+    }
+
     /// A sample that only records a depth (or none), for a pixel already
     /// resolved.
     pub(crate) fn holding(depth: Option<f32>) -> Sample {
@@ -127,6 +134,15 @@ impl PixelBox {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SetUp {
     triangle: Option<(Triangle, PixelBox)>,
+}
+
+impl SetUp {
+    /// Whether it holds `Default`'s value (no triangle), for the tests that
+    /// a cleared mask slot keeps nothing.
+    #[cfg(test)]
+    pub(crate) fn is_default(&self) -> bool {
+        self.triangle.is_none()
+    }
 }
 
 /// What the raster found at one pixel with coverage: how many sub-samples

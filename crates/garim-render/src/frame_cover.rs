@@ -322,7 +322,10 @@ impl FrameCover {
         }
         // Taken out for the draw, so that the prepared masks (borrowing its
         // slots) and `self`'s other buffers can be used together; put back
-        // on every return.
+        // on every return, an `Err` included. A panic between the take and
+        // the put-back leaves the cover without masks: every later `Mask`
+        // region is blurred, which is safe (and the app rebuilds a cover
+        // after a panic).
         let mut drawing = self.masks.take();
         let drawn = self.draw_held(drawing.as_mut(), input, out);
         self.masks = drawing;
@@ -806,9 +809,10 @@ mod tests {
         plan
     }
 
+    /// Whether the slots and the strip hold nothing drawn from a pose.
     fn slots_clear(cover: &FrameCover) -> bool {
         let drawing = cover.masks.as_ref().unwrap();
-        drawing.slots.iter().all(MaskSlot::is_clear)
+        drawing.slots.iter().all(MaskSlot::is_clear) && drawing.strip.is_clear()
     }
 
     /// Draws a masked frame of generation `generation` (it must draw a
@@ -822,7 +826,15 @@ mod tests {
         );
         let mut out = garim_core::FrameBuffer::new(PixelFormat::Bgra8, dental_size()).unwrap();
         run_cover(cover, frame, &masked_plan(frame, true), out.frame_mut()).unwrap();
-        assert!(!slots_clear(cover), "no mask was prepared");
+        let drawing = cover.masks.as_ref().unwrap();
+        assert!(
+            !drawing.slots.iter().all(MaskSlot::is_clear),
+            "no mask was prepared"
+        );
+        assert!(
+            !drawing.strip.is_clear(),
+            "no mask was drawn into the strip"
+        );
     }
 
     /// A mask drawn in generation A; a frame of generation B with no
@@ -918,6 +930,26 @@ mod tests {
         assert!(!output.blurred_instead_of_mask());
         let (bytes, _) = output.plane();
         assert!(bytes.chunks(4).all(|px| px == [0x80, 0x80, 0x80, 0xFF]));
+        // The mask drawing was put back after the error: with a strip of
+        // the right size again, the next posed frame is drawn masked.
+        if let Some(drawing) = cover.masks.as_mut() {
+            drawing.strip = crate::mask_draw::MaskStrip::new(dental_size()).unwrap();
+        }
+        let next = camera.frame(fixed_generation(1), 1, time);
+        let plan = masked_plan(next, true);
+        let output = compose(
+            next,
+            &plan,
+            &PolicyConfig::default(),
+            &mut cover,
+            OutputLoan::new(slot.frame_mut()),
+        );
+        assert_eq!(output.fallback(), None);
+        assert!(
+            !output.blurred_instead_of_mask(),
+            "the cover lost its masks after the error"
+        );
+        assert!(!slots_clear(&cover), "no mask drawn after the error");
     }
 
     #[test]

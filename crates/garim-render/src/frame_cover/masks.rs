@@ -6,11 +6,14 @@
 //!
 //! Invariants:
 //! - A pose is read only through `CoverInput::mask_pose`, for its own
-//!   frame, and never kept. The slots hold the posed vertices, from which
-//!   a pose could be recovered: they are zeroed on the first frame of a
-//!   capture generation the cover has not drawn, and by
+//!   frame, and never kept. The slots hold the posed vertices and the
+//!   strip each sub-sample's camera-space depth and triangle, from either
+//!   of which a pose could be recovered: both are zeroed on the first
+//!   frame of a capture generation the cover has not drawn, and by
 //!   [`MaskDrawing::forget`] whenever a mask was prepared since they were
-//!   last zeroed. Zeroing allocates nothing.
+//!   last zeroed (the strip is drawn into only after a prepare). Zeroing
+//!   allocates nothing. The prepared masks and the redraw's marks live in
+//!   one draw's stack frame and are gone when it returns.
 //! - Masks are drawn far to near by the plan's cover-region AREA, the
 //!   smaller first, the first slot first on equal areas. "Far to near" is
 //!   the principle three.js draws transparent items by
@@ -56,19 +59,20 @@ impl MaskDrawing {
         })
     }
 
-    /// Zeroes both slots when a mask was prepared since they were last
-    /// zeroed.
+    /// Zeroes both slots and the strip when a mask was prepared since they
+    /// were last zeroed.
     pub(super) fn forget(&mut self) {
         if self.dirty {
             for slot in &mut self.slots {
                 slot.clear();
             }
+            self.strip.clear();
             self.dirty = false;
         }
     }
 
     /// Called with every frame `cover` gets: the first frame of a
-    /// generation not drawn before zeroes the slots.
+    /// generation not drawn before zeroes the slots and the strip.
     pub(super) fn begin(&mut self, generation: CaptureGeneration) {
         if self.generation != Some(generation) {
             self.forget();
@@ -114,7 +118,9 @@ fn first_region_of(regions: &[CoverRegion], slot: Slot) -> Option<(usize, &Cover
         .find(|(_, r)| r.draw() == RegionDraw::Mask(slot))
 }
 
-/// The region's rectangle's area in the plan (clipped to the frame).
+/// The area of the region's rectangle as the plan holds it, which
+/// `CoverPlan::push` has already clipped to the frame: a face cut by the
+/// frame's edge counts only its part inside.
 fn area(region: &CoverRegion) -> u64 {
     let rect = region.rect();
     u64::from(rect.width) * u64::from(rect.height)
