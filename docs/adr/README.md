@@ -30,3 +30,4 @@ the `/adr` skill.
 | [0022](0022-linux-virtual-camera-on-v4l2loopback.md) | The Linux virtual camera is a v4l2loopback device the host writes, held by a small helper when the host is not running | accepted |
 | [0023](0023-the-loop-composes-and-previews-where-no-virtual-camera-is-fed.md) | Where no virtual camera is being fed, the loop still composes and previews | accepted |
 | [0024](0024-a-landmark-model-converted-by-garim-and-mediapipes-pose-solver.md) | A face landmark model converted by Garim from Google's Face Landmarker, and MediaPipe's pose solver ported to Rust | accepted |
+| [0025](0025-the-health-mask-is-a-rigid-3d-mesh-placed-by-the-heads-pose.md) | The health mask is a rigid 3D mesh derived from MediaPipe's canonical face, placed by the head's pose and drawn on the CPU | proposed |
