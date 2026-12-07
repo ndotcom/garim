@@ -10,7 +10,9 @@ that weakens one needs an ADR and explicit user approval.
   style (ADR-0004's amendment of 2026-12-05, approved that day) a found
   face is covered by its mask (nose and mouth, and the chin down to the
   mask's lower edge, which may leave the chin's lower end uncovered; the
-  eyes stay visible by design), or by a blur over its region, or the
+  eyes are left uncovered, though the mask's upper edge can cover the
+  inner corners of the eyes, more often at a raised chin), or by a blur
+  over its region, or the
   picture stands on a frame in which it was masked or blurred. One limit
   of this style was accepted by the maintainer on 2026-12-08 ("멈춰도
   괜찮아 얼마나 있다고"; ADR-0025): a mask kept on a turned face can

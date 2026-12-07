@@ -14,8 +14,10 @@ open (the preview), and sleeps afterwards.
 1. **The cover does not come off by accident** (ADR-0004). While a face is
    found it is covered; under the health-mask style that means its mask
    (nose and mouth, and the chin down to the mask's lower edge, which may
-   leave the chin's lower end uncovered; the eyes stay visible by
-   design), or a blur over its region, or the picture standing on a
+   leave the chin's lower end uncovered; the eyes are left uncovered,
+   though the mask's upper edge can cover the inner corners of the eyes,
+   more often at a raised chin), or a blur over its region, or the
+   picture standing on a
    frame in which it was masked or blurred; a mask kept on a turned face
    can leave the nose uncovered; such a frame may stand for up to 11
    seconds (1 second beside other masked faces) or be held for up to 60
