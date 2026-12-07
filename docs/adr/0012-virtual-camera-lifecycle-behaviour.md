@@ -742,3 +742,35 @@ keeps the loop, bounded by the unknown's bound.
 Not measured. A native meeting application that stops and reopens the
 same camera by itself (starting a recording, an effect); FaceTime in a
 call; Zoom and Teams; standby and wake; real Windows hardware.
+
+## Amendment, 2026-12-08: when the host asks for the camera extension
+
+Entered by the coordinator on 2026-12-08 while the macOS lane's design
+red team is still open; a later change of substance amends this again.
+The wording is to be reviewed by the maintainer.
+
+- **The read at launch.** A host started with a window reads the camera
+  extension's state at launch. The read raises no prompt and is bounded
+  at 5 s.
+- **Who submits the activation request.** The host submits it without a
+  click only when a switched-on copy of the extension exists and the
+  host runs from `/Applications`: that is the update path, as OBS,
+  ptpwebcam and Apple's guide do. Otherwise the request is submitted by
+  the user's button, as VCam and ldenoue do. A start without a window
+  never submits it.
+- **No device call before the answer.** Until the read and the request
+  have answered (bounded at 5 s for the read and 5 s for the request;
+  the answers measured on macOS 26.6.2 came within 0.14 s), the loop's
+  source makes no Core Media I/O or AVFoundation device call, so the
+  process's first look at the devices meets the device the request left
+  in place. DuckDuckGo and Mozilla VPN also wait for the request's
+  answer before they use their extension. Measured on 2026-12-08: a
+  process that had listed devices before its request did not see the
+  replaced camera within 10 s; one that had not, saw it after 2 to 3 s.
+  No new approval prompt appeared on a replacement.
+- **Replacing an installed copy.** The replacement callback answers
+  "replace" when the version strings differ and "cancel" when they are
+  equal, so two builds of one version do not replace each other; a fix
+  needs a new version.
+- **Record.** The measurement's record is the macOS lane's hands-on note
+  of 2026-12-08.

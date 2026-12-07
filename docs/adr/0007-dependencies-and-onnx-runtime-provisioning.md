@@ -419,3 +419,28 @@ builds the opener): Chromium calls `ShellExecuteA` and Electron
 reason: such calls "can block for an unbounded amount of time inside
 the OS"); Garim calls `ShellExecuteW`, the same family; Chromium,
 Signal, OBS and Firefox open the same settings pages by address.
+
+## Amendment, 2026-12-08: two more addresses, and the macOS host's system-extension binding
+
+- **Two addresses join the closed list.** The address opener's list
+  (the amendment of 2026-12-02 above, and the fifth `unsafe` exception
+  of `.claude/rules/rust.md`) gains two constants: the System Settings
+  pane of the camera extension's switch, and the GitHub releases page
+  `https://github.com/ndotcom/garim/releases/latest`. The list is then
+  the camera-privacy settings page, the System Settings pane of the
+  camera extension's switch, the homepage, `mailto:` the e-mail address
+  and the GitHub releases page. Both are constants in the binary, as
+  before; nothing is built from input or read from a file. Approved by
+  the maintainer on 2026-12-08: asked whether `rust.md`'s closed list of
+  addresses the app may open may gain these two, they answered "응".
+- **A dependency for the macOS host.** `objc2-system-extensions` 0.3.2
+  (`std`, `dispatch2`), macOS, `garim-vcam`: the host's read of the
+  camera extension's state and its activation request; `garim-vcam`
+  uses `objc2` and `objc2-foundation` directly (already listed for
+  capture). Licence as its metadata states (Zlib OR Apache-2.0 OR MIT),
+  audited on the pull request that adds it; `cargo deny` green with no
+  `deny.toml` change. Precedents: three Rust programs submit the
+  activation request with this crate (videorc, streamlib, DefGuard);
+  the details are in the macOS lane's design. Self-approved by the
+  coordinator under the maintainer's delegation of 2026-12-02 and listed
+  for the maintainer.
