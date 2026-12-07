@@ -301,7 +301,7 @@ impl ReadingSource {
             || Ok(NoFaces),
             // The hold is off in these tests, so this is never called.
             || -> Result<garim_vision::Landmarker, StageError> { Err(FATAL) },
-            pipeline::MaskReady,
+            pipeline::MaskReady::dental(),
             |_| Ok(Grey),
             settings,
             // Tests here read `composed_frames` growing as "a new frame was
