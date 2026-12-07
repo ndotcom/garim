@@ -29,16 +29,27 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
 ## Model weights (`models/`)
 - Bundled in phases 0 to 2: YuNet only (MIT model / Apache-2.0 zoo;
   ADR-0006). Planned for phase 4, each added under the rule below:
-  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter, canonical
-  face model; Apache-2.0, with NOTICE where upstream has one) and RVM
-  (GPL-3.0 code and weights; selected at runtime only when a GPU execution
-  provider exists, CPU uses Selfie Segmenter). Each lives in `models/<name>/` with `LICENSE`,
+  MediaPipe assets (Face Landmarker, BlazePose, Selfie Segmenter;
+  Apache-2.0, with NOTICE where upstream has one) and RVM (GPL-3.0 code
+  and weights; selected at runtime only when a GPU execution provider
+  exists, CPU uses Selfie Segmenter); MediaPipe's canonical face model is
+  not a model under `models/`: what the product needs of it is Rust
+  constants (`canonical.rs`), and its file is committed unmodified beside
+  the health mask's generated outputs under `assets/covers/health-mask/`
+  (ADR-0025). Each lives in `models/<name>/` with `LICENSE`,
   `NOTICE` (if upstream has one), `MODEL_CARD.md` and a SHA-256 in
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
   GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that
   risk is recorded in ADR-0006 and in its `MODEL_CARD.md`. A
   "MediaPipe-only" build without YuNet and RVM is deferred and decided
   again with the first MediaPipe asset bundled.
+- Canonical data from an Apache-2.0 MediaPipe asset that the product
+  needs as constants is kept in Rust source with the upstream header and
+  a change line, as `crates/garim-vision/src/pose/canonical.rs`
+  (ADR-0025); `models/<name>/` is for weights loaded at run time; an
+  upstream file that only a generator reads is committed unmodified
+  beside the generator's outputs, with the licence text, not under
+  `models/`.
 - Never bundle: InsightFace/SCRFD weights (non-commercial), Ultralytics YOLO
   (AGPL-3.0; GPLv3 §13 would attach AGPL terms, prefer pure-GPL weights such
   as deepcam-cn/yolov5-face), CrowdHuman-trained heads (non-commercial),
