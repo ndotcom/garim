@@ -295,7 +295,7 @@ maintainer's word of 2026-12-02 to proceed; to be reviewed by them.
 Messages about the picture go in the strip on the preview, never in a
 banner that pushes the layout down.
 
-### 4.1 First run: three focused screens in the same window
+### 4.1 First run: two focused screens and one sentence, in the same window
 
 Until setup is done the window shows a setup view in steps 1 and 2,
 instead of the preview and the controls; step 3 is one sentence in the
@@ -346,7 +346,7 @@ under the maintainer's delegation; wording to be reviewed by them):
   (ADR-0009, ADR-0019, ADR-0021; section 10 item 6), and nothing in the
   app installs it. If Garim Camera is missing later the view says to
   install Garim again. Step 2 is absent on Linux with PipeWire too.
-  Without step 2 the progress bar has two segments.
+  Without step 2 there is one screen and no progress bar.
 - Steps 1 and 2 are required and replace the preview and the controls;
   the top bar keeps Settings and Close.
 - Step 3 is optional and replaces nothing. It is one sentence in the
