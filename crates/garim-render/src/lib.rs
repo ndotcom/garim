@@ -17,6 +17,8 @@ use thiserror as _;
 mod artwork;
 mod blur;
 mod frame_cover;
+#[cfg(feature = "test-hooks")]
+pub mod hooks;
 mod kept;
 mod mask_geometry;
 mod mosaic;
@@ -27,5 +29,6 @@ mod whole_frame;
 
 pub use artwork::{Artwork, CoverArtwork};
 pub use frame_cover::FrameCover;
+pub use mask_geometry::{MaskShape, MaskTestPoints};
 pub use settings::{Bgr, EmojiChoice, MosaicSize, RenderSettings};
 pub use whole_frame::{CoverPicture, FittedPicture};

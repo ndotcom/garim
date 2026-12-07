@@ -1520,3 +1520,302 @@ proptest! {
         }
     }
 }
+
+// --- the trust test (MaskShape::covers) ---
+
+/// A shape over meshes leaked for the test's lifetime (a shape holds
+/// `'static` slices, as the compiled asset's are).
+fn leaked_shape(
+    positions: Vec<[f32; 3]>,
+    triangles: Vec<[u16; 3]>,
+    proxy: HeadProxy,
+) -> Option<MaskShape> {
+    let mesh = MaskMesh::new(Vec::leak(positions), Vec::leak(triangles))?;
+    MaskShape::new(mesh, proxy)
+}
+
+/// The quad scaled to a 10 cm square, wound as `triangles`.
+fn square(triangles: [[u16; 3]; 2], proxy: HeadProxy) -> MaskShape {
+    let positions = QUAD.iter().map(|p| p.map(|v| v * 5.0)).collect();
+    leaked_shape(positions, triangles.to_vec(), proxy).unwrap()
+}
+
+/// The square, front-facing, with a proxy no ray meets.
+fn front_square() -> MaskShape {
+    square(QUAD_CCW, far_proxy())
+}
+
+fn test_points(nose_tip: [f32; 2], mouth_right: [f32; 2], mouth_left: [f32; 2]) -> MaskTestPoints {
+    MaskTestPoints {
+        nose_tip,
+        mouth_right,
+        mouth_left,
+    }
+}
+
+/// The square at 50 cm spans about 59 px either side of the frame's
+/// centre; these lie well inside it.
+const NOSE: [f32; 2] = [640.0, 350.0];
+const MOUTH_RIGHT: [f32; 2] = [620.0, 380.0];
+const MOUTH_LEFT: [f32; 2] = [660.0, 380.0];
+/// A point far outside the square, inside the frame.
+const OUTSIDE: [f32; 2] = [100.0, 100.0];
+
+fn inside_points() -> MaskTestPoints {
+    test_points(NOSE, MOUTH_RIGHT, MOUTH_LEFT)
+}
+
+fn centred() -> FacePose {
+    at([0.0, 0.0, -50.0])
+}
+
+/// Fails if `covers` refuses a mask that fully covers all three points.
+#[test]
+fn covers_when_nose_and_mouth_are_under_the_mask() {
+    assert!(front_square().covers(&centred(), hd(), &inside_points()));
+}
+
+/// Fails if the nose tip is not checked (each point is moved out alone).
+#[test]
+fn refuses_when_the_nose_tip_is_outside() {
+    let points = test_points(OUTSIDE, MOUTH_RIGHT, MOUTH_LEFT);
+    assert!(!front_square().covers(&centred(), hd(), &points));
+}
+
+/// Fails if the right mouth corner is not checked, or `any` is used.
+#[test]
+fn refuses_when_the_right_mouth_corner_is_outside() {
+    let points = test_points(NOSE, OUTSIDE, MOUTH_LEFT);
+    assert!(!front_square().covers(&centred(), hd(), &points));
+}
+
+/// Fails if the left mouth corner is not checked, or `any` is used.
+#[test]
+fn refuses_when_the_left_mouth_corner_is_outside() {
+    let points = test_points(NOSE, MOUTH_RIGHT, OUTSIDE);
+    assert!(!front_square().covers(&centred(), hd(), &points));
+}
+
+/// The square moved sideways in steps of 1/200 cm (about 1/17 px) until a
+/// pixel of row 360 on its left edge has exactly three sub-samples drawn
+/// and the pixel to its right all four: that pose and the first pixel.
+fn pose_with_a_pixel_one_sub_sample_short() -> (FacePose, i32) {
+    let positions: Vec<[f32; 3]> = QUAD.iter().map(|p| p.map(|v| v * 5.0)).collect();
+    for step in 0..64 {
+        let pose = at([step as f32 * 0.005, 0.0, -50.0]);
+        let mut buffers = Buffers::new(4, 2);
+        let mask = posed(
+            &positions,
+            &QUAD_CCW,
+            &pose,
+            &far_proxy(),
+            hd(),
+            &mut buffers,
+        )
+        .unwrap();
+        let short = (560..640)
+            .find(|&x| mask.coverage(pixel(x, 360)) == 3 && mask.coverage(pixel(x + 1, 360)) == 4);
+        if let Some(x) = short {
+            return (pose, x);
+        }
+    }
+    panic!("no pose puts a pixel of row 360 at three sub-samples");
+}
+
+/// Fails if three of four sub-samples (`>= 3`) or any sample counts as
+/// covered.
+#[test]
+fn refuses_when_the_nose_tip_pixel_is_one_sub_sample_short() {
+    let (pose, x) = pose_with_a_pixel_one_sub_sample_short();
+    let points = test_points([x as f32, 360.0], MOUTH_RIGHT, MOUTH_LEFT);
+    assert!(!front_square().covers(&pose, hd(), &points));
+    // 0.4 px right of that pixel's centre is still that pixel.
+    let points = test_points([x as f32 + 0.4, 360.0], MOUTH_RIGHT, MOUTH_LEFT);
+    assert!(!front_square().covers(&pose, hd(), &points));
+}
+
+/// Fails if a fully drawn pixel is refused, or the point's pixel is taken
+/// by `floor` instead of `round` (0.4 px left of the pixel's centre).
+#[test]
+fn covers_when_the_nose_tip_pixel_is_drawn_at_all_four() {
+    let (pose, x) = pose_with_a_pixel_one_sub_sample_short();
+    for nose_x in [x as f32 + 1.0, x as f32 + 0.6] {
+        let points = test_points([nose_x, 360.0], MOUTH_RIGHT, MOUTH_LEFT);
+        assert!(front_square().covers(&pose, hd(), &points), "{nose_x}");
+    }
+}
+
+/// Fails if a pose `pose_mask` refuses (the mesh behind the camera) is
+/// answered true.
+#[test]
+fn refuses_a_pose_the_mesh_cannot_be_placed_by() {
+    let shape = front_square();
+    for z in [0.0, 10.0] {
+        assert!(
+            !shape.covers(&at([0.0, 0.0, z]), hd(), &inside_points()),
+            "{z}"
+        );
+    }
+    // All four vertices 0.5 cm away: nearer than the near plane (1 cm).
+    assert!(!shape.covers(&at([0.0, 0.0, -0.5]), hd(), &inside_points()));
+}
+
+/// Fails if a frame `pose_mask` refuses for its size is answered true.
+#[test]
+fn refuses_in_a_frame_wider_than_two_to_the_twenty_two() {
+    let shape = front_square();
+    let pose = centred();
+    // The projection's centre moves with the frame, so the points sit
+    // around the frame's centre; the control one pixel smaller passes.
+    let around = |x: f32, y: f32| test_points([x, y], [x - 20.0, y + 30.0], [x + 20.0, y + 30.0]);
+    for side in [(1 << 22) + 1, 1 << 22] {
+        let middle = side as f32 / 2.0;
+        let wide = shape.covers(&pose, size(side, 720), &around(middle, 360.0));
+        let tall = shape.covers(&pose, size(1280, side), &around(640.0, middle));
+        assert_eq!((wide, tall), (side == 1 << 22, side == 1 << 22), "{side}");
+    }
+}
+
+/// Fails if a non-finite point is answered true, or panics.
+#[test]
+fn refuses_a_non_finite_point() {
+    let shape = front_square();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for which in 0..3 {
+            let mut all = [NOSE, MOUTH_RIGHT, MOUTH_LEFT];
+            all[which][which % 2] = bad;
+            let points = test_points(all[0], all[1], all[2]);
+            assert!(!shape.covers(&centred(), hd(), &points), "{bad} at {which}");
+        }
+    }
+}
+
+/// Fails if a point whose pixel lies outside the frame counts as covered:
+/// the square here covers every pixel of the frame.
+#[test]
+fn refuses_a_nose_tip_outside_the_frame() {
+    let positions = QUAD.iter().map(|p| p.map(|v| v * 100.0)).collect();
+    let shape = leaked_shape(positions, QUAD_CCW.to_vec(), far_proxy()).unwrap();
+    let corners = (MOUTH_RIGHT, MOUTH_LEFT);
+    assert!(shape.covers(
+        &centred(),
+        hd(),
+        &test_points([0.0, 5.0], corners.0, corners.1)
+    ));
+    for nose in [
+        [-0.6, 5.0],
+        [1279.5, 5.0],
+        [5.0, -0.5],
+        [5.0, 719.5],
+        [3e9, 5.0],
+    ] {
+        let points = test_points(nose, corners.0, corners.1);
+        assert!(!shape.covers(&centred(), hd(), &points), "{nose:?}");
+    }
+}
+
+/// Fails if the head proxy is ignored: the square seen from behind, with
+/// the proxy in front of it, hides the nose; with the proxy far away it
+/// covers it.
+#[test]
+fn a_mask_hidden_by_the_proxy_does_not_cover_the_nose() {
+    let shown = square(QUAD_CW, far_proxy());
+    assert!(shown.covers(&centred(), hd(), &inside_points()));
+    let hidden = square(QUAD_CW, proxy_in_camera([0.0, 0.0, -30.0], [5.0; 3]));
+    assert!(!hidden.covers(&centred(), hd(), &inside_points()));
+}
+
+/// Fails if `MaskShape::new` takes a mesh larger than the trust test's
+/// stack buffers, or refuses one that fits; vertices and triangles apart.
+#[test]
+fn shape_new_refuses_a_mesh_above_the_caps() {
+    let shape = |vertices: usize, triangles: usize| {
+        let positions = vec![[0.0, 0.0, 0.0]; vertices];
+        leaked_shape(positions, vec![[0, 1, 2]; triangles], far_proxy())
+    };
+    assert!(shape(4096, 1).is_some());
+    assert!(shape(4097, 1).is_none());
+    assert!(shape(3, 8192).is_some());
+    assert!(shape(3, 8193).is_none());
+}
+
+/// The two vectors `gram_schmidt` turns into a rotation: any rotation, or
+/// (twice as often) one within about 25 degrees of facing the camera, so
+/// that the mesh is often seen from the front.
+fn rotation_vectors() -> impl Strategy<Value = ([f32; 3], [f32; 3])> {
+    let any = prop::array::uniform3(-1.0_f32..1.0);
+    let small = prop::array::uniform3(-0.4_f32..0.4);
+    prop_oneof![
+        1 => (any.clone(), any),
+        2 => (small.clone(), small).prop_map(|(a, b)| {
+            ([1.0 + a[0], a[1], a[2]], [b[0], 1.0 + b[1], b[2]])
+        }),
+    ]
+}
+
+/// A vertex of `bent_grid` and an offset in pixels: an interior vertex
+/// within 1.5 px (twice as often), or any vertex within 3 px (the outline).
+fn near_vertex() -> impl Strategy<Value = (usize, f32, f32)> {
+    let interior = prop::sample::select(vec![6_usize, 7, 8, 11, 12, 13, 16, 17, 18]);
+    prop_oneof![
+        2 => (interior, -1.5_f32..1.5, -1.5_f32..1.5),
+        1 => (0_usize..25, -3.0_f32..3.0, -3.0_f32..3.0),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Fails if `covers` answers anything but "each point is finite, its
+    /// rounded pixel lies in the frame and `coverage` counts all four
+    /// sub-samples there" on the same posed mask (the expectation reads
+    /// `coverage`, not `opaque_at`, which `covers` calls), as an
+    /// implementation that ignores a point, or takes three of four
+    /// sub-samples, would. The generator gives both answers: 237 of 640
+    /// cases passed (37 %; `PROPTEST_RNG_SEED` 1 to 10, 2026-12-07). Each
+    /// point is also pinned separately by
+    /// `refuses_when_the_nose_tip_is_outside`,
+    /// `refuses_when_the_right_mouth_corner_is_outside` and
+    /// `refuses_when_the_left_mouth_corner_is_outside`.
+    #[test]
+    fn covers_is_full_coverage_of_all_three_pixels_on_random_poses(
+        (u, v) in rotation_vectors(),
+        t in (-10.0_f32..10.0, -10.0_f32..10.0, -120.0_f32..-1.5),
+        scale in 0.5_f32..2.0,
+        (width, height) in prop_oneof![1 => (side(), side()), 2 => Just((1280_u32, 720_u32))],
+        near in prop::array::uniform3(near_vertex()),
+        far in prop::array::uniform3(prop::option::weighted(0.1, (coordinate(), coordinate()))),
+    ) {
+        let rotation = gram_schmidt(u, v);
+        prop_assume!(rotation.is_some());
+        let pose = FacePose::new(rotation.unwrap(), [t.0, t.1, t.2], scale);
+        prop_assume!(pose.is_some());
+        let pose = pose.unwrap();
+        let (positions, triangles) = bent_grid();
+        let real_proxy = || head([0.0, -0.75, -2.5], [7.15, 11.5, 6.9]);
+        let frame = size(width, height);
+        let mut buffers = Buffers::new(positions.len(), triangles.len());
+        let mask = posed(&positions, &triangles, &pose, &real_proxy(), frame, &mut buffers);
+        // Near a posed vertex (reaching the outline), or anywhere.
+        let points: [[f32; 2]; 3] = std::array::from_fn(|i| match (far[i], &mask) {
+            (Some((x, y)), _) => [x, y],
+            (None, Some(mask)) => {
+                let (k, dx, dy) = near[i];
+                let s = mask.vertices[k];
+                [s.x as f32 / 256.0 + dx, s.y as f32 / 256.0 + dy]
+            }
+            (None, None) => [width as f32 / 2.0, height as f32 / 2.0],
+        });
+        let fully_covered = |mask: &PosedMask<'_, '_>, point: [f32; 2]| {
+            let (x, y) = (point[0].round(), point[1].round());
+            let in_frame = x >= 0.0 && y >= 0.0 && x < width as f32 && y < height as f32;
+            in_frame && usize::from(mask.coverage(pixel(x as i32, y as i32))) == SUBSAMPLES.len()
+        };
+        let expected = mask
+            .as_ref()
+            .is_some_and(|mask| points.iter().all(|&p| fully_covered(mask, p)));
+        let shape = leaked_shape(positions.clone(), triangles.clone(), real_proxy()).unwrap();
+        let answer = shape.covers(&pose, frame, &test_points(points[0], points[1], points[2]));
+        prop_assert_eq!(answer, expected, "{:?}", points);
+    }
+}

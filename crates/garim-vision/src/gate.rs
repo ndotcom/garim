@@ -29,12 +29,17 @@
 //!   45 keeps none; of the frames masked under turn bounds of 55 / 48.44
 //!   between 38 and 55 degrees of read yaw, about half lose the mask.
 //! - A deeply turned face whose pose reads under the keep bound passes.
-//! - It does not test whether the nose and mouth lie inside the mask's
-//!   outline and the eyes outside: that test is added later (ADR-0004's
-//!   amendment).
+//! - It does not test whether the nose and mouth lie under the mask: that
+//!   trust test is `garim-render`'s `MaskShape::covers` (ADR-0025 section
+//!   4), for `garim-app`'s product gate to compose with this one. It asks
+//!   whether the detector's nose point and two mouth-corner points of this
+//!   frame each lie in a pixel that the mask, placed by the pose fitted to
+//!   the landmarks, covers fully. Neither gate checks the eyes (the
+//!   maintainer, 2026-12-07); what the trust test does not see is listed on
+//!   `MaskShape::covers`.
 //!
-//! What the five-point measure does not see (ADR-0004's amendment, until
-//! ADR-0025 exists). Synthetic misplacements of the landmarks against the
+//! What the five-point measure does not see (ADR-0004's amendment;
+//! ADR-0025 does not restate it). Synthetic misplacements of the landmarks against the
 //! detector's points on good frames of the in-sample study, and the share
 //! of those frames the stand-in still accepts, frontal / turned (measured
 //! with the turn bounds of 55 / 48.44):

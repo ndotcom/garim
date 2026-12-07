@@ -1570,6 +1570,7 @@ version = "0.0.0"
 dependencies = [
  "criterion",
  "garim-core",
+ "garim-render",
  "insta",
  "proptest",
  "thiserror 2.0.21",

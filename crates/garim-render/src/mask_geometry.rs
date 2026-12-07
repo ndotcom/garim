@@ -20,18 +20,14 @@
 //!   query's per-sample state lives on the stack.
 //! - Pixels follow the landmarks' convention: pixel k's centre is at k, so
 //!   a rasteriser samples at k (plus [`SUBSAMPLES`]), not at k + 0.5.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "first callers: the mask's rasteriser and the mask-ready gate's inside test"
-    )
-)]
 
 use garim_core::{CAMERA_TAN_HALF_FOV, FacePose, FrameSize, PixelPoint, project};
 
+mod shape;
 #[cfg(test)]
 mod tests;
+
+pub use shape::{MaskShape, MaskTestPoints};
 
 /// The sub-samples of a pixel, in 1/256 pixel from the pixel's CENTRE: the
 /// 4x rotated grid (Vulkan's standard locations (6,2), (14,6), (2,10),
@@ -58,6 +54,13 @@ pub(crate) struct MaskMesh<'a> {
 
 impl<'a> MaskMesh<'a> {
     /// `None` when a triangle names a vertex that `positions` lacks.
+    #[cfg_attr(
+        not(any(test, feature = "test-hooks")),
+        expect(
+            dead_code,
+            reason = "first caller: `MaskShape::dental()`, with the dental asset"
+        )
+    )]
     pub(crate) fn new(positions: &'a [[f32; 3]], triangles: &'a [[u16; 3]]) -> Option<Self> {
         let in_range = triangles
             .iter()
@@ -82,6 +85,13 @@ impl HeadProxy {
     /// `None` unless every number is finite and every radius is positive:
     /// a zero or non-finite radius would turn the hiding of back faces off
     /// without a sign.
+    #[cfg_attr(
+        not(any(test, feature = "test-hooks")),
+        expect(
+            dead_code,
+            reason = "first caller: `MaskShape::dental()`, with the dental asset"
+        )
+    )]
     pub(crate) fn new(centre: [f32; 3], radii: [f32; 3]) -> Option<Self> {
         let valid =
             centre.iter().all(|v| v.is_finite()) && radii.iter().all(|&r| r.is_finite() && r > 0.0);
@@ -355,6 +365,10 @@ impl<'m, 'b> PosedMask<'m, 'b> {
     /// How many of `pixel`'s sub-samples the mask is drawn at
     /// (0..=SUBSAMPLES.len()); 0 for a pixel outside the frame. The
     /// rasteriser's alpha is this over SUBSAMPLES.len().
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first caller: the mask's rasteriser (D5)")
+    )]
     pub(crate) fn coverage(&self, pixel: PixelPoint) -> u8 {
         if !self.in_frame(pixel) {
             return 0;
@@ -434,6 +448,10 @@ impl<'m, 'b> PosedMask<'m, 'b> {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first caller: the mask's rasteriser (D5)")
+    )]
     fn in_frame(&self, pixel: PixelPoint) -> bool {
         let (x, y) = (i64::from(pixel.x), i64::from(pixel.y));
         (0..i64::from(self.size.width())).contains(&x)
