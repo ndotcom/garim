@@ -91,7 +91,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         # The same list as TEST_ONLY_FEATURES in crates/garim-core/tests/repo_conventions.rs.
         run: |
-          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-vision:test-hooks; do
+          for spec in garim-core:test-support garim-vcam:fake garim-capture:fake garim-vision:test-hooks garim-render:test-hooks; do
             crate="${spec%%:*}"
             feature="${spec#*:}"
             tree="$(cargo tree --locked --target all -e normal,build -i "$crate" -f '{p} {f}')"

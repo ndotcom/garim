@@ -23,12 +23,12 @@ use garim_core::test_support::{
 };
 use garim_core::{
     CaptureTime, CoverPlan, CoverPolicy, CoverRegion, CoverStyle, FaceLandmarks, FaceLostSetting,
-    FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot,
-    TrackId, WholeFrameFill,
+    FacePose, FrameBuffer, FrameSize, LandmarkPoint, PixelFormat, PixelRect, PolicyOutput,
+    RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
-    RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover,
+    MaskTestPoints, MosaicSize, RenderSettings,
 };
 
 thread_local! {
@@ -417,4 +417,39 @@ fn mask_hold_allocates_nothing() {
         }
     });
     assert_eq!(counted, 0, "the size refusal");
+}
+
+/// `MaskShape::covers`, the mask's trust test, on the synthetic bent grid of
+/// the dental mesh's size (`garim_render::hooks::bent_grid_shape`; the
+/// dental shape itself once its asset exists): a pass, a point outside, a
+/// non-finite point, a pose behind the camera and a frame too wide. Fails
+/// if any of them allocates.
+#[test]
+fn mask_shape_covers_allocates_nothing() {
+    let shape = garim_render::hooks::bent_grid_shape().unwrap();
+    let hd = FrameSize::new(1280, 720).unwrap();
+    let wide = FrameSize::new((1 << 22) + 1, 720).unwrap();
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pose = FacePose::new(identity, [0.0, 0.0, -50.0], 1.0).unwrap();
+    let behind = FacePose::new(identity, [0.0, 0.0, 10.0], 1.0).unwrap();
+    let points = |nose_tip| MaskTestPoints {
+        nose_tip,
+        mouth_right: [615.0, 385.0],
+        mouth_left: [665.0, 385.0],
+    };
+    let inside = points([640.0, 350.0]);
+    assert!(shape.covers(&pose, hd, &inside), "the control must pass");
+    let cases = [
+        (&pose, hd, inside),
+        (&pose, hd, points([10.0, 10.0])),
+        (&pose, hd, points([f32::NAN, 350.0])),
+        (&behind, hd, points([640.0, 350.0])),
+        (&pose, wide, points([640.0, 350.0])),
+    ];
+    for (k, (pose, size, points)) in cases.iter().enumerate() {
+        let counted = allocations_in(|| {
+            black_box(shape.covers(pose, *size, points));
+        });
+        assert_eq!(counted, 0, "case {k}");
+    }
 }

@@ -2,7 +2,8 @@
 //! One criterion group for the render stage: `FrameCover::cover` at 1280x720
 //! for each state and style that costs differently. Synthetic frames only
 //! (`tests/fixtures/SOURCES.md`); the cover is called through
-//! `test_support::run_cover`, without `compose`'s neutral pre-fill.
+//! `test_support::run_cover`, without `compose`'s neutral pre-fill. A second
+//! group, `gate`, times the mask's trust test.
 
 #![expect(
     clippy::unwrap_used,
@@ -22,8 +23,8 @@ use garim_core::{
     LandmarkPoint, PixelFormat, PixelRect, PolicyOutput, RegionDraw, Slot, TrackId, WholeFrameFill,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover, MosaicSize,
-    RenderSettings,
+    Artwork, Bgr, CoverArtwork, CoverPicture, EmojiChoice, FittedPicture, FrameCover,
+    MaskTestPoints, MosaicSize, RenderSettings,
 };
 
 fn size() -> FrameSize {
@@ -361,5 +362,45 @@ fn covers(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, covers, mask_hold);
+/// The trust test's three points for a face placed at `translation` (cm,
+/// no turn): the canonical nose and mouth corners, projected.
+fn face_at(translation: [f32; 3]) -> (garim_core::FacePose, MaskTestPoints) {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let pose = garim_core::FacePose::new(identity, translation, 1.0).unwrap();
+    let at = |p: [f32; 3]| {
+        let placed = [0, 1, 2].map(|i| p[i] + translation[i]);
+        let projected = garim_core::project(placed, size()).unwrap();
+        [projected.x(), projected.y()]
+    };
+    let points = MaskTestPoints {
+        nose_tip: at([0.0, 1.0, 0.0]),
+        mouth_right: at([-2.0, -2.0, 0.0]),
+        mouth_left: at([2.0, -2.0, 0.0]),
+    };
+    (pose, points)
+}
+
+/// `gate/mask_inside_two_faces`: the mask's trust test (`MaskShape::covers`)
+/// on two faces at 720p, both passing, with the synthetic bent grid of the
+/// dental mesh's size (`hooks::bent_grid_shape`) until the dental shape
+/// exists. The group is named after the gate it belongs to; `garim-vision`'s
+/// bench has a group of the same name; criterion keeps the two apart by the
+/// function's name.
+fn gate(c: &mut Criterion) {
+    let shape = garim_render::hooks::bent_grid_shape().unwrap();
+    let faces = [face_at([-15.0, 0.0, -60.0]), face_at([15.0, 0.0, -60.0])];
+    for (pose, points) in &faces {
+        assert!(shape.covers(pose, size(), points), "a face must pass");
+    }
+    c.benchmark_group("gate")
+        .bench_function("mask_inside_two_faces", |b| {
+            b.iter(|| {
+                for (pose, points) in &faces {
+                    black_box(shape.covers(black_box(pose), size(), black_box(points)));
+                }
+            });
+        });
+}
+
+criterion_group!(benches, covers, mask_hold, gate);
 criterion_main!(benches);
