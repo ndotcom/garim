@@ -435,11 +435,11 @@ jobs:
       # a new `*-test.sh` is checked by the pull request that adds it. A script
       # in this loop takes no argument and nothing from an earlier step, uses
       # no network, and writes only under $TMPDIR; one that needs more gets a
-      # step of its own (with an `if:` on what it depends on) and a `case`
-      # line in run-all.sh that skips it. Every script runs with no standard
-      # input; the step fails at the end if any failed, and when none is
-      # found. A script that prints `::error::` while exiting 0 annotates the
-      # run but does not fail it.
+      # step of its own (with an `if:` on what it depends on) and is skipped
+      # in run-all.sh by a `case` line added with it. Every script runs with
+      # no standard input; the step fails at the end if any failed, and when
+      # none is found. A script that prints `::error::` while exiting 0
+      # annotates the run but does not fail it.
       - name: the macOS scripts' tests
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         timeout-minutes: 10

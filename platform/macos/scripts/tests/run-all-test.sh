@@ -36,6 +36,7 @@ run_on() {
     out=$("$runner" "$1" 2>&1 <<<"stdin-leaked") || status=$?
 }
 
+absent() { ! grep -q -F -- "$1" <<<"$2"; }
 errors() { printf '%s\n' "$out" | grep '^::error::' || true; }
 line_of() { printf '%s\n' "$out" | grep -n -F -x -- "$1" | head -n 1 | cut -d: -f1 || true; }
 
@@ -43,6 +44,7 @@ mixed=$tmp/mixed
 mkdir "$mixed"
 printf '#!/bin/sh\nexit 3\n' >"$mixed/aa-fails-test.sh"
 printf '#!/bin/sh\nexit 0\n' >"$mixed/bb-mode644-test.sh"
+# shellcheck disable=SC2016  # expands in the fixture script, not here
 printf '#!/bin/sh\nread -r line || true\necho "${line:-}"\necho zz-marker\n' >"$mixed/zz-passes-test.sh"
 chmod 755 "$mixed/aa-fails-test.sh" "$mixed/zz-passes-test.sh"
 chmod 644 "$mixed/bb-mode644-test.sh"
@@ -58,9 +60,9 @@ check "the failing script is named with its status" \
     grep -q -F -x "::error::$mixed/aa-fails-test.sh failed (exit 3)" <<<"$(errors)"
 check "the script without the execute bit is named" \
     grep -q -F -x "::error::$mixed/bb-mode644-test.sh failed (exit 126)" <<<"$(errors)"
-check "the passing script is not named" bash -c '! grep -q zz-passes-test.sh <<<"$1"' _ "$(errors)"
+check "the passing script is not named" absent zz-passes-test.sh "$(errors)"
 check "the count line" grep -q -F -x "ran 3 test script(s)" <<<"$out"
-check "no script reads the runner's standard input" bash -c '! grep -q stdin-leaked <<<"$1"' _ "$out"
+check "no script reads the runner's standard input" absent stdin-leaked "$out"
 
 empty=$tmp/empty
 mkdir "$empty"
