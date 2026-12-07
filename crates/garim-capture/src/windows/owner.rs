@@ -677,19 +677,54 @@ fn configure(
     let (types, indices): (Vec<NativeType>, Vec<usize>) = (natives.iter().enumerate())
         .filter_map(|(index, media_type)| Some((native_type_of(media_type)?, index)))
         .unzip();
-    match (plan(&types, request)?, scaled) {
-        (Plan::Native(chosen), None) => {
+    match checked_plan(plan(&types, request)?, &types, scaled)? {
+        Checked::Native(chosen) => {
             native_configured(ready, reader, types[chosen], &natives[indices[chosen]])
                 .map(Built::Ready)
         }
-        (Plan::Scaled { native, ask }, None) => Ok(Built::NeedsScaling(ScaledMode {
-            native: types[native],
+        Checked::NeedsScaling(mode) => Ok(Built::NeedsScaling(mode)),
+        Checked::Scaled(native) => match scaled {
+            Some(mode) => scale(ready, reader, &natives[indices[native]], mode).map(Built::Ready),
+            None => Err(not_offered()),
+        },
+    }
+}
+
+/// What a reader does with a plan.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Checked {
+    /// The native type at this index, set as it is, on a reader made
+    /// without the video processor.
+    Native(usize),
+    /// Nothing is set: the reader has no video processor, and this mode
+    /// needs it.
+    NeedsScaling(ScaledMode),
+    /// The native type at this index, scaled by the reader's video
+    /// processor to the mode the reader was made for.
+    Scaled(usize),
+}
+
+/// The plan as a reader made with (`scaled`) or without the video
+/// processor may run it. `FormatNotOffered` when a reader made with the
+/// processor gets a native plan (it never runs a camera natively), or a
+/// scaled plan of another native type or another size than the mode it was
+/// made for, or when the plan names no type of `types`.
+pub(crate) fn checked_plan(
+    plan: Plan,
+    types: &[NativeType],
+    scaled: Option<ScaledMode>,
+) -> Result<Checked, StageError> {
+    let native_of = |index: usize| types.get(index).copied().ok_or_else(not_offered);
+    match (plan, scaled) {
+        (Plan::Native(chosen), None) => native_of(chosen).map(|_| Checked::Native(chosen)),
+        (Plan::Scaled { native, ask }, None) => Ok(Checked::NeedsScaling(ScaledMode {
+            native: native_of(native)?,
             ask,
         })),
         (Plan::Scaled { native, ask }, Some(mode))
-            if types[native] == mode.native && ask == mode.ask =>
+            if native_of(native)? == mode.native && ask == mode.ask =>
         {
-            scale(ready, reader, &natives[indices[native]], mode).map(Built::Ready)
+            Ok(Checked::Scaled(native))
         }
         (_, Some(_)) => Err(not_offered()),
     }
@@ -806,9 +841,12 @@ fn aperture_is_whole(media_type: &IMFMediaType, key: &GUID, (width, height): (u3
 /// The type the video processor is asked for: a copy of `native` as NV12
 /// at `ask` with the nominal range 16..235, without the items that describe
 /// the native buffer (default stride, sample size, the three apertures).
-/// The copy starts from the native type, as OpenCV's MSMF backend builds
-/// the type it asks for (`modules/videoio/src/cap_msmf.cpp`); the range is
-/// asked as Chromium asks it on its converted sink type
+/// The native type is set first and this type follows it, as OpenCV's
+/// MSMF backend does (`modules/videoio/src/cap_msmf.cpp`); copying all
+/// items and changing subtype, size and range was accepted by the reader
+/// for NV12, YUY2 and Motion-JPEG native types (measured on Windows 11
+/// build 26300, ARM64, files as sources). The range is asked as Chromium
+/// asks it on its converted sink type
 /// (`media/capture/video/win/video_capture_device_mf_win.cc`).
 pub(crate) fn scaled_copy(
     _: Ready,
@@ -1251,10 +1289,13 @@ fn build_new_session(
         Built::NeedsScaling(mode) => mode,
     };
     // No request was ever made of the first build's reader (it never went
-    // into the slot); its session is stopped all the same.
+    // into the slot, and the builder released it); its session is stopped
+    // all the same, and its source and activation shut down here, so the
+    // second build's do not replace them unreleased.
     if let Some(session) = &parts.session {
         session.stop();
     }
+    release_parts(parts, &job.trace);
     if job.close_asked.load(SeqCst) {
         return Err(other());
     }
@@ -1323,9 +1364,9 @@ fn finish(job: &Job, parts: &Parts, configured: Configured) -> Result<Configured
 /// replace this builder, so its second and third reads of the flag have no
 /// automated test; a device held in activation past the drop is a check by
 /// hand. With `scaled`, the reader is made with the video processor. On
-/// `NeedsScaling` the reader is released and the source and activation
-/// shut down and taken out of the parts (`let_go`); that path has no
-/// automated test either (the tests replace this builder).
+/// `NeedsScaling` the reader is released here and the source and the
+/// activation are left in the parts for the owner to shut down
+/// (`build_new_session`).
 fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Built, StageError> {
     let Fresh {
         ready,
@@ -1356,7 +1397,11 @@ fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Built, StageErro
     let configured = match configure(ready, &reader, request, scaled)? {
         Built::Ready(configured) => configured,
         Built::NeedsScaling(mode) => {
-            let_go(parts, reader);
+            // Released before the owner shuts the source down: releasing a
+            // reader shuts its source down itself (Microsoft Learn,
+            // `MFCreateSourceReaderFromMediaSource`), and the explicit
+            // shut-down after it is what `formats_with` does too.
+            drop(reader);
             return Ok(Built::NeedsScaling(mode));
         }
     };
@@ -1367,23 +1412,6 @@ fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Built, StageErro
         .shared
         .put_reader(session, Requester::Reader(Reader(reader)));
     Ok(Built::Ready(configured))
-}
-
-/// Releases a reader no sample was requested of, then shuts its source and
-/// activation down, each once, and takes them out of the parts, as
-/// `formats_with` ends. Releasing a reader shuts its media source down
-/// (Microsoft Learn, `MFCreateSourceReaderFromMediaSource`), so the source
-/// cannot serve a second reader: the next build activates the device again.
-fn let_go(parts: &mut Parts, reader: IMFSourceReader) {
-    drop(reader);
-    if let Some(source) = parts.source.take() {
-        // SAFETY: a live source, shut down once, its reader released.
-        let _ = unsafe { source.Shutdown() };
-    }
-    if let Some(activation) = parts.activation.take() {
-        // SAFETY: the live activation object that made the source.
-        let _ = unsafe { activation.ShutdownObject() };
-    }
 }
 
 // --- the reopen run (`reopen.rs` for the order and its precedents) ---------------

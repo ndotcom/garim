@@ -19,24 +19,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
-use ::windows::Win32::Foundation::{E_FAIL, S_OK};
+use ::windows::Win32::Foundation::{E_FAIL, HWND, S_OK};
 use ::windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer2, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReaderCallback,
-    MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-    MF_E_HW_MFT_FAILED_START_STREAMING, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN,
-    MF_E_VIDEO_DEVICE_LOCKED, MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED,
-    MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_PAN_SCAN_APERTURE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE,
-    MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
+    IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFSourceReaderCallback, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
+    MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_E_VIDEO_DEVICE_LOCKED,
+    MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PAN_SCAN_APERTURE, MF_MT_SAMPLE_SIZE,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FLAG,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
     MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video,
-    MFNominalRange_0_255, MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoFormat_H264,
-    MFVideoFormat_MJPG, MFVideoFormat_NV12, MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateVideoRendererActivate, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
+    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoFormat_H264, MFVideoFormat_MJPG, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2, MFVideoTransferMatrix_BT601,
 };
 use ::windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
@@ -56,18 +57,18 @@ use super::callback::{
 };
 use super::clock::{capture_now, nanos};
 use super::owner::{
-    Built, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND, Owner,
-    Parts, ScaledMode, Seams, Seen, Step, Trace, chain_has_processor, choose, close, decoded_copy,
-    decoding_holds, device_of, devices_with, formats_with, is_the_decoding_asked, is_the_type_set,
-    listed, native_type_of, reader_attributes, scaled_copy, scaling_holds, serve,
-    serve_until_closed, start, whole_frame_apertures,
+    Built, Checked, Command, Configured, FLUSH_BOUND, Job, Listed, NO_MEDIA_FOUNDATION, OPEN_BOUND,
+    Owner, Parts, ScaledMode, Seams, Seen, Step, Trace, chain_has_processor, checked_plan, choose,
+    close, decoded_copy, decoding_holds, device_of, devices_with, formats_with,
+    is_the_decoding_asked, is_the_type_set, listed, native_type_of, reader_attributes, scaled_copy,
+    scaling_holds, serve, serve_until_closed, start, whole_frame_apertures,
 };
 use super::reopen::{Counts, Reopen};
 use super::sample::{test_seams as sample_seams, with_picture};
 use super::types::{Packing, SampleLayout, matrix_of, native_matrix, range_of, sample_layout};
 use super::{MediaFoundationCamera, camera_diagnostics, open_with};
 use crate::capture::{ActiveFormat, CaptureRequest, Device, DeviceId};
-use crate::choose::media_foundation::{NativeType, Subtype};
+use crate::choose::media_foundation::{NativeType, Plan, Subtype};
 use crate::convert::{ColourRange, Matrix, SourcePicture, SourcePlanes};
 use crate::handoff::{FrameReceiver, PooledFrame, TimeoutHook, hand_off, output_for};
 use crate::open_guard::OpenGuard;
@@ -2368,6 +2369,15 @@ fn whole_frame_apertures_refuses_a_smaller_area() {
 }
 
 #[test]
+fn whole_frame_apertures_refuses_a_negative_area() {
+    let _mf = MediaFoundationForTest::start();
+    let native = yuy2_native();
+    let bytes = area_bytes((0, 0), (0, 0), (-640, 480));
+    with_blob(&native, &MF_MT_GEOMETRIC_APERTURE, &bytes);
+    assert!(!whole_frame_apertures(&native));
+}
+
+#[test]
 fn whole_frame_apertures_refuses_an_offset() {
     let _mf = MediaFoundationForTest::start();
     for (offset, fraction) in [((2, 0), (0, 0)), ((0, 2), (0, 0)), ((0, 0), (0, 1))] {
@@ -2432,6 +2442,88 @@ fn reader_attributes_with_the_processor_add_the_advanced_key() {
     let advanced = &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
     // SAFETY: a live store.
     assert_eq!(unsafe { attributes.GetUINT32(advanced) }.unwrap(), 1);
+}
+
+// --- the plan against the reader ------------------------------------------------
+
+/// Two native types: 640x480 and 1920x1080, both NV12 at 30 fps.
+fn two_modes() -> [NativeType; 2] {
+    [(640, 480), (1920, 1080)].map(|(width, height)| NativeType {
+        subtype: Subtype::Nv12,
+        size: size(width, height),
+        rate: (30, 1),
+    })
+}
+
+fn mode_of(native: NativeType, ask: FrameSize) -> ScaledMode {
+    ScaledMode { native, ask }
+}
+
+#[test]
+fn plan_native_without_a_scaled_reader_is_native() {
+    let types = two_modes();
+    assert_eq!(
+        checked_plan(Plan::Native(1), &types, None),
+        Ok(Checked::Native(1))
+    );
+}
+
+#[test]
+fn plan_native_with_a_scaled_reader_is_format_not_offered() {
+    let types = two_modes();
+    let mode = mode_of(types[0], size(1280, 960));
+    let checked = checked_plan(Plan::Native(1), &types, Some(mode));
+    assert_eq!(checked, Err(not_offered()));
+}
+
+#[test]
+fn plan_scaled_without_a_scaled_reader_needs_scaling() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1280, 960));
+    assert_eq!(
+        checked_plan(plan, &types, None),
+        Ok(Checked::NeedsScaling(mode))
+    );
+}
+
+#[test]
+fn plan_scaled_to_the_same_mode_is_scaled() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1280, 960));
+    assert_eq!(
+        checked_plan(plan, &types, Some(mode)),
+        Ok(Checked::Scaled(0))
+    );
+}
+
+#[test]
+fn plan_scaled_to_another_mode_with_a_scaled_reader_is_format_not_offered() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 1,
+        ask: size(1280, 720),
+    };
+    let mode = mode_of(types[0], size(1280, 720));
+    assert_eq!(checked_plan(plan, &types, Some(mode)), Err(not_offered()));
+}
+
+#[test]
+fn plan_scaled_to_another_ask_is_format_not_offered() {
+    let types = two_modes();
+    let plan = Plan::Scaled {
+        native: 0,
+        ask: size(1280, 960),
+    };
+    let mode = mode_of(types[0], size(1282, 962));
+    assert_eq!(checked_plan(plan, &types, Some(mode)), Err(not_offered()));
 }
 
 #[test]
@@ -2524,6 +2616,25 @@ fn unreadable_first_sample_under_scaling_loses_the_session() {
     );
     // The timeout hook keeps reporting it.
     assert_eq!(next(&mut rig).err(), Some(not_offered()));
+}
+
+/// A stream tick is not a sample read: an unreadable sample after it is
+/// still the session's first.
+#[test]
+fn first_unreadable_sample_after_a_stream_tick_under_scaling_loses_the_session() {
+    let mf = MediaFoundationForTest::start();
+    let mut rig = scaled_rig(mf.ready, nv12_34x6(), None);
+    let tick = has(MF_SOURCE_READERF_STREAMTICK);
+    deliver(&rig, S_OK, tick, Some(&two_d_sample(WIDTH, HEIGHT)));
+    deliver(&rig, S_OK, tick, None);
+    assert_eq!(rig.requests.load(SeqCst), 2);
+    deliver(&rig, S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(next(&mut rig).err(), Some(not_offered()));
+    assert_eq!(rig.requests.load(SeqCst), 2);
+    assert_eq!(
+        rig.shared.lost_kind(),
+        Some(CaptureErrorKind::FormatNotOffered)
+    );
 }
 
 #[test]
@@ -3035,6 +3146,9 @@ struct Scripted {
     then_list: Option<Result<Vec<String>, ()>>,
     /// The builder sets the camera's drop flag at the end of this build.
     close_after: bool,
+    /// The builder records an activation object in the parts (one that
+    /// activates nothing), so its shut-down is noted.
+    activation: bool,
 }
 
 fn scripted() -> Scripted {
@@ -3049,7 +3163,17 @@ fn scripted() -> Scripted {
         current: None,
         then_list: None,
         close_after: false,
+        activation: false,
     }
+}
+
+/// An activation object that is never activated: the video renderer's,
+/// made on the calling thread, which has Media Foundation started.
+fn inert_activation() -> IMFActivate {
+    // SAFETY: Media Foundation is started on the owner thread that builds;
+    // a null window is allowed until the object is activated, which it
+    // never is.
+    unsafe { MFCreateVideoRendererActivate(HWND::default()) }.unwrap()
 }
 
 /// What the tests see of scripted seams.
@@ -3160,6 +3284,9 @@ fn scripted_seams(scripts: Vec<Scripted>, ids: &[&str], flush_bound: Duration) -
             }
             if let Some(listing) = script.then_list {
                 *listing_after.lock().unwrap() = listing;
+            }
+            if script.activation {
+                parts.activation = Some(inert_activation());
             }
             if script.close_after {
                 fresh.closed.store(true, SeqCst);

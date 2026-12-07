@@ -1748,7 +1748,16 @@ type Opened = Result<(MediaFoundationCamera, Vec<FrameReceiver>), StageError>;
 /// Opens "A" (listed alone) with `scripts`, the open bound `bound` and no
 /// guard: the open's answer, the scripts and the steps.
 fn try_open(scripts: Vec<Scripted>, bound: Duration) -> (Opened, Scripts, Arc<Seen>) {
-    let (trace, seen, _steps) = watched(|_| {});
+    let (opened, scripts, seen, _steps) = try_open_watched(scripts, bound);
+    (opened, scripts, seen)
+}
+
+/// As `try_open`, with every step the owner notes sent to the receiver.
+fn try_open_watched(
+    scripts: Vec<Scripted>,
+    bound: Duration,
+) -> (Opened, Scripts, Arc<Seen>, mpsc::Receiver<Step>) {
+    let (trace, seen, steps) = watched(|_| {});
     let (seams, scripts) = scripted_seams(scripts, &["A"], FLUSH_BOUND);
     let start = OwnerStart {
         trace,
@@ -1758,7 +1767,21 @@ fn try_open(scripts: Vec<Scripted>, bound: Duration) -> (Opened, Scripts, Arc<Se
     };
     let device = DeviceId(String::from("A"));
     let opened = start_owner(ready(), &device, frame_request(), bound, start);
-    (opened, scripts, seen)
+    (opened, scripts, seen, steps)
+}
+
+/// Waits until the owner notes `step`, at most `BOUND`.
+fn wait_for(steps: &mpsc::Receiver<Step>, step: Step) {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let noted = steps
+            .recv_timeout(left)
+            .expect("the owner did not get there");
+        if noted == step {
+            return;
+        }
+    }
 }
 
 impl Owned {
@@ -1880,22 +1903,39 @@ fn listing_failing_between_the_builds_is_its_error() {
     assert_eq!(count(&steps(&seen), Step::LookUp), 1);
 }
 
+/// The open's bound passes while the first build is held: the open answers
+/// `Other`, and once the build is let go the owner reads the drop's flag
+/// between the builds and makes no second one.
 #[test]
-fn second_build_past_the_open_bound_ends_as_other() {
+fn open_bound_passing_during_the_first_build_makes_no_second_build() {
     let (go, stall) = mpsc::channel();
-    let mut second = scaled_ready();
-    second.stall = Some(stall);
-    let bound = Duration::from_millis(100);
-    let (opened, scripts, _seen) = try_open(vec![needs_scaling(), second], bound);
+    let mut first = needs_scaling();
+    first.stall = Some(stall);
+    let bound = Duration::from_millis(1);
+    let (opened, scripts, seen, noted) = try_open_watched(vec![first, scaled_ready()], bound);
     assert_eq!(opened.err(), Some(other()));
-    // Both builds were reached; the second is let go only now.
-    for _ in 0..2 {
-        let _ = scripts
-            .built
-            .recv_timeout(BOUND)
-            .expect("no session was built");
-    }
     go.send(()).unwrap();
+    wait_for(&noted, Step::ReleaseGuard);
+    assert_eq!(scripts.builds.load(SeqCst), 1);
+    assert_eq!(count(&steps(&seen), Step::LookUp), 0);
+}
+
+/// The owner shuts the first build's source and activation down before it
+/// lists again, and the close finds nothing left to shut down.
+#[test]
+fn scaled_open_shuts_the_first_build_down_before_the_second_listing() {
+    let mut first = needs_scaling();
+    first.activation = true;
+    let mut owned = open_owned(vec![first, scaled_ready()], |_| {}, FLUSH_BOUND, false);
+    let noted = steps(&owned.seen);
+    let shut = noted
+        .iter()
+        .position(|step| *step == Step::ShutDownActivation);
+    let look_up = noted.iter().position(|step| *step == Step::LookUp);
+    assert!(shut.is_some() && shut < look_up, "{noted:?}");
+    owned.drop_camera();
+    owned.wait_step(Step::ReleaseGuard);
+    assert_eq!(owned.count(Step::ShutDownActivation), 1);
 }
 
 #[test]
