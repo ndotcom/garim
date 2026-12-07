@@ -36,7 +36,7 @@ obs-backgroundremoval) but it does **not** make non-free weights usable.
   not a model under `models/`: what the product needs of it is Rust
   constants (`canonical.rs`), and its file is committed unmodified beside
   the health mask's generated outputs under `assets/covers/health-mask/`
-  (ADR-0025). Each lives in `models/<name>/` with `LICENSE`,
+  (ADR-0025). Each of those models lives in `models/<name>/` with `LICENSE`,
   `NOTICE` (if upstream has one), `MODEL_CARD.md` and a SHA-256 in
   `models/MANIFEST.toml`. GPL-3.0 weights are fine because the app itself is
   GPL-3.0-or-later. YuNet was trained on WIDER FACE (CC BY-NC-ND); that

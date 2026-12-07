@@ -202,7 +202,8 @@ that weakens one needs an ADR and explicit user approval.
    `FaceNotFound` with the setting "show as is")? Can the held frame of
    "the last covered frame held still", or the standing picture of the
    health-mask style, ever be a frame that was not drawn
-   covered, or be older than its bound? Name the state transition.
+   covered (the limit ADR-0025
+   records for a mask kept on a turned face aside), or be older than its bound? Name the state transition.
 2. Does any new dependency open an IP socket, use local IPC outside the
    forms ADR-0010 names, or open files outside the config dir? (The host
    reading the ONNX Runtime library and the model from its own
