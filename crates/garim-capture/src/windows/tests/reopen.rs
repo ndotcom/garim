@@ -1683,6 +1683,7 @@ fn yuy2_configured() -> Configured {
             min_fps: 15.0,
             max_fps: 15.0,
         },
+        scaled: false,
     }
 }
 
@@ -1690,7 +1691,7 @@ fn yuy2_configured() -> Configured {
 fn diagnostics_follow_the_format_a_reopen_chose() {
     let _mf = MediaFoundationForTest::start();
     let mut second = scripted();
-    second.result = Ok(yuy2_configured());
+    second.result = Ok(Built::Ready(yuy2_configured()));
     let mut owned = open_owned(vec![scripted(), second], |_| {}, FLUSH_BOUND, false);
     let (_, first) = owned.next_built();
     deliver_to(&interface(first), S_OK, 0, Some(&nv12_sample()));
@@ -1706,4 +1707,260 @@ fn diagnostics_follow_the_format_a_reopen_chose() {
     deliver_to(&interface(second), S_OK, 0, Some(&yuy2_sample()));
     let diagnostics = camera_diagnostics(owned.camera()).unwrap();
     assert_eq!(diagnostics.last_buffer_code, Some(*b"YUY2"));
+}
+
+// --- a camera that needs the video processor: two builds per open --------------
+
+fn scaled_mode() -> ScaledMode {
+    ScaledMode {
+        native: NativeType {
+            subtype: Subtype::Nv12,
+            size: size(640, 480),
+            rate: (30, 1),
+        },
+        ask: size(1280, 960),
+    }
+}
+
+/// A first build that finds no mode cropping to the output.
+fn needs_scaling() -> Scripted {
+    Scripted {
+        result: Ok(Built::NeedsScaling(scaled_mode())),
+        ..scripted()
+    }
+}
+
+/// A second build that configured the reader with the video processor.
+fn scaled_ready() -> Scripted {
+    let configured = Configured {
+        scaled: true,
+        ..configured()
+    };
+    Scripted {
+        result: Ok(Built::Ready(configured)),
+        ..scripted()
+    }
+}
+
+/// What an open answers.
+type Opened = Result<(MediaFoundationCamera, Vec<FrameReceiver>), StageError>;
+
+/// Opens "A" (listed alone) with `scripts`, the open bound `bound` and no
+/// guard: the open's answer, the scripts and the steps.
+fn try_open(scripts: Vec<Scripted>, bound: Duration) -> (Opened, Scripts, Arc<Seen>) {
+    let (trace, seen, _steps) = watched(|_| {});
+    let (seams, scripts) = scripted_seams(scripts, &["A"], FLUSH_BOUND);
+    let start = OwnerStart {
+        trace,
+        seams,
+        guard: None,
+        ask: ask_nothing,
+    };
+    let device = DeviceId(String::from("A"));
+    let opened = start_owner(ready(), &device, frame_request(), bound, start);
+    (opened, scripts, seen)
+}
+
+impl Owned {
+    fn scaled(&self) -> Vec<Option<ScaledMode>> {
+        self.scripts.scaled.lock().unwrap().clone()
+    }
+
+    fn slot_empty(&self) -> Vec<bool> {
+        self.scripts.slot_empty.lock().unwrap().clone()
+    }
+}
+
+#[test]
+fn scaled_open_lists_again_and_builds_once_more() {
+    let mut first = needs_scaling();
+    // Another device listed first: the look-up must take the exact link.
+    first.then_list = Some(Ok(vec![String::from("B"), String::from("A")]));
+    let owned = open_owned(vec![first, scaled_ready()], |_| {}, FLUSH_BOUND, false);
+    assert_eq!(owned.builds(), 2);
+    assert_eq!(owned.scaled(), [None, Some(scaled_mode())]);
+    assert_eq!(owned.next_built().0, "A");
+    assert_eq!(owned.next_built().0, "A");
+    // The second listing began with nothing in the slot.
+    assert_eq!(owned.slot_empty(), [true, true]);
+    assert_eq!(owned.count(Step::LookUp), 1);
+}
+
+#[test]
+fn native_open_builds_once_and_lists_once() {
+    let owned = plain(1);
+    assert_eq!(owned.builds(), 1);
+    assert_eq!(owned.scaled(), [None]);
+    assert_eq!(owned.slot_empty().len(), 1);
+    assert_eq!(owned.count(Step::LookUp), 0);
+}
+
+#[test]
+fn each_build_gets_its_own_session() {
+    let owned = open_owned(
+        vec![needs_scaling(), scaled_ready()],
+        |_| {},
+        FLUSH_BOUND,
+        false,
+    );
+    let (_, first) = owned.next_built();
+    let (_, second) = owned.next_built();
+    assert!(!Arc::ptr_eq(&first.session, &second.session));
+    assert_eq!(first.session.number(), second.session.number());
+    assert!(first.session.stopped());
+    assert!(!second.session.stopped());
+}
+
+#[test]
+fn late_callback_of_the_first_build_touches_nothing() {
+    let _mf = MediaFoundationForTest::start();
+    let second = scaled_ready();
+    let requests = Arc::clone(&second.requests);
+    let mut owned = open_owned(vec![needs_scaling(), second], |_| {}, FLUSH_BOUND, false);
+    let (_, first) = owned.next_built();
+    let (_, second) = owned.next_built();
+    assert_eq!(requests.load(SeqCst), 1);
+    assert!(second.session.pending());
+    let first = interface(first);
+    deliver_to(&first, E_FAIL, has(MF_SOURCE_READERF_ERROR), None);
+    deliver_to(&first, S_OK, 0, Some(&two_d_sample(WIDTH, HEIGHT)));
+    assert_eq!(owned.camera().shared.lost_kind(), None);
+    assert_eq!(owned.next().err(), Some(timeout()));
+    assert_eq!(requests.load(SeqCst), 1);
+    assert!(second.session.pending());
+}
+
+#[test]
+fn device_gone_between_the_builds_is_not_found() {
+    // At the open: the answer is `NotFound`, and no second build is made.
+    let mut first = needs_scaling();
+    first.then_list = Some(Ok(vec![String::from("B")]));
+    let (opened, scripts, _seen) = try_open(vec![first, scaled_ready()], BOUND);
+    assert_eq!(opened.err(), Some(not_found()));
+    assert_eq!(scripts.builds.load(SeqCst), 1);
+    // At a reopen: the device is marked not listed, which the timeout hook
+    // reports after the reopen's own error.
+    let mut second = needs_scaling();
+    second.then_list = Some(Ok(Vec::new()));
+    let mut owned = open_owned(vec![scripted(), second], |_| {}, FLUSH_BOUND, false);
+    owned.ask(ReopenCause::User);
+    owned.wait_within(BOUND, |steps| {
+        count(steps, Step::LookUp) == 2 && after(steps, Step::LookUp).contains(&Step::TakeReader)
+    });
+    assert_eq!(owned.builds(), 2);
+    assert_eq!(owned.next().err(), Some(not_found()));
+    assert_eq!(owned.next().err(), Some(not_found()));
+}
+
+#[test]
+fn second_build_asking_again_is_format_not_offered() {
+    let (opened, scripts, _seen) = try_open(vec![needs_scaling(), needs_scaling()], BOUND);
+    assert_eq!(opened.err(), Some(not_offered()));
+    assert_eq!(scripts.builds.load(SeqCst), 2);
+}
+
+#[test]
+fn close_during_the_second_build_builds_nothing() {
+    let mut first = needs_scaling();
+    first.close_after = true;
+    let (opened, scripts, seen) = try_open(vec![first, scaled_ready()], BOUND);
+    assert_eq!(opened.err(), Some(other()));
+    assert_eq!(scripts.builds.load(SeqCst), 1);
+    assert_eq!(count(&steps(&seen), Step::LookUp), 0);
+}
+
+#[test]
+fn listing_failing_between_the_builds_is_its_error() {
+    let mut first = needs_scaling();
+    first.then_list = Some(Err(()));
+    let (opened, scripts, seen) = try_open(vec![first, scaled_ready()], BOUND);
+    // The scripted listing fails with `Other`.
+    assert_eq!(opened.err(), Some(other()));
+    assert_eq!(scripts.builds.load(SeqCst), 1);
+    assert_eq!(count(&steps(&seen), Step::LookUp), 1);
+}
+
+#[test]
+fn second_build_past_the_open_bound_ends_as_other() {
+    let (go, stall) = mpsc::channel();
+    let mut second = scaled_ready();
+    second.stall = Some(stall);
+    let bound = Duration::from_millis(100);
+    let (opened, scripts, _seen) = try_open(vec![needs_scaling(), second], bound);
+    assert_eq!(opened.err(), Some(other()));
+    // Both builds were reached; the second is let go only now.
+    for _ in 0..2 {
+        let _ = scripts
+            .built
+            .recv_timeout(BOUND)
+            .expect("no session was built");
+    }
+    go.send(()).unwrap();
+}
+
+#[test]
+fn reopen_of_a_scaled_camera_builds_twice_again() {
+    let sessions = vec![
+        needs_scaling(),
+        scaled_ready(),
+        needs_scaling(),
+        scaled_ready(),
+    ];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.builds(), 4);
+    let mode = Some(scaled_mode());
+    assert_eq!(owned.scaled(), [None, mode, None, mode]);
+    assert_eq!(owned.count(Step::LookUp), 3);
+}
+
+#[test]
+fn scaled_reopen_after_fallback_looks_up_the_fallen_back_link() {
+    let sessions = vec![scripted(), needs_scaling(), scaled_ready()];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    owned.list(&["B"]);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.builds(), 3);
+    let links: Vec<String> = (0..3).map(|_| owned.next_built().0).collect();
+    assert_eq!(links, ["A", "B", "B"]);
+    assert_eq!(owned.scaled(), [None, None, Some(scaled_mode())]);
+}
+
+#[test]
+fn second_build_failing_in_a_reopen_releases_and_fails_once() {
+    let mut third = scripted();
+    third.result = Err(busy());
+    third.put_on_error = true;
+    let requests = Arc::clone(&third.requests);
+    let sessions = vec![scripted(), needs_scaling(), third];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.builds(), 3);
+    let after_look_up = after(&steps(&owned.seen), Step::LookUp);
+    assert_eq!(after_look_up[..2], [Step::TakeReader, Step::ReleaseReader]);
+    assert!(owned.camera().shared.reader.lock().unwrap().is_none());
+    assert_eq!(requests.load(SeqCst), 0);
+    assert_eq!(owned.next().err(), Some(busy()));
+    assert_eq!(owned.next().err(), Some(timeout()));
+}
+
+#[test]
+fn reopen_from_scaled_to_native_reads_plain_buffers_again() {
+    let _mf = MediaFoundationForTest::start();
+    let sessions = vec![needs_scaling(), scaled_ready(), scripted()];
+    let mut owned = open_owned(sessions, |_| {}, FLUSH_BOUND, false);
+    let _ = owned.next_built();
+    let (_, scaled) = owned.next_built();
+    // Under scaling a plain buffer is refused (the first sample: lost).
+    deliver_to(&interface(scaled), S_OK, 0, Some(&nv12_sample()));
+    assert_eq!(owned.next().err(), Some(not_offered()));
+    owned.ask(ReopenCause::User);
+    owned.settle();
+    assert_eq!(owned.next().err(), Some(timeout()));
+    let (_, native) = owned.next_built();
+    deliver_to(&interface(native), S_OK, 0, Some(&nv12_sample()));
+    assert!(owned.next().is_ok());
 }

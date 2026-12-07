@@ -33,31 +33,36 @@ use std::time::Duration;
 use ::windows::Win32::Foundation::E_ACCESSDENIED;
 use ::windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaSource, IMFMediaType, IMFSourceReader,
-    IMFSourceReaderCallback, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    IMFSourceReaderCallback, IMFSourceReaderEx, IMFTransform, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MEDIATYPE_EQUAL_FORMAT_DATA,
-    MF_MEDIATYPE_EQUAL_FORMAT_TYPES, MF_MEDIATYPE_EQUAL_MAJOR_TYPES, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_SUBTYPE, MF_SOURCE_READER_ASYNC_CALLBACK,
-    MF_SOURCE_READER_CURRENT_TYPE_INDEX, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_VERSION,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_MJPG,
-    MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_ATTRIBUTENOTFOUND,
+    MF_MEDIATYPE_EQUAL_FORMAT_DATA, MF_MEDIATYPE_EQUAL_FORMAT_TYPES,
+    MF_MEDIATYPE_EQUAL_MAJOR_TYPES, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_GEOMETRIC_APERTURE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PAN_SCAN_APERTURE,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+    MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_CURRENT_TYPE_INDEX,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_VERSION, MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFEnumDeviceSources, MFNominalRange_16_235, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_PROCESSOR, MFVideoArea, MFVideoFormat_MJPG, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2,
 };
 use ::windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use ::windows::core::{GUID, PWSTR};
+use ::windows::core::{GUID, Interface, PWSTR};
 use garim_core::{CaptureErrorKind, FrameSize, Recovery, Stage, StageError};
 
 use super::available::Ready;
 use super::callback::{Callback, Reader, Requester, Session, Shared};
 use super::clock::capture_now;
 use super::reopen::{Reopen, cause_of, rank, reopen_acts};
-use super::types::{SampleLayout, sample_layout};
+use super::types::{SampleLayout, native_matrix, sample_layout};
 use crate::capture::{
     ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause, WhenGone,
 };
 use crate::choose::media_foundation::{NativeType, Plan, Subtype, fps_of, plan};
+use crate::convert::ColourRange;
 use crate::open_guard::OpenGuard;
 
 /// How long `open` waits for the owner thread's answer. Only OpenCV's MSMF
@@ -602,6 +607,14 @@ fn not_offered() -> StageError {
     capture(CaptureErrorKind::FormatNotOffered)
 }
 
+/// The native type the reader runs on now.
+fn native_in_use(reader: &IMFSourceReader) -> Result<IMFMediaType, StageError> {
+    let current_index = MF_SOURCE_READER_CURRENT_TYPE_INDEX.0.cast_unsigned();
+    // SAFETY: a live reader; the index names the native type in use.
+    unsafe { reader.GetNativeMediaType(first_video_stream(), current_index) }
+        .map_err(|_| not_offered())
+}
+
 /// Sets `media_type` as the current type and reads the current type back.
 fn set_and_read_back(
     reader: &IMFSourceReader,
@@ -615,30 +628,81 @@ fn set_and_read_back(
 }
 
 /// The reader's configuration: the layout samples are read by, the code
-/// asked of the reader, the device's format.
-#[derive(Clone, Copy)]
+/// asked of the reader, the device's format, and whether the reader's video
+/// processor scales the pictures.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Configured {
     pub(crate) layout: SampleLayout,
     pub(crate) requested_code: [u8; 4],
     pub(crate) active: ActiveFormat,
+    pub(crate) scaled: bool,
+}
+
+/// The mode a scaled session opens: remembered across the two builds of
+/// one open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct ScaledMode {
+    /// The camera's native type the reader runs on.
+    pub(crate) native: NativeType,
+    /// The size the video processor is asked to deliver.
+    pub(crate) ask: FrameSize,
+}
+
+/// What a build made.
+#[derive(Debug)]
+pub(crate) enum Built {
+    /// A reader configured and in its slot.
+    Ready(Configured),
+    /// Nothing is left open: the camera needs the video processor, which a
+    /// reader has only when it is created with it; the owner builds once
+    /// more with this mode.
+    NeedsScaling(ScaledMode),
 }
 
 /// Chooses a native type for `request` and sets it (uncompressed) or its
-/// decoding (Motion-JPEG, `decode`), reading every setting back.
-/// `FormatNotOffered` when nothing qualifies or a read-back differs.
+/// decoding (Motion-JPEG, `decode`), reading every setting back; or, when
+/// no type crops to the output, answers `NeedsScaling` with nothing set on
+/// `reader`. With `scaled` (a reader made with the video processor), the
+/// plan must be that same mode, which `scale` then sets.
+/// `FormatNotOffered` when nothing qualifies, a read-back differs, or the
+/// plan is not the mode `scaled` names (a reader made with the processor
+/// never runs a camera natively).
 fn configure(
     ready: Ready,
     reader: &IMFSourceReader,
     request: &CaptureRequest,
-) -> Result<Configured, StageError> {
+    scaled: Option<ScaledMode>,
+) -> Result<Built, StageError> {
     let natives = native_types(ready, reader);
     let (types, indices): (Vec<NativeType>, Vec<usize>) = (natives.iter().enumerate())
         .filter_map(|(index, media_type)| Some((native_type_of(media_type)?, index)))
         .unzip();
-    let Plan::Native(chosen) = plan(&types, request)? else {
-        return Err(not_offered());
-    };
-    let (choice, native) = (types[chosen], &natives[indices[chosen]]);
+    match (plan(&types, request)?, scaled) {
+        (Plan::Native(chosen), None) => {
+            native_configured(ready, reader, types[chosen], &natives[indices[chosen]])
+                .map(Built::Ready)
+        }
+        (Plan::Scaled { native, ask }, None) => Ok(Built::NeedsScaling(ScaledMode {
+            native: types[native],
+            ask,
+        })),
+        (Plan::Scaled { native, ask }, Some(mode))
+            if types[native] == mode.native && ask == mode.ask =>
+        {
+            scale(ready, reader, &natives[indices[native]], mode).map(Built::Ready)
+        }
+        (_, Some(_)) => Err(not_offered()),
+    }
+}
+
+/// Sets the chosen native type `choice` (`native`), or its decoding, as
+/// the reader's current type, reading it back.
+fn native_configured(
+    ready: Ready,
+    reader: &IMFSourceReader,
+    choice: NativeType,
+    native: &IMFMediaType,
+) -> Result<Configured, StageError> {
     let (current, requested) = match choice.subtype {
         Subtype::Nv12 | Subtype::Yuy2 => {
             let current = set_and_read_back(reader, native)?;
@@ -660,6 +724,7 @@ fn configure(
             min_fps: fps,
             max_fps: fps,
         },
+        scaled: false,
     })
 }
 
@@ -679,16 +744,258 @@ fn decode(
         let Ok(current) = set_and_read_back(reader, &asked) else {
             continue;
         };
-        let current_index = MF_SOURCE_READER_CURRENT_TYPE_INDEX.0.cast_unsigned();
-        // SAFETY: a live reader; the index names the native type in use.
-        let native_now = unsafe { reader.GetNativeMediaType(first_video_stream(), current_index) }
-            .map_err(|_| not_offered())?;
+        let native_now = native_in_use(reader)?;
         if !decoding_holds(native, guid_of(decoded), &current, &native_now) {
             return Err(not_offered());
         }
         return Ok((current, decoded));
     }
     Err(not_offered())
+}
+
+// --- scaling by the Source Reader's video processor (ADR-0017) ------------------
+
+/// The three apertures a native type may state.
+const APERTURES: [GUID; 3] = [
+    MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_GEOMETRIC_APERTURE,
+    MF_MT_PAN_SCAN_APERTURE,
+];
+
+/// Whether every aperture `native` states is its whole frame: absent, or a
+/// 16-byte `MFVideoArea` with both offsets zero (value and fraction) and
+/// its area the type's `MF_MT_FRAME_SIZE`. Any other value refuses. Which
+/// rectangle the video processor fits when an aperture is smaller than the
+/// frame was not measured (every type measured had none, or the whole
+/// frame), so such a mode is refused rather than scaled on a guess. No other
+/// Media Foundation capturer looked at reads apertures (GStreamer's
+/// `gstmfutils.cpp` only prints them).
+pub(crate) fn whole_frame_apertures(native: &IMFMediaType) -> bool {
+    let Some(frame) = pair(native, &MF_MT_FRAME_SIZE) else {
+        return false;
+    };
+    APERTURES
+        .iter()
+        .all(|key| aperture_is_whole(native, key, frame))
+}
+
+fn aperture_is_whole(media_type: &IMFMediaType, key: &GUID, (width, height): (u32, u32)) -> bool {
+    const AREA: usize = size_of::<MFVideoArea>();
+    // SAFETY: a live media type; the key is a static GUID.
+    match unsafe { media_type.GetBlobSize(key) } {
+        Err(error) => error.code() == MF_E_ATTRIBUTENOTFOUND,
+        Ok(length) if usize::try_from(length).ok() != Some(AREA) => false,
+        Ok(_) => {
+            let mut bytes = [0_u8; AREA];
+            // SAFETY: a live media type; the buffer holds the blob's length.
+            if unsafe { media_type.GetBlob(key, &mut bytes, None) }.is_err() {
+                return false;
+            }
+            // `MFOffset` x and y (fraction, then value), then the area's
+            // `cx` and `cy`, little-endian.
+            let (offsets, area) = bytes.split_at(8);
+            let mut sides =
+                (area.as_chunks::<4>().0.iter()).map(|side| i64::from(i32::from_le_bytes(*side)));
+            offsets.iter().all(|byte| *byte == 0)
+                && sides.next() == Some(i64::from(width))
+                && sides.next() == Some(i64::from(height))
+        }
+    }
+}
+
+/// The type the video processor is asked for: a copy of `native` as NV12
+/// at `ask` with the nominal range 16..235, without the items that describe
+/// the native buffer (default stride, sample size, the three apertures).
+/// The copy starts from the native type, as OpenCV's MSMF backend builds
+/// the type it asks for (`modules/videoio/src/cap_msmf.cpp`); the range is
+/// asked as Chromium asks it on its converted sink type
+/// (`media/capture/video/win/video_capture_device_mf_win.cc`).
+pub(crate) fn scaled_copy(
+    _: Ready,
+    native: &IMFMediaType,
+    ask: FrameSize,
+) -> Result<IMFMediaType, StageError> {
+    let size = (u64::from(ask.width()) << 32) | u64::from(ask.height());
+    // SAFETY: Media Foundation is started on this thread (`Ready` and the
+    // caller's `Started`); both types are live; every key is static.
+    unsafe {
+        let copy = MFCreateMediaType().map_err(|_| other())?;
+        native.CopyAllItems(&copy).map_err(|_| other())?;
+        copy.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .map_err(|_| other())?;
+        copy.SetUINT64(&MF_MT_FRAME_SIZE, size)
+            .map_err(|_| other())?;
+        let range = MFNominalRange_16_235.0.cast_unsigned();
+        copy.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, range)
+            .map_err(|_| other())?;
+        for key in [MF_MT_DEFAULT_STRIDE, MF_MT_SAMPLE_SIZE]
+            .iter()
+            .chain(&APERTURES)
+        {
+            // An item the native type did not have is not an error.
+            let _ = copy.DeleteItem(key);
+        }
+        Ok(copy)
+    }
+}
+
+/// Whether the scaling set holds: the current type is NV12 at `ask`, at
+/// the native type's rate, labelled 16..235; and the native type the
+/// reader runs on (`native_now`) is still `native`.
+pub(crate) fn scaling_holds(
+    native: &IMFMediaType,
+    ask: FrameSize,
+    current: &IMFMediaType,
+    native_now: &IMFMediaType,
+) -> bool {
+    // SAFETY: a live media type; the key is a static GUID.
+    let range = unsafe { current.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE) }.ok();
+    let rate = pair(native, &MF_MT_FRAME_RATE);
+    subtype_guid(current) == Some(MFVideoFormat_NV12)
+        && pair(current, &MF_MT_FRAME_SIZE) == Some((ask.width(), ask.height()))
+        && rate.is_some()
+        && pair(current, &MF_MT_FRAME_RATE) == rate
+        && range.map(u32::cast_signed) == Some(MFNominalRange_16_235.0)
+        && is_the_type_set(native, native_now)
+}
+
+/// Whether a reader's transform chain, given by its categories, holds the
+/// video processor.
+pub(crate) fn chain_has_processor(categories: &[GUID]) -> bool {
+    categories.contains(&MFT_CATEGORY_VIDEO_PROCESSOR)
+}
+
+/// The most transforms looked at: a camera chain measured had at most two
+/// (decoder, processor); the bound only keeps a reader that never refuses
+/// an index from looping.
+const MAX_TRANSFORMS: usize = 8;
+
+/// Whether `reader`'s chain for the first video stream holds the video
+/// processor (`IMFSourceReaderEx::GetTransformForStream`, read until it
+/// refuses an index). False when the reader is not `IMFSourceReaderEx`.
+fn has_processor(reader: &IMFSourceReader) -> bool {
+    let Ok(extended) = reader.cast::<IMFSourceReaderEx>() else {
+        return false;
+    };
+    let mut categories = [GUID::zeroed(); MAX_TRANSFORMS];
+    let mut found = 0;
+    for (index, category) in (0_u32..).zip(categories.iter_mut()) {
+        let mut transform: Option<IMFTransform> = None;
+        // SAFETY: a live reader; both out-pointers are valid locals.
+        let listed = unsafe {
+            extended.GetTransformForStream(
+                first_video_stream(),
+                index,
+                Some(category),
+                &mut transform,
+            )
+        };
+        if listed.is_err() {
+            break;
+        }
+        found += 1;
+    }
+    chain_has_processor(categories.get(..found).unwrap_or_default())
+}
+
+/// Sets `mode` on a reader made with the video processor (`native` is the
+/// native type of `mode.native`) and reads it back.
+fn scale(
+    ready: Ready,
+    reader: &IMFSourceReader,
+    native: &IMFMediaType,
+    mode: ScaledMode,
+) -> Result<Configured, StageError> {
+    let (current, native_now) = set_scaled_types(ready, reader, native, mode.ask)?;
+    scaled_configured(ready, reader, native, mode, &current, &native_now)
+}
+
+/// The native type first (it fixes the camera's mode, as OpenCV's MSMF
+/// backend sets it before the type it asks for), then the scaled copy;
+/// the current type and the native type in use, read back. A native type
+/// whose apertures are not its whole frame is refused.
+fn set_scaled_types(
+    ready: Ready,
+    reader: &IMFSourceReader,
+    native: &IMFMediaType,
+    ask: FrameSize,
+) -> Result<(IMFMediaType, IMFMediaType), StageError> {
+    if !whole_frame_apertures(native) {
+        return Err(not_offered());
+    }
+    if !is_the_type_set(native, &set_and_read_back(reader, native)?) {
+        return Err(not_offered());
+    }
+    let asked = scaled_copy(ready, native, ask)?;
+    let current = set_and_read_back(reader, &asked)?;
+    Ok((current, native_in_use(reader)?))
+}
+
+/// The configuration of a scaled session, once the read-back holds and the
+/// processor is in the chain: a reader without the processor accepts and
+/// labels a nominal range it does not convert (measured on Windows 11
+/// build 26300, ARM64, files as sources), so the label alone proves
+/// nothing. The matrix is the camera mode's (`native_matrix`); the device's
+/// format is reported as the device runs it.
+fn scaled_configured(
+    ready: Ready,
+    reader: &IMFSourceReader,
+    native: &IMFMediaType,
+    mode: ScaledMode,
+    current: &IMFMediaType,
+    native_now: &IMFMediaType,
+) -> Result<Configured, StageError> {
+    if !scaling_holds(native, mode.ask, current, native_now) || !has_processor(reader) {
+        return Err(not_offered());
+    }
+    let mut layout = sample_layout(ready, current).ok_or_else(not_offered)?;
+    if layout.size != mode.ask || layout.range != ColourRange::Limited {
+        return Err(not_offered());
+    }
+    // SAFETY: a live media type; the key is a static GUID.
+    let stated = unsafe { native.GetUINT32(&MF_MT_YUV_MATRIX) }.ok();
+    layout.matrix = Some(native_matrix(stated, mode.native.size.height()));
+    let fps = fps_of(mode.native.rate).unwrap_or(0.0);
+    Ok(Configured {
+        layout,
+        requested_code: *b"NV12",
+        active: ActiveFormat {
+            size: mode.native.size,
+            code: mode.native.subtype.code(),
+            min_fps: fps,
+            max_fps: fps,
+        },
+        scaled: true,
+    })
+}
+
+/// The attribute store a reader is created with: the callback, and with
+/// `processor` also `MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING`. A
+/// reader made without it refuses every size change
+/// (`MF_E_TOPO_CODEC_NOT_FOUND` or `MF_E_INVALIDMEDIATYPE`); with it, a
+/// type asked at the native size inserts no transform (both measured on
+/// Windows 11 build 26300, ARM64, files as sources). A camera that has a
+/// mode cropping to the output gets the store with the callback alone.
+pub(crate) fn reader_attributes(
+    _: Ready,
+    callback: &IMFSourceReaderCallback,
+    processor: bool,
+) -> Result<IMFAttributes, StageError> {
+    let mut attributes: Option<IMFAttributes> = None;
+    // SAFETY: a valid out-pointer.
+    unsafe { MFCreateAttributes(&mut attributes, 1 + u32::from(processor)) }
+        .map_err(|_| other())?;
+    let attributes = attributes.ok_or_else(other)?;
+    // SAFETY: a live store; the callback is a live COM object the store
+    // keeps a reference to.
+    unsafe { attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, callback) }
+        .map_err(|_| other())?;
+    if processor {
+        let advanced = &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING;
+        // SAFETY: a live store; the key is static.
+        unsafe { attributes.SetUINT32(advanced, 1) }.map_err(|_| other())?;
+    }
+    Ok(attributes)
 }
 
 // --- the owner thread ------------------------------------------------------------
@@ -740,13 +1047,17 @@ pub(crate) struct Fresh<'a> {
     pub(crate) request: &'a CaptureRequest,
     /// The camera's drop has begun.
     pub(crate) closed: &'a AtomicBool,
+    /// The mode an earlier build of this open found needs scaling: the
+    /// reader is made with the video processor and opens that mode.
+    pub(crate) scaled: Option<ScaledMode>,
 }
 
 /// From a found device to a configured reader in the slot, with no sample
-/// requested (the product's is `build_session`). What it builds and keeps
-/// is recorded in the parts, so whatever it returns can be released.
+/// requested, or to `Built::NeedsScaling` with nothing left open (the
+/// product's is `build_session`). What it builds and keeps is recorded in
+/// the parts, so whatever it returns can be released.
 pub(crate) type BuildSession =
-    Box<dyn FnMut(&mut Parts, Fresh<'_>) -> Result<Configured, StageError> + Send>;
+    Box<dyn FnMut(&mut Parts, Fresh<'_>) -> Result<Built, StageError> + Send>;
 
 /// The owner thread's seams: what touches the system when a device is
 /// looked up and built, and the drain's bound.
@@ -919,22 +1230,60 @@ fn check_listed(job: &Job) {
     }
 }
 
-/// Builds a session for `found` with fresh cells and a callback numbered
-/// by the owner, and makes its first request. The drop's flag is read
-/// again before that request: no sample is requested after the drop.
+/// Builds a session for `found` and makes its first request. A camera
+/// with no mode cropping to the output takes two builds: the first answers
+/// `NeedsScaling` with nothing left open, the device is looked up again by
+/// the same link (never another: `choose` with no cause), and the second
+/// build makes its reader with the video processor. A reader's attributes
+/// are fixed when it is created, so a second activation is the way to
+/// change them, as OpenCV's MSMF backend re-opens the device to change its
+/// reader's attributes (`modules/videoio/src/cap_msmf.cpp`). Both builds
+/// run inside the open's bound. The session count does not advance between
+/// them.
 fn build_new_session(
     job: &mut Job,
     parts: &mut Parts,
     found: Listed,
 ) -> Result<Configured, StageError> {
+    let link = found.device.id.0.clone();
+    let mode = match build_once(job, parts, found, None)? {
+        Built::Ready(configured) => return finish(job, parts, configured),
+        Built::NeedsScaling(mode) => mode,
+    };
+    // No request was ever made of the first build's reader (it never went
+    // into the slot); its session is stopped all the same.
+    if let Some(session) = &parts.session {
+        session.stop();
+    }
+    if job.close_asked.load(SeqCst) {
+        return Err(other());
+    }
+    job.trace.note(Step::LookUp);
+    let listed = (job.seams.listing)(job.ready)?;
+    let Some(found) = choose(listed, &link, None) else {
+        job.listed.store(false, SeqCst);
+        return Err(capture(CaptureErrorKind::NotFound));
+    };
+    match build_once(job, parts, found, Some(mode))? {
+        Built::Ready(configured) => finish(job, parts, configured),
+        Built::NeedsScaling(_) => Err(not_offered()),
+    }
+}
+
+/// One build for `found`, with fresh cells and a callback numbered by the
+/// owner: each build gets a `Session` of its own (`callback.rs`), with the
+/// current number.
+fn build_once(
+    job: &mut Job,
+    parts: &mut Parts,
+    found: Listed,
+    scaled: Option<ScaledMode>,
+) -> Result<Built, StageError> {
     let shared = Arc::clone(&job.shared);
     let number = shared.current_session();
     let session = Arc::new(Session::new(number));
     parts.session = Some(Arc::clone(&session));
-    let callback = Callback {
-        shared: Arc::clone(&shared),
-        session: Arc::clone(&session),
-    };
+    let callback = Callback { shared, session };
     let fresh = Fresh {
         ready: job.ready,
         found,
@@ -942,17 +1291,25 @@ fn build_new_session(
         session: number,
         request: &job.request,
         closed: &job.close_asked,
+        scaled,
     };
-    let configured = (job.seams.build)(parts, fresh)?;
+    (job.seams.build)(parts, fresh)
+}
+
+/// Makes the first request of the session the last build made. The drop's
+/// flag is read again before that request: no sample is requested after
+/// the drop.
+fn finish(job: &Job, parts: &Parts, configured: Configured) -> Result<Configured, StageError> {
     // Redundant with `request_next`, which also reads the drop's flag and
     // refuses; kept so the owner says so itself. No test can tell the two
     // apart.
     if job.close_asked.load(SeqCst) {
         return Err(other());
     }
+    let session = parts.session.as_ref().ok_or_else(other)?;
     // The layout before the first request; the diagnostics follow it.
-    shared.set_configured(configured);
-    if !shared.request_next(&session) {
+    job.shared.set_configured(configured);
+    if !job.shared.request_next(session) {
         return Err(other());
     }
     Ok(configured)
@@ -965,8 +1322,11 @@ fn build_new_session(
 /// makes nothing more) and before the reader goes into the slot. The tests
 /// replace this builder, so its second and third reads of the flag have no
 /// automated test; a device held in activation past the drop is a check by
-/// hand.
-fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Configured, StageError> {
+/// hand. With `scaled`, the reader is made with the video processor. On
+/// `NeedsScaling` the reader is released and the source and activation
+/// shut down and taken out of the parts (`let_go`); that path has no
+/// automated test either (the tests replace this builder).
+fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Built, StageError> {
     let Fresh {
         ready,
         found,
@@ -974,6 +1334,7 @@ fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Configured, Stag
         session,
         request,
         closed,
+        scaled,
     } = fresh;
     let activation = found.activation.ok_or_else(other)?;
     parts.activation = Some(activation.clone());
@@ -988,25 +1349,41 @@ fn build_session(parts: &mut Parts, fresh: Fresh<'_>) -> Result<Configured, Stag
         return Err(other());
     }
     let callback: IMFSourceReaderCallback = callback.into();
-    let mut attributes: Option<IMFAttributes> = None;
-    // SAFETY: a valid out-pointer.
-    unsafe { MFCreateAttributes(&mut attributes, 1) }.map_err(|_| other())?;
-    let attributes = attributes.ok_or_else(other)?;
-    // SAFETY: a live store; the callback is a live COM object the store
-    // keeps a reference to.
-    unsafe { attributes.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback) }
-        .map_err(|_| other())?;
+    let attributes = reader_attributes(ready, &callback, scaled.is_some())?;
     // SAFETY: a live source and attribute store.
     let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &attributes) }
         .map_err(|_| other())?;
-    let configured = configure(ready, &reader, request)?;
+    let configured = match configure(ready, &reader, request, scaled)? {
+        Built::Ready(configured) => configured,
+        Built::NeedsScaling(mode) => {
+            let_go(parts, reader);
+            return Ok(Built::NeedsScaling(mode));
+        }
+    };
     if closed.load(SeqCst) {
         return Err(other());
     }
     parts
         .shared
         .put_reader(session, Requester::Reader(Reader(reader)));
-    Ok(configured)
+    Ok(Built::Ready(configured))
+}
+
+/// Releases a reader no sample was requested of, then shuts its source and
+/// activation down, each once, and takes them out of the parts, as
+/// `formats_with` ends. Releasing a reader shuts its media source down
+/// (Microsoft Learn, `MFCreateSourceReaderFromMediaSource`), so the source
+/// cannot serve a second reader: the next build activates the device again.
+fn let_go(parts: &mut Parts, reader: IMFSourceReader) {
+    drop(reader);
+    if let Some(source) = parts.source.take() {
+        // SAFETY: a live source, shut down once, its reader released.
+        let _ = unsafe { source.Shutdown() };
+    }
+    if let Some(activation) = parts.activation.take() {
+        // SAFETY: the live activation object that made the source.
+        let _ = unsafe { activation.ShutdownObject() };
+    }
 }
 
 // --- the reopen run (`reopen.rs` for the order and its precedents) ---------------

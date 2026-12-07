@@ -237,6 +237,12 @@ pub(crate) struct Session {
     /// on. A callback that leaves a stopped session also notifies it.
     flushed: Mutex<bool>,
     changed: Condvar,
+    /// A sample of this session was read (`publish`): under scaling, only
+    /// the first sample's refusal ends the session.
+    read_one: AtomicBool,
+    /// The warning that the camera changed its mode under a scaled session
+    /// was logged for this session.
+    warned_mode_change: AtomicBool,
 }
 
 impl Session {
@@ -248,6 +254,8 @@ impl Session {
             running: AtomicUsize::new(0),
             flushed: Mutex::new(false),
             changed: Condvar::new(),
+            read_one: AtomicBool::new(false),
+            warned_mode_change: AtomicBool::new(false),
         }
     }
 
@@ -461,6 +469,10 @@ pub(crate) struct Shared {
     /// The configuration of the current session, for the diagnostics;
     /// `Some` from the first session's first request on.
     configured: Mutex<Option<Configured>>,
+    /// The current session reads pictures the Source Reader's video
+    /// processor scaled (`Configured::scaled`); written with the layout,
+    /// before the session's first request.
+    scaled: AtomicBool,
     /// The camera's drop has begun (the owner's `close_asked`): no sample
     /// is requested from then on.
     closed: Arc<AtomicBool>,
@@ -506,6 +518,7 @@ impl Shared {
             reader: Mutex::new(None),
             layout: Mutex::new(layout),
             configured: Mutex::new(None),
+            scaled: AtomicBool::new(false),
             closed,
             arrived: AtomicBool::new(false),
             lost,
@@ -562,6 +575,7 @@ impl Shared {
     /// diagnostics report it.
     pub(crate) fn set_configured(&self, configured: Configured) {
         self.set_layout(configured.layout);
+        self.scaled.store(configured.scaled, SeqCst);
         *lock(&self.configured) = Some(configured);
     }
 
@@ -659,34 +673,46 @@ impl Shared {
 
     /// Publishes the picture in `sample`, which arrived at `time`, while
     /// `session` is current; a sample that cannot be read is counted and
-    /// skipped, never published.
-    fn publish(&self, session: &Session, sample: &IMFSample, time: CaptureTime) {
+    /// skipped, never published. Under scaling the buffer's own pitch is
+    /// required (`with_picture`), and `FirstUnreadable` says the session's
+    /// first sample could not be read. The publisher's lock is released on
+    /// return.
+    fn publish(&self, session: &Session, sample: &IMFSample, time: CaptureTime) -> Published {
         let layout = *lock(&self.layout);
+        let scaled = self.scaled.load(SeqCst);
         #[cfg(test)]
         self.stall_at(Stall::Publishing, session.number());
         let mut publisher = lock(&self.publisher);
         if self.lost.current() != session.number() {
-            return;
+            return Published::Done;
         }
         let Some(publisher) = publisher.as_mut() else {
-            return;
+            return Published::Done;
         };
         // Before the read: a sample the frame path refuses still arrived.
         self.arrived.store(true, Release);
-        let read = with_picture(self.ready, sample, layout, |picture| {
+        let read = with_picture(self.ready, sample, layout, scaled, |picture| {
             #[cfg(test)]
             test_seams::panic_if_planted();
             publisher.publish(picture, time);
         });
-        if read.is_err() {
-            self.skipped.fetch_add(1, Relaxed);
+        if read.is_ok() {
+            session.read_one.store(true, SeqCst);
+            return Published::Done;
+        }
+        self.skipped.fetch_add(1, Relaxed);
+        if scaled && !session.read_one.load(SeqCst) {
+            Published::FirstUnreadable
+        } else {
+            Published::Done
         }
     }
 
     /// Reads the current type again after a type change. False when the
     /// callback must stop: the slot holds no reader of `session` (taken, or
     /// replaced by a reopen) or the type cannot be read (lost).
-    fn follow_type_change(&self, session: &Session) -> bool {
+    /// `native_changed`: the flags said the device's own type changed.
+    fn follow_type_change(&self, session: &Session, native_changed: bool) -> bool {
         let slot = lock(&self.reader);
         let Some((_, requester)) = slot.as_ref().filter(|(n, _)| *n == session.number()) else {
             return false;
@@ -697,8 +723,38 @@ impl Shared {
             self.lose(session, CaptureErrorKind::Other);
             return false;
         };
-        *lock(&self.layout) = layout;
+        if self.scaled.load(SeqCst) {
+            self.follow_scaled_change(session, layout, native_changed);
+        } else {
+            *lock(&self.layout) = layout;
+        }
         true
+    }
+
+    /// A type change under scaling: the new layout keeps the range and the
+    /// matrix the session was configured with. The range was asked of the
+    /// video processor and read back with the processor in the chain; the
+    /// matrix is the camera mode's own, as the processor leaves chroma
+    /// untouched (`types::native_matrix`); a changed current type's labels
+    /// were not checked that way. The session goes on, as OpenCV's MSMF
+    /// backend logs a native type change and carries on
+    /// (`modules/videoio/src/cap_msmf.cpp`); a size that no longer crops
+    /// to the output is refused by the hand-off.
+    fn follow_scaled_change(&self, session: &Session, layout: SampleLayout, native_changed: bool) {
+        let mut stored = lock(&self.layout);
+        *stored = SampleLayout {
+            range: stored.range,
+            matrix: stored.matrix,
+            ..layout
+        };
+        drop(stored);
+        if native_changed && !session.warned_mode_change.swap(true, SeqCst) {
+            tracing::warn!(
+                width = layout.size.width(),
+                height = layout.size.height(),
+                "the camera changed its mode under a scaled session; the session goes on"
+            );
+        }
     }
 
     /// Requests `session`'s next sample while holding the slot's lock,
@@ -727,6 +783,15 @@ impl Shared {
         }
         requested.is_ok()
     }
+}
+
+/// What `publish` tells its caller.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Published {
+    /// Published, skipped, or not this session's to publish.
+    Done,
+    /// The first sample of a scaled session could not be read.
+    FirstUnreadable,
 }
 
 /// How often the timeout hook may ask whether the device is still listed,
@@ -833,6 +898,12 @@ fn on_read_sample(
     });
 }
 
+/// One callback's work for its session. Under scaling, a first sample the
+/// frame path cannot read ends the session as `FormatNotOffered`: it catches
+/// a video processor that does not deliver what was read back from it (no
+/// 2D buffer, a short buffer, another buffer count), not a device that
+/// ignored its mode, since the processor fits whatever arrives into the
+/// size asked. Later unreadable samples are counted and skipped.
 fn read_sample(
     shared: &Shared,
     session: &Session,
@@ -853,14 +924,17 @@ fn read_sample(
         shared.lose(session, CaptureErrorKind::Other);
         return;
     }
-    let changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED)
-        || has(flags, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
-    if changed && !shared.follow_type_change(session) {
+    let native_changed = has(flags, MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED);
+    let changed = native_changed || has(flags, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED);
+    if changed && !shared.follow_type_change(session, native_changed) {
         return;
     }
     if let Some(sample) = sample.filter(|_| !has(flags, MF_SOURCE_READERF_STREAMTICK)) {
         // Stamped on arrival (ADR-0017).
-        shared.publish(session, sample, capture_now());
+        if shared.publish(session, sample, capture_now()) == Published::FirstUnreadable {
+            shared.lose(session, CaptureErrorKind::FormatNotOffered);
+            return;
+        }
     }
     shared.request_next(session);
 }
