@@ -34,7 +34,7 @@ use garim_core::{
     PixelRect, PolicyConfig, Recovery, RegionDraw, Slot, Stage, StageError,
 };
 use garim_render::{
-    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MosaicSize, RenderSettings,
+    Artwork, Bgr, CoverArtwork, EmojiChoice, FrameCover, MaskShape, MosaicSize, RenderSettings,
 };
 use garim_vcam::fake::{FakeCamera as VirtualCamera, FakeDriver, Sent, SentObserver};
 use garim_vcam::{ReaderCount, SessionState, Signals, VirtualCamera as _};
@@ -232,6 +232,59 @@ pub fn filled(sent: &Sent, area: PixelRect, colour: Bgr) -> bool {
         .all(|y| (area.x as u32..area.x as u32 + area.width).all(|x| pixel(sent, x, y) == want))
 }
 
+/// Whether `sent` shows `track`'s face MASKED in frame `n`: policy
+/// `Covered` or `Holding`, no fallback, the frame number `n`, and at the
+/// detector's nose point and two mouth corners of `track` (those three
+/// pixels alone, what the product's trust test vouches for) the sent pixel
+/// is not the camera's. The rest of the face's box may show the picture:
+/// the eyes stay visible under the health mask by design. A blurred face
+/// is checked with `covered` (no camera pixel in the whole box) instead.
+pub fn masked(sent: &Sent, n: u32, track: &FaceTrack) -> bool {
+    let Observation::Detected(five) = track.observation() else {
+        return false;
+    };
+    let shows_camera = |point: LandmarkPoint| {
+        let (Ok(x), Ok(y)) = (u32::try_from(point.x), u32::try_from(point.y)) else {
+            return true;
+        };
+        x >= WIDTH || y >= HEIGHT || pixel(sent, x, y) == camera_pixel(n, x, y)
+    };
+    let points = [five.nose_tip, five.mouth_left, five.mouth_right];
+    matches!(
+        sent.policy,
+        garim_core::PolicyOutput::Covered | garim_core::PolicyOutput::Holding
+    ) && sent.fallback.is_none()
+        && frame_number(&sent.bytes) == Some(n)
+        && !points.into_iter().any(shows_camera)
+}
+
+/// The detector's nose point and two mouth corners of `track`, the pixels
+/// [`masked`] checks.
+pub fn trusted_points(track: &FaceTrack) -> [LandmarkPoint; 3] {
+    let Observation::Detected(five) = track.observation() else {
+        panic!("a generated track is detected");
+    };
+    [five.nose_tip, five.mouth_left, five.mouth_right]
+}
+
+/// The pixel of `sent` at `point`.
+pub fn pixel_at(sent: &Sent, point: LandmarkPoint) -> [u8; 4] {
+    pixel(sent, point.x as u32, point.y as u32)
+}
+
+/// Frame `n` as the camera delivers it at the default size, every pixel
+/// `value` in its three colour bytes except the top-left one, which keeps
+/// the frame number (so the scripts read it as [`picture`]'s).
+pub fn solid_picture(n: u32, value: u8) -> FakePicture {
+    FakePicture::from_fn(Layout::Bgra, size(), move |_, row, column| {
+        let (x, channel) = (column as u32 / 4, column % 4);
+        if (x, row as u32) == (0, 0) {
+            return camera_pixel(n, 0, 0)[channel];
+        }
+        if channel == 3 { 0xFF } else { value }
+    })
+}
+
 /// Whether `sent` is the neutral frame, every pixel of it.
 pub fn is_neutral(sent: &Sent) -> bool {
     sent.policy == garim_core::PolicyOutput::Neutral
@@ -258,6 +311,8 @@ pub enum Step {
     /// Return these detections as they are (a generated face's box, score
     /// and five points).
     Detected([Option<Detection>; 2]),
+    /// Wait until released, then return these detections as they are.
+    HoldDetected([Option<Detection>; 2]),
     Fail(StageError),
     Panic,
 }
@@ -280,6 +335,9 @@ pub enum CoverStep {
     /// comes back, the worst case for the rule that an error sends the
     /// neutral frame.
     CopyThenFail(StageError),
+    /// Draw, then say that a `Mask` region was drawn as its blur
+    /// (`CoverInput::blurred_instead_of_mask`), whatever was drawn.
+    BlursMask,
 }
 
 /// Copies every row of the camera picture `frame` into `out`.
@@ -321,6 +379,12 @@ pub struct Probe {
     /// Per frame number, the track of the first region of the plan a
     /// scripted cover was handed, plus one (0: no region or no track).
     tracks: [AtomicU64; 64],
+    /// The calls of a scripted cover's `forget_mask_poses`.
+    forgets: AtomicU64,
+    /// Per frame number, the rectangle of the first region of the plan a
+    /// scripted cover was handed: x, y, width and height, 16 bits each
+    /// (0: no region; a region is never empty).
+    rects: [AtomicU64; 64],
 }
 
 /// A draw choice as one byte for [`Probe::draws`]; 0 is no region.
@@ -387,7 +451,27 @@ impl Probe {
             stands: std::array::from_fn(|_| AtomicBool::new(false)),
             draws: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU8::new(0))),
             tracks: std::array::from_fn(|_| AtomicU64::new(0)),
+            forgets: AtomicU64::new(0),
+            rects: std::array::from_fn(|_| AtomicU64::new(0)),
         })
+    }
+
+    /// The rectangle of the first region of frame `n`'s plan a scripted
+    /// cover was handed, if it had one.
+    pub fn first_rect(&self, n: u32) -> Option<PixelRect> {
+        let packed = self.rects[n as usize].load(Ordering::SeqCst);
+        let part = |shift: u32| (packed >> shift) as u16;
+        (packed != 0).then(|| PixelRect {
+            x: i32::from(part(48) as i16),
+            y: i32::from(part(32) as i16),
+            width: u32::from(part(16)),
+            height: u32::from(part(0)),
+        })
+    }
+
+    /// How many times a scripted cover was told to forget its mask poses.
+    pub fn forgets(&self) -> u64 {
+        self.forgets.load(Ordering::SeqCst)
     }
 
     /// Records, for frame `n` below 64, whether `input`'s plan asked to
@@ -402,6 +486,15 @@ impl Probe {
         let first = input.regions().first().and_then(|region| region.track());
         let track = first.map_or(0, |id| u64::from(id.0) + 1);
         self.tracks[n as usize].store(track, Ordering::SeqCst);
+        let rect = input.regions().first().map(|region| region.rect());
+        let packed = rect.map_or(0, |rect| {
+            let part = |value: u64, shift: u32| (value & 0xFFFF) << shift;
+            part(rect.x as u16 as u64, 48)
+                | part(rect.y as u16 as u64, 32)
+                | part(u64::from(rect.width), 16)
+                | part(u64::from(rect.height), 0)
+        });
+        self.rects[n as usize].store(packed, Ordering::SeqCst);
         let mut regions = input.regions().iter();
         for draw in draws {
             let code = regions.next().map_or(0, |region| draw_code(region.draw()));
@@ -569,6 +662,12 @@ impl Detect for ScriptedDetector {
                 self.probe.hold();
                 faces
             }
+            Step::HoldDetected(detections) => {
+                self.probe.hold();
+                self.out.clear();
+                self.out.extend(detections.into_iter().flatten());
+                return Ok(&self.out);
+            }
             Step::Detected(detections) => {
                 self.out.clear();
                 self.out.extend(detections.into_iter().flatten());
@@ -589,13 +688,33 @@ impl Drop for ScriptedDetector {
     }
 }
 
-pub struct ScriptedCover {
-    inner: FrameCover,
+/// A cover scripted by frame number over `inner` (the real `FrameCover`
+/// unless a test needs another), counting `forget_mask_poses` and passing
+/// it on.
+pub struct ScriptedCover<C = FrameCover> {
+    inner: C,
     script: Script<CoverStep>,
     probe: Arc<Probe>,
 }
 
-impl Cover for ScriptedCover {
+impl<C> ScriptedCover<C> {
+    /// A cover drawing `inner` on every frame, with a probe of its own.
+    pub fn over(inner: C) -> ScriptedCover<C> {
+        let probe = Probe::new(None);
+        probe.change(|state| state.alive += 1);
+        ScriptedCover {
+            inner,
+            script: script(|_| CoverStep::Draw),
+            probe,
+        }
+    }
+
+    pub fn probe(&self) -> &Arc<Probe> {
+        &self.probe
+    }
+}
+
+impl<C: Cover> Cover for ScriptedCover<C> {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
         let n = input.frame().row(0).and_then(frame_number).unwrap_or(0);
         self.probe.record_plan(n, input);
@@ -608,12 +727,22 @@ impl Cover for ScriptedCover {
                 copy_camera_rows(&input.frame(), &mut out);
                 return Err(error);
             }
+            CoverStep::BlursMask => {
+                self.inner.cover(input, out)?;
+                input.blurred_instead_of_mask();
+                return Ok(());
+            }
         }
         self.inner.cover(input, out)
     }
+
+    fn forget_mask_poses(&mut self) {
+        self.probe.forgets.fetch_add(1, Ordering::SeqCst);
+        self.inner.forget_mask_poses();
+    }
 }
 
-impl Drop for ScriptedCover {
+impl<C> Drop for ScriptedCover<C> {
     fn drop(&mut self) {
         self.probe.change(|state| state.alive -= 1);
     }
@@ -1842,11 +1971,28 @@ fn cover_factory(
         }
         probe.change(|state| state.alive += 1);
         Ok(ScriptedCover {
-            inner: FrameCover::new(size, render, artwork())?,
+            inner: real_cover_of(size, render)?,
             script: Arc::clone(&script),
             probe: Arc::clone(&probe),
         })
     }
+}
+
+/// The shape the product's cover factory gives a cover built for
+/// `render`: the dental mask while the hold's switch is on (the hold under
+/// the health-mask style), none otherwise.
+pub fn mask_shape_for(render: RenderSettings) -> Option<MaskShape> {
+    if render.mask_hold && render.style == CoverStyle::Mask {
+        MaskShape::dental()
+    } else {
+        None
+    }
+}
+
+/// The real cover of `size` for `render`, with the harness's artwork and
+/// the shape [`mask_shape_for`] gives, as the product's factory builds it.
+pub fn real_cover_of(size: FrameSize, render: RenderSettings) -> Result<FrameCover, StageError> {
+    FrameCover::new(size, render, artwork())?.with_mask(mask_shape_for(render))
 }
 
 impl Harness {
@@ -1885,6 +2031,16 @@ impl Harness {
     /// which may then read earlier than the capture.
     pub fn deliver_ahead_of_clock(&mut self, n: u32, millis: u64, source: FrameSize) {
         let picture = picture(n, source);
+        self.capture
+            .as_mut()
+            .unwrap()
+            .deliver(&picture.picture(), at(millis));
+    }
+
+    /// Delivers [`solid_picture`]`(n, value)`, captured at `millis`.
+    pub fn deliver_solid(&mut self, n: u32, millis: u64, value: u8) {
+        self.set_clock(millis);
+        let picture = solid_picture(n, value);
         self.capture
             .as_mut()
             .unwrap()

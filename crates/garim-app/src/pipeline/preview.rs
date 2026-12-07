@@ -45,7 +45,8 @@ pub enum Preview {
 
 /// What a preview picture says of the health-mask style's blur. A hint for
 /// the window's note only: nothing decides what is sent from it. Read from
-/// the plan and the cover's settings, not from the pixels.
+/// the plan, the cover's settings and the cover's own report that it drew a
+/// `Mask` region as its blur, not from the pixels.
 ///
 /// Defined here, with no import from the rest of the pipeline, because
 /// `benches/preview.rs` compiles this file on its own.

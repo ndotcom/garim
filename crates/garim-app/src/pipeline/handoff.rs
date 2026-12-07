@@ -78,8 +78,16 @@ impl Slot {
     /// neither (which the count of plans rules out) the pair is not put and
     /// its own plan comes back, so the output holds its last frame to the
     /// bound and then goes neutral by its limit, rather than the loop
-    /// allocating or stopping. Frames are released after the lock.
+    /// allocating or stopping. Frames are released after the lock. Every
+    /// plan returned holds no mask pose: a pose lives only in the plan of
+    /// a pair still to be drawn.
     pub(super) fn put(&self, pair: Pair) -> Returned {
+        let mut returned = self.put_pair(pair);
+        returned.plan.clear_mask_poses();
+        returned
+    }
+
+    fn put_pair(&self, pair: Pair) -> Returned {
         let mut state = lock(&self.state);
         if let Some(old) = state.pair.take() {
             state.pair = Some(pair);
@@ -119,8 +127,9 @@ impl Slot {
         state.pair.take()
     }
 
-    /// Returns a used plan to the shelf.
-    pub(super) fn shelve(&self, plan: CoverPlan) {
+    /// Returns a used plan to the shelf, without its mask poses.
+    pub(super) fn shelve(&self, mut plan: CoverPlan) {
+        plan.clear_mask_poses();
         let mut state = lock(&self.state);
         if let Some(empty) = state.shelf.iter_mut().find(|place| place.is_none()) {
             *empty = Some(plan);
@@ -139,9 +148,10 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use garim_core::{CaptureErrorKind, CaptureTime, CoverPlan, StageError};
+    use garim_core::test_support::{mask_poses, set_mask_pose};
+    use garim_core::{CaptureErrorKind, CaptureTime, CoverPlan, FacePose, Slot, StageError};
 
-    use super::{Pair, Slot, lock};
+    use super::{Pair, Slot as HandOff, lock};
 
     #[derive(Clone, Copy, Debug)]
     enum Step {
@@ -153,7 +163,7 @@ mod tests {
         Shelve,
     }
 
-    fn plans_in(slot: &Slot) -> usize {
+    fn plans_in(slot: &HandOff) -> usize {
         let state = lock(&slot.state);
         usize::from(state.pair.is_some()) + state.shelf.iter().flatten().count()
     }
@@ -175,7 +185,7 @@ mod tests {
     }
 
     fn run(sequence: &[Step]) {
-        let slot = Slot::new([CoverPlan::new(), CoverPlan::new()]);
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
         let stop = AtomicBool::new(false);
         let mut inference = CoverPlan::new();
         let mut output: Option<CoverPlan> = None;
@@ -205,5 +215,68 @@ mod tests {
             let held = 1 + usize::from(output.is_some());
             assert_eq!(held + plans_in(&slot), 3, "after {sequence:?}");
         }
+    }
+
+    /// A plan holding a pose in both slots (a frontal pose at 40 cm).
+    fn posed() -> CoverPlan {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let pose = FacePose::new(identity, [0.0, 0.0, -40.0], 1.0).unwrap();
+        let mut plan = CoverPlan::new();
+        set_mask_pose(&mut plan, Slot::First, pose);
+        set_mask_pose(&mut plan, Slot::Second, pose);
+        assert!(holds_a_pose(&plan), "premise: the plan holds poses");
+        plan
+    }
+
+    fn holds_a_pose(plan: &CoverPlan) -> bool {
+        mask_poses(plan).iter().any(Option::is_some)
+    }
+
+    fn pair(plan: CoverPlan) -> Pair {
+        Pair {
+            frame: Err(StageError::capture(CaptureErrorKind::Timeout)),
+            plan,
+            captured: CaptureTime::from_duration(Duration::ZERO),
+            settings: crate::settings::UserSettings::default().pipeline(false),
+            epoch: 0,
+            masks_unavailable: false,
+        }
+    }
+
+    /// Read on the shelf itself, not through `put` (which clears a spare
+    /// again), so this fails without `shelve`'s own clear.
+    #[test]
+    fn a_shelved_plan_holds_no_pose() {
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        slot.shelve(posed());
+        let state = lock(&slot.state);
+        assert_eq!(state.shelf.iter().flatten().count(), 3, "premise: shelved");
+        assert!(!state.shelf.iter().flatten().any(holds_a_pose));
+    }
+
+    #[test]
+    fn displaced_plan_returns_to_inference_without_pose() {
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        assert!(!slot.put(pair(posed())).displaced, "premise: a spare");
+        let returned = slot.put(pair(CoverPlan::new()));
+        assert!(returned.displaced, "premise: the posed pair was displaced");
+        assert!(!holds_a_pose(&returned.plan));
+    }
+
+    #[test]
+    fn a_plan_handed_back_for_want_of_a_spare_holds_no_pose() {
+        let slot = HandOff::new([CoverPlan::new(), CoverPlan::new()]);
+        let stop = AtomicBool::new(false);
+        // Two pairs taken and held, nothing shelved: the shelf is empty.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            slot.put(pair(CoverPlan::new()));
+            held.push(slot.take(Duration::ZERO, &stop).unwrap());
+        }
+        assert_eq!(lock(&slot.state).shelf.iter().flatten().count(), 0);
+        let returned = slot.put(pair(posed()));
+        assert!(returned.displaced, "premise: no spare, handed back");
+        assert!(lock(&slot.state).pair.is_none(), "premise: not put");
+        assert!(!holds_a_pose(&returned.plan));
     }
 }

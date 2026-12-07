@@ -520,6 +520,7 @@ mod tests {
             published: None,
             fallback: None,
             published_stood: false,
+            published_mask_blurred: false,
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,

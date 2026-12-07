@@ -357,11 +357,15 @@ last wait grows by twice the longest delays a frame can sleep; the panic
 counts include calls that had not returned at the stop.
 Header lines start with #. One line per sent frame, tab-separated:
   <send> <seen ms> <kind> <policy> <fallback> <tag> <age ms>
-  <planned> <corners> <stand> <regions> <plans> <cause> <trailing|->
+  <planned> <corners> <stand> <regions> <plans> <cause> <cover_blurred>
+  <trailing|->
 <kind> is live, stood, again, kept, whole, neutral, lost or ?;
 <cause> is why a neutral frame with no fallback was sent, as the
 pipeline's status named that very frame (the header's legend), - where
 the reader's status copy did not name it, and on every other row;
+<cover_blurred> is blurred when the cover drew a mask region of the frame
+as its blur, no when it did not, - where the reader's status copy was not
+exactly that row's, on a lost row and on a frame sent again;
 <tag> is the clip frame shown (read from four corner tags), - where the
 policy keeps no camera picture, ? where it cannot be read; <planned> is
 the clip frame whose plan the cover drew (joined by the mark the example
@@ -708,6 +712,10 @@ impl<C: Cover> Cover for MarkingCover<C> {
         }
         locked(&self.log.table).record(compose);
         result
+    }
+
+    fn forget_mask_poses(&mut self) {
+        self.inner.forget_mask_poses();
     }
 }
 
@@ -1111,6 +1119,17 @@ fn cause_for(n: u64, status: &Status) -> Option<NeutralCause> {
         .filter(|_| status.sent > n && status.neutral_at == n)
 }
 
+/// Row `n`'s cover-blurred flag (`Status::published_mask_blurred`), only
+/// when `status` is exactly the copy after row `n` was counted and before
+/// any later send (`sent == n + 1`): every new frame the driver took writes
+/// the flag, so for a row that is not a frame sent again that copy's flag
+/// is the row's own (a frame sent again leaves the flag as it was, and its
+/// row prints `-` by its own rule). `None` otherwise: unknown, never
+/// guessed.
+fn mask_blurred_for(n: u64, status: &Status) -> Option<bool> {
+    (status.sent == n + 1).then_some(status.published_mask_blurred)
+}
+
 impl Reader {
     fn run(self) -> Readings {
         let mut readings = Readings {
@@ -1138,7 +1157,7 @@ impl Reader {
             let record = self.take(
                 n,
                 seen_at,
-                cause,
+                (cause, mask_blurred_for(n, &status)),
                 &mut readings.copies,
                 &mut readings.export,
             );
@@ -1156,7 +1175,7 @@ impl Reader {
         &self,
         n: u64,
         seen_at: Duration,
-        cause: Option<NeutralCause>,
+        (cause, mask_blurred): (Option<NeutralCause>, Option<bool>),
         copies: &mut Copies,
         export: &mut ExportSeen,
     ) -> Record {
@@ -1168,6 +1187,7 @@ impl Reader {
             fallback: sent.fallback,
             tags: tag::copy_tags(&sent.bytes, WIDTH as usize, HEIGHT as usize),
             cause,
+            mask_blurred,
         });
         if let Some(exporter) = &self.export {
             let outcome = sent.map(|(_, sent)| exporter.offer(n, sent.bytes));
@@ -1871,6 +1891,71 @@ mod tests {
             (calls.entered, calls.returned, calls.inner_errors),
             (1, 1, 1)
         );
+    }
+
+    /// Counts `forget_mask_poses` and draws nothing.
+    struct CountsForgets(u32);
+
+    impl Cover for CountsForgets {
+        fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+            Ok(())
+        }
+
+        fn forget_mask_poses(&mut self) {
+            self.0 += 1;
+        }
+    }
+
+    /// The loop tells the cover it holds to forget its mask poses; the
+    /// tool's wrapper passes that on to the product's cover inside it.
+    #[test]
+    fn the_marking_cover_forwards_forget() {
+        let recorders = test_recorders(0, 8);
+        let mut cover = MarkingCover {
+            inner: CountsForgets(0),
+            log: Arc::clone(&recorders.log),
+            delayer: recorders.cover_delay.clone(),
+        };
+        cover.forget_mask_poses();
+        cover.forget_mask_poses();
+        assert_eq!(cover.inner.0, 2);
+    }
+
+    fn flagged(sent: u64, blurred: bool) -> Status {
+        Status {
+            published_mask_blurred: blurred,
+            ..status(sent)
+        }
+    }
+
+    /// A copy that counted row 4 and nothing after it (`sent` 5) carries
+    /// row 4's flag, whichever it is.
+    #[test]
+    fn a_row_whose_status_copy_is_exactly_its_own_prints_the_flag() {
+        assert_eq!(mask_blurred_for(4, &flagged(5, true)), Some(true));
+        assert_eq!(mask_blurred_for(4, &flagged(5, false)), Some(false));
+    }
+
+    /// A copy taken after a later send (its flag is that send's) or before
+    /// row 4 was counted says nothing of row 4.
+    #[test]
+    fn a_row_after_a_later_send_prints_no_flag_word() {
+        assert_eq!(mask_blurred_for(4, &flagged(6, true)), None);
+        assert_eq!(mask_blurred_for(4, &flagged(6, false)), None);
+        assert_eq!(mask_blurred_for(4, &flagged(4, true)), None);
+    }
+
+    #[test]
+    fn the_usage_text_names_the_cover_blurred_column() {
+        let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
+        for words in [
+            "<plans> <cause> <cover_blurred>   <trailing|->",
+            "<cover_blurred> is blurred when the cover drew a mask region of the frame as its blur, no when \
+             it did not, - where the reader's status copy was not exactly that row's, on a lost row and on a \
+             frame sent again;",
+        ] {
+            assert!(usage.contains(words), "{words}");
+        }
     }
 
     /// A cover that panics, as a cover with a bug would.
@@ -3341,6 +3426,7 @@ mod tests {
             published: None,
             fallback: None,
             published_stood: false,
+            published_mask_blurred: false,
             capture: None,
             capture_standing: None,
             inference: InferenceState::Running,
@@ -3374,6 +3460,7 @@ mod tests {
             fallback: None,
             tags: Some(sent_tags(0, 0)),
             cause: None,
+            mask_blurred: None,
         };
         let mut composes = Composes::with_capacity(4);
         composes.record(plan::Compose {
@@ -3433,7 +3520,7 @@ mod tests {
         let body: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             body,
-            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-"]
+            ["0\t50.0\tlive\tcovered\t-\t0\t50.0\t0\t4\t0\t0\tnone\t-\t-\t-"]
         );
         assert!(!text.contains("# frame columns:"));
         let totals: Vec<&str> = text
@@ -3569,6 +3656,7 @@ mod tests {
             fallback: None,
             tags: Some(sent_tags(0, 0)),
             cause,
+            mask_blurred: None,
         })
     }
 

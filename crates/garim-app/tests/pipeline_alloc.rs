@@ -20,7 +20,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use garim_app::pipeline::Preview;
-use garim_core::{CaptureErrorKind, RegionDraw, Slot, StageError};
+use garim_core::{CaptureErrorKind, CoverStyle, RegionDraw, Slot, StageError};
+use garim_render::{FrameCover, RenderSettings};
 use support::*;
 
 thread_local! {
@@ -249,9 +250,12 @@ fn the_loop_allocates_nothing_per_frame_while_a_face_is_masked_and_while_the_pic
 /// The ready face's first landmark run is on frame 4, so on every counted
 /// frame the product's gate runs whole: `mask_ready` with its pose, and
 /// the nose-and-mouth test (a second pose and `MaskShape::covers` on the
-/// shipped mask, whose buffers are on the stack); the face is masked.
+/// shipped mask, whose buffers are on the stack); the face is planned with
+/// its pose and the cover draws the mask on every counted frame (its blur
+/// flag false), with the dental shape the harness's cover is built with.
 #[test]
 fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
+    let track = READY_FACE.generate().1;
     let mut harness = Setup {
         counter: Some(thread_allocations),
         ..real_gate_setup(&[&READY_FACE], |_| 0)
@@ -259,7 +263,13 @@ fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
     .start();
     harness.next();
     for n in 1..=LAST {
-        harness.send(n, 100 * u64::from(n));
+        let sent = harness.send(n, 100 * u64::from(n));
+        if n >= WARM {
+            assert!(masked(&sent, n, &track), "frame {n}");
+            let status = harness.wait_status(|status| status.sent > u64::from(n));
+            assert_eq!(status.sent, u64::from(n) + 1, "frame {n}");
+            assert!(!status.published_mask_blurred, "frame {n}: blurred");
+        }
     }
     for n in WARM..=LAST {
         let verdict = READY_FACE.product_verdict;
@@ -268,6 +278,91 @@ fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
         assert_eq!(harness.cover.draws(n), masked, "frame {n}");
     }
     assert_no_allocation_between_readings(&harness);
+}
+
+/// The ready face masked, then a cover error on frame 10, inside the
+/// counted window: that frame goes out neutral and the cover is told to
+/// forget its mask poses; the frames after it are masked again. Neither
+/// the forgetting nor the masks drawn after it allocate.
+#[test]
+fn the_loop_allocates_nothing_when_the_cover_forgets_after_a_mask() {
+    const FAILING: u32 = 10;
+    let track = READY_FACE.generate().1;
+    let mut harness = Setup {
+        counter: Some(thread_allocations),
+        cover: script(|n| {
+            if n == FAILING {
+                CoverStep::CopyThenFail(RENDER_RESTART)
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..real_gate_setup(&[&READY_FACE], |_| 0)
+    }
+    .start();
+    harness.next();
+    let mut before = None;
+    for n in 1..=LAST {
+        if n == FAILING {
+            before = Some(harness.cover.forgets());
+        }
+        let sent = harness.send(n, 100 * u64::from(n));
+        if n == FAILING {
+            assert!(is_neutral(&sent), "frame {n}");
+        } else if n >= WARM {
+            assert!(masked(&sent, n, &track), "frame {n}");
+        }
+    }
+    harness.wait_status(|status| status.sent > u64::from(LAST));
+    assert!(harness.cover.forgets() > before.unwrap(), "no forget");
+    assert_no_allocation_between_readings(&harness);
+}
+
+/// The allocations of one build by `make` for `render`, on this thread.
+fn allocations_of_a_build(
+    make: &mut impl FnMut(RenderSettings) -> Result<FrameCover, StageError>,
+    render: RenderSettings,
+) -> u64 {
+    let before = thread_allocations();
+    let cover = make(render).unwrap();
+    let after = thread_allocations();
+    drop(cover);
+    after - before
+}
+
+/// The product's factory gives a cover the mask's buffers (both slots and
+/// the strip) only with the hold on under the health-mask style. Counted in
+/// allocation calls: the slots are sized by the shape, not the frame, so a
+/// byte bound would not say it. Each of the three builds holds exactly one
+/// kept frame (the hold or `keep_covered` keeps one, whatever the style),
+/// so the mask's buffers are the only difference.
+#[test]
+fn the_cover_factory_allocates_no_mask_drawing_with_the_hold_off() {
+    let artwork = garim_app::artwork::load().unwrap();
+    let mut make = garim_app::artwork::cover_factory(Ok(artwork), size());
+    let mask_kept = RenderSettings {
+        style: CoverStyle::Mask,
+        keep_covered: true,
+        ..render(COLOUR)
+    };
+    let mask_hold = RenderSettings {
+        style: CoverStyle::Mask,
+        mask_hold: true,
+        ..render(COLOUR)
+    };
+    let other_hold = RenderSettings {
+        style: CoverStyle::WholeFace,
+        mask_hold: true,
+        ..render(COLOUR)
+    };
+    let hold_off = allocations_of_a_build(&mut make, mask_kept);
+    let hold_on = allocations_of_a_build(&mut make, mask_hold);
+    let other_style = allocations_of_a_build(&mut make, other_hold);
+    assert!(
+        hold_on >= other_style + 3,
+        "the mask's buffers: {hold_on} against {other_style}"
+    );
+    assert_eq!(hold_off, other_style, "a shape with the hold off");
 }
 
 /// Both failure branches that do not close fall inside the counted window

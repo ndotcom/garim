@@ -43,6 +43,11 @@ pub(crate) struct Read {
     /// status copy the reader took for it named this very frame
     /// (`cause_for` in `main.rs`); `None` otherwise, never guessed.
     pub(crate) cause: Option<NeutralCause>,
+    /// Whether the cover drew a `Mask` region of this frame as its blur
+    /// (`Status::published_mask_blurred`), only when the status copy the
+    /// reader took for it was exactly this row's (`mask_blurred_for` in
+    /// `main.rs`); `None` otherwise: unknown, never guessed.
+    pub(crate) mask_blurred: Option<bool>,
 }
 
 impl Read {
@@ -417,7 +422,8 @@ pub(crate) fn ms(duration: Duration) -> String {
 }
 
 /// One row, tab-separated: send, seen_ms, kind, policy, fallback, tag,
-/// age_ms, planned, corners, stand, regions, plans, cause, trailing.
+/// age_ms, planned, corners, stand, regions, plans, cause, cover_blurred,
+/// trailing.
 pub(crate) fn row_line(
     send: usize,
     record: &Record,
@@ -427,7 +433,7 @@ pub(crate) fn row_line(
 ) -> String {
     let Some(read) = record else {
         return format!(
-            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
+            "{send}\t-\tlost\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{}",
             trailing_word(row)
         );
     };
@@ -442,15 +448,42 @@ pub(crate) fn row_line(
     };
     let [planned, stand, regions, listed] = plan_columns(row.joined, plans);
     format!(
-        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}\t{}",
+        "{send}\t{}\t{}\t{}\t{}\t{tag}\t{age}\t{planned}\t{}\t{stand}\t{regions}\t{listed}\t{}\t{}\t{}",
         ms(read.seen_at),
         kind_word(row.kind),
         policy_word(read.policy),
         fallback_word(read.fallback),
         corners_word(row.corners),
         read.cause.map_or("-", cause_word),
+        cover_blurred_word(read),
         trailing_word(row)
     )
+}
+
+/// The `cover_blurred` column: `blurred` or `no` from the row's exact
+/// status copy, `-` when the copy was not exactly this row's or the row is
+/// a frame sent again (the status leaves the flag as it was then: the
+/// report of the frame it repeats is on that frame's row).
+fn cover_blurred_word(read: &Read) -> &'static str {
+    match (read.resent, read.mask_blurred) {
+        (false, Some(true)) => "blurred",
+        (false, Some(false)) => "no",
+        (true, _) | (false, None) => "-",
+    }
+}
+
+/// The `# cover blurred a mask:` totals line: rows whose word is `blurred`,
+/// and rows whose word is `-` (lost, sent again, or no exact status copy).
+pub(crate) fn cover_blurred_line(records: &[Record]) -> String {
+    let words = records
+        .iter()
+        .map(|record| record.as_ref().map_or("-", cover_blurred_word));
+    let (blurred, unknown) = words.fold((0, 0), |(blurred, unknown), word| match word {
+        "blurred" => (blurred + 1, unknown),
+        "-" => (blurred, unknown + 1),
+        _ => (blurred, unknown),
+    });
+    format!("# cover blurred a mask: {blurred} rows; unknown {unknown} rows")
 }
 
 /// The word a row and the totals print for a cause. Exhaustive, so a cause
@@ -809,7 +842,14 @@ fn cause_column_lines(out: &mut String) {
         crate::CAUSE_TRIES
     );
     out.push_str(
-        "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing\n",
+        "# cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no pose, \
+         no shape, or the mask refused), no when it did not, both from the status copy the reader took for that \
+         row when it was exactly that row's (it had counted that frame and none after it); - otherwise, on a lost \
+         row and on a frame sent again: unknown, never guessed\n",
+    );
+    out.push_str(
+        "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause \
+         cover_blurred trailing\n",
     );
 }
 
@@ -1095,6 +1135,7 @@ pub(crate) fn totals(out: &mut String, run: &Totals<'_>) {
         "{}",
         neutral_causes_line(causes, run.records, run.cause_waits)
     );
+    let _ = writeln!(out, "{}", cover_blurred_line(run.records));
     counts_totals(out, run);
     slept_totals(out, &run.slept);
     fault_totals(out, run.faults, run.calls.refusal_failed);
@@ -1480,6 +1521,7 @@ pub(crate) mod tests {
             fallback: None,
             tags: Some(tags),
             cause: None,
+            mask_blurred: None,
         }
     }
 
@@ -1809,7 +1851,7 @@ pub(crate) mod tests {
         assert_eq!((field(&line, 5), field(&line, 6)), ("-", "-"));
         assert_eq!((field(&line, 7), field(&line, 8)), ("1", "-"));
         let line = run.line(0);
-        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 7]);
+        assert_eq!(&line.split('\t').collect::<Vec<_>>()[7..], ["-"; 8]);
     }
 
     #[test]
@@ -1843,7 +1885,7 @@ pub(crate) mod tests {
         run.named(NeutralCause::CaptureTimeout, 100);
         assert_eq!(
             run.line(1),
-            "1\t100.0\tneutral\tneutral\t-\t-\t-\t-\t-\t-\t-\t-\tcapture-timeout\ttrailing"
+            "1\t100.0\tneutral\tneutral\t-\t-\t-\t-\t-\t-\t-\t-\tcapture-timeout\t-\ttrailing"
         );
     }
 
@@ -1867,9 +1909,34 @@ pub(crate) mod tests {
         run.composed(COVERED, Some(0), 0, 90);
         run.records.push(None);
         let (read, lost) = (run.line(0), run.line(1));
-        assert_eq!(read.split('\t').count(), 14);
-        assert_eq!(lost.split('\t').count(), 14);
+        assert_eq!(read.split('\t').count(), 15);
+        assert_eq!(lost.split('\t').count(), 15);
         assert_eq!(field(&lost, 12), "-");
+        assert_eq!(field(&lost, 13), "-");
+    }
+
+    /// The `cover_blurred` column, between `cause` and `trailing`: the
+    /// word of the row's exact status copy, `-` without one, on a frame
+    /// sent again and on a lost row.
+    #[test]
+    fn the_cover_blurred_column_prints_blurred_no_or_a_dash() {
+        let mut run = Run::new();
+        for flag in [Some(true), Some(false), None] {
+            run.composed(COVERED, Some(0), 0, 90);
+            if let Some(Some(read)) = run.records.last_mut() {
+                read.mask_blurred = flag;
+            }
+        }
+        run.again();
+        run.records.push(None);
+        let words: Vec<String> = (0..run.records.len())
+            .map(|n| field(&run.line(n), 13).to_owned())
+            .collect();
+        assert_eq!(words, ["blurred", "no", "-", "-", "-"]);
+        assert_eq!(
+            cover_blurred_line(&run.records),
+            "# cover blurred a mask: 1 rows; unknown 3 rows"
+        );
     }
 
     /// Distinct counts, so the order of the ten shows.
@@ -1943,7 +2010,7 @@ pub(crate) mod tests {
         assert_eq!(rows[1].kind, Kind::Lost);
         let line = run.line(1);
         assert_eq!(field(&line, 2), "lost");
-        assert_eq!(line.split('\t').count(), 14);
+        assert_eq!(line.split('\t').count(), 15);
         assert_eq!(
             run.verdict(),
             "# NOT VALID: 1 records were overwritten before they were read"
@@ -2080,7 +2147,7 @@ pub(crate) mod tests {
             .record(1, 4, answer(true, true), false, tracked);
         assert_eq!(
             run.line(0),
-            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-\t-"
+            "0\t100.0\tlive\tcovered\t-\t2\t80.0\t2\t4\t1\t5\t3:mask1:ready:detection,-:blur,4:style,5:mask2:no:tracked,+1\t-\t-\t-"
         );
         run.verdicts = Verdicts::with_frames(10);
         // A gate call that had no run to pair with has a verdict and no
@@ -2555,7 +2622,7 @@ pub(crate) mod tests {
             .position(|line| line.starts_with("# cause: "))
             .unwrap();
         assert_eq!(
-            lines[at..at + 4],
+            lines[at..at + 5],
             [
                 "# cause: why a neutral row with no fallback was sent, as the pipeline's status named that very \
                  frame: start-up (the loop's first frame), new-feed (owed after a start that opened a new feed), \
@@ -2575,7 +2642,12 @@ pub(crate) mod tests {
                  the only value; the totals' neutral causes come from the final status, not from the reader; the \
                  totals' capture-timeout rows named can be fewer than the capture-timeout count when rows went \
                  unnamed; with --frames each of them also gets a t line (t, a tab, seen_ms) after the f lines",
-                "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing",
+                "# cover_blurred column: blurred when the cover drew a mask region of that frame as its blur (no \
+                 pose, no shape, or the mask refused), no when it did not, both from the status copy the reader \
+                 took for that row when it was exactly that row's (it had counted that frame and none after it); \
+                 - otherwise, on a lost row and on a frame sent again: unknown, never guessed",
+                "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause \
+                 cover_blurred trailing",
             ]
         );
         // Every cause word is in the legend.
@@ -2593,7 +2665,7 @@ pub(crate) mod tests {
             "in pixels 3 to 5 of its first row (the mark)",
             "the preview picture would show it",
             "per cover call one short lock, 4 x 12 bytes read and 12 written; per detect four atomic writes (the current index, the frame's landmark run count, entered, the outcome), two counters and one short lock (the landmark runs kept are cleared); per landmark run one atomic read and one write beside its counters, and one short lock once it returned; per gate call one short lock and one more mask_ready beside the product's gate (one more face pose); a stage with no delay asked adds one branch per call",
-            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause trailing\n",
+            "# columns: send seen_ms kind policy fallback tag age_ms planned corners stand regions plans cause cover_blurred trailing\n",
             "# disturbance: the reader copies each sent frame once under the fake camera's lock, and copies the status under its lock at least once per row, before the frame, and again after a yield while the copy has not counted the row (bounded: see the cause column); the reader copies sum and max on the # ring: line time the frame copy only, and the # neutral causes: line counts the extra status copies as cause waits\n",
         ] {
             assert!(text.contains(fact), "{fact}");

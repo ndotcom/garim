@@ -115,6 +115,13 @@ pub use garim_vision::Readiness;
 /// keeps nothing across frames and logs nothing of what it is given (the
 /// points are landmarks: `privacy-invariants.md`). A panic inside it is one
 /// of the landmark stage's counted failures.
+///
+/// An implementation that answers `ready` vouches that the mask placed by
+/// `garim_vision::face_pose(points, size)`, which the inference thread
+/// fits to the same points and size and hands the cover in the frame's
+/// plan, covers the face as ADR-0025 section 4 requires. The product's one
+/// gate, [`MaskReady`], tests exactly that; the property is that gate's,
+/// not this trait's.
 pub trait MaskGate {
     /// The answer for `track`, whose landmarks in this frame are `points`,
     /// in a frame of `size`.

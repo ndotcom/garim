@@ -2400,7 +2400,9 @@ impl Detect for Gated {
         }
         let faces = match (self.script)(n) {
             Step::Faces(faces) | Step::Hold(faces) => faces,
-            Step::Detected(_) => unreachable!("the gated scripts give boxes"),
+            Step::Detected(_) | Step::HoldDetected(_) => {
+                unreachable!("the gated scripts give boxes")
+            }
             Step::Fail(error) => return Err(error),
             Step::Panic => panic!("scripted detector panic"),
         };
@@ -2442,12 +2444,12 @@ fn open_all(gates: &[Gate; 5]) {
 
 /// On frame `on`, copies the camera picture into the output, then panics;
 /// draws the real cover on every other frame.
-struct WritesThenPanics {
-    inner: FrameCover,
+struct WritesThenPanics<C = FrameCover> {
+    inner: C,
     on: u32,
 }
 
-impl Cover for WritesThenPanics {
+impl<C: Cover> Cover for WritesThenPanics<C> {
     fn cover(&mut self, input: &CoverInput<'_>, mut out: FrameMut<'_>) -> Result<(), StageError> {
         let frame = input.frame();
         if frame.row(0).and_then(frame_number) != Some(self.on) {
@@ -2456,10 +2458,14 @@ impl Cover for WritesThenPanics {
         copy_camera_rows(&frame, &mut out);
         panic!("scripted cover panic after writing the picture");
     }
+
+    fn forget_mask_poses(&mut self) {
+        self.inner.forget_mask_poses();
+    }
 }
 
 fn real_cover(render: RenderSettings) -> Result<FrameCover, StageError> {
-    FrameCover::new(size(), render, artwork())
+    real_cover_of(size(), render)
 }
 
 // Part 1: a late pair.
@@ -5476,6 +5482,45 @@ fn sent_covered(
     }
 }
 
+/// The status once frame `n` (sent after the start-up frame, none other
+/// between) is counted: its flags are frame `n`'s.
+fn status_of_frame(harness: &Harness, n: u32) -> Status {
+    let status = harness.wait_status(|status| status.sent > u64::from(n));
+    assert_eq!(
+        status.sent,
+        u64::from(n) + 1,
+        "frame {n}: another frame was sent"
+    );
+    status
+}
+
+/// As [`sent_covered`], except that from [`FIRST_RUN`] on, where the gate
+/// lets the face keep or start a mask, frame `n` must show it masked
+/// (`masked`, at the detector's nose and mouth corners of
+/// `tracks[which(n)]`) with the cover's blur flag false.
+fn sent_masked_from_the_first_run(
+    harness: &mut Harness,
+    faces: &[&GeneratedFace],
+    which: fn(u32) -> usize,
+    last: u32,
+) {
+    let tracks: Vec<_> = faces.iter().map(|face| face.generate().1).collect();
+    harness.next();
+    for n in 1..=last {
+        let sent = harness.send(n, time_of(n));
+        if n < FIRST_RUN {
+            assert!(
+                covered(&sent, n, faces[which(n)].rect),
+                "frame {n}: {sent:?}"
+            );
+        } else {
+            assert!(masked(&sent, n, &tracks[which(n)]), "frame {n}: {sent:?}");
+            let flag = status_of_frame(harness, n).published_mask_blurred;
+            assert!(!flag, "frame {n}: the cover blurred the mask");
+        }
+    }
+}
+
 /// The gate's recorded answers for frames 1 to `last`.
 fn verdicts_through(harness: &Harness, last: u32) -> Vec<Verdict> {
     (1..=last).map(|n| harness.gate.verdict(n)).collect()
@@ -5500,7 +5545,13 @@ fn the_real_gate_masks_a_plausible_face_and_blurs_one_it_refuses() {
     for (face, draw) in cases {
         let faces = [face];
         let mut harness = real_gate_setup(&faces, |_| 0).start();
-        sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
+        // A masked face shows its eyes by design; a refused one is blurred
+        // over its whole box.
+        if draw == RegionDraw::Blur {
+            sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
+        } else {
+            sent_masked_from_the_first_run(&mut harness, &faces, |_| 0, REAL_LAST);
+        }
         not_asked_before_the_first_run(&harness);
         for n in FIRST_RUN..=REAL_LAST {
             assert_eq!(harness.gate.verdict(n), face.product_verdict, "frame {n}");
@@ -5645,7 +5696,7 @@ fn the_real_gate_keeps_a_mask_through_frames_that_could_not_start_one() {
     const LAST: u32 = 12;
     let faces = [&READY_FACE, &KEEP_ONLY_FACE];
     let mut harness = real_gate_setup(&faces, ready_then_keep_only).start();
-    sent_covered(&mut harness, &faces, ready_then_keep_only, LAST);
+    sent_masked_from_the_first_run(&mut harness, &faces, ready_then_keep_only, LAST);
     let verdicts = verdicts_through(&harness, LAST);
     let mut want = vec![Verdict::NotAsked; FIRST_RUN as usize - 1];
     want.push(Verdict::ReadyToStart);
@@ -5658,5 +5709,660 @@ fn the_real_gate_keeps_a_mask_through_frames_that_could_not_start_one() {
         assert_eq!(harness.cover.draws(n), masked, "frame {n}: {verdicts:?}");
         assert_eq!(harness.cover.first_track(n), track, "frame {n}");
         assert!(!harness.cover.stand_requested(n), "frame {n}");
+    }
+}
+
+// The trusted face's pose in the loop: the plan carries it from the
+// inference thread, the real cover (built with the dental shape under the
+// hold, as the product's factory builds it) draws the mask by it, and the
+// cover is told to forget what it keeps of a pose whenever a frame leaves
+// the loop neutral. Counts of those calls are asserted to rise or to stay,
+// never as an exact number.
+
+/// The ready face's loop under the real gate, up to frame [`FIRST_RUN`]
+/// sent, that frame asserted masked with the cover's blur flag false.
+fn masked_through_the_first_run(setup: Setup) -> Harness {
+    let track = READY_FACE.generate().1;
+    let mut harness = setup.start();
+    harness.next();
+    for n in 1..=FIRST_RUN {
+        let sent = harness.send(n, time_of(n));
+        if n == FIRST_RUN {
+            assert!(masked(&sent, n, &track), "premise: masked: {sent:?}");
+        }
+    }
+    let status = status_of_frame(&harness, FIRST_RUN);
+    assert!(
+        !status.published_mask_blurred,
+        "premise: the mask was drawn"
+    );
+    harness
+}
+
+fn ready_face_setup() -> Setup {
+    real_gate_setup(&[&READY_FACE], |_| 0)
+}
+
+/// A pair far older than the hold bound when taken is sent neutral by the
+/// loop itself, without reaching the cover: only the neutral send's own
+/// call can make the cover forget.
+#[test]
+fn a_neutral_send_makes_the_cover_forget_its_poses() {
+    let mut harness = masked_through_the_first_run(ready_face_setup());
+    let before = harness.cover.forgets();
+    let n = FIRST_RUN + 1;
+    harness.set_clock(time_of(n) + 120_000);
+    harness.deliver_ahead_of_clock(n, time_of(n), size());
+    assert!(is_neutral(&harness.next()));
+    let status = status_of_frame(&harness, n);
+    let cause = status.neutral_cause;
+    assert_eq!(cause, Some(NeutralCause::TooOldAtHoldBound), "premise");
+    assert!(harness.cover.forgets() > before);
+}
+
+/// A capture error after a masked frame. What rules out the loop's own
+/// neutral send as the path are the two premises asserted first: the frame
+/// before was published covered (so no start-up neutral is owed) and no
+/// output error stands (so no neutral is owed after a send error); the
+/// error's pair therefore reaches the composition, and only the call after
+/// it can make the cover forget. The cause asserted afterwards does not
+/// tell the two paths apart (`send_neutral` names a capture error's pair by
+/// the capture's cause too); it only checks that the frame is the error's.
+#[test]
+fn a_failed_capture_makes_the_cover_forget_its_poses() {
+    let mut harness = masked_through_the_first_run(ready_face_setup());
+    let status = harness.status_now();
+    assert_eq!(status.published, Some(PolicyOutput::Covered), "premise");
+    assert_eq!(status.output, None, "premise: no send error is owed");
+    let before = harness.cover.forgets();
+    harness.fail(NOT_FOUND);
+    assert!(is_neutral(&harness.next()));
+    let status = status_of_frame(&harness, FIRST_RUN + 1);
+    let cause = status.neutral_cause;
+    assert_eq!(cause, Some(NeutralCause::CaptureError), "premise");
+    assert!(harness.cover.forgets() > before);
+}
+
+/// The first frame of a new capture generation, with no face, is planned
+/// neutral; read just before and just after it, with no capture error and
+/// no neutral the loop sends itself in between, the count rises.
+#[test]
+fn a_new_generation_planned_neutral_makes_the_cover_forget() {
+    let step = detected(&READY_FACE.generate().1);
+    let other_device = FrameSize::new(WIDTH, HEIGHT + 4).unwrap();
+    let mut harness = masked_through_the_first_run(Setup {
+        detect: script(move |n| if n <= FIRST_RUN { step } else { NOTHING }),
+        ..ready_face_setup()
+    });
+    let before = harness.cover.forgets();
+    let n = FIRST_RUN + 1;
+    harness.deliver_from(n, time_of(n), other_device);
+    let sent = harness.next();
+    assert!(is_neutral(&sent), "{sent:?}");
+    assert_eq!(sent.fallback, Some(Fallback::NeutralPolicy), "premise");
+    let status = status_of_frame(&harness, n);
+    assert_eq!(
+        status.neutral_cause, None,
+        "premise: not a neutral of its own"
+    );
+    assert!(harness.cover.forgets() > before);
+}
+
+/// A cover error on the frame after a masked one: `compose` seals it
+/// neutral, and the call after the composition makes the cover forget.
+#[test]
+fn a_frame_composed_neutral_makes_the_cover_forget() {
+    let failing = FIRST_RUN + 1;
+    let mut harness = masked_through_the_first_run(Setup {
+        cover: script(move |n| {
+            if n == failing {
+                CoverStep::CopyThenFail(DRAW_FAILED)
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        ..ready_face_setup()
+    });
+    let before = harness.cover.forgets();
+    let sent = harness.send(failing, time_of(failing));
+    assert!(is_neutral(&sent), "{sent:?}");
+    let fallback = sent.fallback;
+    assert_eq!(
+        fallback,
+        Some(Fallback::CoverFailed(DRAW_FAILED)),
+        "premise"
+    );
+    status_of_frame(&harness, failing);
+    assert!(harness.cover.forgets() > before);
+}
+
+/// Frames drawn with the mask are not a reason to forget: the count stays
+/// across them.
+#[test]
+fn covered_pairs_make_the_cover_forget_nothing() {
+    let track = READY_FACE.generate().1;
+    let mut harness = masked_through_the_first_run(ready_face_setup());
+    let before = harness.cover.forgets();
+    for n in FIRST_RUN + 1..=REAL_LAST {
+        let sent = harness.send(n, time_of(n));
+        assert!(masked(&sent, n, &track), "frame {n}: {sent:?}");
+        status_of_frame(&harness, n);
+    }
+    assert_eq!(harness.cover.forgets(), before);
+}
+
+/// A pair taken later than the output limit but inside the hold bound is
+/// still drawn with a pose: the face is masked and the cover did not blur
+/// it. The face does not move, so this does not tell its own pose from an
+/// earlier frame's; what ties a pose to its own frame is core's stamp
+/// check (`CoverInput::mask_pose` gives a pose only for the plan's own
+/// frame; core's `cover_input_gives_no_pose_for_another_frame`).
+#[test]
+fn a_late_pair_is_still_drawn_with_a_pose() {
+    let track = READY_FACE.generate().1;
+    let late = FIRST_RUN + 1;
+    let Step::Detected(found) = detected(&track) else {
+        panic!("a detection step");
+    };
+    let mut harness = masked_through_the_first_run(Setup {
+        detect: script(move |n| {
+            if n == late {
+                Step::HoldDetected(found)
+            } else {
+                Step::Detected(found)
+            }
+        }),
+        limits: PATIENT,
+        ..ready_face_setup()
+    });
+    harness.deliver(late, time_of(late));
+    harness.detector.wait_held(1);
+    // Between the output limit (900 ms) and the bound (1 s).
+    harness.set_clock(time_of(late) + 950);
+    harness.detector.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(late));
+    assert!(masked(&sent, late, &track), "{sent:?}");
+    let status = harness.wait_status(|status| status.timing.sent_late >= 1);
+    assert_eq!(status.late, 1, "premise: taken late");
+    assert!(!status.published_mask_blurred);
+}
+
+/// A plan whose regions are all `Mask` (so only the cover's report can give
+/// the blur hint), drawn by a cover that says it blurred a mask: the
+/// window's picture says blurred.
+#[test]
+fn the_hint_says_blurred_when_the_cover_blurred_a_mask() {
+    let mut harness = Setup {
+        cover: script(|n| {
+            if n >= FIRST_RUN {
+                CoverStep::BlursMask
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        preview: Preview::On,
+        ..ready_face_setup()
+    }
+    .start();
+    hinted_start(&mut harness);
+    for n in 1..=REAL_LAST {
+        let (sent, hint) = send_hinted(&mut harness, n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}");
+        if n >= FIRST_RUN {
+            let draws = harness.cover.draws(n);
+            assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
+            assert_eq!(hint, MaskHint::Blurred, "frame {n}");
+        }
+    }
+}
+
+/// A gate (a fake one; the product's needs the pose) that says ready on
+/// points no pose fits: the `Mask` region is planned without a pose, and
+/// the cover blurs the whole face and reports it. First, so that a cover
+/// with no shape cannot pass it, the harness's cover is shown to mask a
+/// face that has a pose.
+#[test]
+fn a_mask_region_without_a_pose_is_blurred_and_reported() {
+    drop(masked_through_the_first_run(ready_face_setup()));
+    let mut harness = mask_hold(Setup {
+        verdicts: script(|_| [GateStep::Ready; 2]),
+        ..Setup::default()
+    });
+    harness.next();
+    for n in 1..=REAL_LAST {
+        let sent = harness.send(n, time_of(n));
+        assert!(covered(&sent, n, face_a()), "frame {n}: {sent:?}");
+        if n >= FIRST_RUN {
+            assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "premise");
+            let draws = harness.cover.draws(n);
+            assert_eq!(draws, [RegionDraw::Mask(Slot::First)], "frame {n}: premise");
+            assert!(
+                status_of_frame(&harness, n).published_mask_blurred,
+                "frame {n}"
+            );
+        }
+    }
+}
+
+/// The ready face in frames of one colour, `value` in every byte but the
+/// frame number's: the sent pixels at the detector's nose and mouth
+/// corners of frames [`FIRST_RUN`] to [`REAL_LAST`], each frame's blur
+/// flag asserted false.
+fn trusted_pixels_over(value: u8) -> Vec<[u8; 4]> {
+    let track = READY_FACE.generate().1;
+    let mut harness = ready_face_setup().start();
+    harness.next();
+    let mut pixels = Vec::new();
+    for n in 1..=REAL_LAST {
+        harness.deliver_solid(n, time_of(n), value);
+        let sent = harness.next();
+        if n >= FIRST_RUN {
+            assert_eq!(harness.cover.draws(n), [RegionDraw::Mask(Slot::First)]);
+            let flag = status_of_frame(&harness, n).published_mask_blurred;
+            assert!(!flag, "frame {n} over {value}");
+            let points = trusted_points(&track);
+            pixels.extend(points.map(|point| pixel_at(&sent, point)));
+        }
+    }
+    pixels
+}
+
+/// The product's gate passed the face, so the mask placed by the same pose
+/// covers the detector's nose and mouth corners: under an all-black and an
+/// all-white camera the sent pixels there are equal (no camera byte shows
+/// through; a blur, or a mask that missed them, would differ).
+#[test]
+fn the_sent_frame_covers_every_point_the_product_gate_passed() {
+    let black = trusted_pixels_over(0x00);
+    let white = trusted_pixels_over(0xFF);
+    assert_eq!(black.len(), 3 * (REAL_LAST - FIRST_RUN + 1) as usize);
+    assert!(black == white, "a camera byte shows at a trusted point");
+}
+
+/// What a `FrameCover` built as the product's factory builds it for
+/// `render` draws for frame `n` of the harness's camera, under a `Covered`
+/// plan with one `Mask(First)` region `rect` of `track` and `pose`.
+fn drawn_alone(
+    n: u32,
+    render: RenderSettings,
+    region: (garim_core::PixelRect, garim_core::TrackId),
+    pose: garim_core::FacePose,
+) -> Vec<u8> {
+    use garim_core::test_support::{fake_plan, fixed_generation, region_drawn, set_mask_pose};
+    use garim_core::{FrameBuffer, OutputLoan, PixelFormat, compose};
+    let mut camera = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let mut view = camera.frame_mut();
+    let (bytes, stride) = view.plane_mut();
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let at = y as usize * stride + 4 * x as usize;
+            bytes[at..at + 4].copy_from_slice(&camera_pixel(n, x, y));
+        }
+    }
+    let frame = camera.frame(fixed_generation(1), 0, at(time_of(n)));
+    let draw = RegionDraw::Mask(Slot::First);
+    let region = region_drawn(region.0, Some(region.1), None, draw).unwrap();
+    let mut plan = fake_plan(frame.stamp(), PolicyOutput::Covered, &[region]);
+    set_mask_pose(&mut plan, Slot::First, pose);
+    let mut cover = real_cover_of(size(), render).unwrap();
+    let mut out = FrameBuffer::new(PixelFormat::Bgra8, size()).unwrap();
+    let mut view = out.frame_mut();
+    let sealed = compose(
+        frame,
+        &plan,
+        &PolicyConfig::default(),
+        &mut cover,
+        OutputLoan::new(view.reborrow()),
+    );
+    assert!(
+        !sealed.blurred_instead_of_mask(),
+        "premise: drawn alone masked"
+    );
+    view.plane_mut().0.to_vec()
+}
+
+/// The frame the loop sent with the ready face masked is, byte for byte,
+/// what a cover built the same way draws for the same camera frame: the
+/// right pose, frame size and shape at once. Independent of the loop: the
+/// pose (`face_pose` of the generated points), the shape
+/// (`MaskShape::dental`), the frame size, the camera frame and the cover's
+/// construction (`real_cover_of`). Taken from the loop: the region's
+/// rectangle and its track, as the cover was handed them. Bytes 0..4 (the
+/// top-left pixel, the harness's frame-number mark) are excluded. And the
+/// same face refused by the gate is sent with no camera pixel in its box.
+#[test]
+fn a_masked_face_is_sent_exactly_as_the_cover_draws_it_for_that_pose() {
+    let (points, track) = READY_FACE.generate();
+    let pose = garim_vision::face_pose(&points, size()).unwrap();
+    let mut harness = masked_through_the_first_run(ready_face_setup());
+    let n = FIRST_RUN + 1;
+    let sent = harness.send(n, time_of(n));
+    assert!(masked(&sent, n, &track), "premise: {sent:?}");
+    let rect = harness.cover.first_rect(n).expect("premise: a region");
+    let id = harness.cover.first_track(n).expect("premise: a track");
+    let render = mask_hold_settings().render;
+    let alone = drawn_alone(n, render, (rect, garim_core::TrackId(id)), pose);
+    assert_eq!(sent.bytes.len(), alone.len());
+    let differing = (4..sent.bytes.len())
+        .filter(|&i| sent.bytes[i] != alone[i])
+        .count();
+    assert_eq!(
+        differing, 0,
+        "bytes that differ from the cover's own drawing"
+    );
+
+    let mut refused = Setup {
+        verdicts: script(|_| [GateStep::NotReady; 2]),
+        ..ready_face_setup()
+    }
+    .start();
+    refused.next();
+    for n in 1..=REAL_LAST {
+        let sent = refused.send(n, time_of(n));
+        assert!(
+            covered(&sent, n, READY_FACE.rect),
+            "refused, frame {n}: {sent:?}"
+        );
+    }
+}
+
+/// Holds the cover on frame `k - 1`, lets frame `k` be planned under the
+/// harness's settings (masked, with its pose), then switches the settings
+/// to `then` before frame `k` is drawn; frame `k` as sent and its hint.
+fn drawn_after_a_switch(then: Settings) -> (Sent, MaskHint, Status) {
+    let k = FIRST_RUN + 2;
+    let mut harness = Setup {
+        cover: script(move |n| {
+            if n == k - 1 {
+                CoverStep::Hold
+            } else {
+                CoverStep::Draw
+            }
+        }),
+        preview: Preview::On,
+        ..ready_face_setup()
+    }
+    .start();
+    hinted_start(&mut harness);
+    for n in 1..k - 1 {
+        send_hinted(&mut harness, n, time_of(n));
+    }
+    harness.deliver(k - 1, time_of(k - 1));
+    harness.cover.wait_held(1);
+    harness.deliver(k, time_of(k));
+    // The landmark run of frame `k` begins after its settings were read.
+    harness.landmarker.wait_frame(k);
+    harness.pipeline().set_settings(then);
+    harness.cover.release();
+    let sent = harness.next_matching(|sent| frame_number(&sent.bytes) == Some(k));
+    let status = status_of_frame(&harness, k);
+    assert_eq!(harness.gate.verdict(k), Verdict::ReadyToStart, "premise");
+    let draws = harness.cover.draws(k);
+    assert_eq!(
+        draws,
+        [RegionDraw::Mask(Slot::First)],
+        "premise: planned masked"
+    );
+    (sent, taken_hint(&mut harness), status)
+}
+
+/// With the hold switched off between the plan and the draw, the cover
+/// built for the new settings has no shape and draws the style's own cover
+/// over the whole box: no mask, no blur reported, no blur hint, and not
+/// the neutral frame.
+#[test]
+fn a_pair_planned_under_the_hold_and_drawn_after_it_is_switched_off_shows_the_styles_cover() {
+    let mut off = mask_hold_settings();
+    off.render.mask_hold = false;
+    let (sent, hint, status) = drawn_after_a_switch(off);
+    let k = FIRST_RUN + 2;
+    assert!(covered(&sent, k, READY_FACE.rect), "{sent:?}");
+    assert!(!status.published_mask_blurred);
+    assert_eq!(hint, MaskHint::NoBlur);
+}
+
+/// As above with the style changed and the hold left on.
+#[test]
+fn a_pair_planned_under_the_mask_style_and_drawn_under_another_shows_that_styles_cover() {
+    let mut whole_face = mask_hold_settings();
+    whole_face.render.style = garim_core::CoverStyle::WholeFace;
+    let (sent, hint, status) = drawn_after_a_switch(whole_face);
+    let k = FIRST_RUN + 2;
+    assert!(covered(&sent, k, READY_FACE.rect), "{sent:?}");
+    assert!(!status.published_mask_blurred);
+    assert_eq!(hint, MaskHint::NoBlur);
+}
+
+/// Counts `forget_mask_poses` and draws nothing.
+struct CountsForgets(Arc<std::sync::atomic::AtomicU64>);
+
+impl Cover for CountsForgets {
+    fn cover(&mut self, _: &CoverInput<'_>, _: FrameMut<'_>) -> Result<(), StageError> {
+        Ok(())
+    }
+
+    fn forget_mask_poses(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The harness's wrappers pass `forget_mask_poses` on to the cover they
+/// wrap, so the loop's call reaches the real cover in every test.
+#[test]
+fn the_wrappers_forward_forget_mask_poses() {
+    let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut scripted = ScriptedCover::over(CountsForgets(Arc::clone(&count)));
+    scripted.forget_mask_poses();
+    assert_eq!(count.load(Ordering::SeqCst), 1, "ScriptedCover");
+    assert_eq!(scripted.probe().forgets(), 1);
+    let mut panics = WritesThenPanics {
+        inner: CountsForgets(Arc::clone(&count)),
+        on: 0,
+    };
+    panics.forget_mask_poses();
+    assert_eq!(count.load(Ordering::SeqCst), 2, "WritesThenPanics");
+}
+
+// The two mandatory failure modes of the landmark stage while the ready
+// face is actually drawn masked (its pose fitted, the shape in the cover),
+// not on points no pose fits.
+
+/// Frame `n` as sent, classified by what its plan drew: a frame whose plan
+/// drew the face `Mask` must show it masked (`masked`) with the cover's
+/// blur flag false; any other frame must leave no camera pixel in the
+/// face's box (`covered`). So no blurred frame passes as `masked`. `flag`
+/// is frame `n`'s own blur flag, read exactly by the caller. Returns
+/// whether the frame was drawn `Mask`.
+fn masked_or_covered(
+    harness: &Harness,
+    (sent, n, flag): (&Sent, u32, bool),
+    track: &garim_core::FaceTrack,
+) -> bool {
+    let drawn_mask = harness.cover.draws(n) == [RegionDraw::Mask(Slot::First)];
+    if drawn_mask {
+        assert!(masked(sent, n, track), "frame {n}: drawn Mask: {sent:?}");
+        assert!(!flag, "frame {n}: the cover blurred the mask");
+    } else {
+        assert!(covered(sent, n, READY_FACE.rect), "frame {n}: {sent:?}");
+    }
+    drawn_mask
+}
+
+/// The sends observed so far that were new frames, not sent again.
+fn new_sends_observed(harness: &Harness) -> u64 {
+    let observer = &harness.observer;
+    let new = (0..observer.sent()).filter(|&i| !observer.was_resent(i).expect("a kept record"));
+    new.count() as u64
+}
+
+/// The cover's blur flag of the last new frame observed, from the status
+/// copy that has counted exactly the new frames observed so far (a frame
+/// sent again leaves the flag as it was). Exact only while no new frame
+/// can be sent unobserved: the caller holds the inference thread in the
+/// detector on the next frame (so no capture timeout fires) and the last
+/// frame is held for sending again (so no neutral frame comes by the
+/// limit); the equality is asserted, never assumed.
+fn flag_of_the_last_new_frame(harness: &Harness) -> bool {
+    let new = new_sends_observed(harness);
+    let status = harness.wait_status(|status| status.sent - status.timing.resent >= new);
+    let counted = status.sent - status.timing.resent;
+    assert_eq!(counted, new, "a new frame was sent unobserved");
+    status.published_mask_blurred
+}
+
+/// After frames sent masked, a landmark run that fails sends that frame
+/// neutral at once and makes the cover forget; every later frame with
+/// landmarks is masked (drawn `Mask`, flag false) or covered. The second
+/// case, a run that hangs, is [`landmark_run_hangs_while_masked`].
+#[test]
+fn a_landmark_error_while_masked_sends_neutral_at_once() {
+    landmark_run_fails_while_masked();
+    landmark_run_hangs_while_masked();
+}
+
+fn landmark_run_fails_while_masked() {
+    let track = READY_FACE.generate().1;
+    let failing = FIRST_RUN + 1;
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(move |n| {
+            if n == failing {
+                LandmarkStep::Fail(POSE_RETRY)
+            } else {
+                LandmarkStep::Generated(0)
+            }
+        }),
+        ..ready_face_setup()
+    });
+    let before = harness.cover.forgets();
+    let sent = harness.send(failing, time_of(failing));
+    assert!(is_neutral(&sent), "the failed run's frame: {sent:?}");
+    status_of_frame(&harness, failing);
+    assert!(harness.cover.forgets() > before, "the cover did not forget");
+    let mut masked_again = false;
+    for n in failing + 1..=failing + 8 {
+        let sent = harness.send(n, time_of(n));
+        // Exact: `status_of_frame` asserts the copy counted this frame and
+        // none after it (the paced limits send nothing by themselves).
+        let flag = status_of_frame(&harness, n).published_mask_blurred;
+        masked_again |= masked_or_covered(&harness, (&sent, n, flag), &track);
+    }
+    assert!(masked_again, "the face is never masked again");
+}
+
+/// After frames sent masked, a landmark run that hangs: no new plan comes,
+/// so the loop may send the last masked frame again while it is inside the
+/// bound by capture time (ADR-0004's amendment of 2026-12-03); once that
+/// frame is past the bound the loop sends the neutral frame and the cover
+/// forgets. When the run returns, the frames after it are masked (drawn
+/// `Mask`, flag false) or covered, at least one of them masked again, and
+/// every frame sent between is neutral or the last frame sent again. The
+/// frames the loop sends again before the bound are passed over and not
+/// checked here (the existing hold tests cover them).
+///
+/// After the release each frame waits in the detector until the next one
+/// is delivered, so the inference thread is never idle long enough for a
+/// capture timeout, and each frame's own blur flag is read exactly
+/// ([`flag_of_the_last_new_frame`]) with no sleep.
+fn landmark_run_hangs_while_masked() {
+    let track = READY_FACE.generate().1;
+    let hung = FIRST_RUN + 1;
+    let Step::Detected(found) = detected(&track) else {
+        panic!("a detection step");
+    };
+    let mut harness = masked_through_the_first_run(Setup {
+        detect: script(move |n| {
+            if n > hung {
+                Step::HoldDetected(found)
+            } else {
+                Step::Detected(found)
+            }
+        }),
+        landmarks: script(move |n| {
+            if n == hung {
+                LandmarkStep::Hold
+            } else {
+                LandmarkStep::Generated(0)
+            }
+        }),
+        limits: PATIENT,
+        ..ready_face_setup()
+    });
+    let before = harness.cover.forgets();
+    harness.deliver(hung, time_of(hung));
+    harness.landmarker.wait_held(1);
+    // Past the hold bound (1 s) of the last frame sent, by capture time.
+    let later = time_of(FIRST_RUN) + 1_100;
+    harness.set_clock(later);
+    let sent = harness.next_matching(|sent| sent.policy == PolicyOutput::Neutral);
+    assert!(is_neutral(&sent), "{sent:?}");
+    let status = harness.wait_status(|status| status.neutral_cause.is_some());
+    assert_eq!(
+        status.neutral_cause,
+        Some(NeutralCause::HoldEnded),
+        "premise"
+    );
+    assert!(harness.cover.forgets() > before, "the cover did not forget");
+    // The hung frame's own pair is older than its limit when it comes (it
+    // goes out neutral). The next frame waits in the mailbox meanwhile and
+    // then in the detector.
+    let at = |n: u32| later + 100 * u64::from(n - hung);
+    harness.deliver(hung + 1, at(hung + 1));
+    harness.landmarker.release();
+    harness.detector.wait_held(1);
+    let mut masked_again = false;
+    for (k, n) in (hung + 1..=hung + 8).enumerate() {
+        harness.deliver(n + 1, at(n + 1));
+        harness.detector.release();
+        harness.detector.wait_held(k as u64 + 2);
+        let sent = loop {
+            let (sent, resent) = harness.next_resent();
+            if !resent && frame_number(&sent.bytes) == Some(n) {
+                break sent;
+            }
+            assert!(resent || is_neutral(&sent), "before frame {n}: {sent:?}");
+        };
+        let flag = flag_of_the_last_new_frame(&harness);
+        masked_again |= masked_or_covered(&harness, (&sent, n, flag), &track);
+    }
+    assert!(masked_again, "the face is never masked again");
+}
+
+/// After frames sent masked, the landmark model finds nothing on the face:
+/// each frame either stands on a kept frame of this run (the status says it
+/// stood) or leaves no camera pixel in the face's box; none is neutral and
+/// none is drawn `Mask`.
+#[test]
+fn landmarks_absent_while_masked_follow_the_cover_policy() {
+    let mut harness = masked_through_the_first_run(Setup {
+        landmarks: script(|n| {
+            if n <= FIRST_RUN {
+                LandmarkStep::Generated(0)
+            } else {
+                LandmarkStep::Absent
+            }
+        }),
+        ..ready_face_setup()
+    });
+    // Whether the policy stands here is its own rule; standing and covering
+    // are both what the cover policy allows, so neither is required.
+    for n in FIRST_RUN + 1..=REAL_LAST + 4 {
+        let sent = harness.send(n, time_of(n));
+        let status = status_of_frame(&harness, n);
+        assert!(!is_neutral(&sent), "frame {n}: {sent:?}");
+        let draws = harness.cover.draws(n);
+        assert!(
+            !draws.contains(&RegionDraw::Mask(Slot::First)),
+            "frame {n}: drawn Mask: {draws:?}"
+        );
+        if status.published_stood {
+            // The kept frame is one this run drew and sent before.
+            let kept = frame_number(&sent.bytes);
+            assert!(
+                kept.is_some_and(|k| (FIRST_RUN..n).contains(&k)),
+                "frame {n}: {kept:?}"
+            );
+        } else {
+            assert!(covered(&sent, n, READY_FACE.rect), "frame {n}: {sent:?}");
+        }
     }
 }
