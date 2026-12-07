@@ -1,5 +1,5 @@
 ---
-status: "proposed"
+status: "accepted"
 date: 2026-12-08
 decision-makers: [maintainer (release arrangements delegated to the coordinator, 2026-12-08)]
 consulted: [research note updater-precedents-2026-12-08 (~/.garim-notes), ADR-0003, ADR-0007, ADR-0010, ADR-0014, privacy-invariants.md, rust.md, ui-spec.md section 7.1, red team of this ADR (2026-12-08)]
@@ -38,9 +38,9 @@ ADR-0003 named it and ADR-0007 deferred its crates. Release 0.1.0 is being prepa
 Chosen option: "(b)" with custody "(g)": the smallest thing that tells a user of a fix, runs nothing
 fetched, sends nothing without a press, and leaves the extension's replacement to macOS's own path; (g)
 because the maintainer asked "서명 그냥 자동으로 못해?" (2026-12-08) and, for this scope only, it is
-proportionate (below). Status: the manual press is approved by the maintainer (2026-12-08, "응");
-automatic signing from a CI secret, as written here, is to be confirmed by the maintainer, since their
-words were a question. This ADR stays `proposed` until then.
+proportionate (below). Both are approved by the maintainer on 2026-12-08: the manual press ("응"), and
+automatic signing from a CI secret as written here (asked "may the key be kept as a CI secret and the
+file be signed automatically at each release?": "응").
 
 **Scope.** Garim never downloads or installs an update and never checks by itself. About's 버전 row has
 one button, 지금 확인 ("Check now"); a press makes one check. A newer verified version is shown with a
