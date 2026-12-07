@@ -19,15 +19,7 @@
 #[rustfmt::skip]
 mod mesh;
 
-// The mask's shape for the trust test and the drawing; `MaskShape::dental()`
-// reads these once `MaskShape` exists (D3b-1), which removes this `expect`.
-#[cfg_attr(
-    not(test),
-    expect(
-        unused_imports,
-        reason = "read by MaskShape::dental(), added after D3b-1 merges"
-    )
-)]
+// The mask's shape for the trust test and the drawing (`MaskShape::dental()`).
 pub(crate) use mesh::{HEAD_PROXY_CENTRE, HEAD_PROXY_RADII, POSITIONS, TRIANGLES};
 
 /// The three maps, row-major, row 0 the sheet's TOP (the largest v of the

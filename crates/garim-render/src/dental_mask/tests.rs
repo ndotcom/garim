@@ -9,7 +9,8 @@ use super::mesh::{
     ALBEDO_RANGE, CORDS, MAP_SIZE, NORMALS, OCCLUSION, TANGENTS, TRIANGLE_COUNT, UVS, VERTEX_COUNT,
 };
 use super::{HEAD_PROXY_CENTRE, HEAD_PROXY_RADII, POSITIONS, TRIANGLES};
-use crate::mask_geometry::{HeadProxy, MaskMesh};
+use crate::{MaskShape, MaskTestPoints};
+use garim_core::{FacePose, FrameSize, project};
 use sha2::{Digest, Sha256};
 
 // The only copy of the asset's hashes; SOURCES.md points here. Text files
@@ -241,12 +242,55 @@ fn the_head_proxy_is_the_one_the_measurement_used() {
     assert_eq!(HEAD_PROXY_RADII, [7.15, 11.5, 6.9]);
 }
 
-/// What `MaskShape::dental()` will build from (added after D3b-1 merges):
-/// both pieces pass their validating constructors.
+/// The compiled asset passes `MaskMesh::new` (every index in range),
+/// `HeadProxy::new` (finite, positive radii) and `MaskShape::new` (inside
+/// the trust test's caps of 4,096 vertices and 8,192 triangles).
 #[test]
-fn the_dental_mesh_and_proxy_pass_their_constructors() {
-    assert!(MaskMesh::new(&POSITIONS, &TRIANGLES).is_some());
-    assert!(HeadProxy::new(HEAD_PROXY_CENTRE, HEAD_PROXY_RADII).is_some());
+fn the_dental_shape_is_built() {
+    assert!(MaskShape::dental().is_some());
+}
+
+// The caps, written out again so a change of either side is seen here at
+// build time; `MaskShape::new` checks them too.
+const _: () = assert!(VERTEX_COUNT <= 4096 && TRIANGLE_COUNT <= 8192);
+
+// MediaPipe's canonical face (the `.pbtxt` beside the maps), cm: vertex 1
+// (the nose tip), 61 and 291 (the mouth corners) and 151 (mid-forehead).
+const NOSE_TIP: [f32; 3] = [0.0, -1.126_865, 7.475_604];
+const MOUTH_RIGHT: [f32; 3] = [-2.456_206, -4.342_621, 4.283_884];
+const MOUTH_LEFT: [f32; 3] = [2.456_206, -4.342_621, 4.283_884];
+const FOREHEAD: [f32; 3] = [0.0, 6.545_39, 5.027_311];
+
+/// The real asset through the trust test once: a frontal canonical face
+/// 50 cm away in a 1280 x 720 frame (about 150 px between the eyes). The
+/// mask covers the nose tip and both mouth corners, and a forehead point
+/// in place of the nose is refused.
+#[test]
+fn the_dental_shape_covers_the_nose_and_mouth_of_a_frontal_face_and_not_the_forehead() {
+    let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let translation = [0.0, 0.0, -50.0];
+    let (Some(pose), Some(size), Some(shape)) = (
+        FacePose::new(identity, translation, 1.0),
+        FrameSize::new(1280, 720).ok(),
+        MaskShape::dental(),
+    ) else {
+        panic!("pose, frame or shape refused");
+    };
+    let at = |p: [f32; 3]| {
+        let placed = [
+            p[0] + translation[0],
+            p[1] + translation[1],
+            p[2] + translation[2],
+        ];
+        project(placed, size).map_or([f32::NAN; 2], |q| [q.x(), q.y()])
+    };
+    let points = |nose| MaskTestPoints {
+        nose_tip: at(nose),
+        mouth_right: at(MOUTH_RIGHT),
+        mouth_left: at(MOUTH_LEFT),
+    };
+    assert!(shape.covers(&pose, size, &points(NOSE_TIP)));
+    assert!(!shape.covers(&pose, size, &points(FOREHEAD)));
 }
 
 /// Texture coordinates run with the mesh: u grows to the mask's right (+x)
