@@ -57,7 +57,7 @@ use super::types::{SampleLayout, sample_layout};
 use crate::capture::{
     ActiveFormat, CaptureRequest, Device, DeviceFormat, DeviceId, RateRange, ReopenCause, WhenGone,
 };
-use crate::choose::media_foundation::{NativeType, Subtype, fps_of, pick};
+use crate::choose::media_foundation::{NativeType, Plan, Subtype, fps_of, plan};
 use crate::open_guard::OpenGuard;
 
 /// How long `open` waits for the owner thread's answer. Only OpenCV's MSMF
@@ -635,7 +635,9 @@ fn configure(
     let (types, indices): (Vec<NativeType>, Vec<usize>) = (natives.iter().enumerate())
         .filter_map(|(index, media_type)| Some((native_type_of(media_type)?, index)))
         .unzip();
-    let chosen = pick(&types, request)?;
+    let Plan::Native(chosen) = plan(&types, request)? else {
+        return Err(not_offered());
+    };
     let (choice, native) = (types[chosen], &natives[indices[chosen]]);
     let (current, requested) = match choice.subtype {
         Subtype::Nv12 | Subtype::Yuy2 => {
