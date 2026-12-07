@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use garim_core::test_support::fixed_generation;
-use garim_core::{CaptureTime, Frame, FrameBuffer, PixelPoint};
+use garim_core::{CaptureTime, Frame, FrameBuffer, PixelPoint, project};
 use proptest::prelude::*;
 
 use super::*;
@@ -784,6 +784,17 @@ fn the_tone_table_equals_the_curve() {
 }
 
 #[test]
+fn the_detail_map_decodes_as_the_judged_renderer() {
+    // `v / 255 * 2 - 1`, as the prototype renderer decodes: the asset's
+    // written zero, 128, reads as +0.0039, not 0 (`MaskMaps`).
+    let (detail, horizon, albedo) = ([[128, 128, 0, 0]; 4], [[0; 4]; 4], [0; 4]);
+    let maps = MaskMaps::new((2, 2), &detail, &horizon, &albedo, [1.0, 1.0]).unwrap();
+    let decoded = texel(&maps, [0.5, 0.5]).normal;
+    let judged = 128.0_f32 / 255.0 * 2.0 - 1.0;
+    assert_eq!(decoded.map(f32::to_bits), [judged.to_bits(); 2]);
+}
+
+#[test]
 fn the_tone_table_is_monotone() {
     assert!(TONE.windows(2).all(|w| w[0] <= w[1]));
     assert_eq!((TONE[0], tone(-1.0), tone(f32::NAN)), (0, 0, 0));
@@ -1292,31 +1303,152 @@ fn the_dental_mask_is_drawn_opaque_exactly_where_the_trust_test_says() {
     assert!(opaque_seen > 500, "{opaque_seen}");
 }
 
+/// The 64x64 pixels around `centre`, shifted (not cut) to lie in `frame`.
+fn window(frame: FrameSize, centre: [f32; 2]) -> PixelBox {
+    let at = |c: f32, side: u32| (c.max(0.0) as usize).clamp(32, side as usize - 32) - 32;
+    let (x0, y0) = (at(centre[0], frame.width()), at(centre[1], frame.height()));
+    PixelBox {
+        x0,
+        x1: x0 + 64,
+        y0,
+        y1: y0 + 64,
+    }
+}
+
+/// Compares, at every pixel of `window`, each of the raster's five samples
+/// (the centre, then the four sub-samples) with `nearest_fragments`' answer
+/// at that grid point (triangle, depth bits and facing; none where none),
+/// so a wrong fold layer or a tie that reaches the picture is caught, and the
+/// raster's coverage with the query's. Returns the pixels drawn fully.
+fn compare_raster_with_the_query(prepared: &Prepared<'_, '_>, window: PixelBox) -> usize {
+    let mut strip = MaskStrip::new(prepared.size).unwrap();
+    let mut opaque = 0;
+    for rows in strips(prepared.area, STRIP_ROWS) {
+        let Some(seen) = rows.intersect(window) else {
+            continue;
+        };
+        rasterise_strip(prepared, rows, &mut strip.samples);
+        let grid: Vec<[i64; 2]> = (seen.y0..seen.y1)
+            .flat_map(|y| (seen.x0..seen.x1).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                [[0, 0]]
+                    .into_iter()
+                    .chain(crate::mask_geometry::SUBSAMPLES)
+                    .map(move |[dx, dy]| {
+                        [
+                            x as i64 * 256 + i64::from(dx),
+                            y as i64 * 256 + i64::from(dy),
+                        ]
+                    })
+            })
+            .collect();
+        let reference = prepared.mask.reference_at(&grid);
+        let mut answers = reference.chunks(SAMPLES_PER_PIXEL);
+        for y in seen.y0..seen.y1 {
+            for x in seen.x0..seen.x1 {
+                let expected = answers.next().unwrap();
+                let at = ((y - rows.y0) * rows.width() + x - rows.x0) * SAMPLES_PER_PIXEL;
+                let raster = &strip.samples[at..at + SAMPLES_PER_PIXEL];
+                for (k, (sample, want)) in raster.iter().zip(expected).enumerate() {
+                    let got = sample.triangle().map(|t| {
+                        let facing = prepared.mask.facing_at(t as usize).unwrap();
+                        (t as usize, sample.depth().unwrap().to_bits(), facing)
+                    });
+                    let want = want.map(|(t, depth, facing, _)| (t, depth.to_bits(), facing));
+                    assert_eq!(got, want, "pixel ({x}, {y}), sample {k}");
+                }
+                let query = expected[1..]
+                    .iter()
+                    .filter(|f| f.is_some_and(|f| f.3))
+                    .count();
+                let hit = resolve_pixel(prepared, rows, &mut strip.samples, (x, y)).unwrap();
+                let coverage = hit.map_or(0, |hit| usize::from(hit.coverage));
+                assert_eq!(coverage, query, "pixel ({x}, {y})");
+                opaque += usize::from(coverage == 4);
+            }
+        }
+    }
+    opaque
+}
+
+#[test]
+fn the_dental_raster_equals_the_query_at_720p_near_the_mouth_and_clipped_edges() {
+    // At 1280x720, in a 64x64 window: around the projected nose and mouth
+    // of a frontal face at 36.5 cm and of one turned 45 degrees at 30 cm;
+    // at the right edge and at the top edge of masks that the frame cuts.
+    let frame = size(1280, 720);
+    let shape = MaskShape::dental().unwrap();
+    let mut slot = MaskSlot::new(shape.draw());
+    let nose_and_mouth = |p: &FacePose| {
+        let at = |q: [f32; 3]| {
+            let point = project(crate::mask_geometry::raster::placed(p, q), frame).unwrap();
+            [point.x(), point.y()]
+        };
+        let (nose, mouth) = (
+            at([0.0, -1.126_865, 7.475_604]),
+            at([0.0, -4.342_621, 4.283_884]),
+        );
+        [(nose[0] + mouth[0]) / 2.0, (nose[1] + mouth[1]) / 2.0]
+    };
+    let cases = [
+        (random_pose(0.0, 0.0, 0.0, 0.0, -BENCH_NEAR_CM, 1.0), None),
+        (random_pose(45.0, 0.0, 0.0, 0.0, -30.0, 1.0), None),
+        (random_pose(0.0, 0.0, 27.0, 0.0, -30.0, 1.0), Some("right")),
+        (random_pose(0.0, 0.0, 0.0, 17.0, -30.0, 1.0), Some("top")),
+    ];
+    for (k, (p, edge)) in cases.iter().enumerate() {
+        let prepared = prepare_mask(&shape, p, frame, &mut slot).unwrap();
+        let seen = window(frame, nose_and_mouth(p));
+        match edge {
+            Some("right") => assert!(
+                seen.x1 == 1280 && prepared.area.x1 == 1280,
+                "case {k} {seen:?} {:?}",
+                prepared.area
+            ),
+            Some(_) => assert!(
+                seen.y0 == 0 && prepared.area.y0 == 0,
+                "case {k} {seen:?} {:?}",
+                prepared.area
+            ),
+            None => {}
+        }
+        let opaque = compare_raster_with_the_query(&prepared, seen);
+        assert!(opaque > 500, "case {k}: {opaque}");
+    }
+}
+
 #[test]
 fn the_dental_mask_at_ordinary_and_bench_poses_is_not_refused_by_the_work_cap() {
-    // From 60 cm to the nearest pose the geometry accepts, frontal and
-    // turned to 65 degrees, at 1280x720 and 640x480; and the poses of the
+    // From 60 cm to the nearest pose the geometry accepts, frontal, turned
+    // to 65 degrees and pitched 30 degrees either way, at scales 0.8, 1 and
+    // 1.2, at 1280x720 and 640x480; and the poses of the
     // `mask_draw/720p_*_dental` bench rows (benches/cover.rs).
     let shape = MaskShape::dental().unwrap();
     let mut slot = MaskSlot::new(shape.draw());
     let mut accepted = 0;
+    let turns = [-65.0_f64, -30.0, 0.0, 30.0, 65.0].map(|yaw| (yaw, 0.0));
+    let turns = turns
+        .into_iter()
+        .chain([(0.0, -30.0), (0.0, 30.0), (30.0, 30.0)]);
     for frame in [size(1280, 720), size(640, 480)] {
-        for degrees in [-65.0_f64, -30.0, 0.0, 30.0, 65.0] {
-            let mut distance = 60.0_f32;
-            while distance > 0.5 {
-                let p = pose(yaw(degrees.to_radians()), [0.0, 0.0, -distance], 1.0);
-                match prepare_mask(&shape, &p, frame, &mut slot) {
-                    Err(MaskRefused::TooMuchWork) => {
-                        panic!("refused at {distance} cm, {degrees} degrees")
+        for (yaw_degrees, pitch_degrees) in turns.clone() {
+            for scale in [0.8, 1.0, 1.2] {
+                let mut distance = 60.0_f32;
+                while distance > 0.5 {
+                    let p = random_pose(yaw_degrees, pitch_degrees, 0.0, 0.0, -distance, scale);
+                    match prepare_mask(&shape, &p, frame, &mut slot) {
+                        Err(MaskRefused::TooMuchWork) => panic!(
+                            "refused at {distance} cm, yaw {yaw_degrees}, pitch {pitch_degrees}, scale {scale}"
+                        ),
+                        Ok(_) => accepted += 1,
+                        Err(_) => {}
                     }
-                    Ok(_) => accepted += 1,
-                    Err(_) => {}
+                    distance *= 0.9;
                 }
-                distance *= 0.9;
             }
         }
     }
-    assert!(accepted > 150, "{accepted}");
+    assert!(accepted > 600, "{accepted}");
     let turned_60 = [
         [0.5, 0.0, 0.866_025_4],
         [0.0, 1.0, 0.0],

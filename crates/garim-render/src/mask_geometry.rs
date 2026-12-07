@@ -45,6 +45,20 @@ const MAX_SIDE: u32 = 1 << 22;
 /// every difference fits 31 bits and every edge-function product 62.
 const GRID_LIMIT: f32 = (1u32 << 30) as f32;
 
+// Every edge value fits `i64`, the raster's stepped ones too: an edge value
+// is the cross product (b - a) x (s - a), twice the area of the triangle
+// (a, b, s). The vertices lie below GRID_LIMIT (2^30) in magnitude on the
+// grid; every sample the raster or the query evaluates, centres stepped to
+// a row's end included, lies from -96 (a sub-sample's reach) to
+// MAX_SIDE x 256 + 96. All three corners then lie in a square of side
+// 2^30 + MAX_SIDE x 256 + 96 = 2^31 + 96, and a triangle in a square of
+// side L has at most L^2 / 2 of area: |edge| <= L^2 < 2^63.
+const _: () = {
+    let side = (1_i64 << 30) + MAX_SIDE as i64 * 256 + 96;
+    assert!(GRID_LIMIT == (1_u64 << 30) as f32);
+    assert!(side.checked_mul(side).is_some());
+};
+
 /// A rigid triangle mesh in the canonical face frame, in centimetres;
 /// triangles counter-clockwise seen from the front.
 #[derive(Clone, Copy)]
@@ -520,6 +534,47 @@ impl<'m, 'b> PosedMask<'m, 'b> {
                 }
             }
         }
+    }
+
+    /// For each grid sample, `nearest_fragments`' answer (triangle, depth,
+    /// facing) and whether the back-face rule draws it, for tests that
+    /// compare the raster with the point query sample by sample. The
+    /// triangle's index, which `Fragment` does not carry, comes from the
+    /// same walk (index order, strictly nearer replaces); its depth and
+    /// facing are checked against `nearest_fragments`' own.
+    #[cfg(test)]
+    pub(crate) fn reference_at(
+        &self,
+        samples: &[[i64; 2]],
+    ) -> Vec<Option<(usize, f32, Facing, bool)>> {
+        let mut nearest = vec![None; samples.len()];
+        self.nearest_fragments(samples, &mut nearest);
+        let mut indexed: Vec<Option<(usize, f32)>> = vec![None; samples.len()];
+        let low = [0, 1].map(|i| samples.iter().map(|s| s[i]).min().unwrap_or(0));
+        let high = [0, 1].map(|i| samples.iter().map(|s| s[i]).max().unwrap_or(0));
+        for t in 0..self.facing.len() {
+            let Some(triangle) = self.triangle(t).filter(|tri| tri.meets(low, high)) else {
+                continue;
+            };
+            for (&s, best) in samples.iter().zip(indexed.iter_mut()) {
+                if triangle.contains(s) {
+                    let depth = triangle.depth(s);
+                    if best.is_none_or(|(_, b)| depth < b) {
+                        *best = Some((t, depth));
+                    }
+                }
+            }
+        }
+        samples
+            .iter()
+            .zip(nearest)
+            .zip(indexed)
+            .map(|((&s, f), i)| {
+                assert_eq!(f.map(|f| f.depth.to_bits()), i.map(|i| i.1.to_bits()));
+                let (f, (t, _)) = f.zip(i)?;
+                Some((t, f.depth, f.facing, self.drawn(s, Some(f))))
+            })
+            .collect()
     }
 
     /// The back-face rule: a Front fragment is drawn; a Back one only when

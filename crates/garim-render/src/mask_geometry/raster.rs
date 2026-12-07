@@ -59,6 +59,12 @@ impl Sample {
         (self.triangle != u32::MAX).then_some(self.depth)
     }
 
+    /// The triangle holding the sample, for tests.
+    #[cfg(test)]
+    pub(crate) fn triangle(self) -> Option<u32> {
+        (self.triangle != u32::MAX).then_some(self.triangle)
+    }
+
     /// A sample held by `triangle` at `depth`, for tests of the resolve.
     #[cfg(test)]
     pub(crate) fn of(triangle: u32, depth: f32) -> Sample {

@@ -32,8 +32,18 @@
 //! - No panicking index and no `unwrap`; a frame that does not match is
 //!   `Err(RETRY)` before any write, and nothing here passes the camera
 //!   frame on: the caller's `out` already holds the cover's own output.
-//! - Nothing is logged and nothing outlives a call but the caller's
-//!   buffers, which every draw overwrites before reading.
+//! - Only pixels drawn with coverage 4 (all four sub-samples: the trust
+//!   test's rule, `PosedMask::opaque_at`) cover what is beneath; edge
+//!   pixels with 1 to 3 sub-samples and the cords mix with what `out`
+//!   already holds, so the picture beneath shows through there.
+//! - Nothing is logged. A call leaves its results in the caller's buffers,
+//!   which every draw overwrites before reading: after a call, a refused
+//!   one too, the [`MaskSlot`] holds the posed and snapped vertices, the
+//!   camera-space positions (from which the pose could be recovered), the
+//!   turned normals and tangents, the cords and the set-up triangles until
+//!   it is next prepared or cleared. Clearing it on a new capture
+//!   generation and when the cover is told to forget poses comes with the
+//!   hand-off's render slice (ADR-0025).
 #![cfg_attr(
     not(any(test, feature = "test-hooks")),
     expect(dead_code, reason = "first caller: the frame cover's mask style (D5)")
@@ -486,6 +496,11 @@ fn cord_box(points: &[CordPoint], size: FrameSize) -> Option<CordBox> {
 /// say the face is covered (the pose may put the mask beside the nose and
 /// mouth): that is the mask-ready gate's question, asked of the same pose
 /// with the same code path (`PosedMask::opaque_at`).
+///
+/// Only pixels drawn with coverage 4 (all four sub-samples: the trust
+/// test's rule, `PosedMask::opaque_at`) cover what is beneath; edge pixels
+/// with 1 to 3 sub-samples and the cords mix with what `out` already
+/// holds, so the picture beneath shows through there.
 ///
 /// After an `Err` returned once drawing has begun, `out` may hold part of
 /// a mask: the caller treats it as an error on the hot path (the neutral
