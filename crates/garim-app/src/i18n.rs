@@ -1002,6 +1002,35 @@ mod tests {
         }
     }
 
+    /// The guide's sentence is a draft in both languages, marked on the
+    /// line directly above it, and reads exactly as written. Read by lines
+    /// from text with either line ending, so a CRLF checkout reads the same.
+    #[test]
+    fn the_guide_strip_carries_its_draft_marks() {
+        use crate::view_model::GUIDE_STRIP_ID;
+        const MARK: &str = "# draft (FR-1): not yet confirmed by the maintainer";
+        for ending in ["\n", "\r\n"] {
+            for (tag, source) in [("en", EN_STATE), ("ko", KO_STATE)] {
+                let text = source.replace("\r\n", "\n").replace('\n', ending);
+                assert!(marked_draft(&text, GUIDE_STRIP_ID), "{tag} {ending:?}");
+                let lines: Vec<&str> = text.lines().collect();
+                let at = lines
+                    .iter()
+                    .position(|line| scanned_id(line) == Some(GUIDE_STRIP_ID));
+                let mark = at.and_then(|at| at.checked_sub(1)).map(|at| lines[at]);
+                assert_eq!(mark, Some(MARK), "{tag} {ending:?}");
+            }
+        }
+        assert!(STATE_IDS.contains(&GUIDE_STRIP_ID));
+        let en = Strings::new(Locale::En).label(GUIDE_STRIP_ID);
+        assert_eq!(
+            en,
+            "Choose Garim Camera in your meeting app's camera settings"
+        );
+        let ko = Strings::new(Locale::Ko).label(GUIDE_STRIP_ID);
+        assert_eq!(ko, "회의 앱의 카메라 설정에서 Garim Camera를 골라 주세요");
+    }
+
     /// The no-camera strip tells the user to press the button, so in each
     /// language it holds the button's label: a renamed label fails here,
     /// and whoever renames it rewrites the sentence. A label shortened to
