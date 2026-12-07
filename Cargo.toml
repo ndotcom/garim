@@ -74,7 +74,7 @@ dirs = "7.0.0"
 # start-up on Linux (ADR-0007, A4 amendment; ADR-0010). Only `async-io`,
 # the feature the lock already builds through `accesskit_unix`.
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 proptest = "1"
 insta = "1"
 criterion = "0.8"
