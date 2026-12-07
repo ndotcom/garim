@@ -5452,12 +5452,13 @@ fn a_stood_frame_is_never_sent_again_behind_a_hung_landmark_run() {
     assert!(!resent && is_neutral(&sent), "{sent:?}");
 }
 
-// The product's gate inside the loop: `GateStep::Real` answers as
-// `garim_vision::mask_ready`, which `MaskReady` gives in the product (its
-// unit test pins that), on frontal faces from `garim_vision`'s generator
-// whose measures `GeneratedFace::generate` asserts before each loop starts.
-// Each frame's face is checked by its own box; the gate's answers are read
-// from its per-frame record and the plans from the cover's probe.
+// The product's gate inside the loop: `GateStep::Real` asks the product's
+// own `MaskReady::dental()` (`garim_vision::mask_ready` and the
+// nose-and-mouth test on the shipped mask), on frontal faces from
+// `garim_vision`'s generator whose measures and verdicts through both gates
+// `GeneratedFace::generate` asserts before each loop starts. Each frame's
+// face is checked by its own box; the gate's answers are read from its
+// per-frame record and the plans from the cover's probe.
 
 /// Sends the start-up frame and frames 1 to `last`, frame `n` showing
 /// `faces[which(n)]`, each with no bare pixel in that face's box.
@@ -5502,7 +5503,7 @@ fn the_real_gate_masks_a_plausible_face_and_blurs_one_it_refuses() {
         sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
         not_asked_before_the_first_run(&harness);
         for n in FIRST_RUN..=REAL_LAST {
-            assert_eq!(harness.gate.verdict(n), face.verdict, "frame {n}");
+            assert_eq!(harness.gate.verdict(n), face.product_verdict, "frame {n}");
             assert_eq!(harness.cover.draws(n), [draw], "frame {n}");
             assert!(!harness.cover.stand_requested(n), "frame {n}");
         }
@@ -5516,12 +5517,108 @@ fn the_real_gate_never_starts_a_mask_on_a_face_that_may_only_keep_one() {
     sent_covered(&mut harness, &faces, |_| 0, REAL_LAST);
     not_asked_before_the_first_run(&harness);
     for n in FIRST_RUN..=REAL_LAST {
-        assert_eq!(harness.gate.verdict(n), Verdict::KeepOnly, "frame {n}");
+        let verdict = KEEP_ONLY_FACE.product_verdict;
+        assert_eq!(harness.gate.verdict(n), verdict, "frame {n}");
         assert!(!harness.cover.stand_requested(n), "frame {n}");
     }
     for n in 1..=REAL_LAST {
         assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
     }
+}
+
+/// A face `mask_ready` would mask but whose detector's nose lies off the
+/// mask: the product's gate refuses it on every frame, and the face is
+/// drawn blurred, never with a mask, never bare and never neutral.
+/// "Blurred" is read from the cover's record of what it was asked to draw
+/// (`cover.draws`), "not bare" from the count of bare pixels in the face's
+/// box (`covered`), "not neutral" from the sent frame.
+#[test]
+fn a_face_the_nose_test_refuses_is_blurred_not_neutral() {
+    let faces = [&NOSE_OUT_FACE];
+    let mut harness = real_gate_setup(&faces, |_| 0).start();
+    harness.next();
+    for n in 1..=REAL_LAST {
+        let sent = harness.send(n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}");
+        assert!(covered(&sent, n, NOSE_OUT_FACE.rect), "frame {n}: {sent:?}");
+    }
+    not_asked_before_the_first_run(&harness);
+    for n in FIRST_RUN..=REAL_LAST {
+        assert_eq!(harness.gate.verdict(n), Verdict::NotReady, "frame {n}");
+        assert!(!harness.cover.stand_requested(n), "frame {n}");
+    }
+    for n in 1..=REAL_LAST {
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+}
+
+/// The landmark model finds nothing on the face the nose test would
+/// refuse: the gate is never asked, and the face is blurred as under any
+/// gate (the composed gate leaves this path alone).
+#[test]
+fn nose_test_follows_cover_policy_when_model_returns_nothing() {
+    let faces = [&NOSE_OUT_FACE];
+    let mut harness = Setup {
+        landmarks: script(|_| LandmarkStep::Absent),
+        ..real_gate_setup(&faces, |_| 0)
+    }
+    .start();
+    harness.next();
+    for n in 1..=REAL_LAST {
+        let sent = harness.send(n, time_of(n));
+        assert!(!is_neutral(&sent), "frame {n}");
+        assert!(covered(&sent, n, NOSE_OUT_FACE.rect), "frame {n}: {sent:?}");
+        assert_eq!(harness.cover.draws(n), [RegionDraw::Blur], "frame {n}");
+    }
+    assert_eq!(harness.gate.total(), 0);
+}
+
+/// The landmark run on the face the nose test would refuse fails, then
+/// hangs: the neutral frame at once, then at the output limit, with the
+/// composed gate never asked (the composition leaves this path alone).
+#[test]
+fn nose_test_sends_neutral_frame_when_model_errors_or_times_out() {
+    // As `mask_hold_sends_neutral_frame_when_landmarks_error_or_time_out`:
+    // frame 5 is delivered while the detector holds frame 4, so no capture
+    // timeout comes between them.
+    let (_, track) = NOSE_OUT_FACE.generate();
+    let (step, rect) = (detected(&track), NOSE_OUT_FACE.rect);
+    let faces = [&NOSE_OUT_FACE];
+    let mut harness = Setup {
+        detect: script(move |n| {
+            if n == FIRST_RUN {
+                Step::Hold([Some(rect), None])
+            } else {
+                step
+            }
+        }),
+        landmarks: script(|n| match n {
+            FIRST_RUN => LandmarkStep::Fail(POSE_RETRY),
+            5 => LandmarkStep::Hold,
+            _ => LandmarkStep::Generated(0),
+        }),
+        limits: WATCHDOG,
+        ..real_gate_setup(&faces, |_| 0)
+    }
+    .start();
+    for n in 1..FIRST_RUN {
+        assert!(covered(&sent_frame(&mut harness, n, time_of(n)), n, rect));
+    }
+    harness.skip_sent();
+    harness.deliver(FIRST_RUN, time_of(FIRST_RUN));
+    harness.detector.wait_held(1);
+    harness.deliver(5, time_of(5));
+    harness.detector.release();
+    let sent = next_policy_neutral(&mut harness);
+    assert!(is_neutral(&sent), "{sent:?}");
+    harness.landmarker.wait_held(1);
+    harness.skip_sent();
+    for _ in 0..2 {
+        let sent = harness.next();
+        assert!(is_neutral(&sent), "{sent:?}");
+        assert_eq!(frame_number(&sent.bytes), None);
+    }
+    assert_eq!(harness.gate.total(), 0);
 }
 
 /// The face of frame `n` in the test below: the ready face up to its
@@ -5535,6 +5632,14 @@ fn ready_then_keep_only(n: u32) -> usize {
 /// (21 to 17 px, whole pixels), alone puts the face under the start floor
 /// while the landmarks pass the follower's smoothing, and the five-point
 /// error stays inside the keep bound meanwhile.
+///
+/// On the frames between the two faces the landmarks are the follower's
+/// smoothed points, which belong to neither generated face, so the product
+/// gate's nose-and-mouth test runs there on points whose distance from the
+/// mask's edge this test does not assert (only the two end faces are
+/// checked: their verdicts in `GeneratedFace::generate`, their margins in
+/// the gate's unit tests). A change of the mask's mesh could therefore show
+/// here first.
 #[test]
 fn the_real_gate_keeps_a_mask_through_frames_that_could_not_start_one() {
     const LAST: u32 = 12;

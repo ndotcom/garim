@@ -247,8 +247,9 @@ fn the_loop_allocates_nothing_per_frame_while_a_face_is_masked_and_while_the_pic
 }
 
 /// The ready face's first landmark run is on frame 4, so on every counted
-/// frame the real gate runs whole, its pose included, and the face is
-/// masked.
+/// frame the product's gate runs whole: `mask_ready` with its pose, and
+/// the nose-and-mouth test (a second pose and `MaskShape::covers` on the
+/// shipped mask, whose buffers are on the stack); the face is masked.
 #[test]
 fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
     let mut harness = Setup {
@@ -261,7 +262,8 @@ fn the_loop_allocates_nothing_per_frame_through_the_real_gate() {
         harness.send(n, 100 * u64::from(n));
     }
     for n in WARM..=LAST {
-        assert_eq!(harness.gate.verdict(n), Verdict::ReadyToStart, "frame {n}");
+        let verdict = READY_FACE.product_verdict;
+        assert_eq!(harness.gate.verdict(n), verdict, "frame {n}");
         let masked = [RegionDraw::Mask(Slot::First)];
         assert_eq!(harness.cover.draws(n), masked, "frame {n}");
     }
