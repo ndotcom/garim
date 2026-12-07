@@ -3,6 +3,7 @@
 //! Modelled on `garim-vision`'s `gate_dump`, so frames exported for it can
 //! be replayed here.
 
+use std::fmt;
 use std::time::Duration;
 
 use garim_app::settings::FaceLost;
@@ -50,6 +51,66 @@ pub(crate) struct Options {
     pub(crate) delays: Delays,
     /// The faults injected in the wrappers; empty unless asked.
     pub(crate) faults: FaultPlan,
+    /// `--export-dir` and `--export-max-frames`; `None` unless both given.
+    pub(crate) export: Option<ExportAsk>,
+}
+
+/// What `--export-dir` and `--export-max-frames` asked. Its `Debug` prints
+/// the limit only: a directory's name can carry a person's name, and
+/// `Options` is printed by tests.
+#[derive(PartialEq)]
+pub(crate) struct ExportAsk {
+    /// The directory as given; only `export::checked_dir` reads it.
+    pub(crate) dir: String,
+    /// Sends numbered below this are written.
+    pub(crate) max_frames: u64,
+}
+
+impl fmt::Debug for ExportAsk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExportAsk")
+            .field("max_frames", &self.max_frames)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every word that starts with `--export` and is not one of the two flags
+/// gets this, with nothing of the word echoed: such a word is most likely a
+/// flag glued to its directory (`--export-dir=/home/...`).
+const EXPORT_UNKNOWN: &str = "an option starting with --export is not known: the flags are \
+                              --export-dir <directory> and --export-max-frames <n>, each with \
+                              its value as the next argument";
+
+/// Both export flags or neither; a directory that is not empty text; a
+/// limit of at least 1. The limit's value is not echoed: it may be a
+/// directory given in the wrong place.
+fn export_ask(dir: Option<String>, max: Option<String>) -> Result<Option<ExportAsk>, String> {
+    let (dir, max) = match (dir, max) {
+        (None, None) => return Ok(None),
+        (Some(_), None) => return Err("--export-dir needs --export-max-frames".to_owned()),
+        (None, Some(_)) => return Err("--export-max-frames needs --export-dir".to_owned()),
+        (Some(dir), Some(max)) => (dir, max),
+    };
+    if dir.is_empty() {
+        return Err("--export-dir needs a directory".to_owned());
+    }
+    let max_frames = max
+        .parse::<u64>()
+        .ok()
+        .filter(|&max| max >= 1)
+        .ok_or_else(|| "--export-max-frames must be a whole number of at least 1".to_owned())?;
+    Ok(Some(ExportAsk { dir, max_frames }))
+}
+
+/// An unknown option, echoed only up to its first `=`. GNU getopt echoes
+/// the whole word; the cut is a privacy choice, since the part after `=`
+/// is a value and may be a path.
+fn unknown_option(word: &str) -> String {
+    if word.starts_with("--export") {
+        return EXPORT_UNKNOWN.to_owned();
+    }
+    let name = word.split_once('=').map_or(word, |(name, _)| name);
+    format!("unknown option {name:?}")
 }
 
 /// The words of the delay flags, before they are checked.
@@ -254,6 +315,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         mut list,
     ] = [const { None }; 7];
     let [mut start_at, mut face_lost] = [const { None }; 2];
+    let [mut export_dir, mut export_max] = [const { None }; 2];
     let mut paths = Vec::new();
     let mut frame_section = false;
     let mut delay_words = DelayWords::default();
@@ -277,11 +339,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
             "--list" => &mut list,
             "--start-at" => &mut start_at,
             "--face-lost" => &mut face_lost,
+            "--export-dir" => &mut export_dir,
+            "--export-max-frames" => &mut export_max,
             word => match delay_words.slot(word).or(fault_words.slot(word)) {
                 Some(slot) => slot,
-                None if word.starts_with("--") => {
-                    return Err(format!("unknown option {word:?}"));
-                }
+                None if word.starts_with("--") => return Err(unknown_option(word)),
                 None => {
                     check_frame_path(word)?;
                     paths.push(word.to_owned());
@@ -308,6 +370,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<Options, String> {
         frames: frame_section,
         delays: delay_words.delays()?,
         faults: fault_words.plan()?,
+        export: export_ask(export_dir, export_max)?,
     })
 }
 
@@ -683,6 +746,130 @@ mod tests {
     fn more_than_65535_frames_are_refused() {
         assert!(check_clip(65_535, 0).is_ok());
         assert!(check_clip(65_536, 0).is_err());
+    }
+
+    const BASE: &str = "--size 1280x720 --fps 30";
+
+    fn parsed(flags: &str) -> Result<Options, String> {
+        parse_args(&args(&format!("{MODELS} {BASE} {flags} a")))
+    }
+
+    #[test]
+    fn the_export_flags_are_read_together() {
+        assert_eq!(parsed("").unwrap().export, None);
+        let options = parsed("--export-dir out --export-max-frames 400").unwrap();
+        let ask = ExportAsk {
+            dir: "out".to_owned(),
+            max_frames: 400,
+        };
+        assert_eq!(options.export, Some(ask));
+        // Either order; the frame path stays a frame path.
+        let options = parsed("--export-max-frames 1 --export-dir out").unwrap();
+        assert_eq!(options.export.map(|ask| ask.max_frames), Some(1));
+        assert_eq!(options.paths, ["a"]);
+    }
+
+    #[test]
+    fn the_export_dir_given_twice_is_refused() {
+        assert_eq!(
+            parsed("--export-dir x --export-dir y --export-max-frames 3").err(),
+            Some("--export-dir is given twice".to_owned())
+        );
+        assert_eq!(
+            parsed("--export-dir x --export-max-frames 3 --export-max-frames 3").err(),
+            Some("--export-max-frames is given twice".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_empty_export_dir_value_is_refused() {
+        let mut words = args(&format!("{MODELS} {BASE} --export-max-frames 3 a"));
+        words.extend(["--export-dir".to_owned(), String::new()]);
+        assert_eq!(
+            parse_args(&words).err(),
+            Some("--export-dir needs a directory".to_owned())
+        );
+    }
+
+    #[test]
+    fn export_dir_without_its_limit_is_refused_and_the_limit_alone_too() {
+        assert_eq!(
+            parsed("--export-dir out").err(),
+            Some("--export-dir needs --export-max-frames".to_owned())
+        );
+        assert_eq!(
+            parsed("--export-max-frames 3").err(),
+            Some("--export-max-frames needs --export-dir".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_number_of_at_least_one_is_refused_without_its_value() {
+        for value in [
+            "0",
+            "-1",
+            "1.5",
+            "x-secret",
+            "18446744073709551616",
+            "/home/x",
+        ] {
+            let error = parsed(&format!("--export-dir out --export-max-frames {value}"))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error,
+                "--export-max-frames must be a whole number of at least 1"
+            );
+            assert!(!error.contains(value), "{value}");
+        }
+        let max = parsed("--export-dir out --export-max-frames 18446744073709551615");
+        assert_eq!(
+            max.unwrap().export.map(|ask| ask.max_frames),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn an_unknown_option_is_echoed_only_up_to_its_equals_sign() {
+        assert_eq!(
+            parsed("--pixels=/home/person-name/x").err(),
+            Some("unknown option \"--pixels\"".to_owned())
+        );
+        assert_eq!(
+            parsed("--pixels").err(),
+            Some("unknown option \"--pixels\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_export_flag_glued_to_its_value_is_not_echoed() {
+        for word in [
+            "--export-dir/x",
+            "--export-dir:/x",
+            "--export-dir=/x",
+            "--export_dir=/x",
+            "--export",
+        ] {
+            let error = parsed(&format!("{word} --export-max-frames 3"))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error,
+                "an option starting with --export is not known: the flags are \
+                 --export-dir <directory> and --export-max-frames <n>, each with \
+                 its value as the next argument",
+                "{word}"
+            );
+            assert!(!error.contains("/x"), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_options_debug_text_does_not_hold_the_directory() {
+        let options = parsed("--export-dir /home/person-name/out --export-max-frames 7").unwrap();
+        let text = format!("{options:?}");
+        assert!(!text.contains("person-name"), "{text}");
+        assert!(text.contains("max_frames: 7"), "{text}");
     }
 
     #[test]
