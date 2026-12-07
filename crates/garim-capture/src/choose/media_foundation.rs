@@ -193,8 +193,9 @@ pub(crate) fn covering_size(mode: FrameSize, output: FrameSize) -> Option<FrameS
 
 /// The even length at least `other` nearest the exact fitted length
 /// `p / q` that [`is_clean`] accepts, the smaller on a tie. Only lengths
-/// within two even steps of `p / q` are tried; the even length at or above
-/// it is always accepted.
+/// from two even steps below `p / q` up to the even length at or above it
+/// are tried: that even length is always accepted, and every larger one
+/// is farther from `p / q`.
 fn nearest_clean_length(decided: u128, other: u128, p: u128, q: u128) -> Option<u128> {
     let floor_even = (p / q) & !1;
     let ceil = p.div_ceil(q);
@@ -202,27 +203,27 @@ fn nearest_clean_length(decided: u128, other: u128, p: u128, q: u128) -> Option<
     let low = other.max(floor_even.saturating_sub(2));
     // `other` and `floor_even` are even, so every step stays even; on equal
     // distance `min_by_key` keeps the first, the smaller.
-    (low..=ceil_even + 2)
+    (low..=ceil_even)
         .step_by(2)
-        .filter(|&asked| is_clean(asked, other, decided, p, q))
+        .filter(|&asked| is_clean(asked, decided, p, q))
         .min_by_key(|&asked| (asked * q).abs_diff(p))
 }
 
 /// Whether the processor's padding for an asked length `asked` (at least
-/// `other`) against the exact fitted length `p / q` lies outside the
-/// centred crop of `other`; `decided` is the length of the side asked at
-/// the output's.
-fn is_clean(asked: u128, other: u128, decided: u128, p: u128, q: u128) -> bool {
-    if asked * q < p {
-        // The decided side comes up short by `decided * (1 - asked * q / p)`
-        // and is padded unless that is under one pixel; it is all in the crop.
-        return decided * (p - asked * q) < p;
-    }
-    let start = ((asked - other) / 2) & !1;
-    let leftover = asked * q - p;
-    let near = 2 * ((leftover + 2 * q) / (4 * q));
-    let far = 2 * ((leftover + 3 * q) / (4 * q));
-    near <= start && far <= asked - other - start
+/// the output's length on that side) against the exact fitted length
+/// `p / q` lies outside the centred crop; `decided` is the length of the
+/// side asked at the output's.
+///
+/// A length at or above `p / q` is only ever the even length at or above
+/// it, whose leftover is under 2: its padding is 0 before and at most 2
+/// after the picture, and the centred crop removes at least 2 pixels from
+/// that side whenever the asked length exceeds the output's, so it is
+/// always clean.
+fn is_clean(asked: u128, decided: u128, p: u128, q: u128) -> bool {
+    // Below `p / q` the decided side comes up short by
+    // `decided * (1 - asked * q / p)` and is padded unless that is under
+    // one pixel; that padding is all in the crop.
+    asked * q >= p || decided * (p - asked * q) < p
 }
 
 /// `MF_MT_FRAME_RATE` as frames per second, or `None` for a zero
