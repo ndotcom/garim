@@ -324,9 +324,10 @@ pub(crate) struct Crops {
     pub(crate) unpaired: u64,
 }
 
-/// One gate call: the track, its verdict, and its crop's source (`None`:
-/// no run to pair with).
-type Verdict = (u32, Readiness, Option<CropSource>);
+/// One gate call: the track, the product's verdict, whether the
+/// nose-and-mouth test refused a face `mask_ready` alone would have kept,
+/// and its crop's source (`None`: no run to pair with).
+type Verdict = (u32, Readiness, bool, Option<CropSource>);
 
 /// The gate's verdicts, by the capture frame they were asked in: at most
 /// two tracks each, in a table sized to the clip before the run; with the
@@ -351,12 +352,14 @@ impl Verdicts {
         }
     }
 
-    /// Keeps `track`'s verdict and crop source in `frame` if there is room.
+    /// Keeps `track`'s verdict, nose refusal and crop source in `frame` if
+    /// there is room.
     pub(crate) fn record(
         &mut self,
         frame: u32,
         track: u32,
         readiness: Readiness,
+        nose_refused: bool,
         source: Option<CropSource>,
     ) {
         let free = usize::try_from(frame)
@@ -364,19 +367,24 @@ impl Verdicts {
             .and_then(|frame| self.frames.get_mut(frame))
             .and_then(|slots| slots.iter_mut().find(|slot| slot.is_none()));
         match free {
-            Some(slot) => *slot = Some((track, readiness, source)),
+            Some(slot) => *slot = Some((track, readiness, nose_refused, source)),
             None => self.unrecorded += 1,
         }
     }
 
-    /// `track`'s verdict and crop source in `frame`, if the gate was asked.
-    pub(crate) fn of(&self, frame: u16, track: u32) -> Option<(Readiness, Option<CropSource>)> {
+    /// `track`'s verdict, nose refusal and crop source in `frame`, if the
+    /// gate was asked.
+    pub(crate) fn of(
+        &self,
+        frame: u16,
+        track: u32,
+    ) -> Option<(Readiness, bool, Option<CropSource>)> {
         self.frames
             .get(usize::from(frame))?
             .iter()
             .flatten()
-            .find(|(asked, _, _)| *asked == track)
-            .map(|(_, readiness, source)| (*readiness, *source))
+            .find(|(asked, _, _, _)| *asked == track)
+            .map(|(_, readiness, refused, source)| (*readiness, *refused, *source))
     }
 
     /// A landmark run of `frame` that returned; the unreadable index keeps
@@ -388,8 +396,15 @@ impl Verdicts {
     }
 
     /// A gate call on `frame` about `track`: paired with the frame's next
-    /// present run, its source counted and kept with the verdict.
-    pub(crate) fn gate(&mut self, frame: u32, track: &FaceTrack, readiness: Readiness) {
+    /// present run, its source counted and kept with the verdict and
+    /// whether the nose-and-mouth test refused the face.
+    pub(crate) fn gate(
+        &mut self,
+        frame: u32,
+        track: &FaceTrack,
+        readiness: Readiness,
+        nose_refused: bool,
+    ) {
         let source = if frame == u32::MAX {
             self.crops.unrecorded += 1;
             None
@@ -402,7 +417,7 @@ impl Verdicts {
             None if frame != u32::MAX => self.crops.unpaired += 1,
             None => {}
         }
-        self.record(frame, track.id().0, readiness, source);
+        self.record(frame, track.id().0, readiness, nose_refused, source);
     }
 }
 
@@ -848,12 +863,13 @@ mod tests {
     #[test]
     fn verdicts_keep_two_tracks_per_frame_and_count_the_rest() {
         let mut verdicts = Verdicts::with_frames(3);
-        verdicts.record(1, 7, READY, None);
-        verdicts.record(1, 8, READY, Some(CropSource::Tracked));
-        verdicts.record(1, 9, READY, None);
-        verdicts.record(u32::MAX, 7, READY, None);
-        assert_eq!(verdicts.of(1, 8), Some((READY, Some(CropSource::Tracked))));
-        assert_eq!(verdicts.of(1, 7), Some((READY, None)));
+        verdicts.record(1, 7, READY, false, None);
+        verdicts.record(1, 8, READY, true, Some(CropSource::Tracked));
+        verdicts.record(1, 9, READY, false, None);
+        verdicts.record(u32::MAX, 7, READY, false, None);
+        let tracked = Some(CropSource::Tracked);
+        assert_eq!(verdicts.of(1, 8), Some((READY, true, tracked)));
+        assert_eq!(verdicts.of(1, 7), Some((READY, false, None)));
         assert_eq!(verdicts.of(1, 9), None);
         assert_eq!(verdicts.of(0, 7), None);
         assert_eq!(verdicts.unrecorded, 2);
@@ -1005,8 +1021,8 @@ mod tests {
         let mut verdicts = Verdicts::with_frames(8);
         verdicts.run(5, other_parts(1.0), true);
         let track = detected(3, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
-        verdicts.gate(6, &track, READY);
-        assert_eq!(verdicts.of(6, 3), Some((READY, None)));
+        verdicts.gate(6, &track, READY, false);
+        assert_eq!(verdicts.of(6, 3), Some((READY, false, None)));
         assert_eq!(
             verdicts.crops,
             Crops {
@@ -1016,7 +1032,7 @@ mod tests {
         );
         // A run of frame 6 then starts frame 6's table afresh.
         verdicts.run(6, other_parts(2.0), true);
-        verdicts.gate(6, &track, READY);
+        verdicts.gate(6, &track, READY, false);
         assert_eq!(verdicts.crops.tracked, 1);
     }
 
@@ -1037,7 +1053,7 @@ mod tests {
         let mut verdicts = Verdicts::with_frames(8);
         verdicts.run(u32::MAX, other_parts(1.0), true);
         let track = detected(3, rect(2, 3, 10, 20), point(6, 9), point(6, 9));
-        verdicts.gate(u32::MAX, &track, READY);
+        verdicts.gate(u32::MAX, &track, READY, false);
         assert_eq!(
             verdicts.crops,
             Crops {
@@ -1057,10 +1073,10 @@ mod tests {
             .unwrap()
             .parts();
         verdicts.run(2, detection, true);
-        verdicts.gate(2, &track, READY);
+        verdicts.gate(2, &track, READY, true);
         assert_eq!(
             verdicts.of(2, 3),
-            Some((READY, Some(CropSource::Detection)))
+            Some((READY, true, Some(CropSource::Detection)))
         );
         assert_eq!(
             verdicts.crops,

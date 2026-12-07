@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use garim_app::keeper::{LoopSignals, LoopSource, Started};
 use garim_app::pipeline::{
-    Clock, Detect, Landmarks, Limits, MaskGate, Pipeline, Preview, PreviewImage, PreviewReader,
-    Readiness, Settings, Status,
+    Clock, Detect, Landmarks, Limits, MaskGate, MaskReady, Pipeline, Preview, PreviewImage,
+    PreviewReader, Readiness, Settings, Status,
 };
 use garim_app::platform::{self, ThreadClass};
 use garim_capture::fake::{
@@ -766,8 +766,9 @@ pub enum GateStep {
     Ready,
     /// `ready` alone: a mask already shown stays, none starts.
     Keep,
-    /// `garim_vision::mask_ready`'s answer for the face, as the product's
-    /// gate gives it.
+    /// The product's gate's answer for the face: `MaskReady::dental()`,
+    /// `garim_vision::mask_ready` and the nose-and-mouth test on the
+    /// shipped mask.
     Real,
     Panic,
 }
@@ -887,6 +888,8 @@ pub struct ScriptedGate {
     verdicts: Script<[GateStep; 2]>,
     landmarker: Arc<Probe>,
     record: Arc<GateRecord>,
+    /// The product's gate, which [`GateStep::Real`] asks.
+    product: MaskReady,
 }
 
 impl Default for ScriptedGate {
@@ -897,6 +900,7 @@ impl Default for ScriptedGate {
             verdicts: script(|_| [GateStep::NotReady; 2]),
             landmarker: Probe::new(None),
             record: GateRecord::new(),
+            product: MaskReady::dental(),
         }
     }
 }
@@ -916,7 +920,7 @@ impl MaskGate for ScriptedGate {
             GateStep::Ready => (true, true),
             GateStep::Keep => (true, false),
             GateStep::Real => {
-                let answer = garim_vision::mask_ready(track, points, size);
+                let answer = self.product.readiness(track, points, size);
                 (answer.ready, answer.ready_to_start)
             }
             GateStep::Panic => panic!("scripted gate panic"),
@@ -935,12 +939,18 @@ impl MaskGate for ScriptedGate {
 /// detector's and the landmarks' eye distances (the gate's size floors are
 /// 16 px to keep a mask and 17.94 px to start one; the detector's comes in
 /// whole pixels, so each face stays a pixel or more from both), and the
-/// gate's verdict.
+/// verdicts of `garim_vision::mask_ready` and of the product's gate.
 pub struct GeneratedFace {
     pub eye_distance: f32,
     pub rect: PixelRect,
     pub smaller_eye_distance: f32,
+    /// `garim_vision::mask_ready`'s verdict.
     pub verdict: Verdict,
+    /// The product's gate's verdict (`MaskReady::dental()`).
+    pub product_verdict: Verdict,
+    /// How far the detector's nose point is moved from where the generator
+    /// puts it, in whole pixels, in the detection the loop is handed.
+    pub nose_shift: [i32; 2],
 }
 
 /// May start a mask.
@@ -954,6 +964,8 @@ pub const READY_FACE: GeneratedFace = GeneratedFace {
     },
     smaller_eye_distance: 21.0,
     verdict: Verdict::ReadyToStart,
+    product_verdict: Verdict::ReadyToStart,
+    nose_shift: [0, 0],
 };
 
 /// May keep a mask, not start one.
@@ -967,6 +979,8 @@ pub const KEEP_ONLY_FACE: GeneratedFace = GeneratedFace {
     },
     smaller_eye_distance: 17.0,
     verdict: Verdict::KeepOnly,
+    product_verdict: Verdict::KeepOnly,
+    nose_shift: [0, 0],
 };
 
 /// May neither keep nor start a mask.
@@ -980,11 +994,25 @@ pub const REFUSED_FACE: GeneratedFace = GeneratedFace {
     },
     smaller_eye_distance: 14.0,
     verdict: Verdict::NotReady,
+    product_verdict: Verdict::NotReady,
+    nose_shift: [0, 0],
+};
+
+/// The ready face with the detector's nose point moved 16 px up, off the
+/// shipped mask (measured: uncovered from 14 px on), while
+/// `garim_vision::mask_ready` still lets it start a mask: the nose-and-mouth
+/// test alone refuses it.
+pub const NOSE_OUT_FACE: GeneratedFace = GeneratedFace {
+    verdict: Verdict::ReadyToStart,
+    product_verdict: Verdict::NotReady,
+    nose_shift: [0, -16],
+    ..READY_FACE
 };
 
 impl GeneratedFace {
-    /// The face's 478 points and track, after asserting that it measures
-    /// as stated at the harness's frame size, its box not clipped by the
+    /// The face's 478 points and track (its detector's nose moved by
+    /// `nose_shift`), after asserting that it measures as stated at the
+    /// harness's frame size, through both gates, its box not clipped by the
     /// frame.
     pub fn generate(&self) -> ([MeshPoint; MESH_POINTS], FaceTrack) {
         let spec = FaceSpec {
@@ -995,9 +1023,12 @@ impl GeneratedFace {
             eye_distance: self.eye_distance,
         };
         let (points, track) = plausible_face(spec, size()).expect("a generated face");
+        let track = nose_moved(&track, self.nose_shift);
         let at = self.eye_distance;
         let verdict = Verdict::of(garim_vision::mask_ready(&track, &points, size()));
         assert_eq!(verdict, self.verdict, "{at} px");
+        let product = MaskReady::dental().readiness(&track, &points, size());
+        assert_eq!(Verdict::of(product), self.product_verdict, "{at} px");
         let (detector, landmarks) = eye_distances(&track, &points).expect("eye distances");
         let smaller = detector.min(landmarks);
         assert!(
@@ -1013,6 +1044,17 @@ impl GeneratedFace {
         assert!(inside, "{at} px: clipped {rect:?}");
         (points, track)
     }
+}
+
+/// `track` with its detector's nose point moved by `shift`.
+fn nose_moved(track: &FaceTrack, shift: [i32; 2]) -> FaceTrack {
+    let Observation::Detected(mut five) = track.observation() else {
+        panic!("a generated track is detected");
+    };
+    five.nose_tip.x += shift[0];
+    five.nose_tip.y += shift[1];
+    let observation = Observation::Detected(five);
+    FaceTrack::new(track.id(), track.rect(), track.score(), observation).expect("a track")
 }
 
 /// The detector's step for `track`: its box, score and five points.
@@ -1407,6 +1449,7 @@ fn scripted_gate(
         verdicts,
         landmarker: Arc::clone(landmarker),
         record: Arc::clone(&record),
+        product: MaskReady::dental(),
     };
     (gate, record)
 }

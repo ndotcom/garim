@@ -3,7 +3,7 @@
 //! prints what was sent: `Pipeline::start` with the fake capture
 //! (`garim_capture::fake`, whose delivery runs the product's newest-wins
 //! hand-off), the product's detector (`yunet_factory`), landmarker
-//! (`landmark_factory`), mask-ready gate (`garim_vision::mask_ready`) and
+//! (`landmark_factory`), mask gate (`MaskReady::dental()`) and
 //! cover (`artwork::cover_factory`), the product's limits, and the fake
 //! virtual camera (`garim_vcam::fake`). A feeder thread delivers each frame
 //! at its recorded time on the capture clock; a reader thread reads each
@@ -278,7 +278,7 @@ use std::time::{Duration, Instant};
 use garim_app::artwork::{self, BundledArtwork};
 use garim_app::install::{LANDMARKS_SHA256, YUNET_SHA256};
 use garim_app::pipeline::{
-    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate,
+    Detect, DetectorSource, InferenceState, LandmarkSource, Landmarks, Limits, MaskGate, MaskReady,
     NeutralCause, Pipeline, Preview, Readiness, Settings, Status, StatusHandle, landmark_factory,
     yunet_factory,
 };
@@ -368,8 +368,11 @@ the clip frame whose plan the cover drew (joined by the mark the example
 writes into each composed frame), - for a send no cover call made, ?
 where it cannot be told; <corners> is how many corner tags read; <stand>
 is 1 when the plan asked for a stand; <plans> lists each region as
-<track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked],
-+<n> beyond four. mask1 and mask2 are the mask slot the region holds, a
+<track|->:<mask1|mask2|blur|style>[:ready|:keep|:uncovered|:no][:detection|:tracked],
++<n> beyond four. The verdict is the product's gate's: ready a mask may
+be put on, keep it may only stay, uncovered the mask's nose-and-mouth
+test refused a face mask_ready alone would have kept, no mask_ready
+refused it. mask1 and mask2 are the mask slot the region holds, a
 seat given and freed by the policy (for example a loss past grace, a
 track that ends, a face that leaves trust under a live plan, a mask a
 stand plan never sent, every neutral cause, a capture timeout, a new
@@ -484,6 +487,7 @@ struct Counters {
     gate_calls: AtomicU64,
     gate_ready: AtomicU64,
     gate_ready_to_start: AtomicU64,
+    gate_nose_refused: AtomicU64,
     landmark_entered: AtomicU64,
     landmark_returned: AtomicU64,
     landmark_errors: AtomicU64,
@@ -502,6 +506,7 @@ impl Counters {
             gate_calls: load(&self.gate_calls),
             gate_ready: load(&self.gate_ready),
             gate_ready_to_start: load(&self.gate_ready_to_start),
+            gate_nose_refused: load(&self.gate_nose_refused),
             landmark_entered: load(&self.landmark_entered),
             landmark_returned: load(&self.landmark_returned),
             landmark_errors: load(&self.landmark_errors),
@@ -526,14 +531,17 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// first on every frame that can reach the gate, on the same thread.
 type Current = Arc<AtomicU32>;
 
-/// The product's gate (its `MaskReady` is crate-private), counting its
-/// calls and answers and keeping each answer by the frame it was asked in.
-/// A detached inference thread may still write the table after the stop;
-/// it is behind its mutex, and read once the run is over.
+/// The product's gate (`MaskReady`), counting its calls and answers and
+/// keeping each answer by the frame it was asked in, with whether the
+/// nose-and-mouth test refused a face `garim_vision::mask_ready` alone would
+/// have kept or let start. A detached inference thread may still write the
+/// table after the stop; it is behind its mutex, and read once the run is
+/// over.
 struct ReplayGate {
     counters: Arc<Counters>,
     verdicts: Arc<Mutex<Verdicts>>,
     current: Current,
+    product: MaskReady,
 }
 
 impl MaskGate for ReplayGate {
@@ -543,16 +551,27 @@ impl MaskGate for ReplayGate {
         points: &[MeshPoint; MESH_POINTS],
         size: FrameSize,
     ) -> Readiness {
-        let readiness = garim_vision::mask_ready(track, points, size);
+        // The product's answer first, then `mask_ready`'s, then every
+        // count: a panic in either leaves the counts as they were.
+        let readiness = self.product.readiness(track, points, size);
+        let refused = nose_refused(garim_vision::mask_ready(track, points, size), readiness);
         bump(&self.counters.gate_calls, true);
         bump(&self.counters.gate_ready, readiness.ready);
         bump(&self.counters.gate_ready_to_start, readiness.ready_to_start);
+        bump(&self.counters.gate_nose_refused, refused);
         let frame = self.current.load(Ordering::Relaxed);
         // Paired with the frame's next present landmark run under the same
         // lock (`plan::Runs`), so the verdict carries its crop's source.
-        locked(&self.verdicts).gate(frame, track, readiness);
+        locked(&self.verdicts).gate(frame, track, readiness, refused);
         readiness
     }
+}
+
+/// Whether the nose-and-mouth test, and not `mask_ready`, refused the face:
+/// `base` (`mask_ready`'s answer) would keep a mask and `product` (the
+/// product's gate's) keeps none.
+fn nose_refused(base: Readiness, product: Readiness) -> bool {
+    base.ready && !product.ready
 }
 
 /// What the detector and landmark wrappers share across rebuilds.
@@ -1294,6 +1313,7 @@ fn start(
         counters: Arc::clone(&recorders.counters),
         verdicts: Arc::clone(&recorders.verdicts),
         current: Arc::clone(&recorders.current),
+        product: MaskReady::dental(),
     };
     let pipeline = Pipeline::start(
         receiver,
@@ -2362,6 +2382,7 @@ mod tests {
             counters: Arc::clone(&recorders.counters),
             verdicts: Arc::clone(&recorders.verdicts),
             current: Arc::clone(&recorders.current),
+            product: MaskReady::dental(),
         };
         (detector, landmarker, gate)
     }
@@ -2426,7 +2447,88 @@ mod tests {
     fn source_in(recorders: &Recorders, frame: u16, track: u32) -> Option<CropSource> {
         locked(&recorders.verdicts)
             .of(frame, track)
-            .and_then(|(_, source)| source)
+            .and_then(|(_, _, source)| source)
+    }
+
+    #[test]
+    fn a_nose_refusal_is_ready_by_mask_ready_and_refused_by_the_product() {
+        let answer = |ready, ready_to_start| Readiness {
+            ready,
+            ready_to_start,
+        };
+        let (start, keep, no) = (
+            answer(true, true),
+            answer(true, false),
+            answer(false, false),
+        );
+        assert!(nose_refused(start, no));
+        assert!(nose_refused(keep, no));
+        assert!(!nose_refused(no, no), "mask_ready's own refusal");
+        assert!(!nose_refused(start, start));
+        assert!(!nose_refused(keep, keep));
+        // The product never answers ready where `mask_ready` does not.
+        assert!(!nose_refused(start, keep));
+    }
+
+    /// The tool's gate asks the product's: the 20 px face of the generator
+    /// in a 128x72 frame with its detector's nose moved 16 px up, off the
+    /// shipped mask (`garim_vision::mask_ready` alone lets it start), is
+    /// refused, counted as a nose refusal and printed `:uncovered`.
+    #[test]
+    fn the_replay_gate_answers_as_the_product_and_counts_a_nose_refusal() {
+        use garim_vision::hooks::{FaceSpec, plausible_face};
+        let size = FrameSize::new(128, 72).unwrap();
+        let spec = FaceSpec {
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            centre: [64.0, 36.0],
+            eye_distance: 20.0,
+        };
+        let (points, track) = plausible_face(spec, size).unwrap();
+        let garim_core::Observation::Detected(mut five) = track.observation() else {
+            panic!("a generated track is detected");
+        };
+        five.nose_tip.y -= 16;
+        let observation = garim_core::Observation::Detected(five);
+        let track = FaceTrack::new(track.id(), track.rect(), track.score(), observation).unwrap();
+        let start = Readiness {
+            ready: true,
+            ready_to_start: true,
+        };
+        assert_eq!(garim_vision::mask_ready(&track, &points, size), start);
+        let recorders = test_recorders(8, 0);
+        let (_, _, gate) = crop_stages(&recorders, Vec::new());
+        recorders.current.store(0, Ordering::Relaxed);
+        let answer = gate.readiness(&track, &points, size);
+        assert_eq!((answer.ready, answer.ready_to_start), (false, false));
+        let counts = recorders.counters.snapshot();
+        assert_eq!((counts.gate_calls, counts.gate_ready), (1, 0));
+        assert_eq!(counts.gate_nose_refused, 1);
+        let mut measured = measured();
+        let mut composes = Composes::with_capacity(4);
+        let region = plan::RegionPlan {
+            track: Some(track.id().0),
+            draw: plan::Draw::Blur,
+        };
+        composes.record(plan::Compose {
+            sequence: 0,
+            planned: Some(0),
+            policy: PolicyOutput::Covered,
+            stand: None,
+            regions: 1,
+            listed: [Some(region), None, None, None],
+            inner_error: false,
+        });
+        measured.calls = composes.counts(1);
+        measured.composes = composes;
+        measured.verdicts = recorders.take().2;
+        measured.counts.gate_nose_refused = counts.gate_nose_refused;
+        let text = report(&options(false), 3, &measured).replace("\r\n", "\n");
+        let row = text.lines().find(|line| !line.starts_with('#')).unwrap();
+        assert!(row.contains("\t1:blur:uncovered\t"), "{row}");
+        let totals = "# gate: asked 1, ready 0, ready_to_start 0, nose test refused 1, verdicts unrecorded 0";
+        assert!(text.lines().any(|line| line == totals), "{text}");
     }
 
     #[test]
@@ -3612,7 +3714,7 @@ mod tests {
     fn the_usage_text_names_the_slot_and_the_crops_source() {
         let usage = USAGE.replace("\r\n", "\n").replace('\n', " ");
         for words in [
-            "<track|->:<mask1|mask2|blur|style>[:ready|:keep|:no][:detection|:tracked]",
+            "<track|->:<mask1|mask2|blur|style>[:ready|:keep|:uncovered|:no][:detection|:tracked]",
             "mask1 and mask2 are the mask slot the region holds, a seat given and freed by the policy (for example a loss past grace, a track that ends, a face that leaves trust under a live plan, a mask a stand plan never sent, every neutral cause, a capture timeout, a new generation, a restart)",
             "detection: the landmark run's crop was made from the track's box",
             "tracked: from the face's landmarks in the last frame it was followed",
